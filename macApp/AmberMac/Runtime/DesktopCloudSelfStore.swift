@@ -234,6 +234,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
     @ObservationIgnored private var rulesSync: (any DesktopCloudRulesSync)?
     @ObservationIgnored private var pairingBootstrapSync: (any DesktopCloudPairingBootstrapSync)?
     @ObservationIgnored private let soulCoordinator: DesktopCloudSoulCoordinator?
+    @ObservationIgnored private let memoryCoordinator: DesktopCloudMemoryCoordinator?
     @ObservationIgnored private let makeDeviceToolTransport: @Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudDeviceToolTransport)?
     @ObservationIgnored private let autoStartDeviceToolLoop: Bool
     @ObservationIgnored private var poll: Task<Void, Never>?
@@ -246,10 +247,25 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
     /// Builds the config sync from the paired client; injectable so tests never touch TLS/JWE.
     @ObservationIgnored private let makeSync: @Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudConfigSync)?
     @ObservationIgnored private let makeSoulSync: @Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudSoulSync)?
+    @ObservationIgnored private let makeMemorySync: @Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudMemorySync)?
     @ObservationIgnored private let makeRulesSync: @Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudRulesSync)?
     @ObservationIgnored private let makePairingBootstrapSync: @Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudPairingBootstrapSync)?
 
     var lastSoulSyncError: String? { soulCoordinator?.lastSyncError }
+    var lastMemorySyncError: String? { memoryCoordinator?.lastSyncError }
+    var isMemorySyncEnabled: Bool { memoryCoordinator?.isMemorySyncEnabled ?? true }
+    var isMemorySyncing = false
+
+    func setMemorySyncEnabled(_ enabled: Bool) {
+        memoryCoordinator?.setMemorySyncEnabled(enabled)
+    }
+
+    func syncMemoryNow() async {
+        guard let memoryCoordinator, connection != nil else { return }
+        isMemorySyncing = true
+        defer { isMemorySyncing = false }
+        await memoryCoordinator.syncMemory(trigger: .manualRefresh, remoteRevHint: nil)
+    }
 
     var hasActiveDeviceConnectors: Bool {
         connection != nil && deviceToolConsent.anyEnabled && (deviceToolLoop?.isRunning == true)
@@ -266,6 +282,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         tokens: any DesktopCloudTokenStore = DesktopCloudKeychainTokens(),
         makeSync: (@Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudConfigSync)?)? = nil,
         makeSoulSync: (@Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudSoulSync)?)? = nil,
+        makeMemorySync: (@Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudMemorySync)?)? = nil,
         makeRulesSync: (@Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudRulesSync)?)? = nil,
         makePairingBootstrapSync: (@Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudPairingBootstrapSync)?)? = nil,
         makeDeviceToolTransport: (@Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudDeviceToolTransport)?)? = nil,
@@ -278,9 +295,15 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         self.autoStartDeviceToolLoop = autoStartDeviceToolLoop
         self.deviceToolConsent = DesktopDeviceToolConsentStore(defaults: defaults)
         self.soulCoordinator = soulStore.map { DesktopCloudSoulCoordinator(soulStore: $0, defaults: defaults) }
+        self.memoryCoordinator = knowledgeStore.map {
+            DesktopCloudMemoryCoordinator(knowledgeStore: $0, defaults: defaults, enableNetworkMonitor: autoStartDeviceToolLoop)
+        }
         let kidStore = DesktopCloudPinnedKidStore(defaults: defaults)
         self.makeSoulSync = makeSoulSync ?? { client, _ in
             DesktopCloudClientSoulSync(client: client)
+        }
+        self.makeMemorySync = makeMemorySync ?? { client, _ in
+            DesktopCloudClientMemorySync(client: client)
         }
         self.makeSync = makeSync ?? { client, connection in
             DesktopCloudClientConfigSync(client: client, connection: connection, kidStore: kidStore)
@@ -328,6 +351,11 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         self.rulesSync = makeRulesSync(client, connection)
         self.pairingBootstrapSync = makePairingBootstrapSync(client, connection)
         soulCoordinator?.attach(gatewayId: connection.gatewayId, sync: makeSoulSync(client, connection))
+        memoryCoordinator?.attach(gatewayId: connection.gatewayId, deviceId: connection.deviceId, sync: makeMemorySync(client, connection))
+        memoryCoordinator?.onUnauthorized = { [weak self] in
+            self?.forget()
+            self?.notice = Notice(text: DesktopCloudError.unauthorized.localizedDescription, isError: true)
+        }
         if autoStartDeviceToolLoop, let transport = makeDeviceToolTransport(client, connection) {
             deviceToolLoop?.attach(transport: transport)
         }
@@ -433,6 +461,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
             status = latest
             isReachable = true
             await soulCoordinator?.reconcile(remoteRevisionHint: latest.soulRevision)
+            await memoryCoordinator?.syncMemory(trigger: .statusHint, remoteRevHint: latest.memoryRev)
             await deviceToolLoop?.announceCapabilities()
             await refreshRemoteConfig()
             await refreshRules()
@@ -945,6 +974,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
             DesktopCloudPinnedKidStore(defaults: defaults).unpin(forGateway: gatewayId)
         }
         soulCoordinator?.detach(clearPendingForGateway: revokedGatewayId)
+        memoryCoordinator?.detach(clearCursorForGateway: revokedGatewayId)
         deviceToolLoop?.detach()
         defaults.removeObject(forKey: Self.connectionKey)
         connection = nil

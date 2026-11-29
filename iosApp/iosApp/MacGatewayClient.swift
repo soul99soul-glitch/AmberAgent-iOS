@@ -253,6 +253,8 @@ struct MacGatewayStatus: Decodable, Equatable, Sendable {
     var synaraURL: String?
     /// Monotonically increasing revision of `/v2/soul` (`C-SOUL-V1`) when supported by the gateway.
     var soulRevision: Int64?
+    /// Monotonically increasing revision of `/v2/memory/*` (`C-MEM-V1`) when supported by the gateway.
+    var memoryRev: Int64?
     var sessions: [Session]
 }
 

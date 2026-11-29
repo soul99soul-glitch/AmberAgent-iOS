@@ -126,6 +126,7 @@ data class StatusResponseDto(
     val synaraURL: String? = null,
     val sessions: List<SessionDto>,
     val soulRevision: Long = 0L,
+    val memoryRev: Long = 0L,
 )
 
 @Serializable
@@ -237,6 +238,7 @@ class CloudGatewayState(
     gatewayNameOverride: String? = null,
     pushSender: PushSender? = null,
     var soulRevisionProvider: () -> Long = { 0L },
+    var memoryRevProvider: () -> Long = { 0L },
     internal val clockEpochSeconds: () -> Double = { nowEpochSeconds() },
 ) {
     @Volatile
@@ -749,6 +751,7 @@ class CloudGatewayState(
             ),
             sessions = orderedSessions,
             soulRevision = soulRevisionProvider(),
+            memoryRev = memoryRevProvider(),
         )
     }
 

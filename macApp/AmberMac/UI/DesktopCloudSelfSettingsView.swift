@@ -316,6 +316,26 @@ struct DesktopCloudSelfSettingsView: View {
                 ))
                 .font(.system(size: 12))
 
+                Divider()
+                HStack {
+                    Toggle("长期记忆云同步（默认开启，可对单条标为仅本机）", isOn: Binding(
+                        get: { store.isMemorySyncEnabled },
+                        set: { store.setMemorySyncEnabled($0) }
+                    ))
+                    .font(.system(size: 12))
+                    Spacer()
+                    Button(store.isMemorySyncing ? "同步中…" : "立即同步") {
+                        Task { await store.syncMemoryNow() }
+                    }
+                    .controlSize(.small)
+                    .disabled(store.isMemorySyncing || !store.isMemorySyncEnabled)
+                }
+                if let memErr = store.lastMemorySyncError {
+                    Text("记忆同步异常：\(memErr)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(DesktopTheme.danger)
+                }
+
                 if let lastSuccess = store.deviceToolConsent.latestSuccessAtMs() {
                     let formatted = Date(timeIntervalSince1970: Double(lastSuccess) / 1_000.0)
                         .formatted(date: .abbreviated, time: .shortened)

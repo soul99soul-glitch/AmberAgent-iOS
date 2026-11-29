@@ -205,6 +205,7 @@ struct DesktopKnowledgeView: View {
                             HStack(spacing: 8) {
                                 Text(record.scope.title + " · " + record.kind.title)
                                 if record.pinned { Label("已置顶", systemImage: "pin") }
+                                if record.localOnly { Label("仅本机", systemImage: "lock") }
                                 if record.archived { Text("已归档") }
                                 if let expiry = record.expiresAt, expiry <= Int64(Date().timeIntervalSince1970 * 1_000) { Text("已过期") }
                             }
@@ -336,6 +337,7 @@ private struct DesktopMemoryEditor: View {
             HStack(spacing: 20) {
                 Toggle("置顶", isOn: $record.pinned)
                 Toggle("归档", isOn: $record.archived)
+                Toggle("仅本机（不同步）", isOn: $record.localOnly)
                 Spacer()
             }
             HStack {

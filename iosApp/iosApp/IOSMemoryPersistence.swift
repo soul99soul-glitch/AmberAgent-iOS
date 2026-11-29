@@ -1093,6 +1093,58 @@ struct IOSMemoryProfile: Codable, Equatable {
 ///
 /// A write failure rolls the KMP store back to the caller-provided snapshot so
 /// memory state never claims a mutation that was not durably written.
+struct IOSMemorySyncMeta: Equatable, Sendable {
+    var uid: String
+    var syncedRev: Int64
+    var dirty: Bool
+    var localOnly: Bool
+}
+
+struct IOSMemoryTombstone: Equatable, Sendable {
+    var id: Int
+    var uid: String
+    var scope: String
+    var kind: String
+    var assistantId: String
+    var syncedRev: Int64
+    var dirty: Bool
+    var localOnly: Bool
+    var updatedAt: Int64
+    var deletedConfirmedAtMs: Int64?
+}
+
+/// Sensitive-content filter shared across iOS memory cloud sync (matches cloud/macOS rules).
+func isSensitiveMemoryContent(_ content: String) -> Bool {
+    let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    let lowered = trimmed.lowercased()
+    if lowered.contains("<redacted>")
+        || lowered.contains("[redacted]")
+        || trimmed.contains("«已脱敏»")
+        || trimmed.contains(IOSCredentialRedactor.mask)
+    {
+        return true
+    }
+    let patterns = [
+        #"(?i)(password|passwd|secret|api[_\s-]?key|access[_\s-]?token|refresh[_\s-]?token|private[_\s-]?key|webhook[_\s-]?secret|bot[_\s-]?token|app[_\s-]?secret|验证码|otp|口令|密码|银行卡|身份证)"#,
+        #"\bsk-[A-Za-z0-9_\-]{12,}"#,
+        #"\b(?:gh[pousr]_[A-Za-z0-9]{12,}|glpat-[A-Za-z0-9_\-]{12,}|xox[abprs]-[A-Za-z0-9\-]{10,})"#,
+        #"\b(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{24,})"#,
+        #"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"#,
+        #"whsec_[0-9a-f]{64}"#,
+        #"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{8,}"#,
+    ]
+    let range = NSRange(trimmed.startIndex..., in: trimmed)
+    for pattern in patterns {
+        if let regex = try? NSRegularExpression(pattern: pattern),
+           regex.firstMatch(in: trimmed, range: range) != nil
+        {
+            return true
+        }
+    }
+    return false
+}
+
 @Observable
 @MainActor
 final class IOSMemoryPersistence {
@@ -1122,6 +1174,9 @@ final class IOSMemoryPersistence {
     private(set) var revision: Int = 0
     private(set) var loadState: LoadState = .notLoaded
     private(set) var lastErrorMessage: String?
+    private(set) var syncMetaById: [Int32: IOSMemorySyncMeta] = [:]
+    private(set) var tombstones: [IOSMemoryTombstone] = []
+    @ObservationIgnored var onLocalSyncableMutation: (() -> Void)?
 
     init(fileURL: URL, encoder: JSONEncoder = JSONEncoder(), decoder: JSONDecoder = JSONDecoder()) {
         self.fileURL = fileURL
@@ -1155,6 +1210,8 @@ final class IOSMemoryPersistence {
         profile = (try? Data(contentsOf: profileURL)).flatMap { try? decoder.decode(IOSMemoryProfile.self, from: $0) }
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             IosMemoryFactory.shared.replaceAll(records: [])
+            syncMetaById = [:]
+            tombstones = []
             loadState = .missing
             lastErrorMessage = nil
             refresh()
@@ -1165,13 +1222,50 @@ final class IOSMemoryPersistence {
         do {
             let data = try Data(contentsOf: fileURL)
             let persisted = try decoder.decode([PersistedMemoryRecord].self, from: data)
-            let kmpRecords = try persisted.map { try $0.toKmp() }
-            IosMemoryFactory.shared.replaceAll(records: kmpRecords)
-            records = kmpRecords
+            var liveRecords: [MemoryRecord] = []
+            var loadedMeta: [Int32: IOSMemorySyncMeta] = [:]
+            var loadedTombstones: [IOSMemoryTombstone] = []
+            for item in persisted {
+                if item.deleted == true {
+                    guard Int32(exactly: item.id) != nil else {
+                        throw DecodingError.dataCorrupted(.init(
+                            codingPath: [],
+                            debugDescription: "Memory id is outside the 32-bit signed integer range"
+                        ))
+                    }
+                    loadedTombstones.append(
+                        IOSMemoryTombstone(
+                            id: item.id,
+                            uid: item.uid ?? "",
+                            scope: item.scope,
+                            kind: item.kind,
+                            assistantId: item.assistantId,
+                            syncedRev: item.syncedRev ?? 0,
+                            dirty: item.dirty ?? false,
+                            localOnly: item.localOnly ?? false,
+                            updatedAt: item.updatedAt,
+                            deletedConfirmedAtMs: item.deletedConfirmedAtMs
+                        )
+                    )
+                } else {
+                    let kmp = try item.toKmp()
+                    liveRecords.append(kmp)
+                    loadedMeta[kmp.id] = IOSMemorySyncMeta(
+                        uid: item.uid ?? "",
+                        syncedRev: item.syncedRev ?? 0,
+                        dirty: item.dirty ?? false,
+                        localOnly: item.localOnly ?? false
+                    )
+                }
+            }
+            IosMemoryFactory.shared.replaceAll(records: liveRecords)
+            syncMetaById = loadedMeta
+            tombstones = loadedTombstones
+            records = liveRecords
             revision += 1
             loadState = .loaded
             lastErrorMessage = nil
-            markdownStore.syncIfChanged(records: kmpRecords, profile: profile)
+            markdownStore.syncIfChanged(records: liveRecords, profile: profile)
         } catch {
             loadState = .unreadable
             lastErrorMessage = "无法读取现有记忆，已停止写入以保护原文件。"
@@ -1204,7 +1298,70 @@ final class IOSMemoryPersistence {
         revision += 1
     }
 
-    /// Write the current KMP records to disk. Call after each mutation.
+    func syncMeta(for id: Int32) -> IOSMemorySyncMeta? {
+        syncMetaById[id]
+    }
+
+    func isLocalOnly(id: Int32) -> Bool {
+        syncMetaById[id]?.localOnly ?? false
+    }
+
+    @discardableResult
+    func setLocalOnly(_ localOnly: Bool, for id: Int32) -> Bool {
+        guard loadState != .notLoaded, loadState != .unreadable else { return false }
+        let snapshot = IosMemoryFactory.shared.snapshotRecords()
+        guard let record = snapshot.first(where: { $0.id == id }) else { return false }
+        let previousMeta = syncMetaById
+        let previousTombstones = tombstones
+        var meta = syncMetaById[id] ?? IOSMemorySyncMeta(
+            uid: UUID().uuidString.lowercased(),
+            syncedRev: 0,
+            dirty: false,
+            localOnly: false
+        )
+        if meta.uid.isEmpty {
+            meta.uid = UUID().uuidString.lowercased()
+        }
+        meta.localOnly = localOnly
+        meta.dirty = localOnly ? false : Self.isSyncEligibleRecord(record, localOnly: false)
+        syncMetaById[id] = meta
+        do {
+            try writeRecordsToDisk(snapshot, metaById: syncMetaById, tombstones: tombstones)
+            records = snapshot
+            revision += 1
+            loadState = .loaded
+            lastErrorMessage = nil
+            if meta.dirty {
+                onLocalSyncableMutation?()
+            }
+            return true
+        } catch {
+            syncMetaById = previousMeta
+            tombstones = previousTombstones
+            lastErrorMessage = "无法写入记忆，请检查设备存储空间后重试。"
+            return false
+        }
+    }
+
+    static func isSyncEligibleRecord(_ record: MemoryRecord, localOnly: Bool) -> Bool {
+        guard !localOnly else { return false }
+        let scopeOk = (record.scope == .core || record.scope == .longTerm)
+        let kindOk = (record.kind != .topic)
+        guard scopeOk, kindOk else { return false }
+        return !isSensitiveMemoryContent(record.content)
+    }
+
+    private static func syncFieldsDiffer(_ lhs: MemoryRecord, _ rhs: MemoryRecord) -> Bool {
+        lhs.content != rhs.content
+            || lhs.scope.wireName != rhs.scope.wireName
+            || lhs.kind.wireName != rhs.kind.wireName
+            || lhs.pinned != rhs.pinned
+            || lhs.archived != rhs.archived
+            || lhs.expiresAt?.int64Value != rhs.expiresAt?.int64Value
+            || abs(lhs.confidence - rhs.confidence) > 0.0001
+    }
+
+    /// Write the current KMP records to disk. Call after each local mutation.
     @discardableResult
     func persist(previousRecords: [MemoryRecord]) -> Bool {
         guard loadState != .notLoaded else {
@@ -1217,16 +1374,70 @@ final class IOSMemoryPersistence {
             return false
         }
         let snapshot = IosMemoryFactory.shared.snapshotRecords()
-        let persisted = snapshot.map { PersistedMemoryRecord.from($0) }
+        let previousById = Dictionary(uniqueKeysWithValues: previousRecords.map { ($0.id, $0) })
+        let snapshotById = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.id, $0) })
+        let previousMeta = syncMetaById
+        let previousTombstones = tombstones
+        var nextMeta = syncMetaById
+        var nextTombstones = tombstones
+        var hasSyncableLocalMutation = false
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+
+        for record in snapshot {
+            if let old = previousById[record.id] {
+                var meta = nextMeta[record.id] ?? IOSMemorySyncMeta(uid: "", syncedRev: 0, dirty: false, localOnly: false)
+                if Self.syncFieldsDiffer(old, record) {
+                    if meta.uid.isEmpty { meta.uid = UUID().uuidString.lowercased() }
+                    meta.dirty = Self.isSyncEligibleRecord(record, localOnly: meta.localOnly)
+                    if meta.dirty { hasSyncableLocalMutation = true }
+                }
+                nextMeta[record.id] = meta
+            } else {
+                var meta = nextMeta[record.id] ?? IOSMemorySyncMeta(
+                    uid: UUID().uuidString.lowercased(),
+                    syncedRev: 0,
+                    dirty: false,
+                    localOnly: false
+                )
+                if meta.uid.isEmpty { meta.uid = UUID().uuidString.lowercased() }
+                meta.dirty = Self.isSyncEligibleRecord(record, localOnly: meta.localOnly)
+                if meta.dirty { hasSyncableLocalMutation = true }
+                nextMeta[record.id] = meta
+                nextTombstones.removeAll { $0.uid == meta.uid }
+            }
+        }
+
+        // Convert hard-deleted records into tombstones (C-MEM-V1).
+        for old in previousRecords where snapshotById[old.id] == nil {
+            let meta = nextMeta.removeValue(forKey: old.id)
+            let localOnly = meta?.localOnly ?? false
+            let syncedRev = meta?.syncedRev ?? 0
+            let uid = (meta?.uid.isEmpty == false) ? meta!.uid : UUID().uuidString.lowercased()
+            if !localOnly && (old.scope == .core || old.scope == .longTerm) && old.kind != .topic {
+                nextTombstones.removeAll { $0.id == Int(old.id) || (!uid.isEmpty && $0.uid == uid) }
+                let dirty = syncedRev > 0
+                if dirty { hasSyncableLocalMutation = true }
+                nextTombstones.append(
+                    IOSMemoryTombstone(
+                        id: Int(old.id),
+                        uid: uid,
+                        scope: old.scope.wireName,
+                        kind: old.kind.wireName,
+                        assistantId: old.assistantId,
+                        syncedRev: syncedRev,
+                        dirty: dirty,
+                        localOnly: false,
+                        updatedAt: max(nowMs, old.updatedAt),
+                        deletedConfirmedAtMs: dirty ? nil : nowMs
+                    )
+                )
+            }
+        }
+
         do {
-            try FileManager.default.createDirectory(
-                at: fileURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            let data = try encoder.encode(persisted)
-            // .atomic writes via a temp file + rename, so a crash mid-write
-            // can't corrupt the existing store.
-            try data.write(to: fileURL, options: [.atomic])
+            try writeRecordsToDisk(snapshot, metaById: nextMeta, tombstones: nextTombstones)
+            syncMetaById = nextMeta
+            tombstones = nextTombstones
             records = snapshot
             revision += 1
             loadState = .loaded
@@ -1234,17 +1445,398 @@ final class IOSMemoryPersistence {
             // A stale profile may still describe deleted or superseded facts;
             // drop it now instead of keeping that text until the next pass.
             if let profile,
-               profile.coveredRecords(in: snapshot, now: Int64(Date().timeIntervalSince1970 * 1_000)) == nil {
+               profile.coveredRecords(in: snapshot, now: nowMs) == nil {
                 saveProfile(nil)
             }
             markdownStore.syncIfChanged(records: snapshot, profile: profile)
+            if hasSyncableLocalMutation {
+                onLocalSyncableMutation?()
+            }
             return true
         } catch {
             print("[IOSMemoryPersistence] persist failed: \(error.localizedDescription)")
             lastErrorMessage = "无法写入记忆，请检查设备存储空间后重试。"
+            syncMetaById = previousMeta
+            tombstones = previousTombstones
             rollback(to: previousRecords)
             return false
         }
+    }
+
+    private func writeRecordsToDisk(
+        _ snapshot: [MemoryRecord],
+        metaById: [Int32: IOSMemorySyncMeta],
+        tombstones: [IOSMemoryTombstone]
+    ) throws {
+        var persisted = snapshot.map { record -> PersistedMemoryRecord in
+            let meta = metaById[record.id]
+            return PersistedMemoryRecord.from(record, meta: meta)
+        }
+        persisted.append(contentsOf: tombstones.map { PersistedMemoryRecord.fromTombstone($0) })
+        try FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let data = try encoder.encode(persisted)
+        try data.write(to: fileURL, options: [.atomic])
+    }
+
+    // MARK: - C-MEM-V1 Sync Storage Helpers (Invariant I2: fromSync never sets dirty or emits onLocalSyncableMutation)
+
+    @discardableResult
+    func prepareLegacyRecordsForSync() -> Bool {
+        guard loadState == .loaded || loadState == .missing else { return false }
+        let snapshot = IosMemoryFactory.shared.snapshotRecords()
+        var nextMeta = syncMetaById
+        var changed = false
+        for record in snapshot {
+            var meta = nextMeta[record.id] ?? IOSMemorySyncMeta(uid: "", syncedRev: 0, dirty: false, localOnly: false)
+            if meta.uid.isEmpty, Self.isSyncEligibleRecord(record, localOnly: meta.localOnly) {
+                meta.uid = UUID().uuidString.lowercased()
+                meta.dirty = true
+                nextMeta[record.id] = meta
+                changed = true
+            }
+        }
+        guard changed else { return false }
+        do {
+            try writeRecordsToDisk(snapshot, metaById: nextMeta, tombstones: tombstones)
+            syncMetaById = nextMeta
+            loadState = .loaded
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    struct PendingSyncRecord {
+        let localId: Int32
+        let uid: String
+        let baseRev: Int64
+        let isDelete: Bool
+        let record: MemoryRecord?
+        let updatedAtMs: Int64
+    }
+
+    func dirtySyncRecords() -> [PendingSyncRecord] {
+        let snapshot = IosMemoryFactory.shared.snapshotRecords()
+        var pending: [PendingSyncRecord] = []
+        for record in snapshot {
+            guard let meta = syncMetaById[record.id],
+                  meta.dirty,
+                  !meta.uid.isEmpty,
+                  Self.isSyncEligibleRecord(record, localOnly: meta.localOnly)
+            else { continue }
+            pending.append(
+                PendingSyncRecord(
+                    localId: record.id,
+                    uid: meta.uid,
+                    baseRev: meta.syncedRev,
+                    isDelete: false,
+                    record: record,
+                    updatedAtMs: record.updatedAt
+                )
+            )
+        }
+        for tomb in tombstones where tomb.dirty && !tomb.localOnly && !tomb.uid.isEmpty && tomb.syncedRev > 0 {
+            pending.append(
+                PendingSyncRecord(
+                    localId: Int32(tomb.id),
+                    uid: tomb.uid,
+                    baseRev: tomb.syncedRev,
+                    isDelete: true,
+                    record: nil,
+                    updatedAtMs: tomb.updatedAt
+                )
+            )
+        }
+        return pending
+    }
+
+    func applySyncBatchResults(
+        _ results: [IOSCloudMemoryBatchOpResult],
+        sentByOpId: [String: PendingSyncRecord],
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+    ) {
+        guard loadState == .loaded || loadState == .missing else { return }
+        var live = IosMemoryFactory.shared.snapshotRecords()
+        var nextMeta = syncMetaById
+        var nextTombstones = tombstones
+        var changed = false
+
+        for res in results {
+            guard let sent = sentByOpId[res.opId] else { continue }
+            switch res.status {
+            case "applied", "unchanged":
+                if sent.isDelete {
+                    if let idx = nextTombstones.firstIndex(where: { $0.uid == sent.uid }) {
+                        if nextTombstones[idx].updatedAt == sent.updatedAtMs {
+                            nextTombstones[idx].syncedRev = max(nextTombstones[idx].syncedRev, res.rev)
+                            nextTombstones[idx].dirty = false
+                            nextTombstones[idx].deletedConfirmedAtMs = nowMs
+                            changed = true
+                        }
+                    }
+                } else if let recIdx = live.firstIndex(where: { $0.id == sent.localId }),
+                          var meta = nextMeta[sent.localId]
+                {
+                    meta.syncedRev = max(meta.syncedRev, res.rev)
+                    if live[recIdx].updatedAt == sent.updatedAtMs && live[recIdx].content == sent.record?.content {
+                        meta.dirty = false
+                    }
+                    nextMeta[sent.localId] = meta
+                    changed = true
+                }
+
+            case "duplicate":
+                let canonicalUid = (res.canonicalUid?.isEmpty == false) ? res.canonicalUid! : sent.uid
+                if let recIdx = live.firstIndex(where: { $0.id == sent.localId }) {
+                    let existingCanonicalId = nextMeta.first(where: { $0.key != sent.localId && $0.value.uid == canonicalUid })?.key
+                    if let existingId = existingCanonicalId,
+                       let existingIdx = live.firstIndex(where: { $0.id == existingId })
+                    {
+                        if let current = res.current {
+                            live[existingIdx] = Self.updatedRecord(live[existingIdx], from: current)
+                        }
+                        var targetMeta = nextMeta[existingId] ?? IOSMemorySyncMeta(uid: canonicalUid, syncedRev: 0, dirty: false, localOnly: false)
+                        targetMeta.uid = canonicalUid
+                        targetMeta.syncedRev = max(targetMeta.syncedRev, res.rev)
+                        targetMeta.dirty = false
+                        nextMeta[existingId] = targetMeta
+                        live.remove(at: recIdx)
+                        nextMeta.removeValue(forKey: sent.localId)
+                    } else {
+                        if let current = res.current {
+                            live[recIdx] = Self.updatedRecord(live[recIdx], from: current)
+                        }
+                        var meta = nextMeta[sent.localId] ?? IOSMemorySyncMeta(uid: canonicalUid, syncedRev: 0, dirty: false, localOnly: false)
+                        meta.uid = canonicalUid
+                        meta.syncedRev = max(meta.syncedRev, res.rev)
+                        meta.dirty = false
+                        nextMeta[sent.localId] = meta
+                    }
+                    changed = true
+                }
+
+            case "conflict":
+                if let current = res.current {
+                    applySingleRemoteFromSync(current, live: &live, metaById: &nextMeta, tombstones: &nextTombstones, nowMs: nowMs)
+                    changed = true
+                }
+
+            case "rejected":
+                if sent.isDelete {
+                    if let idx = nextTombstones.firstIndex(where: { $0.uid == sent.uid }) {
+                        nextTombstones[idx].dirty = false
+                        changed = true
+                    }
+                } else if var meta = nextMeta[sent.localId] {
+                    meta.dirty = false
+                    nextMeta[sent.localId] = meta
+                    changed = true
+                }
+
+            default:
+                break
+            }
+        }
+
+        guard changed else { return }
+        commitFromSync(live: live, metaById: nextMeta, tombstones: nextTombstones)
+    }
+
+    func applyRemoteSyncChanges(
+        _ items: [IOSCloudSyncMemory],
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+    ) {
+        guard loadState == .loaded || loadState == .missing, !items.isEmpty else { return }
+        var live = IosMemoryFactory.shared.snapshotRecords()
+        var nextMeta = syncMetaById
+        var nextTombstones = tombstones
+        for item in items {
+            applySingleRemoteFromSync(item, live: &live, metaById: &nextMeta, tombstones: &nextTombstones, nowMs: nowMs)
+        }
+        commitFromSync(live: live, metaById: nextMeta, tombstones: nextTombstones)
+    }
+
+    func markUnsyncedRecordsDirtyAfterReset(knownCloudUids: Set<String>) {
+        guard loadState == .loaded || loadState == .missing else { return }
+        let live = IosMemoryFactory.shared.snapshotRecords()
+        var nextMeta = syncMetaById
+        var changed = false
+        for record in live {
+            var meta = nextMeta[record.id] ?? IOSMemorySyncMeta(uid: "", syncedRev: 0, dirty: false, localOnly: false)
+            guard Self.isSyncEligibleRecord(record, localOnly: meta.localOnly) else { continue }
+            if meta.uid.isEmpty {
+                meta.uid = UUID().uuidString.lowercased()
+            }
+            if !knownCloudUids.contains(meta.uid) {
+                meta.syncedRev = 0
+                meta.dirty = true
+                nextMeta[record.id] = meta
+                changed = true
+            }
+        }
+        guard changed else { return }
+        commitFromSync(live: live, metaById: nextMeta, tombstones: tombstones)
+    }
+
+    @discardableResult
+    func purgeExpiredTombstones(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)) -> Int {
+        guard loadState == .loaded || loadState == .missing else { return 0 }
+        let retentionMs: Int64 = 30 * 24 * 60 * 60 * 1_000
+        let cutoff = nowMs - retentionMs
+        let kept = tombstones.filter { tomb in
+            guard !tomb.dirty, let confirmedAt = tomb.deletedConfirmedAtMs else { return true }
+            return confirmedAt > cutoff
+        }
+        let removed = tombstones.count - kept.count
+        guard removed > 0 else { return 0 }
+        commitFromSync(live: IosMemoryFactory.shared.snapshotRecords(), metaById: syncMetaById, tombstones: kept)
+        return removed
+    }
+
+    private func commitFromSync(
+        live: [MemoryRecord],
+        metaById: [Int32: IOSMemorySyncMeta],
+        tombstones: [IOSMemoryTombstone]
+    ) {
+        do {
+            try writeRecordsToDisk(live, metaById: metaById, tombstones: tombstones)
+            IosMemoryFactory.shared.replaceAll(records: live)
+            syncMetaById = metaById
+            self.tombstones = tombstones
+            records = live
+            revision += 1
+            loadState = .loaded
+            lastErrorMessage = nil
+            markdownStore.syncIfChanged(records: live, profile: profile)
+        } catch {
+            print("[IOSMemoryPersistence] commitFromSync failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func applySingleRemoteFromSync(
+        _ item: IOSCloudSyncMemory,
+        live: inout [MemoryRecord],
+        metaById: inout [Int32: IOSMemorySyncMeta],
+        tombstones: inout [IOSMemoryTombstone],
+        nowMs: Int64
+    ) {
+        let matchingId = metaById.first(where: { $0.value.uid == item.uid })?.key
+
+        if item.deleted {
+            if let existingId = matchingId,
+               let liveIdx = live.firstIndex(where: { $0.id == existingId })
+            {
+                let old = live.remove(at: liveIdx)
+                let oldMeta = metaById.removeValue(forKey: existingId)
+                tombstones.removeAll { $0.uid == item.uid }
+                tombstones.append(
+                    IOSMemoryTombstone(
+                        id: Int(existingId),
+                        uid: item.uid,
+                        scope: old.scope.wireName,
+                        kind: old.kind.wireName,
+                        assistantId: old.assistantId,
+                        syncedRev: max(oldMeta?.syncedRev ?? 0, item.rev),
+                        dirty: false,
+                        localOnly: false,
+                        updatedAt: max(old.updatedAt, item.updatedAtMs),
+                        deletedConfirmedAtMs: nowMs
+                    )
+                )
+            } else if let tombIdx = tombstones.firstIndex(where: { $0.uid == item.uid }) {
+                tombstones[tombIdx].syncedRev = max(tombstones[tombIdx].syncedRev, item.rev)
+                tombstones[tombIdx].dirty = false
+                tombstones[tombIdx].deletedConfirmedAtMs = tombstones[tombIdx].deletedConfirmedAtMs ?? nowMs
+            }
+            return
+        }
+
+        guard !item.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+
+        if let existingId = matchingId,
+           let liveIdx = live.firstIndex(where: { $0.id == existingId })
+        {
+            live[liveIdx] = Self.updatedRecord(live[liveIdx], from: item)
+            var meta = metaById[existingId] ?? IOSMemorySyncMeta(uid: item.uid, syncedRev: 0, dirty: false, localOnly: false)
+            meta.syncedRev = max(meta.syncedRev, item.rev)
+            meta.dirty = false
+            metaById[existingId] = meta
+            return
+        }
+
+        // Local pending delete wins; wait for push instead of resurrecting.
+        if let tomb = tombstones.first(where: { $0.uid == item.uid }), tomb.dirty || item.rev <= tomb.syncedRev {
+            return
+        }
+        tombstones.removeAll { $0.uid == item.uid }
+
+        let maxLiveId = live.map(\.id).max() ?? 999
+        let maxTombId = tombstones.map { Int32(clamping: $0.id) }.max() ?? 999
+        let nextId = max(max(maxLiveId, maxTombId), 999) + 1
+        let scope = memoryScopeByName(item.scope) ?? .longTerm
+        let kind = memoryKindByName(item.kind) ?? .note
+        let assistantId = (scope == .core) ? IosMemoryFactory.shared.GLOBAL_MEMORY_ID : IosMemoryFactory.shared.LONG_TERM_MEMORY_ID
+        let createdAt = item.createdAtMs > 0 ? item.createdAtMs : nowMs
+        let updatedAt = item.updatedAtMs > 0 ? item.updatedAtMs : createdAt
+
+        let created = MemoryRecord(
+            id: nextId,
+            content: item.content,
+            scope: scope,
+            kind: kind,
+            assistantId: assistantId,
+            sourceConversationId: nil,
+            sourceMessageIds: [],
+            supersedesIds: [],
+            expiresAt: item.expiresAt.map { KotlinLong(value: $0) },
+            confidence: Float(item.confidence),
+            pinned: item.pinned,
+            archived: item.archived,
+            createdAt: createdAt,
+            updatedAt: updatedAt,
+            lastUsedAt: nil,
+            topicTitle: nil,
+            memberIds: [],
+            lastReinforcedAt: nil
+        )
+        live.append(created)
+        metaById[nextId] = IOSMemorySyncMeta(
+            uid: item.uid,
+            syncedRev: item.rev,
+            dirty: false,
+            localOnly: false
+        )
+    }
+
+    private static func updatedRecord(_ existing: MemoryRecord, from remote: IOSCloudSyncMemory) -> MemoryRecord {
+        let scope = memoryScopeByName(remote.scope) ?? existing.scope
+        let kind = memoryKindByName(remote.kind) ?? existing.kind
+        let assistantId = (scope == existing.scope)
+            ? existing.assistantId
+            : ((scope == .core) ? IosMemoryFactory.shared.GLOBAL_MEMORY_ID : IosMemoryFactory.shared.LONG_TERM_MEMORY_ID)
+        return MemoryRecord(
+            id: existing.id,
+            content: remote.content,
+            scope: scope,
+            kind: kind,
+            assistantId: assistantId,
+            sourceConversationId: existing.sourceConversationId,
+            sourceMessageIds: existing.sourceMessageIds,
+            supersedesIds: existing.supersedesIds,
+            expiresAt: remote.expiresAt.map { KotlinLong(value: $0) },
+            confidence: Float(remote.confidence),
+            pinned: remote.pinned,
+            archived: remote.archived,
+            createdAt: existing.createdAt,
+            updatedAt: max(remote.updatedAtMs, existing.createdAt),
+            lastUsedAt: existing.lastUsedAt,
+            topicTitle: existing.topicTitle,
+            memberIds: existing.memberIds,
+            lastReinforcedAt: existing.lastReinforcedAt
+        )
     }
 
     private var profileURL: URL {
@@ -1335,6 +1927,13 @@ private struct PersistedMemoryRecord: Codable {
     var topicTitle: String?
     var memberIds: [Int]
     var lastReinforcedAt: Int64?
+    // C-MEM-V1 sync fields (optional on decode for lossless legacy migration).
+    var uid: String?
+    var syncedRev: Int64?
+    var dirty: Bool?
+    var localOnly: Bool?
+    var deleted: Bool?
+    var deletedConfirmedAtMs: Int64?
 
     init(
         id: Int,
@@ -1354,7 +1953,13 @@ private struct PersistedMemoryRecord: Codable {
         lastUsedAt: Int64?,
         topicTitle: String?,
         memberIds: [Int],
-        lastReinforcedAt: Int64?
+        lastReinforcedAt: Int64?,
+        uid: String? = nil,
+        syncedRev: Int64? = nil,
+        dirty: Bool? = nil,
+        localOnly: Bool? = nil,
+        deleted: Bool? = nil,
+        deletedConfirmedAtMs: Int64? = nil
     ) {
         self.id = id
         self.content = content
@@ -1374,12 +1979,19 @@ private struct PersistedMemoryRecord: Codable {
         self.topicTitle = topicTitle
         self.memberIds = memberIds
         self.lastReinforcedAt = lastReinforcedAt
+        self.uid = uid
+        self.syncedRev = syncedRev
+        self.dirty = dirty
+        self.localOnly = localOnly
+        self.deleted = deleted
+        self.deletedConfirmedAtMs = deletedConfirmedAtMs
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, content, scope, kind, assistantId, sourceConversationId, sourceMessageIds
         case supersedesIds, expiresAt, confidence, pinned, archived, createdAt, updatedAt, lastUsedAt
         case topicTitle, memberIds, lastReinforcedAt
+        case uid, syncedRev, dirty, localOnly, deleted, deletedConfirmedAtMs
     }
 
     init(from decoder: Decoder) throws {
@@ -1408,9 +2020,15 @@ private struct PersistedMemoryRecord: Codable {
         topicTitle = try c.decodeIfPresent(String.self, forKey: .topicTitle)
         memberIds = try c.decodeIfPresent([Int].self, forKey: .memberIds) ?? []
         lastReinforcedAt = try c.decodeIfPresent(Int64.self, forKey: .lastReinforcedAt)
+        uid = try c.decodeIfPresent(String.self, forKey: .uid)
+        syncedRev = try c.decodeIfPresent(Int64.self, forKey: .syncedRev)
+        dirty = try c.decodeIfPresent(Bool.self, forKey: .dirty)
+        localOnly = try c.decodeIfPresent(Bool.self, forKey: .localOnly)
+        deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted)
+        deletedConfirmedAtMs = try c.decodeIfPresent(Int64.self, forKey: .deletedConfirmedAtMs)
     }
 
-    static func from(_ record: MemoryRecord) -> PersistedMemoryRecord {
+    static func from(_ record: MemoryRecord, meta: IOSMemorySyncMeta? = nil) -> PersistedMemoryRecord {
         PersistedMemoryRecord(
             id: Int(record.id),
             content: record.content,
@@ -1433,7 +2051,42 @@ private struct PersistedMemoryRecord: Codable {
             lastUsedAt: record.lastUsedAt?.int64Value,
             topicTitle: record.topicTitle,
             memberIds: record.memberIds.map { Int(truncating: $0) },
-            lastReinforcedAt: record.lastReinforcedAt?.int64Value
+            lastReinforcedAt: record.lastReinforcedAt?.int64Value,
+            uid: meta?.uid.isEmpty == false ? meta?.uid : nil,
+            syncedRev: meta?.syncedRev,
+            dirty: meta?.dirty,
+            localOnly: meta?.localOnly,
+            deleted: false,
+            deletedConfirmedAtMs: nil
+        )
+    }
+
+    static func fromTombstone(_ tombstone: IOSMemoryTombstone) -> PersistedMemoryRecord {
+        PersistedMemoryRecord(
+            id: tombstone.id,
+            content: "",
+            scope: tombstone.scope,
+            kind: tombstone.kind,
+            assistantId: tombstone.assistantId,
+            sourceConversationId: nil,
+            sourceMessageIds: [],
+            supersedesIds: [],
+            expiresAt: nil,
+            confidence: 1,
+            pinned: false,
+            archived: false,
+            createdAt: tombstone.updatedAt,
+            updatedAt: tombstone.updatedAt,
+            lastUsedAt: nil,
+            topicTitle: nil,
+            memberIds: [],
+            lastReinforcedAt: nil,
+            uid: tombstone.uid,
+            syncedRev: tombstone.syncedRev,
+            dirty: tombstone.dirty,
+            localOnly: tombstone.localOnly,
+            deleted: true,
+            deletedConfirmedAtMs: tombstone.deletedConfirmedAtMs
         )
     }
 
