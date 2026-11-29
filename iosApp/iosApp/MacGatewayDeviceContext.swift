@@ -39,6 +39,9 @@ extension MacGatewayStore {
         guard connection != nil else { return }
         await flushPendingDeviceContextDeleteIfNeeded()
         await syncDeviceContextIfNeeded(trigger: .foreground)
+        if endpointRole == .cloud {
+            await syncCloudMemoryIfNeeded(trigger: .foreground, observedRev: nil)
+        }
     }
 
     func syncDeviceContextOnRefresh() async {

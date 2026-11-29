@@ -73,6 +73,7 @@ fun Application.configureCloudGateway(
     feishuChannel: FeishuChannel? = null,
     agentApi: AgentCentricApi? = null,
     soulStore: app.amber.cloud.soul.CloudSoulStore? = agentApi?.kernel?.soulStore,
+    memoryStore: app.amber.cloud.runtime.CloudMemoryStore? = agentApi?.kernel?.memoryStore,
     ruleStore: ProceduralRuleStore? = agentApi?.kernel?.proceduralRuleStore,
     proactiveKernel: app.amber.cloud.runtime.CloudAgentKernel? = agentApi?.kernel,
     gatewayPort: Int = 47821,
@@ -89,6 +90,7 @@ fun Application.configureCloudGateway(
     }
     if (agentApi != null) configureAgentCentricRoutes(state, agentApi)
     if (soulStore != null) configureSoulRoutes(state, soulStore, agentApi)
+    if (memoryStore != null) configureMemorySyncRoutes(state, memoryStore)
     if (ruleStore != null) configureProceduralRuleRoutes(state, ruleStore)
     if (proactiveKernel != null) configureProactiveRoutes(state, proactiveKernel)
     configureDeviceToolRoutes(state, state.deviceToolMailbox)

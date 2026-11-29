@@ -211,7 +211,11 @@ class CloudAgentKernel(
     val publicHttp = app.amber.cloud.tasks.PublicHttp()
     val taskToolchain = app.amber.cloud.tasks.TaskToolchain(publicHttp,taskProcesses,taskWorkspace)
     val search = app.amber.cloud.tasks.CloudSearch(publicHttp, vault, searchSources, searchMode, workspace = taskWorkspace)
-    val gatewayState = CloudGatewayState(dataDir, soulRevisionProvider = { soulStore.currentRevision() })
+    val gatewayState = CloudGatewayState(
+        dataDir,
+        soulRevisionProvider = { soulStore.currentRevision() },
+        memoryRevProvider = { memoryStore.currentMemoryRev() },
+    )
     val deviceToolExecutor = DeviceToolInvokeExecutor(gatewayState = gatewayState, memoryStore = memoryStore, clockMs = clockMs)
     private val approvalHelper = ToolApprovalHelper(vault, gatewayState, conversationStorage)
     val orchestrationStore = CloudOrchestrationStore(dataDir)

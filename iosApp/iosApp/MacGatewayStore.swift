@@ -872,6 +872,10 @@ final class MacGatewayStore {
                     forcePull: forceSoulPull,
                     soulStore: boundSoulStore ?? .shared
                 )
+                await syncCloudMemoryIfNeeded(
+                    trigger: .statusHint,
+                    observedRev: latest.memoryRev
+                )
                 await refreshCloudAgents()
                 await refreshCloudConfig()
                 await boundRuleStore.syncFromGateway(syncClient: client)

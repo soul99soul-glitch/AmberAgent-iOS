@@ -51,6 +51,7 @@ struct DesktopCloudStatus: Decodable, Equatable, Sendable {
     var device: Device
     var serverTime: Date?
     var soulRevision: Int64?
+    var memoryRev: Int64?
 }
 
 enum DesktopCloudError: LocalizedError, Equatable {
@@ -242,6 +243,17 @@ actor DesktopCloudClient {
     func putSoul(_ request: AmberControl.SoulPutRequest) async throws -> AmberControl.SoulState {
         let encoded = try JSONEncoder().encode(request)
         return try decode(await send("PUT", "/v2/soul", rawBody: encoded))
+    }
+
+    func fetchMemoryChanges(since: Int64, limit: Int = MemorySyncContract.maxChangesLimit) async throws -> MemoryChangesResponse {
+        let clampedLimit = min(max(1, limit), MemorySyncContract.maxChangesLimit)
+        let safeSince = max(0, since)
+        return try decode(await send("GET", "/v2/memory/changes?since=\(safeSince)&limit=\(clampedLimit)"))
+    }
+
+    func pushMemoryBatch(_ request: MemoryBatchRequest) async throws -> MemoryBatchResponse {
+        let encoded = try JSONEncoder().encode(request)
+        return try decode(await send("POST", "/v2/memory/batch", rawBody: encoded))
     }
 
     func unpair() async throws {

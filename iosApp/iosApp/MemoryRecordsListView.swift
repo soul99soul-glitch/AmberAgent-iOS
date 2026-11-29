@@ -63,6 +63,7 @@ struct MemoryRecordsListView: View {
                                         ? IOSMemoryLibrary.liveMemberCount(of: record, in: persistence.records)
                                         : 0,
                                     conversationTitles: conversationTitles,
+                                    isLocalOnly: persistence.isLocalOnly(id: record.id),
                                     onEdit: {
                                         router.navigate(to: .memoryEdit(
                                             recordId: Int(record.id),
@@ -357,6 +358,7 @@ struct MemoryRecordRow: View {
     /// Live topic members (archived ones excluded); ignored for non-topic rows.
     let memberCount: Int
     var conversationTitles: [String: String] = [:]
+    var isLocalOnly: Bool = false
     let onEdit: () -> Void
     var onArchive: (() -> Void)? = nil
     let onDelete: () -> Void
@@ -393,6 +395,9 @@ struct MemoryRecordRow: View {
                 }
                 if record.pinned {
                     MemoryTag(text: "置顶", tint: AmberTheme.accentAmber)
+                }
+                if isLocalOnly {
+                    MemoryTag(text: "仅本机")
                 }
                 if record.archived {
                     MemoryTag(text: "已归档")

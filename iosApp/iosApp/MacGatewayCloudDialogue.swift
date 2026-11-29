@@ -427,6 +427,7 @@ struct MacGatewayCloudDialogueEventsPage: Codable, Equatable, Sendable {
     var items: [MacGatewayCloudDialogueEvent]
     var nextCursor: Int64
     var soulRevision: Int64?
+    var memoryRev: Int64? = nil
     var conversationId: String? = nil
     var epoch: Int64? = nil
     var observedSeq: Int64? = nil
@@ -435,6 +436,7 @@ struct MacGatewayCloudDialogueEventsPage: Codable, Equatable, Sendable {
         items: [MacGatewayCloudDialogueEvent],
         nextCursor: Int64,
         soulRevision: Int64? = nil,
+        memoryRev: Int64? = nil,
         conversationId: String? = nil,
         epoch: Int64? = nil,
         observedSeq: Int64? = nil
@@ -442,6 +444,7 @@ struct MacGatewayCloudDialogueEventsPage: Codable, Equatable, Sendable {
         self.items = items
         self.nextCursor = nextCursor
         self.soulRevision = soulRevision
+        self.memoryRev = memoryRev
         self.conversationId = conversationId
         self.epoch = epoch
         self.observedSeq = observedSeq
@@ -2721,6 +2724,10 @@ extension MacGatewayStore {
                     observedRevision: rev,
                     soulStore: soulStore
                 )
+                guard !Task.isCancelled, self.client === client else { return .failure(CancellationError()) }
+            }
+            if endpointRole == .cloud, let memRev = page.memoryRev, memRev > cloudMemoryCursor() {
+                await syncCloudMemoryIfNeeded(trigger: .dialogueHint, observedRev: memRev)
                 guard !Task.isCancelled, self.client === client else { return .failure(CancellationError()) }
             }
             if !page.items.isEmpty {

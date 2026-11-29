@@ -34,7 +34,7 @@ data class AgentActivity(val agentId: String, val activities: List<ActivityStatu
 @Serializable
 data class TimelineEntry(val id: String, val role: String, val agentId: String = MAIN_AGENT_ID, val text: String)
 @Serializable
-data class TimelinePage(val items: List<TimelineEntry>, val nextCursor: String? = null, val soulRevision: Long = 0L)
+data class TimelinePage(val items: List<TimelineEntry>, val nextCursor: String? = null, val soulRevision: Long = 0L, val memoryRev: Long = 0L)
 @Serializable
 data class PublicWorkDetail(
     val workItem: PublicWorkItem,
@@ -115,6 +115,7 @@ class AgentCentricApi(val kernel: CloudAgentKernel) {
             items = items,
             nextCursor = if (start > 0) messages[start].id.toString() else null,
             soulRevision = kernel.soulStore.currentRevision(),
+            memoryRev = kernel.memoryStore.currentMemoryRev(),
         )
     }
 }

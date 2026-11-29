@@ -42,6 +42,13 @@ struct DesktopMemoryRecord: Codable, Equatable, Identifiable, Sendable {
     var topicTitle: String?
     var memberIds: [Int] = []
     var lastReinforcedAt: Int64?
+    // C-MEM-V1 sync fields (all optional on decode for lossless legacy migration).
+    var uid: String = ""
+    var syncedRev: Int64 = 0
+    var dirty: Bool = false
+    var localOnly: Bool = false
+    var deleted: Bool = false
+    var deletedConfirmedAtMs: Int64?
 
     init(content: String, scope: DesktopMemoryScope = .longTerm, kind: DesktopMemoryKind = .note) {
         self.content = content
@@ -52,7 +59,8 @@ struct DesktopMemoryRecord: Codable, Equatable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, content, scope, kind, assistantId, sourceConversationId, sourceMessageIds, supersedesIds,
-             expiresAt, confidence, pinned, archived, createdAt, updatedAt, lastUsedAt, topicTitle, memberIds, lastReinforcedAt
+             expiresAt, confidence, pinned, archived, createdAt, updatedAt, lastUsedAt, topicTitle, memberIds, lastReinforcedAt,
+             uid, syncedRev, dirty, localOnly, deleted, deletedConfirmedAtMs
     }
 
     init(from decoder: Decoder) throws {
@@ -75,6 +83,12 @@ struct DesktopMemoryRecord: Codable, Equatable, Identifiable, Sendable {
         topicTitle = try c.decodeIfPresent(String.self, forKey: .topicTitle)
         memberIds = try c.decodeIfPresent([Int].self, forKey: .memberIds) ?? []
         lastReinforcedAt = try c.decodeIfPresent(Int64.self, forKey: .lastReinforcedAt)
+        uid = try c.decodeIfPresent(String.self, forKey: .uid) ?? ""
+        syncedRev = try c.decodeIfPresent(Int64.self, forKey: .syncedRev) ?? 0
+        dirty = try c.decodeIfPresent(Bool.self, forKey: .dirty) ?? false
+        localOnly = try c.decodeIfPresent(Bool.self, forKey: .localOnly) ?? false
+        deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted) ?? false
+        deletedConfirmedAtMs = try c.decodeIfPresent(Int64.self, forKey: .deletedConfirmedAtMs)
     }
 }
 

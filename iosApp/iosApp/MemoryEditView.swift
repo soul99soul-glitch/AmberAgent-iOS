@@ -10,6 +10,7 @@ struct MemoryEditView: View {
     @State private var text: String
     @State private var scope: MemoryEditScope
     @State private var pinned: Bool
+    @State private var localOnly: Bool = false
     @State private var persistence = IOSMemoryPersistence.shared
     @State private var existingRecord: MemoryRecord?
     @State private var showDeleteInfo = false
@@ -266,6 +267,36 @@ struct MemoryEditView: View {
                 .accessibilityLabel("置顶")
                 .accessibilityValue(pinned ? "已置顶" : "未置顶")
                 .accessibilityAddTraits(.isButton)
+
+                MemoryEditDivider()
+
+                Button {
+                    localOnly.toggle()
+                } label: {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("仅本机")
+                                .font(.body)
+                                .foregroundStyle(AmberTheme.foreground)
+                            Text("开启后此记忆仅保存在本机，不会同步到云端。")
+                                .font(.caption)
+                                .foregroundStyle(AmberTheme.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        MemoryEditSwitch(isOn: localOnly)
+                    }
+                    .frame(minHeight: 58)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isTopicRecord)
+                .accessibilityLabel("仅本机")
+                .accessibilityValue(localOnly ? "仅本机" : "允许云端同步")
+                .accessibilityAddTraits(.isButton)
             }
         }
     }
@@ -409,6 +440,7 @@ struct MemoryEditView: View {
         text = record.content
         scope = MemoryEditScope(scope: record.scope)
         pinned = record.pinned
+        localOnly = persistence.isLocalOnly(id: record.id)
     }
 
     private func saveMemory() {
@@ -464,6 +496,9 @@ struct MemoryEditView: View {
                 saveError = persistence.lastErrorMessage ?? "保存失败：无法写入记忆。"
                 return
             }
+            if persistence.isLocalOnly(id: saved.id) != localOnly {
+                _ = persistence.setLocalOnly(localOnly, for: saved.id)
+            }
             IOSMemoryWriteAuditStore.shared.record(
                 action: "edit",
                 status: "user_saved",
@@ -490,6 +525,9 @@ struct MemoryEditView: View {
             guard persistence.persist(previousRecords: previousRecords) else {
                 saveError = persistence.lastErrorMessage ?? "保存失败：无法写入记忆。"
                 return
+            }
+            if localOnly {
+                _ = persistence.setLocalOnly(true, for: record.id)
             }
             IOSMemoryWriteAuditStore.shared.record(
                 action: "create",
