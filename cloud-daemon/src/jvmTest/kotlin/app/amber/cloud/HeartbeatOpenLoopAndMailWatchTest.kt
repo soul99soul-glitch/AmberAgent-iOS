@@ -15,15 +15,22 @@ import app.amber.cloud.gateway.DeviceCallResultRequest
 import app.amber.cloud.gateway.PushMessagePayload
 import app.amber.cloud.gateway.PushSender
 import app.amber.cloud.gateway.configureCloudGateway
+import app.amber.cloud.orchestration.CloudOrchestrationStore
+import app.amber.cloud.orchestration.DialogueInput
+import app.amber.core.model.Conversation
+import app.amber.core.model.DEFAULT_ASSISTANT_ID
 import app.amber.cloud.orchestration.DEFAULT_CLOUD_ORIGIN_LEDGER_ID
 import app.amber.cloud.orchestration.DIALOGUE_FEATURE_REPLY_REF_V1
 import app.amber.cloud.orchestration.DialogueEvent
 import app.amber.cloud.orchestration.DialogueEventKinds
 import app.amber.cloud.orchestration.DialoguePage
 import app.amber.cloud.orchestration.DialogueReplyRefInput
+import app.amber.cloud.orchestration.MailDeltaCandidateItem
 import app.amber.cloud.orchestration.MailWatchFilter
 import app.amber.cloud.orchestration.OpenLoopRecord
 import app.amber.cloud.orchestration.OpenLoopStore
+import app.amber.cloud.orchestration.RouterBrain
+import app.amber.cloud.orchestration.RouterDecision
 import app.amber.cloud.proactive.CloudProactiveL2Judge
 import app.amber.cloud.proactive.CloudTokenBudgetExecutor
 import app.amber.cloud.proactive.HeartbeatConfig
@@ -38,9 +45,11 @@ import app.amber.cloud.runtime.CloudAgentKernel
 import app.amber.cloud.runtime.CloudModelClient
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.get
+import io.ktor.client.request.delete
 import io.ktor.client.request.header
 import io.ktor.client.request.patch
 import io.ktor.client.request.post
+import io.ktor.client.request.put
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
@@ -85,6 +94,7 @@ class HeartbeatOpenLoopAndMailWatchTest {
         LocalDateTime.of(year, month, day, hour, minute).atZone(shanghai).toInstant().toEpochMilli()
 
     private class BoundedStubModelClient(
+        override var mailDestination: String = "openai https://mail-model.invalid/v1",
         private val onCall: suspend (messages: List<UIMessage>, maxOutputTokens: Int) -> UIMessage,
     ) : CloudModelClient {
         val recordedMaxTokens = CopyOnWriteArrayList<Int>()
@@ -125,6 +135,66 @@ class HeartbeatOpenLoopAndMailWatchTest {
         kernel.agentRegistry.close()
         kernel.orchestrationStore.close()
         kernel.supertagStore.close()
+    }
+
+    @Test
+    fun `watch provisioning binds real user anchor device baseline and original audience`() = runBlocking {
+        val dir = Files.createTempDirectory("watch-provisioning").toFile()
+        val kernel = CloudAgentKernel(dataDir = dir, modelClient = BoundedStubModelClient { _, _ -> UIMessage.assistant("{}") },
+            masterSecretOverride = "test-watch-provisioning")
+        try {
+            val state = kernel.gatewayState
+            fun pair(platform: String) = state.pairDevice(state.issuePairingTicket(), platform, platform) as CloudGatewayState.PairResult.Success
+            val owner = pair("ios")
+            val other = pair("ios")
+            val mac = pair("macos")
+            val capabilities = DeviceCapabilitiesRequest(protocol = "device-tool/1", platform = "macos",
+                tools = listOf("local_mail_delta"), consent = mapOf("mailWatch" to true), accountBinding = "sample@example.test", mailModelDestination = kernel.modelClient.mailDestination)
+            kernel.orchestrationStore.dialogue.append(DialogueEvent(id = "watch-anchor", kind = DialogueEventKinds.USER_MESSAGE,
+                role = "user", topicId = "watch-topic", conversationId = "watch-chat", text = "等确认邮件"))
+            testApplication {
+                application { configureCloudGateway(state, agentApi = AgentCentricApi(kernel)) }
+                suspend fun create(anchor: String = "watch-anchor", suppliedCursor: Boolean = false) =
+                    client.post("/v2/proactive/mail-watches") {
+                        bearerAuth(owner.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(buildJsonObject {
+                            put("conversationId", "watch-chat")
+                            put("anchorEventId", anchor)
+                            put("anchorPreview", "untrusted preview")
+                            put("pairedDeviceId", mac.deviceId)
+                            put("accountBinding", "sample@example.test")
+                            put("filter", buildJsonObject { put("subject", "release") })
+                            if (suppliedCursor) put("initialHistoryId", "123")
+                        }.toString())
+                    }
+                assertEquals(403, create().status.value)
+                state.deviceToolMailbox.updateCapabilities(state.findDeviceById(mac.deviceId)!!, capabilities).getOrThrow()
+                assertEquals(404, create("missing").status.value)
+                assertEquals(400, create(suppliedCursor = true).status.value)
+                assertEquals(201, create().status.value)
+                val watch = kernel.orchestrationStore.openLoops.listMailWatches().single()
+                assertNull(watch.stableHistoryId)
+                assertEquals("等确认邮件", kernel.orchestrationStore.openLoops.getLoop(requireNotNull(watch.loopId))?.anchorPreview)
+                val summary = json.parseToJsonElement(client.get("/v2/proactive/summary") { bearerAuth(other.token) }.bodyAsText())
+                assertTrue(summary.jsonObject.getValue("mailWatches").jsonArray.isEmpty())
+                assertEquals(404, client.delete("/v2/proactive/mail-watches/${watch.id}") { bearerAuth(other.token) }.status.value)
+                assertEquals(200, client.delete("/v2/proactive/mail-watches/${watch.id}") { bearerAuth(owner.token) }.status.value)
+                assertEquals(201, create().status.value)
+                val armed = kernel.orchestrationStore.openLoops.listMailWatches(includeInactive = false).single()
+                for (binding in listOf("other@example.test", "sample@example.test")) {
+                    assertEquals(200, client.put("/v2/devices/self/capabilities") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(json.encodeToString(DeviceCapabilitiesRequest.serializer(), capabilities.copy(accountBinding = binding)))
+                    }.status.value)
+                }
+                assertEquals("revoked", kernel.orchestrationStore.openLoops.getMailWatch(armed.id)?.status)
+            }
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
     }
 
     @Test
@@ -169,6 +239,9 @@ class HeartbeatOpenLoopAndMailWatchTest {
                 val badPayloads = listOf(
                     """{"heartbeatIntervalMinutes":"30"}""",
                     """{"heartbeatIntervalMinutes":30.5}""",
+                    """{"heartbeatIntervalMinutes":30,"heartbeat_interval_minutes":"bad"}""",
+                    """{"heartbeatIntervalMinutes":30,"quietHoursEnabled":null}""",
+                    """{"heartbeatIntervalMinutes":30,"quietHoursStart":"23:00:30"}""",
                     """{"heartbeatIntervalMinutes":14}""",
                     """{"heartbeatIntervalMinutes":1441}""",
                     """{"heartbeatIntervalMinutes":null}""",
@@ -328,6 +401,85 @@ class HeartbeatOpenLoopAndMailWatchTest {
     }
 
     @Test
+    fun `completed native turn shares one extraction and preserves commitments when optional budget is exhausted`() = runBlocking {
+        val now = epochMsAt(2026, 11, 29, 10, 0)
+        suspend fun exercise(tokenBudget: Int, failProvider: Boolean = false, commitmentsEnabled: Boolean = true) {
+            val dir = Files.createTempDirectory("native-combined-extraction").toFile()
+            val tagCalls = AtomicInteger()
+            val model = BoundedStubModelClient { messages, _ ->
+                val prompt = messages.first().toText()
+                if (prompt.contains("对话标签提取器")) {
+                    tagCalls.incrementAndGet()
+                    UIMessage.assistant("""{"tags":[]}""")
+                } else {
+                    if (failProvider) error("provider rejected the dispatched request")
+                    UIMessage.assistant(
+                        """{
+                            "commitments":[{"text":"提交差旅报销单","due_at":"2026-11-30T10:00:00+08:00","confidence":0.98,"explicit_reminder":true}],
+                            "openLoop":{"question_summary":"北站检修日期","answer_summary":"公告未确认","completeness":3,"stakes":2,"search_query":"北站检修公告"}
+                        }""".trimIndent()
+                    ).copy(usage = TokenUsage(promptTokens = 100, completionTokens = 20, totalTokens = 120))
+                }
+            }
+            val kernel = CloudAgentKernel(dir, model, masterSecretOverride = "test-shared-extraction", timezone = shanghai, clockMs = { now })
+            try {
+                kernel.proactiveEngine.restraintGate.updateConfig(
+                    commitmentExtractionEnabled = commitmentsEnabled, heartbeatIntervalMinutes = 30, heartbeatMaxTokensPerDay = tokenBudget,
+                    quietHoursEnabled = false, nowEpochMs = now,
+                )
+                kernel.router.brain = RouterBrain { RouterDecision(reply = "报销事项已收到。暂时未查到北站的检修公告。") }
+                val state = kernel.gatewayState
+                val pair = state.pairDevice(state.issuePairingTicket(), "ios", "phone") as CloudGatewayState.PairResult.Success
+                val owner = assertNotNull(state.findDeviceById(pair.deviceId))
+                val question = if (commitmentsEnabled) "明天提醒我提交差旅报销单。另外，北站检修日期公布了吗？" else "北站检修日期公布了吗？"
+                if (!commitmentsEnabled) {
+                    kernel.proactiveWakeupStore.createExtractedCommitment(
+                        "已有事项", now + 3_600_000, true, PRIMARY_CONVERSATION_ID.toString(), now,
+                    )
+                }
+                val receipt = kernel.nativeDialogue.submit(owner, "two-topics", question, conversationId = "station-followup")
+                withTimeout(5_000) {
+                    while (!kernel.orchestrationStore.dialogue.isConsumed(receipt.eventId)) delay(10)
+                    kernel.router.awaitIdle()
+                    kernel.commitmentExtractor.awaitIdle()
+                    kernel.conversationTagger.awaitIdle()
+                }
+
+                val expectsCombined = tokenBudget > 1
+                val bounded = model.recordedMaxTokens.size
+                assertEquals(if (expectsCombined) 1 else 0, bounded)
+                assertEquals(if (expectsCombined) 0 else 1, model.callCount.get() - bounded - tagCalls.get())
+                assertEquals(1, kernel.commitmentExtractor.dailyCallsUsed(now))
+                val titles = kernel.proactiveWakeupStore.listPending().map { it.title }
+                val expectedTitles = when {
+                    !commitmentsEnabled -> listOf("已有事项")
+                    failProvider -> emptyList()
+                    else -> listOf("提交差旅报销单")
+                }
+                assertEquals(expectedTitles, titles)
+                val loops = kernel.orchestrationStore.openLoops.listLoops(conversationId = "station-followup")
+                if (expectsCombined && !failProvider) {
+                    assertEquals(receipt.eventId, loops.single().anchorEventId)
+                    assertEquals("北站检修日期", loops.single().details.questionSummary)
+                    assertEquals(120, kernel.proactiveEngine.restraintGate.statusSnapshot(now).heartbeatTokensUsedToday)
+                } else {
+                    assertTrue(loops.isEmpty())
+                }
+            } finally {
+                kernel.nativeDialogue.closeAndJoin()
+                kernel.commitmentExtractor.closeAndJoin()
+                kernel.conversationTagger.closeAndJoin()
+                closeKernel(kernel)
+                dir.deleteRecursively()
+            }
+        }
+        exercise(tokenBudget = 60_000)
+        exercise(tokenBudget = 1)
+        exercise(tokenBudget = 60_000, failProvider = true)
+        exercise(tokenBudget = 60_000, commitmentsEnabled = false)
+    }
+
+    @Test
     fun `open loop policy table public dig fingerprint dedup 72h reactivation and replyTo feature negotiation`() = runBlocking {
         val dir = Files.createTempDirectory("heartbeat-openloop-policy").toFile()
         val now = AtomicLong(epochMsAt(2026, 11, 29, 9, 0))
@@ -356,12 +508,14 @@ class HeartbeatOpenLoopAndMailWatchTest {
             dataDir = dir,
             modelClient = model,
             masterSecretOverride = "hb-openloop-secret",
+            publicL2ModelClient = model,
             proactiveEngine = engine,
             timezone = shanghai,
             clockMs = now::get,
         )
         try {
             val ios = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "ios", "iPhone") as CloudGatewayState.PairResult.Success
+            kernel.conversationStorage.saveConversation(Conversation(PRIMARY_CONVERSATION_ID, DEFAULT_ASSISTANT_ID, messageNodes = emptyList()))
             val convId = "conv-public-a"
             val anchorEvent = DialogueEvent(
                 id = "evt-q1",
@@ -511,6 +665,13 @@ class HeartbeatOpenLoopAndMailWatchTest {
             val published = assertIs<HeartbeatTickOutcome.Published>(tick3)
             assertEquals(loop2.id, published.loopId)
             assertFalse(published.isPrivate)
+            val projectedId = kotlin.uuid.Uuid.parse(
+                java.util.UUID.nameUUIDFromBytes("logical-conversation:$convId".toByteArray()).toString()
+            )
+            assertTrue(kernel.conversationStorage.loadConversation(projectedId)!!.messageNodes.any {
+                it.currentMessage.toText().contains("v2.1 已于今天上午正式发布")
+            })
+            assertTrue(kernel.conversationStorage.loadConversation(PRIMARY_CONVERSATION_ID)!!.messageNodes.isEmpty())
 
             // 3. HTTP feature negotiation: reply-ref-v1 echoes header and returns replyTo; legacy & non-feature omit replyTo
             testApplication {
@@ -605,11 +766,13 @@ class HeartbeatOpenLoopAndMailWatchTest {
             dataDir = dir,
             modelClient = model,
             masterSecretOverride = "hb-race-secret",
+            publicL2ModelClient = model,
             proactiveEngine = engine,
             timezone = shanghai,
             clockMs = now::get,
         )
         try {
+            kernel.conversationStorage.saveConversation(Conversation(PRIMARY_CONVERSATION_ID, DEFAULT_ASSISTANT_ID, messageNodes = emptyList()))
             val convA = "conv-race-a"
             kernel.orchestrationStore.dialogue.append(
                 DialogueEvent(id = "q-a1", kind = DialogueEventKinds.USER_MESSAGE, role = "user", text = "查一下 A 项目状态", topicId = "t1", conversationId = convA)
@@ -642,8 +805,13 @@ class HeartbeatOpenLoopAndMailWatchTest {
             }
             val job1 = async(Dispatchers.Default) { kernel.runHeartbeatDigTick(now.get()) }
             withTimeout(2_000) { fetchStarted1.await() }
-            kernel.orchestrationStore.dialogue.append(
-                DialogueEvent(id = "u-resolve", kind = DialogueEventKinds.USER_MESSAGE, role = "user", text = "我看到了，已经解决了，不用再查", topicId = "t2", conversationId = convA)
+            val admittedResolution = DialogueInput(
+                id = "u-resolve", deviceId = "owner", requestId = "resolve", kind = "message",
+                text = "我看到了，已经解决了，不用再查", topicId = "t2", conversationId = convA,
+            )
+            kernel.orchestrationStore.dialogue.accept(admittedResolution, "resolve")
+            kernel.orchestrationStore.dialogue.accept(
+                admittedResolution.copy(id = "u-later", requestId = "new-topic", text = "明天的天气？"), "new-topic",
             )
             releaseFetch1.complete(Unit)
             val outcome1 = job1.await()
@@ -681,16 +849,21 @@ class HeartbeatOpenLoopAndMailWatchTest {
             }
             val job2 = async(Dispatchers.Default) { kernel.runHeartbeatDigTick(now.get()) }
             withTimeout(2_000) { fetchStarted2.await() }
-            kernel.orchestrationStore.dialogue.append(
-                DialogueEvent(id = "u-topic-b", kind = DialogueEventKinds.USER_MESSAGE, role = "user", text = "晚饭吃什么好？", topicId = "t3", conversationId = convA)
+            val admittedB = DialogueInput(
+                id = "u-topic-b", deviceId = "owner", requestId = "dinner", kind = "message",
+                text = "晚饭吃什么好？", topicId = "t3", conversationId = convA,
             )
+            kernel.orchestrationStore.dialogue.accept(admittedB, "dinner")
             releaseFetch2.complete(Unit)
             val outcome2 = job2.await()
             assertIs<HeartbeatTickOutcome.DeferredForNewConversation>(outcome2)
             assertEquals(fetchBefore2 + 1, fetchCount.get())
             assertEquals(1, kernel.orchestrationStore.openLoops.listPendingEvidence(loopUnrelated.id, now.get()).size)
 
-            // Next eligible tick reuses preserved evidence with ZERO additional outbound fetches and publishes!
+            now.addAndGet(35 * 60_000L)
+            assertIs<HeartbeatTickOutcome.DeferredForNewConversation>(kernel.runHeartbeatDigTick(now.get()))
+            kernel.orchestrationStore.dialogue.routerResult(admittedB, listOf("晚餐可以选面条"))
+            // The next eligible tick after the unrelated turn finishes uses the preserved evidence.
             now.addAndGet(35 * 60_000L)
             val outcome3 = kernel.runHeartbeatDigTick(now.get())
             val published = assertIs<HeartbeatTickOutcome.Published>(outcome3)
@@ -713,8 +886,11 @@ class HeartbeatOpenLoopAndMailWatchTest {
             l2Calls.incrementAndGet()
             UIMessage.assistant("""{"has_substantial_delta":true,"title":"L2","summary":"L2","delivery_text":"L2","score":22}""")
         }
-        val mainModel = BoundedStubModelClient { _, _ ->
-            mainCalls.incrementAndGet()
+        var whileJudging: suspend () -> Unit = {}
+        val mainModel = BoundedStubModelClient { messages, _ ->
+            whileJudging()
+            assertFalse(messages.last().toText().contains("old-unconfirmed"))
+            if (mainCalls.incrementAndGet() == 1) error("temporary provider failure")
             UIMessage.assistant(
                 """{"has_substantial_delta":true,"title":"交付日期变更","summary":"项目方改到 12 月 5 日","delivery_text":"收到项目方新邮件：交付日期已从 12 月 1 日调整为 12 月 5 日。","score":18,"resolves_loop":true}"""
             ).copy(usage = TokenUsage(promptTokens = 140, completionTokens = 60, totalTokens = 200))
@@ -751,19 +927,11 @@ class HeartbeatOpenLoopAndMailWatchTest {
             // Pair Mac with mailWatch consent
             val macPair = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "macos", "Mac mini") as CloudGatewayState.PairResult.Success
             val macDevice = kernel.gatewayState.findDeviceById(macPair.deviceId)!!
-            assertTrue(
-                kernel.gatewayState.deviceToolMailbox.updateCapabilities(
-                    macDevice,
-                    DeviceCapabilitiesRequest(
-                        protocol = "device-tool/1",
-                        appVersion = "1.0",
-                        platform = "macos",
-                        tools = listOf("local_mail_search", "local_mail_read", "local_mail_delta"),
-                        consent = mapOf("mailRead" to true, "mailWatch" to true),
-                        accountBinding = "alice@gmail.com",
-                    ),
-                ).isSuccess
-            )
+            val grant = DeviceCapabilitiesRequest(protocol = "device-tool/1", appVersion = "1.0", platform = "macos",
+                tools = listOf("local_mail_search", "local_mail_read", "local_mail_delta"),
+                consent = mapOf("mailRead" to true, "mailWatch" to true), accountBinding = "alice@gmail.com",
+                mailModelDestination = mainModel.mailDestination)
+            kernel.gatewayState.deviceToolMailbox.updateCapabilities(macDevice, grant).getOrThrow()
 
             // Foreground device_tool_invoke MUST reject local_mail_delta
             val directAttempt = kernel.deviceToolExecutor.execute(
@@ -775,6 +943,7 @@ class HeartbeatOpenLoopAndMailWatchTest {
             )
             assertEquals("device_tool_forbidden", directAttempt["error"]?.jsonPrimitive?.content)
 
+            kernel.conversationStorage.saveConversation(Conversation(PRIMARY_CONVERSATION_ID, DEFAULT_ASSISTANT_ID, messageNodes = emptyList()))
             val convId = "conv-mail-private"
             kernel.orchestrationStore.dialogue.append(
                 DialogueEvent(id = "evt-mail-q", kind = DialogueEventKinds.USER_MESSAGE, role = "user", text = "帮我盯着项目方改交付日期的邮件", topicId = "tm1", conversationId = convId)
@@ -793,6 +962,15 @@ class HeartbeatOpenLoopAndMailWatchTest {
                 nowMs = now.get(),
             )
 
+            mainModel.mailDestination = "openai https://reconfirmed-mail-model.invalid/v1"
+            kernel.gatewayState.deviceToolMailbox.pollCalls(macDevice, 0)
+            val blocked = assertIs<HeartbeatTickOutcome.MailWatchWaiting>(kernel.runHeartbeatDigTick(now.get()))
+            assertEquals("mail_destination_unconfirmed", blocked.status)
+            assertEquals(0, mainCalls.get())
+            assertTrue(kernel.gatewayState.deviceToolMailbox.pollCalls(macDevice, 0).isEmpty())
+            kernel.gatewayState.deviceToolMailbox.updateCapabilities(macDevice, grant.copy(mailModelDestination = mainModel.mailDestination)).getOrThrow()
+            now.addAndGet(35 * 60_000L)
+
             // Page 1: returns nextPageToken="page-2" and no matching items -> MUST NOT advance stableHistoryId!
             val poller1 = async(Dispatchers.Default) {
                 val calls = kernel.gatewayState.deviceToolMailbox.pollCalls(macDevice, waitSeconds = 5)
@@ -808,7 +986,12 @@ class HeartbeatOpenLoopAndMailWatchTest {
                             put("watchRef", watch.id)
                             put("historyId", "1050")
                             put("nextPageToken", "page-2")
-                            put("items", buildJsonArray { })
+                            put("items", buildJsonArray {
+                                add(buildJsonObject {
+                                    put("mailRef", "only-label-changed")
+                                    put("changeType", "labelsAdded")
+                                })
+                            })
                             put("gapDetected", false)
                         },
                     ),
@@ -836,7 +1019,7 @@ class HeartbeatOpenLoopAndMailWatchTest {
                         status = "ok",
                         result = buildJsonObject {
                             put("watchRef", watch.id)
-                            put("historyId", "1050")
+                            put("historyId", "1090")
                             put("gapDetected", true)
                             put("gapFromMs", now.get() - 8 * 86_400_000L)
                             put("gapToMs", now.get() - 7 * 86_400_000L)
@@ -853,9 +1036,14 @@ class HeartbeatOpenLoopAndMailWatchTest {
                                             put("receivedAtMs", now.get() - 60_000L)
                                             put("excerpt", "交付日期已从 12 月 1 日改到 12 月 5 日")
                                             put("changeType", "messageAdded")
-                                            put("rediscoveredAfterGap", true)
+                                            put("rediscoveredAfterGap", false)
                                         }
                                     )
+                                    add(buildJsonObject {
+                                        put("mailRef", "old-unconfirmed")
+                                        put("changeType", "messageAdded")
+                                        put("rediscoveredAfterGap", true)
+                                    })
                                 },
                             )
                         },
@@ -865,15 +1053,34 @@ class HeartbeatOpenLoopAndMailWatchTest {
             delay(50)
             val tickPage2 = kernel.runHeartbeatDigTick(now.get())
             poller2.await()
-            val pubMail = assertIs<HeartbeatTickOutcome.Published>(tickPage2)
+            assertEquals("mail_judge_unavailable", assertIs<HeartbeatTickOutcome.NoDeltaSilent>(tickPage2).reason)
+            val completedAt = now.get()
+            CloudOrchestrationStore(kernel.orchestrationStore.dataDir).use { reopened ->
+                val saved = assertNotNull(reopened.openLoops.getMailWatch(watch.id))
+                assertEquals("1090", saved.stableHistoryId)
+                assertEquals(listOf("msg-new-99"), saved.pendingCandidates.map { it.mailRef })
+            }
+            val digsUsed = engine.restraintGate.statusSnapshot(now.get()).heartbeatDigsToday
+            val approved = mainModel.mailDestination
+            mainModel.mailDestination = "openai https://changed-mail-model.invalid/v1"
+            now.addAndGet(35 * 60_000L)
+            kernel.gatewayState.deviceToolMailbox.pollCalls(macDevice, 0)
+            val waiting = assertIs<HeartbeatTickOutcome.MailWatchWaiting>(kernel.runHeartbeatDigTick(now.get()))
+            assertEquals("mail_destination_unconfirmed", waiting.status)
+            assertEquals(1, mainCalls.get(), "A changed endpoint may not see pending mail excerpts")
+            mainModel.mailDestination = approved
+            now.addAndGet(35 * 60_000L)
+            kernel.gatewayState.deviceToolMailbox.pollCalls(macDevice, waitSeconds = 0)
+            val pubMail = assertIs<HeartbeatTickOutcome.Published>(kernel.runHeartbeatDigTick(now.get()))
             assertTrue(pubMail.isPrivate)
-
+            assertEquals(digsUsed, engine.restraintGate.statusSnapshot(now.get()).heartbeatDigsToday)
             // Final page advanced stableHistoryId and recorded gapDetected
             val watchAfterPage2 = kernel.orchestrationStore.openLoops.getMailWatch(watch.id)!!
-            assertEquals("1050", watchAfterPage2.stableHistoryId)
+            assertEquals("1090", watchAfterPage2.stableHistoryId)
+            assertTrue(watchAfterPage2.pendingCandidates.isEmpty())
             assertNull(watchAfterPage2.pendingNextPageToken)
             assertTrue(watchAfterPage2.gapDetected)
-            assertEquals(now.get(), watchAfterPage2.lastFullCheckAtMs)
+            assertEquals(completedAt, watchAfterPage2.lastFullCheckAtMs)
 
             // Verify private event is in originating logical private conversation with replyTo and gap notice
             val storedEvent = kernel.orchestrationStore.dialogue.findEvent(pubMail.eventId)!!
@@ -884,11 +1091,43 @@ class HeartbeatOpenLoopAndMailWatchTest {
 
             // Verify ZERO private leakage across L2, IM, APNs, morning buffer, and memoryStore!
             assertEquals(0, l2Calls.get(), "Private mail must NEVER be sent to independent L2 model")
-            assertEquals(1, mainCalls.get(), "Private mail must go only to authorized main model")
+            assertEquals(2, mainCalls.get(), "One failed judge and its retry must go only to the authorized main model")
             assertEquals(0, connector.sent.size, "Private mail must NEVER leak to IM connectors")
             assertEquals(0, capturedPushes.size, "Private mail must NEVER leak to APNs lock-screen previews")
             assertTrue(kernel.proactiveEngine.restraintGate.peekBufferedPulseItems().isEmpty(), "Private mail must NEVER enter morning briefing buffer")
             assertTrue(kernel.memoryStore.listMemories(includeArchived = true).isEmpty(), "Private mail must NEVER enter memory_write")
+
+            // A consent change while the main model is running invalidates the result and its stored excerpts.
+            val (secondWatch, _) = kernel.orchestrationStore.openLoops.createMailWatch(
+                ownerId = macDevice.id, conversationId = convId, originLedgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                anchorEventId = "evt-mail-q", anchorPreview = "跟进下一次变化",
+                pairedDeviceId = macDevice.id, accountBinding = watch.accountBinding,
+                filter = watch.filter, initialHistoryId = "1090", nowMs = now.get(),
+            )
+            val store = kernel.orchestrationStore.openLoops
+            store.persistMailWatchPage(
+                watchId = secondWatch.id, expectedVersion = secondWatch.version,
+                candidates = listOf(MailDeltaCandidateItem(mailRef = "msg-after-revocation", excerpt = "合成片段", mailModelDestination = mainModel.mailDestination)),
+                configVersion = engine.restraintGate.currentHeartbeatConfigVersion(),
+                pageHighWaterHistoryId = "1091", nextPageToken = null, startHistoryIdForBatch = "1090", nowMs = now.get(),
+            )
+            whileJudging = {
+                kernel.gatewayState.deviceToolMailbox.updateCapabilities(
+                    macDevice, DeviceCapabilitiesRequest(
+                        protocol = "device-tool/1", appVersion = "1.0", platform = "macos",
+                        tools = listOf("local_mail_search", "local_mail_read"), consent = mapOf("mailRead" to true),
+                        accountBinding = watch.accountBinding,
+                        mailModelDestination = mainModel.mailDestination,
+                    ),
+                ).getOrThrow()
+            }
+            now.addAndGet(35 * 60_000L)
+            kernel.gatewayState.deviceToolMailbox.pollCalls(macDevice, waitSeconds = 0)
+            val late = assertIs<HeartbeatTickOutcome.AbortedBeforePublish>(kernel.runHeartbeatDigTick(now.get()))
+            assertEquals("config_or_auth_revoked", late.reason)
+            assertTrue(store.getMailWatch(secondWatch.id)!!.pendingCandidates.isEmpty())
+            assertEquals(1, engine.restraintGate.statusSnapshot(now.get()).heartbeatDeliveriesToday)
+            store.revokeMailWatch(secondWatch.id, nowMs = now.get())
 
             // Verify explicit mailWatch respects 20-item cap and refuses to evict existing loops
             for (i in 1..OpenLoopStore.MAX_ACTIVE_OR_OBSERVING_LOOPS) {

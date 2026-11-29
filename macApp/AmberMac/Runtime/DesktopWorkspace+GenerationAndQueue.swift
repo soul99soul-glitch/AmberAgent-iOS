@@ -162,9 +162,11 @@ extension DesktopWorkspace {
                         targetTitle: taskTitle,
                         text: submission.text,
                         attachments: submission.attachments,
+                        replyTo: pendingReplyDrafts[id],
                         status: .pending
                     )
                 )
+                pendingReplyDrafts[id] = nil
                 draft = ""
                 pendingAttachments = []
                 drafts[id] = nil
@@ -230,9 +232,11 @@ extension DesktopWorkspace {
                 kind: .supplement,
                 targetTitle: active.title,
                 text: text,
+                replyTo: pendingReplyDrafts[owner],
                 status: .pending
             )
         )
+        pendingReplyDrafts[owner] = nil
         draft = ""
         drafts[owner] = nil
         if let conversation = conversations.first(where: { $0.id == owner }) {
@@ -247,6 +251,13 @@ extension DesktopWorkspace {
         guard let item = instructionQueue.first(where: { $0.id == id }), item.status == .pending,
               summaries.contains(where: { $0.id == item.conversationID }) else { return }
         let existing = item.conversationID == selectedID ? draft : drafts[item.conversationID] ?? ""
+        if let reply = item.replyTo {
+            if let current = pendingReplyDrafts[item.conversationID], current.originRef != reply.originRef {
+                recordError("请先发送或取消当前草稿的引用。", owner: item.conversationID)
+                return
+            }
+            pendingReplyDrafts[item.conversationID] = reply
+        }
         let restored = [existing, item.text].filter { !$0.isEmpty }.joined(separator: "\n\n")
         if item.conversationID == selectedID { draft = restored }
         drafts[item.conversationID] = restored
@@ -280,15 +291,21 @@ extension DesktopWorkspace {
         persist(value)
     }
 
+    private func queuedMessage(_ item: DesktopQueuedInstruction) throws -> DesktopMessage {
+        var message = try provider.userMessage(id: item.id, text: item.text, attachments: item.attachments)
+        message.replyTo = item.replyTo
+        return message
+    }
+
     func drainQueuedInstructions(owner: UUID, token: UUID) -> [DesktopMessage] {
         guard let active = activeTasks[token], active.conversationID == owner,
               active.usesTools, !stoppingTaskIDs.contains(token) else { return [] }
         let pending = instructionQueue.filter {
             $0.conversationID == owner && $0.kind == .supplement && $0.runID == token && $0.status == .pending
-        }
+        }.prefix { $0.replyTo == nil }
         guard !pending.isEmpty else { return [] }
         do {
-            let messages = try pending.map { try provider.userMessage(id: $0.id, text: $0.text, attachments: $0.attachments) }
+            let messages = try pending.map(queuedMessage)
             let ids = Set(pending.map(\.id))
             for index in instructionQueue.indices where ids.contains(instructionQueue[index].id) {
                 instructionQueue[index].status = .delivering
@@ -311,9 +328,7 @@ extension DesktopWorkspace {
             if !pendingSupplements.isEmpty {
                 do {
                     let request = try requestConfiguration(conversationID: owner)
-                    let messages = try pendingSupplements.map {
-                        try provider.userMessage(id: $0.id, text: $0.text, attachments: $0.attachments)
-                    }
+                    let messages = try pendingSupplements.map(queuedMessage)
                     let ids = Set(pendingSupplements.map(\.id))
                     for queueIndex in instructionQueue.indices where ids.contains(instructionQueue[queueIndex].id) {
                         instructionQueue[queueIndex].status = .delivering
@@ -346,7 +361,7 @@ extension DesktopWorkspace {
         guard !pending.isEmpty else { return }
         do {
             let request = try requestConfiguration(conversationID: owner)
-            let messages = try pending.map { try provider.userMessage(id: $0.id, text: $0.text, attachments: $0.attachments) }
+            let messages = try pending.map(queuedMessage)
             let ids = Set(pending.map(\.id))
             for queueIndex in instructionQueue.indices where ids.contains(instructionQueue[queueIndex].id) {
                 instructionQueue[queueIndex].status = .delivering
@@ -379,7 +394,7 @@ extension DesktopWorkspace {
             guard let convIndex = conversations.firstIndex(where: { $0.id == owner }) else { break }
             do {
                 let request = try requestConfiguration(conversationID: owner)
-                let userMessage = try provider.userMessage(id: item.id, text: item.text, attachments: item.attachments)
+                let userMessage = try queuedMessage(item)
                 instructionQueue[queueIndex].status = .delivering
                 conversations[convIndex].messages.append(userMessage)
                 if conversations[convIndex].messages.count == 1 {

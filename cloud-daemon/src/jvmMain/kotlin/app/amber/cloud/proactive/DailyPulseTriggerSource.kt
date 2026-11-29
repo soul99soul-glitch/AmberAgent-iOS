@@ -74,7 +74,7 @@ class DailyPulseTriggerSource(
         zoneId: ZoneId,
         nowEpochMs: Long,
     ): List<FeishuCalendarEvent> {
-        val pairedIds = runCatching { pairedDevicesProvider().map { it.id }.toSet() }.getOrDefault(emptySet())
+        val pairedIds = runCatching { pairedDevicesProvider().filter { it.platform == "ios" }.map { it.id }.toSet() }.getOrDefault(emptySet())
         if (pairedIds.isEmpty()) return emptyList()
         val snapshots = deviceContextStore.listActiveSnapshots(
             nowEpochMs = nowEpochMs,

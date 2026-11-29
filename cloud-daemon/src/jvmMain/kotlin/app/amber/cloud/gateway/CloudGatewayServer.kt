@@ -93,7 +93,15 @@ fun Application.configureCloudGateway(
     if (memoryStore != null) configureMemorySyncRoutes(state, memoryStore)
     if (ruleStore != null) configureProceduralRuleRoutes(state, ruleStore)
     if (proactiveKernel != null) configureProactiveRoutes(state, proactiveKernel)
-    configureDeviceToolRoutes(state, state.deviceToolMailbox)
+    configureDeviceToolRoutes(state, state.deviceToolMailbox) { caps ->
+        if (proactiveKernel != null && caps.platform == "macos") {
+            proactiveKernel.orchestrationStore.openLoops.reconcileMailWatchAuthorization(
+                caps.deviceId, caps.accountBinding,
+                enabled = caps.consent["mailWatch"] == true && "local_mail_delta" in caps.tools,
+                nowMs = proactiveKernel.clockMs(),
+            )
+        }
+    }
 
     suspend fun ApplicationCall.respondJson(status: Int, payload: String) {
         respondText(

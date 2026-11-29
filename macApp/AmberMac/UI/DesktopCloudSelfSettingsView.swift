@@ -170,6 +170,22 @@ struct DesktopCloudSelfSettingsView: View {
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(DesktopTheme.inkSecondary)
 
+                    DisclosureGroup("每日心跳预算") {
+                        VStack(spacing: 6) {
+                            DesktopHeartbeatBudgetRow(title: "检查次数", value: r.heartbeatMaxDigsPerDay, range: 0...48) { amount in
+                                Task { await store.updateHeartbeat(maxDigsPerDay: amount) }
+                            }
+                            DesktopHeartbeatBudgetRow(title: "模型 Token", value: r.heartbeatMaxTokensPerDay, range: 0...500_000) { amount in
+                                Task { await store.updateHeartbeat(maxTokensPerDay: amount) }
+                            }
+                            DesktopHeartbeatBudgetRow(title: "补充条数", value: r.heartbeatMaxDeliveriesPerDay, range: 0...5) { amount in
+                                Task { await store.updateHeartbeat(maxDeliveriesPerDay: amount) }
+                            }
+                        }
+                        .padding(.top, 4)
+                        .disabled(store.isUpdatingHeartbeat)
+                    }
+
                     if let lastCheck = r.heartbeatLastCheckAtMs {
                         let formatted = Date(timeIntervalSince1970: Double(lastCheck) / 1_000.0)
                             .formatted(date: .abbreviated, time: .shortened)
@@ -204,6 +220,9 @@ struct DesktopCloudSelfSettingsView: View {
                                 Text(mailWatchStatusLabel(watch.lastCheckStatus))
                                     .font(.system(size: 11))
                                     .foregroundStyle(watch.gapDetected ? DesktopTheme.danger : DesktopTheme.inkSecondary)
+                                if let connection = store.connection {
+                                    DesktopCloudRevokeMailWatchButton(store: store, watch: watch, connection: connection)
+                                }
                             }
                             if let fullMs = watch.lastFullCheckAtMs {
                                 let t = Date(timeIntervalSince1970: Double(fullMs) / 1_000.0)
@@ -232,8 +251,10 @@ struct DesktopCloudSelfSettingsView: View {
 
     private func mailWatchStatusLabel(_ raw: String) -> String {
         switch raw {
+        case "baseline_pending": "等待本机建立起始检查点"
         case "waiting_device_offline": "等待 Mac 上线"
         case "consent_disabled": "本机未开启 mailWatch"
+        case "mail_destination_unconfirmed": "请在 Mac 确认新的主模型接收地址"
         case "history_gap": "存在未覆盖缺口"
         case "paginating": "分页续读中"
         case "matched_delivered": "已命中交付"
@@ -267,6 +288,18 @@ struct DesktopCloudSelfSettingsView: View {
                 ))
                 .font(.system(size: 12))
                 if store.deviceToolConsent.mailRead {
+                    if let destination = store.remoteConfig?.mailModelDestination {
+                        Text("摘录经当前配对云端发送给主模型 \(store.remoteConfig?.model.modelId ?? "") · \(destination)")
+                            .font(.caption).textSelection(.enabled)
+                        if store.deviceToolConsent.state.mailModelDestination != destination {
+                            Button("同意向此模型发送邮件摘录") {
+                                store.deviceToolConsent.confirmMailDestination(destination)
+                            }
+                        }
+                    } else {
+                        Text("请先配置云端主模型。确认接收地址后可使用 Gmail。").font(.caption)
+                    }
+                    Button("刷新主模型接收地址") { Task { await store.refreshRemoteConfig() } }
                     HStack(spacing: 8) {
                         TextField("绑定 Gmail 邮箱（如 me@gmail.com）", text: Binding(
                             get: { store.deviceToolConsent.gmailAccountBinding },
@@ -306,12 +339,12 @@ struct DesktopCloudSelfSettingsView: View {
                 }
                 Toggle("Apple 日历只读", isOn: Binding(
                     get: { store.deviceToolConsent.calendar },
-                    set: { store.deviceToolConsent.calendar = $0 }
+                    set: { setCalendarConsent(.calendar, enabled: $0) }
                 ))
                 .font(.system(size: 12))
                 Toggle("Apple 提醒事项只读", isOn: Binding(
                     get: { store.deviceToolConsent.reminders },
-                    set: { store.deviceToolConsent.reminders = $0 }
+                    set: { setCalendarConsent(.reminders, enabled: $0) }
                 ))
                 .font(.system(size: 12))
                 Toggle("本机历史会话只读搜索", isOn: Binding(
@@ -357,6 +390,22 @@ struct DesktopCloudSelfSettingsView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(DesktopTheme.danger)
                 }
+            }
+        }
+    }
+
+    private func setCalendarConsent(_ kind: DesktopCalendarKind, enabled: Bool) {
+        let key: ReferenceWritableKeyPath<DesktopDeviceToolConsentStore, Bool> = kind == .calendar ? \.calendar : \.reminders
+        guard enabled, let executor = store.deviceToolLoop?.executor else {
+            store.deviceToolConsent[keyPath: key] = false
+            return
+        }
+        Task { @MainActor in
+            do {
+                try await executor.requestCalendarAccess(kind)
+                store.deviceToolConsent[keyPath: key] = true
+            } catch {
+                store.notice = .init(text: error.localizedDescription, isError: true)
             }
         }
     }
@@ -1208,5 +1257,42 @@ struct DesktopCloudSingleScanPairingSheet: View {
             return "已过期，请刷新配对码"
         }
         return String(format: "%d:%02d，仅可使用一次", seconds / 60, seconds % 60)
+    }
+}
+
+struct DesktopHeartbeatBudgetRow: View {
+    let title: String
+    let value: Int
+    let range: ClosedRange<Int>
+    let apply: (Int) -> Void
+    @State private var draft = ""
+
+    nonisolated static func editedValue(_ draft: String, current: Int, range: ClosedRange<Int>) -> Int? {
+        guard let amount = Int(draft.trimmingCharacters(in: .whitespacesAndNewlines)),
+              range.contains(amount), amount != current else { return nil }
+        return amount
+    }
+
+    var body: some View {
+        let input = Self.editedValue(draft, current: value, range: range)
+        HStack(spacing: 8) {
+            Text(title)
+            Text("\(range.lowerBound)–\(range.upperBound)").foregroundStyle(.secondary)
+            Spacer()
+            TextField(String(value), text: $draft)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 86)
+                .accessibilityLabel(title)
+            Button("应用") {
+                if let input { apply(input) }
+            }
+            .disabled(input == nil)
+            .accessibilityLabel("应用" + title)
+        }
+        .font(.system(size: 12))
+        .controlSize(.small)
+        .onChange(of: value) { _, updated in
+            if Int(draft.trimmingCharacters(in: .whitespacesAndNewlines)) == updated { draft = "" }
+        }
     }
 }

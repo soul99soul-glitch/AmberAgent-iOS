@@ -294,10 +294,10 @@ final class IOSCloudMemorySyncCoordinator {
             bindPersistence(persistence, store: gatewayStore)
         }
 
-        _ = persistence.prepareLegacyRecordsForSync()
-        _ = persistence.purgeExpiredTombstones(nowMs: nowMs)
-
         do {
+            _ = try persistence.prepareLegacyRecordsForSync()
+            _ = try persistence.purgeExpiredTombstones(nowMs: nowMs)
+
             // Phase 1: Push dirty batches (<= 50 ops, <= 128 KiB).
             let pushedAny = try await pushAllDirty(
                 client: client,
@@ -307,7 +307,7 @@ final class IOSCloudMemorySyncCoordinator {
                 persistence: persistence,
                 nowMs: nowMs
             )
-            guard gatewayStore.client === client else { return }
+            try checkConnection(client, store: gatewayStore, gatewayId: gatewayId)
 
             // Phase 2: Steady-state shortcut on status/dialogue hint when cursor is already caught up.
             let currentCursor = memoryCursor(defaults: defaults, gatewayId: gatewayId)
@@ -352,21 +352,40 @@ final class IOSCloudMemorySyncCoordinator {
         persistence: IOSMemoryPersistence,
         nowMs: Int64
     ) async throws -> Bool {
-        let dirty = persistence.dirtySyncRecords()
-        guard !dirty.isEmpty else { return false }
-
+        var sentUpserts: Set<String> = []
+        var sentDeletes: Set<String> = []
         let origin = deviceId.isEmpty ? "ios" : deviceId
-        let batches = Self.chunkIntoBatches(dirty, originDeviceId: origin)
-        for batch in batches {
-            guard gatewayStore.client === client, gatewayStore.connection?.gatewayId == gatewayId else { return true }
+        while true {
+            try checkConnection(client, store: gatewayStore, gatewayId: gatewayId)
+            let pending = persistence.dirtySyncRecords().filter {
+                $0.isDelete ? !sentDeletes.contains($0.uid) : !sentUpserts.contains($0.uid)
+            }
+            // One oversized row can otherwise make the server reject the whole HTTP request.
+            if let oversized = pending.first(where: { ($0.record?.content.utf16.count ?? 0) > 8_000 }) {
+                let result = IOSCloudMemoryBatchOpResult(opId: oversized.uid, uid: oversized.uid, status: "rejected",
+                                                        rev: oversized.baseRev, reason: "content_too_long")
+                try persistence.applySyncBatchResults([result], sentByOpId: [oversized.uid: oversized], nowMs: nowMs)
+                sentUpserts.insert(oversized.uid)
+                continue
+            }
+            guard let batch = Self.nextBatch(pending, originDeviceId: origin) else { break }
+            try persistence.markUploadsAttempted(batch.sentByOpId)
+            sentUpserts.formUnion(batch.request.ops.filter { $0.op == "upsert" }.map(\.uid))
+            sentDeletes.formUnion(batch.request.ops.filter { $0.op == "delete" }.map(\.uid))
             let resp = try await client.pushCloudMemoryBatch(batch.request)
-            guard gatewayStore.client === client else { return true }
-            persistence.applySyncBatchResults(resp.results, sentByOpId: batch.sentByOpId, nowMs: nowMs)
+            try checkConnection(client, store: gatewayStore, gatewayId: gatewayId)
+            try persistence.applySyncBatchResults(resp.results, sentByOpId: batch.sentByOpId, nowMs: nowMs)
             for item in resp.results where item.status == "rejected" {
                 iosMemorySyncLogger.warning("iOS memory op rejected uid=\(item.uid, privacy: .public) reason=\(item.reason ?? "unknown", privacy: .public)")
             }
         }
-        return true
+        return !sentUpserts.isEmpty || !sentDeletes.isEmpty
+    }
+
+    private func checkConnection(_ client: MacGatewayClient, store: MacGatewayStore, gatewayId: String) throws {
+        guard store.client === client, store.connection?.gatewayId == gatewayId,
+              isMemorySyncEnabled(defaults: store.defaults, gatewayId: gatewayId), !Task.isCancelled
+        else { throw CancellationError() }
     }
 
     private func pullAllChanges(
@@ -379,10 +398,10 @@ final class IOSCloudMemorySyncCoordinator {
         nowMs: Int64
     ) async throws {
         var cursor = memoryCursor(defaults: defaults, gatewayId: gatewayId)
-        for _ in 0..<200 {
-            guard gatewayStore.client === client else { return }
+        while true {
+            try checkConnection(client, store: gatewayStore, gatewayId: gatewayId)
             let page = try await client.fetchCloudMemoryChanges(since: cursor, limit: 200)
-            guard gatewayStore.client === client else { return }
+            try checkConnection(client, store: gatewayStore, gatewayId: gatewayId)
 
             if page.resetRequired {
                 try await performFullReset(
@@ -397,12 +416,11 @@ final class IOSCloudMemorySyncCoordinator {
                 return
             }
 
-            persistence.applyRemoteSyncChanges(page.items, nowMs: nowMs)
+            try persistence.applyRemoteSyncChanges(page.items, nowMs: nowMs)
             let nextCursor = max(cursor, page.nextRev)
             setMemoryCursor(nextCursor, defaults: defaults, gatewayId: gatewayId)
-            if !page.hasMore || (page.items.isEmpty && nextCursor <= cursor) {
-                break
-            }
+            if !page.hasMore { break }
+            guard nextCursor > cursor else { throw URLError(.cannotParseResponse) }
             cursor = nextCursor
         }
     }
@@ -416,25 +434,26 @@ final class IOSCloudMemorySyncCoordinator {
         persistence: IOSMemoryPersistence,
         nowMs: Int64
     ) async throws {
-        setMemoryCursor(0, defaults: defaults, gatewayId: gatewayId)
+        // Keep the stale cursor durable until the entire snapshot and reconciliation are committed.
         var cursor: Int64 = 0
         var cloudUids: Set<String> = []
-        for _ in 0..<200 {
-            guard gatewayStore.client === client else { return }
+        while true {
+            try checkConnection(client, store: gatewayStore, gatewayId: gatewayId)
             let page = try await client.fetchCloudMemoryChanges(since: cursor, limit: 200)
-            guard gatewayStore.client === client else { return }
+            try checkConnection(client, store: gatewayStore, gatewayId: gatewayId)
             for item in page.items {
                 cloudUids.insert(item.uid)
             }
-            persistence.applyRemoteSyncChanges(page.items, nowMs: nowMs)
+            try persistence.applyRemoteSyncChanges(page.items, nowMs: nowMs)
             let nextCursor = max(cursor, page.nextRev)
-            setMemoryCursor(nextCursor, defaults: defaults, gatewayId: gatewayId)
-            if !page.hasMore || (page.items.isEmpty && nextCursor <= cursor) {
+            if !page.hasMore {
+                try persistence.markUnsyncedRecordsDirtyAfterReset(knownCloudUids: cloudUids)
+                setMemoryCursor(nextCursor, defaults: defaults, gatewayId: gatewayId)
                 break
             }
+            guard nextCursor > cursor else { throw URLError(.cannotParseResponse) }
             cursor = nextCursor
         }
-        persistence.markUnsyncedRecordsDirtyAfterReset(knownCloudUids: cloudUids)
         _ = try await pushAllDirty(
             client: client,
             gatewayStore: gatewayStore,
@@ -450,11 +469,10 @@ final class IOSCloudMemorySyncCoordinator {
         let sentByOpId: [String: IOSMemoryPersistence.PendingSyncRecord]
     }
 
-    private static func chunkIntoBatches(
+    private static func nextBatch(
         _ pending: [IOSMemoryPersistence.PendingSyncRecord],
         originDeviceId: String
-    ) -> [EncodedBatch] {
-        var batches: [EncodedBatch] = []
+    ) -> EncodedBatch? {
         var currentOps: [IOSCloudMemoryBatchOp] = []
         var currentSent: [String: IOSMemoryPersistence.PendingSyncRecord] = [:]
         var currentBytes = 32
@@ -487,19 +505,14 @@ final class IOSCloudMemorySyncCoordinator {
             }
             let opBytes = ((try? encoder.encode(op).count) ?? 256) + 2
             if !currentOps.isEmpty && (currentOps.count >= maxBatchOps || currentBytes + opBytes > maxBatchBytes) {
-                batches.append(EncodedBatch(request: IOSCloudMemoryBatchRequest(ops: currentOps), sentByOpId: currentSent))
-                currentOps = []
-                currentSent = [:]
-                currentBytes = 32
+                break
             }
             currentOps.append(op)
             currentSent[opId] = item
             currentBytes += opBytes
         }
-        if !currentOps.isEmpty {
-            batches.append(EncodedBatch(request: IOSCloudMemoryBatchRequest(ops: currentOps), sentByOpId: currentSent))
-        }
-        return batches
+        guard !currentOps.isEmpty else { return nil }
+        return EncodedBatch(request: IOSCloudMemoryBatchRequest(ops: currentOps), sentByOpId: currentSent)
     }
 
     private func startNetworkMonitor() {
@@ -513,6 +526,9 @@ final class IOSCloudMemorySyncCoordinator {
                 } else if self.wasNetworkUnavailable {
                     self.wasNetworkUnavailable = false
                     if let store = self.observedStore {
+                        if let soul = store.boundSoulStore, soul.pendingPush {
+                            await store.reconcileCloudSoul(trigger: .networkRecovery, soulStore: soul)
+                        }
                         let persistence = self.boundPersistence ?? .shared
                         await self.syncMemory(
                             trigger: .networkRecovery,
@@ -560,7 +576,8 @@ final class IOSCloudMemorySyncCoordinator {
 
 extension MacGatewayStore {
     var isCloudMemorySyncEnabled: Bool {
-        IOSCloudMemorySyncCoordinator.forStore(self).isMemorySyncEnabled(
+        access(keyPath: \.isCloudMemorySyncEnabled)
+        return IOSCloudMemorySyncCoordinator.forStore(self).isMemorySyncEnabled(
             defaults: defaults,
             gatewayId: connection?.gatewayId
         )
@@ -568,7 +585,9 @@ extension MacGatewayStore {
 
     func setCloudMemorySyncEnabled(_ enabled: Bool, persistence: IOSMemoryPersistence = .shared) {
         let coordinator = IOSCloudMemorySyncCoordinator.forStore(self)
-        coordinator.setMemorySyncEnabled(enabled, defaults: defaults, gatewayId: connection?.gatewayId)
+        withMutation(keyPath: \.isCloudMemorySyncEnabled) {
+            coordinator.setMemorySyncEnabled(enabled, defaults: defaults, gatewayId: connection?.gatewayId)
+        }
         if enabled, endpointRole == .cloud, client != nil {
             Task { @MainActor [weak self] in
                 guard let self else { return }

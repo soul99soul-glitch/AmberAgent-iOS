@@ -14,6 +14,7 @@ struct DesktopQueuedInstruction: Identifiable, Equatable, Sendable {
     var targetTitle: String? = nil
     let text: String
     var attachments: [DesktopMessageAttachment] = []
+    var replyTo: DesktopReplyTo?
     var status: Status = .pending
 
     init(
@@ -24,6 +25,7 @@ struct DesktopQueuedInstruction: Identifiable, Equatable, Sendable {
         targetTitle: String? = nil,
         text: String,
         attachments: [DesktopMessageAttachment] = [],
+        replyTo: DesktopReplyTo? = nil,
         status: Status = .pending
     ) {
         self.id = id
@@ -33,6 +35,7 @@ struct DesktopQueuedInstruction: Identifiable, Equatable, Sendable {
         self.targetTitle = targetTitle
         self.text = text
         self.attachments = attachments
+        self.replyTo = replyTo
         self.status = status
     }
 }

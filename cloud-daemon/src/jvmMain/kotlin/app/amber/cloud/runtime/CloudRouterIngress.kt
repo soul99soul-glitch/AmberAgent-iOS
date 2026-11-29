@@ -1,5 +1,7 @@
 package app.amber.cloud.runtime
 
+import app.amber.cloud.orchestration.promptContext
+
 import app.amber.ai.ui.UIMessage
 import app.amber.cloud.channel.ChannelIngress
 import app.amber.cloud.channel.ConversationScope
@@ -12,6 +14,7 @@ import app.amber.cloud.orchestration.imMessageIdentity
 import app.amber.cloud.orchestration.ModelRouterBrain
 import app.amber.cloud.orchestration.RouterTurnInput
 import app.amber.cloud.proactive.ProactiveFeedbackAction
+import app.amber.cloud.proactive.ProactiveFilePersistence
 import app.amber.cloud.security.CredentialRedactor
 import app.amber.core.model.Conversation
 import app.amber.core.model.ConversationMemoryMode
@@ -22,10 +25,17 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
+import app.amber.core.storage.conversation.ConversationFile
+import app.amber.core.storage.conversation.JsonConversationStorage
+import java.io.File
+import java.util.UUID
 
 /** Channel entry point: persist input, acknowledge once, and let the Router run in the background. */
 internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : ChannelIngress by kernel {
     private val conversationMutex = Mutex()
+    private val privateProjections = JsonConversationStorage(ConversationFile(
+        File(kernel.dataDir, "private-dialogue-projections").also(ProactiveFilePersistence::ensureOwnerOnlyDir).absolutePath
+    ))
 
     companion object {
         private val PROACTIVE_CALLBACK_REGEX = Regex("^pa:(act|snooze|mute):([A-Za-z0-9_-]{1,48})$")
@@ -76,6 +86,10 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
 
         val verb = match.groupValues[1]
         val signalId = match.groupValues[2]
+        val event = kernel.orchestrationStore.dialogue.findEvent("proactive:$signalId")
+        if (event == null || event.privateAudienceOnly) {
+            return ProactiveCallbackDisposition.Handled(response(message, EXPIRED_CARD_REPLY))
+        }
 
         return when (verb) {
             "snooze" -> {
@@ -109,8 +123,6 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
                 ProactiveCallbackDisposition.Handled(response(message, replyText))
             }
             "act" -> {
-                val event = kernel.orchestrationStore.dialogue.findEvent("proactive:$signalId")
-                    ?: return ProactiveCallbackDisposition.Handled(response(message, EXPIRED_CARD_REPLY))
                 kernel.applyProactiveFeedback(
                     signalId = signalId,
                     action = ProactiveFeedbackAction.REPLIED,
@@ -130,7 +142,10 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
             return response(message, "当前群聊仅响应已绑定的主人或授权协作者。")
         }
         kernel.interruptWaitingRunsForConversation(conversationId)
-        conversationMutex.withLock {
+        val nativeId = message.metadata["native_event_id"]
+        val privateReference = message.channel == app.amber.cloud.channel.ChannelKind.APP &&
+            nativeId != null && kernel.orchestrationStore.dialogue.findEvent(nativeId)?.privateAudienceOnly == true
+        if (!privateReference) conversationMutex.withLock {
             val conversation = kernel.conversationStorage.loadConversation(conversationId)
                 ?: Conversation(
                     id = conversationId, assistantId = DEFAULT_ASSISTANT_ID,
@@ -170,7 +185,7 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
                 updateAt = Clock.System.now(),
             ))
         }
-        message.metadata["native_event_id"]?.let { kernel.nativeDialogue.watchFeedback(it) }
+        if (!privateReference) nativeId?.let { kernel.nativeDialogue.watchFeedback(it) }
         // The connector sends the returned acknowledgement; Router only sends subsequent replies/status.
         val ack = kernel.router.onInbound(message, postAck = false, sessionId = conversationId.toString())
         return response(message, ack.text)
@@ -178,6 +193,14 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
 
     suspend fun contextMessages(input: RouterTurnInput): List<UIMessage> = conversationMutex.withLock {
         val conversationId = Uuid.parse(input.events.first().conversationId)
+        if (input.containsPrivateDeviceData) {
+            val source = input.nativeOwnerInput ?: return@withLock emptyList()
+            val ref = source.replyTo ?: return@withLock emptyList()
+            return@withLock listOf(
+                UIMessage.system(kernel.soulStore.renderRouterSystemPrompt(ModelRouterBrain.DEFAULT_ROUTER_SYSTEM_PROMPT)),
+                UIMessage.user(source.text + ref.promptContext()),
+            )
+        }
         val conversation = kernel.conversationStorage.loadConversation(conversationId) ?: return@withLock emptyList()
         val fullHistory = conversation.messageNodes.map { it.currentMessage }
         // Concurrent native turns each see history through their own input, never a newer user's request.
@@ -199,9 +222,7 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
         val replyToContext = nativeId?.let { kernel.orchestrationStore.dialogue.findById(it)?.replyTo }
         val historyWithReplyContext = if (replyToContext != null && history.isNotEmpty() && history.last().role == app.amber.ai.core.MessageRole.USER) {
             val lastUser = history.last()
-            val safePreview = replyToContext.preview.replace("</reply_context>", "&lt;/reply_context&gt;")
-            val suffix = "\n\n<reply_context role=\"${replyToContext.role}\" eventId=\"${replyToContext.eventId}\">$safePreview</reply_context>"
-            history.dropLast(1) + lastUser.copy(parts = lastUser.parts + app.amber.ai.ui.UIMessagePart.Text(suffix))
+            history.dropLast(1) + lastUser.copy(parts = lastUser.parts + app.amber.ai.ui.UIMessagePart.Text(replyToContext.promptContext()))
         } else {
             history
         }
@@ -235,26 +256,65 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
         ))
     }
 
-    suspend fun recordPrivateScopedReply(
+    suspend fun recordScopedProjection(
         conversationId: String,
         text: String,
         messageId: Uuid,
+        privateSource: Boolean,
     ) = conversationMutex.withLock {
-        val id = Uuid.parse(conversationId)
-        val conversation = kernel.conversationStorage.loadConversation(id)
-            ?: Conversation(
-                id = id,
-                assistantId = DEFAULT_ASSISTANT_ID,
-                title = "私密会话",
-                messageNodes = emptyList(),
-                memoryMode = ConversationMemoryMode.DISABLED,
-            )
-        val reply = UIMessage.assistant(text).copy(id = messageId)
-        val nodes = conversation.messageNodes
-        kernel.conversationStorage.saveConversation(conversation.copy(
-            messageNodes = if (nodes.any { it.currentMessage.id == reply.id }) nodes else nodes + reply.toMessageNode(),
-            updateAt = Clock.System.now(),
-        ))
+        val storage = if (privateSource) privateProjections else kernel.conversationStorage
+        val id = runCatching { Uuid.parse(conversationId) }.getOrElse {
+            Uuid.parse(UUID.nameUUIDFromBytes("logical-conversation:$conversationId".toByteArray()).toString())
+        }
+        val conversation = storage.loadConversation(id) ?: Conversation(
+            id = id, assistantId = DEFAULT_ASSISTANT_ID, title = if (privateSource) "私密会话" else "会话",
+            messageNodes = emptyList(),
+            memoryMode = if (privateSource) ConversationMemoryMode.DISABLED else ConversationMemoryMode.ENABLED,
+        )
+        if (conversation.messageNodes.none { it.currentMessage.id == messageId }) {
+            storage.saveConversation(conversation.copy(
+                messageNodes = conversation.messageNodes + UIMessage.assistant(text).copy(id = messageId).toMessageNode(),
+                updateAt = Clock.System.now(),
+            ))
+        }
+    }
+
+    /** The committed event owns the visible reply; rebuilding display storage never sends an external notification. */
+    suspend fun recoverScopedProjections() {
+        val legacyMessages = mutableMapOf<Uuid, MutableSet<String>>()
+        var seq = 0L
+        while (true) {
+            val page = kernel.orchestrationStore.dialogue.projectionEventsAfter(seq)
+            if (page.isEmpty()) break
+            for (event in page) {
+                if (event.kind == app.amber.cloud.orchestration.DialogueEventKinds.USER_MESSAGE) {
+                    legacyMessages.getOrPut(PRIMARY_CONVERSATION_ID) { mutableSetOf() }.add(event.id)
+                    continue
+                }
+                val convId = event.conversationId ?: PRIMARY_CONVERSATION_ID.toString()
+                val messageId = Uuid.parse(UUID.nameUUIDFromBytes(event.id.toByteArray()).toString())
+                val meta = event.proactive
+                if (event.privateAudienceOnly || convId != PRIMARY_CONVERSATION_ID.toString()) {
+                    legacyMessages.getOrPut(PRIMARY_CONVERSATION_ID) { mutableSetOf() }.add(messageId.toString())
+                    if (event.privateAudienceOnly && convId != PRIMARY_CONVERSATION_ID.toString()) {
+                        val legacyId = Uuid.parse(UUID.nameUUIDFromBytes("private-conv:$convId".toByteArray()).toString())
+                        legacyMessages.getOrPut(legacyId) { mutableSetOf() }.add(messageId.toString())
+                    }
+                }
+                if (event.privateAudienceOnly && event.audienceOwnerId.isNullOrBlank()) continue
+                val text = if (meta == null) event.text else "【补充进展 · ${meta.title}】\n${event.text}"
+                recordScopedProjection(convId, text, messageId, event.privateAudienceOnly)
+            }
+            seq = page.last().seq
+        }
+        for ((id, misplacedIds) in legacyMessages) {
+            kernel.contextManager.discardCheckpointsCovering(id.toString(), misplacedIds)
+            val conversation = kernel.conversationStorage.loadConversation(id) ?: continue
+            val kept = conversation.messageNodes.filterNot { it.currentMessage.id.toString() in misplacedIds }
+            if (kept.size != conversation.messageNodes.size) {
+                kernel.conversationStorage.saveConversation(conversation.copy(messageNodes = kept))
+            }
+        }
     }
 
     private fun response(message: InboundMessage, text: String) = OutboundMessage(

@@ -40,6 +40,7 @@ import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.patch
+import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
@@ -1083,6 +1084,20 @@ class CloudProactivePhase2Test {
                 assertEquals(w2.id, wakeups2.single().jsonObject["id"]!!.jsonPrimitive.content)
 
                 // 3. PATCH /v2/proactive/restraint 支持 camelCase 与 snake_case
+                val state = kernel.gatewayState
+                val executor = state.pairDevice(state.issuePairingTicket(), "linux", "executor")
+                    as CloudGatewayState.PairResult.Success
+                val untrusted = client.patch("/v2/proactive/restraint") {
+                    bearerAuth(executor.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"heartbeatIntervalMinutes":30}""")
+                }
+                assertEquals(403, untrusted.status.value)
+                assertEquals(0, kernel.proactiveEngine.restraintGate.heartbeatConfig.intervalMinutes)
+                assertEquals(403, client.post("/v2/proactive/mail-watches") {
+                    bearerAuth(executor.token)
+                }.status.value)
+
                 val patchCamel = client.patch("/v2/proactive/restraint") {
                     bearerAuth(ios.token)
                     contentType(ContentType.Application.Json)

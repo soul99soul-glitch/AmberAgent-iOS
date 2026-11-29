@@ -189,7 +189,7 @@ import XCTest
         imported.sourceMessageIds = ["m-original"]; imported.expiresAt = 4_102_444_800_000
         var topic = DesktopMemoryRecord(content: "恢复主题", kind: .topic)
         topic.id = existing.id + 1; topic.memberIds = [imported.id, 998]; topic.supersedesIds = [imported.id]
-        let ids = try store.mergeRestoredMemories([imported, topic], conversationIDs: [oldConversation: newConversation])
+        let ids = try store.mergeRestoredMemories([imported, topic], conversationIDs: [oldConversation: newConversation]).created
         XCTAssertEqual(Set(ids).count, 2)
         XCTAssertFalse(ids.contains(existing.id))
         let restored = try XCTUnwrap(store.memories.first { $0.id == ids[0] })
@@ -220,7 +220,7 @@ import XCTest
         XCTAssertGreaterThan(next.id, removed.id)
         try reopened.deleteMemory(id: next.id)
         let again = DesktopKnowledgeStore(directory: directory)
-        let restoredIDs = try again.mergeRestoredMemories([removed], conversationIDs: [:])
+        let restoredIDs = try again.mergeRestoredMemories([removed], conversationIDs: [:]).created
         XCTAssertGreaterThan(try XCTUnwrap(restoredIDs.first), next.id)
     }
 

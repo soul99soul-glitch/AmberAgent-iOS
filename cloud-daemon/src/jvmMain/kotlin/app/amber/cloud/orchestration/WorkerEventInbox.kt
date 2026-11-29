@@ -30,8 +30,10 @@ class WorkerEventInbox(private val kernel:DefaultCloudOrchestrationKernel) {
     fun pending(id:String)=kernel.store.dialogue.pending(workItemId=id).filter {it.kind=="followup"||it.kind=="process"}
     suspend fun prepare(item:CloudWorkItemRecord):List<DialogueInput> {
         val inputs=pending(item.workItemId)
-        for(input in inputs) kernel.appendMessageToSessionInternal(item.workerSessionId!!,
-            UIMessage.user("【任务事件 ${input.kind} · ${input.id}】\n${input.text}").copy(id=Uuid.parse(input.id)),System.currentTimeMillis())
+        for (input in inputs) {
+            val text = "【任务事件 ${input.kind} · ${input.id}】\n${input.text}" + input.replyTo?.promptContext().orEmpty()
+            kernel.appendMessageToSessionInternal(item.workerSessionId!!, UIMessage.user(text).copy(id = Uuid.parse(input.id)), System.currentTimeMillis())
+        }
         return inputs
     }
     suspend fun await(id:String) {

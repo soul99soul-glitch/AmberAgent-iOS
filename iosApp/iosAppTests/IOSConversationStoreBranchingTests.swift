@@ -187,6 +187,30 @@ final class IOSConversationStoreBranchingTests: XCTestCase {
 
     // MARK: - deleteMessage
 
+    func testDeletedQuoteTargetIsRedactedWhenConversationReopens() async throws {
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await seedUserAssistantPair(store)
+        let id = try XCTUnwrap(store.currentConversation?.id)
+        let conversation = id.toHexDashString()
+        let target = store.currentMessages[0].id.toHexDashString()
+        let reply = store.currentMessages[1].id.toHexDashString()
+        store.interactionStore.recordOriginAndReply(originRef: nil,
+            replyTo: .init(conversationId: conversation, originLedgerId: "local:\(conversation)", eventId: target, role: "user", preview: "private preview"),
+            for: reply, in: conversation)
+        store.interactionStore.toggleLocalUserReaction(emoji: "👍", for: target, in: conversation)
+        let removed = await store.deleteMessage(messageIndex: 0, conversationId: id)
+        XCTAssertTrue(removed)
+        let restored = IOSConversationStore(baseDirectory: directory)
+        let metadata = restored.interactionStore.metadata(for: reply, in: conversation)
+        XCTAssertEqual(metadata.replyTo?.unavailable, true)
+        XCTAssertEqual(metadata.replyTo?.preview, "")
+        XCTAssertTrue(restored.interactionStore.metadata(for: target, in: conversation).isEmpty)
+        let deleted = await store.deleteConversation(id: id)
+        XCTAssertTrue(deleted)
+        XCTAssertTrue(IOSConversationStore(baseDirectory: directory).interactionStore.metadata(for: reply, in: conversation).isEmpty)
+    }
+
     func testDeleteMessageRemovesTheNode() async throws {
         let (store, dir) = try makeStore()
         defer { try? FileManager.default.removeItem(at: dir) }

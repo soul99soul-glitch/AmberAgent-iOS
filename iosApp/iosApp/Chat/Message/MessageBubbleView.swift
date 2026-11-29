@@ -7,6 +7,9 @@ private struct IOSWorkspaceStoreEnvironmentKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
+    @Entry var chatMessageInteractionStore: IOSMessageInteractionStore? = nil
+    @Entry var chatLocalReplyNavigation: ChatTimelineChunkCallbacks? = nil
+
     @MainActor
     var workspaceStore: IOSWorkspaceStore {
         get { self[IOSWorkspaceStoreEnvironmentKey.self] ?? .shared }
@@ -18,6 +21,27 @@ extension View {
     @MainActor
     func environment(_ object: IOSWorkspaceStore) -> some View {
         environment(\.workspaceStore, object)
+    }
+}
+
+private struct LocalMessageInteractions: View {
+    let messageID: String
+    let showsQuote: Bool
+    let onToggle: ((String) -> Void)?
+    @Environment(\.chatMessageInteractionStore) private var store
+    @Environment(\.intelligentUIConversationID) private var conversationID
+    @Environment(\.chatLocalReplyNavigation) private var navigation
+
+    var body: some View {
+        if let conversationID, let metadata = store?.metadata(for: messageID, in: conversationID) {
+            if showsQuote {
+                if let reply = metadata.replyTo {
+                    CloudReplyToReferenceCard(replyTo: reply) { navigation?.openLoadedReply(reply) ?? false }
+                }
+            } else if !metadata.reactions.isEmpty {
+                CloudMessageReactionPillsView(targetCanonicalKey: messageID, reactions: metadata.reactions, onToggleUserReaction: onToggle)
+            }
+        }
     }
 }
 
@@ -663,6 +687,7 @@ private struct MessageBubbleStatefulContent: View {
             } else if isUser {
                 let mailboxSender = IosMailboxMessageBridge.shared.sender(message: message)
                 ChatUserMessageRow {
+                    LocalMessageInteractions(messageID: messageHexID, showsQuote: true, onToggle: nil)
                     if let sender = mailboxSender {
                         Label(mailboxSourceTitle(sender), systemImage: "arrow.turn.down.right")
                             .font(.caption)
@@ -675,6 +700,7 @@ private struct MessageBubbleStatefulContent: View {
                         isLiveStream: isLiveStream,
                         miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices
                     )
+                    LocalMessageInteractions(messageID: messageHexID, showsQuote: false, onToggle: onToggleLocalReaction)
                 }
                 .chatUserSendEntrance(key: mailboxSender == nil ? "local-user:\(messageHexID)" : nil)
             } else {
@@ -705,6 +731,7 @@ private struct MessageBubbleStatefulContent: View {
                         miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices
                     )
                     if !awaitingSegmentedFirstBlock {
+                        LocalMessageInteractions(messageID: messageHexID, showsQuote: false, onToggle: onToggleLocalReaction)
                         annotationsBlock
                     }
                 }
@@ -866,7 +893,7 @@ private struct MessageBubbleStatefulContent: View {
                 Label("引用回复", systemImage: "arrowshape.turn.up.left")
             }
         }
-        if let onToggleLocalReaction {
+        if !isUser, let onToggleLocalReaction {
             Menu {
                 ForEach(MacGatewayMessageReactionConstants.regularWhitelist, id: \.self) { emoji in
                     Button {

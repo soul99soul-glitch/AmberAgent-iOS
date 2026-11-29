@@ -128,6 +128,10 @@ class ProactiveEngine(
     ): ProactiveRunResult {
         val evalTimeMs = nowOverrideMs ?: signal.timestampEpochMs
         l1Evaluated.incrementAndGet()
+        if (L1Outcome.requiresPrivateOrigin(signal.topicKey)) {
+            l1Dropped.incrementAndGet()
+            return ProactiveRunResult.DroppedAtL1(L1Outcome.DroppedUnchanged(L1Outcome.PRIVATE_ORIGIN_REQUIRED))
+        }
 
         // Stage L1: 确定性零成本预筛
         when (val outcome = l1Filter.evaluate(signal)) {
@@ -136,6 +140,10 @@ class ProactiveEngine(
                 return ProactiveRunResult.DroppedAtL1(outcome)
             }
             is L1Outcome.PassedWithDelta -> {
+                if (outcome.requiresPrivateConversation) {
+                    l1Dropped.incrementAndGet()
+                    return ProactiveRunResult.DroppedAtL1(L1Outcome.DroppedUnchanged(L1Outcome.PRIVATE_ORIGIN_REQUIRED))
+                }
                 // Stage L2: 小模型 noteworthy 打分（跨端缺陷 #3：进入 L2 提示词前强制脱敏）
                 val l1 = outcome.copy(
                     topicKey = CredentialRedactor.redact(outcome.topicKey).take(160),

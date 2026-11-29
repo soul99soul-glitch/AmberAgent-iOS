@@ -32,6 +32,11 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
     let executor: DesktopDeviceToolExecutor
     @ObservationIgnored private var transport: (any DesktopCloudDeviceToolTransport)?
     @ObservationIgnored private var loopTask: Task<Void, Never>?
+    @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var backgroundTask: Task<Void, Never>?
+    @ObservationIgnored private var lastAnnouncement: Task<Void, Error>?
+    @ObservationIgnored private var announcementId = UUID()
+    @ObservationIgnored private var needsAnnouncement = true
     @ObservationIgnored private let appVersion: String
     @ObservationIgnored private let pollWaitSeconds: Int
     @ObservationIgnored private let backoffSeconds: TimeInterval
@@ -72,80 +77,129 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
     func start() {
         guard loopTask == nil, transport != nil else { return }
         state = .connecting
+        let generation = self.generation
         loopTask = Task { @MainActor [weak self] in
-            await self?.runLoop()
+            await self?.runLoop(generation: generation)
         }
     }
 
     func stop() {
+        generation = UUID()
         loopTask?.cancel()
         loopTask = nil
+        backgroundTask?.cancel()
+        backgroundTask = nil
+        lastAnnouncement?.cancel()
+        lastAnnouncement = nil
+        needsAnnouncement = true
         state = .stopped
     }
 
     func announceCapabilities() async {
-        guard let transport else { return }
-        let payload = executor.buildCapabilitiesPayload(appVersion: appVersion)
+        guard let transport, isRunning else { return }
+        let generation = self.generation
         do {
-            try await transport.putDeviceCapabilities(payload)
+            try await publishCapabilities(to: transport, generation: generation)
         } catch DesktopCloudError.unauthorized {
-            handleRevoked()
+            handleRevoked(generation: generation)
         } catch {
-            // Next poll iteration will re-announce once connectivity returns.
+            if self.generation == generation { needsAnnouncement = true }
         }
     }
 
-    private func runLoop() async {
-        var needsAnnounce = true
-        while !Task.isCancelled {
-            guard let transport else { break }
+    private func publishCapabilities(to transport: any DesktopCloudDeviceToolTransport, generation: UUID) async throws {
+        // Serialize consent announcements so an earlier network request cannot restore a revoked capability.
+        let preceding = lastAnnouncement
+        let id = UUID()
+        announcementId = id
+        let task = Task { @MainActor in
+            _ = await preceding?.result
+            guard generation == self.generation, !Task.isCancelled else { throw CancellationError() }
+            try await transport.putDeviceCapabilities(executor.buildCapabilitiesPayload(appVersion: appVersion))
+        }
+        lastAnnouncement = task
+        defer { if announcementId == id { lastAnnouncement = nil } }
+        try await task.value
+    }
+
+    private func runLoop(generation: UUID) async {
+        while generation == self.generation, !Task.isCancelled {
+            guard let transport else { return }
             do {
-                if needsAnnounce {
-                    let caps = executor.buildCapabilitiesPayload(appVersion: appVersion)
-                    try await transport.putDeviceCapabilities(caps)
-                    needsAnnounce = false
+                if needsAnnouncement {
+                    needsAnnouncement = false
+                    try await publishCapabilities(to: transport, generation: generation)
                 }
+                guard generation == self.generation else { return }
                 state = .live
                 let items = try await transport.pollDeviceCalls(waitSeconds: pollWaitSeconds)
+                guard generation == self.generation else { return }
                 lastPollAt = Date()
                 for item in items {
-                    if Task.isCancelled { break }
-                    let resultPayload = await executor.execute(item)
-                    handledCallsCount += 1
-                    do {
-                        let statusCode = try await transport.submitDeviceCallResult(callId: item.callId, payload: resultPayload)
-                        // 200 ok/replay, 409 cancelled, 410 expired, 404 unknown/cross-device, 400 invalid: all terminal.
-                        _ = statusCode
-                    } catch DesktopCloudError.unauthorized {
-                        handleRevoked()
-                        return
-                    } catch {
-                        // One best-effort retry for transient transport hiccup; server replays 200 idempotently.
-                        _ = try? await transport.submitDeviceCallResult(callId: item.callId, payload: resultPayload)
+                    guard generation == self.generation else { return }
+                    if item.tool == "local_mail_delta", backgroundTask == nil {
+                        // Continue polling while the only background slot is reading Gmail.
+                        backgroundTask = Task { @MainActor in
+                            await handle(item, transport: transport, generation: generation)
+                            if generation == self.generation { backgroundTask = nil }
+                        }
+                    } else {
+                        await handle(item, transport: transport, generation: generation, backgroundBusy: item.tool == "local_mail_delta")
                     }
                 }
-            } catch is CancellationError {
-                break
             } catch DesktopCloudError.unauthorized {
-                handleRevoked()
+                handleRevoked(generation: generation)
                 return
             } catch {
-                needsAnnounce = true
+                guard generation == self.generation, !Task.isCancelled else { return }
+                needsAnnouncement = true
                 state = .offline(error.localizedDescription)
-                try? await Task.sleep(nanoseconds: UInt64(backoffSeconds * 1_000_000_000))
+                try? await Task.sleep(for: .seconds(backoffSeconds))
             }
         }
-        if state != .revoked {
-            state = .stopped
-        }
-        loopTask = nil
     }
 
-    private func handleRevoked() {
+    private func handle(_ item: DesktopDeviceCallItem, transport: any DesktopCloudDeviceToolTransport, generation: UUID, backgroundBusy: Bool = false) async {
+        let consentKey = DesktopDeviceToolExecutor.consentKey(for: item.tool)
+        let binding = executor.consentStore.gmailAccountBinding
+        let destination = executor.consentStore.state.mailModelDestination
+        let wasPaused = executor.consentStore.state.mailPausedReason
+        let payload: DesktopDeviceCallResultPayload
+        if backgroundBusy {
+            payload = .init(status: "error", result: .object(["reason": .string("device_busy")]), durationMs: 0)
+        } else {
+            payload = await executor.execute(item)
+        }
+        guard generation == self.generation, !Task.isCancelled else { return }
+        handledCallsCount += 1
+        do {
+            _ = try await transport.submitDeviceCallResult(callId: item.callId, payload: payload)
+        } catch DesktopCloudError.unauthorized {
+            handleRevoked(generation: generation)
+        } catch {
+            guard generation == self.generation, !Task.isCancelled,
+                  Int64(Date().timeIntervalSince1970 * 1_000) < item.deadlineAt else { return }
+            // A lost response may already have been accepted. Replay once before expiry.
+            if payload.status == "ok", let consentKey {
+                guard executor.consentStore.consentMap[consentKey] == true else { return }
+                if (consentKey == "mailRead" || consentKey == "mailWatch"),
+                   binding != executor.consentStore.gmailAccountBinding || destination != executor.consentStore.state.mailModelDestination { return }
+            }
+            do {
+                _ = try await transport.submitDeviceCallResult(callId: item.callId, payload: payload)
+            } catch DesktopCloudError.unauthorized {
+                handleRevoked(generation: generation)
+            } catch { }
+        }
+        if generation == self.generation, wasPaused != executor.consentStore.state.mailPausedReason {
+            await announceCapabilities()
+        }
+    }
+
+    private func handleRevoked(generation: UUID) {
+        guard generation == self.generation else { return }
+        detach()
         state = .revoked
-        loopTask?.cancel()
-        loopTask = nil
-        transport = nil
         onRevoked?()
     }
 }

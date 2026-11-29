@@ -6,8 +6,9 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.header
-import io.ktor.server.request.receive
-import io.ktor.server.request.receiveText
+import app.amber.cloud.proactive.readBoundedBody
+import io.ktor.server.request.receiveChannel
+import kotlinx.coroutines.CancellationException
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
@@ -29,6 +30,7 @@ import kotlinx.serialization.json.put
 internal fun Application.configureDeviceToolRoutes(
     state: CloudGatewayState,
     mailbox: DeviceToolMailbox,
+    onCapabilitiesAccepted: (DeviceCapabilitiesSnapshot) -> Unit = {},
 ) {
     val json = Json {
         ignoreUnknownKeys = true
@@ -65,18 +67,20 @@ internal fun Application.configureDeviceToolRoutes(
     routing {
         put("/v2/devices/self/capabilities") {
             val device = call.authenticateDevice() ?: return@put
-            val raw = runCatching { call.receiveText() }.getOrElse {
+            val raw = try {
+                call.receiveChannel().readBoundedBody(16_384)?.decodeToString()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
                 return@put call.respondError(400, "invalid_capabilities_payload")
-            }
-            if (raw.toByteArray(Charsets.UTF_8).size > 16_384) {
-                return@put call.respondError(400, "capabilities_payload_too_large")
-            }
+            } ?: return@put call.respondError(400, "capabilities_payload_too_large")
             val request = runCatching { json.decodeFromString<DeviceCapabilitiesRequest>(raw) }.getOrElse {
                 return@put call.respondError(400, "invalid_capabilities_payload")
             }
             val result = mailbox.updateCapabilities(device, request)
             result.fold(
                 onSuccess = { snapshot ->
+                    onCapabilitiesAccepted(snapshot)
                     state.recordAudit(
                         "device-capabilities-put",
                         mapOf(
@@ -117,15 +121,13 @@ internal fun Application.configureDeviceToolRoutes(
         post("/v2/devices/self/calls/{callId}/result") {
             val device = call.authenticateDevice() ?: return@post
             val callId = call.parameters["callId"].orEmpty().trim()
-            val rawBytes = runCatching { call.receive<ByteArray>() }.getOrElse {
+            val bodyText = try {
+                call.receiveChannel().readBoundedBody(DeviceToolMailbox.MAX_RESULT_PAYLOAD_BYTES)?.decodeToString()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
                 return@post call.respondError(400, "invalid_result_payload")
-            }
-            if (rawBytes.size > DeviceToolMailbox.MAX_RESULT_PAYLOAD_BYTES) {
-                return@post call.respondError(400, "result_payload_too_large")
-            }
-            val bodyText = runCatching { rawBytes.toString(Charsets.UTF_8) }.getOrElse {
-                return@post call.respondError(400, "invalid_result_payload")
-            }
+            } ?: return@post call.respondError(400, "result_payload_too_large")
             val req = runCatching { json.decodeFromString<DeviceCallResultRequest>(bodyText) }.getOrElse {
                 return@post call.respondError(400, "invalid_result_payload")
             }

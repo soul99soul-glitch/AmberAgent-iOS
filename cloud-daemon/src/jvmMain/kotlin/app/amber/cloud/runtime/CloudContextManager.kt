@@ -373,6 +373,13 @@ class CloudContextManager(
         return needles.distinct().take(12)
     }
 
+    @Synchronized
+    internal fun discardCheckpointsCovering(conversationId: String, messageIds: Set<String>) {
+        val checkpoints = loadAllCheckpoints(conversationId)
+        val retained = checkpoints.filterNot { checkpoint -> checkpoint.compact.sourceMessageIds.any { it in messageIds } }
+        if (retained.size != checkpoints.size) persistCheckpoints(conversationId, retained)
+    }
+
     private fun checkpointFile(conversationId: String): File =
         File(checkpointsDir, "$conversationId.json")
 

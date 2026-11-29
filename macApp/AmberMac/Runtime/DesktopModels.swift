@@ -296,7 +296,7 @@ struct DesktopMessageOriginRef: Codable, Equatable, Hashable, Sendable {
     }
 
     var canonicalKey: String {
-        "\(conversationId.trimmingCharacters(in: .whitespacesAndNewlines))|\(originLedgerId.trimmingCharacters(in: .whitespacesAndNewlines))|\(eventId.trimmingCharacters(in: .whitespacesAndNewlines))"
+        [conversationId, originLedgerId, eventId].map { "\($0.utf8.count):\($0)" }.joined()
     }
 }
 
@@ -360,7 +360,7 @@ struct DesktopReplyTo: Codable, Equatable, Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !collapsed.isEmpty else { return "" }
         if collapsed.count <= maxCharacters { return collapsed }
-        return String(collapsed.prefix(maxCharacters)).trimmingCharacters(in: .whitespaces) + "…"
+        return String(collapsed.prefix(max(0, maxCharacters - 1))).trimmingCharacters(in: .whitespaces) + "…"
     }
 }
 
@@ -397,7 +397,7 @@ struct DesktopDialogueFeatureSupport: Codable, Equatable, Sendable {
             negotiated: true,
             replyRef: seen.contains(DesktopMessageReactionConstants.featureReplyRefV1),
             reaction: seen.contains(DesktopMessageReactionConstants.featureReactionV1),
-            raw: tokens
+            raw: tokens.sorted()
         )
     }
 }
@@ -546,13 +546,14 @@ struct DesktopReactionFoldingLedger: Codable, Equatable, Sendable {
         allowEqualSeq: Bool = false
     ) -> Bool {
         guard target.isValid else { return false }
-        if let reactionEventId, !reactionEventId.isEmpty, seenReactionEventIDs.contains(reactionEventId) {
+        let eventKey = reactionEventId.map { "\(sourceLedgerId.utf8.count):\(sourceLedgerId)\($0)" }
+        if let eventKey, seenReactionEventIDs.contains(eventKey) {
             return false
         }
-        let actor = rawActor.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == DesktopMessageReactionConstants.actorUser
-            ? DesktopMessageReactionConstants.actorUser
-            : DesktopMessageReactionConstants.actorAgent
-        let emoji = rawEmoji?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let actor = rawActor.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard actor == "user" || actor == "agent", sourceLedgerId == target.originLedgerId else { return false }
+        let emoji = rawEmoji?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let emoji, !DesktopMessageReactionConstants.proactiveWhitelist.contains(emoji) { return false }
         let storageKey = Self.key(target: target, actor: actor)
         if let existing = entries[storageKey] {
             if existing.sourceLedgerId == sourceLedgerId {
@@ -573,8 +574,8 @@ struct DesktopReactionFoldingLedger: Codable, Equatable, Sendable {
             updatedAtMs: updatedAtMs,
             sourceLedgerId: sourceLedgerId
         )
-        if let reactionEventId, !reactionEventId.isEmpty {
-            seenReactionEventIDs.append(reactionEventId)
+        if let eventKey {
+            seenReactionEventIDs.append(eventKey)
             if seenReactionEventIDs.count > 500 {
                 seenReactionEventIDs.removeFirst(seenReactionEventIDs.count - 500)
             }
@@ -628,28 +629,29 @@ final class DesktopMessageInteractionSidecarStore: @unchecked Sendable {
         self.fileURL = directory.appendingPathComponent("message-interactions-v1.json")
     }
 
-    func record(conversation: DesktopConversation) {
+    func record(conversation: DesktopConversation) throws {
         lock.lock()
         defer { lock.unlock() }
         var root = loadLocked()
         let convKey = conversation.id.uuidString.lowercased()
-        var byMessage: [String: DesktopMessageInteractionMetadata] = [:]
+        let variantKeys = Set(conversation.messages.flatMap(\.variantIDs).map { $0.uuidString.lowercased() })
+        let prior = root[convKey] ?? [:]
+        var byMessage = prior.filter { variantKeys.contains($0.key) }
         for message in conversation.messages {
             let meta = DesktopMessageInteractionMetadata(
                 originRef: message.originRef,
                 replyTo: message.replyTo,
                 reactions: message.reactions
             )
-            if !meta.isEmpty {
-                byMessage[message.id.uuidString.lowercased()] = meta
-            }
+            byMessage[message.id.uuidString.lowercased()] = meta.isEmpty ? nil : meta
         }
+        guard byMessage != prior else { return }
         if byMessage.isEmpty {
             root.removeValue(forKey: convKey)
         } else {
             root[convKey] = byMessage
         }
-        persistLocked(root)
+        try persistLocked(root)
     }
 
     func hydrate(_ conversation: DesktopConversation) -> DesktopConversation {
@@ -669,13 +671,13 @@ final class DesktopMessageInteractionSidecarStore: @unchecked Sendable {
         return copy
     }
 
-    func removeConversation(_ id: UUID) {
+    func removeConversation(_ id: UUID) throws {
         lock.lock()
         defer { lock.unlock() }
         var root = loadLocked()
         let convKey = id.uuidString.lowercased()
         if root.removeValue(forKey: convKey) != nil {
-            persistLocked(root)
+            try persistLocked(root)
         }
     }
 
@@ -690,12 +692,11 @@ final class DesktopMessageInteractionSidecarStore: @unchecked Sendable {
         return decoded
     }
 
-    private func persistLocked(_ root: [String: [String: DesktopMessageInteractionMetadata]]) {
-        cache = root
+    private func persistLocked(_ root: [String: [String: DesktopMessageInteractionMetadata]]) throws {
         let dir = fileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        guard let data = try? JSONEncoder().encode(root) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try JSONEncoder().encode(root).write(to: fileURL, options: .atomic)
+        cache = root
     }
 }
 
@@ -716,6 +717,13 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     var audios: [DesktopAudioMedia] = []
     var tools: [DesktopToolCall] = []
     var parts: [DesktopMessageContentPart] = []
+    func resolvedOrigin(in conversationID: UUID) -> DesktopMessageOriginRef {
+        let localID = conversationID.uuidString.lowercased()
+        return originRef ?? DesktopMessageOriginRef(
+            conversationId: localID, originLedgerId: "local:\(localID)", eventId: id.uuidString.lowercased()
+        )
+    }
+
     var originRef: DesktopMessageOriginRef? = nil
     var replyTo: DesktopReplyTo? = nil
     var reactions: [String: DesktopMessageReactionState] = [:]

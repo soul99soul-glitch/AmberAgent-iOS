@@ -67,8 +67,8 @@ import XCTest
         deleted.append(id)
     }
 
-    func reminders(dueBefore: Date?, limit: Int) async throws -> [DesktopCalendarReminderRecord] {
-        reminders.prefix(limit).map { $0 }
+    func reminders(dueBefore: Date?, limit: Int, includeCompleted: Bool) async throws -> [DesktopCalendarReminderRecord] {
+        reminders.filter { includeCompleted || !$0.isCompleted }.prefix(limit).map { $0 }
     }
 
     func completeReminder(id: String) throws -> DesktopCalendarReminderRecord {

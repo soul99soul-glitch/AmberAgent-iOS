@@ -25,6 +25,7 @@ final class DesktopKnowledgeStore {
     @ObservationIgnored weak var soulStore: DesktopAgentSoulStore?
     @ObservationIgnored private var isMirroringSoul = false
     @ObservationIgnored private var highestAllocatedMemoryID = 999
+    @ObservationIgnored private var needsSyncPreparation = true
 
     static var defaultDirectory: URL {
         URL.applicationSupportDirectory.appendingPathComponent("Amber/Knowledge", isDirectory: true)
@@ -75,6 +76,7 @@ final class DesktopKnowledgeStore {
             ]
             skills = loadedSkills
             memories = loadedMemories
+            needsSyncPreparation = true
             tombstones = loadedTombstones
             highestAllocatedMemoryID = max(savedHighWater, loadedAllMemories.map(\.id).max() ?? 999)
             soulMarkdown = soul
@@ -193,6 +195,8 @@ final class DesktopKnowledgeStore {
         var record = proposed
         let now = Self.now
         record.content = record.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let originalTombstoneCount = tombstones.count
+        var nextTombstones = tombstones
         if record.id == 0 {
             guard highestAllocatedMemoryID < Int(Int32.max) else { throw failure("记忆 id 空间不足。") }
             record.id = highestAllocatedMemoryID + 1
@@ -200,15 +204,18 @@ final class DesktopKnowledgeStore {
             record.assistantId = record.scope.assistantID
             if record.uid.isEmpty { record.uid = UUID().uuidString.lowercased() }
             record.syncedRev = 0
+            record.uploadAttempted = false
             record.deleted = false
             record.deletedConfirmedAtMs = nil
         } else {
             guard let previous = memories.first(where: { $0.id == record.id }) else { throw failure("记忆不存在。") }
-            if previous.scope != record.scope { record.assistantId = record.scope.assistantID }
-            if record.uid.isEmpty {
-                record.uid = previous.uid.isEmpty ? UUID().uuidString.lowercased() : previous.uid
-            }
+            record.assistantId = previous.assistantId == previous.scope.assistantID
+                ? record.scope.assistantID : previous.assistantId
+            // A long-lived edit sheet may predate an acknowledgement or privacy change.
+            record.uid = previous.uid.isEmpty ? UUID().uuidString.lowercased() : previous.uid
             record.syncedRev = previous.syncedRev
+            record.uploadAttempted = previous.uploadAttempted
+            try withdrawIfPrivate(&record, tombstones: &nextTombstones)
             record.deleted = false
             record.deletedConfirmedAtMs = nil
         }
@@ -217,11 +224,10 @@ final class DesktopKnowledgeStore {
         try validateMemory(record)
         var next = memories.filter { $0.id != record.id }
         next.append(record)
-        let nextTombstones = tombstones.filter { $0.uid != record.uid }
         try persistMemories(next, tombstones: nextTombstones)
         memories = next
         tombstones = nextTombstones
-        if record.dirty {
+        if record.dirty || nextTombstones.count != originalTombstoneCount {
             onLocalMemoryMutation?()
         }
         return record
@@ -237,22 +243,12 @@ final class DesktopKnowledgeStore {
             record.supersedesIds.removeAll { $0 == id }
             return record
         }
-        var nextTombstones = tombstones.filter { $0.id != id && ($0.uid.isEmpty || $0.uid != target.uid) }
-        var shouldNotifySync = false
-        let uid = target.uid.isEmpty ? UUID().uuidString.lowercased() : target.uid
-        if !target.localOnly && (target.scope == .core || target.scope == .longTerm) && target.kind != .topic {
-            var tombstone = target
-            tombstone.uid = uid
-            tombstone.deleted = true
-            tombstone.updatedAt = max(now, target.updatedAt)
-            if target.syncedRev > 0 {
-                tombstone.dirty = true
-                tombstone.deletedConfirmedAtMs = nil
-                shouldNotifySync = true
-            } else {
-                tombstone.dirty = false
-                tombstone.deletedConfirmedAtMs = now
-            }
+        var nextTombstones = tombstones
+        let shouldNotifySync = !target.uid.isEmpty && (target.syncedRev > 0 || target.uploadAttempted)
+        if shouldNotifySync || Self.isSyncEligible(target) {
+            var tombstone = Self.tombstone(for: target, nowMs: now)
+            tombstone.dirty = shouldNotifySync
+            tombstone.deletedConfirmedAtMs = shouldNotifySync ? nil : now
             nextTombstones.append(tombstone)
         }
         try persistMemories(next, tombstones: nextTombstones)
@@ -265,8 +261,33 @@ final class DesktopKnowledgeStore {
 
     // MARK: - C-MEM-V1 Sync Storage Helpers (Invariant I2: fromSync never sets dirty or emits onLocalMemoryMutation)
 
+    private static func tombstone(for record: DesktopMemoryRecord, nowMs: Int64) -> DesktopMemoryRecord {
+        var tombstone = DesktopMemoryRecord(content: "", scope: record.scope, kind: record.kind)
+        tombstone.id = record.id
+        tombstone.uid = record.uid
+        tombstone.syncedRev = record.syncedRev
+        tombstone.deleted = true
+        tombstone.dirty = true
+        tombstone.updatedAt = nowMs
+        return tombstone
+    }
+
+    private func withdrawIfPrivate(_ record: inout DesktopMemoryRecord, tombstones: inout [DesktopMemoryRecord]) throws {
+        guard !Self.isSyncEligible(record), !record.uid.isEmpty,
+              record.syncedRev > 0 || record.uploadAttempted else { return }
+        guard highestAllocatedMemoryID < Int(Int32.max) else { throw failure("记忆 id 空间不足。") }
+        var withdrawal = Self.tombstone(for: record, nowMs: Self.now)
+        highestAllocatedMemoryID += 1
+        withdrawal.id = highestAllocatedMemoryID
+        tombstones.append(withdrawal)
+        record.uid = UUID().uuidString.lowercased()
+        record.syncedRev = 0
+        record.uploadAttempted = false
+        record.dirty = false
+    }
+
     static func isSyncEligible(_ record: DesktopMemoryRecord) -> Bool {
-        guard !record.deleted else { return false }
+        guard !record.deleted, record.assistantId == record.scope.assistantID else { return false }
         if DesktopHistoryRedaction.redact(record.content) != record.content { return false }
         return MemorySyncContract.isEligible(
             scope: record.scope.rawValue,
@@ -279,28 +300,48 @@ final class DesktopKnowledgeStore {
     @discardableResult
     func prepareLegacyRecordsForSync() throws -> Bool {
         try ready()
+        guard needsSyncPreparation else { return false }
         var changed = false
-        let updated = memories.map { original -> DesktopMemoryRecord in
+        var nextTombstones = tombstones
+        let updated = try memories.map { original -> DesktopMemoryRecord in
             var rec = original
-            if rec.uid.isEmpty, Self.isSyncEligible(rec) {
-                rec.uid = UUID().uuidString.lowercased()
-                rec.dirty = true
-                changed = true
+            if Self.isSyncEligible(rec) {
+                if rec.uid.isEmpty {
+                    rec.uid = UUID().uuidString.lowercased()
+                    rec.dirty = true
+                    changed = true
+                }
+            } else {
+                try withdrawIfPrivate(&rec, tombstones: &nextTombstones)
+                if rec != original { changed = true }
             }
             return rec
         }
-        guard changed else { return false }
-        try persistMemories(updated, tombstones: tombstones)
-        memories = updated
-        return true
+        if changed {
+            try persistMemories(updated, tombstones: nextTombstones)
+            memories = updated
+            tombstones = nextTombstones
+        }
+        needsSyncPreparation = false
+        return changed
     }
 
     func dirtyRecordsForSync() -> [DesktopMemoryRecord] {
         let liveDirty = memories.filter { $0.dirty && !$0.uid.isEmpty && Self.isSyncEligible($0) }
         let tombstoneDirty = tombstones.filter {
-            $0.deleted && $0.dirty && !$0.localOnly && !$0.uid.isEmpty && $0.syncedRev > 0
+            $0.deleted && $0.dirty && !$0.localOnly && !$0.uid.isEmpty
         }
         return liveDirty + tombstoneDirty
+    }
+
+    /// Once the request leaves this process the cloud may apply it even if its reply is lost.
+    func markUploadAttempted(for uids: Set<String>) throws {
+        let indices = memories.indices.filter { uids.contains(memories[$0].uid) && memories[$0].syncedRev == 0 && !memories[$0].uploadAttempted }
+        guard !indices.isEmpty else { return }
+        var updated = memories
+        for index in indices { updated[index].uploadAttempted = true }
+        try persistMemories(updated)
+        memories = updated
     }
 
     func applySyncBatchResults(
@@ -314,7 +355,10 @@ final class DesktopKnowledgeStore {
         var changed = false
 
         for res in results {
-            guard let sent = sentByOpId[res.opId] else { continue }
+            guard var sent = sentByOpId[res.opId], sent.uid == res.uid else { continue }
+            let liveIndex = nextLive.firstIndex { $0.uid == sent.uid }
+            if let liveIndex { sent.uploadAttempted = nextLive[liveIndex].uploadAttempted }
+            let stillMatches = liveIndex.map { nextLive[$0] == sent } ?? false
             switch res.status {
             case "applied", "unchanged":
                 if sent.deleted {
@@ -328,24 +372,27 @@ final class DesktopKnowledgeStore {
                     }
                 } else if let idx = nextLive.firstIndex(where: { $0.uid == sent.uid }) {
                     nextLive[idx].syncedRev = max(nextLive[idx].syncedRev, res.rev)
-                    if nextLive[idx].updatedAt == sent.updatedAt && nextLive[idx].content == sent.content {
+                    if stillMatches {
                         nextLive[idx].dirty = false
                     }
                     changed = true
                 }
 
             case "duplicate":
+                // A newer edit is a distinct local fact. Its own UID can be retried.
+                guard stillMatches else { continue }
                 let canonicalUid = (res.canonicalUid?.isEmpty == false) ? res.canonicalUid! : sent.uid
                 if let idx = nextLive.firstIndex(where: { $0.uid == sent.uid }) {
                     // If another local record already owns canonicalUid, drop the redundant duplicate copy.
                     if canonicalUid != sent.uid, let existingIdx = nextLive.firstIndex(where: { $0.uid == canonicalUid }) {
-                        if let current = res.current {
-                            nextLive[existingIdx].pinned = current.pinned
-                            nextLive[existingIdx].confidence = current.confidence
-                            nextLive[existingIdx].updatedAt = max(nextLive[existingIdx].updatedAt, current.updatedAtMs)
+                        if !nextLive[existingIdx].dirty {
+                            if let current = res.current {
+                                nextLive[existingIdx].pinned = current.pinned
+                                nextLive[existingIdx].confidence = current.confidence
+                                nextLive[existingIdx].updatedAt = max(nextLive[existingIdx].updatedAt, current.updatedAtMs)
+                            }
+                            nextLive[existingIdx].syncedRev = max(nextLive[existingIdx].syncedRev, res.rev)
                         }
-                        nextLive[existingIdx].syncedRev = max(nextLive[existingIdx].syncedRev, res.rev)
-                        nextLive[existingIdx].dirty = false
                         nextLive.remove(at: idx)
                     } else {
                         nextLive[idx].uid = canonicalUid
@@ -361,7 +408,8 @@ final class DesktopKnowledgeStore {
                 }
 
             case "conflict":
-                if let current = res.current {
+                if let current = res.current, current.deleted || stillMatches {
+                    if let liveIndex, stillMatches { nextLive[liveIndex].dirty = false }
                     applySingleRemoteFromSync(current, live: &nextLive, tombstones: &nextTombstones, nowMs: nowMs)
                     changed = true
                 }
@@ -372,7 +420,7 @@ final class DesktopKnowledgeStore {
                         nextTombstones[idx].dirty = false
                         changed = true
                     }
-                } else if let idx = nextLive.firstIndex(where: { $0.uid == sent.uid }) {
+                } else if stillMatches, let idx = liveIndex {
                     nextLive[idx].dirty = false
                     changed = true
                 }
@@ -411,7 +459,7 @@ final class DesktopKnowledgeStore {
                 rec.uid = UUID().uuidString.lowercased()
             }
             if !knownCloudUids.contains(rec.uid) {
-                rec.syncedRev = 0
+                // Preserve the last observed revision so an expired cloud tombstone still wins.
                 rec.dirty = true
                 changed = true
             }
@@ -443,11 +491,9 @@ final class DesktopKnowledgeStore {
         tombstones: inout [DesktopMemoryRecord],
         nowMs: Int64
     ) {
-        let scope = DesktopMemoryScope(rawValue: item.scope) ?? .longTerm
-        let kind = DesktopMemoryKind(rawValue: item.kind) ?? .note
-
         if item.deleted {
             if let liveIdx = live.firstIndex(where: { $0.uid == item.uid }) {
+                guard item.rev >= live[liveIdx].syncedRev else { return }
                 var target = live.remove(at: liveIdx)
                 let removedId = target.id
                 live = live.map { rec in
@@ -471,10 +517,15 @@ final class DesktopKnowledgeStore {
             return
         }
 
-        guard !item.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard let scope = DesktopMemoryScope(rawValue: item.scope),
+              let kind = DesktopMemoryKind(rawValue: item.kind),
+              !item.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        var created = DesktopMemoryRecord(content: item.content, scope: scope, kind: kind)
+        guard Self.isSyncEligible(created) else { return }
 
         if let liveIdx = live.firstIndex(where: { $0.uid == item.uid }) {
             var existing = live[liveIdx]
+            guard !existing.dirty, item.rev >= existing.syncedRev, Self.isSyncEligible(existing) else { return }
             existing.content = item.content
             existing.scope = scope
             existing.kind = kind
@@ -500,7 +551,6 @@ final class DesktopKnowledgeStore {
 
         guard highestAllocatedMemoryID < Int(Int32.max) else { return }
         highestAllocatedMemoryID += 1
-        var created = DesktopMemoryRecord(content: item.content, scope: scope, kind: kind)
         created.id = highestAllocatedMemoryID
         created.uid = item.uid
         created.syncedRev = item.rev
@@ -518,28 +568,59 @@ final class DesktopKnowledgeStore {
     }
 
     @discardableResult
-    func mergeRestoredMemories(_ incoming: [DesktopMemoryRecord], conversationIDs: [UUID: UUID]) throws -> [Int] {
+    func mergeRestoredMemories(
+        _ incoming: [DesktopMemoryRecord], conversationIDs: [UUID: UUID]
+    ) throws -> (mapping: [Int: Int], created: [Int]) {
         try ready()
-        guard !incoming.isEmpty else { return [] }
+        guard !incoming.isEmpty else { return ([:], []) }
         guard Set(incoming.map(\.id)).count == incoming.count else { throw failure("备份记忆含重复 id。") }
         for record in incoming { try validateMemory(record) }
-        let start = highestAllocatedMemoryID
-        guard incoming.count <= Int(Int32.max) - start else { throw failure("记忆 id 空间不足，无法合并备份。") }
-        let mapping = Dictionary(uniqueKeysWithValues: incoming.enumerated().map { ($0.element.id, start + $0.offset + 1) })
-        let restored = incoming.map { original in
-            var record = original
-            record.id = mapping[original.id]!
+
+        var mapping: [Int: Int] = [:]
+        var restored: [DesktopMemoryRecord] = []
+        var usedUids = Set((memories + tombstones).map(\.uid))
+        var liveByUid: [String: Int] = [:]
+        for row in memories where !row.uid.isEmpty && Self.isSyncEligible(row) {
+            liveByUid[row.uid] = row.id
+        }
+        for var record in incoming {
+            let oldID = record.id
+            let eligible = Self.isSyncEligible(record)
+            if eligible, let existingID = liveByUid[record.uid] {
+                mapping[oldID] = existingID
+                continue
+            }
+            guard restored.count < Int(Int32.max) - highestAllocatedMemoryID else {
+                throw failure("记忆 id 空间不足，无法合并备份。")
+            }
+            record.id = highestAllocatedMemoryID + restored.count + 1
+            mapping[oldID] = record.id
+            // A private copy or a restored deletion must have its own cloud identity.
+            if !record.uid.isEmpty, usedUids.contains(record.uid) {
+                record.uid = UUID().uuidString.lowercased()
+                record.syncedRev = 0
+                record.uploadAttempted = false
+                record.dirty = eligible
+            }
+            if !record.uid.isEmpty {
+                usedUids.insert(record.uid)
+                if eligible { liveByUid[record.uid] = record.id }
+            }
             if let source = record.sourceConversationId, let id = UUID(uuidString: source), let replacement = conversationIDs[id] {
                 record.sourceConversationId = replacement.uuidString
             }
-            record.supersedesIds = record.supersedesIds.compactMap { mapping[$0] }
-            record.memberIds = record.memberIds.compactMap { mapping[$0] }
-            return record
+            restored.append(record)
+        }
+        guard !restored.isEmpty else { return (mapping, []) }
+        for index in restored.indices {
+            restored[index].supersedesIds = restored[index].supersedesIds.compactMap { mapping[$0] }
+            restored[index].memberIds = restored[index].memberIds.compactMap { mapping[$0] }
         }
         let next = memories + restored
         try persistMemories(next)
         memories = next
-        return restored.map(\.id)
+        needsSyncPreparation = true
+        return (mapping, restored.map(\.id))
     }
 
     func removeRestoredMemories(ids: [Int]) throws {
@@ -556,11 +637,13 @@ final class DesktopKnowledgeStore {
         memories = next
     }
 
-    func recall(query: String, limit: Int = 24, now: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)) -> [DesktopMemoryRecord] {
+    func recall(query: String, limit: Int = 24, now: Int64 = Int64(Date().timeIntervalSince1970 * 1_000), deviceSearch: Bool = false) -> [DesktopMemoryRecord] {
         let tokens = Set(Self.recallTokens(query))
         let hasQuery = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return memories.filter { !$0.archived && ($0.expiresAt.map { $0 > now } ?? true) }.filter { record in
-            !hasQuery || Self.alwaysEligible(record) || !tokens.isDisjoint(with: Self.recallTokens((record.topicTitle ?? "") + " " + record.content))
+            if !deviceSearch, !hasQuery || Self.alwaysEligible(record) { return true }
+            guard !tokens.isDisjoint(with: Self.recallTokens((record.topicTitle ?? "") + " " + record.content)) else { return false }
+            return !deviceSearch || Self.isSyncEligible(record)
         }.sorted { lhs, rhs in
             if lhs.pinned != rhs.pinned { return lhs.pinned }
             let left = Self.score(lhs, tokens: tokens, now: now), right = Self.score(rhs, tokens: tokens, now: now)

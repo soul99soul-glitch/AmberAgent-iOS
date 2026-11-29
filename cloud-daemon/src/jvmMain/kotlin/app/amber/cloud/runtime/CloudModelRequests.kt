@@ -54,6 +54,7 @@ class KmpProviderModelClient(
     private val httpClient: HttpClient = cloudModelHttpClient(),
     private val retryDelayMs: Long = 500,
     private val streamHttpClient: HttpClient? = null,
+    override val mailDestination: String? = null,
 ) : CloudModelClient {
     private val resolvedStreamHttpClient by lazy { streamHttpClient ?: cloudStreamHttpClient() }
     private val openAIProvider by lazy { openAIProviderWithClient(httpClient) }
@@ -62,7 +63,12 @@ class KmpProviderModelClient(
     private val streamClaudeProvider by lazy { claudeProviderWithClient(resolvedStreamHttpClient) }
 
     override val supportsBoundedOutput: Boolean
-        get() = providerSetting is ProviderSetting.OpenAI || providerSetting is ProviderSetting.Claude
+        get() = when (providerSetting) {
+            is ProviderSetting.Claude -> true
+            is ProviderSetting.OpenAI -> providerSetting.authMode != OpenAIAuthMode.CODEX_OAUTH &&
+                providerSetting.authMode != OpenAIAuthMode.CHATGPT_SIWC
+            else -> false
+        }
 
     override suspend fun generateReply(messages: List<UIMessage>, tools: List<Tool>): UIMessage =
         generateReplyInternal(messages, tools, maxOutputTokens = null)
@@ -72,6 +78,7 @@ class KmpProviderModelClient(
         tools: List<Tool>,
         maxOutputTokens: Int,
     ): UIMessage {
+        require(supportsBoundedOutput) { "Provider does not support bounded output" }
         require(maxOutputTokens in 1..32_768) { "maxOutputTokens 必须在 1..32768 之间" }
         return generateReplyInternal(messages, tools, maxOutputTokens = maxOutputTokens)
     }
@@ -86,7 +93,9 @@ class KmpProviderModelClient(
             tools = tools,
             maxTokens = maxOutputTokens,
         )
-        repeat(2) { attempt ->
+        // A timed out request may already have been billed against its heartbeat reservation.
+        val maxAttempts = if (maxOutputTokens == null) 2 else 1
+        repeat(maxAttempts) { attempt ->
             try {
                 val chunk = when (providerSetting) {
                     is ProviderSetting.OpenAI -> openAIProvider.generateText(providerSetting, messages, params)
@@ -98,7 +107,7 @@ class KmpProviderModelClient(
             catch (e: Exception) {
                 val timeout = isTimeoutException(e)
                 if (!timeout) throw e
-                if (attempt == 1) throw CloudModelTimeoutException(attempt + 1, e)
+                if (attempt + 1 == maxAttempts) throw CloudModelTimeoutException(maxAttempts, e)
                 // Only generation is retried: no returned tool call has been executed yet.
                 delay(retryDelayMs)
             }

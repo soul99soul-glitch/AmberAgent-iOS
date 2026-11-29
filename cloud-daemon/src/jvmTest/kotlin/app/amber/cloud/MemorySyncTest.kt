@@ -6,14 +6,18 @@ import app.amber.cloud.gateway.AgentCentricApi
 import app.amber.cloud.gateway.CloudGatewayState
 import app.amber.cloud.gateway.StatusResponseDto
 import app.amber.cloud.gateway.configureCloudGateway
+import app.amber.cloud.orchestration.OrchestrationHash
 import app.amber.cloud.runtime.CloudAgentKernel
 import app.amber.cloud.runtime.CloudMemoryStore
 import app.amber.cloud.runtime.CloudModelClient
+import app.amber.cloud.runtime.CloudToolRegistry
+import app.amber.cloud.runtime.ExecutionScope
 import app.amber.cloud.runtime.MemoryBatchOpDto
 import app.amber.cloud.runtime.MemoryBatchRequestDto
 import app.amber.cloud.runtime.MemoryBatchResponseDto
 import app.amber.cloud.runtime.MemoryChangesResponseDto
 import app.amber.cloud.runtime.SyncMemoryDto
+import app.amber.cloud.tasks.TaskCallContext
 import app.amber.core.memory.model.MemoryRecord
 import app.amber.core.model.DEFAULT_ASSISTANT_ID
 import app.amber.core.model.MemoryKind
@@ -26,8 +30,11 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
@@ -85,6 +92,7 @@ class MemorySyncTest {
             assertTrue(Files.exists(scopedFile))
             val perms = PosixFilePermissions.toString(Files.getPosixFilePermissions(scopedFile))
             assertEquals("rw-------", perms)
+            assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(dir.resolve("memories.json").toPath())))
         } finally {
             dir.deleteRecursively()
         }
@@ -121,6 +129,8 @@ class MemorySyncTest {
             assertEquals(1L, first.memoryRev)
 
             clock.set(20_000L)
+            store.upsertMemory("喜欢 无糖拿铁", kind = MemoryKind.USER)
+            assertEquals(first.results.single().current, store.getSyncChanges(0).items.single())
             val dup = store.applySyncBatch(
                 ops = listOf(
                     MemoryBatchOpDto(
@@ -149,6 +159,15 @@ class MemorySyncTest {
             assertEquals(0.95, dupRes.current?.confidence ?: 0.0, 0.001)
             assertEquals(2L, dup.memoryRev)
             assertEquals(1, store.listMemories().size)
+            val canonical = requireNotNull(dupRes.current)
+            val archive = MemoryBatchOpDto("archive", canonical.uid, canonical.rev, "upsert", canonical.copy(archived = true))
+            store.applySyncBatch(listOf(archive), "dev-mac")
+            assertTrue(store.listMemories().isEmpty())
+            store.upsertMemory("喜欢 无糖拿铁", kind = MemoryKind.USER)
+            val reactivated = store.getSyncChanges(0).items.single()
+            assertEquals(canonical.uid, reactivated.uid)
+            assertFalse(reactivated.archived)
+            assertEquals(1, store.listMemories(includeArchived = true).size)
         } finally {
             dir.deleteRecursively()
         }
@@ -291,6 +310,7 @@ class MemorySyncTest {
             assertEquals("applied", deleteWins.results.single().status)
             assertEquals(4L, deleteWins.memoryRev)
             assertTrue(store.listMemories().isEmpty())
+            assertFalse(dir.resolve("agent-memories.json").readText().contains("较新的端侧更新"))
 
             // Later upsert with huge updatedAtMs against deleted record -> delete still wins -> conflict(deleted=true)
             val resurrectAttempt = store.applySyncBatch(
@@ -350,6 +370,12 @@ class MemorySyncTest {
                         op = "upsert",
                         record = SyncMemoryDto(uid = "uid-stay", scope = "long_term", kind = "note", content = "保留", updatedAtMs = clock.get()),
                     ),
+                    MemoryBatchOpDto(
+                        opId = "c3",
+                        uid = "uid-stay-too",
+                        op = "upsert",
+                        record = SyncMemoryDto(uid = "uid-stay-too", scope = "long_term", kind = "note", content = "保留第二页", updatedAtMs = clock.get()),
+                    ),
                 ),
                 originDeviceId = "dev-a",
             )
@@ -363,21 +389,32 @@ class MemorySyncTest {
             assertFalse(beforeExpiry.resetRequired)
             assertTrue(beforeExpiry.items.any { it.uid == "uid-gone" && it.deleted })
 
-            // Advance clock past 90 days -> tombstone is pruned, tombstoneWatermarkRev advances to 3
+            // Both surviving records precede the pruned tombstone's revision.
             clock.addAndGet(CloudMemoryStore.TOMBSTONE_RETENTION_MS + 1_000L)
             val staleCursor = store.getSyncChanges(since = 1L, limit = 50)
             assertTrue(staleCursor.resetRequired)
             assertTrue(staleCursor.items.isEmpty())
 
             // Full reset from since=0 must NOT loop on resetRequired and must return remaining live items
-            val fullReset = store.getSyncChanges(since = 0L, limit = 50)
-            assertFalse(fullReset.resetRequired)
-            assertEquals(listOf("uid-stay"), fullReset.items.map { it.uid })
-            assertEquals(3L, fullReset.nextRev)
-
-            val currentCursor = store.getSyncChanges(since = 3L, limit = 50)
+            val first = store.getSyncChanges(since = 0L, limit = 1)
+            assertFalse(first.resetRequired)
+            assertTrue(first.hasMore)
+            val next = CloudMemoryStore(dir, clockMs = clock::get).getSyncChanges(since = first.nextRev, limit = 1)
+            assertFalse(next.resetRequired)
+            assertFalse(next.hasMore)
+            assertEquals(setOf("uid-stay", "uid-stay-too"), (first.items + next.items).map { it.uid }.toSet())
+            val currentCursor = store.getSyncChanges(since = next.nextRev, limit = 50)
             assertFalse(currentCursor.resetRequired)
-            assertEquals(3L, currentCursor.nextRev)
+            assertTrue(currentCursor.items.isEmpty())
+            assertEquals(store.currentMemoryRev(), currentCursor.nextRev)
+            // An offline device may edit an unchanged survivor with a slow clock. Compaction
+            // must retain its original valid base until a real content edit supersedes it.
+            val oldBase = beforeExpiry.items.single { it.uid == "uid-stay" }
+            val offlineEdit = MemoryBatchOpDto("offline", oldBase.uid, oldBase.rev, "upsert",
+                oldBase.copy(content = "离线编辑", updatedAtMs = 1))
+            assertEquals("applied", store.applySyncBatch(listOf(offlineEdit), "mac").results.single().status)
+            val staleEdit = offlineEdit.copy(record = oldBase.copy(content = "旧编辑", updatedAtMs = 1))
+            assertEquals("conflict", store.applySyncBatch(listOf(staleEdit), "ipad").results.single().status)
         } finally {
             dir.deleteRecursively()
         }
@@ -433,6 +470,77 @@ class MemorySyncTest {
             assertEquals("content_too_long", resp.results[3].reason)
             assertEquals(0L, resp.memoryRev)
         } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun private_cloud_memories_and_hub_promotions_have_no_live_global_identity() {
+        val dir = Files.createTempDirectory("mem-sync-scope").toFile()
+        try {
+            val store = CloudMemoryStore(dir)
+            store.upsertMemory("我的密码是 测试示例")
+            assertEquals(0L, store.currentMemoryRev())
+            val incoming = SyncMemoryDto("private", scope = "long_term", kind = "note", content = "身份证信息示例")
+            val rejected = store.applySyncBatch(listOf(MemoryBatchOpDto("private", incoming.uid, op = "upsert", record = incoming)), "iphone")
+            assertEquals("sensitive_content", rejected.results.single().reason)
+            assertFalse(dir.resolve("agent-memories.json").readText().contains(incoming.content))
+
+            val moved = store.upsertMemory("项目联系人", sourceConversationId = "conversation-1")
+            val published = store.getSyncChanges(0).items.single()
+            store.moveConversationMemories(setOf("conversation-1"), GLOBAL_MEMORY_AGENT_ID, "project-hub")
+            val withdrawal = store.getSyncChanges(published.rev).items.single()
+            assertEquals(published.uid, withdrawal.uid)
+            assertTrue(withdrawal.deleted)
+            assertEquals("", withdrawal.content)
+            assertEquals(moved.id, store.listMemories(agentId = "project-hub").single().id)
+            val stale = MemoryBatchOpDto("stale", published.uid, published.rev, "upsert", published.copy(content = "来自旧设备"))
+            assertTrue(store.applySyncBatch(listOf(stale), "iphone").results.single().current!!.deleted)
+            store.moveConversationMemories(setOf("conversation-1"), GLOBAL_MEMORY_AGENT_ID, "project-hub")
+            assertEquals(withdrawal.rev, store.currentMemoryRev())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun preexisting_published_sensitive_memory_is_withdrawn_on_upgrade() {
+        val dir = Files.createTempDirectory("mem-sync-upgrade").toFile()
+        try {
+            val initial = CloudMemoryStore(dir)
+            initial.upsertMemory("旧版测试记录")
+            val published = initial.getSyncChanges(0).items.single()
+            val file = dir.resolve("agent-memories.json")
+            file.writeText(file.readText().replace("\"schemaVersion\": 3", "\"schemaVersion\": 2")
+                .replace("旧版测试记录", "我的密码是 测试示例"))
+            val upgraded = CloudMemoryStore(dir)
+            val withdrawal = upgraded.getSyncChanges(published.rev).items.single()
+            assertTrue(withdrawal.deleted)
+            assertEquals(published.uid, withdrawal.uid)
+            assertEquals("", withdrawal.content)
+            assertEquals("我的密码是 测试示例", upgraded.listMemories().single().content)
+            assertEquals(withdrawal.rev, CloudMemoryStore(dir).currentMemoryRev())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun approved_worker_memory_uses_authenticated_task_agent_instead_of_global_memory() = runBlocking {
+        val dir = Files.createTempDirectory("mem-sync-worker").toFile()
+        val kernel = CloudAgentKernel(dataDir = dir, modelClient = CloudModelClient { _, _ -> UIMessage.assistant("ok") })
+        try {
+            val args = buildJsonObject { put("content", "项目专用记录"); put("agentId", GLOBAL_MEMORY_AGENT_ID) }
+            val context = TaskCallContext("work", "project-hub", "session", setOf("memory_write"))
+            val grant = CloudToolRegistry.ApprovalGrant("work", "call", "memory_write", OrchestrationHash.sha256Hex(args.toString())) { true }
+            val worker = kernel.toolRegistry.executeGate("memory_write", args, ExecutionScope.SUBAGENT, context, approvalGrant = grant)
+            assertEquals("true", worker.jsonObject["ok"]?.jsonPrimitive?.content)
+            assertEquals("项目专用记录", kernel.memoryStore.listMemories(agentId = context.agentId).single().content)
+            assertTrue(kernel.memoryStore.getSyncChanges(0).items.isEmpty())
+            kernel.toolRegistry.executeGate("memory_write", buildJsonObject { put("content", "主对话记录") })
+            assertEquals("主对话记录", kernel.memoryStore.getSyncChanges(0).items.single().content)
+        } finally {
+            kernel.orchestrationStore.close()
             dir.deleteRecursively()
         }
     }
@@ -509,6 +617,13 @@ class MemorySyncTest {
                 setBody(json.encodeToString(tooMany))
             }
             assertEquals(400, tooManyResp.status.value)
+            val tooLarge = client.post("/v2/memory/batch") {
+                bearerAuth(token)
+                contentType(ContentType.Application.Json)
+                setBody(" ".repeat(CloudMemoryStore.MAX_BATCH_BYTES + 1))
+            }
+            assertEquals(400, tooLarge.status.value)
+            assertTrue(tooLarge.bodyAsText().contains("batch_too_large"))
 
             // Hints on GET /v1/status and GET /v2/dialogue/events
             val statusDto = json.decodeFromString<StatusResponseDto>(

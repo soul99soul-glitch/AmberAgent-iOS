@@ -317,7 +317,8 @@ class CloudSoulStore(
     private fun loadOrInitialize(): SoulStateDto {
         if (stateFile.exists()) {
             runCatching {
-                val loaded = json.decodeFromString<SoulStateDto>(stateFile.readText())
+                json.decodeFromString<SoulStateDto>(stateFile.readText())
+            }.getOrNull()?.let { loaded ->
                 mirrorToMarkdownFiles(loaded)
                 return loaded
             }
@@ -347,8 +348,8 @@ class CloudSoulStore(
     }
 
     private fun persist(state: SoulStateDto) {
-        cached = state
         atomicWrite(stateFile, json.encodeToString(state))
+        cached = state
         mirrorToMarkdownFiles(state)
     }
 
@@ -392,11 +393,19 @@ class CloudSoulStore(
 
     private fun sanitizeSingleLine(raw: String?, maxChars: Int): String {
         if (raw == null) return ""
-        return CredentialRedactor.redact(raw.replace(Regex("[\\r\\n]+"), " ").trim()).take(maxChars).trim()
+        return CredentialRedactor.redact(raw.replace(Regex("[\\r\\n]+"), " ").trim()).takeCharacters(maxChars).trim()
     }
 
     private fun sanitizeMultiline(raw: String, maxChars: Int): String =
-        CredentialRedactor.redact(raw.trim()).take(maxChars).trim()
+        CredentialRedactor.redact(raw.trim()).takeCharacters(maxChars).trim()
+
+    // Match Swift Character limits without cutting emoji or combining sequences mid-character.
+    private fun String.takeCharacters(limit: Int): String {
+        if (length <= limit) return this
+        val characters = grapheme.matcher(this)
+        repeat(limit) { if (!characters.find()) return this }
+        return substring(0, characters.end())
+    }
 
     private fun JsonObject.stringArg(vararg keys: String): String? =
         keys.firstNotNullOfOrNull { key -> this[key]?.jsonPrimitive?.contentOrNull }
@@ -412,6 +421,7 @@ class CloudSoulStore(
     }
 
     companion object {
+        private val grapheme = java.util.regex.Pattern.compile("\\X")
         private const val STATE_FILENAME = "agent_soul.json"
 
         // Reading a pairing hint from the CLI must not migrate or rewrite the running daemon's SOUL files.

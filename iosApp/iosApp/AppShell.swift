@@ -793,6 +793,32 @@ struct AppShell: View {
                 _ = await MacGatewayStore.shared.ensureCloudTaskLoaded(workItemId: workItemId)
             }
         case .proactiveSignal(let signalId):
+            let gateway = MacGatewayStore.shared
+            gateway.restorePairingIfNeeded()
+            if let client = gateway.client {
+                let event = try? await client.fetchProactiveSignal(signalId: signalId)
+                guard pendingAppDeepLinkDestination == destination, pendingAppDeepLinkURL == sourceURL else { return }
+                guard gateway.client === client else {
+                    gateway.notice = .init(text: macGatewayL("云端配对已变更，请重新打开通知"), isError: true)
+                    break
+                }
+                if let event, event.requiresConversationScope {
+                    if !event.privateAudienceOnly, let conversationId = event.conversationId, !conversationId.isEmpty {
+                        let isCloudMain = conversationId == gateway.cloudMainConversationScope
+                        CloudProactiveStore.shared.pendingSignalId = nil
+                        gateway.setCloudMainDialogueSelected(isCloudMain)
+                        Task { _ = try? await client.sendProactiveFeedback(signalId: signalId, action: .opened, conversationId: conversationId) }
+                        if isCloudMain { rootRouter.path = [.chat] }
+                        else {
+                            pendingAppDeepLinkDestination = .conversation(id: conversationId)
+                            return
+                        }
+                    } else {
+                        gateway.notice = .init(text: macGatewayL("请在原对话中查看这条提醒"), isError: true)
+                    }
+                    break
+                }
+            }
             Self.routeProactiveSignal(
                 signalId: signalId,
                 router: rootRouter,

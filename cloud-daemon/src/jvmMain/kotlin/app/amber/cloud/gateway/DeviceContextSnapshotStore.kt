@@ -115,8 +115,8 @@ class DeviceContextSnapshotStore(
         rawBytes: ByteArray,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): PutResult {
-        if (device.platform != "ios") {
-            return PutResult.Error(403, "仅限已配对 iOS 设备写入设备上下文快照")
+        if (device.platform !in SNAPSHOT_PLATFORMS) {
+            return PutResult.Error(403, "仅限已配对 iOS 或 macOS 设备写入设备上下文快照")
         }
         if (rawBytes.size > MAX_BODY_BYTES) {
             return PutResult.Error(413, "设备上下文快照不能超过 32 KiB")
@@ -271,9 +271,9 @@ class DeviceContextSnapshotStore(
     ): JsonObject {
         val normalizedDomain = domainFilter.trim().ifEmpty { "all" }
         val candidates = if (!requestedDeviceId.isNullOrBlank()) {
-            pairedIosDevices.filter { it.id == requestedDeviceId && it.platform == "ios" }
+            pairedIosDevices.filter { it.id == requestedDeviceId && it.platform in SNAPSHOT_PLATFORMS }
         } else {
-            pairedIosDevices.filter { it.platform == "ios" }
+            pairedIosDevices.filter { it.platform in SNAPSHOT_PLATFORMS }
         }
 
         val active = mutableListOf<StoredDeviceContextSnapshot>()
@@ -299,7 +299,7 @@ class DeviceContextSnapshotStore(
             } else {
                 buildJsonObject {
                     put("status", "not_shared")
-                    put("hint", "主人尚未在 iOS 网关设置开启对应本机只读摘要共享")
+                    put("hint", "主人尚未在设备设置开启对应本机只读摘要共享")
                 }
             }
         }
@@ -510,6 +510,8 @@ class DeviceContextSnapshotStore(
     }
 
     companion object {
+        val SNAPSHOT_PLATFORMS = setOf("ios", "macos")
+
         const val MAX_BODY_BYTES = 32 * 1024
         const val MIN_TTL_SECONDS = 900L
         const val MAX_TTL_SECONDS = 86_400L

@@ -446,6 +446,7 @@ class CloudGatewayState(
         val current = loadDevicesStrict()
         val target = current.firstOrNull { it.id == deviceId } ?: return false
         saveDevicesStrict(current.filterNot { it.id == deviceId })
+        deviceToolMailbox.removeDevice(deviceId)
         deviceContextStore.delete(deviceId)
         var scheduleChanged = false
         for ((schedId, schedule) in schedules.toMap()) {

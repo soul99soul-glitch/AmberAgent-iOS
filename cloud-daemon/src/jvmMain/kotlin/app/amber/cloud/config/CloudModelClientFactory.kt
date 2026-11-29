@@ -38,5 +38,5 @@ internal fun configuredModelClient(config: CloudDaemonConfig, apiKey: String?, a
     }
     val setting = if (provider == "openai") ProviderSetting.OpenAI(apiKey = key, baseUrl = baseUrl)
         else ProviderSetting.Claude(apiKey = key, baseUrl = baseUrl)
-    return KmpProviderModelClient(setting, modelId)
+    return KmpProviderModelClient(setting, modelId, mailDestination = "$provider $baseUrl")
 }

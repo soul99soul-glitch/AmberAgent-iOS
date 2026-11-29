@@ -51,28 +51,12 @@ class CloudAgentReactionService(
         val anchorEvent = dialogueStore.findEvent(cleanAnchor) ?: return null
         if (anchorEvent.seq <= 0L) return null
 
-        // 晚到且用户已另起话题则舍弃
-        val latestUser = dialogueStore.latestOwnerUserEvent(cleanConv)
-        if (latestUser != null && latestUser.seq > anchorEvent.seq) return null
-
         // 排除代码/Markdown 协议示例、严肃/敏感/坏消息/否定/讽刺语境
         if (shouldExcludeContext(cleanUser, cleanAssistant)) return null
 
         // 排除上一句为故障/坏消息
         val previousEvent = dialogueStore.previousTextEventBefore(cleanConv, anchorEvent.seq)
-        if (previousEvent != null && containsFaultOrBadNews(previousEvent.text)) return null
-
-        // 最近 5 条主人消息最多贴 1 次
-        if (dialogueStore.hasAgentReactionInRecentOwnerMessages(cleanConv, RECENT_OWNER_MESSAGE_WINDOW)) {
-            return null
-        }
-
-        val lastEmoji = dialogueStore.latestAgentReactionEmoji(cleanConv)
-        val candidate = chooseCandidateEmoji(
-            userText = cleanUser,
-            extractedReaction = ctx.extractedReaction,
-            lastEmoji = lastEmoji,
-        ) ?: return null
+        if (previousEvent != null && (containsFaultOrBadNews(previousEvent.text) || containsSeriousOrSensitiveContext(previousEvent.text))) return null
 
         val targetLedger = ctx.originLedgerId.trim().ifEmpty {
             anchorEvent.originLedgerId?.trim()?.takeIf { it.isNotEmpty() }
@@ -86,9 +70,12 @@ class CloudAgentReactionService(
                 originLedgerId = targetLedger,
                 eventId = cleanAnchor,
             ),
-            emoji = candidate,
+            ownerId = ctx.ownerId,
+            recentMessageWindow = RECENT_OWNER_MESSAGE_WINDOW,
             nowEpochMs = nowMs,
-        )
+        ) { lastEmoji ->
+            chooseCandidateEmoji(cleanUser, ctx.extractedReaction, lastEmoji)
+        }
     }
 
     internal fun chooseCandidateEmoji(
@@ -108,7 +95,7 @@ class CloudAgentReactionService(
 
     internal fun shouldExcludeContext(userText: String, assistantText: String): Boolean {
         if (containsControlTagOrCodeSample(userText) || containsControlTagOrCodeSample(assistantText)) return true
-        if (containsNegationOrSarcasm(userText)) return true
+        if (containsNegationOrSarcasm(userText) || containsNegationOrSarcasm(assistantText)) return true
         if (containsFaultOrBadNews(userText) || containsFaultOrBadNews(assistantText)) return true
         if (containsSeriousOrSensitiveContext(userText) || containsSeriousOrSensitiveContext(assistantText)) return true
         return false
@@ -125,19 +112,19 @@ class CloudAgentReactionService(
         if (compact.isEmpty()) return emptyList()
 
         // 1. 明确庆祝/里程碑
-        if (CELEBRATION_PATTERNS.any { it.containsMatchIn(lowered) }) {
+        if (CELEBRATION_PATTERNS.any { it.matches(lowered) }) {
             return listOf("🎉", "👍")
         }
         // 2. 明确暖心/夸赞
-        if (WARM_PATTERNS.any { it.containsMatchIn(lowered) }) {
+        if (WARM_PATTERNS.any { it.matches(lowered) }) {
             return listOf("❤️", "🫶")
         }
         // 3. 明确感谢/搞定致谢
-        if (GRATITUDE_PATTERNS.any { it.containsMatchIn(lowered) }) {
+        if (GRATITUDE_PATTERNS.any { it.matches(lowered) }) {
             return listOf("🫶", "👍")
         }
         // 4. 明确简短正面确认
-        if (COMPLETION_ACK_EXACT.any { compact == it } || COMPLETION_ACK_PATTERNS.any { it.containsMatchIn(lowered) }) {
+        if (COMPLETION_ACK_EXACT.any { compact == it } || COMPLETION_ACK_PATTERNS.any { it.matches(lowered) }) {
             return listOf("👍", "🫶")
         }
         return emptyList()
@@ -164,15 +151,17 @@ class CloudAgentReactionService(
     }
 
     companion object {
+        internal const val OPTIONAL_EXTRACTION_FIELD =
+            "\n仅当这一轮的原话和答复都明确适合轻社交回应时，JSON 可附 reaction，值限 👍、🫶、🎉、❤️。其他情况省略这个字段。"
         const val RECENT_OWNER_MESSAGE_WINDOW: Int = 5
         private const val MAX_BRIEF_SOCIAL_LENGTH: Int = 42
 
         private val PUNCTUATION_REGEX = Regex("[！!。.~～,，、；;：:\"'（）()\\s]+")
 
         private val GRATITUDE_PATTERNS = listOf(
-            Regex("(搞定|解决|好了|通了|可以|收到|明白|清楚)了?[，,\\s]*(谢谢|多谢|感谢|辛苦了)"),
+            Regex("(搞定|解决|好了|通了|可以|收到|明白|清楚)了?[，,\\s]*(谢谢|多谢|感谢|辛苦了)[！!。.~～\\s]*"),
             Regex("^(非常|太)?(谢谢|多谢|感谢|辛苦了)(你|啦|咯|哈)?[！!。.~～\\s]*$"),
-            Regex("\\b(thanks|thank you|thx|tysm|appreciate it|got it,? thanks|works now,? thanks)\\b"),
+            Regex("(thanks|thank you|thx|tysm|appreciate it|got it,? thanks|works now,? thanks)[!.~\\s]*"),
         )
 
         private val CELEBRATION_PATTERNS = listOf(
@@ -181,7 +170,7 @@ class CloudAgentReactionService(
         )
 
         private val WARM_PATTERNS = listOf(
-            Regex("(你真靠谱|真贴心|太暖心了|爱你|超棒的你|you('?re| are) awesome|love this)"),
+            Regex("(你真靠谱|真贴心|太暖心了|爱你|超棒的你|you('?re| are) awesome|love this)[！!。.~～\\s]*"),
         )
 
         private val COMPLETION_ACK_EXACT = setOf(

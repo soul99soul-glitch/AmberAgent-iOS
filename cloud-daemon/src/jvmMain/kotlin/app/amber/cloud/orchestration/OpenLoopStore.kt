@@ -87,6 +87,9 @@ data class PendingEvidencePayload(
     val isPrivate: Boolean = false,
     val sourceUrl: String? = null,
     val gapNotice: String? = null,
+    val claimConfigVersion: Long? = null,
+    val mailModelDestination: String? = null,
+    val resolvesLoop: Boolean = true,
 )
 
 @Serializable
@@ -144,6 +147,8 @@ data class MailWatchRecord(
     val updatedAtMs: Long,
     val filter: MailWatchFilter = MailWatchFilter(),
     val loopId: String? = null,
+    val pendingCandidates: List<MailDeltaCandidateItem> = emptyList(),
+    val pendingConfigVersion: Long? = null,
 ) {
     companion object {
         const val STATUS_ACTIVE = "active"
@@ -154,9 +159,18 @@ data class MailWatchRecord(
     }
 }
 
-data class MailDedupKey(
-    val messageId: String,
+@Serializable
+data class MailDeltaCandidateItem(
+    val mailRef: String,
+    val threadId: String = "",
+    val subject: String = "",
+    val from: String = "",
+    val date: String = "",
+    val receivedAtMs: Long? = null,
+    val excerpt: String = "",
     val changeType: String = "messageAdded",
+    val rediscoveredAfterGap: Boolean = false,
+    val mailModelDestination: String? = null,
 )
 
 sealed interface OpenLoopCommitOutcome {
@@ -327,6 +341,10 @@ class OpenLoopStore(
         existingLoopId: String? = null,
     ): OpenLoopRecord? = transaction {
         expireStaleLocked(nowMs)
+        if (sourceHeadSeq > 0 && (dialogue.latestOwnerUserEventLocked(conversationId)?.seq ?: 0L) > sourceHeadSeq) {
+            return@transaction null
+        }
+        if (dialogue.findEvent(anchorEventId)?.privateAudienceOnly == true) return@transaction null
         val c = completeness.coerceIn(0, 10)
         val s = stakes.coerceIn(1, 3)
         if (c >= 7) {
@@ -635,11 +653,15 @@ class OpenLoopStore(
     fun selectNextDueLoop(
         nowMs: Long,
         mailSpreadIntervalMs: Long = 0L,
+        includePublicLoops: Boolean = true,
     ): OpenLoopRecord? = transaction {
         expireStaleLocked(nowMs)
         val candidates = listLoopsByStatusLocked(setOf(OpenLoopRecord.STATUS_ACTIVE))
             .filter { loop ->
-                loop.expiresAtMs > nowMs &&
+                (includePublicLoops || loop.kind == OpenLoopRecord.KIND_MAIL_WATCH) &&
+                    (loop.kind != OpenLoopRecord.KIND_MAIL_WATCH ||
+                        loop.authRef?.let(::getMailWatchLocked)?.status == MailWatchRecord.STATUS_ACTIVE) &&
+                    loop.expiresAtMs > nowMs &&
                     loop.attempts < loop.maxAttempts &&
                     (loop.nextCheckAtMs == null || loop.nextCheckAtMs <= nowMs)
             }
@@ -666,6 +688,33 @@ class OpenLoopStore(
         ).firstOrNull()
     }
 
+    /** Persist the attempt before starting public I/O so a crash or a suppressed delivery cannot reset its cap. */
+    fun claimPublicAttempt(
+        loopId: String,
+        expectedVersion: Long,
+        nowMs: Long,
+        consumeDig: () -> Boolean,
+    ): OpenLoopRecord? = transaction {
+        val loop = getLoopLocked(loopId) ?: return@transaction null
+        if (dialogue.findEvent(loop.anchorEventId)?.privateAudienceOnly == true) {
+            expireLoopLocked(loop, nowMs)
+            return@transaction null
+        }
+        if (loop.kind != OpenLoopRecord.KIND_LATENT || loop.status != OpenLoopRecord.STATUS_ACTIVE ||
+            loop.version != expectedVersion || loop.expiresAtMs <= nowMs || loop.attempts >= loop.maxAttempts ||
+            (loop.nextCheckAtMs ?: 0) > nowMs || !consumeDig()
+        ) return@transaction null
+        val claimed = loop.copy(
+            version = loop.version + 1,
+            attempts = loop.attempts + 1,
+            nextCheckAtMs = nowMs + LOW_COMPLETENESS_RETRY_GAP_MS,
+            lastCheckedAtMs = nowMs,
+            updatedAtMs = nowMs,
+        )
+        updateLoopLocked(claimed)
+        claimed
+    }
+
     /**
      * 记录一次实际补挖尝试（包括无增量或模型判定静默）；并更新下次检查时间与事实指纹（上限 32）。
      */
@@ -681,7 +730,7 @@ class OpenLoopStore(
         if (current.version != expectedVersion || current.status != OpenLoopRecord.STATUS_ACTIVE) {
             return@transaction null
         }
-        val nextAttempts = current.attempts + 1
+        val nextAttempts = if (current.kind == OpenLoopRecord.KIND_MAIL_WATCH) current.attempts + 1 else current.attempts
         val nextFingerprints = if (!newFingerprint.isNullOrBlank()) {
             (current.details.seenFingerprints.filterNot { it == newFingerprint } + newFingerprint).takeLast(MAX_FACT_FINGERPRINTS)
         } else {
@@ -717,8 +766,14 @@ class OpenLoopStore(
         loopId: String,
         targetStatus: String,
         nowMs: Long = System.currentTimeMillis(),
+        expectedVersion: Long? = null,
+        scoringHeadSeq: Long? = null,
     ): Boolean = transaction {
         val current = getLoopLocked(loopId) ?: return@transaction false
+        if (expectedVersion != null && current.version != expectedVersion) return@transaction false
+        if (scoringHeadSeq != null && (dialogue.latestOwnerUserEventLocked(current.conversationId)?.seq ?: 0L) > scoringHeadSeq) {
+            return@transaction false
+        }
         if (current.status == targetStatus) return@transaction false
         val scrubBody = targetStatus in setOf(OpenLoopRecord.STATUS_REVOKED, OpenLoopRecord.STATUS_EXPIRED)
         val updated = current.copy(
@@ -829,6 +884,20 @@ class OpenLoopStore(
         true
     }
 
+    /** Observe every accepted capability advertisement, including revocation and rebinds between ticks. */
+    fun reconcileMailWatchAuthorization(deviceId: String, binding: String?, enabled: Boolean, nowMs: Long) = synchronized(lock) {
+        for (watch in listMailWatches(includeInactive = false)) {
+            if (watch.pairedDeviceId != deviceId) continue
+            val rebound = !watch.accountBinding.equals(binding, ignoreCase = true)
+            if (enabled && !rebound) continue
+            updateMailWatchCheckStatus(
+                watch.id, watch.version, if (rebound) "account_binding_changed" else "consent_disabled",
+                pauseOrRevoke = MailWatchRecord.STATUS_REVOKED,
+                clearCursorOnBindingChange = true, clearPendingCandidates = true, nowMs = nowMs,
+            )
+        }
+    }
+
     /**
      * 更新邮件 watch 的等待/错误状态（离线、钥匙串锁定、账号变更等，不推进稳定游标）。
      */
@@ -838,6 +907,8 @@ class OpenLoopStore(
         statusLabel: String,
         pauseOrRevoke: String? = null,
         clearCursorOnBindingChange: Boolean = false,
+        clearPendingCandidates: Boolean = false,
+        nextCheckAtMs: Long? = null,
         nowMs: Long = System.currentTimeMillis(),
     ): MailWatchRecord? = transaction {
         val watch = getMailWatchLocked(watchId) ?: return@transaction null
@@ -851,9 +922,15 @@ class OpenLoopStore(
             pendingNextPageToken = if (clearCursorOnBindingChange) null else watch.pendingNextPageToken,
             pendingHighWaterHistoryId = if (clearCursorOnBindingChange) null else watch.pendingHighWaterHistoryId,
             lastCheckStatus = statusLabel.take(64),
+            pendingCandidates = if (clearPendingCandidates || clearCursorOnBindingChange) emptyList() else watch.pendingCandidates,
             updatedAtMs = nowMs,
         )
         updateMailWatchLocked(updated)
+        if (nextCheckAtMs != null) {
+            watch.loopId?.let(::getLoopLocked)?.let { loop ->
+                updateLoopLocked(loop.copy(version = loop.version + 1, nextCheckAtMs = nextCheckAtMs))
+            }
+        }
         if (nextStatus == MailWatchRecord.STATUS_REVOKED) {
             watch.loopId?.let { loopId ->
                 getLoopLocked(loopId)?.let { loop ->
@@ -881,7 +958,8 @@ class OpenLoopStore(
     fun persistMailWatchPage(
         watchId: String,
         expectedVersion: Long,
-        dedupKeys: List<MailDedupKey>,
+        candidates: List<MailDeltaCandidateItem>,
+        configVersion: Long,
         pageHighWaterHistoryId: String?,
         nextPageToken: String?,
         startHistoryIdForBatch: String?,
@@ -890,14 +968,16 @@ class OpenLoopStore(
         gapToMs: Long? = null,
         checkStatus: String = "ok",
         nowMs: Long = System.currentTimeMillis(),
-    ): Pair<MailWatchRecord, Set<String>>? = transaction {
+    ): MailWatchRecord? = transaction {
         val watch = getMailWatchLocked(watchId) ?: return@transaction null
-        if (watch.version != expectedVersion || watch.status != MailWatchRecord.STATUS_ACTIVE) {
+        if (watch.version != expectedVersion || watch.status != MailWatchRecord.STATUS_ACTIVE ||
+            watch.expiresAtMs <= nowMs || watch.pendingCandidates.isNotEmpty()
+        ) {
             return@transaction null
         }
 
-        val newlySeenMessageIds = LinkedHashSet<String>()
-        for (key in dedupKeys) {
+        val freshCandidates = mutableListOf<MailDeltaCandidateItem>()
+        for (item in candidates) {
             val inserted = db.prepare(
                 """
                 INSERT OR IGNORE INTO mail_watch_dedup(watch_id, account_binding, message_id, change_type, processed_at_ms)
@@ -906,19 +986,19 @@ class OpenLoopStore(
             ).use { stmt ->
                 stmt.bindText(1, watch.id)
                 stmt.bindText(2, watch.accountBinding)
-                stmt.bindText(3, key.messageId)
-                stmt.bindText(4, key.changeType)
+                stmt.bindText(3, item.mailRef)
+                stmt.bindText(4, item.changeType)
                 stmt.bindLong(5, nowMs)
                 stmt.step()
             }
             if (inserted) {
-                newlySeenMessageIds.add(key.messageId)
+                freshCandidates.add(item)
             }
         }
 
         val cleanToken = nextPageToken?.trim()?.takeIf { it.isNotEmpty() }
         val cleanHighWater = pageHighWaterHistoryId?.trim()?.takeIf { it.isNotEmpty() }
-        val effectiveHighWater = watch.pendingHighWaterHistoryId ?: cleanHighWater
+        val effectiveHighWater = cleanHighWater ?: watch.pendingHighWaterHistoryId
 
         val isFinalPage = cleanToken == null
         val updated = if (isFinalPage) {
@@ -949,8 +1029,9 @@ class OpenLoopStore(
                 updatedAtMs = nowMs,
             )
         }
-        updateMailWatchLocked(updated)
-        updated to newlySeenMessageIds
+        val durablePage = updated.copy(pendingCandidates = freshCandidates, pendingConfigVersion = configVersion)
+        updateMailWatchLocked(durablePage)
+        durablePage
     }
 
     fun isMailMessageAlreadyProcessed(watchId: String, accountBinding: String, messageId: String, changeType: String = "messageAdded"): Boolean =
@@ -1060,6 +1141,9 @@ class OpenLoopStore(
         }
 
         if (!isExternalStateValid()) {
+            if (watch != null && watch.pendingCandidates.isNotEmpty()) {
+                updateMailWatchLocked(watch.copy(version = watch.version + 1, pendingCandidates = emptyList()))
+            }
             evidenceId?.let { markEvidenceStatusLocked(it, PendingLoopEvidence.STATUS_DISCARDED) }
             return@transaction OpenLoopCommitOutcome.Aborted("config_or_auth_revoked")
         }
@@ -1068,8 +1152,11 @@ class OpenLoopStore(
         val latestUser = dialogue.latestOwnerUserEventLocked(loop.conversationId)
         val latestSeq = latestUser?.seq ?: 0L
         if (latestSeq > expectedSourceHeadSeq) {
-            val latestText = latestUser?.text.orEmpty()
-            if (isUserResolutionOrStopText(latestText)) {
+            val stopped = dialogue.hasInterveningOwnerInputLocked(loop.conversationId, expectedSourceHeadSeq) { event ->
+                val target = event.replyTo?.eventId
+                (target == null || target == loop.anchorEventId) && isUserResolutionOrStopText(event.text)
+            }
+            if (stopped) {
                 updateLoopLocked(
                     loop.copy(
                         status = OpenLoopRecord.STATUS_RESOLVED,
@@ -1120,7 +1207,26 @@ class OpenLoopStore(
                     updatedAtMs = nowMs,
                 )
             )
+            if (watch != null && watch.pendingCandidates.isNotEmpty()) {
+                updateMailWatchLocked(watch.copy(version = watch.version + 1L, pendingCandidates = emptyList()))
+            }
             return@transaction OpenLoopCommitOutcome.DeferredForUnrelatedTurn(savedId, latestSeq)
+        }
+
+        if (evidenceId != null && latestUser != null && dialogue.findById(latestUser.id) != null &&
+            dialogue.disposition(latestUser.id) == "received"
+        ) {
+            return@transaction OpenLoopCommitOutcome.DeferredForUnrelatedTurn(evidenceId, latestSeq)
+        }
+
+        val anchor = dialogue.resolveAuthorizedReplyTo(
+            DialogueReplyRefInput(loop.conversationId, loop.originLedgerId, loop.anchorEventId),
+            expectedConversationId = loop.conversationId,
+            viewerDeviceId = loop.ownerId,
+        )
+        if (anchor?.role != "user" || (!payload.isPrivate && dialogue.findEvent(loop.anchorEventId)?.privateAudienceOnly == true)) {
+            evidenceId?.let { markEvidenceStatusLocked(it, PendingLoopEvidence.STATUS_DISCARDED) }
+            return@transaction OpenLoopCommitOutcome.Aborted("anchor_unavailable")
         }
 
         val eventId = "proactive:${payload.signalId}"
@@ -1158,9 +1264,14 @@ class OpenLoopStore(
                 sourceLabel = payload.sourceLabel.take(24),
                 actions = listOf("act", "mute"),
             ),
-            replyTo = loop.toReplyTo(),
+            replyTo = anchor,
             audienceOwnerId = if (payload.isPrivate) loop.ownerId else null,
             privateAudienceOnly = payload.isPrivate,
+            mailConsentReceipt = if (payload.isPrivate && payload.mailModelDestination != null) {
+                loop.authRef?.let(::getMailWatchLocked)?.let { source ->
+                    app.amber.cloud.gateway.DeviceToolMailbox.mailReceipt(source.pairedDeviceId, source.accountBinding, payload.mailModelDestination, "mailWatch")
+                }
+            } else null,
         )
         val inserted = dialogue.appendEventInActiveTransactionLocked(event)
         if (!inserted) {
@@ -1170,13 +1281,15 @@ class OpenLoopStore(
         val nextFingerprints = (loop.details.seenFingerprints.filterNot { it == payload.factFingerprint } + payload.factFingerprint)
             .takeLast(MAX_FACT_FINGERPRINTS)
         val nextDelivered = (loop.details.deliveredFactKeys + factKey).distinct().takeLast(MAX_FACT_FINGERPRINTS)
-        val nextLoopStatus = if (resolveLoopOnPublish || loop.kind == OpenLoopRecord.KIND_MAIL_WATCH) {
-            OpenLoopRecord.STATUS_RESOLVED
-        } else {
-            OpenLoopRecord.STATUS_ACTIVE
+        val nextAttempts = if (loop.kind == OpenLoopRecord.KIND_MAIL_WATCH) loop.attempts + 1 else loop.attempts
+        val nextLoopStatus = when {
+            resolveLoopOnPublish || loop.kind == OpenLoopRecord.KIND_MAIL_WATCH -> OpenLoopRecord.STATUS_RESOLVED
+            nextAttempts >= loop.maxAttempts -> OpenLoopRecord.STATUS_EXPIRED
+            else -> OpenLoopRecord.STATUS_ACTIVE
         }
         val updatedLoop = loop.copy(
             status = nextLoopStatus,
+            attempts = nextAttempts,
             version = loop.version + 1L,
             sourceHeadSeq = maxOf(loop.sourceHeadSeq, latestSeq),
             nextCheckAtMs = if (nextLoopStatus == OpenLoopRecord.STATUS_ACTIVE) nowMs + LOW_COMPLETENESS_RETRY_GAP_MS else null,
@@ -1255,9 +1368,8 @@ class OpenLoopStore(
                 )
             )
         }
-        db.prepare("UPDATE open_loop_evidence SET status=? WHERE status='pending' AND expires_at_ms<=?").use { stmt ->
-            stmt.bindText(1, PendingLoopEvidence.STATUS_EXPIRED)
-            stmt.bindLong(2, nowMs)
+        db.prepare("DELETE FROM open_loop_evidence WHERE expires_at_ms<=?").use { stmt ->
+            stmt.bindLong(1, nowMs)
             stmt.step()
         }
         return expiredCount
@@ -1278,17 +1390,22 @@ class OpenLoopStore(
     }
 
     private fun discardEvidenceForLoopLocked(loopId: String) {
-        db.prepare("UPDATE open_loop_evidence SET status=? WHERE loop_id=? AND status='pending'").use { stmt ->
-            stmt.bindText(1, PendingLoopEvidence.STATUS_DISCARDED)
-            stmt.bindText(2, loopId)
+        db.prepare("DELETE FROM open_loop_evidence WHERE loop_id=? AND status='pending'").use { stmt ->
+            stmt.bindText(1, loopId)
             stmt.step()
         }
     }
 
     private fun markEvidenceStatusLocked(evidenceId: String, status: String) {
-        db.prepare("UPDATE open_loop_evidence SET status=? WHERE id=?").use { stmt ->
-            stmt.bindText(1, status)
-            stmt.bindText(2, evidenceId)
+        val sql = if (status == PendingLoopEvidence.STATUS_DISCARDED) {
+            "DELETE FROM open_loop_evidence WHERE id=?"
+        } else {
+            "UPDATE open_loop_evidence SET status=? WHERE id=?"
+        }
+        db.prepare(sql).use { stmt ->
+            var index = 1
+            if (status != PendingLoopEvidence.STATUS_DISCARDED) stmt.bindText(index++, status)
+            stmt.bindText(index, evidenceId)
             stmt.step()
         }
     }
@@ -1432,6 +1549,8 @@ class OpenLoopStore(
     private data class MailWatchBlob(
         val filter: MailWatchFilter = MailWatchFilter(),
         val loopId: String? = null,
+        val pendingCandidates: List<MailDeltaCandidateItem> = emptyList(),
+        val pendingConfigVersion: Long? = null,
     )
 
     private fun getMailWatchLocked(id: String): MailWatchRecord? =
@@ -1472,7 +1591,7 @@ class OpenLoopStore(
             stmt.bindLong(19, record.expiresAtMs)
             stmt.bindLong(20, record.createdAtMs)
             stmt.bindLong(21, record.updatedAtMs)
-            stmt.bindText(22, json.encodeToString(MailWatchBlob(record.filter, record.loopId)))
+            stmt.bindText(22, json.encodeToString(MailWatchBlob(record.filter, record.loopId, record.pendingCandidates, record.pendingConfigVersion)))
             stmt.step()
         }
     }
@@ -1500,7 +1619,8 @@ class OpenLoopStore(
             if (record.gapToMs != null) stmt.bindLong(11, record.gapToMs) else stmt.bindNull(11)
             stmt.bindLong(12, record.expiresAtMs)
             stmt.bindLong(13, record.updatedAtMs)
-            stmt.bindText(14, json.encodeToString(MailWatchBlob(record.filter, record.loopId)))
+            val candidates = if (record.status == MailWatchRecord.STATUS_ACTIVE) record.pendingCandidates else emptyList()
+            stmt.bindText(14, json.encodeToString(MailWatchBlob(record.filter, record.loopId, candidates, record.pendingConfigVersion.takeIf { candidates.isNotEmpty() })))
             stmt.bindText(15, record.id)
             stmt.step()
         }
@@ -1532,6 +1652,8 @@ class OpenLoopStore(
             updatedAtMs = stmt.getLong(20),
             filter = blob.filter,
             loopId = blob.loopId,
+            pendingCandidates = blob.pendingCandidates,
+            pendingConfigVersion = blob.pendingConfigVersion,
         )
     }
 

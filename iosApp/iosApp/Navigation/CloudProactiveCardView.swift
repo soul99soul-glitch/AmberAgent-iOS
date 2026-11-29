@@ -575,12 +575,13 @@ struct CloudProactiveCardView: View {
         isErrorFeedback = false
 
         Task { @MainActor in
+            let scope = event.requiresConversationScope ? event.conversationId : nil
             var replyFeedbackError: String?
             let succeeded: Bool
             switch action {
             case .act:
                 if needsRepliedFeedback, let signalId {
-                    succeeded = await store.sendFeedback(signalId: signalId, action: .replied)
+                    succeeded = await store.sendFeedback(signalId: signalId, action: .replied, conversationId: scope)
                     needsRepliedFeedback = !succeeded
                     replyFeedbackError = succeeded ? nil : store.lastError
                 } else {
@@ -595,7 +596,7 @@ struct CloudProactiveCardView: View {
                 }
             case .snooze:
                 if let signalId {
-                    succeeded = await store.sendFeedback(signalId: signalId, action: .snooze)
+                    succeeded = await store.sendFeedback(signalId: signalId, action: .snooze, conversationId: scope)
                 } else {
                     inFlightAction = nil
                     isErrorFeedback = true
@@ -604,7 +605,7 @@ struct CloudProactiveCardView: View {
                 }
             case .mute:
                 if let signalId {
-                    succeeded = await store.sendFeedback(signalId: signalId, action: .muteTopic)
+                    succeeded = await store.sendFeedback(signalId: signalId, action: .muteTopic, conversationId: scope)
                 } else {
                     inFlightAction = nil
                     isErrorFeedback = true

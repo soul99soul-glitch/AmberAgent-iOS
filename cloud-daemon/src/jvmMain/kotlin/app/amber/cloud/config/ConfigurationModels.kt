@@ -46,6 +46,7 @@ import kotlinx.serialization.json.JsonObject
 @Serializable data class ConfigurationView(
     val gatewayId: String, val revision: Int, val model: ManagedModelSettings, val search: ManagedSearchSettings,
     val credentials: ConfiguredCredentials,
+    val mailModelDestination: String? = null,
     val supportedModelProviders: List<String> = listOf("openai", "claude"),
     val supportedSearchSources: List<String> = listOf("bing", "duckduckgo", "exa", "brave"),
 )

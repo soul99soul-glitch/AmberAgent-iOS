@@ -46,7 +46,7 @@ data class CloudToolDefinition(
     val parameters: InputSchema? = null,
     val taskHandler: (suspend (JsonObject, TaskCallContext) -> JsonElement)? = null,
     val ownerOnly: Boolean = false,
-    val handler: suspend (JsonObject) -> JsonElement = { error("工具需要任务调用上下文") },
+    val handler: suspend (JsonObject) -> JsonElement = { throw IllegalArgumentException("工具需要已认证任务身份") },
 )
 
 /**
@@ -292,7 +292,8 @@ class CloudToolRegistry(
             require(nested.isNotBlank()) { "recipe_run 需要 tool 和 args，不接受配方名或 steps" }
             return executeGate(nested, args["args"]?.jsonObject ?: JsonObject(emptyMap()), scope, context, recipeDepth + 1, principal)
         }
-        return def.taskHandler?.invoke(scopedArgs, requireNotNull(context) { "工具需要已认证任务身份" }) ?: def.handler(scopedArgs)
+        return if (context != null && def.taskHandler != null) def.taskHandler.invoke(scopedArgs, context)
+        else def.handler(scopedArgs)
     }
 
     companion object {

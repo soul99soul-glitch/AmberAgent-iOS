@@ -135,10 +135,12 @@ import Foundation
         let list: String
     }
 
-    func reminders(dueBefore: Date?, limit: Int) async throws -> [DesktopCalendarReminderRecord] {
+    func reminders(dueBefore: Date?, limit: Int, includeCompleted: Bool) async throws -> [DesktopCalendarReminderRecord] {
         let calendars = store.calendars(for: .reminder)
         guard !calendars.isEmpty else { return [] }
-        let predicate = store.predicateForReminders(in: calendars)
+        let predicate = includeCompleted
+            ? store.predicateForReminders(in: calendars)
+            : store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: calendars)
         let fetched: [RawReminderSnapshot] = await withCheckedContinuation { continuation in
             store.fetchReminders(matching: predicate) { reminders in
                 let snapshots = (reminders ?? []).map { reminder in

@@ -148,6 +148,7 @@ struct ChatComposerLocalState {
     var unifiedFollowupTargetRole: MacGatewayEndpointRole? = nil
     var sharePrefillNotice: String? = nil
     var localPendingReplyTo: MacGatewayCloudDialogueReplyTo? = nil
+    var scopedCloudReply: ScopedCloudReplyDraft?
 
     /// Consumes an explicit card follow-up target (if armed) while keeping the user's selected
     /// bottom-bar execution target intact for subsequent sends.
@@ -166,15 +167,17 @@ struct ChatComposerLocalState {
         takeUnifiedRemoteTarget().workItemId
     }
 
-    static func cloudDialogueFingerprint(text: String, targetWorkItemId: String?) -> String {
-        "\(targetWorkItemId ?? "main")\u{0000}\(text)"
+    static func cloudDialogueFingerprint(text: String, targetWorkItemId: String?, reply: MacGatewayMessageOriginRef? = nil) -> String {
+        let base = "\(targetWorkItemId ?? "main")\u{0000}\(text)"
+        return reply.map { base + "\u{0000}" + $0.canonicalKey } ?? base
     }
 
     mutating func beginCloudDialogueSubmit(
         text: String,
-        targetWorkItemId: String?
+        targetWorkItemId: String?,
+        reply: MacGatewayMessageOriginRef? = nil
     ) -> (requestId: String, generation: Int, fingerprint: String) {
-        let fingerprint = Self.cloudDialogueFingerprint(text: text, targetWorkItemId: targetWorkItemId)
+        let fingerprint = Self.cloudDialogueFingerprint(text: text, targetWorkItemId: targetWorkItemId, reply: reply)
         if let last = lastCloudDialogueFingerprint, last != fingerprint {
             activeCloudDialogueRequestId = UUID().uuidString.lowercased()
         }
@@ -190,6 +193,7 @@ struct ChatComposerLocalState {
         submittedText: String,
         submittedTargetWorkItemId: String?,
         submittedFingerprint: String,
+        currentReply: MacGatewayMessageOriginRef? = nil,
         isSubmittedTargetStillActive: Bool = true,
         currentInputText: inout String,
         selectedWorkItemId: inout String?,
@@ -203,7 +207,7 @@ struct ChatComposerLocalState {
             if receipt.state == .cancelled {
                 let currentFingerprint = Self.cloudDialogueFingerprint(
                     text: currentInputText,
-                    targetWorkItemId: selectedWorkItemId
+                    targetWorkItemId: selectedWorkItemId, reply: currentReply
                 )
                 if generation == cloudDialogueSubmitGeneration && currentFingerprint == submittedFingerprint {
                     cloudDialogueErrorMessage = "补充未被接收：原任务已结束。"
@@ -220,7 +224,8 @@ struct ChatComposerLocalState {
                 }
                 return
             }
-            if currentInputText == submittedText {
+            if currentInputText == submittedText,
+               Self.cloudDialogueFingerprint(text: currentInputText, targetWorkItemId: submittedTargetWorkItemId, reply: currentReply) == submittedFingerprint {
                 currentInputText = ""
             }
             if submittedTargetWorkItemId != nil,
@@ -236,7 +241,7 @@ struct ChatComposerLocalState {
         case .failure(let error):
             let currentFingerprint = Self.cloudDialogueFingerprint(
                 text: currentInputText,
-                targetWorkItemId: selectedWorkItemId
+                targetWorkItemId: selectedWorkItemId, reply: currentReply
             )
             if generation == cloudDialogueSubmitGeneration && currentFingerprint == submittedFingerprint {
                 if case MacGatewayError.conflict("task_terminal") = error {

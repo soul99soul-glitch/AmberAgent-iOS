@@ -75,9 +75,16 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         val resolvedConversationId = conversationId ?: targetWorkItem?.conversationId
         val effectiveConvForReply = resolvedConversationId ?: PRIMARY_CONVERSATION_ID.toString()
         val resolvedReplyTo = replyToRef?.let { ref ->
-            events.resolveAuthorizedReplyTo(ref, expectedConversationId = effectiveConvForReply, viewerIsOwner = true)
+            val workConversation = targetWorkItem?.conversationId ?: PRIMARY_CONVERSATION_ID.toString()
+            require(kind != "stop" && (targetWorkItem == null || effectiveConvForReply == workConversation)) {
+                "reply_target_unavailable"
+            }
+            events.resolveAuthorizedReplyTo(ref, expectedConversationId = effectiveConvForReply, viewerDeviceId = device.id)
                 ?: throw IllegalArgumentException("reply_target_unavailable")
         }
+        val quoteTarget = resolvedReplyTo?.let { events.findEvent(it.eventId) }
+        val privateQuote = quoteTarget?.privateAudienceOnly == true
+        require(!privateQuote || kind == "message") { "reply_target_unavailable" }
         val input = DialogueInput(
             id = UUID.randomUUID().toString(),
             deviceId = device.id,
@@ -94,6 +101,8 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
             observedSeq = observedSeq,
             ledgerId = ledgerId,
             replyTo = resolvedReplyTo,
+            privateAudienceOnly = privateQuote,
+            mailConsentReceipt = quoteTarget?.mailConsentReceipt.takeIf { privateQuote },
         )
         val (accepted, replayed) = events.accept(
             input,
@@ -111,7 +120,10 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         input.closedOnArrival || (input.kind == "stop" && events.disposition(input.id) == "cancelled")
 
     fun receipt(device: PairedDevice, requestId: String, legacyClient: Boolean = false): DialogueReceipt? =
-        events.find(device.id, requestId)?.takeUnless { legacyClient && rejectedForLegacy(it) }?.let { receipt(it, true) }
+        events.find(device.id, requestId)?.takeUnless {
+            (legacyClient && rejectedForLegacy(it)) ||
+                (it.privateAudienceOnly && events.findEvent(it.id)?.isVisibleTo(device.id) != true)
+        }?.let { receipt(it, true) }
     private fun receipt(input: DialogueInput, replayed: Boolean): DialogueReceipt {
         val work = if (input.workItemId != null) listOf(input.workItemId) else store.listWorkItems().filter { item -> item.sourceProvenance.any { it.messageId == "native:${input.id}" } }.map { it.workItemId }
         return DialogueReceipt(
@@ -160,7 +172,11 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
     }
     private suspend fun publish(id: String, text: String, input: DialogueInput) {
         if (text.isBlank() || events.hasEvent(id)) return
-        persistReply(id, text)
+        if (input.privateAudienceOnly) {
+            persistScopedReply?.invoke(input.conversationId, id, text, true)
+        } else {
+            persistReply(id, text)
+        }
         // Existing native clients recognize ack:* without workItemId as nonterminal feedback.
         // Preserve that contract for milestones and keepalives as well as the initial acknowledgement.
         events.append(
@@ -179,6 +195,8 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
                 parentRunId = input.parentRunId,
                 observedSeq = input.observedSeq,
                 ledgerId = input.ledgerId,
+                privateAudienceOnly = input.privateAudienceOnly,
+                audienceOwnerId = if (input.privateAudienceOnly) input.deviceId else null,
             )
         )
     }
@@ -257,10 +275,12 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         triggers: List<RouterTriggerEvent>,
         replies: List<String>,
         containsPrivateDeviceData: Boolean = false,
+        mailConsentReceipt: String? = null,
     ) {
         triggers.mapNotNull {it.sourceMessageId?.removePrefix("native:")}.forEach {id->
             events.pending("message").firstOrNull {it.id==id}?.let {
                 feedbackMutex.withLock {
+                    val privateReply = containsPrivateDeviceData || it.privateAudienceOnly
                     val work = workFor(it)
                     val visible = replies.mapNotNull { raw ->
                         if (work.isNotEmpty()) commentaryText(raw)
@@ -268,12 +288,12 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
                     }
                     visible.forEachIndexed { n, text ->
                         if (persistScopedReply != null) {
-                            persistScopedReply.invoke(it.conversationId, "reply:${it.id}:$n", text, containsPrivateDeviceData)
-                        } else {
+                            persistScopedReply.invoke(it.conversationId, "reply:${it.id}:$n", text, privateReply)
+                        } else if (!privateReply) {
                             persistReply("reply:${it.id}:$n", text)
                         }
                     }
-                    events.routerResult(it, visible, privateAudienceOnly = containsPrivateDeviceData);enqueued.remove(id)
+                    events.routerResult(it, visible, privateAudienceOnly = privateReply, mailConsentReceipt = mailConsentReceipt);enqueued.remove(id)
                     val state = feedback[id]
                     if (visible.isNotEmpty() && state != null) {
                         state.draftJob?.cancel()
@@ -351,6 +371,7 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         }
     }
     private suspend fun resumeFeedback(input: DialogueInput) = feedbackMutex.withLock {
+        if (input.privateAudienceOnly) return@withLock
         if (input.id !in feedback) {
             // Monotonic time starts afresh after restart; durable window IDs still prevent repeat bubbles.
             val state = Feedback(input, clockMs())

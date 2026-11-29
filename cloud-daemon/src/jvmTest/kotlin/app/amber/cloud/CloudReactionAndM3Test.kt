@@ -134,6 +134,22 @@ class CloudReactionAndM3Test {
         assertTrue(rReplay.replayed)
         assertEquals(r1.seq, rReplay.seq)
 
+        // A missing or blank emoji must never erase an existing reaction.
+        for (field in listOf("", ",\"emoji\":\" \"")) {
+            val malformed = client.put("/v2/dialogue/messages/evt-msg-2/reaction") {
+                bearerAuth(token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"conversationId":"$convId","originLedgerId":"$DEFAULT_CLOUD_ORIGIN_LEDGER_ID","requestId":"bad-withdraw","baseSeq":${r1.seq}$field}""")
+            }
+            assertEquals(HttpStatusCode.BadRequest, malformed.status)
+        }
+        val selfReaction = client.put("/v2/dialogue/messages/evt-msg-1/reaction") {
+            bearerAuth(token)
+            contentType(ContentType.Application.Json)
+            setBody("""{"conversationId":"$convId","originLedgerId":"$DEFAULT_CLOUD_ORIGIN_LEDGER_ID","requestId":"self","emoji":"👍"}""")
+        }
+        assertEquals(HttpStatusCode.BadRequest, selfReaction.status)
+
         // 3. Different requestId with SAME current value -> 200 OK unchanged=true, no new event
         val sameVal = client.put("/v2/dialogue/messages/evt-msg-2/reaction") {
             header(HttpHeaders.Authorization, "Bearer $token")
@@ -245,6 +261,119 @@ class CloudReactionAndM3Test {
 
         shutdownKernel(kernel)
         dir.deleteRecursively()
+    }
+
+    @Test
+    fun reopening_an_old_ledger_restores_private_quote_descendants_only_with_matching_provenance() {
+        val dir = Files.createTempDirectory("legacy-quote-audience").toFile()
+        val primary = PRIMARY_CONVERSATION_ID.toString()
+        val source = DialogueEvent("card", DialogueEventKinds.ASSISTANT_REPLY, "assistant", "private",
+            "topic", privateAudienceOnly = true, audienceOwnerId = "owner")
+        val ref = DialogueReplyTo(primary, DEFAULT_CLOUD_ORIGIN_LEDGER_ID, source.id, "assistant", source.text)
+        CloudOrchestrationStore(dir).use { store ->
+            val dialogue = store.dialogue
+            dialogue.append(source)
+            val oldQuote = DialogueInput("quote", "other", "old", "message", "private follow-up", "topic", replyTo = ref)
+            dialogue.accept(oldQuote, "fingerprint")
+            dialogue.append(DialogueEvent("answer", DialogueEventKinds.ASSISTANT_REPLY, "assistant", "derived",
+                "topic", causedByInputId = oldQuote.id))
+            dialogue.append(DialogueEvent("wrong-ledger", DialogueEventKinds.USER_MESSAGE, "user", "other",
+                "topic", replyTo = ref.copy(originLedgerId = "another-ledger", preview = "unrelated")))
+            // Simulate the on-disk schema immediately preceding the audience repair.
+            androidx.sqlite.driver.bundled.BundledSQLiteDriver().open(store.dbFile.absolutePath).use { db ->
+                db.prepare("DROP TABLE dialogue_migrations").use { it.step() }
+            }
+        }
+        try {
+            CloudOrchestrationStore(dir).use { store ->
+                val dialogue = store.dialogue
+                assertEquals("cancelled", dialogue.disposition("quote"))
+                assertTrue(dialogue.findById("quote")!!.privateAudienceOnly)
+                assertEquals("owner", dialogue.findEvent("answer")!!.audienceOwnerId)
+                assertEquals(listOf("wrong-ledger"), dialogue.page(0, 100).items.map { it.id })
+                assertEquals(listOf("wrong-ledger"), dialogue.page(0, 100, conversationId = primary, viewerDeviceId = "other").items.map { it.id })
+                assertEquals(4, dialogue.page(0, 100, conversationId = primary, viewerDeviceId = "owner").items.size)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun private_card_its_reaction_and_quoted_turn_require_the_original_conversation_and_device() = testApplication {
+        val dir = Files.createTempDirectory("private-reactions").toFile()
+        val (state, kernel) = newTestKernel(dir)
+        val (owner, token) = pairOwnerDevice(state)
+        val (_, otherToken) = pairOwnerDevice(state, "Other")
+        val conversationId = PRIMARY_CONVERSATION_ID.toString()
+        val dialogue = kernel.orchestrationStore.dialogue
+        val card = DialogueEvent(
+            id = "proactive:private_card", kind = DialogueEventKinds.PROACTIVE_MESSAGE, role = "assistant",
+            text = "fixture private excerpt", topicId = "card", conversationId = conversationId,
+            privateAudienceOnly = true, audienceOwnerId = owner.id,
+            proactive = ProactiveEventMeta("private_card", "mail:watch:fixture", "MAIL_WATCH", "fixture private title"),
+        )
+        dialogue.append(card)
+        dialogue.append(DialogueEvent(id = "old+primary", kind = DialogueEventKinds.ASSISTANT_REPLY, role = "assistant",
+            text = "ordinary", topicId = "ordinary"))
+        application {
+            configureDialogueRoutes(state, kernel)
+            configureProactiveRoutes(state, kernel)
+        }
+        suspend fun events(bearer: String, conversation: String?, limit: Int = 100): List<DialogueEvent> {
+            val response = client.get("/v2/dialogue/events") {
+                bearerAuth(bearer)
+                header("X-Amber-Dialogue-Version", "1")
+                header("X-Amber-Dialogue-Features", "reply-ref-v1,reaction-v1")
+                conversation?.let { parameter("conversationId", it) }
+                parameter("limit", limit)
+            }
+            assertEquals(HttpStatusCode.OK, response.status)
+            return json.decodeFromString<DialoguePage>(response.bodyAsText()).items
+        }
+        suspend fun react(bearer: String, id: String) = client.put("/v2/dialogue/messages/$id/reaction") {
+            bearerAuth(bearer)
+            contentType(ContentType.Application.Json)
+            setBody("""{"requestId":"reaction-test","conversationId":"$conversationId","originLedgerId":"cloud-main","emoji":"👍"}""")
+        }
+        suspend fun quote(bearer: String) = client.post("/v2/dialogue/messages") {
+            bearerAuth(bearer)
+            header("X-Amber-Dialogue-Version", "1")
+            header("X-Amber-Dialogue-Features", "reply-ref-v1")
+            contentType(ContentType.Application.Json)
+            setBody("""{"requestId":"quote","text":"请确认","conversationId":"$conversationId","replyTo":{"conversationId":"$conversationId","originLedgerId":"cloud-main","eventId":"${card.id}"}}""")
+        }
+        try {
+            assertEquals(listOf("old+primary"), events(otherToken, conversationId, limit = 1).map { it.id })
+            assertEquals(HttpStatusCode.OK, react(otherToken, "old%2Bprimary").status)
+            assertEquals(HttpStatusCode.NotFound, react(otherToken, card.id).status)
+            assertEquals(HttpStatusCode.BadRequest, quote(otherToken).status)
+            assertEquals(HttpStatusCode.NotFound, client.get("/v2/proactive/signals/private_card") { bearerAuth(otherToken) }.status)
+            assertEquals(HttpStatusCode.NotFound, client.post("/v2/proactive/signals/private_card/feedback") {
+                bearerAuth(otherToken)
+                setBody("""{"action":"dismiss"}""")
+            }.status)
+
+            assertEquals(HttpStatusCode.OK, react(token, card.id).status)
+            val response = quote(token)
+            assertEquals(HttpStatusCode.Accepted, response.status)
+            val quoteId = json.decodeFromString<DialogueReceipt>(response.bodyAsText()).eventId
+            kotlinx.coroutines.withTimeout(5_000) {
+                while (!dialogue.isConsumed(quoteId)) kotlinx.coroutines.delay(10)
+            }
+            val authorized = events(token, conversationId)
+            assertEquals(card.text, authorized.single { it.id == quoteId }.replyTo?.preview)
+            val privateIds = authorized.filter { it.privateAudienceOnly }.map { it.id }.toSet()
+            assertTrue(privateIds.containsAll(listOf(card.id, quoteId, "reply:$quoteId:0")))
+            assertTrue(authorized.any { it.targetEventId == card.id && it.id in privateIds })
+            for (page in listOf(events(otherToken, conversationId), events(token, null), events(token, "other"))) {
+                assertTrue(page.none { it.id in privateIds || it.replyTo?.preview == card.text })
+            }
+            assertTrue(kernel.proactiveRunHistoryStore.recent(20).none { it.title == card.proactive!!.title })
+        } finally {
+            shutdownKernel(kernel)
+            dir.deleteRecursively()
+        }
     }
 
     @Test
@@ -382,16 +511,10 @@ class CloudReactionAndM3Test {
         val convId = PRIMARY_CONVERSATION_ID.toString()
 
         fun seedUser(id: String, text: String) {
-            store.dialogue.append(
-                DialogueEvent(
-                    id = id,
-                    kind = DialogueEventKinds.USER_MESSAGE,
-                    role = "user",
-                    text = text,
-                    topicId = "topic-1",
-                    conversationId = convId,
-                    ledgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
-                )
+            store.dialogue.accept(
+                DialogueInput(id = id, kind = "message", deviceId = "owner-1", requestId = id, text = text,
+                    topicId = "topic-1", conversationId = convId, ledgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID),
+                fingerprint = id,
             )
         }
 
@@ -440,6 +563,17 @@ class CloudReactionAndM3Test {
                 )
             )
         )
+
+        assertTrue(service.matchBriefSocialRule("Thanks, please check tomorrow").isEmpty())
+        seedUser("u-scope", "搞定了，谢谢")
+        val scoped = CloudAgentReactionService.TurnReactionContext(
+            turnId = "turn:u-scope", ownerId = "owner-1", conversationId = convId, anchorEventId = "u-scope",
+            userText = "搞定了，谢谢", assistantText = "不客气",
+        )
+        assertNull(service.evaluateCompletedTurn(scoped.copy(ownerId = "other")))
+        assertNull(service.evaluateCompletedTurn(scoped.copy(conversationId = "other")))
+        assertNull(service.evaluateCompletedTurn(scoped.copy(originLedgerId = "other")))
+        assertNull(service.evaluateCompletedTurn(scoped.copy(assistantText = "还没搞定")))
 
         // 4. Clear brief social gratitude ("搞定了，谢谢") -> emits reaction, deterministic dedup on retry
         seedUser("u-thanks-1", "搞定了，谢谢")
@@ -541,6 +675,73 @@ class CloudReactionAndM3Test {
 
         store.close()
         dir.deleteRecursively()
+    }
+
+    @Test
+    fun eligible_existing_commitment_extraction_can_supply_a_reaction_without_a_second_request() = runBlocking {
+        val dir = Files.createTempDirectory("extracted-reaction-turn").toFile()
+        val requests = java.util.concurrent.atomic.AtomicInteger()
+        val model = CloudModelClient { messages, _ ->
+            val prompt = messages.first().toText()
+            if (prompt.contains("对话隐式承诺提取器")) {
+                requests.incrementAndGet()
+                if (prompt.contains("reaction")) UIMessage.assistant("""{"commitments":[],"reaction":"❤️"}""")
+                else UIMessage.assistant("""{"commitments":[]}""")
+            } else UIMessage.assistant("祝你明天庆祝愉快！")
+        }
+        val (state, kernel) = newTestKernel(dir, model)
+        try {
+            kernel.proactiveEngine.restraintGate.updateConfig(commitmentExtractionEnabled = true)
+            val (owner, _) = pairOwnerDevice(state)
+            val receipt = kernel.nativeDialogue.submit(owner, "celebration-plans", "好开心，明天打算去庆祝")
+            kotlinx.coroutines.withTimeout(5_000) {
+                while (!kernel.orchestrationStore.dialogue.isConsumed(receipt.eventId)) kotlinx.coroutines.delay(10)
+                kernel.router.awaitIdle()
+                kernel.commitmentExtractor.awaitIdle()
+            }
+            assertEquals(1, requests.get())
+            val result = kernel.orchestrationStore.dialogue.page(0, 100).items.single {
+                it.kind == DialogueEventKinds.MESSAGE_REACTION && it.targetEventId == receipt.eventId
+            }
+            assertEquals("❤️", result.emoji)
+        } finally {
+            shutdownKernel(kernel)
+            dir.deleteRecursively()
+        }
+        Unit
+    }
+
+    @Test
+    fun native_tool_loop_exhaustion_never_creates_a_turn_end_reaction() = runBlocking {
+        val dir = Files.createTempDirectory("unfinished-reaction-turn").toFile()
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val model = object : CloudModelClient {
+            override suspend fun generateReply(messages: List<UIMessage>, tools: List<Tool>) = UIMessage.assistant("{}")
+            override suspend fun streamReply(messages: List<UIMessage>, tools: List<Tool>, onActivity: (StreamActivity) -> Unit): UIMessage {
+                val call = calls.incrementAndGet()
+                return UIMessage.assistant("").copy(parts = listOf(
+                    UIMessagePart.Text("我再查一下。"),
+                    UIMessagePart.Tool("time-$call", "current_time", "{}"),
+                ))
+            }
+        }
+        val (state, kernel) = newTestKernel(dir, model)
+        try {
+            val (owner, _) = pairOwnerDevice(state)
+            val receipt = kernel.nativeDialogue.submit(owner, "tool-loop", "搞定了，谢谢")
+            kotlinx.coroutines.withTimeout(5_000) {
+                while (!kernel.orchestrationStore.dialogue.isConsumed(receipt.eventId)) kotlinx.coroutines.delay(10)
+                kernel.router.awaitIdle()
+            }
+            assertTrue(calls.get() > 1)
+            val page = kernel.orchestrationStore.dialogue.page(0, 100)
+            assertTrue(page.items.any { it.kind == DialogueEventKinds.ASSISTANT_REPLY && it.causedByInputId == receipt.eventId })
+            assertTrue(page.items.none { it.kind == DialogueEventKinds.MESSAGE_REACTION })
+        } finally {
+            shutdownKernel(kernel)
+            dir.deleteRecursively()
+        }
+        Unit
     }
 
     @Test

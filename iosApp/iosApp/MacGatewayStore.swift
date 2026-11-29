@@ -290,6 +290,7 @@ final class MacGatewayStore {
     var cloudDialogueLastError: String?
     var cloudDialogueTransportState: MacGatewayCloudDialogueTransportState = .unknown
     var cloudDialogueFeatureSupport = MacGatewayDialogueFeatureSupport()
+    var cloudDialogueInteractionHistoryCursor: Int64?
     var cloudDialogueReactionLedger = MacGatewayReactionFoldingLedger()
     var cloudDialogueAnimatedReactionKeys: Set<String> = []
     var cloudDialogueReactionNotice: String? = nil
@@ -334,6 +335,7 @@ final class MacGatewayStore {
     /// the refresh after a decision overlap).
     @ObservationIgnored var requestGeneration = (status: 0, schedules: 0, board: 0, cloudAgents: 0)
     @ObservationIgnored var hasCheckedCloudSoulOnConnect = false
+    @ObservationIgnored var initialCloudSoulSync: Task<Void, Never>?
     @ObservationIgnored weak var boundSoulStore: AgentSoulStore?
     @ObservationIgnored weak var boundSharedSettings: IOSSharedSettingsStore? {
         didSet {
@@ -387,10 +389,13 @@ final class MacGatewayStore {
             self.shareWorkspaceArtifactsEnabled = defaults.bool(forKey: Self.shareWorkspaceArtifactsKey)
             self.pendingDeviceContextRemoteDelete = defaults.bool(forKey: Self.pendingDeviceContextDeleteKey)
             self.cloudDialogueLastViewedSeq = Int64(defaults.integer(forKey: Self.cloudDialogueLastViewedSeqKey))
-            bindCloudSoulStoreIfNeeded()
         }
 
         loadPersistedConnection()
+        if endpointRole == .cloud {
+            bindCloudSoulStoreIfNeeded()
+            startInitialCloudSoulSync()
+        }
 
         if !isChildSlot, endpointRole == .cloud {
             self.macSlot = MacGatewayStore(
@@ -419,6 +424,10 @@ final class MacGatewayStore {
         if connection == nil, client == nil,
            defaults.data(forKey: connectionStorageKey) != nil || defaults.data(forKey: Self.legacyConnectionKey) != nil {
             loadPersistedConnection()
+            if endpointRole == .cloud {
+                bindCloudSoulStoreIfNeeded(boundSoulStore ?? .shared)
+                startInitialCloudSoulSync()
+            }
         }
     }
 
@@ -771,6 +780,12 @@ final class MacGatewayStore {
                 addrs: saved.addrs, port: saved.port, fingerprint: saved.fingerprint, token: response.token, transport: pairingTransport
             )
             client = pairedClient
+            if endpointRole == .cloud {
+                initialCloudSoulSync?.cancel()
+                initialCloudSoulSync = nil
+                hasCheckedCloudSoulOnConnect = false
+                bindCloudSoulStoreIfNeeded(soulStore ?? boundSoulStore ?? .shared)
+            }
             loadPersistedCloudTasks()
             loadPersistedCloudDialogueState()
             if pendingPairing == payload { pendingPairing = nil }
@@ -783,7 +798,8 @@ final class MacGatewayStore {
                     bootstrapSnapshot = try await pairedClient.requestPairingBootstrapSync(clientPublicJwk: ephemeralKeyPair?.publicJwk)
                     guard self.client === pairedClient else { return }
                 }
-                if let bootstrapSnapshot {
+                if var bootstrapSnapshot {
+                    if endpointRole != .cloud { bootstrapSnapshot.soul = nil }
                     let applied = try IOSPairingBootstrapImporter.apply(
                         snapshot: bootstrapSnapshot,
                         privateKey: ephemeralKeyPair?.privateKey,
@@ -808,6 +824,7 @@ final class MacGatewayStore {
             }
 
             if pairingTransport == nil {
+                startInitialCloudSoulSync()
                 await enablePush()
                 await refresh()
             }
@@ -870,6 +887,8 @@ final class MacGatewayStore {
             status = latest
             isReachable = true
             if endpointRole == .cloud {
+                await initialCloudSoulSync?.value
+                guard self.client === client else { return }
                 let forceSoulPull = !hasCheckedCloudSoulOnConnect
                 hasCheckedCloudSoulOnConnect = true
                 await syncCloudSoulIfNeeded(
@@ -1341,6 +1360,8 @@ final class MacGatewayStore {
         lastBootstrapSyncSummary = nil
         pendingImportOperation = IOSCloudPendingOperation()
         cloudDialogueTransportState = .unknown
+        initialCloudSoulSync?.cancel()
+        initialCloudSoulSync = nil
         hasCheckedCloudSoulOnConnect = false
         if endpointRole == .cloud {
             (boundSoulStore ?? .shared).handleGatewayUnpaired()

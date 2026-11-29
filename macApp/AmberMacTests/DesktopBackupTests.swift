@@ -267,6 +267,37 @@ import XCTest
         XCTAssertEqual(service.insights.value(.recap, for: original)?.text, "saved recap")
     }
 
+    func testRestoringSyncedUidTwiceReusesCitationTargetAndRollsBackOnlyNewRows() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let original = DesktopConversation(title: "source")
+        let storage = Storage([original])
+        let service = coordinator(storage, directory: directory)
+        var shared = DesktopMemoryRecord(content: "共享偏好")
+        shared.id = 7
+        shared.uid = UUID().uuidString.lowercased()
+        shared.syncedRev = 3
+        var value = try payload([original])
+        value.memories = [shared]
+        _ = try await service.restore(value)
+        let existing = try XCTUnwrap(service.knowledge.memories.first)
+        let replay = try await service.restore(value)
+        XCTAssertEqual(replay.memoryCount, 0)
+        XCTAssertEqual(storage.memoryMappings.last, [7: existing.id])
+        var topic = DesktopMemoryRecord(content: "新主题", kind: .topic)
+        topic.id = 8
+        topic.memberIds = [7]
+        value.memories.append(topic)
+        storage.failAtSave = storage.saves + 1
+        do {
+            _ = try await service.restore(value)
+            XCTFail("Expected restore to fail")
+        } catch {}
+        XCTAssertEqual(service.knowledge.memories, [existing])
+        XCTAssertEqual(storage.memoryMappings.last?[7], existing.id)
+        XCTAssertNotEqual(storage.memoryMappings.last?[8], existing.id)
+    }
+
     func testRestoredMemoryIDsAndSourcesUseCopiedConversationNamespace() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

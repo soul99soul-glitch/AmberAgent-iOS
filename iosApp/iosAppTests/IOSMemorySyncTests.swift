@@ -138,6 +138,130 @@ final class IOSMemorySyncTests: XCTestCase {
         XCTAssertEqual(mutationNotifications, 0)
     }
 
+    func testNextBatchRechecksPrivacyAndWithdrawalSurvivesLostAcknowledgement() async throws {
+        actor Transport {
+            var batches: [[IOSCloudMemoryBatchOp]] = []
+            var waitingForRequest: CheckedContinuation<Void, Never>?
+            var releaseRequest: CheckedContinuation<Void, Never>?
+
+            func waitForFirstRequest() async {
+                if batches.isEmpty {
+                    await withCheckedContinuation { waitingForRequest = $0 }
+                }
+            }
+
+            func completeFirstRequest() { releaseRequest?.resume(); releaseRequest = nil }
+
+            func record(_ ops: [IOSCloudMemoryBatchOp]) async {
+                batches.append(ops)
+                if batches.count == 1 {
+                    waitingForRequest?.resume()
+                    waitingForRequest = nil
+                    await withCheckedContinuation { releaseRequest = $0 }
+                }
+            }
+        }
+        let transport = Transport()
+        let (persistence, store, root, _, originalRecords) = try makeIsolatedContext { request, _ in
+            let url = try XCTUnwrap(request.url)
+            if request.httpMethod == "POST" {
+                let ops = try JSONDecoder().decode(IOSCloudMemoryBatchRequest.self, from: try XCTUnwrap(request.httpBody)).ops
+                await transport.record(ops)
+                let results = ops.map { IOSCloudMemoryBatchOpResult(opId: $0.opId, uid: $0.uid, status: "applied", rev: 9) }
+                return Self.httpResponse(url: url, status: 200, body: try JSONEncoder().encode(IOSCloudMemoryBatchResponse(results: results, memoryRev: 9)))
+            }
+            return Self.httpResponse(url: url, status: 200, body: Data(#"{"items":[],"nextRev":9,"hasMore":false}"#.utf8))
+        }
+        defer {
+            IosMemoryFactory.shared.replaceAll(records: originalRecords)
+            try? FileManager.default.removeItem(at: root)
+        }
+        for i in 0...50 {
+            _ = IosMemoryFactory.shared.addMemory(scope: .longTerm, kind: .note, content: "同步记录 \(i)",
+                                                 assistantId: IosMemoryFactory.shared.LONG_TERM_MEMORY_ID)
+        }
+        let isolated = IosMemoryFactory.shared.addMemory(scope: .longTerm, kind: .note, content: "独立助手",
+                                                         assistantId: "private-assistant")
+        XCTAssertTrue(persistence.persist(previousRecords: []))
+        let first = try XCTUnwrap(persistence.records.first)
+        let last = persistence.records[50]
+        let sentUid = try XCTUnwrap(persistence.syncMeta(for: first.id)).uid
+        let withheldUid = try XCTUnwrap(persistence.syncMeta(for: last.id)).uid
+        let isolatedUid = try XCTUnwrap(persistence.syncMeta(for: isolated.id)).uid
+        let coordinator = IOSCloudMemorySyncCoordinator.forStore(store)
+        coordinator.debounceDuration = .seconds(3600)
+        let task = Task { await store.syncCloudMemoryIfNeeded(trigger: .manualRefresh, observedRev: nil, persistence: persistence) }
+        await transport.waitForFirstRequest()
+        // The first request reached the cloud. Its response may disappear after a switch change or process exit.
+        persistence.load()
+        let prior = persistence.records
+        _ = IosMemoryFactory.shared.updateContent(id: first.id, content: "我的密码已更新")
+        XCTAssertTrue(persistence.persist(previousRecords: prior))
+        XCTAssertTrue(persistence.setLocalOnly(true, for: last.id))
+        store.setCloudMemorySyncEnabled(false, persistence: persistence)
+        await transport.completeFirstRequest()
+        await task.value
+        let initial = await transport.batches
+        XCTAssertEqual(initial.count, 1)
+        XCTAssertEqual(store.cloudMemoryCursor(), 0)
+
+        persistence.load()
+        coordinator.setMemorySyncEnabled(true, defaults: store.defaults, gatewayId: store.connection?.gatewayId)
+        await store.syncCloudMemoryIfNeeded(trigger: .manualRefresh, observedRev: nil, persistence: persistence)
+        let batches = await transport.batches
+        let sent = batches.flatMap { $0 }
+        XCTAssertFalse(sent.contains { $0.uid == withheldUid || $0.uid == isolatedUid })
+        XCTAssertFalse(sent.contains { $0.record?.content == "我的密码已更新" })
+        XCTAssertTrue(sent.contains { $0.uid == sentUid && $0.op == "delete" && $0.record == nil })
+        XCTAssertEqual(persistence.records.first { $0.id == first.id }?.content, "我的密码已更新")
+        XCTAssertNotEqual(persistence.syncMeta(for: first.id)?.uid, sentUid)
+    }
+
+    func testPullKeepsPendingEditAndFiltersPrivateCloudRecords() throws {
+        let (persistence, _, root, _, originalRecords) = try makeIsolatedContext { _, _ in throw URLError(.badURL) }
+        defer {
+            IosMemoryFactory.shared.replaceAll(records: originalRecords)
+            try? FileManager.default.removeItem(at: root)
+        }
+        var remote = IOSCloudSyncMemory(uid: "shared", rev: 4, scope: "long_term", kind: "note", content: "共享旧版")
+        try persistence.applyRemoteSyncChanges([remote])
+        let record = try XCTUnwrap(persistence.records.first)
+        let before = persistence.records
+        _ = IosMemoryFactory.shared.updateContent(id: record.id, content: "编辑后的新版")
+        XCTAssertTrue(persistence.persist(previousRecords: before))
+        remote.rev = 5
+        try persistence.applyRemoteSyncChanges([
+            remote, IOSCloudSyncMemory(uid: "private", rev: 6, scope: "core", kind: "note", content: "我的密码已更换"),
+            IOSCloudSyncMemory(uid: "short", rev: 7, scope: "short_term", kind: "note", content: "短期条目")
+        ])
+        XCTAssertEqual(persistence.records.map(\.content), ["编辑后的新版"])
+        XCTAssertEqual(persistence.dirtySyncRecords().first?.baseRev, 4)
+        try persistence.markUnsyncedRecordsDirtyAfterReset(knownCloudUids: [])
+        XCTAssertEqual(persistence.dirtySyncRecords().first?.baseRev, 4)
+    }
+
+    func testFailedPageWriteKeepsCursorForRetry() async throws {
+        let (persistence, store, root, _, originalRecords) = try makeIsolatedContext { request, _ in
+            let item = IOSCloudSyncMemory(uid: "disk-test", rev: 12, scope: "core", kind: "note", content: "磁盘恢复后可读")
+            let page = IOSCloudMemoryChangesResponse(items: [item], nextRev: 12, hasMore: false)
+            return Self.httpResponse(url: try XCTUnwrap(request.url), status: 200, body: try JSONEncoder().encode(page))
+        }
+        defer {
+            IosMemoryFactory.shared.replaceAll(records: originalRecords)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let file = root.appendingPathComponent("memories.json")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        await store.syncCloudMemoryIfNeeded(trigger: .manualRefresh, observedRev: nil, persistence: persistence)
+        XCTAssertEqual(store.cloudMemoryCursor(), 0)
+        XCTAssertTrue(persistence.records.isEmpty)
+        try FileManager.default.removeItem(at: file)
+        await store.syncCloudMemoryIfNeeded(trigger: .manualRefresh, observedRev: nil, persistence: persistence)
+        XCTAssertEqual(store.cloudMemoryCursor(), 12)
+        persistence.load()
+        XCTAssertEqual(persistence.records.first?.content, "磁盘恢复后可读")
+    }
+
     func testDuplicateConflictLocalOnlySensitiveTombstoneAndResetRequired() async throws {
         actor MockServer {
             var pushedUids: [String] = []
@@ -265,7 +389,7 @@ final class IOSMemorySyncTests: XCTestCase {
         XCTAssertEqual(persistence.tombstones.first?.dirty, false)
         XCTAssertEqual(persistence.tombstones.first?.deletedConfirmedAtMs, 2_000)
 
-        let purged = persistence.purgeExpiredTombstones(nowMs: 2_000 + 30 * 24 * 60 * 60 * 1_000 + 1)
+        let purged = try persistence.purgeExpiredTombstones(nowMs: 2_000 + 30 * 24 * 60 * 60 * 1_000 + 1)
         XCTAssertEqual(purged, 1)
         XCTAssertTrue(persistence.tombstones.isEmpty)
 

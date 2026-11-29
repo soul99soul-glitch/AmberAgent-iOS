@@ -14,6 +14,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CloudProactivePersistenceTest {
@@ -24,6 +26,57 @@ class CloudProactivePersistenceTest {
             .atZone(zoneId)
             .toInstant()
             .toEpochMilli()
+
+    @Test
+    fun `heartbeat replay honors current mute and quiet hours without charging either budget again`() {
+        val dir = Files.createTempDirectory("heartbeat-replay").toFile()
+        try {
+            val file = File(dir, "restraint.json")
+            val day = epochMsAt(2026, 11, 23, 10, 0)
+            val night = epochMsAt(2026, 11, 23, 23, 0)
+            fun gate() = ProactiveRestraintGate(persistenceFile = file, heartbeatSeed = HeartbeatConfig(intervalMinutes = 30))
+            fun ProactiveRestraintGate.deliver(id: String, time: Long) =
+                evaluateAndConsumeHeartbeatDelivery(id, "topic", "private question about a public fact", 20, true, time, false)
+            assertIs<RestraintVerdict.AllowedToPush>(gate().deliver("one", day))
+            val reloaded = gate()
+            assertIs<RestraintVerdict.SuppressedQuietHours>(reloaded.deliver("one", night))
+            assertIs<RestraintVerdict.AllowedToPush>(reloaded.deliver("one", day))
+            assertIs<RestraintVerdict.DeferredByBudget>(reloaded.deliver("two", day))
+            assertTrue(reloaded.peekBufferedPulseItems().isEmpty())
+            reloaded.muteTopicForDays("topic", day)
+            assertIs<RestraintVerdict.DeferredByBudget>(gate().deliver("one", day))
+            val snapshot = gate().statusSnapshot(day)
+            assertEquals(1, snapshot.pushesToday)
+            assertEquals(1, snapshot.heartbeatDeliveriesToday)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `heartbeat reservations respect off and quiet and do not cross local days`() {
+        val day = epochMsAt(2026, 11, 23, 22, 0)
+        val night = epochMsAt(2026, 11, 23, 23, 0)
+        val nextDay = epochMsAt(2026, 11, 24, 8, 0)
+        val gate = ProactiveRestraintGate()
+        assertNull(gate.reserveHeartbeatTokens(100, day))
+        gate.updateConfig(heartbeatIntervalMinutes = 30, heartbeatMaxTokensPerDay = 500)
+        val firstDay = assertNotNull(gate.tryReserveHeartbeatDig(day))
+        gate.refundUndispatchedHeartbeatDig(firstDay)
+        assertEquals(0, gate.statusSnapshot(day).heartbeatDigsToday)
+        val staleReservation = assertNotNull(gate.tryReserveHeartbeatDig(day))
+        val first = assertNotNull(gate.reserveHeartbeatTokens(100, day))
+        assertNull(gate.reserveHeartbeatTokens(100, night))
+        assertEquals(0, gate.statusSnapshot(nextDay).heartbeatTokensReservedToday)
+        assertNotNull(gate.reserveHeartbeatTokens(500, nextDay))
+        assertTrue(gate.tryConsumeHeartbeatDig(nextDay))
+        gate.refundUndispatchedHeartbeatDig(staleReservation)
+        assertEquals(1, gate.statusSnapshot(nextDay).heartbeatDigsToday)
+        gate.settleHeartbeatTokens(first, 25, nextDay)
+        assertNull(gate.reserveHeartbeatTokens(1, day))
+        assertEquals(500, gate.statusSnapshot(nextDay).heartbeatTokensUsedToday)
+        assertEquals(500, gate.statusSnapshot(nextDay).heartbeatTokensReservedToday)
+    }
 
     @Test
     fun `L1 filter persists watchtower snapshots and dedup keys with 0600 permissions across restart`() = runTest {

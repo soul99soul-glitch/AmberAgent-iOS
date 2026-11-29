@@ -24,6 +24,19 @@ class CloudSearch(
 ) {
     private val json=Json { ignoreUnknownKeys=true;encodeDefaults=true }
     init {require(enabled.isNotEmpty() && enabled.all {it in setOf("bing","duckduckgo","exa","brave")});require(defaultMode in setOf("fallback","aggregate"))}
+    /** A heartbeat can spend at most one search call, including an empty or failed search. */
+    fun prepareHeartbeatSearch(query: String): (suspend () -> SearchResults)? {
+        val source = enabled.firstOrNull { id ->
+            id == "bing" || id == "duckduckgo" || !credentialLookup("search.${id}_key").isNullOrBlank()
+        } ?: return null
+        val args = buildJsonObject {
+            put("query", query)
+            put("count", 3)
+            put("sources", buildJsonArray { add(source) })
+        }
+        return { search(args) }
+    }
+
     fun register(registry:CloudToolRegistry, engine: suspend () -> CloudSearch = { this }) {
         registry.register(CloudToolDefinition("search_web","聚合免费搜索和已配置的Exa/Brave；mode=fallback按顺序兜底，aggregate并发。返回来源诊断/标题/URL/摘要/图片；无Key可免费检索。仅可选管理员启用源",false,ToolEffect.NETWORK_READ, requiredCapability="network_tools",
             parameters=schema("""{"query":{"type":"string"},"mode":{"type":"string","enum":["fallback","aggregate"]},"sources":{"type":"array","items":{"type":"string"}},"count":{"type":"integer","minimum":1,"maximum":20},"exa":{"type":"object","description":"原生type/category/includeDomains/excludeDomains/startPublishedDate/endPublishedDate/contents"},"brave":{"type":"object","description":"原生country/search_lang/ui_lang/freshness/safesearch/extra_snippets"}}""","query"),

@@ -716,6 +716,8 @@ struct ChatView: View {
     }
 
     private func handleConversationSwitch() {
+        composerState.localPendingReplyTo = nil
+        composerState.scopedCloudReply = nil
         _ = composerState.takeUnifiedMacTarget()
         activeMacApprovalCard = nil
         requestedMessageAnchor = nil
@@ -1130,6 +1132,7 @@ struct ChatView: View {
                 },
                 topContentClearance: topBarContentClearance
             )
+            .environment(\.chatMessageInteractionStore, conversationStore.interactionStore)
             .environment(\.intelligentUIHost, viewModel.intelligentUIHost)
             .environment(\.intelligentUIConversationID, currentConversationIdString)
             .environment(\.intelligentUIBusy, viewModel.isGenerationActive || viewModel.isLoading || viewModel.isIntelligentUISubmissionInFlight)

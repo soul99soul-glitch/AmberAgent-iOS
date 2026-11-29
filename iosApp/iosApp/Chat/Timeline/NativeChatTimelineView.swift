@@ -152,6 +152,13 @@ struct NativeChatTimelineView: View {
             renderStateStore: renderStateStore,
             chunkCallbacks: chunkCallbacks
         )
+        let _ = chunkCallbacks.openLoadedReply = { reply in
+            guard !reply.unavailable, let conversationID = currentConversationID,
+                  reply.conversationId == conversationID, reply.originLedgerId == "local:\(conversationID)",
+                  projection.entries.contains(where: { $0.messageId == reply.eventId }) else { return false }
+            onAction(.openLocalQuote(conversationID: conversationID, messageID: reply.eventId))
+            return true
+        }
         let _ = chunkCallbacks.action = onAction
         let _ = chunkCallbacks.boundary = { id, previous, current in
             ChatRenderProbe.record("history-boundary-action", id: id)
@@ -225,6 +232,7 @@ struct NativeChatTimelineView: View {
                 .padding(.bottom, ChatTurnStagePolicy.contentBottomPadding)
                 .environment(\.chatPhoneToolGroupToggle, phoneToolGroupToggleHandler)
                 .environment(\.chatTimelineGrowth, timelineGrowth)
+                .environment(\.chatLocalReplyNavigation, chunkCallbacks)
                 .environment(workspaceStore)
                 .modifier(ChatTimelineGrowthModifier(growth: timelineGrowth))
                 .onGeometryChange(for: String?.self) { _ in
@@ -1083,6 +1091,7 @@ struct NativeChatTimelineView: View {
                 if onUnifiedDelegationFollowup != nil || onUnifiedDelegationOpenApproval != nil {
                     UnifiedDelegatedTimelineStreamView(
                         conversationId: currentConversationID,
+                        onQuote: { onAction(.quoteScopedCloudMessage($0)) },
                         onFollowup: { workItemId, role in
                             onUnifiedDelegationFollowup?(workItemId, role)
                         },

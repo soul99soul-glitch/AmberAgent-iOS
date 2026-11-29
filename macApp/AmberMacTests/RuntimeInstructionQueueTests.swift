@@ -45,6 +45,22 @@ import XCTest
         return (workspace, provider, storage, first.id, second.id)
     }
 
+    func testQueuedQuoteStaysWithItsSubmissionAndReturnsWhenWithdrawn() throws {
+        let (workspace, _, _, owner, _) = try setup()
+        let anchor = try XCTUnwrap(workspace.selectedConversation?.messages.first)
+        let token = try XCTUnwrap(workspace.selectedConversationActiveTasks.first?.token)
+        workspace.startReply(to: anchor, in: owner)
+        workspace.selectSupplementTarget(token)
+        workspace.draft = "补充"
+        workspace.send()
+        let queued = try XCTUnwrap(workspace.selectedQueuedMessages.first)
+        XCTAssertNil(workspace.pendingReplyTo)
+        XCTAssertEqual(queued.replyTo?.originRef, anchor.resolvedOrigin(in: owner))
+        workspace.withdrawQueuedInstruction(queued.id)
+        XCTAssertEqual(workspace.pendingReplyTo?.originRef, anchor.resolvedOrigin(in: owner))
+        XCTAssertEqual(workspace.draft, "补充")
+    }
+
     func testTextQueueStartsNewRequestAfterCompletionForOriginalOwner() async throws {
         let (workspace, provider, storage, owner, other) = try setup()
         let tokenA = try XCTUnwrap(workspace.selectedConversationActiveTasks.first?.token)

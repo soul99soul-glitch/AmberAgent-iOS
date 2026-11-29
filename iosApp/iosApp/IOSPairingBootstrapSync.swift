@@ -513,24 +513,17 @@ enum IOSPairingBootstrapImporter {
         var soulSynced = false
         var soulRevision: Int64 = 0
         if let soul = snapshot.soul {
+            resolvedSoulStore.prepareForGatewayIfNeeded(gatewayId)
             soulRevision = soul.revision
-            if soul.revision > 0 {
+            // The pairing response may be older than a local edit or an already applied GET.
+            let needsSeed = soul.revision == 0 && resolvedSoulStore.canBootstrapToUninitializedGateway(gatewayId)
+            if !resolvedSoulStore.pendingPush, !needsSeed, soul.revision >= resolvedSoulStore.syncedRevision {
                 _ = resolvedSoulStore.applyCloudSoulSnapshot(
                     soul,
                     gatewayId: gatewayId,
-                    acceptAuthoritativeRevision: true,
-                    clearPending: true,
                     saveConflictBackupOnFirstAttach: true
                 )
-                soulSynced = true
-            } else {
-                _ = resolvedSoulStore.applyCloudSoulSnapshot(
-                    soul,
-                    gatewayId: gatewayId,
-                    acceptAuthoritativeRevision: true,
-                    clearPending: true,
-                    saveConflictBackupOnFirstAttach: true
-                )
+                soulSynced = soul.revision > 0
             }
         }
 

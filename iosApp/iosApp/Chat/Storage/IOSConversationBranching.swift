@@ -243,6 +243,9 @@ extension IOSConversationStore {
             expectedImportEpoch: operationImportEpoch,
             ownsBranchMutation: true
         ) else { return false }
+        let dropped = conversation.messageNodes.dropFirst(messageIndex + 1).flatMap { $0.messages.map { $0.id.toHexDashString() } }
+        let retained = trailingMessages.map { $0.id.toHexDashString() } + [message.id.toHexDashString()]
+        interactionStore.removeMessages(Set(dropped).subtracting(retained), in: conversationId.toHexDashString())
         if currentConversation?.id == conversationId {
             setCurrent(persisted)
         }
@@ -275,13 +278,14 @@ extension IOSConversationStore {
         // purposes on iOS (the flat list shows the selected variant); drop the
         // whole node. If we later support per-variant delete, this is where the
         // `node.messages.remove(at:)` + clamp logic would go.
-        nodes.remove(at: messageIndex)
+        let removed = nodes.remove(at: messageIndex)
         let updated = conversationWithNodes(conversation, nodes: nodes)
         guard let persisted = await persist(
             updated,
             expectedImportEpoch: operationImportEpoch,
             ownsBranchMutation: true
         ) else { return false }
+        interactionStore.removeMessages(Set(removed.messages.map { $0.id.toHexDashString() }), in: targetConversationId.toHexDashString())
         if currentConversation?.id == targetConversationId {
             setCurrent(persisted)
         }
@@ -319,6 +323,8 @@ extension IOSConversationStore {
             expectedImportEpoch: operationImportEpoch,
             ownsBranchMutation: true
         ) else { return false }
+        let removedIds = conversation.messageNodes.dropFirst(kept.count).flatMap { $0.messages.map { $0.id.toHexDashString() } }
+        interactionStore.removeMessages(Set(removedIds), in: targetConversationId.toHexDashString())
         if currentConversation?.id == targetConversationId {
             setCurrent(persisted)
         }

@@ -476,5 +476,28 @@ class CloudSoulSyncTest {
         }
     }
 
+    @Test
+    fun full_length_persona_survives_emoji_and_failed_disk_write_does_not_acknowledge_a_revision() {
+        val dir = Files.createTempDirectory("amber-soul-write").toFile()
+        try {
+            val store = CloudSoulStore(dir)
+            val text = "🌙".repeat(20_000)
+            val request = app.amber.cloud.soul.SoulPutRequestDto(soulMarkdown = text, baseRevision = 0)
+            val blockedTemp = File(dir, "agent_soul.json.tmp")
+            assertTrue(blockedTemp.mkdir())
+            kotlin.test.assertFailsWith<java.io.IOException> { store.put(request) }
+            assertEquals(0L, store.currentRevision())
+            assertTrue(blockedTemp.delete())
+            val accepted = store.put(request)
+            assertEquals(1L, accepted.revision)
+            assertEquals(text, accepted.soulMarkdown)
+            assertEquals(accepted, CloudSoulStore(dir).get())
+            val repeated = store.put(request)
+            assertEquals(accepted, repeated)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     private fun stepForOwnerUpdate(counter: AtomicInteger): Int = counter.incrementAndGet()
 }

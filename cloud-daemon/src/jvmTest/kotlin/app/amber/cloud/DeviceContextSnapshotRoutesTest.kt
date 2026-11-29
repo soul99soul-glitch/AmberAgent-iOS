@@ -102,13 +102,22 @@ class DeviceContextSnapshotRoutesTest {
                 assertEquals(401, client.put("/v2/device-context/snapshot") { setBody("{}") }.status.value)
                 assertEquals(401, client.delete("/v2/device-context/snapshot").status.value)
 
-                // Non-iOS device rejected
-                val nonIos = client.put("/v2/device-context/snapshot") {
+                // macOS shares the same bearer-scoped snapshot contract; other target platforms remain excluded.
+                val macSnapshot = client.put("/v2/device-context/snapshot") {
                     bearerAuth(mac.token)
                     contentType(ContentType.Application.Json)
                     setBody(validSnapshotPayload(now))
                 }
-                assertEquals(403, nonIos.status.value)
+                assertEquals(200, macSnapshot.status.value)
+                assertEquals(200, client.get("/v2/device-context/snapshot") { bearerAuth(mac.token) }.status.value)
+                assertEquals(200, client.delete("/v2/device-context/snapshot") { bearerAuth(mac.token) }.status.value)
+                val android = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "android", "Phone") as CloudGatewayState.PairResult.Success
+                val unsupported = client.put("/v2/device-context/snapshot") {
+                    bearerAuth(android.token)
+                    contentType(ContentType.Application.Json)
+                    setBody(validSnapshotPayload(now))
+                }
+                assertEquals(403, unsupported.status.value)
 
                 // Mismatched deviceId rejected with 403
                 val mismatch = client.put("/v2/device-context/snapshot") {

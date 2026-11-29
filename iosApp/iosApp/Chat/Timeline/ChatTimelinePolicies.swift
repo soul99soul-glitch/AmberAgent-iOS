@@ -16,7 +16,9 @@ enum ChatListAction {
     case openMiniApps
     case openSubagentConversation(id: String)
     case openToolDetail(tool: UIMessagePart.Tool)
+    case openLocalQuote(conversationID: String, messageID: String)
     case quoteReply(MacGatewayCloudDialogueReplyTo)
+    case quoteScopedCloudMessage(ScopedCloudReplyDraft)
     case toggleLocalReaction(messageId: String, emoji: String)
     case primaryConfiguration
     case modelDefaults

@@ -79,7 +79,7 @@ enum DesktopCalendarError: Error, Equatable, LocalizedError {
     func createEvent(_ draft: DesktopCalendarEventDraft) throws -> DesktopCalendarEventRecord
     func updateEvent(_ draft: DesktopCalendarEventDraft) throws -> DesktopCalendarEventRecord
     func deleteEvent(id: String) throws
-    func reminders(dueBefore: Date?, limit: Int) async throws -> [DesktopCalendarReminderRecord]
+    func reminders(dueBefore: Date?, limit: Int, includeCompleted: Bool) async throws -> [DesktopCalendarReminderRecord]
     func completeReminder(id: String) throws -> DesktopCalendarReminderRecord
 }
 
@@ -171,7 +171,7 @@ enum DesktopCalendarKind: String, Sendable {
             try await ensureAccess(.reminders, service: service, requestIfNeeded: false)
             let due = try date(arguments["due_before"])
             let limit = clamp(arguments["limit"] as? Int ?? 30, 1, 100)
-            let items = try await service.reminders(dueBefore: due, limit: limit)
+            let items = try await service.reminders(dueBefore: due, limit: limit, includeCompleted: true)
             return json(["ok": true, "plugin": pluginID, "count": items.count, "reminders": items.map(\.json)])
 
         case "complete_reminder":
@@ -189,7 +189,7 @@ enum DesktopCalendarKind: String, Sendable {
 
     /// `requestIfNeeded` is false for reads: a list call must not pop a permission dialog the user did not expect.
     /// When access is missing the error says exactly which System Settings pane to open.
-    private static func ensureAccess(_ kind: DesktopCalendarKind, service: any DesktopCalendarService,
+    static func ensureAccess(_ kind: DesktopCalendarKind, service: any DesktopCalendarService,
                                      requestIfNeeded: Bool = true) async throws {
         switch service.authorization(for: kind) {
         case .granted: return

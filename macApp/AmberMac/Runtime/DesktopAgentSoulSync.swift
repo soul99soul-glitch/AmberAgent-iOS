@@ -35,7 +35,10 @@ struct DesktopCloudClientSoulSync: DesktopCloudSoulSync {
     let client: DesktopCloudClient
 
     func fetchSoul() async throws -> AmberControl.SoulState {
-        try await client.fetchSoul()
+        let (status, data) = try await client.sendRaw("GET", "/v2/soul")
+        if status == 403 { throw DesktopCloudError.unauthorized }
+        if let error = DesktopCloudClient.responseError(status: status, data: data) { throw error }
+        return try await client.decode(data)
     }
 
     func putSoul(_ request: AmberControl.SoulPutRequest) async throws -> DesktopCloudSoulPutOutcome {
@@ -54,7 +57,7 @@ struct DesktopCloudClientSoulSync: DesktopCloudSoulSync {
         case 400:
             let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
             return .badRequest(message ?? "invalid_soul_payload")
-        case 401:
+        case 401, 403:
             throw DesktopCloudError.unauthorized
         default:
             if let mapped = DesktopCloudClient.responseError(status: status, data: data) {
@@ -78,6 +81,7 @@ struct DesktopCloudClientSoulSync: DesktopCloudSoulSync {
 final class DesktopCloudSoulCoordinator {
     private let soulStore: DesktopAgentSoulStore
     private let defaults: UserDefaults
+    private var bindingGeneration = 0
     private var gatewayId: String?
     private var sync: (any DesktopCloudSoulSync)?
     private var isLocked = false
@@ -92,8 +96,9 @@ final class DesktopCloudSoulCoordinator {
         self.defaults = defaults
         soulStore.onLocalMutation = { [weak self] _ in
             guard let self else { return }
+            self.defaults.removeObject(forKey: Self.rejectedSeedGatewayKey)
             self.markPendingLocalPush(true)
-            if let gatewayId = self.gatewayId, !gatewayId.isEmpty {
+            if let gatewayId = self.gatewayId, !gatewayId.isEmpty, !self.hasForeignOrigin(for: gatewayId) {
                 self.setOriginGatewayId(gatewayId)
             }
             self.scheduleDebouncedReconcile()
@@ -125,12 +130,29 @@ final class DesktopCloudSoulCoordinator {
            originGatewayId == nil, !soulStore.isDefault {
             setOriginGatewayId(previous)
         }
+        if syncedGatewayId != gatewayId {
+            defaults.removeObject(forKey: Self.rejectedSeedGatewayKey)
+            defaults.removeObject(forKey: Self.pendingDefaultsKey(for: gatewayId))
+            defaults.removeObject(forKey: Self.syncedRevisionDefaultsKey(for: gatewayId))
+        }
+        bindingGeneration += 1
         self.gatewayId = gatewayId
         self.sync = sync
         if !gatewayId.isEmpty {
             defaults.set(gatewayId, forKey: Self.syncedGatewayDefaultsKey)
         }
         lastSyncError = nil
+        if hasForeignOrigin(for: gatewayId) {
+            do {
+                if !soulStore.isDefault {
+                    try soulStore.saveConflictBackup(soulStore.makeDraft(reason: "切换网关前已保留原人设"))
+                }
+                try soulStore.applyRemote(AmberControl.SoulState())
+                setOriginGatewayId(nil)
+            } catch {
+                lastSyncError = error.localizedDescription
+            }
+        }
     }
 
     func detach(clearPendingForGateway gatewayId: String? = nil) {
@@ -145,6 +167,7 @@ final class DesktopCloudSoulCoordinator {
             defaults.removeObject(forKey: Self.syncedRevisionDefaultsKey(for: id))
         }
         defaults.removeObject(forKey: Self.syncedGatewayDefaultsKey)
+        bindingGeneration += 1
         self.gatewayId = nil
         self.sync = nil
         lastSyncError = nil
@@ -159,25 +182,21 @@ final class DesktopCloudSoulCoordinator {
         debounceTask?.cancel()
         debounceTask = nil
 
+        let generation = bindingGeneration
         await acquireLock()
         defer { releaseLock() }
 
-        guard let sync, let gatewayId, !gatewayId.isEmpty else { return }
+        guard generation == bindingGeneration, let sync, let gatewayId, !gatewayId.isEmpty else { return }
 
         // Step 1: Pending local mutation -> PUT(local, baseRevision = syncedRevision)
-        if hasPendingLocalPush {
+        if hasPendingLocalPush, !hasForeignOrigin(for: gatewayId) {
             await flushPendingPush(using: sync, gatewayId: gatewayId)
             return
         }
 
         // Step 2: Steady-state shortcut (0 HTTP calls when hint matches syncedRevision)
-        if let hint = remoteRevisionHint, hint == syncedRevision {
-            let needsSeed = (
-                hint == 0
-                    && syncedRevision == 0
-                    && !soulStore.isDefault
-                    && !hasForeignOrigin(for: gatewayId)
-            )
+        if !hasForeignOrigin(for: gatewayId), let hint = remoteRevisionHint, hint == syncedRevision {
+            let needsSeed = hint == 0 && canSeed(gatewayId)
             if !needsSeed {
                 lastSyncError = nil
                 return
@@ -187,17 +206,21 @@ final class DesktopCloudSoulCoordinator {
         // Step 3: GET /v2/soul + first-attach rules
         do {
             let remote = try await sync.fetchSoul()
-            guard self.gatewayId == gatewayId else { return }
+            guard generation == bindingGeneration else { return }
+            if hasPendingLocalPush, !hasForeignOrigin(for: gatewayId) {
+                await flushPendingPush(using: sync, gatewayId: gatewayId)
+                return
+            }
 
             // First-attach rule #2: local persona came from another gateway -> backup & adopt cloud/default, never push.
             if hasForeignOrigin(for: gatewayId), !soulStore.isDefault {
-                soulStore.saveConflictBackup(soulStore.makeDraft(reason: "切换网关前已保留原人设"))
+                try soulStore.saveConflictBackup(soulStore.makeDraft(reason: "切换网关前已保留原人设"))
                 if remote.revision == 0 {
-                    soulStore.applyRemote(AmberControl.SoulState())
+                    try soulStore.applyRemote(AmberControl.SoulState())
                     setSyncedRevision(0, for: gatewayId)
                     setOriginGatewayId(nil)
                 } else {
-                    soulStore.applyRemote(remote)
+                    try soulStore.applyRemote(remote)
                     setSyncedRevision(remote.revision, for: gatewayId)
                     setOriginGatewayId(remote.isDefault ? nil : gatewayId)
                 }
@@ -208,7 +231,8 @@ final class DesktopCloudSoulCoordinator {
 
             // First-attach rule #1: cloud rev == 0 and local has custom persona with empty/matching origin -> seed PUT(baseRevision=0)
             if remote.revision == 0 {
-                if !soulStore.isDefault, !hasForeignOrigin(for: gatewayId) {
+                if canSeed(gatewayId) {
+                    markPendingLocalPush(true)
                     _ = await pushLocalState(using: sync, gatewayId: gatewayId, baseRevision: 0)
                 } else {
                     setSyncedRevision(0, for: gatewayId)
@@ -219,8 +243,8 @@ final class DesktopCloudSoulCoordinator {
 
             // First-attach rule #3: cloud rev > 0, never synced with this gateway (syncedRevision == 0), local custom differs -> backup & adopt cloud
             if syncedRevision == 0, !soulStore.isDefault, !soulStore.contentMatches(remote) {
-                soulStore.saveConflictBackup(soulStore.makeDraft(reason: "首次连接云端，已采用云端人设并保留本机版本"))
-                soulStore.applyRemote(remote)
+                try soulStore.saveConflictBackup(soulStore.makeDraft(reason: "首次连接云端，已采用云端人设并保留本机版本"))
+                try soulStore.applyRemote(remote)
                 setSyncedRevision(remote.revision, for: gatewayId)
                 setOriginGatewayId(remote.isDefault ? nil : gatewayId)
                 markPendingLocalPush(false)
@@ -229,16 +253,18 @@ final class DesktopCloudSoulCoordinator {
             }
 
             if remote.revision != syncedRevision {
-                soulStore.applyRemote(remote)
+                try soulStore.applyRemote(remote)
                 setSyncedRevision(remote.revision, for: gatewayId)
                 setOriginGatewayId(remote.isDefault ? nil : gatewayId)
             }
             lastSyncError = nil
         } catch is CancellationError {
         } catch DesktopCloudError.unauthorized {
+            guard generation == bindingGeneration else { return }
             lastSyncError = DesktopCloudError.unauthorized.localizedDescription
             onUnauthorized?()
         } catch {
+            guard generation == bindingGeneration else { return }
             lastSyncError = error.localizedDescription
         }
     }
@@ -249,6 +275,7 @@ final class DesktopCloudSoulCoordinator {
 
     // MARK: - Private
 
+    private static let rejectedSeedGatewayKey = "desktop.cloudSelf.soulRejectedSeedGateway"
     private static let syncedGatewayDefaultsKey = "desktop.cloudSelf.soulSyncedGatewayId"
     private static let originGatewayDefaultsKey = "desktop.cloudSelf.soulOriginGatewayId"
 
@@ -279,6 +306,10 @@ final class DesktopCloudSoulCoordinator {
     private func hasForeignOrigin(for gatewayId: String) -> Bool {
         guard let origin = originGatewayId, !origin.isEmpty else { return false }
         return origin != gatewayId
+    }
+
+    private func canSeed(_ gatewayId: String) -> Bool {
+        !soulStore.isDefault && !hasForeignOrigin(for: gatewayId) && defaults.string(forKey: Self.rejectedSeedGatewayKey) != gatewayId
     }
 
     private func markPendingLocalPush(_ pending: Bool) {
@@ -337,6 +368,7 @@ final class DesktopCloudSoulCoordinator {
         gatewayId: String,
         baseRevision: Int64
     ) async -> Bool {
+        let generation = bindingGeneration
         let local = soulStore.state
         let contentBeforePut = soulStore.currentContent
         let request = AmberControl.SoulPutRequest(
@@ -352,23 +384,23 @@ final class DesktopCloudSoulCoordinator {
         )
         do {
             let outcome = try await sync.putSoul(request)
-            guard self.gatewayId == gatewayId else { return false }
+            guard generation == bindingGeneration else { return false }
             switch outcome {
             case .accepted(let confirmed):
-                setSyncedRevision(confirmed.revision, for: gatewayId)
-                setOriginGatewayId(confirmed.isDefault ? nil : gatewayId)
                 if soulStore.currentContent == contentBeforePut {
-                    soulStore.applyRemote(confirmed)
+                    try soulStore.applyRemote(confirmed)
+                    setOriginGatewayId(confirmed.isDefault ? nil : gatewayId)
                     markPendingLocalPush(false)
                 } else {
                     markPendingLocalPush(true)
                 }
+                setSyncedRevision(confirmed.revision, for: gatewayId)
                 lastSyncError = nil
                 return true
             case .conflict(let current):
                 // 409: keep local draft in independent conflictBackup slot, adopt cloud, clear pending.
-                soulStore.saveConflictBackup(soulStore.makeDraft(reason: "云端人设已在其他设备更新，已为你保留本机版本"))
-                soulStore.applyRemote(current)
+                try soulStore.saveConflictBackup(soulStore.makeDraft(reason: "云端人设已在其他设备更新，已为你保留本机版本"))
+                try soulStore.applyRemote(current)
                 setSyncedRevision(current.revision, for: gatewayId)
                 setOriginGatewayId(current.isDefault ? nil : gatewayId)
                 markPendingLocalPush(false)
@@ -376,6 +408,8 @@ final class DesktopCloudSoulCoordinator {
                 return true
             case .badRequest(let message):
                 // 400: clear pendingPush and log to prevent infinite retry loop.
+                guard soulStore.currentContent == contentBeforePut else { return false }
+                if baseRevision == 0 { defaults.set(gatewayId, forKey: Self.rejectedSeedGatewayKey) }
                 desktopSoulSyncLogger.warning("Soul PUT rejected with 400 (\(message, privacy: .public)); clearing pendingPush")
                 markPendingLocalPush(false)
                 lastSyncError = message
@@ -384,10 +418,12 @@ final class DesktopCloudSoulCoordinator {
         } catch is CancellationError {
             return false
         } catch DesktopCloudError.unauthorized {
+            guard generation == bindingGeneration else { return false }
             lastSyncError = DesktopCloudError.unauthorized.localizedDescription
             onUnauthorized?()
             return false
         } catch {
+            guard generation == bindingGeneration else { return false }
             // Network / transient error: keep pendingPush for retry on next reconcile.
             lastSyncError = error.localizedDescription
             return false

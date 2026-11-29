@@ -502,7 +502,7 @@ final class AgentSoulStoreTests: XCTestCase {
             connection: .init(gatewayId: "gw-c", name: "Cloud C", addrs: ["gwc.example"], port: 443, fingerprint: "fp-c", deviceId: "dev-c"),
             client: clientC
         )
-        _ = await gatewayStore.syncCloudSoulIfNeeded(forcePull: true, soulStore: soulStore)
+        _ = await gatewayStore.syncCloudSoulIfNeeded(observedRevision: 0, soulStore: soulStore)
         let leakedPuts = await putCounterC.count
         XCTAssertEqual(leakedPuts, 0, "前序网关同步得到的人设不得在重配对全新网关（revision=0）时静默自动上传外泄")
         XCTAssertEqual(soulStore.conflictBackup?.displayName, "网关B管家", "切到新网关时前序网关人设应存入独立 conflictBackup 槽")
@@ -562,6 +562,13 @@ final class AgentSoulStoreTests: XCTestCase {
         XCTAssertEqual(store.userAddressing, "老板")
         XCTAssertEqual(store.avatarPresetId, "amber_crystal")
         XCTAssertEqual(appliedPresets.last, .amberCrystal)
+
+        let presetChanges = appliedPresets.count
+        let edited = AgentSoulToolService(store: store).execute(toolName: "agent_soul_update", arguments: #"{"tagline":"新签名"}"#)
+        XCTAssertTrue(edited.contains(#""changed":true"#))
+        XCTAssertEqual(store.soulPrompt, remoteMarkdown)
+        XCTAssertEqual(store.displayName, remoteName)
+        XCTAssertEqual(appliedPresets.count, presetChanges)
 
         // 3. 不认识的预设头像 ID 显示默认头像（.amberFox），自定义图片不同步
         _ = store.applyCloudSoulSnapshot(
@@ -781,6 +788,95 @@ final class AgentSoulStoreTests: XCTestCase {
         XCTAssertFalse(soulStore.pendingPush)
         let bases = await server.putBaseRevisions
         XCTAssertEqual(bases, [4, 5])
+    }
+
+    func testPairingBootstrapKeepsPendingDraftAndItsBaseRevision() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AgentSoulStore(userDefaults: defaults, notePoster: { _ in })
+        let old = CloudSoulSnapshotPayload(revision: 3, updatedAtMs: 1, displayName: "Old")
+        store.applyCloudSoulSnapshot(old, gatewayId: "cloud")
+        store.update(displayName: "Draft", tagline: nil, soulPrompt: "offline")
+        let snapshot = try JSONDecoder().decode(IOSPairingBootstrapSnapshot.self, from: Data(
+            #"{"version":1,"soul":{"revision":4,"displayName":"Remote"}}"#.utf8
+        ))
+        let rulesURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        defer { try? FileManager.default.removeItem(at: rulesURL) }
+        let applied = try IOSPairingBootstrapImporter.apply(
+            snapshot: snapshot, privateKey: nil, gatewayId: "cloud", deviceId: "phone", soulStore: store,
+            ruleStore: IOSProceduralRuleStore(storageURL: rulesURL)
+        )
+        XCTAssertFalse(applied.summary.soulSynced)
+        XCTAssertTrue(store.pendingPush)
+        XCTAssertEqual(store.syncedRevision, 3)
+        XCTAssertEqual(store.displayName, "Draft")
+    }
+
+    func testEditDuringGETIsSubmittedAtItsOriginalBase() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AgentSoulStore(userDefaults: defaults, notePoster: { _ in })
+        let remote = CloudSoulSnapshotPayload(revision: 4, updatedAtMs: 1, displayName: "Cloud")
+        store.applyCloudSoulSnapshot(remote, gatewayId: "cloud")
+        let gateway = MacGatewayStore(defaults: defaults)
+        gateway.bindCloudSoulStoreIfNeeded(store)
+        gateway.setCloudSoulDebounceDurationForTesting(.seconds(60))
+        let client = MacGatewayClient(addrs: ["cloud.example"], port: 443, fingerprint: "fp", token: "token") { request, _ in
+            let status: Int
+            let data: Data
+            if request.httpMethod == "GET" {
+                await MainActor.run { _ = store.update(displayName: "Draft", tagline: nil, soulPrompt: "") }
+                status = 200
+                data = Data(#"{"revision":5,"displayName":"Cloud winner"}"#.utf8)
+            } else {
+                let put = try JSONDecoder().decode(CloudSoulPutRequestPayload.self, from: XCTUnwrap(request.httpBody))
+                XCTAssertEqual(put.displayName, "Draft")
+                XCTAssertEqual(put.baseRevision, 4)
+                status = 409
+                data = Data(#"{"error":"soul_revision_conflict","current":{"revision":5,"displayName":"Cloud winner"}}"#.utf8)
+            }
+            return (data, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+        }
+        gateway.configureForTesting(
+            connection: .init(gatewayId: "cloud", name: "Cloud", addrs: ["cloud.example"], port: 443, fingerprint: "fp", deviceId: "phone"),
+            client: client
+        )
+        _ = await gateway.reconcileCloudSoul(trigger: .foreground, soulStore: store)
+        XCTAssertEqual(store.conflictBackup?.displayName, "Draft")
+        XCTAssertEqual(store.displayName, "Cloud winner")
+        XCTAssertEqual(store.syncedRevision, 5)
+        XCTAssertFalse(store.pendingPush)
+    }
+
+    func testConflictAgainstResetServerDoesNotAutomaticallySeedTheBackup() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AgentSoulStore(userDefaults: defaults, notePoster: { _ in })
+        store.applyCloudSoulSnapshot(.init(revision: 3, updatedAtMs: 1, displayName: "Old"), gatewayId: "cloud")
+        store.update(displayName: "Draft", tagline: nil, soulPrompt: "")
+        let gateway = MacGatewayStore(defaults: defaults)
+        gateway.bindCloudSoulStoreIfNeeded(store)
+        actor Counter {
+            var puts = 0
+            func record() { puts += 1 }
+        }
+        let counter = Counter()
+        let client = MacGatewayClient(addrs: ["cloud.example"], port: 443, fingerprint: "fp", token: "token") { request, _ in
+            let data = Data(#"{"error":"soul_revision_conflict","current":{"revision":0,"displayName":"Amber","isDefault":true}}"#.utf8)
+            if request.httpMethod == "PUT" { await counter.record() }
+            return (data, HTTPURLResponse(url: request.url!, statusCode: 409, httpVersion: nil, headerFields: nil)!)
+        }
+        gateway.configureForTesting(
+            connection: .init(gatewayId: "cloud", name: "Cloud", addrs: ["cloud.example"], port: 443, fingerprint: "fp", deviceId: "phone"),
+            client: client
+        )
+        _ = await gateway.reconcileCloudSoul(trigger: .localMutation, soulStore: store)
+        _ = await gateway.reconcileCloudSoul(trigger: .statusHint, hint: 0, soulStore: store)
+        let puts = await counter.puts
+        XCTAssertEqual(puts, 1)
+        XCTAssertTrue(store.isDefault)
+        XCTAssertEqual(store.conflictBackup?.displayName, "Draft")
+        XCTAssertFalse(store.pendingPush)
     }
 
     func testSoulV11PairedDisablesHeuristicRegexWriteWhileKeepingStructuredDirectiveAndTool() throws {

@@ -1,0 +1,268 @@
+import CryptoKit
+import Foundation
+
+struct DesktopCloudDialogueEvent: Codable, Equatable, Sendable {
+    let id: String
+    let kind: String
+    let text: String
+    let seq: Int64
+    var conversationId: String?
+    var originLedgerId: String?
+    var ledgerId: String?
+    var replyTo: DesktopReplyTo?
+    var target: DesktopMessageOriginRef?
+    var actor: String?
+    var emoji: String?
+    var updatedAtMs: Int64?
+    var workItemId: String?
+    struct Proactive: Codable, Equatable, Sendable { let signalId: String }
+    var proactive: Proactive?
+
+    var origin: DesktopMessageOriginRef? {
+        guard let conversationId else { return nil }
+        return DesktopMessageOriginRef(conversationId: conversationId, originLedgerId: originLedgerId ?? ledgerId ?? "cloud-main", eventId: id)
+    }
+    var isUser: Bool { kind == "user_message" || kind == "followup" }
+}
+
+struct DesktopCloudDialoguePage: Codable, Sendable {
+    let items: [DesktopCloudDialogueEvent]
+    let nextCursor: Int64
+    var soulRevision: Int64? = nil
+}
+
+struct DesktopCloudDialogueProjection: Codable, Sendable {
+    static let primaryConversationID = "00000000-0000-4000-8000-000000000001"
+    var messages: [DesktopCloudDialogueEvent] = []
+    var reactions = DesktopReactionFoldingLedger()
+    var cursor: Int64 = 0
+    var features = DesktopDialogueFeatureSupport()
+
+    mutating func apply(_ page: DesktopCloudDialoguePage, conversationID: String) {
+        for var event in page.items {
+            // Native events recorded before conversation scoping belong to the primary chat.
+            event.conversationId = event.conversationId ?? Self.primaryConversationID
+            guard event.conversationId == conversationID else { continue }
+            if event.kind == "message_reaction" {
+                guard let actor = event.actor, let target = event.target,
+                      target.conversationId == conversationID else { continue }
+                reactions.apply(reactionEventId: event.id, target: target, actor: actor,
+                                emoji: event.emoji, seq: event.seq, updatedAtMs: event.updatedAtMs ?? 0,
+                                sourceLedgerId: event.originLedgerId ?? event.ledgerId ?? target.originLedgerId)
+            } else if ["user_message", "followup", "assistant_reply", "task_result", "proactive_message"].contains(event.kind),
+                      !event.text.isEmpty, let origin = event.origin, origin.isValid,
+                      !messages.contains(where: { $0.origin == origin }) {
+                messages.append(event)
+            }
+        }
+        if messages.count > 200 { messages.removeFirst(messages.count - 200) }
+        cursor = max(cursor, page.nextCursor)
+    }
+}
+
+struct DesktopCloudDialogueSubmission: Encodable, Equatable, Sendable {
+    var requestId = UUID().uuidString.lowercased()
+    let conversationId: String
+    let text: String
+    let replyTo: DesktopMessageOriginRef?
+}
+
+struct DesktopCloudDialogueReceipt: Decodable, Sendable {
+    let eventId: String
+    let requestId: String
+}
+
+extension DesktopCloudClient {
+    func dialoguePage(conversationID: String?, after: Int64) async throws -> (DesktopCloudDialoguePage, DesktopDialogueFeatureSupport) {
+        var path = URLComponents()
+        path.path = "/v2/dialogue/events"
+        path.queryItems = [URLQueryItem(name: "after", value: String(after)), URLQueryItem(name: "limit", value: "100")]
+        if let conversationID { path.queryItems?.append(URLQueryItem(name: "conversationId", value: conversationID)) }
+        guard let route = path.string else { throw DesktopCloudError.invalidResponse }
+        let (status, data, headers) = try await sendRawWithHeaders("GET", route, headers: Self.dialogueHeaders)
+        if let error = Self.responseError(status: status, data: data) { throw error }
+        let features = DesktopDialogueFeatureSupport.parse(headers.first {
+            $0.key.caseInsensitiveCompare(DesktopMessageReactionConstants.dialogueFeaturesHeader) == .orderedSame
+        }?.value)
+        return (try decode(data), features)
+    }
+
+    func submitDialogue(_ request: DesktopCloudDialogueSubmission) async throws -> DesktopCloudDialogueReceipt {
+        let (status, data, _) = try await sendRawWithHeaders("POST", "/v2/dialogue/messages",
+            rawBody: JSONEncoder().encode(request), headers: Self.dialogueHeaders)
+        if let error = Self.responseError(status: status, data: data) { throw error }
+        return try decode(data)
+    }
+}
+
+@MainActor @Observable final class DesktopCloudDialogueSession {
+    let client: DesktopCloudClient
+    let cacheDirectory: URL
+    private(set) var conversationID = ""
+    private(set) var projection = DesktopCloudDialogueProjection()
+    private(set) var verified = false
+    private(set) var refreshing = false
+    private(set) var submitting = false
+    private var actionError: String?
+    private var refreshError: String?
+    var error: String? { actionError ?? refreshError }
+    var draft = ""
+    var reply: DesktopCloudDialogueEvent?
+    private var retry: DesktopCloudDialogueSubmission?
+    private var selectionVersion = 0
+    private var active = true
+    var onRevoked: (() -> Void)?
+    var awaitInitialSoul: (@MainActor () async -> Void)?
+    var onSoulRevision: (@MainActor (Int64) async -> Void)?
+    private(set) var historicalConversations: [String: String] = [:]
+    private(set) var discovering = false
+    private var discoveryCursor: Int64 = 0
+
+    init(client: DesktopCloudClient, connection: DesktopCloudConnection) {
+        self.client = client
+        let binding = [connection.gatewayId, connection.fingerprint, connection.deviceId].joined(separator: "\u{0}")
+        cacheDirectory = URL.cachesDirectory.appendingPathComponent("Amber/cloud-dialogue")
+            .appendingPathComponent(Self.digest(binding), isDirectory: true)
+    }
+    private static func digest(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+    private func file(_ id: String) -> URL { cacheDirectory.appendingPathComponent(Self.digest(id) + ".json") }
+
+    func invalidate() {
+        active = false
+        historicalConversations = [:]
+        try? FileManager.default.removeItem(at: cacheDirectory)
+        projection = DesktopCloudDialogueProjection()
+        draft = ""
+        reply = nil
+        retry = nil
+        verified = false
+    }
+
+    func select(_ id: String) {
+        guard active, conversationID != id else { return }
+        selectionVersion += 1
+        conversationID = id
+        verified = false
+        refreshing = false
+        submitting = false
+        actionError = nil
+        refreshError = nil
+        draft = ""
+        reply = nil
+        retry = nil
+        projection = (try? JSONDecoder().decode(DesktopCloudDialogueProjection.self, from: Data(contentsOf: file(id)))) ?? .init()
+    }
+
+    private func handle(_ failure: Error, duringRefresh: Bool = false) {
+        if let cloud = failure as? DesktopCloudError, cloud == .unauthorized {
+            onRevoked?()
+        } else if !(failure is CancellationError) {
+            if duringRefresh { refreshError = failure.localizedDescription }
+            else { actionError = failure.localizedDescription }
+        }
+    }
+
+    private func persist(_ new: DesktopCloudDialogueProjection, id: String) throws {
+        try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(new).write(to: file(id), options: .atomic)
+        projection = new
+    }
+
+    /// The unscoped feed is the authenticated public index. Private messages are fetched only on opening their scope.
+    func discoverConversations() async {
+        guard active, !discovering else { return }
+        discovering = true
+        defer { discovering = false }
+        do {
+            while !Task.isCancelled {
+                let (page, _) = try await client.dialoguePage(conversationID: nil, after: discoveryCursor)
+                guard active, !Task.isCancelled else { return }
+                for event in page.items where event.isUser {
+                    if let id = event.conversationId, !id.isEmpty, historicalConversations[id] == nil {
+                        historicalConversations[id] = DesktopReplyTo.sanitizedPreview(from: event.text, maxCharacters: 30)
+                    }
+                }
+                guard page.nextCursor > discoveryCursor else { return }
+                discoveryCursor = page.nextCursor
+                if page.items.count < 100 { break }
+            }
+        } catch { if active { handle(error) } }
+    }
+
+    func refresh() async {
+        let id = conversationID, version = selectionVersion
+        guard active, !refreshing, !id.isEmpty else { return }
+        refreshing = true
+        defer { if selectionVersion == version { refreshing = false } }
+        do {
+            while !Task.isCancelled {
+                let previous = projection.cursor
+                let (page, features) = try await client.dialoguePage(conversationID: id, after: previous)
+                guard active, selectionVersion == version, !Task.isCancelled else { return }
+                var next = projection
+                // Replay the authorized scope when a change of server features changes page visibility.
+                if previous > 0, next.features != features {
+                    next = .init()
+                    next.features = features
+                    try persist(next, id: id)
+                    continue
+                }
+                next.features = features
+                next.apply(page, conversationID: id)
+                if next.cursor != previous || next.features != projection.features { try persist(next, id: id) }
+                refreshError = nil
+                verified = true
+                if page.items.count < 100 || page.nextCursor <= previous {
+                    if let revision = page.soulRevision { await onSoulRevision?(revision) }
+                    break
+                }
+            }
+        } catch { if active, selectionVersion == version { handle(error, duringRefresh: true) } }
+    }
+
+    func send() async {
+        let id = conversationID, version = selectionVersion, text = draft
+        guard active, verified, !submitting, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard reply == nil || (projection.features.replyRef && reply?.origin?.conversationId == id) else {
+            actionError = "引用在当前会话中不可用，请取消引用后再发送。"
+            return
+        }
+        let request = retry.flatMap { $0.text == text && $0.replyTo == reply?.origin ? $0 : nil }
+            ?? DesktopCloudDialogueSubmission(conversationId: id, text: text, replyTo: reply?.origin)
+        retry = request
+        submitting = true
+        defer { if selectionVersion == version { submitting = false } }
+        do {
+            await awaitInitialSoul?()
+            guard active, selectionVersion == version, !Task.isCancelled else { return }
+            let receipt = try await client.submitDialogue(request)
+            guard active, selectionVersion == version else { return }
+            guard receipt.requestId == request.requestId, !receipt.eventId.isEmpty else { throw DesktopCloudError.invalidResponse }
+            retry = nil
+            if draft == text && reply?.origin == request.replyTo { draft = ""; reply = nil }
+            actionError = nil
+            await refresh()
+        } catch { if active, selectionVersion == version { handle(error) } }
+    }
+
+    func react(_ emoji: String, to event: DesktopCloudDialogueEvent) async {
+        let id = conversationID, version = selectionVersion
+        guard active, verified, projection.features.reaction, let target = event.origin, target.conversationId == id else { return }
+        let current = projection.reactions.reactions(for: target)["user"]?.emoji
+        guard !event.isUser || current == emoji else { return }
+        do {
+            let result = try await client.putMessageReaction(target: target, requestId: UUID().uuidString.lowercased(),
+                baseSeq: projection.reactions.currentSeq(for: target), emoji: current == emoji ? nil : emoji)
+            guard active, selectionVersion == version, result.resolvedTarget == target else { return }
+            var next = projection
+            if next.reactions.apply(reactionEventId: result.reactionEventId, target: target, actor: result.actor,
+                    emoji: result.emoji, seq: result.seq, updatedAtMs: result.updatedAtMs,
+                    sourceLedgerId: target.originLedgerId, allowEqualSeq: result.conflict) {
+                try persist(next, id: id)
+            }
+            actionError = result.conflict ? "另一台设备已更新表情，已显示最新状态。" : nil
+        } catch { if active, selectionVersion == version { handle(error) } }
+    }
+}

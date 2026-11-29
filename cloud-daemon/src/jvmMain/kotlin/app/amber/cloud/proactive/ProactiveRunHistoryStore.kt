@@ -76,6 +76,7 @@ class ProactiveRunHistoryStore(
     ) {
         when (result) {
             is ProactiveRunResult.DroppedAtL1 -> {
+                if (result.outcome.reason == L1Outcome.PRIVATE_ORIGIN_REQUIRED) return
                 val sig = fallbackSignal ?: return
                 record(
                     signalId = sig.signalId,

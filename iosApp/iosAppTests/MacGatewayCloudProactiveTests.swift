@@ -48,6 +48,32 @@ struct MacGatewayCloudProactiveTests {
         )
     }
 
+    @Test @MainActor func mailWatchSummaryAndRevocationStayBoundToTheirPairing() async throws {
+        let original = MockProactiveServer { method, path, _ in
+            if method == "DELETE", path == "/v2/proactive/mail-watches/watch_1" { return (200, #"{"revoked":true}"#) }
+            return (200, #"{"mailWatches":[{"id":"watch_1","conversationId":"c","pairedDeviceId":"mac","accountBinding":"fixture-account","status":"active","lastCheckStatus":"waiting_device_offline","gapDetected":false,"expiresAtMs":90000,"filterSummary":"fixture"}]}"#)
+        }
+        let replacement = MockProactiveServer { _, _, _ in (200, #"{"mailWatches":[]}"#) }
+        @MainActor final class Pairing { var client: MacGatewayClient? }
+        let pairing = Pairing()
+        let first = makeClient(server: original)
+        pairing.client = first
+        let store = CloudProactiveStore(clientProvider: { pairing.client }, localEventsProvider: { [] })
+        await store.refreshSummary()
+        let watch = try #require(store.summary?.mailWatches.first)
+        pairing.client = makeClient(server: replacement)
+        #expect(store.summary == nil)
+        await store.revokeMailWatch(watch)
+        #expect(await replacement.requests.isEmpty)
+        await store.refreshSummary()
+        #expect(store.summary?.mailWatches.isEmpty == true)
+        pairing.client = first
+        await store.refreshSummary()
+        await store.revokeMailWatch(watch)
+        #expect(store.summary?.mailWatches.isEmpty == true)
+        #expect(await original.requests.contains { $0.method == "DELETE" && $0.path == "/v2/proactive/mail-watches/watch_1" })
+    }
+
     // MARK: - 1. Decoding & Forward Compatibility
 
     @Test func proactiveDialogueEventDecodesFullAndMinimalMetaWithDefaults() throws {
@@ -1342,6 +1368,34 @@ struct MacGatewayCloudProactiveTests {
         #expect(CloudProactiveCenterPresentation.pendingWakeups(from: summaryForSort).map(\.id) == ["wk_early", "wk_late"])
     }
 
+    @Test("每日预算只提交改动的整数，空值和范围外的输入保留原配置")
+    func heartbeatBudgetEditsPatchOneField() async throws {
+        #expect(HeartbeatBudgetRow.editedValue("", current: 8, range: 0...48) == nil)
+        #expect(HeartbeatBudgetRow.editedValue("8", current: 8, range: 0...48) == nil)
+        #expect(HeartbeatBudgetRow.editedValue("500001", current: 60_000, range: 0...500_000) == nil)
+        #expect(HeartbeatBudgetRow.editedValue("1.5", current: 2, range: 0...5) == nil)
+        let server = MockProactiveServer { method, path, _ in
+            if method == "PATCH", path == "/v2/proactive/restraint" {
+                return (200, #"{"restraint":{}}"#)
+            }
+            return (404, "{}")
+        }
+        let client = makeClient(server: server)
+        let zero = try #require(HeartbeatBudgetRow.editedValue("0", current: 8, range: 0...48))
+        let patches = [
+            CloudProactiveRestraintPatch(heartbeatMaxDigsPerDay: zero),
+            CloudProactiveRestraintPatch(heartbeatMaxTokensPerDay: 500_000),
+            CloudProactiveRestraintPatch(heartbeatMaxDeliveriesPerDay: 5),
+        ]
+        for patch in patches { _ = try await client.updateProactiveRestraint(patch) }
+        let requests = await server.requests.filter { $0.method == "PATCH" }
+        let bodies = try requests.map { request in
+            let data = try #require(request.body?.data(using: .utf8))
+            return try JSONDecoder().decode([String: Int].self, from: data)
+        }
+        #expect(bodies == [["heartbeatMaxDigsPerDay": 0], ["heartbeatMaxTokensPerDay": 500_000], ["heartbeatMaxDeliveriesPerDay": 5]])
+    }
+
     @Test("M3 autoReactionsEnabled defaults to true and patches cleanly via PATCH /v2/proactive/restraint")
     @MainActor
     func autoReactionsEnabledRestraintSnapshotAndPatch() async throws {
@@ -1362,5 +1416,49 @@ struct MacGatewayCloudProactiveTests {
         let client = makeClient(server: server)
         let updated = try await client.updateProactiveRestraint(CloudProactiveRestraintPatch(autoReactionsEnabled: false))
         #expect(updated.autoReactionsEnabled == false)
+    }
+}
+
+extension MacGatewayCloudProactiveTests {
+    @Test @MainActor
+    func actOnPrivateSupplementSubmitsOnlyCanonicalReferenceToItsConversation() async throws {
+        let suite = "ProactiveScopedAct.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let client = MacGatewayClient(addrs: ["cloud.example"], port: 443, fingerprint: "fp", token: "test",
+                                      transport: { req, _ in
+            let url = try #require(req.url)
+            let json: String
+            switch (req.httpMethod, url.path) {
+            case ("POST", "/v2/dialogue/messages"):
+                let body = try #require(req.httpBody)
+                let sent = try JSONDecoder().decode(MacGatewayCloudDialogueInputRequest.self, from: body)
+                #expect(sent.conversationId == "original")
+                #expect(sent.replyTo == .init(conversationId: "original", originLedgerId: "cloud-main", eventId: "proactive:mw_test"))
+                #expect(!String(decoding: body, as: UTF8.self).contains("SECRET"))
+                json = #"{"eventId":"u","requestId":"\#(sent.requestId)","topicId":"t","conversationId":"original","workItemIds":[],"state":"consumed","replayed":false}"#
+            case ("POST", "/v2/proactive/signals/mw_test/feedback"):
+                #expect(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems == [.init(name: "conversationId", value: "original")])
+                json = #"{"ok":true,"applied":true,"action":"replied"}"#
+            default:
+                json = #"{"items":[],"nextCursor":0}"#
+            }
+            return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+        let gateway = MacGatewayStore(defaults: defaults)
+        gateway.configureForTesting(connection: .init(gatewayId: "gw", name: "Cloud", addrs: ["cloud.example"],
+                                                       port: 443, fingerprint: "fp", deviceId: "iphone"), client: client)
+        defer { gateway.stopCloudDialoguePolling() }
+        gateway.cloudDialogueFeatureSupport = .parse("reply-ref-v1,reaction-v1")
+        let store = CloudProactiveStore(gatewayStore: gateway)
+        let event = MacGatewayCloudDialogueEvent(seq: 2, id: "proactive:mw_test", kind: .proactiveMessage, role: "assistant",
+                                                 text: "SECRET body", topicId: "t", conversationId: "original", ledgerId: "cloud-main",
+                                                 proactive: .init(signalId: "mw_test", topicKey: "mail", category: "MAIL_WATCH",
+                                                                  title: "SECRET title", checkPrompt: "SECRET prompt"),
+                                                 privateAudienceOnly: true, audienceOwnerId: "iphone")
+        #expect(await store.act(on: event))
+        #expect(gateway.cloudDialogueConversationId == nil)
+        #expect(gateway.cloudDialogueSubmissions.first?.isUnifiedDelegation == true)
+        #expect(gateway.cloudDialogueSubmissions.first?.replyTo?.preview == "")
     }
 }

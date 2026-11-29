@@ -86,6 +86,16 @@ final class DesktopCloudSelfTests: XCTestCase {
 
     // MARK: pairing link parsing
 
+    func testHeartbeatBudgetEditsRequireAChangedIntegerWithinTheSelectedLimit() {
+        XCTAssertNil(DesktopHeartbeatBudgetRow.editedValue("", current: 8, range: 0...48))
+        XCTAssertNil(DesktopHeartbeatBudgetRow.editedValue("8", current: 8, range: 0...48))
+        XCTAssertNil(DesktopHeartbeatBudgetRow.editedValue("1.5", current: 2, range: 0...5))
+        XCTAssertNil(DesktopHeartbeatBudgetRow.editedValue("500001", current: 60_000, range: 0...500_000))
+        XCTAssertEqual(DesktopHeartbeatBudgetRow.editedValue("0", current: 8, range: 0...48), 0)
+        XCTAssertEqual(DesktopHeartbeatBudgetRow.editedValue("500000", current: 60_000, range: 0...500_000), 500_000)
+        XCTAssertEqual(DesktopHeartbeatBudgetRow.editedValue("5", current: 2, range: 0...5), 5)
+    }
+
     func testPairingLinkParsingAcceptsFullLinkAndBareValue() throws {
         let url = try link(payload)
         XCTAssertEqual(DesktopCloudPairingPayload.parse(url), payload)
@@ -755,5 +765,41 @@ private func XCTAssertAsyncError(_ expression: @autoclosure () async throws -> A
         XCTFail("应当抛出错误", file: file, line: line)
     } catch {
         if let expected { XCTAssertEqual(error as? DesktopCloudError, expected, file: file, line: line) }
+    }
+}
+
+
+extension DesktopCloudSelfTests {
+    func testScopedCloudPageKeepsFoldedReactionsAcrossRestartAndSeparatesLedgers() throws {
+        let data = Data(#"""
+        {"items":[
+          {"id":"r","kind":"message_reaction","seq":1,"text":"","conversationId":"room","originLedgerId":"cloud-main",
+           "actor":"user","emoji":"👍","target":{"conversationId":"room","originLedgerId":"cloud-main","eventId":"same"}},
+          {"id":"same","kind":"assistant_reply","seq":2,"text":"cloud","conversationId":"room","originLedgerId":"cloud-main"},
+          {"id":"same","kind":"assistant_reply","seq":3,"text":"mac","conversationId":"room","originLedgerId":"mac"},
+          {"id":"other","kind":"assistant_reply","seq":4,"text":"other conversation","conversationId":"elsewhere"}
+        ],"nextCursor":4}
+        """#.utf8)
+        let page = try JSONDecoder().decode(DesktopCloudDialoguePage.self, from: data)
+        var projection = DesktopCloudDialogueProjection()
+        projection.apply(page, conversationID: "room")
+        let reopened = try JSONDecoder().decode(DesktopCloudDialogueProjection.self, from: JSONEncoder().encode(projection))
+        XCTAssertEqual(reopened.cursor, 4)
+        XCTAssertEqual(reopened.messages.map(\.text), ["cloud", "mac"])
+        let cloud = try XCTUnwrap(reopened.messages.first?.origin)
+        let mac = try XCTUnwrap(reopened.messages.last?.origin)
+        XCTAssertEqual(reopened.reactions.reactions(for: cloud)["user"]?.emoji, "👍")
+        XCTAssertTrue(reopened.reactions.reactions(for: mac).isEmpty)
+    }
+
+    func testUnscopedHistoricalCloudMessageBelongsOnlyToPrimaryChat() throws {
+        let page = try JSONDecoder().decode(DesktopCloudDialoguePage.self, from: Data(
+            #"{"items":[{"id":"old","kind":"proactive_message","seq":1,"text":"update"}],"nextCursor":1}"#.utf8
+        ))
+        var primary = DesktopCloudDialogueProjection(), other = DesktopCloudDialogueProjection()
+        primary.apply(page, conversationID: DesktopCloudDialogueProjection.primaryConversationID)
+        other.apply(page, conversationID: "other")
+        XCTAssertEqual(primary.messages.first?.origin?.eventId, "old")
+        XCTAssertTrue(other.messages.isEmpty)
     }
 }

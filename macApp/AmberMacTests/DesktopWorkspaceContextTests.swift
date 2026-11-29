@@ -1,4 +1,5 @@
 import XCTest
+@preconcurrency import Shared
 @testable import AmberMac
 
 @MainActor final class DesktopWorkspaceContextTests: XCTestCase {
@@ -42,6 +43,42 @@ import XCTest
             try await Task.sleep(for: .milliseconds(10))
         }
         return try XCTUnwrap(provider.requests.last)
+    }
+
+    func testQuoteReachesCanonicalProviderInputWithoutChangingSavedMessage() throws {
+        let settings = try settings()
+        let provider = DesktopKMPProvider()
+        let anchor = DesktopMessage(role: .assistant, text: "引用的原句")
+        var input = try provider.userMessage(id: UUID(), text: "请继续", attachments: [])
+        let conversation = DesktopConversation(messages: [anchor, input])
+        let ref = anchor.resolvedOrigin(in: conversation.id)
+        input.replyTo = DesktopReplyTo(conversationId: ref.conversationId, originLedgerId: ref.originLedgerId,
+                                       eventId: ref.eventId, role: "assistant", preview: anchor.text)
+        let workspace = workspace(settings, conversation: conversation, provider: Provider())
+        let request = try workspace.requestMessages([anchor, input], conversationID: conversation.id,
+                                                    configuration: XCTUnwrap(settings.selectedProvider))
+        let bridge = DesktopProviderBridge.shared
+        let actual = try bridge.messages(json: DesktopJSON.encode(request))
+        let projected = try DesktopJSON.decode([DesktopMessage].self, from: bridge.projectMessages(messages: actual))
+        XCTAssertTrue(try XCTUnwrap(projected.last?.text).contains(anchor.text))
+        XCTAssertEqual(input.text, "请继续")
+        XCTAssertFalse(try XCTUnwrap(input.canonicalJSON).contains(anchor.text))
+    }
+
+    func testReactionCanBeSetAgainAfterWithdrawalAndPreservesOtherActor() async throws {
+        let agent = DesktopMessageReactionState(emoji: "🫶", seq: 7, sourceLedgerId: "cloud-main")
+        let row = DesktopMessage(role: .assistant, text: "完成", reactions: ["agent": agent])
+        let conversation = DesktopConversation(messages: [row])
+        let workspace = workspace(try settings(), conversation: conversation, provider: Provider())
+        for emoji in ["👍", "👍", "❤️"] {
+            workspace.toggleUserReaction(emoji: emoji, on: row.id, in: conversation.id)
+        }
+        await workspace.persistence?.value
+        let reopened = try await workspace.storage.load(conversation.id)
+        let saved = try XCTUnwrap(reopened?.messages.first)
+        XCTAssertEqual(saved.reactions["user"]?.emoji, "❤️")
+        XCTAssertEqual(saved.reactions["user"]?.seq, 3)
+        XCTAssertEqual(saved.reactions["agent"], agent)
     }
 
     private func filler(_ tokens: Int) -> String { String(repeating: "a", count: tokens * 4) }
@@ -111,6 +148,8 @@ import XCTest
 
     func testOverBudgetRequestsDropOldestTurnsAtUserBoundariesAndExplainTheTrim() async throws {
         let settings = try settings(window: 6_000)
+        // Exercise a history that fits after one cut. The optional task-ui schema alone exceeds this model's prompt budget.
+        settings.intelligentUIEnabled = false
         settings.systemPrompt = "始终使用中文。"
         let call = DesktopToolCall(id: "tool-1", name: "shell", status: .complete)
         let conversation = DesktopConversation(messages: [

@@ -169,6 +169,8 @@ final class MacGatewayDialogueFiles {
         journal.journalID = UUID()
         journal.cursor = 0 // A journal alone has no matching event page.
         journal.events = []
+        journal.interactionHistoryCursor = nil
+        journal.reactionLedger = nil
         journal.receipts = state.receipts.filter { ids.contains($0.key) }
         journal.trimmedInputEventIds = nil
         journal.dismissedUnifiedMacRunIds = nil

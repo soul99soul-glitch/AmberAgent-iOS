@@ -1,7 +1,12 @@
 package app.amber.cloud
 
 import app.amber.ai.provider.ProviderSetting
+import app.amber.ai.provider.OpenAIAuthMode
 import app.amber.ai.ui.UIMessage
+import app.amber.cloud.proactive.CloudTokenBudgetExecutor
+import app.amber.cloud.proactive.HeartbeatConfig
+import app.amber.cloud.proactive.ProactiveRestraintGate
+import app.amber.cloud.proactive.QuietHoursConfig
 import app.amber.cloud.runtime.*
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.*
@@ -15,6 +20,7 @@ class CloudModelRequestsTest {
         delays: List<Long>,
         path: String = "/chat/completions",
         response: String = """{"id":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"完成"},"finish_reason":"stop"}]}""",
+        onRequest: (String) -> Unit = {},
         block: suspend (String, AtomicInteger) -> Unit,
     ) {
         val count = AtomicInteger()
@@ -23,7 +29,7 @@ class CloudModelRequestsTest {
         server.executor = executor
         server.createContext(path) { exchange ->
             val call = count.incrementAndGet()
-            exchange.requestBody.use { it.readBytes() }
+            onRequest(exchange.requestBody.use { it.readBytes().decodeToString() })
             try {
                 Thread.sleep(delays.getOrElse(call - 1) { delays.last() })
                 val body = response.toByteArray()
@@ -74,6 +80,44 @@ class CloudModelRequestsTest {
                 assertEquals("完成", model.generateReply(listOf(UIMessage.user("检查")), emptyList()).toText())
                 assertEquals(2, calls.get())
             } finally { http.close() }
+        }
+    }
+
+    @Test fun bounded_heartbeat_uses_one_wire_attempt_and_keeps_the_full_reservation_on_timeout() = runBlocking {
+        val messages = listOf(UIMessage.user("𠮷".repeat(200)))
+        val cap = 256
+        val reservation = CloudTokenBudgetExecutor.estimateInputTokensUpperBound(messages) + cap
+        assertTrue(reservation >= messages.single().toText().encodeToByteArray().size + cap)
+        val gate = ProactiveRestraintGate(
+            quietHours = QuietHoursConfig(enabled = false),
+            heartbeatSeed = HeartbeatConfig(intervalMinutes = 30, maxTokensPerDay = reservation),
+        )
+        val requestBody = java.util.concurrent.atomic.AtomicReference("")
+        server(listOf(500, 0), onRequest = requestBody::set) { url, calls ->
+            cloudModelHttpClient(requestTimeoutMs = 2_000, socketTimeoutMs = 150).use { http ->
+                val model = KmpProviderModelClient(ProviderSetting.OpenAI(apiKey = "test", baseUrl = url), "stub", http)
+                assertNull(CloudTokenBudgetExecutor.executeBounded(model, gate, messages, cap, 1))
+                assertEquals(1, calls.get())
+                val body = kotlinx.serialization.json.Json.parseToJsonElement(requestBody.get()) as kotlinx.serialization.json.JsonObject
+                assertEquals(cap.toString(), body["max_tokens"].toString())
+                assertEquals(reservation, gate.statusSnapshot(1).heartbeatTokensUsedToday)
+                assertNull(CloudTokenBudgetExecutor.executeBounded(model, gate, messages, cap, 1))
+                assertEquals(1, calls.get())
+            }
+        }
+    }
+
+    @Test fun endpoints_that_remove_the_output_cap_skip_optional_heartbeat_calls() = runBlocking {
+        cloudModelHttpClient().use { http ->
+            val gate = ProactiveRestraintGate(
+                quietHours = QuietHoursConfig(enabled = false), heartbeatSeed = HeartbeatConfig(intervalMinutes = 30),
+            )
+            for (mode in listOf(OpenAIAuthMode.CODEX_OAUTH, OpenAIAuthMode.CHATGPT_SIWC)) {
+                val model = KmpProviderModelClient(ProviderSetting.OpenAI(authMode = mode), "stub", http)
+                assertFalse(model.supportsBoundedOutput)
+                assertNull(CloudTokenBudgetExecutor.executeBounded(model, gate, listOf(UIMessage.user("hi")), 100, 1))
+            }
+            assertEquals(0, gate.statusSnapshot(1).heartbeatTokensUsedToday)
         }
     }
 

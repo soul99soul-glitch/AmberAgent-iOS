@@ -1,5 +1,6 @@
 package app.amber.cloud.gateway
 
+import app.amber.cloud.proactive.readBoundedBody
 import app.amber.cloud.runtime.CloudMemoryStore
 import app.amber.cloud.runtime.MemoryBatchRequestDto
 import app.amber.cloud.runtime.MemoryBatchResponseDto
@@ -10,11 +11,12 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.header
-import io.ktor.server.request.receiveText
+import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -55,7 +57,7 @@ internal fun Application.configureMemorySyncRoutes(
                 null
             }
             is CloudGatewayState.AuthResult.CorruptedStore -> {
-                respondError(500, auth.error)
+                respondError(500, "device_registry_unavailable")
                 null
             }
         }
@@ -88,14 +90,14 @@ internal fun Application.configureMemorySyncRoutes(
 
         post("/v2/memory/batch") {
             val device = call.authenticate() ?: return@post
-            val raw = try {
-                call.receiveText()
+            val bytes = try {
+                call.receiveChannel().readBoundedBody(CloudMemoryStore.MAX_BATCH_BYTES)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 return@post call.respondError(400, "invalid_memory_batch")
-            }
-            if (raw.toByteArray(Charsets.UTF_8).size > CloudMemoryStore.MAX_BATCH_BYTES) {
-                return@post call.respondError(400, "batch_too_large")
-            }
+            } ?: return@post call.respondError(400, "batch_too_large")
+            val raw = bytes.decodeToString()
             val req = try {
                 if (raw.isBlank()) {
                     MemoryBatchRequestDto(emptyList())

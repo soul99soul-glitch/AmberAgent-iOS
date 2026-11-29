@@ -591,7 +591,8 @@ extension MacGatewayClient {
         signalId: String,
         action: CloudProactiveFeedbackAction,
         snoozeMinutes: Int? = nil,
-        muteHours: Int? = nil
+        muteHours: Int? = nil,
+        conversationId: String? = nil
     ) async throws -> CloudProactiveFeedbackResponse {
         let encoded = try Self.validatedEncodedSignalId(signalId)
         var body: [String: Any] = ["action": action.rawValue]
@@ -601,9 +602,13 @@ extension MacGatewayClient {
         if let muteHours {
             body["muteHours"] = muteHours
         }
-        let receipt: CloudProactiveFeedbackResponse = try decode(
-            await send("POST", "/v2/proactive/signals/\(encoded)/feedback", body: body)
-        )
+        var path = "/v2/proactive/signals/\(encoded)/feedback"
+        if let conversationId {
+            var query = URLComponents()
+            query.queryItems = [URLQueryItem(name: "conversationId", value: conversationId)]
+            if let encodedQuery = query.percentEncodedQuery { path += "?" + encodedQuery.replacingOccurrences(of: "+", with: "%2B") }
+        }
+        let receipt: CloudProactiveFeedbackResponse = try decode(await send("POST", path, body: body))
         guard receipt.ok, receipt.action == action.rawValue else { throw MacGatewayError.invalidResponse }
         return receipt
     }
@@ -672,6 +677,11 @@ extension MacGatewayClient {
         _ = try await send("DELETE", "/v2/proactive/monitors/\(encoded)")
     }
 
+    func revokeMailWatch(id: String) async throws {
+        let encoded = try Self.encodeProactivePathSegment(id)
+        _ = try await send("DELETE", "/v2/proactive/mail-watches/\(encoded)")
+    }
+
     func cancelProactiveWakeup(id: String) async throws {
         let encoded = try Self.validatedEncodedWakeupId(id)
         _ = try await send("DELETE", "/v2/proactive/wakeups/\(encoded)")
@@ -720,13 +730,24 @@ extension MacGatewayClient {
 final class CloudProactiveStore: ObservableObject {
     static let shared = CloudProactiveStore()
 
-    @Published private(set) var summary: CloudProactiveSummary?
+    @Published private var cachedSummary: CloudProactiveSummary?
+    private weak var summaryClient: MacGatewayClient?
+    private weak var loadingClient: MacGatewayClient?
+
+    private(set) var summary: CloudProactiveSummary? {
+        get {
+            guard let summaryClient, clientProvider() === summaryClient else { return nil }
+            return cachedSummary
+        }
+        set { cachedSummary = newValue }
+    }
     @Published private(set) var isLoading: Bool = false
     @Published private(set) var lastError: String?
     @Published var pendingSignalId: String?
 
     private let clientProvider: @MainActor () -> MacGatewayClient?
     private let localEventsProvider: @MainActor () -> [MacGatewayCloudDialogueEvent]
+    private let scopedGatewayProvider: @MainActor () -> MacGatewayStore
     private let sendCloudMessageHandler: @MainActor (String) async -> Result<MacGatewayCloudDialogueReceipt, Error>
 
     init(
@@ -736,12 +757,14 @@ final class CloudProactiveStore: ObservableObject {
         localEventsProvider: @escaping @MainActor () -> [MacGatewayCloudDialogueEvent] = {
             MacGatewayStore.shared.slot(for: .cloud).cloudDialogueEvents
         },
+        scopedGatewayProvider: @escaping @MainActor () -> MacGatewayStore = { MacGatewayStore.shared.slot(for: .cloud) },
         sendCloudMessageHandler: @escaping @MainActor (String) async -> Result<MacGatewayCloudDialogueReceipt, Error> = { text in
             await MacGatewayStore.shared.slot(for: .cloud).sendCloudDialogueMessage(text: text)
         }
     ) {
         self.clientProvider = clientProvider
         self.localEventsProvider = localEventsProvider
+        self.scopedGatewayProvider = scopedGatewayProvider
         self.sendCloudMessageHandler = sendCloudMessageHandler
     }
 
@@ -749,6 +772,7 @@ final class CloudProactiveStore: ObservableObject {
         self.init(
             clientProvider: { gatewayStore.slot(for: .cloud).client },
             localEventsProvider: { gatewayStore.slot(for: .cloud).cloudDialogueEvents },
+            scopedGatewayProvider: { gatewayStore.slot(for: .cloud) },
             sendCloudMessageHandler: { text in
                 await gatewayStore.slot(for: .cloud).sendCloudDialogueMessage(text: text)
             }
@@ -778,16 +802,24 @@ final class CloudProactiveStore: ObservableObject {
     }
 
     func refreshSummary() async {
-        guard !isLoading, let client = requireClient() else { return }
+        guard let client = requireClient(), loadingClient !== client else { return }
+        loadingClient = client
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if loadingClient === client {
+                loadingClient = nil
+                isLoading = false
+            }
+        }
         let previous = summary
         do {
             let fetched = try await client.fetchProactiveSummary()
             guard summary == previous, clientProvider() === client else { return }
-            if summary != fetched { summary = fetched }
+            summaryClient = client
+            if previous != fetched { summary = fetched }
             clearErrorIfNeeded()
         } catch {
+            guard clientProvider() === client else { return }
             recordError(error)
         }
     }
@@ -795,14 +827,16 @@ final class CloudProactiveStore: ObservableObject {
     func sendFeedback(
         signalId: String,
         action: CloudProactiveFeedbackAction,
-        snoozeMinutes: Int? = nil
+        snoozeMinutes: Int? = nil,
+        conversationId: String? = nil
     ) async -> Bool {
         guard let client = requireClient() else { return false }
         do {
             _ = try await client.sendProactiveFeedback(
                 signalId: signalId,
                 action: action,
-                snoozeMinutes: snoozeMinutes
+                snoozeMinutes: snoozeMinutes,
+                conversationId: conversationId
             )
             clearErrorIfNeeded()
             return true
@@ -819,7 +853,7 @@ final class CloudProactiveStore: ObservableObject {
             return nil
         }
 
-        if let cached = localEventsProvider().last(where: { $0.proactiveSignalId == signalId }) {
+        if let cached = localEventsProvider().last(where: { !$0.requiresConversationScope && $0.proactiveSignalId == signalId }) {
             clearErrorIfNeeded()
             return cached
         }
@@ -827,6 +861,9 @@ final class CloudProactiveStore: ObservableObject {
         guard let client = requireClient() else { return nil }
         do {
             let fetched = try await client.fetchProactiveSignal(signalId: signalId)
+            guard !fetched.requiresConversationScope else {
+                throw MacGatewayError.server(macGatewayL("请在原对话中查看这条提醒"))
+            }
             clearErrorIfNeeded()
             return fetched
         } catch {
@@ -862,14 +899,35 @@ final class CloudProactiveStore: ObservableObject {
             return .sendFailed
         }
         guard let client = requireClient() else { return .sendFailed }
-        switch await sendCloudMessageHandler(Self.buildActPrompt(for: event)) {
+        let submission: Result<MacGatewayCloudDialogueReceipt, Error>
+        if event.requiresConversationScope {
+            let gateway = scopedGatewayProvider()
+            guard gateway.client === client, gateway.cloudDialogueFeatureSupport.replyRef,
+                  let conversationId = event.conversationId,
+                  !conversationId.isEmpty,
+                  !event.privateAudienceOnly || (gateway.connection?.deviceId != nil && event.audienceOwnerId == gateway.connection?.deviceId)
+            else {
+                recordError(MacGatewayError.server(macGatewayL("原会话引用不可用，请重新打开原对话")))
+                return .sendFailed
+            }
+            let target = event.timelineOrigin
+            let ref = MacGatewayCloudDialogueReplyTo(conversationId: conversationId, originLedgerId: target.originLedgerId,
+                                                     eventId: target.eventId, role: "assistant", preview: "")
+            submission = await gateway.sendCloudDialogueMessage(text: macGatewayL("请帮我处理这条提醒"), conversationId: conversationId,
+                                                                 isUnifiedDelegation: conversationId != gateway.cloudMainConversationScope,
+                                                                 replyTo: ref)
+        } else {
+            submission = await sendCloudMessageHandler(Self.buildActPrompt(for: event))
+        }
+        switch submission {
         case .failure(let error):
             recordError(error)
             return .sendFailed
         case .success:
             // The dialogue already accepted the message. Retrying feedback must never submit it again.
             do {
-                _ = try await client.sendProactiveFeedback(signalId: signalId, action: .replied)
+                _ = try await client.sendProactiveFeedback(signalId: signalId, action: .replied,
+                                                          conversationId: event.requiresConversationScope ? event.conversationId : nil)
                 clearErrorIfNeeded()
                 return .submitted
             } catch {
@@ -883,6 +941,7 @@ final class CloudProactiveStore: ObservableObject {
         guard let client = requireClient() else { return }
         do {
             let updated = try await client.setProactiveMonitorEnabled(id: id, enabled: enabled)
+            guard clientProvider() === client else { return }
             if var current = summary {
                 if let idx = current.monitors.firstIndex(where: { $0.id == updated.id }) {
                     current.monitors[idx] = updated
@@ -901,6 +960,7 @@ final class CloudProactiveStore: ObservableObject {
         guard let client = requireClient() else { return }
         do {
             try await client.deleteProactiveMonitor(id: id)
+            guard clientProvider() === client else { return }
             if var current = summary {
                 current.monitors.removeAll { $0.id == id }
                 if summary != current { summary = current }
@@ -923,6 +983,7 @@ final class CloudProactiveStore: ObservableObject {
         guard let client = requireClient() else { return }
         do {
             let updated = try await client.setProactiveMonitorDeliveryMode(id: id, deliveryMode: mode)
+            guard clientProvider() === client else { return }
             if var current = summary {
                 if let idx = current.monitors.firstIndex(where: { $0.id == updated.id }) {
                     current.monitors[idx] = updated
@@ -967,6 +1028,7 @@ final class CloudProactiveStore: ObservableObject {
                 url: feedURL.absoluteString,
                 deliveryMode: deliveryMode
             )
+            guard clientProvider() === client else { return false }
             if var current = summary {
                 if let idx = current.monitors.firstIndex(where: { $0.id == created.id }) {
                     current.monitors[idx] = created
@@ -993,6 +1055,7 @@ final class CloudProactiveStore: ObservableObject {
         guard let client = requireClient() else { return }
         do {
             try await client.cancelProactiveWakeup(id: id)
+            guard clientProvider() === client else { return }
             if var current = summary {
                 current.wakeups.removeAll { $0.id == id }
                 if summary != current { summary = current }
@@ -1007,6 +1070,7 @@ final class CloudProactiveStore: ObservableObject {
         guard let client = requireClient() else { return }
         do {
             let updated = try await client.setProactiveWebhookEnabled(id: id, enabled: enabled)
+            guard clientProvider() === client else { return }
             if var current = summary {
                 if let idx = current.webhooks.firstIndex(where: { $0.id == updated.id }) {
                     current.webhooks[idx] = updated
@@ -1025,6 +1089,7 @@ final class CloudProactiveStore: ObservableObject {
         guard let client = requireClient() else { return }
         do {
             try await client.deleteProactiveWebhook(id: id)
+            guard clientProvider() === client else { return }
             if var current = summary {
                 current.webhooks.removeAll { $0.id == id }
                 if summary != current { summary = current }
@@ -1035,10 +1100,24 @@ final class CloudProactiveStore: ObservableObject {
         }
     }
 
+    func revokeMailWatch(_ watch: CloudProactiveMailWatchSummary) async {
+        guard let client = requireClient(), summary?.mailWatches.contains(where: { $0.id == watch.id && $0.accountBinding == watch.accountBinding && $0.conversationId == watch.conversationId }) == true else { return }
+        do {
+            try await client.revokeMailWatch(id: watch.id)
+            guard clientProvider() === client else { return }
+            summary?.mailWatches.removeAll { $0.id == watch.id }
+            clearErrorIfNeeded()
+        } catch {
+            guard clientProvider() === client else { return }
+            recordError(error)
+        }
+    }
+
     func updateRestraint(_ patch: CloudProactiveRestraintPatch) async {
         guard let client = requireClient() else { return }
         do {
             let updated = try await client.updateProactiveRestraint(patch)
+            guard clientProvider() === client else { return }
             if var current = summary {
                 current.restraint = updated
                 if summary != current { summary = current }
@@ -1053,6 +1132,7 @@ final class CloudProactiveStore: ObservableObject {
         guard let client = requireClient() else { return }
         do {
             let updated = try await client.unmuteProactiveTopic(topicKey)
+            guard clientProvider() === client else { return }
             if var current = summary {
                 current.restraint = updated
                 if summary != current { summary = current }

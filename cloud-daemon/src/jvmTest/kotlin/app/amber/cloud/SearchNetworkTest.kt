@@ -1,6 +1,7 @@
 package app.amber.cloud
 
 import app.amber.cloud.tasks.*
+import app.amber.cloud.proactive.HeartbeatDigOrchestrator
 import app.amber.cloud.runtime.*
 import app.amber.cloud.security.EnvelopeCredentialVault
 import com.sun.net.httpserver.HttpServer
@@ -14,6 +15,21 @@ import java.util.concurrent.Executors
 import kotlin.test.*
 
 class SearchNetworkTest {
+    @Test fun published_page_version_ignores_refresh_labels_but_retains_fact_changes() {
+        fun fingerprint(time: String, seats: String, campaign: String): String {
+            val evidence = HeartbeatDigOrchestrator.publicEvidence(
+                "公开网页", "url", "https://example.org/release?utm_source=$campaign",
+                "Last updated: 2026-11-29 $time $seats seats available", 1_200,
+            )
+            return HeartbeatDigOrchestrator.normalizeAndHashPublicFact(
+                evidence.factId, evidence.sourceUrl, evidence.factVersion, evidence.normalizedText,
+            )
+        }
+        val original = fingerprint("09:00", "120", "feed")
+        assertEquals(original, fingerprint("17:00", "120", "email"))
+        assertNotEquals(original, fingerprint("17:00", "121", "email"))
+    }
+
     @Test fun nativeSearchProtocolsAggregationDiagnosticsAndSafeHttp()=runBlocking {
         val calls=CopyOnWriteArrayList<String>();val executor=Executors.newCachedThreadPool()
         val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0).apply {this.executor=executor}
@@ -66,6 +82,16 @@ class SearchNetworkTest {
             assertEquals(listOf("empty","rate_limited"),failed.sources.map {it.status})
             val missing=CloudSearch(http,EnvelopeCredentialVault(dir.resolve("none.enc"),masterSecretOverride="fixture"),listOf("exa"))
             assertEquals("missing_key",missing.search(buildJsonObject {put("query","x")}).sources.single().status)
+            assertNull(missing.prepareHeartbeatSearch("x"))
+            for (mode in listOf("aggregate", "fallback")) {
+                calls.clear()
+                val sources = CloudSearch(http, vault, listOf("exa", "brave"), mode,
+                    mapOf("exa" to "$origin/rate", "brave" to "$origin/rate"))
+                val result = assertNotNull(sources.prepareHeartbeatSearch("heartbeat"))()
+                assertEquals(listOf("exa"), result.sources.map { it.source })
+                assertEquals("rate_limited", result.sources.single().status)
+                assertEquals(1, calls.size, "M2 must never fan out or fail over after dispatch")
+            }
             assertFails {http.request("$origin/redirect")}
             for(ip in listOf("127.0.0.1","169.254.169.254","10.0.0.1","100.100.100.200","::1","fd00::1"))assertFalse(PublicHttp.publicAddress(InetAddress.getByName(ip)),ip)
             registry.capabilities.setEnabled("network_tools",false)

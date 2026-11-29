@@ -25,8 +25,6 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -34,16 +32,24 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val CONNECTED_DEVICES_OPEN_TAG = "<connected-devices>"
-private const val UNTRUSTED_DATA_CLOSE_TAG = "</untrusted_device_data>"
 
 /**
  * Per-turn privacy state shared across tool calls within a single Router turn.
  * Once a personal mail tool is accessed, automatic memory writes, conversation tagging,
  * commitment extraction, and cross-channel/IM fanout are blocked for that turn.
  */
-class TurnPrivacyState {
-    val usedPrivateMailSource = AtomicBoolean(false)
+class TurnPrivacyState(privateSource: Boolean = false, val mailDestination: String? = null) {
+    val usedPrivateMailSource = AtomicBoolean(privateSource)
     private val mailReadCount = AtomicInteger(0)
+    @Volatile var mailSource: Pair<String, String>? = null
+        private set
+
+    @Synchronized
+    fun pinMailSource(deviceId: String, binding: String): Boolean {
+        val selected = deviceId to binding
+        if (mailSource == null) mailSource = selected
+        return mailSource == selected
+    }
 
     fun markPrivateMailAccessed() {
         usedPrivateMailSource.set(true)
@@ -120,7 +126,7 @@ class DeviceToolInvokeExecutor(
 
     suspend fun execute(rawArgs: JsonObject): JsonObject {
         val turnAuth = currentCoroutineContext()[RouterTurnAuthContext]
-        if (turnAuth != null && (!turnAuth.ownerAuthorized || turnAuth.isHubIsolated || !turnAuth.directPrivateOwnerTurn)) {
+        if (turnAuth == null || !turnAuth.ownerAuthorized || turnAuth.isHubIsolated || !turnAuth.directPrivateOwnerTurn || turnAuth.turnPrivacyState == null) {
             return errorResponse("device_tool_forbidden", "当前会话或身份无权调用主人设备工具")
         }
 
@@ -130,7 +136,7 @@ class DeviceToolInvokeExecutor(
             return errorResponse("invalid_args", "不允许未声明参数: ${unknownRoot.sorted().joinToString(",")}")
         }
 
-        val toolName = rawArgs["tool"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val toolName = (rawArgs["tool"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         if (toolName.isEmpty()) {
             return errorResponse("invalid_args", "缺少 tool 参数")
         }
@@ -144,21 +150,25 @@ class DeviceToolInvokeExecutor(
         }
 
         val isMailTool = toolName in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS
-        if (isMailTool && turnAuth != null && !turnAuth.nativePrivateOwnerTurn) {
+        if (isMailTool && !turnAuth.nativePrivateOwnerTurn) {
             gatewayState.recordAudit("device-call", mapOf("tool" to toolName, "status" to "forbidden_non_native"))
             return errorResponse("device_tool_forbidden", "私人邮件查询仅限已认证主人的原生私聊会话")
         }
 
-        val requestedDevice = rawArgs["device"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifEmpty { "auto" }
-        val innerArgs = (rawArgs["args"] as? JsonObject) ?: JsonObject(emptyMap())
+        val requestedDevice = rawArgs["device"]?.let {
+            (it as? JsonPrimitive)?.takeIf { value -> value.isString }?.content?.trim()
+                ?: return errorResponse("invalid_args", "device 必须是设备 ID 或 auto")
+        }.orEmpty().ifEmpty { "auto" }
+        val innerArgs = rawArgs["args"]?.let { it as? JsonObject ?: return errorResponse("invalid_args", "args 必须是对象") }
+            ?: JsonObject(emptyMap())
         val validatedArgs = validateToolArgs(toolName, innerArgs)
             ?: return errorResponse("invalid_args", "工具 $toolName 的参数不合法或超出安全边界")
 
         if (isMailTool) {
             // Mark private mail access BEFORE dispatching so even partial/timeout turns never leak to tagger/extractor/memory.
-            turnAuth?.turnPrivacyState?.markPrivateMailAccessed()
+            turnAuth.turnPrivacyState.markPrivateMailAccessed()
             if (toolName == "local_mail_read") {
-                val allowed = turnAuth?.turnPrivacyState?.tryConsumeMailReadSlot(MAX_MAIL_READS_PER_TURN) ?: true
+                val allowed = turnAuth.turnPrivacyState.tryConsumeMailReadSlot(MAX_MAIL_READS_PER_TURN)
                 if (!allowed) {
                     return errorResponse("mail_read_limit_exceeded", "单轮对话最多读取 $MAX_MAIL_READS_PER_TURN 封邮件摘录")
                 }
@@ -166,9 +176,15 @@ class DeviceToolInvokeExecutor(
         }
 
         val pairedDevices = runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList())
-        return when (val selection = mailbox.selectTargetDevice(requestedDevice, toolName, pairedDevices)) {
+        val pinned = if (isMailTool) turnAuth.turnPrivacyState.mailSource else null
+        if (pinned != null && requestedDevice != "auto" && requestedDevice != pinned.first) {
+            return errorResponse("device_denied", "本轮邮件查询已绑定其他设备")
+        }
+        val target = pinned?.first ?: requestedDevice
+        return when (val selection = mailbox.selectTargetDevice(target, toolName, pairedDevices, pinned?.second)) {
             is DeviceToolMailbox.DeviceSelectionResult.Error -> {
-                if (!isMailTool && selection.code == "no_capable_device") {
+                if (!isMailTool && selection.code in setOf("no_capable_device", "device_offline") &&
+                    (requestedDevice == "auto" || pairedDevices.any { it.id == requestedDevice })) {
                     tryOfflineFallback(toolName, validatedArgs, pairedDevices, requestedDevice)
                         ?: errorResponse(selection.code, selection.message, deviceId = selection.deviceId)
                 } else {
@@ -194,6 +210,10 @@ class DeviceToolInvokeExecutor(
             }
 
             is DeviceToolMailbox.DeviceSelectionResult.Selected -> {
+                if (isMailTool && (selection.accountBinding == null ||
+                        !turnAuth.turnPrivacyState.pinMailSource(selection.deviceId, selection.accountBinding))) {
+                    return errorResponse("device_denied", "本轮邮件查询的账号绑定已变化")
+                }
                 val outcome = mailbox.invoke(
                     deviceId = selection.deviceId,
                     tool = toolName,
@@ -201,6 +221,7 @@ class DeviceToolInvokeExecutor(
                     timeoutMs = DeviceToolMailbox.DEFAULT_TIMEOUT_MS,
                     background = false,
                     requiredAccountBinding = selection.accountBinding,
+                    requiredMailDestination = turnAuth.turnPrivacyState.mailDestination,
                 )
                 handleInvokeOutcome(toolName, selection.deviceId, outcome)
             }
@@ -307,22 +328,23 @@ class DeviceToolInvokeExecutor(
         val now = clockMs()
         return when (toolName) {
             "local_calendar_list", "local_reminders_list" -> {
-                val domain = if (toolName == "local_calendar_list") "calendar" else "reminders"
-                val specificDevice = requestedDevice.takeUnless { it == "auto" }
-                val snapResult = gatewayState.deviceContextStore.readForOwnerDevices(
-                    pairedIosDevices = pairedDevices,
-                    domainFilter = domain,
-                    requestedDeviceId = specificDevice,
-                    nowEpochMs = now,
-                )
-                if (snapResult["status"]?.jsonPrimitive?.contentOrNull != "ok") {
-                    return null
+                val snapshots = pairedDevices.asSequence()
+                    .filter { requestedDevice == "auto" || it.id == requestedDevice }
+                    .mapNotNull { device ->
+                        (gatewayState.deviceContextStore.read(device.id, now) as? DeviceContextSnapshotStore.ReadResult.Active)?.snapshot
+                    }
+                    .filter { if (toolName == "local_calendar_list") it.domains.calendarUpcoming != null else it.domains.remindersDue != null }
+                val selected = snapshots.maxByOrNull { it.capturedAtEpochMs } ?: return null
+                val capturedAt = selected.capturedAtEpochMs
+                val fallbackDeviceId = selected.deviceId
+                val payload = if (toolName == "local_calendar_list") {
+                    val fromMs = args.getValue("fromMs").jsonPrimitive.longOrNull ?: return null
+                    val toMs = args.getValue("toMs").jsonPrimitive.longOrNull ?: return null
+                    json.encodeToString(selected.domains.calendarUpcoming!!.items.filter { it.startMs < toMs && it.endMs > fromMs })
+                } else {
+                    val limit = args.getValue("limit").jsonPrimitive.intOrNull ?: return null
+                    json.encodeToString(selected.domains.remindersDue!!.items.take(limit))
                 }
-                val capturedAt = snapResult["devices"]?.jsonArray?.firstOrNull()
-                    ?.jsonObject?.get("capturedAtEpochMs")?.jsonPrimitive?.longOrNull ?: now
-                val fallbackDeviceId = snapResult["devices"]?.jsonArray?.firstOrNull()
-                    ?.jsonObject?.get("deviceId")?.jsonPrimitive?.contentOrNull ?: (specificDevice ?: "cached_snapshot")
-                val payload = json.encodeToString(JsonObject.serializer(), snapResult)
                 val fenced = wrapUntrustedDeviceData(
                     deviceId = fallbackDeviceId,
                     capturedAtMs = capturedAt,
@@ -551,7 +573,6 @@ class DeviceToolInvokeExecutor(
         val obj = raw as? JsonObject ?: return buildJsonObject { put("items", JsonArray(emptyList())); put("truncated", true) }
         val items = (obj["items"] as? JsonArray).orEmpty().take(5).mapNotNull { el ->
             val item = el as? JsonObject ?: return@mapNotNull null
-            val snippet = CredentialRedactor.redact(item["snippet"]?.jsonPrimitive?.contentOrNull.orEmpty()).trim()
             buildJsonObject {
                 item["mailRef"]?.jsonPrimitive?.contentOrNull?.let { put("mailRef", it.take(128)) }
                 item["threadId"]?.jsonPrimitive?.contentOrNull?.let { put("threadId", it.take(128)) }
@@ -559,7 +580,6 @@ class DeviceToolInvokeExecutor(
                 item["from"]?.jsonPrimitive?.contentOrNull?.let { put("from", CredentialRedactor.redact(it).take(160)) }
                 item["date"]?.jsonPrimitive?.contentOrNull?.let { put("date", it.take(64)) }
                 item["receivedAtMs"]?.jsonPrimitive?.longOrNull?.let { put("receivedAtMs", it) }
-                if (snippet.isNotEmpty()) put("snippet", clipCodePoints(snippet, MAX_MAIL_EXCERPT_CHARS))
             }
         }
         return buildJsonObject {
@@ -575,7 +595,8 @@ class DeviceToolInvokeExecutor(
         val obj = raw as? JsonObject ?: return buildJsonObject { put("items", JsonArray(emptyList())) }
         val filtered = (obj["items"] as? JsonArray).orEmpty().take(10).mapNotNull { el ->
             val item = el as? JsonObject ?: return@mapNotNull null
-            if (item["localOnly"]?.jsonPrimitive?.booleanOrNull == true) return@mapNotNull null
+            if ((item["localOnly"] as? JsonPrimitive)?.booleanOrNull == true ||
+                (item["sensitive"] as? JsonPrimitive)?.booleanOrNull == true) return@mapNotNull null
             val content = item["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
             if (content.isBlank() || isSensitiveMemoryText(content)) return@mapNotNull null
             buildJsonObject {
@@ -624,11 +645,13 @@ class DeviceToolInvokeExecutor(
         private val ALLOWED_ROOT_ARGS = setOf("device", "tool", "args")
         private val SAFE_ID_REGEX = Regex("^[A-Za-z0-9._:@/+=-]{1,128}$")
         private val SENSITIVE_MEMORY_REGEX = Regex(
-            "(?i)(password|passwd|secret|api[_\\s-]?key|access[_\\s-]?token|refresh[_\\s-]?token|private[_\\s-]?key|验证码|otp|口令|密码|银行卡|身份证)"
+            "(?i)(password|passwd|secret|bot[_\\s-]?token|api[_\\s-]?key|access[_\\s-]?token|refresh[_\\s-]?token|private[_\\s-]?key|验证码|otp|口令|密码|银行卡|身份证)"
         )
 
         fun isSensitiveMemoryText(content: String): Boolean {
-            if (CredentialRedactor.redact(content) != content) return true
+            if (CredentialRedactor.isPlaceholderCredential(content) ||
+                content.contains("__MASKED_BY_AMBERAGENT_IOS__", ignoreCase = true) ||
+                CredentialRedactor.redact(content) != content) return true
             return SENSITIVE_MEMORY_REGEX.containsMatchIn(content)
         }
 
@@ -641,8 +664,8 @@ class DeviceToolInvokeExecutor(
         ): String {
             val safeDeviceId = deviceId.replace("\"", "").replace("\n", "").take(64)
             val safeSource = source.replace("\"", "").replace("\n", "").take(32)
-            // Escape any closing fence inside external data so untrusted content can never break out.
-            val escapedContent = content.replace(UNTRUSTED_DATA_CLOSE_TAG, "<\\/untrusted_device_data>", ignoreCase = true)
+            // A literal angle bracket in serialized JSON can only occur in a string.
+            val escapedContent = content.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
             return "<untrusted_device_data device_id=\"$safeDeviceId\" captured_at_ms=\"$capturedAtMs\" source=\"$safeSource\" truncated=\"$truncated\">\n$escapedContent\n</untrusted_device_data>"
         }
 

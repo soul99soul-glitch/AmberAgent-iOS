@@ -37,6 +37,11 @@ extension MacGatewayStore {
 
     func handleForegroundBecameActive() async {
         guard connection != nil else { return }
+        if let initialCloudSoulSync {
+            await initialCloudSoulSync.value
+        } else if endpointRole == .cloud {
+            await reconcileCloudSoul(trigger: .foreground, soulStore: boundSoulStore ?? .shared)
+        }
         await flushPendingDeviceContextDeleteIfNeeded()
         await syncDeviceContextIfNeeded(trigger: .foreground)
         if endpointRole == .cloud {

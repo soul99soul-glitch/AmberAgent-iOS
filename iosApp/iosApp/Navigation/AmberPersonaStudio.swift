@@ -133,15 +133,23 @@ final class AmberPersonaStore {
     private(set) static weak var loadedShared: AmberPersonaStore?
     static let shared: AmberPersonaStore = {
         let store = AmberPersonaStore()
+        store.onPresetChange = { preset in
+            if let id = AgentSoulStore.syncableAvatarPresetId(for: preset) {
+                AgentSoulStore.shared.updateAvatarPresetId(id)
+            }
+        }
         loadedShared = store
         return store
     }()
+
+    @ObservationIgnored var onPresetChange: ((AmberPersonaPreset) -> Void)?
 
     var preset: AmberPersonaPreset {
         didSet {
             defaults.set(preset.rawValue, forKey: Keys.preset)
             if oldValue != preset {
                 lastGenerationError = nil
+                onPresetChange?(preset)
             }
         }
     }

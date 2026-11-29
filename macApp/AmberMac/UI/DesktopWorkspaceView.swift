@@ -17,6 +17,7 @@ struct DesktopWorkspaceView: View {
     @State private var columnVisibility = NavigationSplitViewVisibility.all
     @State private var toolbarCapsuleProgress: CGFloat = 0.0
     @State private var transcriptFocus: DesktopTranscriptFocus?
+    @State private var cloudDialoguePresented = false
     @State private var insightsPresented = false
     @State private var shelfPresented = false
     @State private var filesPresented = false
@@ -171,6 +172,11 @@ struct DesktopWorkspaceView: View {
         .toolbar { toolbar }
         .toolbarBackground(DesktopTheme.paper, for: .windowToolbar)
         .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
+        .sheet(isPresented: $cloudDialoguePresented) {
+            if let store = workspace.cloudSelf, let session = store.dialogueSession {
+                DesktopCloudDialogueView(store: store, session: session).id(ObjectIdentifier(session))
+            }
+        }
         .sheet(isPresented: $filesPresented) { DesktopWorkspaceFilesView(workspace: workspace) }
         .sheet(isPresented: $tasksPresented) { DesktopAgentTasksView(workspace: workspace) }
         .sheet(isPresented: $backupPresented) { DesktopBackupView(workspace: workspace) }
@@ -266,6 +272,13 @@ struct DesktopWorkspaceView: View {
                 .help("形象人设")
                 .accessibilityLabel("形象人设")
                 Spacer()
+                if workspace.cloudSelf?.dialogueSession != nil {
+                    Button { cloudDialoguePresented = true } label: {
+                        Image(systemName: "cloud").accessibilityLabel("云端对话")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("打开云端对话")
+                }
                 Button { workspace.createConversation() } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "square.and.pencil")

@@ -94,22 +94,18 @@ class CloudProactiveL2Judge(
         )
 
     companion object {
-        /**
-         * 若显式配置了独立的 `proactiveL2ApiKey` 与合法 `proactiveL2Model`，则构建专用廉价 L2 客户端；
-         * 否则复用守护进程主模型客户端 [fallback]。
-         */
-        fun resolveModelClient(
+        /** Explicit public L2 only. Callers decide whether their workflow permits a fallback. */
+        fun configuredModelClientOrNull(
             config: CloudDaemonConfig,
             vault: EnvelopeCredentialVault,
-            fallback: CloudModelClient,
             env: Map<String, String> = System.getenv(),
-        ): CloudModelClient {
+        ): CloudModelClient? {
             val rawKey = env[CloudConfigLoader.ENV_PROACTIVE_L2_API_KEY]?.trim()?.takeIf { it.isNotEmpty() }
                 ?: vault.getSecret(CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY)?.trim()?.takeIf { it.isNotEmpty() }
             val l2Key = rawKey?.takeUnless { CredentialRedactor.isPlaceholderCredential(it) }
             val l2Model = config.proactiveL2Model.trim()
             if (l2Key.isNullOrEmpty() || l2Model.isEmpty()) {
-                return fallback
+                return null
             }
             val provider = config.proactiveL2Provider.trim().lowercase()
             val baseUrl = config.proactiveL2BaseUrl.trim().trimEnd('/')
@@ -119,7 +115,7 @@ class CloudProactiveL2Judge(
                 !uri.host.isNullOrBlank() &&
                 uri.userInfo == null
             if (!validBase) {
-                return fallback
+                return null
             }
             val setting = when (provider) {
                 "claude", "anthropic" -> ProviderSetting.Claude(apiKey = l2Key, baseUrl = baseUrl)

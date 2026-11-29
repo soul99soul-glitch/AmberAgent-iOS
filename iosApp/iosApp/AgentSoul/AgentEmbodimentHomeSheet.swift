@@ -319,10 +319,6 @@ struct AgentEmbodimentHomeSheet: View {
         .task {
             await MacGatewayStore.shared.reconcileCloudSoul(trigger: .foreground, hint: nil, soulStore: soul)
         }
-        .onChange(of: AmberPersonaStore.shared.preset) { _, newPreset in
-            guard let presetId = AgentSoulStore.syncableAvatarPresetId(for: newPreset) else { return }
-            _ = soul.updateAvatarPresetId(presetId, source: .manual)
-        }
     }
 
     // MARK: - 顶部导航栏

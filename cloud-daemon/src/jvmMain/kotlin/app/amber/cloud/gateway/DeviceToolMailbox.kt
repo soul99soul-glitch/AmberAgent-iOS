@@ -8,6 +8,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.security.SecureRandom
 import java.util.ArrayDeque
 
@@ -21,6 +22,7 @@ data class DeviceCapabilitiesRequest(
     val accountBinding: String? = null,
     val lastReadAtMs: Long? = null,
     val lastErrorCategory: String? = null,
+    val mailModelDestination: String? = null,
 )
 
 @Serializable
@@ -35,6 +37,7 @@ data class DeviceCapabilitiesSnapshot(
     val accountBinding: String? = null,
     val lastReadAtMs: Long? = null,
     val lastErrorCategory: String? = null,
+    val mailModelDestination: String? = null,
     val live: Boolean,
     val updatedAtMs: Long,
 )
@@ -119,6 +122,7 @@ class DeviceToolMailbox(
         val tools: Set<String>,
         val consent: Map<String, Boolean>,
         val accountBinding: String?,
+        val mailModelDestination: String?,
         val lastReadAtMs: Long?,
         val lastErrorCategory: String?,
         val updatedAtMs: Long,
@@ -137,6 +141,8 @@ class DeviceToolMailbox(
         val tool: String,
         val args: JsonObject,
         val background: Boolean,
+        val accountBinding: String?,
+        val mailModelDestination: String?,
         val createdAtMs: Long,
         val deadlineAtMs: Long,
         var state: DeviceCallState = DeviceCallState.QUEUED,
@@ -164,7 +170,7 @@ class DeviceToolMailbox(
         // Only known static P3 L1 tools are accepted; unknown/L2/L3 tools are silently dropped here and rejected at call time.
         val filteredTools = request.tools
             .map { it.trim() }
-            .filter { it in ToolRiskPolicy.P3_DEVICE_L1_TOOLS }
+            .filter { it in ToolRiskPolicy.P3_DEVICE_L1_TOOLS && (normalizedPlatform == "macos" || it !in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS) }
             .toSet()
         val normalizedConsent = buildMap {
             for ((k, v) in request.consent) {
@@ -191,17 +197,33 @@ class DeviceToolMailbox(
             tools = filteredTools,
             consent = normalizedConsent,
             accountBinding = safeBinding,
+            mailModelDestination = request.mailModelDestination?.takeIf { it.length in 1..2048 && it.none(Char::isISOControl) },
             lastReadAtMs = request.lastReadAtMs?.takeIf { it >= 0L },
             lastErrorCategory = safeErrorCategory,
             updatedAtMs = now,
         )
         val snapshot = synchronized(lock) {
             capabilitiesByDevice[device.id] = stored
+            callsById.values.filter { it.deviceId == device.id && !it.state.isTerminal }.forEach { call ->
+                if (call.tool !in stored.tools || stored.consent[consentKeyForTool(call.tool)] != true ||
+                    (call.accountBinding != null && (call.accountBinding != stored.accountBinding ||
+                        call.mailModelDestination != stored.mailModelDestination))) {
+                    cancelCall(call.callId)
+                }
+            }
             val liveness = livenessByDevice.getOrPut(device.id) { DeviceLiveness() }
             liveness.lastActiveAtMs = maxOf(liveness.lastActiveAtMs, now)
             toSnapshotLocked(stored, now)
         }
         return Result.success(snapshot)
+    }
+
+    fun removeDevice(deviceId: String) = synchronized(lock) {
+        capabilitiesByDevice.remove(deviceId)
+        livenessByDevice.remove(deviceId)?.waiter?.complete(Unit)
+        callsById.values.filter { it.deviceId == deviceId && !it.state.isTerminal }.forEach { cancelCall(it.callId) }
+        rateWindowByDevice.remove(deviceId)
+        Unit
     }
 
     fun capabilitiesOf(deviceId: String): DeviceCapabilitiesSnapshot? = synchronized(lock) {
@@ -217,6 +239,23 @@ class DeviceToolMailbox(
         val state = livenessByDevice[deviceId] ?: return false
         if (state.activePollers > 0) return true
         return state.lastPollReturnMs > 0L && (now - state.lastPollReturnMs) <= LIVE_GRACE_MS
+    }
+
+    /** Match the original grant without exposing the mailbox address or endpoint in dialogue history. */
+    fun authorizedMailQuoteSource(receipt: String?, destination: String?): Pair<String, String>? {
+        if (receipt == null || destination == null) return null
+        for (caps in listCapabilities()) {
+            val binding = caps.accountBinding ?: continue
+            if (!caps.live || caps.platform != "macos" || caps.mailModelDestination != destination) continue
+            for (consent in listOf("mailRead", "mailWatch")) {
+                val hasReader = if (consent == "mailWatch") "local_mail_delta" in caps.tools
+                    else "local_mail_read" in caps.tools || "local_mail_search" in caps.tools
+                if (hasReader && caps.consent[consent] == true && mailReceipt(caps.deviceId, binding, destination, consent) == receipt) {
+                    return caps.deviceId to binding
+                }
+            }
+        }
+        return null
     }
 
     fun listCapabilities(): List<DeviceCapabilitiesSnapshot> = synchronized(lock) {
@@ -428,7 +467,7 @@ class DeviceToolMailbox(
             if (consentKey != null && caps.consent[consentKey] != true) {
                 return@synchronized DeviceSelectionResult.Error("device_denied", "目标设备未开启 $consentKey 授权开关", deviceId = paired.id)
             }
-            if (isMailTool && requiredAccountBinding != null && caps.accountBinding != requiredAccountBinding) {
+            if (isMailTool && (caps.accountBinding == null || (requiredAccountBinding != null && caps.accountBinding != requiredAccountBinding))) {
                 return@synchronized DeviceSelectionResult.Error(
                     "device_denied",
                     "目标设备的邮件账号绑定与当前授权不一致",
@@ -445,7 +484,7 @@ class DeviceToolMailbox(
             caps.deviceId in pairedById &&
                 tool in caps.tools &&
                 (consentKey == null || caps.consent[consentKey] == true) &&
-                (!isMailTool || (caps.platform == "macos" && (requiredAccountBinding == null || caps.accountBinding == requiredAccountBinding)))
+                (!isMailTool || (caps.platform == "macos" && caps.accountBinding != null && (requiredAccountBinding == null || caps.accountBinding == requiredAccountBinding)))
         }
         if (capable.isEmpty()) {
             // Check whether a device exists with the tool but consent disabled, so error is accurate.
@@ -514,6 +553,7 @@ class DeviceToolMailbox(
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
         background: Boolean = false,
         requiredAccountBinding: String? = null,
+        requiredMailDestination: String? = null,
     ): DeviceInvokeOutcome {
         val clampedTimeoutMs = timeoutMs.coerceIn(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
         val consentKey = consentKeyForTool(tool)
@@ -536,8 +576,11 @@ class DeviceToolMailbox(
             if (consentKey != null && caps.consent[consentKey] != true) {
                 return DeviceInvokeOutcome.Error("device_denied", "目标设备未开启 $consentKey 授权开关", deviceId = deviceId)
             }
-            if (isMailTool && requiredAccountBinding != null && caps.accountBinding != requiredAccountBinding) {
+            if (isMailTool && (caps.accountBinding == null || (requiredAccountBinding != null && caps.accountBinding != requiredAccountBinding))) {
                 return DeviceInvokeOutcome.Error("device_denied", "目标设备邮件账号绑定不一致", deviceId = deviceId)
+            }
+            if (isMailTool && (requiredMailDestination == null || caps.mailModelDestination != requiredMailDestination)) {
+                return DeviceInvokeOutcome.Error("mail_destination_unconfirmed", "请在已配对 Mac 确认当前主模型的邮件接收地址", deviceId = deviceId)
             }
             if (!isLiveLocked(deviceId, now)) {
                 return DeviceInvokeOutcome.Error("device_offline", "目标设备当前离线", deviceId = deviceId)
@@ -567,7 +610,12 @@ class DeviceToolMailbox(
                 callId = callId,
                 deviceId = deviceId,
                 tool = tool,
-                args = args,
+                args = if (isMailTool) JsonObject(args + mapOf(
+                    "accountBinding" to JsonPrimitive(caps.accountBinding),
+                    "mailModelDestination" to JsonPrimitive(requiredMailDestination),
+                )) else args,
+                mailModelDestination = requiredMailDestination.takeIf { isMailTool },
+                accountBinding = caps.accountBinding.takeIf { isMailTool },
                 background = background,
                 createdAtMs = now,
                 deadlineAtMs = now + clampedTimeoutMs,
@@ -619,14 +667,15 @@ class DeviceToolMailbox(
             .map { caps ->
                 val stateLabel = if (isLiveLocked(caps.deviceId, now)) "live" else "offline"
                 val enabledCapabilities = buildList {
-                    if ("local_mail_search" in caps.tools && caps.consent["mailRead"] == true) add("mail")
-                    if ("local_mail_delta" in caps.tools && caps.consent["mailWatch"] == true) add("mailWatch")
+                    if (caps.mailModelDestination != null && "local_mail_search" in caps.tools && caps.consent["mailRead"] == true) add("mail")
+                    if (caps.mailModelDestination != null && "local_mail_delta" in caps.tools && caps.consent["mailWatch"] == true) add("mailWatch")
                     if ("local_calendar_list" in caps.tools && caps.consent["calendar"] == true) add("calendar")
                     if ("local_reminders_list" in caps.tools && caps.consent["reminders"] == true) add("reminders")
                     if ("local_history_search" in caps.tools && caps.consent["history"] == true) add("history")
                     if ("local_memory_search" in caps.tools && caps.consent["memory"] == true) add("memory")
                 }.ifEmpty { listOf("none") }.joinToString("/")
                 val safeName = CredentialRedactor.redact(caps.deviceName).replace("\n", " ").take(48)
+                    .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
                 "- $safeName (${caps.deviceId})·$stateLabel·$enabledCapabilities"
             }
         if (lines.isEmpty()) return@synchronized null
@@ -647,6 +696,7 @@ class DeviceToolMailbox(
             tools = stored.tools.sorted(),
             consent = stored.consent,
             accountBinding = stored.accountBinding,
+            mailModelDestination = stored.mailModelDestination,
             lastReadAtMs = stored.lastReadAtMs,
             lastErrorCategory = stored.lastErrorCategory,
             live = isLiveLocked(stored.deviceId, now),
@@ -693,6 +743,9 @@ class DeviceToolMailbox(
     }
 
     companion object {
+        fun mailReceipt(deviceId: String, binding: String, destination: String, consent: String): String =
+            app.amber.cloud.orchestration.OrchestrationHash.sha256Hex(listOf(deviceId, binding.lowercase(), destination, consent).joinToString("\u0000"))
+
         const val PROTOCOL_VERSION = "device-tool/1"
         const val DEFAULT_TIMEOUT_MS = 8_000L
         const val MIN_TIMEOUT_MS = 200L

@@ -21,8 +21,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
-import java.net.URLDecoder
-import java.nio.charset.StandardCharsets
 
 @Serializable private data class DialogueRequest(
     val requestId: String,
@@ -49,7 +47,7 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
             .orEmpty()
     fun ApplicationCall.negotiateDialogueFeatures(): Set<String> {
         val supported = setOf(DIALOGUE_FEATURE_REPLY_REF_V1, DIALOGUE_FEATURE_REACTION_V1)
-        val negotiated = requestedDialogueFeatures().intersect(supported)
+        val negotiated = if (isLegacyClient()) emptySet() else requestedDialogueFeatures().intersect(supported)
         if (negotiated.isNotEmpty()) {
             response.header("X-Amber-Dialogue-Features", negotiated.sorted().joinToString(","))
         }
@@ -111,15 +109,12 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
         put("/v2/dialogue/messages/{eventId}/reaction") {
             val device = call.device() ?: return@put
             call.negotiateDialogueFeatures()
-            val rawEventId = call.parameters["eventId"].orEmpty()
-            val decodedEventId = runCatching {
-                URLDecoder.decode(rawEventId, StandardCharsets.UTF_8)
-            }.getOrDefault(rawEventId)
+            val eventId = call.parameters["eventId"].orEmpty()
             try {
                 val text = call.receiveText()
                 require(text.length <= 16_384)
                 val body = json.decodeFromString<DialogueReactionRequest>(text)
-                val result = kernel.putUserMessageReaction(device = device, eventId = decodedEventId, request = body)
+                val result = kernel.putUserMessageReaction(device = device, eventId = eventId, request = body)
                 call.respondText(json.encodeToString(result), ContentType.Application.Json, HttpStatusCode.OK)
             } catch (e: DialogueReactionConflict) {
                 val payload = buildJsonObject {
@@ -142,7 +137,7 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
             }
         }
         get("/v2/dialogue/events"){
-            call.device()?:return@get
+            val device=call.device()?:return@get
             val negotiated = call.negotiateDialogueFeatures()
             val supportsReplyRef = DIALOGUE_FEATURE_REPLY_REF_V1 in negotiated
             val supportsReaction = DIALOGUE_FEATURE_REACTION_V1 in negotiated
@@ -155,7 +150,7 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
                     limit = limit,
                     legacyClient = call.isLegacyClient(),
                     conversationId = conversationId,
-                    viewerIsOwner = true,
+                    viewerDeviceId = device.id,
                     supportsReplyRef = supportsReplyRef,
                     supportsReaction = supportsReaction,
                 ).copy(soulRevision = kernel.soulStore.currentRevision())

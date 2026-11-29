@@ -1,6 +1,13 @@
 package app.amber.cloud.gateway
 
+import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
+
+import app.amber.cloud.config.CloudConfigurationManager
+import app.amber.cloud.config.ConfigurationApiException
 import app.amber.cloud.orchestration.DialogueEvent
+import app.amber.cloud.orchestration.DialogueReplyRefInput
+import app.amber.cloud.orchestration.DEFAULT_CLOUD_ORIGIN_LEDGER_ID
+import app.amber.cloud.orchestration.isVisibleTo
 import app.amber.cloud.orchestration.MailWatchFilter
 import app.amber.cloud.orchestration.MailWatchRecord
 import app.amber.cloud.orchestration.OpenLoopRecord
@@ -54,6 +61,17 @@ import java.time.format.DateTimeParseException
 import java.util.UUID
 
 @Serializable
+private data class CreateMailWatchRequest(
+    val conversationId: String,
+    val originLedgerId: String = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+    val anchorEventId: String,
+    val pairedDeviceId: String,
+    val accountBinding: String,
+    val filter: MailWatchFilter,
+    val durationHours: Int = OpenLoopStore.DEFAULT_MAIL_WATCH_HOURS,
+)
+
+@Serializable
 data class MailWatchSummaryDto(
     val id: String,
     val conversationId: String,
@@ -97,6 +115,7 @@ private fun MailWatchRecord.toSummaryDto(): MailWatchSummaryDto = MailWatchSumma
 
 private const val MAX_WEBHOOK_BODY_BYTES = 64 * 1024
 private val PROACTIVE_SIGNAL_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,48}$")
+private val JSON_INTEGER = Regex("""-?(0|[1-9][0-9]*)""")
 
 /**
  * 主动自动化 v2 REST API 与个人签名入站 Webhook 端点：
@@ -122,6 +141,10 @@ internal fun Application.configureProactiveRoutes(
         status = HttpStatusCode.fromValue(status),
     )
 
+    fun ApplicationCall.canReadSignal(event: DialogueEvent?, deviceId: String): Boolean =
+        event != null && event.isVisibleTo(deviceId) &&
+            (!event.privateAudienceOnly || request.queryParameters["conversationId"] == (event.conversationId ?: PRIMARY_CONVERSATION_ID.toString()))
+
     suspend fun ApplicationCall.respondError(status: Int, message: String) = respondJson(
         status,
         json.encodeToString(JsonObject.serializer(), buildJsonObject { put("error", CredentialRedactor.redact(message)) }),
@@ -139,14 +162,20 @@ internal fun Application.configureProactiveRoutes(
         return runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
     }
 
-    suspend fun ApplicationCall.authenticateOwnerDevice(): PairedDevice? {
+    suspend fun ApplicationCall.authenticateOwnerDevice(requireManagement: Boolean = false): PairedDevice? {
         val authHeader = request.header(HttpHeaders.Authorization)
         val token = authHeader
             ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
             ?.substringAfter(' ')
             ?.trim()
         return when (val auth = state.authenticateBearer(token)) {
-            is CloudGatewayState.AuthResult.Authenticated -> auth.device
+            is CloudGatewayState.AuthResult.Authenticated -> try {
+                if (requireManagement) CloudConfigurationManager.requireManagementDevice(auth.device)
+                auth.device
+            } catch (e: ConfigurationApiException) {
+                respondError(e.status, e.code)
+                null
+            }
             is CloudGatewayState.AuthResult.Unauthorized -> {
                 respondError(401, "unauthorized")
                 null
@@ -261,12 +290,13 @@ internal fun Application.configureProactiveRoutes(
         // 2. 主人统一管理端点（复用已配对设备鉴权）
         // -----------------------------------------------------------------
         get("/v2/proactive/summary") {
-            call.authenticateOwnerDevice() ?: return@get
+            val device = call.authenticateOwnerDevice() ?: return@get
             val nowMs = kernel.clockMs()
             val activeLoops = kernel.orchestrationStore.openLoops.listLoops(
                 statuses = OpenLoopStore.ACTIVE_OR_OBSERVING_STATUSES,
             )
             val watches = kernel.orchestrationStore.openLoops.listMailWatches(includeInactive = false)
+                .filter { it.ownerId == device.id }
                 .map { it.toSummaryDto() }
             val dto = ProactiveSummaryResponseDto(
                 monitors = kernel.proactiveMonitorStore.list(includeDisabled = true),
@@ -274,15 +304,16 @@ internal fun Application.configureProactiveRoutes(
                 restraint = kernel.proactiveEngine.restraintGate.statusSnapshot(nowMs),
                 recentRuns = kernel.proactiveRunHistoryStore.recent(20),
                 wakeups = kernel.proactiveWakeupStore.listPending(),
-                openLoopsCount = activeLoops.size,
+                openLoopsCount = activeLoops.count { it.kind != OpenLoopRecord.KIND_MAIL_WATCH || it.ownerId == device.id },
                 mailWatches = watches,
             )
             call.respondJson(200, json.encodeToString(ProactiveSummaryResponseDto.serializer(), dto))
         }
 
         get("/v2/proactive/mail-watches") {
-            call.authenticateOwnerDevice() ?: return@get
+            val device = call.authenticateOwnerDevice() ?: return@get
             val watches = kernel.orchestrationStore.openLoops.listMailWatches(includeInactive = true)
+                .filter { it.ownerId == device.id }
                 .map { it.toSummaryDto() }
             val resp = buildJsonObject {
                 put("mailWatches", json.encodeToJsonElement(kotlinx.serialization.builtins.ListSerializer(MailWatchSummaryDto.serializer()), watches))
@@ -291,40 +322,37 @@ internal fun Application.configureProactiveRoutes(
         }
 
         post("/v2/proactive/mail-watches") {
-            val device = call.authenticateOwnerDevice() ?: return@post
+            val device = call.authenticateOwnerDevice(requireManagement = true) ?: return@post
             val body = call.parseJsonBody() ?: return@post call.respondError(400, "invalid_json")
             try {
-                val conversationId = body["conversationId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val originLedgerId = body["originLedgerId"]?.jsonPrimitive?.contentOrNull?.trim()
-                    ?.takeIf { it.isNotEmpty() } ?: app.amber.cloud.orchestration.DEFAULT_CLOUD_ORIGIN_LEDGER_ID
-                val anchorEventId = body["anchorEventId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val anchorPreview = body["anchorPreview"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val pairedDeviceId = body["pairedDeviceId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val accountBinding = body["accountBinding"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val initialHistoryId = body["initialHistoryId"]?.jsonPrimitive?.contentOrNull?.trim()
-                val durationHours = body["durationHours"]?.jsonPrimitive?.intOrNull ?: OpenLoopStore.DEFAULT_MAIL_WATCH_HOURS
-                val filterObj = (body["filter"] as? JsonObject) ?: JsonObject(emptyMap())
-                val keywords = (filterObj["keywords"] as? kotlinx.serialization.json.JsonArray)
-                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-                    .orEmpty()
-                val filter = MailWatchFilter(
-                    from = filterObj["from"]?.jsonPrimitive?.contentOrNull,
-                    subject = filterObj["subject"]?.jsonPrimitive?.contentOrNull,
-                    keywords = keywords,
-                    threadId = filterObj["threadId"]?.jsonPrimitive?.contentOrNull,
-                    summary = filterObj["summary"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                val request = json.decodeFromJsonElement(CreateMailWatchRequest.serializer(), body)
+                require("initialHistoryId" !in body) { "history_baseline_is_device_owned" }
+                val targetMac = state.findDeviceById(request.pairedDeviceId)
+                val caps = state.deviceToolMailbox.capabilitiesOf(request.pairedDeviceId)
+                val binding = request.accountBinding.trim().lowercase()
+                if (targetMac?.platform != "macos" || caps == null || binding.isEmpty() ||
+                    !binding.equals(caps.accountBinding, ignoreCase = true) ||
+                    caps.mailModelDestination == null || caps.mailModelDestination != kernel.modelClient.mailDestination ||
+                    caps.consent["mailWatch"] != true || "local_mail_delta" !in caps.tools
+                ) return@post call.respondError(403, "mail_watch_not_authorized")
+
+                val anchor = kernel.orchestrationStore.dialogue.resolveAuthorizedReplyTo(
+                    DialogueReplyRefInput(request.conversationId, request.originLedgerId, request.anchorEventId),
+                    expectedConversationId = request.conversationId,
+                    viewerDeviceId = device.id,
                 )
+                if (anchor?.role != "user") return@post call.respondError(404, "anchor_not_found")
                 val (watch, _) = kernel.orchestrationStore.openLoops.createMailWatch(
                     ownerId = device.id,
-                    conversationId = conversationId,
-                    originLedgerId = originLedgerId,
-                    anchorEventId = anchorEventId,
-                    anchorPreview = anchorPreview,
-                    pairedDeviceId = pairedDeviceId,
-                    accountBinding = accountBinding,
-                    filter = filter,
-                    initialHistoryId = initialHistoryId,
-                    durationHours = durationHours,
+                    conversationId = anchor.conversationId,
+                    originLedgerId = anchor.originLedgerId,
+                    anchorEventId = anchor.eventId,
+                    anchorPreview = anchor.preview,
+                    pairedDeviceId = targetMac.id,
+                    accountBinding = binding,
+                    filter = request.filter,
+                    initialHistoryId = null,
+                    durationHours = request.durationHours,
                     nowMs = kernel.clockMs(),
                 )
                 state.recordAudit("proactive-mail-watch-create", mapOf("device" to device.id, "watchId" to watch.id))
@@ -342,7 +370,9 @@ internal fun Application.configureProactiveRoutes(
         delete("/v2/proactive/mail-watches/{id}") {
             val device = call.authenticateOwnerDevice() ?: return@delete
             val id = call.parameters["id"]?.let { URLDecoder.decode(it, StandardCharsets.UTF_8) }?.trim().orEmpty()
-            val revoked = if (id.isNotEmpty()) kernel.orchestrationStore.openLoops.revokeMailWatch(id, "user_revoked", kernel.clockMs()) else false
+            val loops = kernel.orchestrationStore.openLoops
+            val revoked = loops.getMailWatch(id)?.ownerId == device.id &&
+                loops.revokeMailWatch(id, "user_revoked", kernel.clockMs())
             if (!revoked) {
                 call.respondError(404, "mail_watch_not_found")
             } else {
@@ -358,7 +388,8 @@ internal fun Application.configureProactiveRoutes(
         delete("/v2/proactive/open-loops/{id}") {
             val device = call.authenticateOwnerDevice() ?: return@delete
             val id = call.parameters["id"]?.let { URLDecoder.decode(it, StandardCharsets.UTF_8) }?.trim().orEmpty()
-            val closed = if (id.isNotEmpty()) {
+            val loop = kernel.orchestrationStore.openLoops.getLoop(id)
+            val closed = if (loop != null && (loop.kind != OpenLoopRecord.KIND_MAIL_WATCH || loop.ownerId == device.id)) {
                 kernel.orchestrationStore.openLoops.closeLoop(id, OpenLoopRecord.STATUS_MUTED, kernel.clockMs())
             } else false
             if (!closed) {
@@ -390,14 +421,14 @@ internal fun Application.configureProactiveRoutes(
         }
 
         get("/v2/proactive/signals/{signalId}") {
-            call.authenticateOwnerDevice() ?: return@get
+            val device = call.authenticateOwnerDevice() ?: return@get
             val signalId = call.parameters["signalId"].orEmpty()
             if (!PROACTIVE_SIGNAL_ID_REGEX.matches(signalId)) {
                 call.respondError(400, "invalid_signal_id")
                 return@get
             }
             val event = kernel.orchestrationStore.dialogue.findEvent("proactive:$signalId")
-            if (event == null) {
+            if (event == null || !call.canReadSignal(event, device.id)) {
                 call.respondError(404, "signal_not_found")
                 return@get
             }
@@ -414,6 +445,8 @@ internal fun Application.configureProactiveRoutes(
                 call.respondError(400, "invalid_signal_id")
                 return@post
             }
+            val event = kernel.orchestrationStore.dialogue.findEvent("proactive:$signalId")
+            if (!call.canReadSignal(event, device.id)) return@post call.respondError(404, "signal_not_found")
             val body = call.parseJsonBody() ?: return@post call.respondError(400, "invalid_json")
             val rawAction = (body["action"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
             val action = ProactiveFeedbackAction.entries.firstOrNull { it.wire == rawAction }
@@ -639,70 +672,41 @@ internal fun Application.configureProactiveRoutes(
         }
 
         patch("/v2/proactive/restraint") {
-            val device = call.authenticateOwnerDevice() ?: return@patch
+            val device = call.authenticateOwnerDevice(requireManagement = true) ?: return@patch
             val body = call.parseJsonBody() ?: return@patch call.respondError(400, "invalid_json")
-            val strictIntRegex = Regex("^-?\\d+$")
-            fun extractElement(camel: String, snake: String): Pair<Boolean, kotlinx.serialization.json.JsonElement?> {
-                if (body.containsKey(camel)) return true to body[camel]
-                if (body.containsKey(snake)) return true to body[snake]
-                return false to null
+            val remaining = body.toMutableMap()
+            fun field(camel: String, snake: String): JsonPrimitive? {
+                require(!(camel in remaining && snake in remaining)) { "$camel 不能重复指定" }
+                val value = remaining.remove(camel) ?: remaining.remove(snake) ?: return null
+                require(value is JsonPrimitive && value !is JsonNull) { "$camel 类型错误" }
+                return value
             }
-            fun parseStrictInt(camel: String, snake: String, rejectNull: Boolean = true): Int? {
-                val (present, el) = extractElement(camel, snake)
-                if (!present) return null
-                if (el == null || el is JsonNull) {
-                    if (rejectNull) throw IllegalArgumentException("$camel 必须为整数")
-                    return null
-                }
-                val prim = el as? JsonPrimitive ?: throw IllegalArgumentException("$camel 必须为整数")
-                if (prim.isString || !strictIntRegex.matches(prim.content)) {
-                    throw IllegalArgumentException("$camel 必须为整数（不支持字符串或小数）")
-                }
-                return prim.content.toIntOrNull() ?: throw IllegalArgumentException("$camel 超出整数范围")
+            fun integer(camel: String, snake: String): Int? = field(camel, snake)?.let {
+                require(!it.isString && JSON_INTEGER.matches(it.content)) { "$camel 必须为整数" }
+                it.content.toIntOrNull() ?: throw IllegalArgumentException("$camel 超出整数范围")
             }
-            fun parseStrictBoolean(camel: String, snake: String, rejectNull: Boolean = true): Boolean? {
-                val (present, el) = extractElement(camel, snake)
-                if (!present) return null
-                if (el == null || el is JsonNull) {
-                    if (rejectNull) throw IllegalArgumentException("$camel 必须为布尔值")
-                    return null
-                }
-                val prim = el as? JsonPrimitive ?: throw IllegalArgumentException("$camel 必须为布尔值")
-                if (prim.isString) throw IllegalArgumentException("$camel 必须为布尔值")
-                return prim.booleanOrNull ?: throw IllegalArgumentException("$camel 必须为布尔值")
+            fun boolean(camel: String, snake: String): Boolean? = field(camel, snake)?.let {
+                require(!it.isString) { "$camel 必须为布尔值" }
+                it.booleanOrNull ?: throw IllegalArgumentException("$camel 必须为布尔值")
             }
-            fun parseStrictString(camel: String, snake: String): String? {
-                val (present, el) = extractElement(camel, snake)
-                if (!present || el == null || el is JsonNull) return null
-                val prim = el as? JsonPrimitive ?: throw IllegalArgumentException("$camel 必须为字符串")
-                if (!prim.isString) throw IllegalArgumentException("$camel 必须为字符串")
-                return prim.content
+            fun string(camel: String, snake: String): String? = field(camel, snake)?.let {
+                require(it.isString) { "$camel 必须为字符串" }
+                it.content
             }
             try {
-                val pulseTime = parseStrictString("pulseTime", "pulse_time")
-                val quietHoursEnabled = parseStrictBoolean("quietHoursEnabled", "quiet_hours_enabled", rejectNull = false)
-                val quietHoursStart = parseStrictString("quietHoursStart", "quiet_hours_start")
-                val quietHoursEnd = parseStrictString("quietHoursEnd", "quiet_hours_end")
-                val dailyMaxPushes = parseStrictInt("dailyMaxPushes", "daily_max_pushes", rejectNull = false)
-                val pulseEnabled = parseStrictBoolean("pulseEnabled", "pulse_enabled", rejectNull = false)
-                val commitmentExtractionEnabled = parseStrictBoolean(
-                    "commitmentExtractionEnabled",
-                    "commitment_extraction_enabled",
-                    rejectNull = false,
-                )
-                val autoReactionsEnabled = parseStrictBoolean(
-                    "autoReactionsEnabled",
-                    "auto_reactions_enabled",
-                    rejectNull = true,
-                )
-                val heartbeatIntervalMinutes = parseStrictInt("heartbeatIntervalMinutes", "heartbeat_interval_minutes", rejectNull = true)
-                val heartbeatMaxDigsPerDay = parseStrictInt("heartbeatMaxDigsPerDay", "heartbeat_max_digs_per_day", rejectNull = true)
-                val heartbeatMaxTokensPerDay = parseStrictInt("heartbeatMaxTokensPerDay", "heartbeat_max_tokens_per_day", rejectNull = true)
-                val heartbeatMaxDeliveriesPerDay = parseStrictInt(
-                    "heartbeatMaxDeliveriesPerDay",
-                    "heartbeat_max_deliveries_per_day",
-                    rejectNull = true,
-                )
+                val pulseTime = string("pulseTime", "pulse_time")
+                val quietHoursEnabled = boolean("quietHoursEnabled", "quiet_hours_enabled")
+                val quietHoursStart = string("quietHoursStart", "quiet_hours_start")
+                val quietHoursEnd = string("quietHoursEnd", "quiet_hours_end")
+                val dailyMaxPushes = integer("dailyMaxPushes", "daily_max_pushes")
+                val pulseEnabled = boolean("pulseEnabled", "pulse_enabled")
+                val commitmentExtractionEnabled = boolean("commitmentExtractionEnabled", "commitment_extraction_enabled")
+                val autoReactionsEnabled = boolean("autoReactionsEnabled", "auto_reactions_enabled")
+                val heartbeatIntervalMinutes = integer("heartbeatIntervalMinutes", "heartbeat_interval_minutes")
+                val heartbeatMaxDigsPerDay = integer("heartbeatMaxDigsPerDay", "heartbeat_max_digs_per_day")
+                val heartbeatMaxTokensPerDay = integer("heartbeatMaxTokensPerDay", "heartbeat_max_tokens_per_day")
+                val heartbeatMaxDeliveriesPerDay = integer("heartbeatMaxDeliveriesPerDay", "heartbeat_max_deliveries_per_day")
+                require(remaining.isEmpty()) { "未知的 restraint 配置项" }
 
                 val updated = kernel.proactiveEngine.restraintGate.updateConfig(
                     quietHoursEnabled = quietHoursEnabled,

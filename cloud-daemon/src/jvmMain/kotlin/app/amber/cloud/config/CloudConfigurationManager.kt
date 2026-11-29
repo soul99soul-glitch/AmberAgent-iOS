@@ -40,6 +40,7 @@ class CloudConfigurationManager internal constructor(
     private val encryption = ConfigurationEncryption(vault, gatewayId)
 
     val modelClient: CloudModelClient = object : CloudModelClient {
+        override val mailDestination get() = snapshot().model.mailDestination
         override val supportsBoundedOutput: Boolean
             get() = snapshot().model.supportsBoundedOutput
 
@@ -72,7 +73,8 @@ class CloudConfigurationManager internal constructor(
         requireManagementDevice(device)
         fun configured(name: String) = ConfiguredCredential(!keys[KEY_NAMES.getValue(name)].isNullOrBlank())
         return ConfigurationView(gatewayId, state.revision, state.model, state.search,
-            ConfiguredCredentials(configured("modelApiKey"), configured("exaApiKey"), configured("braveApiKey")))
+            ConfiguredCredentials(configured("modelApiKey"), configured("exaApiKey"), configured("braveApiKey")),
+            mailModelDestination = snapshot().model.mailDestination)
     }
 
     fun importKey(device: PairedDevice): ConfigurationImportKey {

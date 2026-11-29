@@ -40,6 +40,8 @@ struct DesktopCloudRemoteConfig: Equatable, Sendable {
     }
     var model = Model()
     var search = Search()
+    /// Provider and effective endpoint reported by the running cloud model client.
+    var mailModelDestination: String?
     /// Remote secret slot names the daemon reports as set (contract keys, e.g. "modelApiKey").
     var configuredSecrets: Set<String> = []
     var supportedModelProviders: [String] = []
@@ -204,8 +206,13 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
     private(set) var isBusy = false
     private(set) var isRefreshing = false
     /// Remote config snapshot; nil until fetched. Never contains secret values.
-    private(set) var remoteConfig: DesktopCloudRemoteConfig?
+    private(set) var remoteConfig: DesktopCloudRemoteConfig? {
+        didSet {
+            if let remoteConfig { deviceToolConsent.observeMailDestination(remoteConfig.mailModelDestination) }
+        }
+    }
     private(set) var remoteConfigError: String?
+    private(set) var dialogueSession: DesktopCloudDialogueSession?
     private(set) var proactiveSummary: DesktopCloudProactiveSummary?
     private(set) var isUpdatingHeartbeat = false
     private(set) var heartbeatError: String?
@@ -346,16 +353,36 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         rulesError = nil
         issuedPairingTicket = nil
         ruleSoulRedirectNotice = nil
+        dialogueSession?.invalidate()
+        let dialogue = DesktopCloudDialogueSession(client: client, connection: connection)
+        dialogue.onRevoked = { [weak self] in _ = self?.forgetIfRevoked(DesktopCloudError.unauthorized) }
+        dialogueSession = dialogue
+        proactiveSummary = nil
+        heartbeatError = nil
+        isUpdatingHeartbeat = false
         self.client = client
         self.sync = makeSync(client, connection)
         self.rulesSync = makeRulesSync(client, connection)
         self.pairingBootstrapSync = makePairingBootstrapSync(client, connection)
         soulCoordinator?.attach(gatewayId: connection.gatewayId, sync: makeSoulSync(client, connection))
         memoryCoordinator?.attach(gatewayId: connection.gatewayId, deviceId: connection.deviceId, sync: makeMemorySync(client, connection))
-        memoryCoordinator?.onUnauthorized = { [weak self] in
+        let onUnauthorized: () -> Void = { [weak self] in
             self?.forget()
             self?.notice = Notice(text: DesktopCloudError.unauthorized.localizedDescription, isError: true)
         }
+        soulCoordinator?.onUnauthorized = onUnauthorized
+        if let soulCoordinator {
+            let initialSync = Task { @MainActor [weak self] in
+                guard self?.client === client else { return }
+                await soulCoordinator.reconcile(trigger: .launch, remoteRevisionHint: nil)
+            }
+            dialogue.awaitInitialSoul = { await initialSync.value }
+            dialogue.onSoulRevision = { [weak self] revision in
+                guard self?.client === client, revision != soulCoordinator.syncedRevision else { return }
+                await soulCoordinator.reconcile(trigger: .statusHint, remoteRevisionHint: revision)
+            }
+        }
+        memoryCoordinator?.onUnauthorized = onUnauthorized
         if autoStartDeviceToolLoop, let transport = makeDeviceToolTransport(client, connection) {
             deviceToolLoop?.attach(transport: transport)
         }
@@ -498,7 +525,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         } catch is CancellationError {
         } catch {
             guard self.client === client else { return }
-            _ = forgetIfRevoked(error)
+            if !forgetIfRevoked(error) { heartbeatError = error.localizedDescription }
         }
     }
 
@@ -518,7 +545,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         if let autoReactionsEnabled { body["autoReactionsEnabled"] = autoReactionsEnabled }
         guard !body.isEmpty else { return }
         isUpdatingHeartbeat = true
-        defer { isUpdatingHeartbeat = false }
+        defer { if self.client === client { isUpdatingHeartbeat = false } }
         do {
             let updated = try await client.patchProactiveRestraint(body)
             guard self.client === client else { return }
@@ -537,6 +564,44 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
 
     func updateAutoReactionsEnabled(_ enabled: Bool) async {
         await updateHeartbeat(autoReactionsEnabled: enabled)
+    }
+
+    func createMailWatch(anchor: DesktopCloudMailWatchAnchor, filter: DesktopCloudMailWatchRequest.Filter,
+                         durationHours: Int) async throws {
+        guard let client, let deviceToolLoop, anchor.connection == connection else {
+            throw DesktopCloudError.server("云端配对已变更，请重新选择原消息。")
+        }
+        let verified = try await deviceToolLoop.executor.verifiedMailWatchAccount()
+        let request = try DesktopCloudMailWatchRequest(anchor: anchor, connection: connection, consent: deviceToolConsent,
+                                                      verifiedAccount: verified, filter: filter, durationHours: durationHours)
+        guard self.client === client else { throw CancellationError() }
+        do {
+            let watch = try await client.createMailWatch(request)
+            guard self.client === client else { throw CancellationError() }
+            if proactiveSummary != nil {
+                proactiveSummary?.mailWatches.removeAll { $0.id == watch.id }
+                proactiveSummary?.mailWatches.append(watch)
+            } else {
+                await refreshProactiveSummary()
+            }
+        } catch {
+            if self.client === client { forgetIfRevoked(error) }
+            throw error
+        }
+    }
+
+    func revokeMailWatch(_ watch: DesktopCloudMailWatchSummary, on pairedConnection: DesktopCloudConnection) async throws {
+        guard let client, pairedConnection == connection else {
+            throw DesktopCloudError.server("云端配对已变更，请刷新跟进列表。")
+        }
+        do {
+            try await client.revokeMailWatch(watch.id)
+            guard self.client === client else { throw CancellationError() }
+            proactiveSummary?.mailWatches.removeAll { $0.id == watch.id }
+        } catch {
+            if self.client === client { forgetIfRevoked(error) }
+            throw error
+        }
     }
 
     func putMessageReaction(
@@ -998,6 +1063,11 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         memoryCoordinator?.detach(clearCursorForGateway: revokedGatewayId)
         deviceToolLoop?.detach()
         defaults.removeObject(forKey: Self.connectionKey)
+        dialogueSession?.invalidate()
+        dialogueSession = nil
+        proactiveSummary = nil
+        heartbeatError = nil
+        isUpdatingHeartbeat = false
         connection = nil
         client = nil
         sync = nil

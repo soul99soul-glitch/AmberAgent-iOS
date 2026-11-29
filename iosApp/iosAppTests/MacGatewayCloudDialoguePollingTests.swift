@@ -524,3 +524,115 @@ struct MacGatewayCloudDialoguePollingTests {
         #expect(store.terminalCloudTaskDetailRetryState[terminalItem.id]?.failureCount == MacGatewayStore.maxTerminalDetailBackfillRetries)
     }
 }
+
+extension MacGatewayCloudDialoguePollingTests {
+    @Test @MainActor
+    func unifiedPrivateQuoteSubmitsOnlyItsReferenceToTheOriginalPairing() async throws {
+        let suite = "UnifiedPrivateQuote-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MacGatewayStore(defaults: defaults)
+        defer { store.stopCloudDialoguePolling() }
+        actor Wire {
+            var posts: [Data] = []
+            func respond(_ request: URLRequest) throws -> (Data, URLResponse) {
+                let url = try #require(request.url)
+                let json: String
+                if request.httpMethod == "POST" {
+                    posts.append(try #require(request.httpBody))
+                    json = #"{"eventId":"ack","requestId":"quoted","topicId":"t","workItemIds":[],"state":"received","replayed":false,"conversationId":"original"}"#
+                } else if URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(URLQueryItem(name: "conversationId", value: "original")) == true {
+                    json = #"{"items":[{"seq":1,"id":"source","kind":"assistant_reply","role":"assistant","text":"private fixture","topicId":"t","conversationId":"original","originLedgerId":"cloud-main","privateAudienceOnly":true,"audienceOwnerId":"owner"}],"nextCursor":1}"#
+                } else { json = #"{"items":[],"nextCursor":0}"# }
+                return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                    headerFields: ["X-Amber-Dialogue-Features": "reply-ref-v1,reaction-v1"])!)
+            }
+        }
+        let wire = Wire()
+        let client = MacGatewayClient(addrs: ["example.test"], port: 443, fingerprint: "fp", token: "test",
+            transport: { request, _ in try await wire.respond(request) })
+        var connection = MacGatewayConnection(gatewayId: "cloud1", name: "cloud", addrs: ["example.test"], port: 443,
+                                              fingerprint: "fp", deviceId: "owner")
+        store.configureForTesting(connection: connection, client: client)
+        let scope = try #require(MacGatewayDialogueReadScope(store: store, conversationId: "original"))
+        let history = ScopedCloudDialogueHistory()
+        history.reset(to: scope)
+        _ = try await history.readPage(store: store, scope: scope)
+        let event = try #require(history.rows(in: scope).first)
+        let draft = try #require(history.replyDraft(for: event, in: scope))
+        #expect(draft.reply.preview == "private fixture")
+        for (role, conversation): (MacGatewayEndpointRole?, String) in [(nil, "original"), (.mac, "original"), (.cloud, "other")] {
+            if case .success = await draft.send(text: "follow up", requestId: "denied", store: store,
+                                                conversationId: conversation, target: role) { Issue.record("Quote escaped its cloud scope") }
+        }
+        _ = try await draft.send(text: "follow up", requestId: "quoted", store: store, conversationId: "original", target: .cloud).get()
+        let posts = await wire.posts
+        #expect(posts.count == 1)
+        let body = try #require(posts.first)
+        let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(json["replyTo"] as? [String: String] == ["eventId": "source", "originLedgerId": "cloud-main", "conversationId": "original"])
+        #expect(json["conversationId"] as? String == "original")
+        #expect(!String(decoding: body, as: UTF8.self).contains("private fixture"))
+        #expect(store.cloudDialogueSubmissions.first?.isUnifiedDelegation == true)
+        #expect(store.cloudDialogueSubmissions.first?.replyTo?.preview == "")
+        connection.gatewayId = "cloud2"
+        store.configureForTesting(connection: connection, client: client)
+        store.cloudDialogueFeatureSupport = .parse("reply-ref-v1,reaction-v1")
+        if case .success = await draft.send(text: "follow up", requestId: "wrong-pairing", store: store,
+                                            conversationId: "original", target: .cloud) { Issue.record("Retired draft sent to new pairing") }
+        #expect(await wire.posts.count == 1)
+    }
+
+    @Test @MainActor
+    func scopedReadReplaysOnlyOriginalOwnerRowsWithoutPublishingPrivateText() async throws {
+        let suite = "CloudDialoguePolling.Scoped.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let conversation = "A+B/&C"
+        let rows = [
+            MacGatewayCloudDialogueEvent(seq: 1, id: "ordinary", kind: .userMessage, role: "user",
+                                         text: "hello", topicId: "t", conversationId: conversation),
+            MacGatewayCloudDialogueEvent(seq: 2, id: "private", kind: .assistantReply, role: "assistant",
+                                         text: "private synthetic reply", topicId: "t", conversationId: conversation,
+                                         privateAudienceOnly: true, audienceOwnerId: "iphone"),
+            MacGatewayCloudDialogueEvent(seq: 3, id: "open-loop", kind: .proactiveMessage, role: "assistant",
+                                         text: "public fact for A", topicId: "loop", conversationId: conversation,
+                                         proactive: .init(signalId: "signal", topicKey: "loop", category: "OPEN_LOOP", title: "fact")),
+            MacGatewayCloudDialogueEvent(seq: 4, id: "other-chat", kind: .assistantReply, role: "assistant",
+                                         text: "B only", topicId: "other", conversationId: "B",
+                                         privateAudienceOnly: true, audienceOwnerId: "iphone"),
+            MacGatewayCloudDialogueEvent(seq: 5, id: "other-owner", kind: .assistantReply, role: "assistant",
+                                         text: "other device only", topicId: "other", conversationId: conversation,
+                                         privateAudienceOnly: true, audienceOwnerId: "other"),
+        ]
+        let data = try JSONEncoder().encode(MacGatewayCloudDialogueEventsPage(items: rows, nextCursor: 5))
+        let client = MacGatewayClient(addrs: ["cloud.example"], port: 443, fingerprint: "fp", token: "token",
+                                      transport: { req, _ in
+            let url = try #require(req.url)
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            #expect(query.contains(URLQueryItem(name: "conversationId", value: conversation)))
+            #expect(query.contains(URLQueryItem(name: "after", value: "0")))
+            return (data, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+        let store = MacGatewayStore(defaults: defaults)
+        store.configureForTesting(connection: .init(gatewayId: "test", name: "Cloud", addrs: ["cloud.example"],
+                                                     port: 443, fingerprint: "fp", deviceId: "iphone"), client: client)
+        _ = store.ingestCloudDialogueEventsPage(.init(items: rows, nextCursor: 5), requestedAfter: 0)
+        let scope = try #require(MacGatewayDialogueReadScope(store: store, conversationId: conversation))
+        let history = ScopedCloudDialogueHistory()
+        history.reset(to: scope)
+        _ = try await history.readPage(store: store, scope: scope)
+        #expect(history.rows(in: scope).map(\.id) == ["private", "open-loop"])
+        #expect(history.rows(in: MacGatewayDialogueReadScope(store: store, conversationId: "B")).isEmpty)
+        #expect(history.mainTimeline(publicEvents: store.cloudDialogueVisibleEvents, scope: scope).map(\.id)
+                == ["ordinary", "private", "open-loop"])
+        #expect(store.cloudDialogueEvents.map(\.id) == ["ordinary"])
+        #expect(store.cloudSuggestionReplyID == nil)
+        #expect(MacGatewayWatchExecutionAdapter(store: store).currentProjection().recentActivities.isEmpty)
+        #expect(store.cloudDialogueCursor == 5)
+        #expect(history.cursor == 5)
+        history.reset(to: nil)
+        #expect(history.rows(in: scope).isEmpty)
+    }
+}

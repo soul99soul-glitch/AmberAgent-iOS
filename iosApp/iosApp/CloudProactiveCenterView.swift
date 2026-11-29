@@ -274,6 +274,7 @@ struct CloudProactiveCenterView: View {
     @State private var githubDeliveryMode = "digest"
     @State private var isSubmittingGitHubMonitor = false
     @State private var customHeartbeatMinutesText = ""
+    @State private var pendingWatchRevocation: CloudProactiveMailWatchSummary?
 
     init(
         store: CloudProactiveStore? = nil,
@@ -297,8 +298,17 @@ struct CloudProactiveCenterView: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .tint(AmberTheme.accent)
-        .task {
+        .task(id: gatewayStore.slot(for: .cloud).connection) {
+            pendingWatchRevocation = nil
             await store.refreshSummary()
+        }
+        .confirmationDialog("停止这项邮件跟进？", isPresented: Binding(
+            get: { pendingWatchRevocation != nil }, set: { if !$0 { pendingWatchRevocation = nil } }
+        ), presenting: pendingWatchRevocation) { watch in
+            Button("停止跟进", role: .destructive) { Task { await store.revokeMailWatch(watch) } }
+            Button("取消", role: .cancel) {}
+        } message: { watch in
+            Text(verbatim: watch.filterSummary)
         }
         .confirmationDialog(
             macGatewayL("删除该网页监控？"),
@@ -858,6 +868,22 @@ struct CloudProactiveCenterView: View {
                 }())
             }
 
+            DisclosureGroup(macGatewayL("每日心跳预算")) {
+                VStack(spacing: 8) {
+                    HeartbeatBudgetRow(title: macGatewayL("检查次数"), value: restraint.heartbeatMaxDigsPerDay, range: 0...48) {
+                        applyRestraintPatch(CloudProactiveRestraintPatch(heartbeatMaxDigsPerDay: $0))
+                    }
+                    HeartbeatBudgetRow(title: macGatewayL("模型 Token"), value: restraint.heartbeatMaxTokensPerDay, range: 0...500_000) {
+                        applyRestraintPatch(CloudProactiveRestraintPatch(heartbeatMaxTokensPerDay: $0))
+                    }
+                    HeartbeatBudgetRow(title: macGatewayL("补充条数"), value: restraint.heartbeatMaxDeliveriesPerDay, range: 0...5) {
+                        applyRestraintPatch(CloudProactiveRestraintPatch(heartbeatMaxDeliveriesPerDay: $0))
+                    }
+                }
+                .padding(.top, 6)
+                .disabled(isUpdatingRestraint)
+            }
+
             Divider()
 
             Toggle(isOn: Binding(
@@ -885,15 +911,21 @@ struct CloudProactiveCenterView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(AmberTheme.foreground)
                     ForEach(watches) { watch in
-                        HStack(spacing: 6) {
-                            Text(verbatim: watch.filterSummary.isEmpty ? watch.accountBinding : watch.filterSummary)
-                                .font(.caption2)
-                                .foregroundStyle(AmberTheme.foreground2)
-                                .lineLimit(1)
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(verbatim: watch.filterSummary.isEmpty ? watch.accountBinding : watch.filterSummary)
+                                Text(verbatim: watchStatus(watch))
+                                    .foregroundStyle(watch.gapDetected ? MacDelegationSemanticInk.danger : AmberTheme.muted)
+                                if let millis = watch.lastFullCheckAtMs {
+                                    let date = Date(timeIntervalSince1970: Double(millis) / 1_000)
+                                    Text("最近完整检查 \(date.formatted(date: .abbreviated, time: .shortened))")
+                                        .foregroundStyle(AmberTheme.muted)
+                                }
+                            }
+                            .font(.caption)
                             Spacer(minLength: 4)
-                            Text(verbatim: watch.gapDetected ? "存在未完整检查缺口" : watch.lastCheckStatus)
-                                .font(.caption2)
-                                .foregroundStyle(watch.gapDetected ? MacDelegationSemanticInk.danger : AmberTheme.muted)
+                            Button("停止跟进") { pendingWatchRevocation = watch }
+                                .font(.caption)
                         }
                     }
                 }
@@ -902,6 +934,20 @@ struct CloudProactiveCenterView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+    }
+
+    private func watchStatus(_ watch: CloudProactiveMailWatchSummary) -> String {
+        if watch.gapDetected { return macGatewayL("这段时间未完整检查") }
+        switch watch.lastCheckStatus {
+        case "waiting_device_offline": return macGatewayL("正在等待 Mac 上线")
+        case "pending", "baseline_pending": return macGatewayL("等待首次检查")
+        case "armed": return macGatewayL("已开始跟进")
+        case "paginating": return macGatewayL("还有邮件待检查")
+        case "ok": return macGatewayL("检查完成")
+        case "matched_delivered": return macGatewayL("已在原会话补充")
+        case "account_binding_changed": return macGatewayL("账号已更换，需重新授权")
+        default: return watch.lastCheckStatus
+        }
     }
 
     // MARK: - Watchtower Monitors
@@ -1418,6 +1464,47 @@ struct CloudProactiveCenterView: View {
         Task { @MainActor in
             await store.unmute(topicKey: topicKey)
             busyMutedTopics.remove(topicKey)
+        }
+    }
+}
+
+struct HeartbeatBudgetRow: View {
+    let title: String
+    let value: Int
+    let range: ClosedRange<Int>
+    let apply: (Int) -> Void
+    @State private var draft = ""
+
+    nonisolated static func editedValue(_ draft: String, current: Int, range: ClosedRange<Int>) -> Int? {
+        guard let amount = Int(draft.trimmingCharacters(in: .whitespacesAndNewlines)),
+              range.contains(amount), amount != current else { return nil }
+        return amount
+    }
+
+    var body: some View {
+        let input = Self.editedValue(draft, current: value, range: range)
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: title)
+                Text(verbatim: "\(range.lowerBound)–\(range.upperBound)")
+                    .font(.caption2)
+                    .foregroundStyle(AmberTheme.muted)
+            }
+            Spacer(minLength: 4)
+            TextField(String(value), text: $draft)
+                .keyboardType(.numberPad)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 86)
+                .accessibilityLabel(title)
+            Button(macGatewayL("应用")) {
+                if let input { apply(input) }
+            }
+            .disabled(input == nil)
+            .accessibilityLabel(macGatewayL("应用") + title)
+        }
+        .font(.subheadline)
+        .onChange(of: value) { _, updated in
+            if Int(draft.trimmingCharacters(in: .whitespacesAndNewlines)) == updated { draft = "" }
         }
     }
 }

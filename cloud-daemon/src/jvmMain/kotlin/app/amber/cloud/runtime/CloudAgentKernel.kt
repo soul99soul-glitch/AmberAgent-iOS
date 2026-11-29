@@ -55,6 +55,7 @@ import app.amber.cloud.proactive.InterruptionBudgetConfig
 import app.amber.cloud.proactive.L1DeterministicFilter
 import app.amber.cloud.proactive.L1Outcome
 import app.amber.cloud.proactive.OpenLoopScorer
+import app.amber.cloud.proactive.OpenLoopTurnAnchor
 import app.amber.cloud.proactive.ProactiveEngine
 import app.amber.cloud.proactive.ProactiveFeedbackAction
 import app.amber.cloud.proactive.ProactiveFilePersistence
@@ -124,6 +125,9 @@ fun interface CloudModelClient {
         tools: List<Tool>,
     ): UIMessage
 
+    /** Exact non-secret provider and API endpoint of this pinned main client, when known. */
+    val mailDestination: String? get() = null
+
     /**
      * 是否支持逐请求强制最大输出 token 上限（用于 §4.3.2 事前 token 预算预留）。
      * 无法强制输出上限的 provider 保持 false，新功能会跳过可选模型调用。
@@ -135,7 +139,7 @@ fun interface CloudModelClient {
         messages: List<UIMessage>,
         tools: List<Tool>,
         maxOutputTokens: Int,
-    ): UIMessage = generateReply(messages, tools)
+    ): UIMessage = throw UnsupportedOperationException("Provider does not support bounded output")
 
     suspend fun streamReply(
         messages: List<UIMessage>,
@@ -290,16 +294,11 @@ class CloudAgentKernel(
             kernel = this,
             ingress = { routerIngress.handleInbound(it) },
             persistScopedReply = { convId, id, text, privateSource ->
-                val targetConv = if (privateSource && !convId.isNullOrBlank() && convId != PRIMARY_CONVERSATION_ID.toString()) {
-                    UUID.nameUUIDFromBytes("private-conv:$convId".toByteArray()).toString()
-                } else {
-                    PRIMARY_CONVERSATION_ID.toString()
-                }
                 val msgUuid = Uuid.parse(UUID.nameUUIDFromBytes(id.toByteArray()).toString())
-                if (targetConv == PRIMARY_CONVERSATION_ID.toString()) {
-                    routerIngress.recordReply(targetConv, text, msgUuid)
+                if (privateSource) {
+                    routerIngress.recordScopedProjection(convId ?: PRIMARY_CONVERSATION_ID.toString(), text, msgUuid, privateSource = true)
                 } else {
-                    routerIngress.recordPrivateScopedReply(targetConv, text, msgUuid)
+                    routerIngress.recordReply(PRIMARY_CONVERSATION_ID.toString(), text, msgUuid)
                 }
             },
             persistReply = { id, text ->
@@ -352,6 +351,13 @@ class CloudAgentKernel(
             restraintGate = proactiveEngine.restraintGate,
             clockMs = clockMs,
         )
+    private val openLoopScorer = OpenLoopScorer(
+        store = orchestrationStore.openLoops,
+        restraintGate = proactiveEngine.restraintGate,
+        wakeupStore = proactiveWakeupStore,
+        memoryModeProvider = ::logicalConversationMemoryMode,
+        clockMs = clockMs,
+    )
     val commitmentExtractor: CommitmentExtractor = CommitmentExtractor(
         wakeupStore = proactiveWakeupStore,
         restraintGate = proactiveEngine.restraintGate,
@@ -360,6 +366,8 @@ class CloudAgentKernel(
             runCatching { Uuid.parse(id) }.getOrNull()?.let { conversationStorage.loadConversation(it)?.memoryMode }
         },
         persistenceFile = File(proactiveDir, "commitment-extractor.json"),
+        openLoopScorer = openLoopScorer,
+        clockMs = clockMs,
         onOptionalReaction = { convId, anchorId, userText, assistantText, emoji ->
             val dialogueInput = orchestrationStore.dialogue.findById(anchorId)
             if (dialogueInput != null) {
@@ -381,32 +389,6 @@ class CloudAgentKernel(
             }
         },
     )
-    val openLoopScorer: OpenLoopScorer = OpenLoopScorer(
-        store = orchestrationStore.openLoops,
-        restraintGate = proactiveEngine.restraintGate,
-        wakeupStore = proactiveWakeupStore,
-        modelClientProvider = { configurationManager?.snapshot()?.model ?: modelClient },
-        memoryModeProvider = { id ->
-            runCatching { Uuid.parse(id) }.getOrNull()?.let { conversationStorage.loadConversation(it)?.memoryMode }
-                ?: if (id == PRIMARY_CONVERSATION_ID.toString()) ConversationMemoryMode.ENABLED else null
-        },
-        zoneIdProvider = { proactiveEngine.restraintGate.budgetConfig.zoneId },
-        clockMs = clockMs,
-        onOptionalReaction = { convId, originLedgerId, anchorId, ownerId, userText, assistantText, emoji ->
-            agentReactionService.evaluateCompletedTurn(
-                app.amber.cloud.proactive.CloudAgentReactionService.TurnReactionContext(
-                    turnId = "turn:$anchorId",
-                    ownerId = ownerId,
-                    conversationId = convId,
-                    originLedgerId = originLedgerId,
-                    anchorEventId = anchorId,
-                    userText = userText,
-                    assistantText = assistantText,
-                    extractedReaction = emoji,
-                )
-            )
-        },
-    )
     val heartbeatDigOrchestrator: HeartbeatDigOrchestrator by lazy {
         HeartbeatDigOrchestrator(
             openLoopStore = orchestrationStore.openLoops,
@@ -415,27 +397,13 @@ class CloudAgentKernel(
             deviceToolMailbox = gatewayState.deviceToolMailbox,
             pairedDevicesProvider = { runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList()) },
             mainModelProvider = { configurationManager?.snapshot()?.model ?: modelClient },
-            publicJudgeModelProvider = { publicL2ModelClient ?: configurationManager?.snapshot()?.model ?: modelClient },
+            publicJudgeModelProvider = { publicL2ModelClient },
             searchProvider = { configurationManager?.snapshot()?.search ?: search },
             publicHttp = publicHttp,
-            memoryModeProvider = { id ->
-                runCatching { Uuid.parse(id) }.getOrNull()?.let { conversationStorage.loadConversation(it)?.memoryMode }
-                    ?: ConversationMemoryMode.ENABLED
-            },
+            memoryModeProvider = ::logicalConversationMemoryMode,
             onPublishedProjection = { convId, eventId, title, text, isPrivate ->
                 val msgUuid = Uuid.parse(UUID.nameUUIDFromBytes(eventId.toByteArray()).toString())
-                val formatted = "【补充进展 · $title】\n$text"
-                if (isPrivate && convId != PRIMARY_CONVERSATION_ID.toString()) {
-                    val scopedConv = UUID.nameUUIDFromBytes("private-conv:$convId".toByteArray()).toString()
-                    routerIngress.recordPrivateScopedReply(scopedConv, formatted, msgUuid)
-                } else {
-                    routerIngress.recordReply(
-                        PRIMARY_CONVERSATION_ID.toString(),
-                        formatted,
-                        messageId = msgUuid,
-                        createPrimaryIfMissing = true,
-                    )
-                }
+                routerIngress.recordScopedProjection(convId, "【补充进展 · $title】\n$text", msgUuid, isPrivate)
             },
             onPublicHighTierNotify = { _, signalId, title, text, tier, silent ->
                 if (tier >= 3 && !silent) {
@@ -463,10 +431,9 @@ class CloudAgentKernel(
     private val proactiveScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var proactiveJob: Job? = null
     @Volatile private var activeHeartbeatDigJob: Job? = null
-    @Volatile private var lastOpenLoopScoringJob: Job? = null
 
     suspend fun awaitOpenLoopScoringIdle() {
-        lastOpenLoopScoringJob?.join()
+        commitmentExtractor.awaitIdle()
     }
 
     data class PendingRunRecord(
@@ -580,8 +547,9 @@ class CloudAgentKernel(
             executionToolNames = toolRegistry.availableDefinitions(ExecutionScope.MAIN_AGENT).map { it.name }.toSet(),
             onReply = { conversationId, text -> routerIngress.recordReply(conversationId, text) },
             onEventsHandled = { events, replies -> nativeDialogue.handled(events, replies) },
-            onEventsHandledWithPrivacy = { events, replies, containsPrivate ->
-                nativeDialogue.handled(events, replies, containsPrivateDeviceData = containsPrivate)
+            onEventsHandledWithPrivacy = { events, replies, decision ->
+                nativeDialogue.handled(events, replies, containsPrivateDeviceData = decision.containsPrivateDeviceData,
+                    mailConsentReceipt = decision.mailConsentReceipt)
             },
             agentCoordinator = AgentRouterCoordinator(orchestrationKernel, agentRegistry, agentRouting) { text, conversationId, agentId ->
                 if (conversationStorage.loadConversation(Uuid.parse(conversationId))?.memoryMode == ConversationMemoryMode.ENABLED) {
@@ -604,13 +572,7 @@ class CloudAgentKernel(
                             input.activeTasks.isEmpty()
                     }
                     val nativeEventIdForTurn = singleNative?.sourceMessageId?.removePrefix("native:")
-                    commitmentExtractor.enqueue(
-                        conversationId = conversation.id.toString(),
-                        userText = ownerEvents.joinToString("\n") { it.summaryText },
-                        // A reply to a mixed batch can describe another sender's commitments.
-                        assistantText = if (ownerEvents.size == input.events.size) replies.joinToString("\n") else "",
-                        anchorEventId = nativeEventIdForTurn,
-                    )
+                    var openLoopAnchor: OpenLoopTurnAnchor? = null
                     // Latent OpenLoop scoring & conservative Agent bubble reaction:
                     // strictly single native private owner turn without active work items.
                     if (singleNative != null && nativeEventIdForTurn != null) {
@@ -641,24 +603,21 @@ class CloudAgentKernel(
                                 )
                             )
                         }
-                        lastOpenLoopScoringJob = proactiveScope.launch {
-                            runCatching {
-                                openLoopScorer.evaluateCompletedTurn(
-                                    ownerId = dialogueInput?.deviceId ?: singleNative.senderId,
-                                    conversationId = logicalConvId,
-                                    originLedgerId = originLedgerId,
-                                    anchorEventId = nativeEventId,
-                                    userText = singleNative.summaryText,
-                                    assistantText = replyText,
-                                    sourceHeadSeq = sourceHeadSeq,
-                                    quotedLoopEventId = dialogueInput?.replyTo?.eventId,
-                                    containsPrivateDeviceData = false,
-                                    isMixedBatch = false,
-                                    hasActiveWorkItems = false,
-                                )
-                            }
+                        if (dialogueInput != null && sourceHeadSeq > 0L) {
+                            openLoopAnchor = OpenLoopTurnAnchor(
+                                dialogueInput.deviceId, logicalConvId, originLedgerId, nativeEventId,
+                                sourceHeadSeq, dialogueInput.replyTo?.eventId,
+                            )
                         }
                     }
+                    commitmentExtractor.enqueue(
+                        conversationId = conversation.id.toString(),
+                        userText = ownerEvents.joinToString("\n") { it.summaryText },
+                        // A reply to a mixed batch can describe another sender's commitments.
+                        assistantText = if (ownerEvents.size == input.events.size) replies.joinToString("\n") else "",
+                        anchorEventId = nativeEventIdForTurn,
+                        openLoopAnchor = openLoopAnchor,
+                    )
                 }
             },
             soulStore = soulStore,
@@ -675,6 +634,10 @@ class CloudAgentKernel(
                     gatewayState.deviceToolMailbox.renderConnectedDevicesTail(devices)
                 },
                 isHubIsolated = { convId -> supertagStore.conversationHub(convId) != null },
+                mailQuoteSource = { receipt, destination ->
+                    if (destination != (configurationManager?.snapshot()?.model ?: modelClient).mailDestination) null
+                    else gatewayState.deviceToolMailbox.authorizedMailQuoteSource(receipt, destination)
+                },
             )
         }
         // Wire gateway decision callbacks into the kernel (V2 Worker approvals must precede V1)
@@ -692,9 +655,18 @@ class CloudAgentKernel(
         vault.wipeAllPendingToolArgs()
     }
 
+    private suspend fun logicalConversationMemoryMode(id: String): ConversationMemoryMode? {
+        val stored = runCatching { Uuid.parse(id) }.getOrNull()?.let { conversationStorage.loadConversation(it) }
+        if (stored != null) return stored.memoryMode
+        // Native clients can use opaque logical conversation IDs; their normal ingress writes into the primary store.
+        if (orchestrationStore.dialogue.latestOwnerUserEvent(id) == null) return null
+        return conversationStorage.loadConversation(PRIMARY_CONVERSATION_ID)?.memoryMode
+    }
+
     suspend fun recoverColdStartConversations() {
         vault.wipeAllPendingToolArgs()
         conversationStorage.reconcileIndex()
+        routerIngress.recoverScopedProjections()
         val summaries = conversationStorage.listSummaries()
         for (summary in summaries) {
             val conv = conversationStorage.loadConversation(summary.id) ?: continue
@@ -882,11 +854,10 @@ class CloudAgentKernel(
             deviceId = device.id,
             eventId = eventId,
             request = request,
-            viewerIsOwner = true,
             nowEpochMs = nowMs,
         )
         val signalId = proactiveMeta?.signalId?.trim()?.takeIf { it.isNotEmpty() }
-        if (signalId != null && !result.replayed && !result.unchanged && result.emoji != null) {
+        if (signalId != null && !result.unchanged && result.emoji != null) {
             when (result.emoji) {
                 "👍" -> applyProactiveFeedback(
                     signalId = signalId,
@@ -915,6 +886,7 @@ class CloudAgentKernel(
     ): ProactiveFeedbackResult {
         val event = orchestrationStore.dialogue.findEvent("proactive:$signalId")
             ?: return ProactiveFeedbackResult.SignalNotFound
+        require(!event.privateAudienceOnly || action != ProactiveFeedbackAction.SNOOZE) { "private_signal_snooze_unavailable" }
         val meta = event.proactive
         val topicKey = meta?.topicKey?.takeIf { it.isNotBlank() } ?: "proactive:$signalId"
         val title = meta?.title?.takeIf { it.isNotBlank() } ?: "Amber 主动提醒"
@@ -963,7 +935,7 @@ class CloudAgentKernel(
                 signalId = signalId,
                 category = category,
                 topicKey = topicKey,
-                title = title,
+                title = if (event.privateAudienceOnly) "私人跟进" else title,
                 outcome = "feedback_${action.wire}",
                 summary = summary,
                 timestampEpochMs = nowEpochMs,
@@ -1018,9 +990,7 @@ class CloudAgentKernel(
             ProactiveUrgency.DIGEST -> "digest"
             ProactiveUrgency.NORMAL -> "normal"
         }
-        val isPrivateSource = delta.topicKey.startsWith("mail:") ||
-            delta.topicKey.startsWith("private:") ||
-            delta.deltaSummary.contains("<untrusted_device_data", ignoreCase = true)
+        if (delta.requiresPrivateConversation) return pushed
         val eventId = "proactive:$signalId"
         val proactiveEvent = DialogueEvent(
             id = eventId,
@@ -1029,21 +999,20 @@ class CloudAgentKernel(
             text = card.markdownBody.take(4_000),
             topicId = eventId,
             workItemId = null,
-            conversationId = if (isPrivateSource) PRIMARY_CONVERSATION_ID.toString() else null,
+            conversationId = null,
             proactive = ProactiveEventMeta(
                 signalId = signalId,
                 topicKey = safeTopicKey,
                 category = delta.category.name,
                 title = card.title,
                 urgency = urgencyWire,
-                silent = pushed.restraintVerdict.silentDelivery || isPrivateSource,
+                silent = pushed.restraintVerdict.silentDelivery,
                 sourceLabel = resolveProactiveSourceLabel(delta),
                 actions = if (delta.approvalToolCallId != null) emptyList() else listOf("act", "snooze", "mute"),
                 checkPrompt = safeCheckPrompt,
                 wakeupId = delta.wakeupId,
                 originSignalId = delta.originSignalId,
             ),
-            privateAudienceOnly = isPrivateSource,
         )
         try {
             if (!orchestrationStore.dialogue.append(proactiveEvent)) return pushed
@@ -1071,11 +1040,6 @@ class CloudAgentKernel(
             messageId = deterministicMsgId,
             createPrimaryIfMissing = true,
         )
-
-        // Private/mail summaries stay strictly in the owner's native private chat; never fan out to IM or lock-screen push previews.
-        if (isPrivateSource) {
-            return pushed.copy(card = card, receipt = firstReceipt)
-        }
 
         // 3. Dispatch outbound card to all registered connectors where the owner has a bound private chat
         for ((kind, connector) in connectors) {

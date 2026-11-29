@@ -11,6 +11,7 @@ struct DesktopCloudRemoteConfigResponse: Decodable {
     var model: Model?
     var search: Search?
     var credentials: [String: Credential]?
+    var mailModelDestination: String?
     var supportedModelProviders: [String]?
     var supportedSearchSources: [String]?
 
@@ -332,6 +333,7 @@ actor DesktopCloudClientConfigSync: DesktopCloudConfigSync {
                           mode: response.search?.mode ?? "fallback",
                           exaKeyConfigured: credentials["exaApiKey"]?.configured == true,
                           braveKeyConfigured: credentials["braveApiKey"]?.configured == true),
+            mailModelDestination: response.mailModelDestination,
             configuredSecrets: Set(credentials.filter { $0.value.configured == true }.keys),
             supportedModelProviders: response.supportedModelProviders ?? [],
             supportedSearchSources: response.supportedSearchSources ?? [],

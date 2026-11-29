@@ -143,6 +143,8 @@ struct DesktopCloudStatus: Decodable, Equatable, Sendable {
     var serverTime: Date?
     var soulRevision: Int64?
     var memoryRev: Int64?
+    struct Session: Decodable, Equatable, Sendable { var conversationId: String?; var subject: String? }
+    var sessions: [Session]? = nil
 }
 
 enum DesktopCloudError: LocalizedError, Equatable {
@@ -336,7 +338,7 @@ actor DesktopCloudClient {
         return env.restraint
     }
 
-    private static let dialogueHeaders: [String: String] = [
+    static let dialogueHeaders: [String: String] = [
         "X-Amber-Dialogue-Version": "1",
         DesktopMessageReactionConstants.dialogueFeaturesHeader: DesktopMessageReactionConstants.defaultFeaturesHeaderValue,
     ]
@@ -488,12 +490,14 @@ actor DesktopCloudClient {
         rawBody: Data? = nil,
         headers: [String: String] = [:],
         slow: Bool = false,
-        longPoll: Bool = false
+        longPoll: Bool = false,
+        singleAddress: Bool = false
     ) async throws -> (status: Int, data: Data, headers: [String: String]) {
         let bodyData = try rawBody ?? body.map { try JSONSerialization.data(withJSONObject: $0) }
         let ordered = preferredAddress.map { [$0] + addrs.filter { $0 != preferredAddress } } ?? addrs
         var sawPinMismatch = false
-        for address in ordered {
+        // A watch creation can succeed even when its response is lost.
+        for address in ordered.prefix(singleAddress ? 1 : ordered.count) {
             guard let url = URL(string: "https://\(Self.hostLiteral(address)):\(port)\(path)") else { continue }
             var request = URLRequest(url: url)
             request.httpMethod = method

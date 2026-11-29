@@ -542,7 +542,19 @@ extension ChatView {
             router.navigate(to: .subAgentConversation(id: id))
         case let .openToolDetail(tool):
             duetSelectedToolTarget = ToolDetailTarget(tool: tool)
+        case let .openLocalQuote(conversationID, messageID):
+            guard conversationID == currentConversationIdString else { return }
+            requestedMessageAnchor = ChatMessageAnchor(conversationID: conversationID, messageID: messageID, requestToken: UUID())
+        case let .quoteScopedCloudMessage(draft):
+            let cloud = MacGatewayStore.shared
+            guard draft.scope == MacGatewayDialogueReadScope(store: cloud, conversationId: currentConversationIdString) else { return }
+            _ = composerState.takeUnifiedMacTarget()
+            composerState.localPendingReplyTo = nil
+            composerState.scopedCloudReply = draft
+            cloud.composerExecutionTarget = .cloud
+            composerState.isInputFocused = true
         case let .quoteReply(reply):
+            composerState.scopedCloudReply = nil
             let convId = conversationStore.currentConversation?.id.toHexDashString() ?? reply.conversationId
             composerState.localPendingReplyTo = MacGatewayCloudDialogueReplyTo(
                 conversationId: convId,

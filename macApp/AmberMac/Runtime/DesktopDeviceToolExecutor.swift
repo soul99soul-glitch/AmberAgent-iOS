@@ -8,13 +8,14 @@ struct DesktopDeviceCapabilitiesPayload: Codable, Equatable, Sendable {
     var platform: String = "macos"
     var tools: [String]
     var consent: [String: Bool]
+    var mailModelDestination: String? = nil
     var accountBinding: String?
     var lastReadAtMs: Int64?
     var lastErrorCategory: String?
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol"
-        case appVersion, platform, tools, consent, accountBinding, lastReadAtMs, lastErrorCategory
+        case appVersion, platform, tools, consent, mailModelDestination, accountBinding, lastReadAtMs, lastErrorCategory
     }
 }
 
@@ -71,7 +72,7 @@ enum AnySendableValue: Equatable, Sendable {
     var int64Value: Int64? {
         switch self {
         case .int(let i): return i
-        case .double(let d): return Int64(d)
+        case .double(let d): return Int64(exactly: d)
         default: return nil
         }
     }
@@ -106,6 +107,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         var history: Bool = false
         var memory: Bool = false
         var gmailAccountBinding: String = ""
+        var mailModelDestination: String?
         var gwsExecutablePath: String = "/opt/homebrew/bin/gws"
         var lastSuccessAtMs: [String: Int64] = [:]
         var lastFailureCategory: [String: String] = [:]
@@ -118,7 +120,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
 
         private enum CodingKeys: String, CodingKey {
             case mailRead, mailWatch, calendar, reminders, history, memory
-            case gmailAccountBinding, gwsExecutablePath
+            case gmailAccountBinding, mailModelDestination, gwsExecutablePath
             case lastSuccessAtMs, lastFailureCategory, lastFailureAtMs
             case mailPausedReason, lastFullMailWatchCheckAtMs, mailWatchGapNotice
         }
@@ -131,6 +133,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             reminders = try c.decodeIfPresent(Bool.self, forKey: .reminders) ?? false
             history = try c.decodeIfPresent(Bool.self, forKey: .history) ?? false
             memory = try c.decodeIfPresent(Bool.self, forKey: .memory) ?? false
+            mailModelDestination = try c.decodeIfPresent(String.self, forKey: .mailModelDestination)
             gmailAccountBinding = try c.decodeIfPresent(String.self, forKey: .gmailAccountBinding) ?? ""
             gwsExecutablePath = try c.decodeIfPresent(String.self, forKey: .gwsExecutablePath) ?? "/opt/homebrew/bin/gws"
             lastSuccessAtMs = try c.decodeIfPresent([String: Int64].self, forKey: .lastSuccessAtMs) ?? [:]
@@ -159,8 +162,24 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
 
     var mailRead: Bool {
         get { state.mailRead }
-        set { update { $0.mailRead = newValue; if newValue { $0.mailPausedReason = nil } } }
+        set {
+            update {
+                $0.mailRead = newValue
+                if newValue { $0.mailPausedReason = nil } else { $0.mailModelDestination = nil }
+            }
+        }
     }
+    /// Called only from the trusted Mac settings after displaying the recipient.
+    func confirmMailDestination(_ destination: String) {
+        guard state.mailRead, !destination.isEmpty else { return }
+        update { $0.mailModelDestination = destination }
+    }
+
+    func observeMailDestination(_ current: String?) {
+        guard let approved = state.mailModelDestination, approved != current else { return }
+        update { $0.mailModelDestination = nil }
+    }
+
     var mailWatch: Bool {
         get { state.mailWatch }
         set { update { $0.mailWatch = newValue; if newValue { $0.mailPausedReason = nil } } }
@@ -196,8 +215,8 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
 
     var consentMap: [String: Bool] {
         [
-            "mailRead": state.mailRead && state.mailPausedReason == nil,
-            "mailWatch": state.mailWatch && state.mailRead && state.mailPausedReason == nil,
+            "mailRead": state.mailRead && !state.gmailAccountBinding.isEmpty && state.mailPausedReason == nil,
+            "mailWatch": state.mailWatch && state.mailRead && !state.gmailAccountBinding.isEmpty && state.mailPausedReason == nil,
             "calendar": state.calendar,
             "reminders": state.reminders,
             "history": state.history,
@@ -213,10 +232,8 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
 
     func recordSuccess(capability: String, atMs: Int64) {
         state.lastSuccessAtMs[capability] = atMs
+        state.lastFailureAtMs.removeValue(forKey: capability)
         state.lastFailureCategory.removeValue(forKey: capability)
-        if capability == "mailRead" {
-            state.mailPausedReason = nil
-        }
         persist()
     }
 
@@ -307,6 +324,26 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         }
     }
 
+    func requestCalendarAccess(_ kind: DesktopCalendarKind) async throws {
+        guard let calendarService else { throw DesktopCalendarError.permissionDenied(kind: kind.displayName) }
+        try await DesktopAppleScheduleTools.ensureAccess(kind, service: calendarService)
+    }
+
+    func verifiedMailWatchAccount() async throws -> String {
+        guard consentStore.consentMap["mailWatch"] == true, consentStore.state.mailModelDestination != nil else {
+            throw DesktopCloudError.server("请先在云端设置中确认主模型接收地址，并开启本机 Gmail 只读与后台跟进授权。")
+        }
+        let adapter = makeGmailAdapter(consentStore.gwsExecutablePath, consentStore.gmailAccountBinding)
+        do {
+            return try await adapter.verifyAccountBinding()
+        } catch let error as DesktopGWSAdapterError {
+            if case .accountBindingChanged = error {
+                throw DesktopCloudError.server("实际登录的 Gmail 账号与本机授权账号不一致，请检查云端设置。")
+            }
+            throw DesktopCloudError.server("无法核实本机 Gmail 账号（\(error.failureCategory)），请检查 gws 登录状态。")
+        }
+    }
+
     func announcedTools() -> [String] {
         Self.localAllowedL1Tools.sorted()
     }
@@ -317,7 +354,8 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             platform: "macos",
             tools: announcedTools(),
             consent: consentStore.consentMap,
-            accountBinding: consentStore.gmailAccountBinding.isEmpty ? nil : consentStore.gmailAccountBinding,
+            mailModelDestination: consentStore.consentMap["mailRead"] == true ? consentStore.state.mailModelDestination : nil,
+            accountBinding: consentStore.consentMap["mailRead"] == true ? consentStore.gmailAccountBinding : nil,
             lastReadAtMs: consentStore.latestSuccessAtMs(),
             lastErrorCategory: consentStore.latestFailureCategory()
         )
@@ -342,7 +380,42 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             return finish(status: "denied", result: ["reason": "consent_disabled"])
         }
 
-        let remainingSec = max(0.5, min(14.0, Double(call.deadlineAt - startedMs) / 1_000.0))
+        let remainingSec = min(DesktopGWSGmailAdapter.maxTimeoutSeconds, (Double(call.deadlineAt) - Double(startedMs)) / 1_000)
+        guard remainingSec > 0, !Task.isCancelled else {
+            return finish(status: "error", result: ["reason": "timeout"])
+        }
+        let mailBinding = consentKey == "mailRead" || consentKey == "mailWatch" ? consentStore.gmailAccountBinding.lowercased() : nil
+        let destination = call.args["mailModelDestination"]?.stringValue
+        if mailBinding != nil, destination == nil || destination != consentStore.state.mailModelDestination {
+            return finish(status: "denied", result: ["reason": "mail_destination_unconfirmed"])
+        }
+        if let mailBinding, let requested = call.args["accountBinding"], requested.stringValue?.lowercased() != mailBinding {
+            return finish(status: "denied", result: ["reason": "account_binding_changed"])
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(remainingSec))
+        let response = await DesktopGWSGmailAdapter.$callDeadline.withValue(deadline) {
+            await executeAuthorized(call, startedMs: startedMs, remainingSec: remainingSec, finish: finish)
+        }
+        guard response.status == "ok" else { return response }
+        guard !Task.isCancelled, ContinuousClock.now < deadline else {
+            return finish(status: "error", result: ["reason": "timeout"])
+        }
+        guard consentStore.consentMap[consentKey] == true,
+              mailBinding == nil || (mailBinding == consentStore.gmailAccountBinding.lowercased() && destination == consentStore.state.mailModelDestination) else {
+            return finish(status: "denied", result: ["reason": "consent_changed"])
+        }
+        let finishedMs = Int64(nowProvider().timeIntervalSince1970 * 1_000)
+        consentStore.recordSuccess(capability: consentKey, atMs: finishedMs)
+        if call.tool == "local_mail_delta", let result = response.result.objectValue, result["nextPageToken"] == nil {
+            consentStore.recordMailWatchFullCheck(atMs: finishedMs, gapDetected: result["gapDetected"]?.boolValue == true)
+        }
+        return response
+    }
+
+    private func executeAuthorized(
+        _ call: DesktopDeviceCallItem, startedMs: Int64, remainingSec: TimeInterval,
+        finish: (String, [String: Any]) -> DesktopDeviceCallResultPayload
+    ) async -> DesktopDeviceCallResultPayload {
 
         switch call.tool {
         case "local_mail_search":
@@ -360,7 +433,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         case "local_memory_search":
             return executeMemorySearch(args: call.args, startedMs: startedMs, finish: finish)
         default:
-            return finish(status: "unsupported", result: ["reason": "not_in_local_l1_table"])
+            return finish("unsupported", ["reason": "not_in_local_l1_table"])
         }
     }
 
@@ -383,13 +456,15 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             days: min(max(1, filterObj["days"]?.intValue ?? 30), 365)
         )
         let limit = min(max(1, args["limit"]?.intValue ?? 5), 5)
-        let adapter = makeGmailAdapter(consentStore.gwsExecutablePath, consentStore.gmailAccountBinding.isEmpty ? nil : consentStore.gmailAccountBinding)
+        let adapter = makeGmailAdapter(consentStore.gwsExecutablePath, consentStore.gmailAccountBinding)
         let nowMs = Int64(nowProvider().timeIntervalSince1970 * 1_000)
         do {
             let result = try await adapter.search(filter: filter, limit: limit, timeoutSeconds: timeoutSec)
-            consentStore.recordSuccess(capability: "mailRead", atMs: nowMs)
             return finish("ok", result.jsonObject)
         } catch let error as DesktopGWSAdapterError {
+            guard adapter.expectedAccountBinding == consentStore.gmailAccountBinding.lowercased() else {
+                return finish("denied", ["reason": "account_binding_changed"])
+            }
             return mapMailError(error, nowMs: nowMs, finish: finish)
         } catch {
             consentStore.recordFailure(capability: "mailRead", category: "unknown_error", atMs: nowMs)
@@ -406,13 +481,15 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
               !mailRef.isEmpty else {
             return finish("error", ["reason": "invalid_args", "message": "缺少 mailRef"])
         }
-        let adapter = makeGmailAdapter(consentStore.gwsExecutablePath, consentStore.gmailAccountBinding.isEmpty ? nil : consentStore.gmailAccountBinding)
+        let adapter = makeGmailAdapter(consentStore.gwsExecutablePath, consentStore.gmailAccountBinding)
         let nowMs = Int64(nowProvider().timeIntervalSince1970 * 1_000)
         do {
             let result = try await adapter.read(mailRef: mailRef, timeoutSeconds: timeoutSec)
-            consentStore.recordSuccess(capability: "mailRead", atMs: nowMs)
             return finish("ok", result.jsonObject)
         } catch let error as DesktopGWSAdapterError {
+            guard adapter.expectedAccountBinding == consentStore.gmailAccountBinding.lowercased() else {
+                return finish("denied", ["reason": "account_binding_changed"])
+            }
             return mapMailError(error, nowMs: nowMs, finish: finish)
         } catch {
             consentStore.recordFailure(capability: "mailRead", category: "unknown_error", atMs: nowMs)
@@ -429,12 +506,6 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
               !watchRef.isEmpty else {
             return finish("error", ["reason": "invalid_args", "message": "缺少 watchRef"])
         }
-        let requestedBinding = args["accountBinding"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let localBinding = consentStore.gmailAccountBinding.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let requestedBinding, !requestedBinding.isEmpty, !localBinding.isEmpty, requestedBinding != localBinding {
-            return finish("denied", ["reason": "account_binding_changed", "message": "本机 Gmail 账号绑定与跟进授权不一致"])
-        }
-
         let filterObj = args["filter"]?.objectValue ?? [:]
         var keywords: [String] = []
         if case .array(let arr) = filterObj["keywords"] {
@@ -453,8 +524,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         let windowEndMs = args["windowEndMs"]?.int64Value
         let maxMatches = min(max(1, args["maxMatches"]?.intValue ?? 5), 5)
 
-        let expectedBinding = localBinding.isEmpty ? requestedBinding : localBinding
-        let adapter = makeGmailAdapter(consentStore.gwsExecutablePath, expectedBinding)
+        let adapter = makeGmailAdapter(consentStore.gwsExecutablePath, consentStore.gmailAccountBinding)
         let nowMs = Int64(nowProvider().timeIntervalSince1970 * 1_000)
         do {
             let result = try await adapter.fetchMailDelta(
@@ -467,14 +537,13 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
                 maxMatches: maxMatches,
                 timeoutSeconds: timeoutSec
             )
-            consentStore.recordSuccess(capability: "mailWatch", atMs: nowMs)
-            if result.nextPageToken == nil {
-                consentStore.recordMailWatchFullCheck(atMs: nowMs, gapDetected: result.gapDetected)
-            }
             var json = result.jsonObject
             json["watchRef"] = watchRef
             return finish("ok", json)
         } catch let error as DesktopGWSAdapterError {
+            guard adapter.expectedAccountBinding == consentStore.gmailAccountBinding.lowercased() else {
+                return finish("denied", ["reason": "account_binding_changed"])
+            }
             return mapMailError(error, nowMs: nowMs, finish: finish)
         } catch {
             consentStore.recordFailure(capability: "mailWatch", category: "unknown_error", atMs: nowMs)
@@ -534,16 +603,15 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         }
         guard let fromMs = args["fromMs"]?.int64Value,
               let toMs = args["toMs"]?.int64Value,
-              toMs > fromMs,
+              fromMs >= 0, toMs > fromMs,
               (toMs - fromMs) <= Self.maxCalendarSpanMs else {
             return finish("error", ["reason": "invalid_args", "message": "日历查询范围不合法或超过 31 天"])
         }
         let start = Date(timeIntervalSince1970: Double(fromMs) / 1_000.0)
         let end = Date(timeIntervalSince1970: Double(toMs) / 1_000.0)
         do {
-            let records = try service.events(from: start, to: end, limit: 50)
-            consentStore.recordSuccess(capability: "calendar", atMs: startedMs)
-            let items: [[String: Any]] = records.map { rec in
+            let records = try service.events(from: start, to: end, limit: 51)
+            let items: [[String: Any]] = records.prefix(50).map { rec in
                 [
                     "eventId": rec.id,
                     "title": DesktopHistoryRedaction.redact(rec.title),
@@ -558,7 +626,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
                 "items": items,
                 "count": items.count,
                 "capturedAtMs": startedMs,
-                "truncated": records.count >= 50,
+                "truncated": records.count > 50,
             ])
         } catch {
             consentStore.recordFailure(capability: "calendar", category: "eventkit_error", atMs: startedMs)
@@ -581,11 +649,9 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         let includeCompleted = args["includeCompleted"]?.boolValue ?? false
         let limit = min(max(1, args["limit"]?.intValue ?? 20), 50)
         do {
-            let fetched = try await service.reminders(dueBefore: nil, limit: max(limit * 2, 50))
-            let filtered = fetched.filter { includeCompleted || !$0.isCompleted }
-            let truncated = filtered.count > limit
-            let slice = Array(filtered.prefix(limit))
-            consentStore.recordSuccess(capability: "reminders", atMs: startedMs)
+            let fetched = try await service.reminders(dueBefore: nil, limit: limit + 1, includeCompleted: includeCompleted)
+            let truncated = fetched.count > limit
+            let slice = fetched.prefix(limit)
             let items: [[String: Any]] = slice.map { rec in
                 var obj: [String: Any] = [
                     "reminderId": rec.id,
@@ -631,7 +697,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
                 if let sinceMs, Int64(conv.updatedAt.timeIntervalSince1970 * 1_000) < sinceMs {
                     continue
                 }
-                let convHits = DesktopHistoryTools.search(query: query, in: conv.messages, covered: [], limit: limit)
+                let convHits = DesktopHistoryTools.search(query: query, in: conv.messages, covered: [], limit: limit + 1)
                 for hit in convHits {
                     if hits.count >= limit {
                         hasMore = true
@@ -647,7 +713,6 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
                 }
                 if hasMore { break }
             }
-            consentStore.recordSuccess(capability: "history", atMs: startedMs)
             return finish("ok", [
                 "items": hits,
                 "count": hits.count,
@@ -673,15 +738,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             return finish("error", ["reason": "invalid_args", "message": "缺少记忆搜索关键词"])
         }
         let limit = min(max(1, args["limit"]?.intValue ?? 5), 10)
-        let recalled = knowledgeStore.recall(query: query, limit: limit * 2, now: startedMs)
-            .filter { record in
-                !record.archived
-                    && !record.localOnly
-                    && !record.deleted
-                    && record.scope != .shortTerm
-                    && record.kind != .topic
-                    && !Self.isSensitiveMemory(record.content)
-            }
+        let recalled = knowledgeStore.recall(query: query, limit: limit + 1, now: startedMs, deviceSearch: true)
         let truncated = recalled.count > limit
         let items: [[String: Any]] = recalled.prefix(limit).map { rec in
             [
@@ -693,7 +750,6 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
                 "localOnly": false,
             ]
         }
-        consentStore.recordSuccess(capability: "memory", atMs: startedMs)
         return finish("ok", [
             "items": items,
             "count": items.count,
@@ -714,14 +770,6 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         case "local_memory_search": "memory"
         default: nil
         }
-    }
-
-    static func isSensitiveMemory(_ content: String) -> Bool {
-        if DesktopHistoryRedaction.redact(content) != content { return true }
-        let pattern = #"(?i)(password|passwd|secret|api[_\s-]?key|access[_\s-]?token|refresh[_\s-]?token|private[_\s-]?key|验证码|otp|口令|密码|银行卡|身份证)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
-        let range = NSRange(content.startIndex..., in: content)
-        return regex.firstMatch(in: content, range: range) != nil
     }
 
     private static func boundedPayload(

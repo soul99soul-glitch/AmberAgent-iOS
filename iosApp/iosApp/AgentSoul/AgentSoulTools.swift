@@ -267,7 +267,7 @@ enum AgentSoulCloudBridge {
         // 2. 防坑 #5 / I5：已配对云端时禁用启发式正则直接写 store/上云，只保留结构化指令与 `agent_soul_update`。
         let resolvedIsPaired = isPaired ?? (
             (store.syncedGatewayId?.isEmpty == false)
-                || (MacGatewayStore.shared.endpointRole == .cloud && MacGatewayStore.shared.connection != nil)
+                || MacGatewayStore.shared.hasAnyPairedEndpoint
         )
         guard !resolvedIsPaired, allowHeuristicInference, isExplicitSoulUpdateRequest(userText) else { return false }
         let combinedContext = [recentConversationContext, userText, assistantText]
@@ -430,11 +430,8 @@ extension MacGatewayClient {
         case 400:
             let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode ?? "invalid_soul_payload"
             return .badRequest(message)
-        case 401:
+        case 401, 403:
             throw MacGatewayError.unauthorized
-        case 403:
-            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode
-            throw MacGatewayError.forbidden(message ?? "HTTP 403")
         default:
             let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode
             throw MacGatewayError.server(message ?? "HTTP \(response.status)")
@@ -526,14 +523,12 @@ private final class IOSAgentSoulReconciler {
         debounceTask?.cancel()
         debounceTask = nil
 
+        guard let client = gatewayStore.client, let gatewayId = gatewayStore.connection?.gatewayId,
+              !gatewayId.isEmpty else { return false }
         await acquireLock()
         defer { releaseLock() }
-
-        guard let client = gatewayStore.client else { return false }
-        let gatewayId = gatewayStore.connection?.gatewayId
-        if let gatewayId, !gatewayId.isEmpty {
-            soulStore.prepareForGatewayIfNeeded(gatewayId)
-        }
+        guard gatewayStore.client === client else { return false }
+        soulStore.prepareForGatewayIfNeeded(gatewayId)
 
         // Step 1: 有 pendingPush 时先 PUT(local, baseRevision = syncedRevision)，绝不让 forcePull 越过 pending。
         if soulStore.pendingPush {
@@ -542,12 +537,7 @@ private final class IOSAgentSoulReconciler {
 
         // Step 2: 稳态短路：hint == syncedRevision 且非首次未播种自定义人设时，0 请求结束。
         if let hint, hint == soulStore.lastSyncedRevision {
-            let needsSeed = (
-                hint == 0
-                    && soulStore.lastSyncedRevision == 0
-                    && !soulStore.isDefault
-                    && !soulStore.hasForeignOrigin(for: gatewayId)
-            )
+            let needsSeed = hint == 0 && soulStore.canBootstrapToUninitializedGateway(gatewayId)
             if !needsSeed {
                 return false
             }
@@ -557,7 +547,11 @@ private final class IOSAgentSoulReconciler {
         do {
             let remote = try await client.fetchCloudSoul()
             guard gatewayStore.client === client else { return false }
-            let currentGatewayId = gatewayStore.connection?.gatewayId ?? gatewayId
+            let currentGatewayId = gatewayId
+            // A UI edit may have landed while GET was suspended on the main actor.
+            if soulStore.pendingPush {
+                return await flushPendingPush(client: client, gatewayStore: gatewayStore, soulStore: soulStore, gatewayId: gatewayId)
+            }
 
             // 首次接入规则 #2：本机人设来自别的网关 -> 不上推，本机进 conflictBackup，采用云端或默认。
             if soulStore.hasForeignOrigin(for: currentGatewayId), !soulStore.isDefault {
@@ -578,6 +572,7 @@ private final class IOSAgentSoulReconciler {
             if remote.revision == 0 {
                 if soulStore.canBootstrapToUninitializedGateway(currentGatewayId) {
                     let seedSource = (soulStore.source == .conversation) ? "chat_self_update" : "ios_ui"
+                    soulStore.markPendingPush(true, source: seedSource, gatewayId: currentGatewayId)
                     return await pushWithBaseRevision(
                         0,
                         source: seedSource,
@@ -615,7 +610,11 @@ private final class IOSAgentSoulReconciler {
             return false
         } catch {
             guard gatewayStore.client === client else { return false }
-            _ = gatewayStore.forgetIfRevoked(error, for: client)
+            if case MacGatewayError.forbidden = error {
+                _ = gatewayStore.forgetIfRevoked(MacGatewayError.unauthorized, for: client)
+            } else {
+                _ = gatewayStore.forgetIfRevoked(error, for: client)
+            }
             return false
         }
     }
@@ -687,8 +686,9 @@ private final class IOSAgentSoulReconciler {
                 return true
             case .badRequest(let reason):
                 // 400：清 pendingPush 并记日志，防止死循环。
+                guard soulStore.currentContent == contentBeforePut else { return false }
                 soulSyncLogger.warning("Soul PUT rejected with 400 (\(reason, privacy: .public)); clearing pendingPush")
-                soulStore.markPendingPush(false, gatewayId: currentGatewayId)
+                soulStore.recordRejectedPush(baseRevision: baseRevision, gatewayId: currentGatewayId)
                 return false
             }
         } catch is CancellationError {
@@ -698,10 +698,6 @@ private final class IOSAgentSoulReconciler {
             if gatewayStore.forgetIfRevoked(error, for: client) {
                 return false
             }
-            if case MacGatewayError.forbidden(let message) = error {
-                soulSyncLogger.warning("Soul PUT forbidden (403): \(message, privacy: .public)")
-                return false
-            }
             // 网络错误：保持 pendingPush，等后续恢复后重推。
             return false
         }
@@ -709,6 +705,17 @@ private final class IOSAgentSoulReconciler {
 }
 
 extension MacGatewayStore {
+    func startInitialCloudSoulSync() {
+        guard endpointRole == .cloud, let client, initialCloudSoulSync == nil, !hasCheckedCloudSoulOnConnect else { return }
+        initialCloudSoulSync = Task { @MainActor [weak self] in
+            guard let self, self.client === client else { return }
+            await self.reconcileCloudSoul(trigger: .launch, soulStore: self.boundSoulStore ?? .shared)
+            guard self.client === client else { return }
+            self.hasCheckedCloudSoulOnConnect = true
+            self.initialCloudSoulSync = nil
+        }
+    }
+
     /// 供单测注入本地编辑防抖时长（默认 1s）。
     func setCloudSoulDebounceDurationForTesting(_ duration: Duration) {
         IOSAgentSoulReconciler.forStore(self).debounceDuration = duration
@@ -737,6 +744,7 @@ extension MacGatewayStore {
         hint: Int64? = nil,
         soulStore: AgentSoulStore = .shared
     ) async -> Bool {
+        guard endpointRole == .cloud else { return false }
         bindCloudSoulStoreIfNeeded(soulStore)
         return await IOSAgentSoulReconciler.forStore(self).reconcile(
             trigger: trigger,
@@ -753,6 +761,7 @@ extension MacGatewayStore {
         forcePull: Bool = false,
         soulStore: AgentSoulStore = .shared
     ) async -> Bool {
+        guard endpointRole == .cloud else { return false }
         bindCloudSoulStoreIfNeeded(soulStore)
         if !forcePull && observedRevision == nil && !soulStore.pendingPush {
             return false
@@ -773,6 +782,7 @@ extension MacGatewayStore {
         from soulStore: AgentSoulStore = .shared,
         source: String = "ios_ui"
     ) async -> Bool {
+        guard endpointRole == .cloud else { return false }
         bindCloudSoulStoreIfNeeded(soulStore)
         if let gw = connection?.gatewayId, !gw.isEmpty {
             soulStore.prepareForGatewayIfNeeded(gw)

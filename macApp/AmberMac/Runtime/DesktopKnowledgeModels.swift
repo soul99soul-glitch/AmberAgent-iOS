@@ -45,6 +45,7 @@ struct DesktopMemoryRecord: Codable, Equatable, Identifiable, Sendable {
     // C-MEM-V1 sync fields (all optional on decode for lossless legacy migration).
     var uid: String = ""
     var syncedRev: Int64 = 0
+    var uploadAttempted = false
     var dirty: Bool = false
     var localOnly: Bool = false
     var deleted: Bool = false
@@ -60,7 +61,7 @@ struct DesktopMemoryRecord: Codable, Equatable, Identifiable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, content, scope, kind, assistantId, sourceConversationId, sourceMessageIds, supersedesIds,
              expiresAt, confidence, pinned, archived, createdAt, updatedAt, lastUsedAt, topicTitle, memberIds, lastReinforcedAt,
-             uid, syncedRev, dirty, localOnly, deleted, deletedConfirmedAtMs
+             uid, syncedRev, uploadAttempted, dirty, localOnly, deleted, deletedConfirmedAtMs
     }
 
     init(from decoder: Decoder) throws {
@@ -86,6 +87,8 @@ struct DesktopMemoryRecord: Codable, Equatable, Identifiable, Sendable {
         uid = try c.decodeIfPresent(String.self, forKey: .uid) ?? ""
         syncedRev = try c.decodeIfPresent(Int64.self, forKey: .syncedRev) ?? 0
         dirty = try c.decodeIfPresent(Bool.self, forKey: .dirty) ?? false
+        // Older writers retained dirty on a lost acknowledgement, with no separate attempt marker.
+        uploadAttempted = try c.decodeIfPresent(Bool.self, forKey: .uploadAttempted) ?? (dirty && !uid.isEmpty)
         localOnly = try c.decodeIfPresent(Bool.self, forKey: .localOnly) ?? false
         deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted) ?? false
         deletedConfirmedAtMs = try c.decodeIfPresent(Int64.self, forKey: .deletedConfirmedAtMs)

@@ -26,6 +26,13 @@ val PROACTIVE_MESSAGE_REACTION_WHITELIST: Set<String> = setOf("👍", "👎", "�
     val preview: String = "",
 )
 
+internal fun DialogueReplyTo.promptContext(): String {
+    fun escape(text: String) = text.replace("&", "&amp;").replace("<", "&lt;")
+        .replace(">", "&gt;").replace("\"", "&quot;")
+    return "\n\n<reply_context role=\"" + escape(role) + "\" eventId=\"" + escape(eventId) +
+        "\">" + escape(preview) + "</reply_context>"
+}
+
 @Serializable data class DialogueReplyRefInput(
     val conversationId: String,
     val originLedgerId: String,
@@ -43,7 +50,7 @@ val PROACTIVE_MESSAGE_REACTION_WHITELIST: Set<String> = setOf("👍", "👎", "�
     val originLedgerId: String,
     val requestId: String,
     val baseSeq: Long = 0L,
-    val emoji: String? = null,
+    val emoji: String?,
 )
 
 @Serializable data class DialogueReactionResult(
@@ -118,6 +125,8 @@ object DialogueEventKinds {
     val schemaVersion: Int = DIALOGUE_CONTRACT_SCHEMA_VERSION,
     // Stored at admission so a legacy retry can distinguish a rejected input from one cancelled later.
     internal val closedOnArrival: Boolean = false,
+    val privateAudienceOnly: Boolean = false,
+    val mailConsentReceipt: String? = null,
 )
 
 @Serializable data class DialogueReceipt(
@@ -182,7 +191,11 @@ object DialogueEventKinds {
     val updatedAtMs: Long? = null,
     val audienceOwnerId: String? = null,
     val privateAudienceOnly: Boolean = false,
+    val mailConsentReceipt: String? = null,
 )
+
+internal fun DialogueEvent.isVisibleTo(deviceId: String): Boolean =
+    !privateAudienceOnly || audienceOwnerId == deviceId
 
 @Serializable data class DialoguePage(
     val items: List<DialogueEvent>,
@@ -262,7 +275,49 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             )
             """.trimIndent()
         )
+        restorePrivateQuoteAudiences()
     } }
+
+    /** M3 originally copied quote previews into ordinary events. Restore only proven ancestry. */
+    private fun restorePrivateQuoteAudiences() = transaction {
+        db.execSQL("CREATE TABLE IF NOT EXISTS dialogue_migrations(name TEXT PRIMARY KEY)")
+        val firstRun = db.prepare("INSERT OR IGNORE INTO dialogue_migrations(name) VALUES('private-quote-audience-v1') RETURNING name").use { it.step() }
+        if (!firstRun) return@transaction
+        val primary = PRIMARY_CONVERSATION_ID.toString()
+        // Expand one generation per pass so replies and reactions to older quotes inherit their audience.
+        do {
+            db.prepare("""
+                UPDATE dialogue_events AS e
+                SET payload=json_set(e.payload,'$.privateAudienceOnly',json('true'),'$.audienceOwnerId',json_extract(p.payload,'$.audienceOwnerId'))
+                FROM dialogue_events AS p
+                WHERE COALESCE(json_extract(e.payload,'$.privateAudienceOnly'),0)=0
+                  AND json_extract(p.payload,'$.privateAudienceOnly')=1
+                  AND p.id=COALESCE(json_extract(e.payload,'$.replyTo.eventId'),json_extract(e.payload,'$.target.eventId'),json_extract(e.payload,'$.causedByInputId'))
+                  AND p.seq < e.seq
+                  AND COALESCE(json_extract(e.payload,'$.conversationId'),?1)=COALESCE(json_extract(p.payload,'$.conversationId'),?1)
+                  AND COALESCE(json_extract(e.payload,'$.replyTo.conversationId'),json_extract(e.payload,'$.target.conversationId'),
+                               json_extract(e.payload,'$.conversationId'),?1)=COALESCE(json_extract(p.payload,'$.conversationId'),?1)
+                  AND COALESCE(json_extract(e.payload,'$.replyTo.originLedgerId'),json_extract(e.payload,'$.target.originLedgerId'),
+                               json_extract(e.payload,'$.originLedgerId'),json_extract(e.payload,'$.ledgerId'),?2)
+                      =COALESCE(json_extract(p.payload,'$.originLedgerId'),json_extract(p.payload,'$.ledgerId'),?2)
+            """.trimIndent()).use {
+                it.bindText(1, primary)
+                it.bindText(2, DEFAULT_CLOUD_ORIGIN_LEDGER_ID)
+                it.step()
+            }
+            val changed = db.prepare("SELECT changes()").use { it.step(); it.getLong(0) }
+        } while (changed > 0)
+        db.execSQL("""
+            UPDATE dialogue_inputs AS i
+            SET payload=json_set(i.payload,'$.privateAudienceOnly',json('true')),
+                consumed=CASE WHEN i.consumed=0 AND
+                    (json_extract(e.payload,'$.audienceOwnerId') IS NOT i.device_id OR json_extract(i.payload,'$.kind') <> 'message')
+                    THEN 2 ELSE i.consumed END
+            FROM dialogue_events AS e
+            WHERE i.id=e.id AND json_extract(e.payload,'$.privateAudienceOnly')=1
+              AND json_extract(i.payload,'$.replyTo.eventId') IS NOT NULL
+        """.trimIndent())
+    }
 
     private fun <T> transaction(block: () -> T): T = synchronized(lock) {
         db.execSQL("BEGIN IMMEDIATE")
@@ -387,6 +442,9 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         observedSeq = observedSeq,
         ledgerId = ledgerId,
         replyTo = replyTo,
+        privateAudienceOnly = privateAudienceOnly,
+        audienceOwnerId = if (privateAudienceOnly) deviceId else null,
+        mailConsentReceipt = mailConsentReceipt,
     )
 
     fun find(deviceId: String, requestId: String): DialogueInput? = synchronized(lock) {
@@ -569,6 +627,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         input: DialogueInput,
         replies: List<String>,
         privateAudienceOnly: Boolean = false,
+        mailConsentReceipt: String? = null,
     ) = transaction {
         replies.forEachIndexed { n, text ->
             appendEventRawLocked(
@@ -589,6 +648,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
                     ledgerId = input.ledgerId,
                     audienceOwnerId = if (privateAudienceOnly) input.deviceId else null,
                     privateAudienceOnly = privateAudienceOnly,
+                    mailConsentReceipt = mailConsentReceipt,
                 )
             )
         }
@@ -597,6 +657,20 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
 
     fun hasEvent(id: String): Boolean = synchronized(lock) {
         db.prepare("SELECT 1 FROM dialogue_events WHERE id=?").use { it.bindText(1, id); it.step() }
+    }
+
+    internal fun projectionEventsAfter(seq: Long): List<DialogueEvent> = synchronized(lock) {
+        db.prepare("""
+            SELECT seq,payload FROM dialogue_events WHERE seq>? AND (
+                (json_extract(payload,'$.privateAudienceOnly')=1 AND json_extract(payload,'$.kind') IN ('user_message','assistant_reply','proactive_message'))
+                OR json_extract(payload,'$.proactive.category') IN ('OPEN_LOOP','MAIL_WATCH')
+            ) ORDER BY seq LIMIT 128
+        """.trimIndent()).use { stmt ->
+            stmt.bindLong(1, seq)
+            buildList {
+                while (stmt.step()) add(json.decodeFromString<DialogueEvent>(stmt.getText(1)).copy(seq = stmt.getLong(0)))
+            }
+        }
     }
 
     fun findEvent(id: String): DialogueEvent? = synchronized(lock) {
@@ -629,7 +703,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
     fun resolveAuthorizedReplyTo(
         ref: DialogueReplyRefInput,
         expectedConversationId: String,
-        viewerIsOwner: Boolean = true,
+        viewerDeviceId: String,
     ): DialogueReplyTo? = synchronized(lock) {
         val convId = ref.conversationId.trim()
         val ledger = ref.originLedgerId.trim()
@@ -638,7 +712,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         if (convId != expectedConversationId.trim()) return@synchronized null
         val target = findEvent(targetId) ?: return@synchronized null
         if (target.kind !in QUOTABLE_EVENT_KINDS) return@synchronized null
-        if (target.privateAudienceOnly && !viewerIsOwner) return@synchronized null
+        if (!target.isVisibleTo(viewerDeviceId)) return@synchronized null
         val targetConv = target.conversationId?.trim()?.takeIf { it.isNotEmpty() } ?: PRIMARY_CONVERSATION_ID.toString()
         if (targetConv != convId) return@synchronized null
         val targetLedger = target.originLedgerId?.trim()?.takeIf { it.isNotEmpty() }
@@ -678,6 +752,29 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         return db.prepare(sql).use { stmt ->
             stmt.bindText(1, scopedConv)
             if (stmt.step()) json.decodeFromString<DialogueEvent>(stmt.getText(1)).copy(seq = stmt.getLong(0)) else null
+        }
+    }
+
+    /** Streams only owner messages accepted since the claim, under the caller's SQLite transaction. */
+    internal fun hasInterveningOwnerInputLocked(
+        conversationId: String,
+        afterSeq: Long,
+        matches: (DialogueEvent) -> Boolean,
+    ): Boolean {
+        val sql = """
+            SELECT payload FROM dialogue_events
+            WHERE seq > ? AND json_extract(payload,'$.kind') IN ('user_message','followup')
+              AND COALESCE(json_extract(payload,'$.conversationId'), ?) = ?
+            ORDER BY seq DESC
+        """.trimIndent()
+        return db.prepare(sql).use { stmt ->
+            stmt.bindLong(1, afterSeq)
+            stmt.bindText(2, PRIMARY_CONVERSATION_ID.toString())
+            stmt.bindText(3, conversationId)
+            while (stmt.step()) {
+                if (matches(json.decodeFromString<DialogueEvent>(stmt.getText(0)))) return@use true
+            }
+            false
         }
     }
 
@@ -723,14 +820,14 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         var duplicated = 0
         for (rawEvent in events) {
             require(rawEvent.id.isNotBlank()) { "invalid_event_id" }
-            val normalized = rawEvent.copy(seq = 0L, ledgerId = rawEvent.ledgerId ?: ledgerId)
+            val normalized = rawEvent.copy(seq = 0L, ledgerId = rawEvent.ledgerId ?: ledgerId, mailConsentReceipt = null)
             val existingPayload = db.prepare("SELECT payload FROM dialogue_events WHERE id=?").use {
                 it.bindText(1, normalized.id)
                 if (it.step()) it.getText(0) else null
             }
             if (existingPayload != null) {
                 val existing = json.decodeFromString<DialogueEvent>(existingPayload)
-                val canonicalExisting = existing.copy(seq = 0L, ledgerId = existing.ledgerId ?: normalized.ledgerId)
+                val canonicalExisting = existing.copy(seq = 0L, ledgerId = existing.ledgerId ?: normalized.ledgerId, mailConsentReceipt = null)
                 val canonicalIncoming = normalized.copy(seq = 0L, ledgerId = normalized.ledgerId ?: existing.ledgerId)
                 if (canonicalExisting != canonicalIncoming) {
                     throw DialogueConflict("ledger_event_conflict")
@@ -834,7 +931,6 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         deviceId: String,
         eventId: String,
         request: DialogueReactionRequest,
-        viewerIsOwner: Boolean = true,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): Pair<DialogueReactionResult, ProactiveEventMeta?> = transaction {
         val cleanEventId = eventId.trim()
@@ -847,30 +943,15 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         require(Regex("[A-Za-z0-9._:-]{1,128}").matches(cleanRequestId)) { "invalid_request_id" }
         require(request.baseSeq >= 0L) { "invalid_base_seq" }
 
-        val normalizedEmoji = request.emoji?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedEmoji = request.emoji
+        require(normalizedEmoji == null || normalizedEmoji.isNotBlank()) { "invalid_reaction_emoji" }
         val actor = "user"
         val fingerprint = OrchestrationHash.sha256Hex(
             "$cleanConv\u0000$cleanLedger\u0000$cleanEventId\u0000$actor\u0000${normalizedEmoji.orEmpty()}"
         )
 
-        db.prepare("SELECT fingerprint,result_json FROM dialogue_reaction_requests WHERE device_id=? AND request_id=?").use { stmt ->
-            stmt.bindText(1, deviceId)
-            stmt.bindText(2, cleanRequestId)
-            if (stmt.step()) {
-                if (stmt.getText(0) != fingerprint) {
-                    throw DialogueConflict("request_id_conflict")
-                }
-                val cached = json.decodeFromString<DialogueReactionResult>(stmt.getText(1))
-                val targetEvent = findEventLocked(cleanEventId)
-                return@transaction cached.copy(replayed = true) to targetEvent?.proactive
-            }
-        }
-
         val targetEvent = findEventLocked(cleanEventId) ?: throw NoSuchElementException("reaction_target_not_found")
-        if (targetEvent.kind !in QUOTABLE_EVENT_KINDS) {
-            throw IllegalArgumentException("reaction_target_unavailable")
-        }
-        if (targetEvent.privateAudienceOnly && !viewerIsOwner) {
+        if (!targetEvent.isVisibleTo(deviceId)) {
             throw NoSuchElementException("reaction_target_not_found")
         }
         val targetConv = targetEvent.conversationId?.trim()?.takeIf { it.isNotEmpty() } ?: PRIMARY_CONVERSATION_ID.toString()
@@ -882,6 +963,18 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             ?: DEFAULT_CLOUD_ORIGIN_LEDGER_ID
         if (targetLedger != cleanLedger) {
             throw NoSuchElementException("reaction_target_not_found")
+        }
+
+        db.prepare("SELECT fingerprint,result_json FROM dialogue_reaction_requests WHERE device_id=? AND request_id=?").use { stmt ->
+            stmt.bindText(1, deviceId)
+            stmt.bindText(2, cleanRequestId)
+            if (stmt.step()) {
+                if (stmt.getText(0) != fingerprint) {
+                    throw DialogueConflict("request_id_conflict")
+                }
+                val cached = json.decodeFromString<DialogueReactionResult>(stmt.getText(1))
+                return@transaction cached.copy(replayed = true) to targetEvent.proactive
+            }
         }
 
         val isProactive = targetEvent.kind == DialogueEventKinds.PROACTIVE_MESSAGE && targetEvent.proactive != null
@@ -897,6 +990,10 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         )
         val targetKey = reactionTargetKey(targetConv, targetLedger, targetEvent.id)
         val existing = getReactionStateLocked(targetKey, actor)
+        // Allow an older client's already recorded self-reaction to be withdrawn.
+        if (targetEvent.kind !in USER_REACTION_TARGET_KINDS && !(normalizedEmoji == null && existing != null)) {
+            throw IllegalArgumentException("reaction_target_unavailable")
+        }
         val currentEmoji = existing?.emoji
         val currentSeq = existing?.seq ?: 0L
         val currentUpdatedAtMs = existing?.updatedAtMs ?: 0L
@@ -1004,11 +1101,11 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
     fun appendDeterministicAgentReaction(
         turnId: String,
         target: DialogueReactionTarget,
-        emoji: String,
-        nowEpochMs: Long = System.currentTimeMillis(),
+        ownerId: String,
+        recentMessageWindow: Int,
+        nowEpochMs: Long,
+        chooseEmoji: (String?) -> String?,
     ): DialogueEvent? = transaction {
-        val cleanEmoji = emoji.trim()
-        require(cleanEmoji in MESSAGE_REACTION_WHITELIST) { "invalid_agent_reaction_emoji" }
         val targetEvent = findEventLocked(target.eventId) ?: return@transaction null
         if (targetEvent.kind != DialogueEventKinds.USER_MESSAGE && targetEvent.kind != DialogueEventKinds.FOLLOWUP) {
             return@transaction null
@@ -1018,6 +1115,12 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             ?: targetEvent.ledgerId?.trim()?.takeIf { it.isNotEmpty() }
             ?: DEFAULT_CLOUD_ORIGIN_LEDGER_ID
         val normalizedTarget = DialogueReactionTarget(targetConv, targetLedger, targetEvent.id)
+        if (target != normalizedTarget || targetEvent.privateAudienceOnly ||
+            findById(target.eventId)?.deviceId != ownerId ||
+            latestOwnerUserEventLocked(targetConv)?.id != target.eventId ||
+            hasAgentReactionInRecentOwnerMessages(targetConv, recentMessageWindow)) return@transaction null
+        val cleanEmoji = chooseEmoji(latestAgentReactionEmoji(targetConv)) ?: return@transaction null
+        require(cleanEmoji in MESSAGE_REACTION_WHITELIST) { "invalid_agent_reaction_emoji" }
         val deterministicId = "reaction:agent:" + OrchestrationHash.sha256Hex(
             "$turnId\u0000$targetConv\u0000$targetLedger\u0000${targetEvent.id}"
         ).take(24)
@@ -1144,7 +1247,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         limit: Int,
         legacyClient: Boolean = false,
         conversationId: String? = null,
-        viewerIsOwner: Boolean = true,
+        viewerDeviceId: String? = null,
         supportsReplyRef: Boolean = true,
         supportsReaction: Boolean = true,
     ): DialoguePage = synchronized(lock) {
@@ -1166,24 +1269,22 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         val reactionFilter = if (legacyClient || !supportsReaction) {
             " AND json_extract(e.payload,'$.kind') <> 'message_reaction' "
         } else ""
-        val privacyFilter = when {
-            !viewerIsOwner -> " AND COALESCE(json_extract(e.payload,'$.privateAudienceOnly'), 0) = 0 "
-            scopedConv != null -> " AND json_extract(e.payload,'$.conversationId') = ? "
-            else -> """
-                AND (
-                    COALESCE(json_extract(e.payload,'$.privateAudienceOnly'), 0) = 0
-                    OR json_extract(e.payload,'$.conversationId') IS NULL
-                    OR json_extract(e.payload,'$.conversationId') = ?
-                )
-            """
-        }
-        val sql = "SELECT e.seq,e.payload FROM dialogue_events e WHERE e.seq>? $legacyFilter $reactionFilter $privacyFilter ORDER BY e.seq LIMIT ?"
+        // Older native events store the primary conversation as NULL.
+        val logicalConversation = "COALESCE(json_extract(e.payload,'$.conversationId'), ?)"
+        val conversationFilter = if (scopedConv == null) "" else "AND $logicalConversation = ?"
+        val privateAudience = if (scopedConv == null || viewerDeviceId == null) "" else
+            "OR json_extract(e.payload,'$.audienceOwnerId') = ?"
+        val audienceFilter = "AND (COALESCE(json_extract(e.payload,'$.privateAudienceOnly'), 0) = 0 $privateAudience)"
+        val sql = "SELECT e.seq,e.payload FROM dialogue_events e WHERE e.seq>? $legacyFilter $reactionFilter $conversationFilter $audienceFilter ORDER BY e.seq LIMIT ?"
+        val primary = PRIMARY_CONVERSATION_ID.toString()
         val items = db.prepare(sql).use { stmt ->
             var idx = 1
             stmt.bindLong(idx++, after)
-            if (viewerIsOwner) {
-                stmt.bindText(idx++, scopedConv ?: PRIMARY_CONVERSATION_ID.toString())
+            if (scopedConv != null) {
+                stmt.bindText(idx++, primary)
+                stmt.bindText(idx++, scopedConv)
             }
+            if (scopedConv != null && viewerDeviceId != null) stmt.bindText(idx++, viewerDeviceId)
             stmt.bindLong(idx, limit.toLong())
             buildList {
                 while (stmt.step()) {
@@ -1196,6 +1297,11 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
     }
 
     companion object {
+        private val USER_REACTION_TARGET_KINDS = setOf(
+            DialogueEventKinds.ASSISTANT_REPLY,
+            DialogueEventKinds.PROACTIVE_MESSAGE,
+            DialogueEventKinds.TASK_RESULT,
+        )
         val QUOTABLE_EVENT_KINDS = setOf(
             DialogueEventKinds.USER_MESSAGE,
             DialogueEventKinds.FOLLOWUP,

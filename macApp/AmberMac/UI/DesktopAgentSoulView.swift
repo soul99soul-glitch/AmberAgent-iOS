@@ -389,11 +389,10 @@ struct DesktopAgentSoulEditorView: View {
                 _ = try soulStore.resetToDefault(source: "macos_ui")
             } else {
                 _ = try soulStore.update(
-                    displayName: resolvedName,
-                    tagline: trimmedTagline,
-                    soulMarkdown: trimmedMarkdown,
-                    userAddressing: trimmedAddressing,
-                    avatarPresetId: soulStore.avatarPresetId,
+                    displayName: trimmedName.isEmpty ? DesktopAgentSoulStore.defaultDisplayName : nameDraft,
+                    tagline: taglineDraft,
+                    soulMarkdown: markdownDraft,
+                    userAddressing: userAddressingDraft,
                     source: "macos_ui"
                 )
             }

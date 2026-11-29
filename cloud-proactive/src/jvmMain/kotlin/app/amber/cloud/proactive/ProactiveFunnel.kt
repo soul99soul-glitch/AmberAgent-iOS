@@ -58,7 +58,16 @@ sealed class L1Outcome {
         val wakeupId: String? = null,
         val originSignalId: String? = null,
         val checkPrompt: String? = null,
-    ) : L1Outcome()
+    ) : L1Outcome() {
+        val requiresPrivateConversation: Boolean
+            get() = requiresPrivateOrigin(topicKey) || deltaSummary.contains("<untrusted_device_data", ignoreCase = true)
+    }
+
+    companion object {
+        const val PRIVATE_ORIGIN_REQUIRED = "private_origin_required"
+
+        fun requiresPrivateOrigin(topicKey: String) = topicKey.startsWith("mail:") || topicKey.startsWith("private:")
+    }
 }
 
 /**

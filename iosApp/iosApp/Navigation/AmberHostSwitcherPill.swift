@@ -543,10 +543,20 @@ struct AmberInlineCloudMainDialogueView: View {
     let onOpenPairingSettings: () -> Void
     var onDismissKeyboard: (() -> Void)? = nil
 
+    @State private var scopedHistory = ScopedCloudDialogueHistory()
+    private var readScope: MacGatewayDialogueReadScope? {
+        MacGatewayDialogueReadScope(store: store, conversationId: store.cloudMainConversationScope)
+    }
+
+    private var visibleEvents: [MacGatewayCloudDialogueEvent] {
+        scopedHistory.mainTimeline(publicEvents: store.cloudDialogueVisibleEvents, scope: readScope)
+    }
+
     @Environment(\.scenePhase) private var scenePhase
 
     @ObservedObject private var proactiveStore = CloudProactiveStore.shared
     @State private var scrollCoordinator = AmberCloudTimelineScrollCoordinator()
+    @State private var reactionError: String?
     @State private var highlightedProactiveEventId: String?
     @State private var highlightClearTask: Task<Void, Never>?
 
@@ -556,7 +566,7 @@ struct AmberInlineCloudMainDialogueView: View {
 
     private var pendingTimelineEventId: String? {
         guard let signalId = proactiveStore.pendingSignalId else { return nil }
-        return store.cloudDialogueEvents.last(where: { $0.proactiveSignalId == signalId })?.id
+        return visibleEvents.last(where: { $0.proactiveSignalId == signalId })?.timelineOrigin.canonicalKey
     }
 
     private var pendingProactiveSheetBinding: Binding<PendingProactiveSheetItem?> {
@@ -614,7 +624,12 @@ struct AmberInlineCloudMainDialogueView: View {
     }
 
     private var unmergedMainSubmissions: [MacGatewayCloudDialoguePersistedSubmission] {
-        store.unmergedCloudMainSubmissions
+        let scopedUserIDs = Set(scopedHistory.rows(in: readScope).filter { $0.kind == .userMessage }.map(\.id))
+        return store.unmergedCloudMainSubmissions.filter { submission in
+            if submission.isUnifiedDelegation { return false }
+            if let id = submission.receipt?.eventId, scopedUserIDs.contains(id) { return false }
+            return true
+        }
     }
 
     private var unmergedFollowups: [MacGatewayCloudDialogueFollowupRecord] {
@@ -622,7 +637,7 @@ struct AmberInlineCloudMainDialogueView: View {
     }
 
     private var scrollTailToken: String {
-        let lastEvent = store.cloudDialogueVisibleEvents.last
+        let lastEvent = visibleEvents.last
         let liveProgress = liveProgressItems.first
         let liveSeq = liveProgress?.lastEventSeq ?? 0
         let liveStatus = liveProgress?.displaySingleLine ?? ""
@@ -637,19 +652,19 @@ struct AmberInlineCloudMainDialogueView: View {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     cloudHostHeaderBanner
 
-                    if store.cloudDialogueVisibleEvents.isEmpty
+                    if visibleEvents.isEmpty
                         && unmergedMainSubmissions.isEmpty
                         && unmergedFollowups.isEmpty
                         && liveProgressItems.isEmpty
                         && !store.isAwaitingCloudMainReply {
                         emptyCloudConversationCard
                     } else {
-                        ForEach(store.cloudDialogueVisibleEvents) { event in
+                        ForEach(visibleEvents, id: \.timelineOrigin) { event in
                             cloudEventBubble(event, isAssistantContinuation: continuationIDs.contains(event.id), proxy: proxy)
                                 .chatLiveEntrance(key: "cloud-entry:\(event.id)", isLive: store.cloudDialogueEntranceEventIds.contains(event.id)) {
                                     store.cloudDialogueEntranceEventIds.remove(event.id)
                                 }
-                                .id(event.id)
+                                .id(event.timelineOrigin.canonicalKey)
                         }
 
                         ForEach(unmergedMainSubmissions) { submission in
@@ -730,6 +745,11 @@ struct AmberInlineCloudMainDialogueView: View {
                 }
             }
         }
+        .alert(macGatewayL("表情回应未能应用"), isPresented: Binding(get: { reactionError != nil }, set: { if !$0 { reactionError = nil } })) {
+            Button(macGatewayL("好")) { reactionError = nil }
+        } message: {
+            Text(verbatim: reactionError ?? "")
+        }
         .sheet(item: pendingProactiveSheetBinding) { item in
             CloudProactiveSignalDetailSheet(signalId: item.id, store: proactiveStore)
         }
@@ -742,6 +762,7 @@ struct AmberInlineCloudMainDialogueView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { store.cloudDialogueEntranceEventIds.removeAll() }
         }
+        .modifier(ScopedCloudDialoguePolling(store: store, scope: readScope, history: scopedHistory))
         .modifier(ChatCompletionFeedbackVisibility(owner: store.cloudCompletionFeedback,
             isVisible: scenePhase == .active && store.isCloudMainDialogueSelected))
         .accessibilityIdentifier("chat.cloudMainDialogue.inlineView")
@@ -986,14 +1007,14 @@ struct AmberInlineCloudMainDialogueView: View {
 
     @ViewBuilder
     private func cloudEventBubble(_ event: MacGatewayCloudDialogueEvent, isAssistantContinuation: Bool, proxy: ScrollViewProxy) -> some View {
-        let defaultConv = store.cloudDialogueConversationId ?? "00000000-0000-0000-0000-000000000001"
-        let originKey = event.resolvedOriginRef(defaultConversationId: defaultConv).canonicalKey
+        let originKey = event.timelineOrigin.canonicalKey
         let reactions = store.cloudReactions(for: event)
-        let canReply = store.cloudDialogueFeatureSupport.replyRef
-        let canReact = store.cloudDialogueFeatureSupport.reaction
+        let canReply = event.supportsMessageInteraction && event.timelineOrigin.conversationId == store.cloudMainConversationScope
+            && store.cloudDialogueFeatureSupport.replyRef
+        let canReact = [.assistantReply, .taskResult, .proactiveMessage].contains(event.kind) && store.cloudDialogueFeatureSupport.reaction
         let onTapQuote: (MacGatewayCloudDialogueReplyTo) -> Bool = { replyTo in
-            if store.cloudDialogueVisibleEvents.contains(where: { $0.id == replyTo.eventId }) {
-                focusProactiveEvent(replyTo.eventId, proxy: proxy)
+            if visibleEvents.contains(where: { $0.timelineOrigin == replyTo.originRef }) {
+                focusProactiveEvent(replyTo.originRef.canonicalKey, proxy: proxy)
                 return true
             }
             return false
@@ -1002,13 +1023,23 @@ struct AmberInlineCloudMainDialogueView: View {
             let current = reactions[MacGatewayMessageReactionConstants.actorUser]?.emoji
             let next: String? = (current == emoji) ? nil : emoji
             Task { @MainActor in
-                _ = await store.setCloudMessageReaction(for: event, emoji: next)
+                switch await store.setCloudMessageReaction(for: event, emoji: next) {
+                case .failure(let error) where !(error is CancellationError):
+                    reactionError = error.localizedDescription
+                case .success(let result) where result.conflict:
+                    reactionError = macGatewayL("另一台设备已更改回应，已显示最新状态。")
+                default:
+                    break
+                }
             }
         }
-        if event.kind == .proactiveMessage {
+        if event.requiresConversationScope {
+            ScopedCloudDialogueRow(event: event, store: store, history: scopedHistory,
+                                   onReply: { store.startCloudReply(to: event) }, onTapQuote: onTapQuote)
+        } else if event.kind == .proactiveMessage {
             CloudProactiveCardView(
                 event: event,
-                isHighlighted: highlightedProactiveEventId == event.id,
+                isHighlighted: highlightedProactiveEventId == originKey,
                 store: proactiveStore,
                 reactions: reactions,
                 targetCanonicalKey: originKey,
@@ -1032,7 +1063,7 @@ struct AmberInlineCloudMainDialogueView: View {
                 isFollowupCancelled: followup?.state == .cancelled,
                 isAssistantContinuation: isAssistantContinuation,
                 userSendEntranceKey: store.cloudUserSendEntranceKey(for: event),
-                isHighlighted: highlightedProactiveEventId == event.id,
+                isHighlighted: highlightedProactiveEventId == originKey,
                 reactions: reactions,
                 targetCanonicalKey: originKey,
                 animatedReactionKeys: store.cloudDialogueAnimatedReactionKeys,
@@ -1220,7 +1251,7 @@ private struct CloudReplyCompletionText: View {
 
     var body: some View {
         ChatAssistantText {
-            ChatAssistantMarkdownView(markdown: text, renderCacheNamespace: "cloud:\(event.id)")
+            ChatAssistantMarkdownView(markdown: text, renderCacheNamespace: "cloud:\(event.timelineOrigin.canonicalKey)")
         }
             .opacity(completionAnimation.opacity)
             .onAppear {
@@ -1236,6 +1267,10 @@ private struct CloudReplyCompletionText: View {
 struct MacGatewayCloudDialogueSheet: View {
     let store: MacGatewayStore
     @Environment(\.dismiss) private var dismiss
+    @State private var scopedHistory = ScopedCloudDialogueHistory()
+    private var readScope: MacGatewayDialogueReadScope? {
+        MacGatewayDialogueReadScope(store: store, conversationId: store.cloudMainConversationScope)
+    }
     @State private var inputText = ""
     @State private var activeRequestId = UUID().uuidString.lowercased()
     @State private var lastAttemptedFingerprint: String?
@@ -1283,14 +1318,16 @@ struct MacGatewayCloudDialogueSheet: View {
                         .padding(.horizontal, 16)
                 }
                 List {
-                    ForEach(store.cloudDialogueVisibleEvents) { event in
+                    ForEach(scopedHistory.mainTimeline(publicEvents: store.cloudDialogueVisibleEvents, scope: readScope), id: \.timelineOrigin) { event in
                         let followup = store.cloudDialogueFollowup(for: event)
                         CloudDialogueMessageRow(event: event, text: store.cloudDialogueDisplayText(for: event), feedback: nil,
                             followupStatus: event.kind == .followup ? followup.map {
                                 $0.deliveryStatus(isSending: store.busyCloudDialogueRequestIds.contains($0.requestId))
                             } : nil,
                             isFollowupCancelled: followup?.state == .cancelled,
-                            isAssistantContinuation: continuationIDs.contains(event.id))
+                            isAssistantContinuation: continuationIDs.contains(event.id),
+                            reactions: store.cloudReactions(for: event),
+                            targetCanonicalKey: event.timelineOrigin.canonicalKey)
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
                     }
@@ -1369,6 +1406,7 @@ struct MacGatewayCloudDialogueSheet: View {
                 store.setCloudMainDialogueSelected(true)
             }
         }
+        .modifier(ScopedCloudDialoguePolling(store: store, scope: readScope, history: scopedHistory))
         .tint(AmberTheme.accent)
     }
 
@@ -1392,7 +1430,7 @@ struct MacGatewayCloudDialogueSheet: View {
             if let targetWorkItemId {
                 result = await store.sendCloudWorkItemInput(workItemId: targetWorkItemId, text: text, requestId: reqId)
             } else {
-                result = await store.sendCloudDialogueMessage(text: text, requestId: reqId)
+                result = await store.sendCloudDialogueMessage(text: text, requestId: reqId, conversationId: store.cloudMainConversationScope)
             }
             if generation == submitGeneration {
                 isSending = false
@@ -1417,5 +1455,32 @@ struct MacGatewayCloudDialogueSheet: View {
                 }
             }
         }
+    }
+}
+
+struct ScopedCloudDialogueRow: View {
+    let event: MacGatewayCloudDialogueEvent
+    let store: MacGatewayStore
+    let history: ScopedCloudDialogueHistory
+    var onReply: (() -> Void)? = nil
+    var onTapQuote: ((MacGatewayCloudDialogueReplyTo) -> Bool)? = nil
+    @State private var errorMessage: String?
+
+    var body: some View {
+        CloudDialogueMessageRow(event: event, text: event.text, feedback: nil,
+                                reactions: history.reactions(for: event), targetCanonicalKey: event.timelineOrigin.canonicalKey,
+                                canReply: onReply != nil && history.features.replyRef,
+                                canReact: [.assistantReply, .taskResult, .proactiveMessage].contains(event.kind) && history.features.reaction,
+                                onReply: onReply, onToggleReaction: { emoji in
+                                    Task {
+                                        do { try await history.toggleReaction(emoji, for: event, store: store) }
+                                        catch is CancellationError { }
+                                        catch { errorMessage = error.localizedDescription }
+                                    }
+                                }, onTapQuote: onTapQuote)
+            .alert(macGatewayL("表情回应未能应用"), isPresented: Binding(get: { errorMessage != nil },
+                                                           set: { if !$0 { errorMessage = nil } })) {
+                Button(macGatewayL("好")) { errorMessage = nil }
+            } message: { Text(verbatim: errorMessage ?? "") }
     }
 }

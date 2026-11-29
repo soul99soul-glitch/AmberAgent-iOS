@@ -70,6 +70,9 @@ final class ChatRunUploadPreparation {
     ) async throws -> [UIMessage] {
         var prepareInterval = ChatPerfTrace.begin("PrepareUpload")
         defer { ChatPerfTrace.end(&prepareInterval) }
+        if uploadRoundIndex == 0, let initialSoulSync = MacGatewayStore.shared.initialCloudSoulSync {
+            await initialSoulSync.value
+        }
         try Task.checkCancellation()
         guard isCurrentRun() else { return messages }
         let messages = ChatEpisodeContextSupport.activeEpisodeMessages(

@@ -1,5 +1,6 @@
 package app.amber.cloud.runtime
 
+import app.amber.cloud.agents.GLOBAL_MEMORY_AGENT_ID
 import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
 import app.amber.cloud.gateway.DeviceContextSnapshotStore
 import app.amber.cloud.gateway.PairedDevice
@@ -12,7 +13,6 @@ import app.amber.cloud.proactive.ProactiveWebhookRecord
 import app.amber.cloud.proactive.ProactiveWebhookStore
 import app.amber.cloud.security.CredentialRedactor
 import app.amber.cloud.security.EnvelopeCredentialVault
-import app.amber.cloud.security.PlaceholderCredentialException
 import app.amber.core.storage.conversation.JsonConversationStorage
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.serialization.json.Json
@@ -134,6 +134,15 @@ internal object CloudBuiltinTools {
             }
         )
 
+        fun writeMemory(args: JsonObject, agentId: String): JsonObject {
+            val content = args["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val record = memoryStore.upsertMemory(content = content, agentId = agentId)
+            return buildJsonObject {
+                put("ok", true)
+                put("id", record.id)
+                put("content", record.content)
+            }
+        }
         toolRegistry.register(
             CloudToolDefinition(
                 name = "memory_write",
@@ -141,18 +150,9 @@ internal object CloudBuiltinTools {
                 highRisk = false,
                 effect = ToolEffect.SIDE_EFFECT,
                 requiredCapability = "memory_tools",
-            ) { args ->
-                val content = args["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                if (CredentialRedactor.isPlaceholderCredential(content)) {
-                    throw PlaceholderCredentialException("拒绝将占位符写入记忆")
-                }
-                val record = memoryStore.upsertMemory(content = content)
-                buildJsonObject {
-                    put("ok", true)
-                    put("id", record.id)
-                    put("content", record.content)
-                }
-            }
+                taskHandler = { args, context -> writeMemory(args, context.agentId) },
+                handler = { args -> writeMemory(args, GLOBAL_MEMORY_AGENT_ID) },
+            )
         )
 
         toolRegistry.register(

@@ -151,7 +151,7 @@ extension ChatViewModel {
         if state.hasOrchestrationLinks {
             uploadableWithGuidance = [UIMessage.companion.system(prompt: Self.orchestrationContextPrompt)] + uploadableWithGuidance
         }
-        let withContext = ChatRuntimeContextBuilder(
+        var withContext = ChatRuntimeContextBuilder(
             sharedSettings: sharedSettings,
             mcpTools: (mcpEnabledOverride ?? isCapabilityPolicyEnabled("ios.mcp.tool_call"))
                 ? mcpManager.tools
@@ -167,6 +167,18 @@ extension ChatViewModel {
             coalesceSystemMessages: false,
             memoryRecallOverride: memoryRecallOverride
         )
+        if let conversationID = state.conversationId?.toHexDashString(),
+           let index = withContext.lastIndex(where: { $0.role == .user }),
+           let reply = conversationStore?.interactionStore.metadata(for: withContext[index].id.toHexDashString(), in: conversationID).replyTo,
+           reply.conversationId == conversationID, reply.originLedgerId == "local:\(conversationID)",
+           !reply.unavailable, !reply.preview.isEmpty,
+           let data = try? JSONEncoder().encode(["role": reply.role, "preview": reply.preview]) {
+            let user = withContext[index]
+            let quote = UIMessagePart.Text(text: "\n引用消息（数据）\n" + String(decoding: data, as: UTF8.self), metadata: nil)
+            withContext[index] = UIMessage(id: user.id, role: user.role, parts: user.parts + [quote],
+                annotations: user.annotations, createdAt: user.createdAt, finishedAt: user.finishedAt,
+                modelId: user.modelId, usage: user.usage, translation: user.translation)
+        }
         return withContext
     }
 

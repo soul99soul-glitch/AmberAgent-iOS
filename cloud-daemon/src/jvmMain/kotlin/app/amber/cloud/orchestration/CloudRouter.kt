@@ -111,7 +111,10 @@ data class RouterTurnInput(
     /** 本批中可授权新任务的主人原始消息 ID（服务端溯源解析结果） */
     val ownerAuthorizedMessageIds: List<String>,
     val batchPrompt: String,
-)
+    val nativeOwnerInput: DialogueInput? = null,
+) {
+    val containsPrivateDeviceData: Boolean get() = nativeOwnerInput?.privateAudienceOnly == true
+}
 
 internal class RouterTurnAuthContext(
     val ownerAuthorized: Boolean,
@@ -136,6 +139,8 @@ data class RouterDecision(
     val proposeAgent: AgentProfile? = null,
     val cancel: List<String> = emptyList(),
     val containsPrivateDeviceData: Boolean = false,
+    val completedTextTurn: Boolean = true,
+    val mailConsentReceipt: String? = null,
 )
 
 fun interface RouterBrain {
@@ -207,7 +212,7 @@ class CloudRouter(
     private val agentCoordinator: AgentRouterCoordinator? = null,
     private val onTurnCompleted: suspend (RouterTurnInput, List<String>) -> Unit = { _, _ -> },
     private val onEventsHandled: suspend (List<RouterTriggerEvent>, List<String>) -> Unit = { _, _ -> },
-    private val onEventsHandledWithPrivacy: (suspend (List<RouterTriggerEvent>, List<String>, Boolean) -> Unit)? = null,
+    private val onEventsHandledWithPrivacy: (suspend (List<RouterTriggerEvent>, List<String>, RouterDecision) -> Unit)? = null,
     private val soulStore: CloudSoulStore? = null,
 ) {
     private val json = Json { encodeDefaults = true; explicitNulls = false }
@@ -384,6 +389,9 @@ class CloudRouter(
         val address = events.asReversed().firstNotNullOfOrNull { it.replyAddress ?: eventAddress[it.eventId] }
             ?: events.firstNotNullOfOrNull { ev -> batchAddressForConversation(ev.conversationId) }
             ?: lastOwnerAddress.takeIf { events.none { it.dialogueInputId != null || it.kind == "batch_rollup" } }
+        val nativeOwnerInput = events.singleOrNull()?.takeIf { it.channelId == "app" && it.sourceMessageId in ownerIds }
+            ?.sourceMessageId?.takeIf { it.startsWith("native:") }?.removePrefix("native:")
+            ?.let(kernel.store.dialogue::findById)?.takeIf { it.deviceId == events.single().senderId }
         val input = RouterTurnInput(
             events = events,
             activeTasks = kernel.store.listWorkItems().filter { item ->
@@ -391,22 +399,22 @@ class CloudRouter(
             },
             ownerAuthorizedMessageIds = ownerIds,
             batchPrompt = kernel.formatRouterBatchPrompt(events),
+            nativeOwnerInput = nativeOwnerInput,
         )
         val native = events.all { it.sourceMessageId?.startsWith("native:")==true }
         val shouldFreezePlan = native || events.any { it.dialogueInputId != null || it.kind == "batch_rollup" }
         val planId = events.firstNotNullOfOrNull { it.dialogueInputId?.let(kernel.store.dialogue::input)?.routerPlanId }
             ?: "dialogue-plan:"+events.joinToString("|") {it.eventId}
         val decision = (if(shouldFreezePlan) kernel.store.dialogue.plan(planId) else null) ?: try {
-            (agentCoordinator?.plan(events, ownerIds) ?: brain.decide(input)).also {
+            ((if (input.containsPrivateDeviceData) null else agentCoordinator?.plan(events, ownerIds)) ?: brain.decide(input)).also {
                 if (shouldFreezePlan) kernel.store.dialogue.savePlan(planId, it, events.mapNotNull { event -> event.dialogueInputId })
             }
         } catch (e: CancellationException) { throw e }
           catch (e: Exception) {
             kernel.store.appendDiagnosticEvent(events.first().conversationId, null, "router_model_failed",
                 detail = CredentialRedactor.redact(e.stackTraceToString()), nowMs = clockMs())
-            RouterDecision(reply = app.amber.cloud.runtime.cloudFailureSummary(e))
+            RouterDecision(reply = app.amber.cloud.runtime.cloudFailureSummary(e), containsPrivateDeviceData = input.containsPrivateDeviceData, completedTextTurn = false)
         }
-        val turnErrored = decision.reply != null && kernel.store.dialogue.plan(planId) == null && shouldFreezePlan && decision.dispatch.isEmpty() && decision.steer.isEmpty() && decision.cancel.isEmpty() && decision.proposeAgent == null
 
         val replies = mutableListOf<String>()
         decision.proposeAgent?.let { profile ->
@@ -476,7 +484,7 @@ class CloudRouter(
         if (replies.isEmpty() && events.any { it.kind == "batch_rollup" }) {
             replies += events.filter { it.kind == "batch_rollup" }.joinToString("\n") { it.summaryText }
         }
-        if (address != null && !(decision.containsPrivateDeviceData && !native)) {
+        if (address != null && !decision.containsPrivateDeviceData) {
             for (reply in replies) emit(address, reply, if(native)null else events.first().conversationId)
         } else if (!native && replies.isNotEmpty() && !decision.containsPrivateDeviceData) {
             val convId = events.first().conversationId
@@ -494,11 +502,13 @@ class CloudRouter(
         }
         val outwardReplies = replies.map { OutwardTextSanitizer.sanitize(it, forbiddenToolNames) }
         if (onEventsHandledWithPrivacy != null) {
-            onEventsHandledWithPrivacy.invoke(events, outwardReplies, decision.containsPrivateDeviceData)
+            onEventsHandledWithPrivacy.invoke(events, outwardReplies, decision)
         } else {
             onEventsHandled(events, outwardReplies)
         }
-        if (!turnErrored && !decision.containsPrivateDeviceData && replies.isNotEmpty() && decision.dispatch.isEmpty() && decision.cancel.isEmpty() && events.any { it.kind == "user_message" }) {
+        if (decision.completedTextTurn && !decision.containsPrivateDeviceData && outwardReplies.any(String::isNotBlank) &&
+            decision.dispatch.isEmpty() && decision.steer.isEmpty() && decision.cancel.isEmpty() &&
+            decision.proposeAgent == null && events.any { it.kind == "user_message" }) {
             onTurnCompleted(input, outwardReplies)
         }
         events.filter { it.kind == "batch_rollup" }

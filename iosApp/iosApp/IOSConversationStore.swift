@@ -433,6 +433,7 @@ final class IOSConversationStore {
         }
         await waitForConversationWritesToDrain()
         try await storage.importConversations(serializedConversations: documents)
+        interactionStore.removeConversations(restoredIds)
         await clearIntelligentUIDrafts(for: restoredIds)
         // 被备份覆盖的会话，其消息 ID 与本机收藏不再对应；收藏不随备份恢复。
         recapGenerator.invalidate(
@@ -1094,6 +1095,7 @@ final class IOSConversationStore {
         onDeletionCommitted([id] + descendants)
         let deletedConversationKeys = ([id] + descendants).map { $0.toHexDashString() }
         recapGenerator.invalidate(conversationIDs: deletedConversationKeys)
+        interactionStore.removeConversations(Set(deletedConversationKeys))
         await clearIntelligentUIDrafts(for: Set(deletedConversationKeys))
         do {
             for deletedID in [id] + descendants {

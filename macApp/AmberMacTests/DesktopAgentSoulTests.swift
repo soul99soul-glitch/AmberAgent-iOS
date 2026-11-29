@@ -15,15 +15,19 @@ final class DesktopAgentSoulTests: XCTestCase {
         var putRequests: [AmberControl.SoulPutRequest] = []
         var simulatedError: (any Error)?
         var simulatedBadRequest: String?
+        var duringFetch: (@MainActor @Sendable () throws -> Void)?
+        var duringPut: (@MainActor @Sendable () throws -> Void)?
 
         func fetchSoul() async throws -> AmberControl.SoulState {
             fetchCalls += 1
+            try await duringFetch?()
             if let simulatedError { throw simulatedError }
             return remote
         }
 
         func putSoul(_ request: AmberControl.SoulPutRequest) async throws -> DesktopCloudSoulPutOutcome {
             putRequests.append(request)
+            try await duringPut?()
             if let simulatedError { throw simulatedError }
             if let simulatedBadRequest { return .badRequest(simulatedBadRequest) }
 
@@ -404,6 +408,75 @@ final class DesktopAgentSoulTests: XCTestCase {
         XCTAssertFalse(coordinator.hasPendingLocalPush)
     }
 
+    func testEditingOneFieldAndRestoringBackupPreserveOversizedRemoteText() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DesktopAgentSoulStore(directory: root)
+        let text = String(repeating: "月", count: DesktopAgentSoulStore.maxMarkdownChars + 1)
+        try store.applyRemote(.init(revision: 2, displayName: "Cloud", soulMarkdown: text, isDefault: false))
+        _ = try store.update(displayName: store.displayName, tagline: "Changed", soulMarkdown: store.soulMarkdown)
+        XCTAssertEqual(store.soulMarkdown, text)
+        try store.saveConflictBackup(store.makeDraft())
+        try store.applyRemote(.init(revision: 3))
+        _ = try store.restoreConflictBackup()
+        XCTAssertEqual(store.soulMarkdown, text)
+        XCTAssertEqual(store.tagline, "Changed")
+    }
+
+    func testGETInFlightKeepsConcurrentEditAndLateBadRequestKeepsNewerDraft() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "soul-race-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = DesktopAgentSoulStore(directory: root)
+        let coordinator = DesktopCloudSoulCoordinator(soulStore: store, defaults: defaults)
+        coordinator.debounceDuration = .seconds(60)
+        let sync = FakeCloudSoulSync()
+        sync.remote = .init(revision: 4, displayName: "Cloud", isDefault: false)
+        coordinator.attach(gatewayId: "cloud", sync: sync)
+        await coordinator.reconcile(remoteRevisionHint: 4)
+
+        sync.remote.revision = 5
+        sync.duringFetch = { _ = try store.update(displayName: "Draft during GET") }
+        await coordinator.reconcile(remoteRevisionHint: 5)
+        XCTAssertEqual(sync.putRequests.last?.baseRevision, 4)
+        XCTAssertEqual(store.conflictBackup?.displayName, "Draft during GET")
+        XCTAssertEqual(coordinator.syncedRevision, 5)
+
+        _ = try store.update(displayName: "Rejected")
+        sync.simulatedBadRequest = "invalid_soul_payload"
+        sync.duringPut = { _ = try store.update(displayName: "Corrected") }
+        await coordinator.reconcile(remoteRevisionHint: nil)
+        XCTAssertTrue(coordinator.hasPendingLocalPush)
+        XCTAssertEqual(store.displayName, "Corrected")
+        sync.simulatedBadRequest = nil
+        sync.duringPut = nil
+        await coordinator.reconcile(remoteRevisionHint: nil)
+        XCTAssertEqual(sync.remote.displayName, "Corrected")
+        XCTAssertFalse(coordinator.hasPendingLocalPush)
+    }
+
+    func testRevokedResponseFromReplacedClientCannotUnpairNewClientOfSameGateway() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "soul-owner-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = DesktopAgentSoulStore(directory: root)
+        let coordinator = DesktopCloudSoulCoordinator(soulStore: store, defaults: defaults)
+        let oldClient = FakeCloudSoulSync()
+        let newClient = FakeCloudSoulSync()
+        coordinator.attach(gatewayId: "cloud", sync: oldClient)
+        var revoked = false
+        coordinator.onUnauthorized = { revoked = true }
+        oldClient.simulatedError = DesktopCloudError.unauthorized
+        oldClient.duringFetch = { coordinator.attach(gatewayId: "cloud", sync: newClient) }
+        await coordinator.reconcile(remoteRevisionHint: nil)
+        XCTAssertFalse(revoked)
+        XCTAssertNil(coordinator.lastSyncError)
+    }
+
     func testSoulV11FirstAttachSeedAndForeignGatewayBackup() async throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -419,9 +492,19 @@ final class DesktopAgentSoulTests: XCTestCase {
         coordinator.debounceDuration = .seconds(60)
         coordinator.attach(gatewayId: "gw-seed", sync: fakeSync)
 
+        // A rejected seed stays local until another edit; unchanged zero hints must stay quiet.
+        fakeSync.simulatedBadRequest = "invalid_soul_payload"
+        await coordinator.reconcile(remoteRevisionHint: 0)
+        await coordinator.reconcile(remoteRevisionHint: 0)
+        await coordinator.reconcile(remoteRevisionHint: nil)
+        XCTAssertEqual(fakeSync.putRequests.count, 1)
+        XCTAssertFalse(coordinator.hasPendingLocalPush)
+        fakeSync.simulatedBadRequest = nil
+        _ = try soulStore.update(tagline: "修订签名")
+
         // Cloud is rev 0 -> seeds with baseRevision = 0
         await coordinator.reconcile(remoteRevisionHint: 0)
-        XCTAssertEqual(fakeSync.putRequests.count, 1)
+        XCTAssertEqual(fakeSync.putRequests.count, 2)
         XCTAssertEqual(fakeSync.putRequests.first?.baseRevision, 0)
         XCTAssertEqual(coordinator.syncedRevision, 1)
         XCTAssertEqual(fakeSync.remote.displayName, "本机自建人设")
@@ -431,7 +514,7 @@ final class DesktopAgentSoulTests: XCTestCase {
         coordinator.detach(clearPendingForGateway: "gw-seed")
         let freshSync = FakeCloudSoulSync()
         coordinator.attach(gatewayId: "gw-other", sync: freshSync)
-        await coordinator.reconcile(remoteRevisionHint: nil)
+        await coordinator.reconcile(remoteRevisionHint: 0)
         XCTAssertEqual(freshSync.putRequests.count, 0, "Foreign gateway persona must never leak to new rev-0 gateway")
         XCTAssertTrue(soulStore.isDefault)
         XCTAssertEqual(soulStore.conflictBackup?.displayName, "本机自建人设")

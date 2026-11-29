@@ -2298,6 +2298,62 @@ extension MacGatewayCloudDialogueTests {
         ) == nil, "Already stop-requested work item must leave stop mode immediately")
     }
 
+    @Test @MainActor func changedQuoteGetsANewRequestIdAndLegacyFallbackPreservesMeaning() async throws {
+        let first = MacGatewayMessageOriginRef(conversationId: "c", originLedgerId: "cloud-main", eventId: "1")
+        var state = ChatComposerLocalState()
+        let quoted = state.beginCloudDialogueSubmit(text: "same", targetWorkItemId: nil, reply: first)
+        let retried = state.beginCloudDialogueSubmit(text: "same", targetWorkItemId: nil, reply: first)
+        let unquoted = state.beginCloudDialogueSubmit(text: "same", targetWorkItemId: nil)
+        #expect(quoted.requestId == retried.requestId)
+        #expect(quoted.requestId != unquoted.requestId)
+
+        let client = MacGatewayClient(addrs: ["cloud.example"], port: 443, fingerprint: "fp", token: "test",
+            transport: { request, _ in
+                let data = try #require(request.httpBody)
+                let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+                #expect(json["replyTo"] != nil, "Never retry by dropping the quote on a legacy server")
+                let response = HTTPURLResponse(url: try #require(request.url), statusCode: 400, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"error":"invalid_request"}"#.utf8), response)
+            })
+        let request = MacGatewayCloudDialogueInputRequest(text: "same", conversationId: "c",
+            replyTo: .init(conversationId: "c", originLedgerId: "cloud-main", eventId: "1"))
+        await #expect(throws: MacGatewayError.self) { try await client.postDialogueMessage(request) }
+        await #expect(throws: MacGatewayError.self) { try await client.postWorkItemInput(workItemId: "work", request) }
+    }
+
+    @Test @MainActor func anExistingLegacyCursorBackfillsOnlyInteractionState() async throws {
+        let suite = "UpgradeInteractions-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MacGatewayStore(defaults: defaults)
+        let client = MacGatewayClient(addrs: ["cloud.example"], port: 443, fingerprint: "fp", token: "test",
+            transport: { request, _ in
+                let url = try #require(request.url)
+                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let history = items.contains(URLQueryItem(name: "after", value: "0"))
+                let page = history
+                    ? #"{"items":[{"seq":1,"id":"evicted","kind":"user_message"},{"seq":2,"id":"rx","kind":"message_reaction","target":{"conversationId":"c","originLedgerId":"cloud-main","eventId":"evicted"},"actor":"agent","emoji":"👍"}],"nextCursor":2}"#
+                    : #"{"items":[],"nextCursor":2}"#
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                    headerFields: ["X-Amber-Dialogue-Features": "reply-ref-v1,reaction-v1"])!
+                return (Data(page.utf8), response)
+            })
+        let connection = MacGatewayConnection(gatewayId: "gw", name: "Cloud", addrs: ["cloud.example"],
+            port: 443, fingerprint: "fp", deviceId: "dev")
+        store.configureForTesting(connection: connection, client: client)
+        store.cloudDialogueCursor = 2
+        _ = try await store.pollCloudDialogueEvents(reconcileSubmissions: false).get()
+        let target = MacGatewayMessageOriginRef(conversationId: "c", originLedgerId: "cloud-main", eventId: "evicted")
+        #expect(store.cloudDialogueReactionLedger.reactions(for: target)["agent"]?.emoji == "👍")
+        #expect(store.cloudDialogueEvents.isEmpty)
+        #expect(store.cloudDialogueAnimatedReactionKeys.isEmpty)
+        #expect(store.cloudDialogueInteractionHistoryCursor == 2)
+        store.persistCloudDialogueState(immediately: true)
+        store.loadPersistedCloudDialogueState()
+        #expect(store.cloudDialogueReactionLedger.reactions(for: target)["agent"]?.emoji == "👍")
+        #expect(store.cloudDialogueInteractionHistoryCursor == 2)
+    }
+
     @Test("M3 iOS cloud features negotiation, 3-ID quote reply, PUT /reaction 200+409 convergence, dual-ledger folding, and sidecar persistence")
     @MainActor
     func m3QuoteReactionNegotiationFoldingAndPersistence() async throws {
@@ -2364,14 +2420,16 @@ extension MacGatewayCloudDialogueTests {
                      "conversationId": "conv-m3", "originLedgerId": "cloud-main",
                      "target": {"conversationId": "conv-m3", "originLedgerId": "cloud-main", "eventId": "evt-a1"},
                      "actor": "agent", "emoji": "🎉", "updatedAtMs": 1000},
-                    {"seq": 2, "id": "r-other-ledger", "kind": "message_reaction", "role": "system", "text": "", "topicId": "t1",
+                    {"seq": 2, "id": "r-before-target", "kind": "message_reaction", "role": "system", "text": "", "topicId": "t1",
                      "conversationId": "conv-m3", "originLedgerId": "mac-local",
                      "target": {"conversationId": "conv-m3", "originLedgerId": "mac-local", "eventId": "evt-a1"},
                      "actor": "agent", "emoji": "👍", "updatedAtMs": 1000},
                     {"seq": 3, "id": "evt-a1", "kind": "assistant_reply", "role": "assistant", "text": "云端回复", "topicId": "t1",
-                     "conversationId": "conv-m3", "originLedgerId": "cloud-main"}
+                     "conversationId": "conv-m3", "originLedgerId": "cloud-main"},
+                    {"seq": 4, "id": "evt-a1", "kind": "assistant_reply", "role": "assistant", "text": "云端回复", "topicId": "t1",
+                     "conversationId": "conv-m3", "originLedgerId": "mac-local"}
                   ],
-                  "nextCursor": 3
+                  "nextCursor": 4
                 }
                 """
                 let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
@@ -2390,13 +2448,11 @@ extension MacGatewayCloudDialogueTests {
         _ = try pollResult.get()
         #expect(store.cloudDialogueFeatureSupport.replyRef == true)
         #expect(store.cloudDialogueFeatureSupport.reaction == true)
-        #expect(store.cloudDialogueVisibleEvents.map(\.id) == ["evt-a1"])
+        #expect(store.cloudDialogueVisibleEvents.map(\.id) == ["evt-a1", "evt-a1"])
         let cloudEvent = try #require(store.cloudDialogueVisibleEvents.first)
         #expect(store.cloudReactions(for: cloudEvent)["agent"]?.emoji == "🎉")
-        let macShadowEvent = MacGatewayCloudDialogueEvent(
-            seq: 3, id: "evt-a1", kind: .assistantReply, role: "assistant", text: "Mac 回复",
-            topicId: "t1", conversationId: "conv-m3", originLedgerId: "mac-local"
-        )
+        let macShadowEvent = try #require(store.cloudDialogueVisibleEvents.last)
+        #expect(macShadowEvent.timelineOrigin != cloudEvent.timelineOrigin)
         #expect(store.cloudReactions(for: macShadowEvent)["agent"]?.emoji == "👍")
         #expect(store.cloudDialogueAnimatedReactionKeys.isEmpty, "History replay must NOT animate reactions")
 
@@ -2461,7 +2517,7 @@ extension MacGatewayCloudDialogueTests {
         #expect(restored.reactions["user"]?.emoji == "👍")
 
         // Deleting m1 marks m2's quote unavailable and clears cached preview
-        sidecar2.markReplyTargetsUnavailable(deletedMessageId: "m1", in: "c1")
+        sidecar2.removeMessages(["m1"], in: "c1")
         let afterDelete = sidecar2.metadata(for: "m2", in: "c1")
         #expect(afterDelete.replyTo?.unavailable == true)
         #expect(afterDelete.replyTo?.preview == "")

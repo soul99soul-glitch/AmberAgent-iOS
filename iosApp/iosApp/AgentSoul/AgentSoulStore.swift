@@ -337,6 +337,7 @@ final class AgentSoulStore {
         static let originGatewayId = "app.amber.ios.agentSoul.originGatewayId"
         static let gatewaySyncStates = "app.amber.ios.agentSoul.gatewaySyncStates"
         static let conflictBackup = "app.amber.ios.agentSoul.conflictBackup"
+        static let rejectedSeedGateway = "app.amber.ios.agentSoul.rejectedSeedGateway"
     }
 
     /// - Parameters:
@@ -499,20 +500,17 @@ final class AgentSoulStore {
         summary: String? = nil,
         source newSource: AgentSoulSource = .conversation
     ) -> Bool {
-        let name = Self.clamp(newName, limit: Self.maximumNameLength)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let taglineValue = Self.clamp(newTagline ?? "", limit: Self.maximumTaglineLength)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let soul = Self.clamp(newSoul, limit: Self.maximumSoulLength)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let addressingValue = newUserAddressing.map {
-            Self.clamp($0, limit: Self.maximumUserAddressingLength)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        } ?? userAddressing
-        let presetValue = newAvatarPresetId.map {
-            Self.clamp($0, limit: Self.maximumAvatarPresetIdLength)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        } ?? avatarPresetId
+        // Editors submit the whole form. Only a changed field is new user input.
+        func edited(_ value: String?, current: String, limit: Int) -> String {
+            guard let value, value != current else { return current }
+            return Self.clamp(value, limit: limit).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let name = edited(newName, current: displayName, limit: Self.maximumNameLength)
+        let taglineValue = edited(newTagline ?? "", current: tagline, limit: Self.maximumTaglineLength)
+        let soul = edited(newSoul, current: soulPrompt, limit: Self.maximumSoulLength)
+        let addressingValue = edited(newUserAddressing, current: userAddressing, limit: Self.maximumUserAddressingLength)
+        let presetValue = edited(newAvatarPresetId, current: avatarPresetId, limit: Self.maximumAvatarPresetIdLength)
 
         let resolvedName = name.isEmpty ? Self.defaultDisplayName : name
         guard resolvedName != displayName
@@ -524,6 +522,7 @@ final class AgentSoulStore {
         }
 
         pushSnapshot(summary: summary)
+        let previousPreset = avatarPresetId
         displayName = resolvedName
         tagline = taglineValue
         soulPrompt = soul
@@ -531,11 +530,12 @@ final class AgentSoulStore {
         avatarPresetId = presetValue
         updatedAtMs = Self.nowMs()
         source = newSource
-        originGatewayId = syncedGatewayId
+        originGatewayId = syncedGatewayId ?? originGatewayId
         let cloudSource = (newSource == .conversation) ? "chat_self_update" : "ios_ui"
         markPendingPushIfPaired(source: cloudSource)
         persist()
         publishSystemPrompt()
+        applyAvatarPresetToUI(previous: previousPreset, next: presetValue)
         localMutationHandler?(self, cloudSource)
         return true
     }
@@ -551,7 +551,7 @@ final class AgentSoulStore {
         avatarPresetId = presetValue
         updatedAtMs = Self.nowMs()
         source = newSource
-        originGatewayId = syncedGatewayId
+        originGatewayId = syncedGatewayId ?? originGatewayId
         let cloudSource = (newSource == .conversation) ? "chat_self_update" : "ios_ui"
         markPendingPushIfPaired(source: cloudSource)
         persist()
@@ -572,7 +572,7 @@ final class AgentSoulStore {
         avatarPresetId = snapshot.avatarPresetId
         updatedAtMs = Self.nowMs()
         source = .manual
-        originGatewayId = syncedGatewayId
+        originGatewayId = syncedGatewayId ?? originGatewayId
         markPendingPushIfPaired(source: "ios_ui")
         persist()
         publishSystemPrompt()
@@ -594,7 +594,7 @@ final class AgentSoulStore {
         avatarPresetId = ""
         updatedAtMs = Self.nowMs()
         source = .manual
-        originGatewayId = syncedGatewayId
+        originGatewayId = syncedGatewayId ?? originGatewayId
         markPendingPushIfPaired(source: "ios_ui")
         persist()
         publishSystemPrompt()
@@ -645,7 +645,7 @@ final class AgentSoulStore {
         avatarPresetId = backup.avatarPresetId
         updatedAtMs = Self.nowMs()
         source = .manual
-        originGatewayId = syncedGatewayId
+        originGatewayId = syncedGatewayId ?? originGatewayId
         markPendingPushIfPaired(source: "ios_ui")
         persist()
         publishSystemPrompt()
@@ -672,6 +672,7 @@ final class AgentSoulStore {
 
     func prepareForGatewayIfNeeded(_ gatewayId: String) {
         guard !gatewayId.isEmpty, syncedGatewayId != gatewayId else { return }
+        defaults.removeObject(forKey: Keys.rejectedSeedGateway)
         if let previousGatewayId = syncedGatewayId, !previousGatewayId.isEmpty {
             gatewaySyncStates[previousGatewayId] = AgentSoulGatewaySyncState(
                 syncedRevision: lastSyncedRevision,
@@ -683,11 +684,16 @@ final class AgentSoulStore {
             }
         }
         syncedGatewayId = gatewayId
-        let restored = gatewaySyncStates[gatewayId] ?? AgentSoulGatewaySyncState()
-        lastSyncedRevision = restored.syncedRevision
-        pendingPush = restored.pendingPush
-        pendingPushSource = restored.pendingPushSource
-        persist()
+        // Only the active persona is stored. A cursor or pending bit from a previous
+        // visit cannot acknowledge or upload the content currently on screen.
+        lastSyncedRevision = 0
+        pendingPush = false
+        pendingPushSource = nil
+        if hasForeignOrigin(for: gatewayId) {
+            adoptUninitializedForeignGatewayIfNeeded(gatewayId)
+        } else {
+            recordSyncedRevision(0, gatewayId: gatewayId)
+        }
     }
 
     func hasForeignOrigin(for gatewayId: String?) -> Bool {
@@ -696,8 +702,13 @@ final class AgentSoulStore {
     }
 
     func canBootstrapToUninitializedGateway(_ gatewayId: String?) -> Bool {
-        guard !isDefault else { return false }
+        guard !isDefault, let gatewayId, defaults.string(forKey: Keys.rejectedSeedGateway) != gatewayId else { return false }
         return !hasForeignOrigin(for: gatewayId)
+    }
+
+    func recordRejectedPush(baseRevision: Int64, gatewayId: String?) {
+        if baseRevision == 0 { defaults.set(gatewayId, forKey: Keys.rejectedSeedGateway) }
+        markPendingPush(false, gatewayId: gatewayId)
     }
 
     func contentMatches(_ remote: CloudSoulSnapshotPayload) -> Bool {
@@ -769,6 +780,7 @@ final class AgentSoulStore {
             updatedAtMs = Self.nowMs()
             source = .manual
             originGatewayId = nil
+            snapshots = []
             persist()
             publishSystemPrompt()
             applyAvatarPresetToUI(previous: previousPreset, next: "")
@@ -812,19 +824,6 @@ final class AgentSoulStore {
         if let gatewayId, !gatewayId.isEmpty, syncedGatewayId != gatewayId {
             prepareForGatewayIfNeeded(gatewayId)
         }
-        if remote.revision == 0 {
-            if hasForeignOrigin(for: effectiveGatewayId), !isDefault {
-                adoptUninitializedForeignGatewayIfNeeded(effectiveGatewayId, saveBackup: true)
-                return true
-            }
-            if clearPending {
-                pendingPush = false
-                pendingPushSource = nil
-            }
-            recordSyncedRevision(0, gatewayId: effectiveGatewayId)
-            return false
-        }
-
         if saveConflictBackupOnFirstAttach, !isDefault {
             if hasForeignOrigin(for: effectiveGatewayId) {
                 conflictBackup = makeDraft(reason: "切换网关前已保留原人设")
@@ -930,6 +929,7 @@ final class AgentSoulStore {
     }
 
     private func markPendingPushIfPaired(source: String) {
+        defaults.removeObject(forKey: Keys.rejectedSeedGateway)
         guard let gw = syncedGatewayId, !gw.isEmpty else { return }
         pendingPush = true
         pendingPushSource = source
@@ -942,7 +942,7 @@ final class AgentSoulStore {
 
     private func applyAvatarPresetToUI(previous: String, next: String) {
         guard let avatarPresetApplier else { return }
-        guard !next.isEmpty || !previous.isEmpty else { return }
+        guard previous != next else { return }
         isApplyingRemoteAvatarPreset = true
         defer { isApplyingRemoteAvatarPreset = false }
         avatarPresetApplier(Self.resolvedAvatarPreset(for: next))

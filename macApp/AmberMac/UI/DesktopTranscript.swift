@@ -103,7 +103,7 @@ struct DesktopTranscript: View {
                             onToggleReaction: { emoji in workspace.toggleUserReaction(emoji: emoji, on: message.id, in: conversation.id) },
                             onTapQuote: { replyTo in
                                 if let target = conversation.messages.first(where: {
-                                    $0.originRef == replyTo.originRef || $0.id.uuidString.lowercased() == replyTo.eventId.lowercased()
+                                    $0.resolvedOrigin(in: conversation.id) == replyTo.originRef
                                 }) {
                                     withAnimation(.easeInOut(duration: 0.22)) {
                                         proxy.scrollTo(target.rowIdentity, anchor: .center)

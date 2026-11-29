@@ -395,9 +395,7 @@ extension ChatView {
                                     .foregroundStyle(AmberTheme.muted)
                             }
 
-                            if let activeReply = (isCloudMainDialogueActive
-                                ? (MacGatewayStore.shared.cloudDialoguePendingReplyTo ?? composerState.localPendingReplyTo)
-                                : composerState.localPendingReplyTo),
+                            if let activeReply = composerQuotePreview,
                                !collapsesComposerForDuetPanel {
                                 HStack(spacing: 8) {
                                     RoundedRectangle(cornerRadius: 1.5, style: .continuous)
@@ -417,6 +415,7 @@ extension ChatView {
                                         if isCloudMainDialogueActive {
                                             MacGatewayStore.shared.cancelCloudReply()
                                         }
+                                        composerState.scopedCloudReply = nil
                                         composerState.localPendingReplyTo = nil
                                         composerState.cloudDialogueErrorMessage = nil
                                     } label: {
@@ -819,23 +818,56 @@ extension ChatView {
         return viewModel.composerSendBlockReason(for: text) == nil
     }
 
+    private var composerQuotePreview: MacGatewayCloudDialogueReplyTo? {
+        if let draft = composerState.scopedCloudReply {
+            var preview = draft.reply
+            if activeUnifiedDelegationRole != .cloud || draft.scope != MacGatewayDialogueReadScope(store: .shared, conversationId: currentConversationIdString) {
+                preview.preview = ""
+                preview.unavailable = true
+            }
+            return preview
+        }
+        return isCloudMainDialogueActive
+            ? (MacGatewayStore.shared.cloudDialoguePendingReplyTo ?? composerState.localPendingReplyTo)
+            : composerState.localPendingReplyTo
+    }
+
     private func sendComposerMessage() {
         let committedText = composerInputController.committedText() ?? viewModel.inputText
         if committedText != viewModel.inputText {
             viewModel.inputText = committedText
         }
         guard sendEnabled(for: committedText) else { return }
+        if let draft = composerState.scopedCloudReply {
+            guard !isCloudMainDialogueActive, activeUnifiedDelegationRole == .cloud, composerState.unifiedMacFollowupWorkItemId == nil,
+                  draft.scope == MacGatewayDialogueReadScope(store: .shared, conversationId: currentConversationIdString) else {
+                composerState.cloudDialogueErrorMessage = macGatewayL("请在原会话使用原云端配对发送，或取消引用")
+                return
+            }
+            sendCloudDialogueFromComposer(text: committedText, scopedDraft: draft)
+            return
+        }
         if isCloudMainDialogueActive {
             sendCloudDialogueFromComposer(text: committedText)
             return
         }
         if isUnifiedMacDelegationTargeted {
+            if composerState.localPendingReplyTo != nil {
+                composerState.cloudDialogueErrorMessage = macGatewayL("这条引用来自未同步的本地消息，请先取消引用再发送")
+                return
+            }
             delegateToMacFromUnifiedTimeline(text: committedText)
             return
         }
         composerState.sharePrefillNotice = nil
         composerState.cloudDialogueErrorMessage = nil
         let pendingLocalReply = composerState.localPendingReplyTo
+        if let pendingLocalReply, pendingLocalReply.conversationId != currentConversationIdString ||
+            !viewModel.messages.contains(where: { ChatMessageProjector.messageId(for: $0) == pendingLocalReply.eventId }) {
+            composerState.localPendingReplyTo = nil
+            composerState.cloudDialogueErrorMessage = macGatewayL("原消息已不可用，草稿已保留")
+            return
+        }
         viewportState.followPaused = false
         if viewModel.sendMessage(startsGenerationAfterInsertion: true) {
             if let pendingLocalReply,
@@ -909,7 +941,7 @@ extension ChatView {
         composerState.isInputFocused = true
     }
 
-    private func sendCloudDialogueFromComposer(text: String) {
+    private func sendCloudDialogueFromComposer(text: String, scopedDraft: ScopedCloudReplyDraft? = nil) {
         let store = MacGatewayStore.shared
         // §5.1: local-only unmirrored quote must NOT silently upload raw text to cloud;
         // keep draft and ask the user to explicitly cancel the quote first.
@@ -917,29 +949,51 @@ extension ChatView {
             composerState.cloudDialogueErrorMessage = macGatewayL("这条引用来自未同步的本地消息，请先点击取消引用再发送到云端")
             return
         }
-        let pendingReply = store.cloudDialoguePendingReplyTo
+        let pendingReply = scopedDraft?.reply ?? store.cloudDialoguePendingReplyTo
         if let pendingReply, pendingReply.originRef.isLocalLedger {
             composerState.cloudDialogueErrorMessage = macGatewayL("这条引用来自未同步的本地消息，请先点击取消引用再发送到云端")
+            return
+        }
+        if scopedDraft == nil, let pendingReply, pendingReply.conversationId != store.cloudMainConversationScope {
+            composerState.cloudDialogueErrorMessage = macGatewayL("请回到原会话引用这条消息")
             return
         }
         if pendingReply != nil, !store.cloudDialogueFeatureSupport.replyRef {
             composerState.cloudDialogueErrorMessage = macGatewayL("当前云端版本不支持引用回复，请先取消引用后再发送")
             return
         }
-        let resolvedTarget = effectiveCloudDialogueTarget
+        let resolvedTarget = scopedDraft == nil ? effectiveCloudDialogueTarget : nil
         let targetWorkItemId = resolvedTarget?.workItemId
         let wasAutoSelected = resolvedTarget?.isAutoSelected == true
         let submission = composerState.beginCloudDialogueSubmit(
             text: text,
-            targetWorkItemId: targetWorkItemId
+            targetWorkItemId: targetWorkItemId,
+            reply: pendingReply?.originRef
         )
-        ChatUserSendEntranceGate.arm("cloud-user:\(submission.requestId)")
+        ChatUserSendEntranceGate.arm("\(scopedDraft == nil ? "cloud" : "unified")-user:\(submission.requestId)")
         dismissKeyboard()
-        viewModel.suggestionDraftChanged(text)
+        if scopedDraft == nil { viewModel.suggestionDraftChanged(text) }
 
+        let submittedClient = store.client
         Task { @MainActor in
+            guard let submittedClient, store.client === submittedClient else {
+                composerState.isSubmittingCloudDialogue = false
+                composerState.cloudDialogueErrorMessage = macGatewayL("云端配对已改变，草稿已保留")
+                return
+            }
             let result: Result<MacGatewayCloudDialogueReceipt, Error>
-            if let targetWorkItemId {
+            if let scopedDraft {
+                guard composerState.scopedCloudReply == scopedDraft else {
+                    composerState.isSubmittingCloudDialogue = false
+                    return
+                }
+                result = await scopedDraft.send(text: text, requestId: submission.requestId, store: store,
+                    conversationId: currentConversationIdString, target: activeUnifiedDelegationRole)
+                guard scopedDraft.scope == MacGatewayDialogueReadScope(store: store, conversationId: currentConversationIdString) else {
+                    composerState.isSubmittingCloudDialogue = false
+                    return
+                }
+            } else if let targetWorkItemId {
                 result = await store.sendCloudWorkItemInput(
                     workItemId: targetWorkItemId,
                     text: text,
@@ -950,12 +1004,13 @@ extension ChatView {
                 result = await store.sendCloudDialogueMessage(
                     text: text,
                     requestId: submission.requestId,
+                    conversationId: store.cloudMainConversationScope,
                     replyTo: pendingReply
                 )
             }
             var currentDraft = composerInputController.currentText() ?? viewModel.inputText
             let currentEffectiveTargetId = effectiveCloudDialogueTargetWorkItemId
-            var selectedWorkItemId = store.selectedCloudDialogueWorkItemId ?? currentEffectiveTargetId
+            var selectedWorkItemId = scopedDraft == nil ? (store.selectedCloudDialogueWorkItemId ?? currentEffectiveTargetId) : nil
             let isSubmittedTargetStillActive = targetWorkItemId.map {
                 store.cloudDialogueWorkItemAcceptsInput($0)
             } ?? false
@@ -964,6 +1019,7 @@ extension ChatView {
                 submittedText: text,
                 submittedTargetWorkItemId: targetWorkItemId,
                 submittedFingerprint: submission.fingerprint,
+                currentReply: scopedDraft == nil ? store.cloudDialoguePendingReplyTo?.originRef : composerState.scopedCloudReply?.reply.originRef,
                 isSubmittedTargetStillActive: isSubmittedTargetStillActive,
                 currentInputText: &currentDraft,
                 selectedWorkItemId: &selectedWorkItemId,
@@ -971,6 +1027,12 @@ extension ChatView {
             )
             if viewModel.inputText != currentDraft {
                 viewModel.inputText = currentDraft
+            }
+            if let scopedDraft {
+                if case let .success(receipt) = result, receipt.state != .cancelled, composerState.scopedCloudReply == scopedDraft {
+                    composerState.scopedCloudReply = nil
+                }
+                return
             }
             if selectedWorkItemId == nil {
                 if store.selectedCloudDialogueWorkItemId != nil {
@@ -981,7 +1043,7 @@ extension ChatView {
             }
             if case .success(let receipt) = result {
                 if receipt.state != .cancelled {
-                    store.cancelCloudReply()
+                    if store.cloudDialoguePendingReplyTo == pendingReply { store.cancelCloudReply() }
                     composerState.cloudDialogueTaskNotice = nil
                     viewModel.suggestionMessageSubmitted(text)
                 }

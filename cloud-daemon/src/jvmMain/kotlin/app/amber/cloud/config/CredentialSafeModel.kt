@@ -18,6 +18,7 @@ internal fun credentialSafeModel(delegate: CloudModelClient, credentials: Collec
     }
     fun message(value: UIMessage) = value.copy(parts = value.parts.map(::part))
     return object : CloudModelClient {
+        override val mailDestination get() = delegate.mailDestination
         override val supportsBoundedOutput: Boolean
             get() = delegate.supportsBoundedOutput
 

@@ -138,8 +138,8 @@ internal fun Application.configureAgentCentricRoutes(state: CloudGatewayState, a
         }
         get("/v2/device-context/snapshot") {
             val device = call.authenticate() ?: return@get
-            if (device.platform != "ios") {
-                return@get call.error(403, "仅限已配对 iOS 设备访问")
+            if (device.platform !in DeviceContextSnapshotStore.SNAPSHOT_PLATFORMS) {
+                return@get call.error(403, "仅限已配对 iOS 或 macOS 设备访问")
             }
             when (val res = state.deviceContextStore.read(device.id)) {
                 is DeviceContextSnapshotStore.ReadResult.Missing -> {
@@ -175,8 +175,8 @@ internal fun Application.configureAgentCentricRoutes(state: CloudGatewayState, a
         }
         delete("/v2/device-context/snapshot") {
             val device = call.authenticate() ?: return@delete
-            if (device.platform != "ios") {
-                return@delete call.error(403, "仅限已配对 iOS 设备删除")
+            if (device.platform !in DeviceContextSnapshotStore.SNAPSHOT_PLATFORMS) {
+                return@delete call.error(403, "仅限已配对 iOS 或 macOS 设备删除")
             }
             val deleted = state.deviceContextStore.delete(device.id)
             state.recordAudit("device-context-delete", mapOf("device" to device.id, "deleted" to deleted.toString()))

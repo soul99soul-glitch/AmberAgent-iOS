@@ -6,10 +6,10 @@ import XCTest
 private actor FakeDesktopMemorySync: DesktopCloudMemorySync {
     var batchRequests: [MemoryBatchRequest] = []
     var fetchSinceArgs: [Int64] = []
-    var nextBatchHandler: (@Sendable (MemoryBatchRequest) throws -> MemoryBatchResponse)?
+    var nextBatchHandler: (@Sendable (MemoryBatchRequest) async throws -> MemoryBatchResponse)?
     var nextFetchHandler: (@Sendable (Int64, Int) throws -> MemoryChangesResponse)?
 
-    func setBatchHandler(_ handler: @escaping @Sendable (MemoryBatchRequest) throws -> MemoryBatchResponse) {
+    func setBatchHandler(_ handler: @escaping @Sendable (MemoryBatchRequest) async throws -> MemoryBatchResponse) {
         nextBatchHandler = handler
     }
 
@@ -20,7 +20,7 @@ private actor FakeDesktopMemorySync: DesktopCloudMemorySync {
     func pushMemoryBatch(_ request: MemoryBatchRequest) async throws -> MemoryBatchResponse {
         batchRequests.append(request)
         if let handler = nextBatchHandler {
-            return try handler(request)
+            return try await handler(request)
         }
         return MemoryBatchResponse(results: [], memoryRev: 0)
     }
@@ -55,13 +55,14 @@ final class DesktopMemorySyncTests: XCTestCase {
         let legacyJSON = """
         [
           {"id":1001,"content":"喜欢手冲咖啡","scope":"long_term","kind":"user","assistantId":"__long_term__","createdAt":100,"updatedAt":200},
-          {"id":1002,"content":"今天要买牛奶","scope":"short_term","kind":"project","assistantId":"__short_term__","createdAt":100,"updatedAt":200}
+          {"id":1002,"content":"今天要买牛奶","scope":"short_term","kind":"project","assistantId":"__short_term__","createdAt":100,"updatedAt":200},
+          {"id":1003,"content":"隔离助手的笔记","scope":"long_term","kind":"note","assistantId":"agent-private","createdAt":100,"updatedAt":200}
         ]
         """
         try Data(legacyJSON.utf8).write(to: url)
 
         let store = DesktopKnowledgeStore(directory: dir)
-        XCTAssertEqual(store.memories.count, 2)
+        XCTAssertEqual(store.memories.count, 3)
         XCTAssertEqual(store.memories.first(where: { $0.id == 1001 })?.uid, "")
 
         let defaults = isolatedDefaults()
@@ -85,7 +86,8 @@ final class DesktopMemorySyncTests: XCTestCase {
                         createdAtMs: 500,
                         updatedAtMs: 600,
                         originDeviceId: "cloud"
-                    )
+                    ),
+                    SyncMemoryRecord(uid: "private-legacy", rev: 6, scope: "core", kind: "note", content: "我的密码已修改")
                 ],
                 nextRev: 6,
                 hasMore: false
@@ -118,6 +120,7 @@ final class DesktopMemorySyncTests: XCTestCase {
 
         // Remote record applied via fromSync: NOT dirty, and NO local mutation callback triggered (I2)!
         let remote = try XCTUnwrap(store.memories.first(where: { $0.uid == "cloud-uid-99" }))
+        XCTAssertFalse(store.memories.contains { $0.uid == "private-legacy" })
         XCTAssertEqual(remote.content, "云端新增偏好")
         XCTAssertEqual(remote.syncedRev, 6)
         XCTAssertFalse(remote.dirty)
@@ -261,6 +264,140 @@ final class DesktopMemorySyncTests: XCTestCase {
 
         await coordinator.syncMemory(trigger: .manualRefresh, remoteRevHint: nil, nowMs: 30_000)
         let afterResetBatches = await fake.batchRequests
-        XCTAssertTrue(afterResetBatches.last?.ops.contains(where: { $0.uid == orphan.uid && $0.baseRev == 0 }) == true)
+        XCTAssertTrue(afterResetBatches.last?.ops.contains(where: { $0.uid == orphan.uid && $0.baseRev == 2 }) == true)
     }
+    func testPrivacyEditsWhileUploadingWithdrawOldUidAndRecheckNextBatch() async throws {
+        let directory = temporary()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DesktopKnowledgeStore(directory: directory)
+        let rows = try (0...50).map { try store.saveMemory(DesktopMemoryRecord(content: "偏好条目 \($0)")) }
+        let first = rows[0], deferred = rows[50]
+        let coordinator = DesktopCloudMemoryCoordinator(knowledgeStore: store, defaults: isolatedDefaults())
+        let fake = FakeDesktopMemorySync()
+        coordinator.attach(gatewayId: "test", deviceId: "mac", sync: fake)
+        await fake.setBatchHandler { request in
+            if request.ops.first?.uid == first.uid && request.ops.first?.op == "upsert" {
+                try await MainActor.run {
+                    var privateFirst = first
+                    privateFirst.content = "我的密码已经修改"
+                    _ = try store.saveMemory(privateFirst)
+                    var privateDeferred = deferred
+                    privateDeferred.localOnly = true
+                    _ = try store.saveMemory(privateDeferred)
+                }
+            }
+            return MemoryBatchResponse(results: request.ops.map {
+                MemoryBatchOpResult(opId: $0.opId, uid: $0.uid, status: "applied", rev: 5)
+            }, memoryRev: 5)
+        }
+        await fake.setFetchHandler { _, _ in
+            MemoryChangesResponse(items: [SyncMemoryRecord(uid: first.uid, rev: 5, scope: "long_term", kind: "note", content: first.content)], nextRev: 5, hasMore: false)
+        }
+        await coordinator.syncMemory(trigger: .manualRefresh, remoteRevHint: nil)
+        try store.reload()
+        await coordinator.syncMemory(trigger: .manualRefresh, remoteRevHint: nil)
+        let ops = await fake.batchRequests.flatMap(\.ops)
+        XCTAssertFalse(ops.contains { $0.uid == deferred.uid || $0.record?.content.contains("密码") == true })
+        XCTAssertTrue(ops.contains { $0.op == "delete" && $0.uid == first.uid && $0.record == nil })
+        XCTAssertEqual(store.memories.first { $0.id == first.id }?.content, "我的密码已经修改")
+        XCTAssertFalse(store.memories.contains { $0.uid == first.uid })
+        XCTAssertNil(store.loadError)
+    }
+
+    func testLostReplyAndConcurrentPullKeepWithdrawalAndNewerEdit() async throws {
+        let directory = temporary()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DesktopKnowledgeStore(directory: directory)
+        let sent = try store.saveMemory(DesktopMemoryRecord(content: "原来的偏好"))
+        let fake = FakeDesktopMemorySync()
+        await fake.setBatchHandler { _ in throw DesktopCloudError.unreachable }
+        let coordinator = DesktopCloudMemoryCoordinator(knowledgeStore: store, defaults: isolatedDefaults())
+        coordinator.attach(gatewayId: "test", deviceId: "mac", sync: fake)
+        await coordinator.syncMemory(trigger: .manualRefresh, remoteRevHint: nil)
+        try store.reload()
+        var edit = sent
+        edit.content = "后来编辑的偏好"
+        let newer = try store.saveMemory(edit)
+        let remote = SyncMemoryRecord(uid: sent.uid, rev: 3, scope: "long_term", kind: "note", content: sent.content)
+        for status in ["conflict", "duplicate", "rejected", "applied"] {
+            let ack = MemoryBatchOpResult(opId: "sent", uid: sent.uid, status: status, rev: 3, canonicalUid: "other", current: remote)
+            try store.applySyncBatchResults([ack], sentByOpId: ["sent": sent])
+            try store.applyRemoteSyncChanges([remote])
+            XCTAssertEqual(store.memories.first?.content, newer.content)
+            XCTAssertTrue(store.memories.first?.dirty == true)
+        }
+        let unconfirmed = try store.saveMemory(DesktopMemoryRecord(content: "曾经发出的新增"))
+        await coordinator.syncMemory(trigger: .manualRefresh, remoteRevHint: nil)
+        try store.reload()
+        try store.deleteMemory(id: unconfirmed.id)
+        XCTAssertTrue(store.dirtyRecordsForSync().contains { $0.uid == unconfirmed.uid && $0.syncedRev == 0 && $0.deleted })
+    }
+
+    func testResetPageFailureKeepsExpiredCursorUntilReconciliation() async throws {
+        let directory = temporary()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DesktopKnowledgeStore(directory: directory)
+        try store.applyRemoteSyncChanges([SyncMemoryRecord(uid: "orphan", rev: 2, scope: "core", kind: "user", content: "之前同步的记录")])
+        let defaults = isolatedDefaults()
+        defaults.set(5, forKey: "desktop.cloudSelf.memoryCursor.test")
+        let fake = FakeDesktopMemorySync()
+        await fake.setFetchHandler { since, _ in
+            switch since {
+            case 5: return MemoryChangesResponse(items: [], nextRev: 12, hasMore: false, resetRequired: true)
+            case 0: return MemoryChangesResponse(items: [SyncMemoryRecord(uid: "known", rev: 8, scope: "core", kind: "note", content: "已知记录")], nextRev: 8, hasMore: true)
+            default: throw DesktopCloudError.unreachable
+            }
+        }
+        let coordinator = DesktopCloudMemoryCoordinator(knowledgeStore: store, defaults: defaults)
+        coordinator.attach(gatewayId: "test", deviceId: "mac", sync: fake)
+        await coordinator.syncMemory(trigger: .manualRefresh, remoteRevHint: nil)
+        XCTAssertEqual(coordinator.memoryCursor, 5)
+        await fake.setFetchHandler { since, _ in
+            if since == 5 { return MemoryChangesResponse(items: [], nextRev: 12, hasMore: false, resetRequired: true) }
+            return MemoryChangesResponse(items: [SyncMemoryRecord(uid: "known", rev: 8, scope: "core", kind: "note", content: "已知记录")], nextRev: 12, hasMore: false)
+        }
+        await coordinator.syncMemory(trigger: .manualRefresh, remoteRevHint: nil)
+        let sent = await fake.batchRequests.flatMap(\.ops)
+        XCTAssertEqual(sent.map(\.uid), ["orphan"])
+        XCTAssertEqual(sent.first?.baseRev, 2)
+        XCTAssertEqual(coordinator.memoryCursor, 12)
+    }
+
+    func testOldUnauthorizedReplyCannotRevokeSameGatewayAfterReattach() async throws {
+        let directory = temporary()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DesktopKnowledgeStore(directory: directory)
+        _ = try store.saveMemory(DesktopMemoryRecord(content: "正在同步"))
+        let fake = FakeDesktopMemorySync(), replacement = FakeDesktopMemorySync()
+        let coordinator = DesktopCloudMemoryCoordinator(knowledgeStore: store, defaults: isolatedDefaults())
+        coordinator.attach(gatewayId: "test", deviceId: "mac", sync: fake)
+        var revoked = false
+        coordinator.onUnauthorized = { revoked = true }
+        await fake.setBatchHandler { _ in
+            await coordinator.attach(gatewayId: "test", deviceId: "mac-again", sync: replacement)
+            throw DesktopCloudError.unauthorized
+        }
+        await coordinator.syncMemory(trigger: .manualRefresh, remoteRevHint: nil)
+        XCTAssertFalse(revoked)
+    }
+
+    func testDisablingSyncDuringFirstBatchStopsRemainingRequests() async throws {
+        let directory = temporary()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DesktopKnowledgeStore(directory: directory)
+        for n in 0...50 { _ = try store.saveMemory(DesktopMemoryRecord(content: "记忆条目 \(n)")) }
+        let fake = FakeDesktopMemorySync()
+        let coordinator = DesktopCloudMemoryCoordinator(knowledgeStore: store, defaults: isolatedDefaults())
+        coordinator.attach(gatewayId: "test", deviceId: "mac", sync: fake)
+        await fake.setBatchHandler { _ in
+            await coordinator.setMemorySyncEnabled(false)
+            return MemoryBatchResponse(results: [], memoryRev: 0)
+        }
+        await coordinator.syncMemory(trigger: .manualRefresh, remoteRevHint: nil)
+        let sent = await fake.batchRequests
+        let fetches = await fake.fetchSinceArgs
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertTrue(fetches.isEmpty)
+    }
+
 }

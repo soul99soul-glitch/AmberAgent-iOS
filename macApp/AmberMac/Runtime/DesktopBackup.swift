@@ -276,10 +276,10 @@ struct DesktopBackupRestoreResult: Sendable {
         var knowledgeOwner: UUID?
         do {
             try Task.checkCancellation()
-            importedMemories = try knowledge.mergeRestoredMemories(payload.memories, conversationIDs: mapping)
-            let memoryMapping = Dictionary(uniqueKeysWithValues: zip(payload.memories.map(\.id), importedMemories))
+            let restoredMemories = try knowledge.mergeRestoredMemories(payload.memories, conversationIDs: mapping)
+            importedMemories = restoredMemories.created
             for (entry, proposed) in prepared {
-                let conversation = try await storage.remapMemoryCitations(proposed, mapping: memoryMapping)
+                let conversation = try await storage.remapMemoryCitations(proposed, mapping: restoredMemories.mapping)
                 try Task.checkCancellation()
                 attemptedIDs.append(conversation.id)
                 saved.append(try await storage.save(conversation))

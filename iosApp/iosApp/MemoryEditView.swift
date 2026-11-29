@@ -492,12 +492,9 @@ struct MemoryEditView: View {
                 IOSMemoryWriteAuditStore.shared.record(action: "edit", status: "failed", reason: "memory not found", memoryId: Int(existingRecord.id))
                 return
             }
-            guard persistence.persist(previousRecords: previousRecords) else {
+            guard persistence.persist(previousRecords: previousRecords, localOnlyChange: (saved.id, localOnly)) else {
                 saveError = persistence.lastErrorMessage ?? "保存失败：无法写入记忆。"
                 return
-            }
-            if persistence.isLocalOnly(id: saved.id) != localOnly {
-                _ = persistence.setLocalOnly(localOnly, for: saved.id)
             }
             IOSMemoryWriteAuditStore.shared.record(
                 action: "edit",
@@ -522,12 +519,9 @@ struct MemoryEditView: View {
                 pinned: pinned,
                 archived: false
             )
-            guard persistence.persist(previousRecords: previousRecords) else {
+            guard persistence.persist(previousRecords: previousRecords, localOnlyChange: (record.id, localOnly)) else {
                 saveError = persistence.lastErrorMessage ?? "保存失败：无法写入记忆。"
                 return
-            }
-            if localOnly {
-                _ = persistence.setLocalOnly(true, for: record.id)
             }
             IOSMemoryWriteAuditStore.shared.record(
                 action: "create",

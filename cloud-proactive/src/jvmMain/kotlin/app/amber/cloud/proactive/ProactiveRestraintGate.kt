@@ -256,9 +256,9 @@ class ProactiveRestraintGate(
         private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
         private val persistenceJson = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
 
-        private fun parseStrictPulseTime(raw: String): LocalTime {
+        private fun parseConfigTime(raw: String): LocalTime {
             val trimmed = raw.trim()
-            require(HH_MM_REGEX.matches(trimmed)) { "pulseTime 必须为 HH:mm 格式" }
+            require(HH_MM_REGEX.matches(trimmed)) { "时间必须为 HH:mm 格式" }
             return LocalTime.parse(trimmed, TIME_FMT)
         }
     }
@@ -325,8 +325,8 @@ class ProactiveRestraintGate(
         heartbeatMaxDeliveriesPerDay: Int? = null,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): RestraintStatusSnapshot {
-        val nextStart = quietHoursStart?.trim()?.let { LocalTime.parse(it) } ?: quietHours.start
-        val nextEnd = quietHoursEnd?.trim()?.let { LocalTime.parse(it) } ?: quietHours.end
+        val nextStart = quietHoursStart?.let(::parseConfigTime) ?: quietHours.start
+        val nextEnd = quietHoursEnd?.let(::parseConfigTime) ?: quietHours.end
         val nextQuiet = quietHours.copy(enabled = quietHoursEnabled ?: quietHours.enabled, start = nextStart, end = nextEnd)
         val nextBudget = if (dailyMaxPushes != null) {
             require(dailyMaxPushes in 1..100) { "dailyMaxPushes 必须在 1..100 之间" }
@@ -334,7 +334,7 @@ class ProactiveRestraintGate(
         } else budgetConfig
         val nextPulseEnabled = pulseEnabled ?: this.pulseEnabled
         val nextPulseTime = if (pulseTime != null) {
-            parseStrictPulseTime(pulseTime)
+            parseConfigTime(pulseTime)
         } else {
             this.pulseTime
         }
@@ -398,8 +398,9 @@ class ProactiveRestraintGate(
             heartbeatDay?.isAfter(today) == true -> heartbeatDeliveriesToday
             else -> 0
         }
+        val effectiveDay = maxOf(heartbeatDay ?: today, today)
         val effectiveReserved = activeTokenReservations.values
-            .filter { it.day == heartbeatDay || it.day == today }
+            .filter { it.day == effectiveDay }
             .sumOf { it.reservedTokens }
         val nextEligibleAtMs = computeNextEligibleHeartbeatAtMsLocked(nowEpochMs)
         val activeMutedTopics = mutedUntilByTopic.entries
@@ -505,13 +506,14 @@ class ProactiveRestraintGate(
     /**
      * 出站前原子占用一次当日补挖额度（调用真正发出即记一次，包括超时；离线/关机/撤权在调用前拦截不扣额）。
      */
+    fun tryConsumeHeartbeatDig(nowEpochMs: Long): Boolean = tryReserveHeartbeatDig(nowEpochMs) != null
+
     @Synchronized
-    fun tryConsumeHeartbeatDig(nowEpochMs: Long): Boolean {
-        if (!heartbeatConfig.isEnabled) return false
-        if (quietHours.isInQuietHours(nowEpochMs)) return false
+    fun tryReserveHeartbeatDig(nowEpochMs: Long): LocalDate? {
+        if (!heartbeatConfig.isEnabled || quietHours.isInQuietHours(nowEpochMs)) return null
         rolloverHeartbeatDayLocked(nowEpochMs)
         if (heartbeatConfig.maxDigsPerDay <= 0 || heartbeatDigsToday >= heartbeatConfig.maxDigsPerDay) {
-            return false
+            return null
         }
         heartbeatDigsToday += 1
         val prev = heartbeatLastCheckAtMs
@@ -519,7 +521,16 @@ class ProactiveRestraintGate(
             heartbeatLastCheckAtMs = nowEpochMs
         }
         persistToDisk()
-        return true
+        return heartbeatDay
+    }
+
+    /** The mailbox rejected this reservation before assigning a call ID. */
+    @Synchronized
+    fun refundUndispatchedHeartbeatDig(reservedDay: LocalDate) {
+        if (heartbeatDay == reservedDay && heartbeatDigsToday > 0) {
+            heartbeatDigsToday--
+            persistToDisk()
+        }
     }
 
     /**
@@ -530,9 +541,9 @@ class ProactiveRestraintGate(
     @Synchronized
     fun reserveHeartbeatTokens(estimatedUpperBoundTokens: Int, nowEpochMs: Long): HeartbeatTokenReservation? {
         if (estimatedUpperBoundTokens <= 0) return null
-        if (heartbeatConfig.maxTokensPerDay <= 0) return null
+        if (!heartbeatConfig.isEnabled || quietHours.isInQuietHours(nowEpochMs)) return null
         rolloverHeartbeatDayLocked(nowEpochMs)
-        if (heartbeatTokensToday + estimatedUpperBoundTokens > heartbeatConfig.maxTokensPerDay) {
+        if (estimatedUpperBoundTokens > heartbeatConfig.maxTokensPerDay - heartbeatTokensToday) {
             return null
         }
         val day = heartbeatDay ?: Instant.ofEpochMilli(nowEpochMs).atZone(budgetConfig.zoneId).toLocalDate()
@@ -616,6 +627,12 @@ class ProactiveRestraintGate(
         }
         // Idempotent replay after crash between gate persist and SQLite append: never double-charge.
         if (cleanSignalId in consumedHeartbeatSignalIds) {
+            if (quietHours.isInQuietHours(nowEpochMs)) {
+                return RestraintVerdict.SuppressedQuietHours("当前处于静默时段", bufferedForMorningBriefing = false)
+            }
+            if (nowEpochMs < (mutedUntilByTopic[topicKey] ?: 0L)) {
+                return RestraintVerdict.DeferredByBudget("话题已静音", bufferedForMorningBriefing = false)
+            }
             val tier = when {
                 isPrivateSource -> 2
                 score >= 20 -> 3
@@ -636,7 +653,7 @@ class ProactiveRestraintGate(
             )
         }
 
-        val verdict = evaluateAndConsume(
+        val verdict = evaluateAndConsumeLocked(
             topicKey = topicKey,
             summary = if (isPrivateSource) "" else summary,
             score = score,
@@ -646,9 +663,9 @@ class ProactiveRestraintGate(
             urgency = ProactiveUrgency.NORMAL,
             userRequested = false,
             signalId = cleanSignalId,
-            allowMorningBuffer = !isPrivateSource,
-        )
-        if (verdict is RestraintVerdict.AllowedToPush) {
+            allowMorningBuffer = false,
+        ) {
+            // Record both budgets and the idempotency key in the same atomic gate write.
             heartbeatDeliveriesToday += 1
             consumedHeartbeatSignalIds.add(cleanSignalId)
             while (consumedHeartbeatSignalIds.size > MAX_CONSUMED_HEARTBEAT_SIGNALS) {
@@ -657,7 +674,8 @@ class ProactiveRestraintGate(
                 iter.next()
                 iter.remove()
             }
-            persistToDisk()
+        }
+        if (verdict is RestraintVerdict.AllowedToPush) {
             val finalTier = if (isPrivateSource && verdict.tier > 2) 2 else verdict.tier
             val finalSilent = isPrivateSource || verdict.silentDelivery
             val remainingCombined = minOf(
@@ -787,6 +805,23 @@ class ProactiveRestraintGate(
         userRequested: Boolean = false,
         signalId: String? = null,
         allowMorningBuffer: Boolean = true,
+    ): RestraintVerdict = evaluateAndConsumeLocked(
+        topicKey, summary, score, noteworthy, nowEpochMs, isScheduledBriefing,
+        urgency, userRequested, signalId, allowMorningBuffer,
+    )
+
+    private fun evaluateAndConsumeLocked(
+        topicKey: String,
+        summary: String,
+        score: Int,
+        noteworthy: Boolean,
+        nowEpochMs: Long,
+        isScheduledBriefing: Boolean,
+        urgency: ProactiveUrgency,
+        userRequested: Boolean,
+        signalId: String?,
+        allowMorningBuffer: Boolean,
+        onNormalPush: () -> Unit = {},
     ): RestraintVerdict {
         val cleanSignalId = signalId?.trim()?.takeIf { it.isNotEmpty() }
         val exemptFromImplicitIgnore = isScheduledBriefing || (urgency == ProactiveUrgency.URGENT && userRequested)
@@ -1004,6 +1039,7 @@ class ProactiveRestraintGate(
         pushesToday++
         lastGlobalPushEpochMs = nowEpochMs
         lastPushByTopic[topicKey] = nowEpochMs
+        onNormalPush()
         persistToDisk()
 
         val tier = when {
@@ -1048,7 +1084,7 @@ class ProactiveRestraintGate(
         val loadedZone = runCatching { ZoneId.of(state.zoneId) }.getOrDefault(quietHours.zoneId)
         val loadedStart = runCatching { LocalTime.parse(state.quietHoursStart) }.getOrDefault(quietHours.start)
         val loadedEnd = runCatching { LocalTime.parse(state.quietHoursEnd) }.getOrDefault(quietHours.end)
-        val loadedPulseTime = runCatching { parseStrictPulseTime(state.pulseTime) }.getOrDefault(LocalTime.of(8, 30))
+        val loadedPulseTime = runCatching { parseConfigTime(state.pulseTime) }.getOrDefault(LocalTime.of(8, 30))
         quietHours = QuietHoursConfig(
             enabled = state.quietHoursEnabled,
             start = loadedStart,

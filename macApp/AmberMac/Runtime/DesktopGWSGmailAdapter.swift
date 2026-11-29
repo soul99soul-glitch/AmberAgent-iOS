@@ -123,7 +123,7 @@ struct DesktopFoundationProcessExecutor: DesktopDirectProcessExecuting {
                 startBoundedDrain(stderrPipe.fileHandleForReading, limit: invocation.maxStderrBytes, isStdout: false)
 
                 let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
-                timer.schedule(deadline: .now() + max(0.2, invocation.timeoutSeconds))
+                timer.schedule(deadline: .now() + invocation.timeoutSeconds)
                 timer.setEventHandler {
                     lock.lock()
                     let alreadyDone = finished
@@ -167,6 +167,7 @@ enum DesktopGWSAdapterError: Error, Equatable, Sendable {
     case invalidExecutable(String)
     case binaryMissing(String)
     case launchFailed(String)
+    case unsupportedVersion
     case timeout
     case deviceLocked
     case reauthRequired(reason: String)
@@ -183,6 +184,7 @@ enum DesktopGWSAdapterError: Error, Equatable, Sendable {
     var failureCategory: String {
         switch self {
         case .invalidExecutable, .binaryMissing, .launchFailed: "gws_unavailable"
+        case .unsupportedVersion: "gws_version_mismatch"
         case .timeout: "timeout"
         case .deviceLocked: "device_locked"
         case .reauthRequired: "invalid_grant"
@@ -224,7 +226,6 @@ struct DesktopMailSearchItem: Equatable, Sendable {
     var from: String
     var date: String
     var receivedAtMs: Int64?
-    var snippet: String
 
     var jsonObject: [String: Any] {
         var obj: [String: Any] = [
@@ -233,7 +234,6 @@ struct DesktopMailSearchItem: Equatable, Sendable {
             "subject": subject,
             "from": from,
             "date": date,
-            "snippet": snippet,
         ]
         if let receivedAtMs { obj["receivedAtMs"] = receivedAtMs }
         return obj
@@ -374,6 +374,8 @@ struct DesktopMailReadResult: Equatable, Sendable {
 /// - Local sanitization (strips headers, credentials, OTP codes, long reply chains, attachments; clips <= 200 chars)
 /// - Explicit account binding verification & structured error mapping
 final class DesktopGWSGmailAdapter: Sendable {
+    @TaskLocal static var callDeadline: ContinuousClock.Instant?
+    static let supportedVersion = "0.22.5"
     static let maxExcerptChars = 200
     static let defaultTimeoutSeconds: TimeInterval = 7.5
     static let maxTimeoutSeconds: TimeInterval = 14.0
@@ -395,7 +397,8 @@ final class DesktopGWSGmailAdapter: Sendable {
         executor: any DesktopDirectProcessExecuting = DesktopFoundationProcessExecutor(),
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
-        self.executablePath = executablePath
+        self.executablePath = executablePath.hasPrefix("/")
+            ? URL(fileURLWithPath: executablePath).resolvingSymlinksInPath().path : executablePath
         self.configDirectory = configDirectory
         self.expectedAccountBinding = expectedAccountBinding?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             .nilIfEmpty
@@ -425,19 +428,48 @@ final class DesktopGWSGmailAdapter: Sendable {
         timeoutSeconds: TimeInterval = DesktopGWSGmailAdapter.defaultTimeoutSeconds
     ) throws -> DesktopProcessInvocation {
         _ = try DesktopFoundationProcessExecutor.validateExecutablePath(executablePath)
-        let paramsData = try JSONSerialization.data(withJSONObject: params, options: [.sortedKeys])
+        var boundParams = params
+        if method != .getProfile, let expectedAccountBinding {
+            // The active gws login can change between getProfile and a subsequent list/get.
+            boundParams["userId"] = expectedAccountBinding
+        }
+        let paramsData = try JSONSerialization.data(withJSONObject: boundParams, options: [.sortedKeys])
         guard let paramsJSON = String(data: paramsData, encoding: .utf8) else {
             throw DesktopGWSAdapterError.invalidResponse("params_encoding_failed")
         }
-        let clampedTimeout = min(max(0.5, timeoutSeconds), Self.maxTimeoutSeconds)
         return DesktopProcessInvocation(
             executablePath: executablePath,
             arguments: method.argvSubcommand + ["--params", paramsJSON, "--format", "json"],
             environment: buildEnvironment(),
-            timeoutSeconds: clampedTimeout,
+            timeoutSeconds: try Self.processTimeout(timeoutSeconds, deadline: Self.callDeadline),
             maxStdoutBytes: Self.maxStdoutBytes,
             maxStderrBytes: Self.maxStderrBytes
         )
+    }
+
+    private static func processTimeout(_ timeoutSeconds: TimeInterval, deadline: ContinuousClock.Instant?) throws -> TimeInterval {
+        var clampedTimeout = min(timeoutSeconds, Self.maxTimeoutSeconds)
+        if let deadline {
+            let remaining = ContinuousClock.now.duration(to: deadline).components
+            clampedTimeout = min(clampedTimeout, Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18)
+        }
+        guard clampedTimeout > 0, !Task.isCancelled else { throw DesktopGWSAdapterError.timeout }
+        return clampedTimeout
+    }
+
+    private func verifySupportedVersion(timeoutSeconds: TimeInterval) async throws {
+        _ = try DesktopFoundationProcessExecutor.validateExecutablePath(executablePath)
+        let version = try await executor.run(DesktopProcessInvocation(
+            executablePath: executablePath, arguments: ["--version"], environment: ["LANG": "C"],
+            timeoutSeconds: try Self.processTimeout(timeoutSeconds, deadline: Self.callDeadline),
+            maxStdoutBytes: 1_024, maxStderrBytes: 1_024
+        ))
+        if version.timedOut { throw DesktopGWSAdapterError.timeout }
+        // The release prints its version on the first line and a support notice on the second.
+        guard version.exitCode == 0, !version.stdoutTruncated,
+              String(decoding: version.stdout, as: UTF8.self).split(whereSeparator: \.isNewline).first == "gws \(Self.supportedVersion)" else {
+            throw DesktopGWSAdapterError.unsupportedVersion
+        }
     }
 
     static func buildGmailQuery(
@@ -472,10 +504,12 @@ final class DesktopGWSGmailAdapter: Sendable {
     // MARK: - Operations
 
     func fetchProfile(timeoutSeconds: TimeInterval = 4.0) async throws -> (email: String, historyId: String) {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(timeoutSeconds))
+        try await verifySupportedVersion(timeoutSeconds: timeoutSeconds)
         let invocation = try buildInvocation(
             method: .getProfile,
             params: ["userId": "me"],
-            timeoutSeconds: timeoutSeconds
+            timeoutSeconds: try Self.processTimeout(timeoutSeconds, deadline: deadline)
         )
         let json = try await runAndDecodeJSON(invocation)
         guard let email = (json["emailAddress"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -511,17 +545,18 @@ final class DesktopGWSGmailAdapter: Sendable {
 
         if expectedAccountBinding != nil {
             _ = try await verifyAccountBinding(timeoutSeconds: min(3.0, timeoutSeconds * 0.4))
+        } else {
+            try await verifySupportedVersion(timeoutSeconds: timeoutSeconds)
         }
 
         let built = Self.buildGmailQuery(filter: filter, now: now)
-        var listParams: [String: Any] = [
+        let requestedThread = filter.threadId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let listParams: [String: Any] = [
             "userId": "me",
             "q": built.query,
             "maxResults": clampedLimit,
+            "fields": "messages(id,threadId),nextPageToken",
         ]
-        if let threadId = filter.threadId?.trimmingCharacters(in: .whitespacesAndNewlines), !threadId.isEmpty {
-            listParams["q"] = "\(built.query) rfc822msgid:\(threadId)".trimmingCharacters(in: .whitespaces)
-        }
 
         let listInvocation = try buildInvocation(
             method: .messagesList,
@@ -539,6 +574,7 @@ final class DesktopGWSGmailAdapter: Sendable {
             guard let id = entry["id"] as? String, !id.isEmpty else { continue }
             guard seenMessageIDs.insert(id).inserted else { continue }
             let threadId = (entry["threadId"] as? String) ?? ""
+            if let requestedThread, threadId != requestedThread { continue }
             targetIDs.append((id: id, threadId: threadId))
             if targetIDs.count == clampedLimit { break }
         }
@@ -550,6 +586,7 @@ final class DesktopGWSGmailAdapter: Sendable {
                 "userId": "me",
                 "id": entry.id,
                 "format": "metadata",
+                "fields": "id,threadId,internalDate,payload(headers)",
                 "metadataHeaders": ["From", "Subject", "Date"],
             ]
             let getInvocation = try buildInvocation(
@@ -559,11 +596,10 @@ final class DesktopGWSGmailAdapter: Sendable {
             )
             do {
                 let msgJSON = try await runAndDecodeJSON(getInvocation)
-                let parsed = Self.parseSearchItem(msgJSON, fallbackID: entry.id, fallbackThreadID: entry.threadId)
-                items.append(parsed.item)
-                if parsed.truncated { anyTruncated = true }
+                items.append(Self.parseSearchItem(msgJSON, fallbackID: entry.id, fallbackThreadID: entry.threadId))
             } catch DesktopGWSAdapterError.messageNotFound {
-                // Message vanished between list and get; skip without failing whole search.
+                // This page was only partially readable.
+                anyTruncated = true
                 continue
             }
         }
@@ -594,6 +630,8 @@ final class DesktopGWSGmailAdapter: Sendable {
         }
         if expectedAccountBinding != nil {
             _ = try await verifyAccountBinding(timeoutSeconds: min(3.0, timeoutSeconds * 0.35))
+        } else {
+            try await verifySupportedVersion(timeoutSeconds: timeoutSeconds)
         }
         let capturedAtMs = Int64(nowProvider().timeIntervalSince1970 * 1_000)
         let params: [String: Any] = [
@@ -610,12 +648,36 @@ final class DesktopGWSGmailAdapter: Sendable {
         return Self.parseReadResult(msgJSON, requestedRef: cleanRef, capturedAtMs: capturedAtMs)
     }
 
-    /// Scoped Gmail incremental delta via `users.history.list` (M2b, §2.5-2.6):
-    /// - Strictly inspects `messagesAdded` only (label-only changes never emit new progress).
-    /// - Filters locally against narrow watch criteria (`from` / `subject` / `threadId` / `keywords`).
-    /// - Preserves opaque string `historyId` and `nextPageToken` without advancing high-water mid-pagination.
-    /// - Distinguishes expired history 404 (rebuilds baseline within authorized window & honestly reports gaps)
-    ///   from single-message 404 (skips unavailable message and increments `skippedUnavailableCount`).
+    /// Opaque to the cloud. Older checkpoints contain a raw Gmail page token.
+    private struct DeltaPosition: Codable {
+        struct Recovery: Codable {
+            let historyId: String
+            let capturedAtMs: Int64
+            var scanning: Bool
+        }
+
+        var pageToken: String?
+        var afterMessageId: String?
+        var recovery: Recovery?
+
+        private static let prefix = "amber-delta-v1."
+
+        static func resume(_ token: String?) throws -> Self {
+            guard let token, token.hasPrefix(prefix) else { return Self(pageToken: token) }
+            guard let data = Data(base64Encoded: String(token.dropFirst(prefix.count))),
+                  let position = try? JSONDecoder().decode(Self.self, from: data),
+                  position.recovery.map({ $0.capturedAtMs >= 0 && !$0.historyId.isEmpty }) ?? true else {
+                throw DesktopGWSAdapterError.invalidResponse("invalid_delta_continuation")
+            }
+            return position
+        }
+
+        func token() throws -> String? {
+            if recovery == nil, afterMessageId == nil { return pageToken }
+            return Self.prefix + (try JSONEncoder().encode(self)).base64EncodedString()
+        }
+    }
+
     func fetchMailDelta(
         startHistoryId: String?,
         continuation: String? = nil,
@@ -626,300 +688,196 @@ final class DesktopGWSGmailAdapter: Sendable {
         maxMatches: Int = 5,
         timeoutSeconds: TimeInterval = DesktopGWSGmailAdapter.defaultTimeoutSeconds
     ) async throws -> DesktopMailDeltaResult {
-        let now = nowProvider()
-        let capturedAtMs = Int64(now.timeIntervalSince1970 * 1_000)
-        let clampedMax = min(max(1, maxMatches), 5)
-
         let profile = try await fetchProfile(timeoutSeconds: min(3.0, timeoutSeconds * 0.35))
-        let cleanStart = startHistoryId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        guard let startCursor = cleanStart else {
-            // Initial baseline arming: record current high-water historyId without replaying historical inbox.
-            return DesktopMailDeltaResult(
-                historyId: profile.historyId,
-                nextPageToken: nil,
-                items: [],
-                skippedUnavailableCount: 0,
-                rebuiltFromExpiredHistory: false,
-                gapDetected: false,
-                gapFromMs: nil,
-                gapToMs: nil,
-                truncated: false,
-                capturedAtMs: capturedAtMs
-            )
-        }
+        guard !profile.historyId.isEmpty else { throw DesktopGWSAdapterError.invalidResponse("missing_profile_history_id") }
+        // Include mail received while reading the recovery baseline in the rescan interval.
+        let capturedAtMs = Int64(nowProvider().timeIntervalSince1970 * 1_000)
 
-        var params: [String: Any] = [
-            "userId": "me",
-            "startHistoryId": startCursor,
-            "historyTypes": ["messageAdded"],
-            "maxResults": 100,
-        ]
-        if let token = continuation?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
-            params["pageToken"] = token
-        }
-
-        let historyInvocation = try buildInvocation(
-            method: .historyList,
-            params: params,
-            timeoutSeconds: min(5.0, timeoutSeconds * 0.5)
+        var result = DesktopMailDeltaResult(
+            historyId: profile.historyId, nextPageToken: nil, items: [], skippedUnavailableCount: 0,
+            rebuiltFromExpiredHistory: false, gapDetected: false, truncated: false, capturedAtMs: capturedAtMs
         )
-
-        let historyJSON: [String: Any]
-        do {
-            historyJSON = try await runAndDecodeJSON(historyInvocation)
-        } catch DesktopGWSAdapterError.messageNotFound {
-            // 404 on users.history.list specifically indicates an expired/invalid historyId cursor (§2.6).
-            return try await rebuildFromExpiredHistory(
-                newHighWater: profile.historyId,
-                filter: filter,
-                lastFullCheckAtMs: lastFullCheckAtMs,
-                windowStartMs: windowStartMs,
-                windowEndMs: windowEndMs,
-                maxMatches: clampedMax,
-                capturedAtMs: capturedAtMs,
-                timeoutSeconds: timeoutSeconds
-            )
+        guard let start = startHistoryId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else {
+            return result // Arm from the current mailbox position.
+        }
+        guard ([filter.from, filter.subject, filter.threadId].compactMap { $0 } + filter.keywords)
+            .contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            throw DesktopGWSAdapterError.invalidResponse("missing_mail_watch_filter")
         }
 
-        let pageHistoryId: String
-        if let str = historyJSON["historyId"] as? String, !str.isEmpty {
-            pageHistoryId = str
-        } else if let num = historyJSON["historyId"] as? NSNumber {
-            pageHistoryId = num.stringValue
-        } else {
-            pageHistoryId = profile.historyId.isEmpty ? startCursor : profile.historyId
-        }
-        let nextPageToken = (historyJSON["nextPageToken"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-
-        // Extract ONLY messagesAdded; label additions/removals never produce new progress.
-        let historyRecords = historyJSON["history"] as? [[String: Any]] ?? []
-        var addedMessageIDs: [(id: String, threadId: String)] = []
-        var seenIDs = Set<String>()
-        for rec in historyRecords {
-            guard let added = rec["messagesAdded"] as? [[String: Any]] else { continue }
-            for entry in added {
-                guard let msg = entry["message"] as? [String: Any],
-                      let id = msg["id"] as? String, !id.isEmpty else { continue }
-                guard seenIDs.insert(id).inserted else { continue }
-                let threadId = (msg["threadId"] as? String) ?? ""
-                addedMessageIDs.append((id: id, threadId: threadId))
+        let limit = min(max(1, maxMatches), 5)
+        var position = try DeltaPosition.resume(continuation)
+        var fromMs = windowStartMs
+        var throughMs = windowEndMs
+        let page: [String: Any]
+        while true {
+            let scanning = position.recovery?.scanning == true
+            var params: [String: Any] = ["userId": "me"]
+            if let recovery = position.recovery {
+                result.rebuiltFromExpiredHistory = true
+                let snapshot = min(recovery.capturedAtMs, capturedAtMs)
+                let desiredStart = lastFullCheckAtMs ?? windowStartMs ?? (snapshot - 72 * 3_600_000)
+                let scanStart = max(desiredStart, windowStartMs ?? desiredStart, snapshot - 7 * 86_400_000)
+                result.gapDetected = desiredStart < scanStart
+                result.gapFromMs = result.gapDetected ? desiredStart : nil
+                result.gapToMs = result.gapDetected ? scanStart : nil
+                if scanning {
+                    fromMs = scanStart
+                    let scanEnd = min(windowEndMs ?? snapshot, snapshot)
+                    throughMs = scanEnd
+                    if scanStart > scanEnd { page = [:]; break }
+                    // Gmail query bounds have second precision. Verify the exact interval after get.
+                    let search = DesktopMailSearchFilter(
+                        query: filter.keywords.joined(separator: " ").nilIfEmpty, from: filter.from,
+                        subject: filter.subject, afterEpochSec: scanStart / 1_000 - 1,
+                        beforeEpochSec: scanEnd / 1_000 + 1
+                    )
+                    params["q"] = Self.buildGmailQuery(filter: search, now: Date(timeIntervalSince1970: Double(snapshot) / 1_000)).query
+                    params["maxResults"] = limit
+                }
             }
-        }
-
-        var matched: [DesktopMailDeltaItem] = []
-        var skippedUnavailable = 0
-        var truncated = nextPageToken != nil
-        for candidate in addedMessageIDs {
-            if matched.count >= clampedMax {
-                truncated = true
+            if !scanning {
+                params["startHistoryId"] = position.recovery?.historyId ?? start
+                params["historyTypes"] = ["messageAdded"]
+                params["maxResults"] = 100
+            }
+            if let token = position.pageToken { params["pageToken"] = token }
+            let invocation = try buildInvocation(
+                method: scanning ? .messagesList : .historyList, params: params, timeoutSeconds: min(5, timeoutSeconds)
+            )
+            do {
+                page = try await runAndDecodeJSON(invocation)
                 break
+            } catch let error as DesktopGWSAdapterError {
+                if position.pageToken != nil, Self.isRejectedDeltaPage(error) {
+                    // The cloud deduplicates replayed messages from the last complete checkpoint.
+                    position.pageToken = nil
+                    position.afterMessageId = nil
+                    continue
+                }
+                guard !scanning, error == .messageNotFound else { throw error }
+                position = DeltaPosition(recovery: .init(historyId: profile.historyId, capturedAtMs: capturedAtMs, scanning: true))
             }
-            if let filterThread = filter.threadId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-               !candidate.threadId.isEmpty,
-               candidate.threadId != filterThread {
+        }
+
+        let scanning = position.recovery?.scanning == true
+        let candidates: [[String: Any]]
+        if let recovery = position.recovery, scanning {
+            candidates = page["messages"] as? [[String: Any]] ?? []
+            result.historyId = recovery.historyId
+        } else {
+            guard let pageHighWater = (page["historyId"] as? String)?.nilIfEmpty ?? (page["historyId"] as? NSNumber)?.stringValue else {
+                throw DesktopGWSAdapterError.invalidResponse("missing_history_id")
+            }
+            result.historyId = pageHighWater
+            candidates = (page["history"] as? [[String: Any]] ?? []).flatMap { record in
+                (record["messagesAdded"] as? [[String: Any]] ?? []).compactMap { $0["message"] as? [String: Any] }
+            }
+        }
+
+        var seen = Set<String>()
+        let messages = candidates.compactMap { msg -> (id: String, thread: String?)? in
+            guard let id = msg["id"] as? String, !id.isEmpty, seen.insert(id).inserted else { return nil }
+            return (id, msg["threadId"] as? String)
+        }
+        // Replay the original page. A disappeared marker restarts the page safely.
+        let resumeIndex = position.afterMessageId.flatMap { lastId in
+            messages.firstIndex { $0.id == lastId }
+        }.map { $0 + 1 } ?? 0
+        var reads = 0
+        for (id, candidateThread) in messages.dropFirst(resumeIndex) {
+            if let thread = filter.threadId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+               let candidateThread, !candidateThread.isEmpty, candidateThread != thread {
+                position.afterMessageId = id
                 continue
             }
-            let getInv = try buildInvocation(
-                method: .messagesGet,
-                params: ["userId": "me", "id": candidate.id, "format": "full"],
-                timeoutSeconds: min(3.5, timeoutSeconds * 0.45)
+            if result.items.count == limit || reads == 5 {
+                result.nextPageToken = try position.token()
+                result.truncated = true
+                return result
+            }
+            reads += 1
+            let get = try buildInvocation(
+                method: .messagesGet, params: ["userId": "me", "id": id, "format": "full"],
+                timeoutSeconds: min(3.5, timeoutSeconds)
             )
             do {
-                let msgJSON = try await runAndDecodeJSON(getInv)
-                let parsed = Self.parseReadResult(msgJSON, requestedRef: candidate.id, capturedAtMs: capturedAtMs)
-                if Self.matchesWatchFilter(parsed, filter: filter) {
-                    matched.append(
-                        DesktopMailDeltaItem(
-                            mailRef: parsed.mailRef,
-                            threadId: parsed.threadId,
-                            subject: parsed.subject,
-                            from: parsed.from,
-                            date: parsed.date,
-                            receivedAtMs: parsed.receivedAtMs,
-                            excerpt: parsed.excerpt,
-                            changeType: "messageAdded",
-                            rediscoveredAfterGap: false
-                        )
-                    )
+                let json = try await runAndDecodeJSON(get)
+                let read = Self.parseReadResult(json, requestedRef: id, capturedAtMs: capturedAtMs)
+                if Self.matchesWatchFilter(read, filter: filter, message: json) {
+                    if fromMs != nil || throughMs != nil, read.receivedAtMs == nil {
+                        throw DesktopGWSAdapterError.invalidResponse("missing_internal_date")
+                    }
+                    if let date = read.receivedAtMs, date < (fromMs ?? .min) || date > (throughMs ?? .max) {
+                        position.afterMessageId = id
+                        continue
+                    }
+                    let provenNew = lastFullCheckAtMs.map { (read.receivedAtMs ?? .min) > $0 } ?? false
+                    result.items.append(DesktopMailDeltaItem(
+                        mailRef: read.mailRef, threadId: read.threadId, subject: read.subject, from: read.from,
+                        date: read.date, receivedAtMs: read.receivedAtMs, excerpt: read.excerpt,
+                        rediscoveredAfterGap: scanning && !provenNew
+                    ))
                 }
             } catch DesktopGWSAdapterError.messageNotFound {
-                // Single-message 404: message vanished/deleted; skip without failing whole page (§2.6).
-                skippedUnavailable += 1
-                continue
+                result.skippedUnavailableCount += 1
             }
+            position.afterMessageId = id
         }
 
-        return DesktopMailDeltaResult(
-            historyId: pageHistoryId,
-            nextPageToken: nextPageToken,
-            items: matched,
-            skippedUnavailableCount: skippedUnavailable,
-            rebuiltFromExpiredHistory: false,
-            gapDetected: false,
-            gapFromMs: nil,
-            gapToMs: nil,
-            truncated: truncated,
-            capturedAtMs: capturedAtMs
-        )
+        position.afterMessageId = nil
+        position.pageToken = (page["nextPageToken"] as? String)?.nilIfEmpty
+        if position.pageToken == nil {
+            if scanning {
+                // Scan is durable before catching changes that arrived since the saved profile watermark.
+                position.recovery?.scanning = false
+            } else {
+                position.recovery = nil
+            }
+        }
+        result.nextPageToken = try position.token()
+        result.truncated = result.nextPageToken != nil
+        return result
     }
 
-    private func rebuildFromExpiredHistory(
-        newHighWater: String,
-        filter: DesktopMailWatchFilter,
-        lastFullCheckAtMs: Int64?,
-        windowStartMs: Int64?,
-        windowEndMs: Int64?,
-        maxMatches: Int,
-        capturedAtMs: Int64,
-        timeoutSeconds: TimeInterval
-    ) async throws -> DesktopMailDeltaResult {
-        let effectiveEndMs = min(windowEndMs ?? capturedAtMs, capturedAtMs)
-        let desiredStartMs = lastFullCheckAtMs ?? windowStartMs ?? (capturedAtMs - 72 * 3_600_000)
-        // Authorized bounded rescan window capped at 7 days (§2.6).
-        let maxRescanFloorMs = capturedAtMs - 7 * 86_400_000
-        let authorizedFloorMs = max(windowStartMs ?? maxRescanFloorMs, maxRescanFloorMs)
-        let effectiveStartMs = max(desiredStartMs, authorizedFloorMs)
-        let exceededWindow = desiredStartMs < authorizedFloorMs
-
-        let searchFilter = DesktopMailSearchFilter(
-            query: filter.keywords.joined(separator: " ").nilIfEmpty,
-            from: filter.from,
-            subject: filter.subject,
-            threadId: filter.threadId,
-            afterEpochSec: effectiveStartMs / 1_000,
-            beforeEpochSec: (effectiveEndMs / 1_000) + 60,
-            days: 7
-        )
-        let built = Self.buildGmailQuery(filter: searchFilter, now: Date(timeIntervalSince1970: Double(capturedAtMs) / 1_000.0))
-        let listInv = try buildInvocation(
-            method: .messagesList,
-            params: ["userId": "me", "q": built.query, "maxResults": maxMatches],
-            timeoutSeconds: min(4.0, timeoutSeconds * 0.45)
-        )
-        let listJSON = try await runAndDecodeJSON(listInv)
-        let hasMore = (listJSON["nextPageToken"] as? String)?.isEmpty == false
-        let rawMessages = listJSON["messages"] as? [[String: Any]] ?? []
-
-        var items: [DesktopMailDeltaItem] = []
-        var skippedUnavailable = 0
-        var seenIDs = Set<String>()
-        for entry in rawMessages {
-            guard let id = entry["id"] as? String, !id.isEmpty, seenIDs.insert(id).inserted else { continue }
-            let getInv = try buildInvocation(
-                method: .messagesGet,
-                params: ["userId": "me", "id": id, "format": "full"],
-                timeoutSeconds: min(3.0, timeoutSeconds * 0.35)
-            )
-            do {
-                let msgJSON = try await runAndDecodeJSON(getInv)
-                let parsed = Self.parseReadResult(msgJSON, requestedRef: id, capturedAtMs: capturedAtMs)
-                if Self.matchesWatchFilter(parsed, filter: filter) {
-                    let strictlyAfterLastCheck: Bool
-                    if let lastCheck = lastFullCheckAtMs, let recv = parsed.receivedAtMs {
-                        strictlyAfterLastCheck = recv > lastCheck
-                    } else {
-                        strictlyAfterLastCheck = false
-                    }
-                    items.append(
-                        DesktopMailDeltaItem(
-                            mailRef: parsed.mailRef,
-                            threadId: parsed.threadId,
-                            subject: parsed.subject,
-                            from: parsed.from,
-                            date: parsed.date,
-                            receivedAtMs: parsed.receivedAtMs,
-                            excerpt: parsed.excerpt,
-                            changeType: "messageAdded",
-                            rediscoveredAfterGap: !strictlyAfterLastCheck
-                        )
-                    )
-                }
-            } catch DesktopGWSAdapterError.messageNotFound {
-                skippedUnavailable += 1
-            }
-            if items.count >= maxMatches { break }
+    private static func isRejectedDeltaPage(_ error: DesktopGWSAdapterError) -> Bool {
+        switch error {
+        case .messageNotFound, .upstreamError("http_400"), .upstreamError("invalid_argument"), .upstreamError("bad_request"):
+            return true
+        default:
+            return false
         }
-
-        // Catch up any changes that arrived while rescanning from `newHighWater` (§2.6).
-        var finalHighWater = newHighWater
-        if !newHighWater.isEmpty {
-            let catchupInv = try buildInvocation(
-                method: .historyList,
-                params: ["userId": "me", "startHistoryId": newHighWater, "historyTypes": ["messageAdded"], "maxResults": 20],
-                timeoutSeconds: min(2.5, timeoutSeconds * 0.25)
-            )
-            if let catchupJSON = try? await runAndDecodeJSON(catchupInv) {
-                if let str = catchupJSON["historyId"] as? String, !str.isEmpty {
-                    finalHighWater = str
-                }
-                let records = catchupJSON["history"] as? [[String: Any]] ?? []
-                for rec in records {
-                    for added in (rec["messagesAdded"] as? [[String: Any]] ?? []) {
-                        guard items.count < maxMatches,
-                              let msg = added["message"] as? [String: Any],
-                              let id = msg["id"] as? String, !id.isEmpty,
-                              seenIDs.insert(id).inserted else { continue }
-                        let getInv = try buildInvocation(
-                            method: .messagesGet,
-                            params: ["userId": "me", "id": id, "format": "full"],
-                            timeoutSeconds: 2.5
-                        )
-                        if let msgJSON = try? await runAndDecodeJSON(getInv) {
-                            let parsed = Self.parseReadResult(msgJSON, requestedRef: id, capturedAtMs: capturedAtMs)
-                            if Self.matchesWatchFilter(parsed, filter: filter) {
-                                items.append(
-                                    DesktopMailDeltaItem(
-                                        mailRef: parsed.mailRef,
-                                        threadId: parsed.threadId,
-                                        subject: parsed.subject,
-                                        from: parsed.from,
-                                        date: parsed.date,
-                                        receivedAtMs: parsed.receivedAtMs,
-                                        excerpt: parsed.excerpt,
-                                        changeType: "messageAdded",
-                                        rediscoveredAfterGap: false
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let gapDetected = exceededWindow || hasMore
-        return DesktopMailDeltaResult(
-            historyId: finalHighWater,
-            nextPageToken: nil,
-            items: items,
-            skippedUnavailableCount: skippedUnavailable,
-            rebuiltFromExpiredHistory: true,
-            gapDetected: gapDetected,
-            gapFromMs: gapDetected ? desiredStartMs : nil,
-            gapToMs: gapDetected ? effectiveStartMs : nil,
-            truncated: hasMore,
-            capturedAtMs: capturedAtMs
-        )
     }
 
-    static func matchesWatchFilter(_ read: DesktopMailReadResult, filter: DesktopMailWatchFilter) -> Bool {
+    private static func matchesWatchFilter(_ read: DesktopMailReadResult, filter: DesktopMailWatchFilter, message: [String: Any]) -> Bool {
+        let headers = extractSafeHeaders(from: message)
         if let from = filter.from?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nilIfEmpty {
-            if !read.from.lowercased().contains(from) { return false }
-        }
-        if let subject = filter.subject?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nilIfEmpty {
-            if !read.subject.lowercased().contains(subject) { return false }
-        }
-        if let threadId = filter.threadId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
-            if read.threadId != threadId { return false }
-        }
-        let haystack = "\(read.subject)\n\(read.from)\n\(read.excerpt)".lowercased()
-        for kw in filter.keywords {
-            let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if !trimmed.isEmpty && !haystack.contains(trimmed) {
+            let sender = (headers["from"] ?? read.from).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if from.contains("@") {
+                func mailbox(_ header: String) -> String {
+                    guard header.hasSuffix(">"), let start = header.lastIndex(of: "<") else { return header }
+                    return String(header[header.index(after: start)..<header.index(before: header.endIndex)])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                guard mailbox(sender) == mailbox(from) else { return false }
+            } else if !sender.contains(from) {
                 return false
             }
         }
-        return true
+        let subject = sanitizeHeaderValue(headers["subject"] ?? "", maxChars: .max).lowercased()
+        if let query = filter.subject?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nilIfEmpty,
+           !subject.contains(query) { return false }
+        if let threadId = filter.threadId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            if read.threadId != threadId { return false }
+        }
+        let keywords = filter.keywords.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nilIfEmpty }
+        let preview = "\(subject)\n\(read.from)\n\(read.excerpt)".lowercased()
+        let missing = keywords.filter { !preview.contains($0) }
+        if missing.isEmpty { return true }
+        guard read.truncated, let body = extractPlainTextBody(from: message["payload"] as? [String: Any]) else { return false }
+        // The 200-character disclosure limit is independent of the local keyword search.
+        let fullText = sanitizeExcerpt(body, maxChars: .max).text.lowercased()
+        return missing.allSatisfy { fullText.contains($0) }
     }
 
     // MARK: - Parsing, Sanitization & Error Mapping
@@ -932,7 +890,7 @@ final class DesktopGWSGmailAdapter: Sendable {
         if output.exitCode != 0 {
             throw Self.mapError(exitCode: output.exitCode, stdout: output.stdout, stderr: output.stderr)
         }
-        guard let decoded = try? JSONSerialization.jsonObject(with: output.stdout) as? [String: Any] else {
+        guard !output.stdoutTruncated, let decoded = try? JSONSerialization.jsonObject(with: output.stdout) as? [String: Any] else {
             throw DesktopGWSAdapterError.invalidResponse("malformed_json_output")
         }
         if let errorObj = decoded["error"] as? [String: Any] {
@@ -996,7 +954,7 @@ final class DesktopGWSGmailAdapter: Sendable {
         let message = (errorObj["message"] as? String) ?? ""
         let status = (errorObj["status"] as? String) ?? ""
         let reasons: [String] = (errorObj["errors"] as? [[String: Any]] ?? []).compactMap { $0["reason"] as? String }
-        let combined = ([message, status] + reasons).joined(separator: " ")
+        let combined = ([message, status, errorObj["reason"] as? String ?? ""] + reasons).joined(separator: " ")
         let lower = combined.lowercased()
         let retryAfter = (errorObj["retryAfter"] as? Int) ?? parseRetryAfterSeconds(combined)
 
@@ -1045,24 +1003,20 @@ final class DesktopGWSGmailAdapter: Sendable {
         _ msgJSON: [String: Any],
         fallbackID: String,
         fallbackThreadID: String
-    ) -> (item: DesktopMailSearchItem, truncated: Bool) {
+    ) -> DesktopMailSearchItem {
         let id = (msgJSON["id"] as? String) ?? fallbackID
         let threadId = (msgJSON["threadId"] as? String) ?? fallbackThreadID
         let headers = extractSafeHeaders(from: msgJSON)
         let receivedAtMs = (msgJSON["internalDate"] as? String).flatMap(Int64.init)
             ?? (msgJSON["internalDate"] as? Int64)
-        let rawSnippet = (msgJSON["snippet"] as? String) ?? ""
-        let (cleanSnippet, truncated) = sanitizeExcerpt(rawSnippet, maxChars: maxExcerptChars)
-        let item = DesktopMailSearchItem(
+        return DesktopMailSearchItem(
             mailRef: id,
             threadId: threadId,
             subject: sanitizeHeaderValue(headers["subject"] ?? "", maxChars: 160),
             from: sanitizeHeaderValue(headers["from"] ?? "", maxChars: 160),
             date: sanitizeHeaderValue(headers["date"] ?? "", maxChars: 64),
-            receivedAtMs: receivedAtMs,
-            snippet: cleanSnippet
+            receivedAtMs: receivedAtMs
         )
-        return (item, truncated)
     }
 
     static func parseReadResult(
@@ -1076,9 +1030,7 @@ final class DesktopGWSGmailAdapter: Sendable {
         let receivedAtMs = (msgJSON["internalDate"] as? String).flatMap(Int64.init)
             ?? (msgJSON["internalDate"] as? Int64)
         let plainBody = extractPlainTextBody(from: msgJSON["payload"] as? [String: Any])
-            ?? (msgJSON["snippet"] as? String)
-            ?? ""
-        let (excerpt, truncated) = sanitizeExcerpt(plainBody, maxChars: maxExcerptChars)
+        let (excerpt, truncated) = sanitizeExcerpt(plainBody ?? "", maxChars: maxExcerptChars)
         return DesktopMailReadResult(
             mailRef: id,
             threadId: threadId,
@@ -1087,7 +1039,7 @@ final class DesktopGWSGmailAdapter: Sendable {
             date: sanitizeHeaderValue(headers["date"] ?? "", maxChars: 64),
             receivedAtMs: receivedAtMs,
             excerpt: excerpt,
-            truncated: truncated,
+            truncated: truncated || plainBody == nil,
             capturedAtMs: capturedAtMs
         )
     }
@@ -1111,7 +1063,12 @@ final class DesktopGWSGmailAdapter: Sendable {
     private static func extractPlainTextBody(from payload: [String: Any]?) -> String? {
         guard let payload else { return nil }
         let filename = (payload["filename"] as? String) ?? ""
-        if !filename.isEmpty { return nil } // Never read attachments
+        let headers = payload["headers"] as? [[String: Any]] ?? []
+        let attached = headers.contains { header in
+            (header["name"] as? String)?.lowercased() == "content-disposition"
+                && (header["value"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("attachment") == true
+        }
+        if !filename.isEmpty || attached { return nil }
         let mimeType = ((payload["mimeType"] as? String) ?? "").lowercased()
         if mimeType == "text/plain",
            let body = payload["body"] as? [String: Any],
@@ -1119,7 +1076,7 @@ final class DesktopGWSGmailAdapter: Sendable {
            let decoded = decodeBase64URL(encoded) {
             return decoded
         }
-        if let parts = payload["parts"] as? [[String: Any]] {
+        if mimeType.hasPrefix("multipart/"), let parts = payload["parts"] as? [[String: Any]] {
             for part in parts {
                 if let text = extractPlainTextBody(from: part), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     return text
@@ -1157,8 +1114,8 @@ final class DesktopGWSGmailAdapter: Sendable {
 
         // 3. Redact OTP / verification codes (4-8 digits adjacent to OTP keywords)
         let otpPatterns = [
-            #"(?i)(verification\s*code|security\s*code|login\s*code|passcode|otp|one[- ]time\s*code)\s*[:：is为\s-]{0,6}\b\d{4,8}\b"#,
-            #"(验证码|校验码|动态码|安全码)\s*[:：为是\s-]{0,6}\d{4,8}"#,
+            #"(?i)(verification\s*code|security\s*code|login\s*code|sign[- ]in\s*code|authentication\s*code|passcode|otp|one[- ]time\s*(?:password|passcode|code))\s*[:：is为\s-]{0,6}\b\d{4,8}\b"#,
+            #"(验证码|校验码|动态码|安全码|登录码)\s*[:：为是\s-]{0,6}\d{4,8}"#,
         ]
         for pattern in otpPatterns {
             if let regex = try? NSRegularExpression(pattern: pattern) {
@@ -1166,6 +1123,12 @@ final class DesktopGWSGmailAdapter: Sendable {
                 text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1: «已脱敏»")
             }
         }
+
+        // Many sign-in messages put the digits before the label in the subject.
+        text = text.replacingOccurrences(
+            of: #"(?i)(?<![0-9])[0-9]{4,8}(?![0-9])(?=.{0,35}(?:verification code|security code|login code|one[- ]time (?:pass)?(?:word|code)|passcode|otp|验证码|校验码|动态码|安全码|登录码))"#,
+            with: DesktopHistoryRedaction.mask, options: .regularExpression
+        )
 
         // 4. Strip URLs / tracking links
         if let urlRegex = try? NSRegularExpression(pattern: #"https?://\S+"#) {
@@ -1183,10 +1146,7 @@ final class DesktopGWSGmailAdapter: Sendable {
     }
 
     private static func sanitizeHeaderValue(_ raw: String, maxChars: Int) -> String {
-        let clean = DesktopHistoryRedaction.redact(raw)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return clean.count > maxChars ? String(clean.prefix(maxChars)) : clean
+        sanitizeExcerpt(raw, maxChars: maxChars).text
     }
 
     private static func sanitizeQueryToken(_ raw: String?) -> String? {

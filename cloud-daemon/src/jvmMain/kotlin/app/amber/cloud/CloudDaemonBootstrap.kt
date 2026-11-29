@@ -34,16 +34,15 @@ internal fun loadConfiguredDaemon(
     val config = CloudConfigLoader.loadAndIngest(configFile, env, vault, logger, ownerBinding)
     val manager = CloudConfigurationManager(vault, CloudGatewayState(dataDir).identity.id, config)
     val proactiveDir = File(dataDir, "proactive").also { ProactiveFilePersistence.ensureOwnerOnlyDir(it) }
-    val l2ModelClient = CloudProactiveL2Judge.resolveModelClient(
+    val l2ModelClient = CloudProactiveL2Judge.configuredModelClientOrNull(
         config = config,
         vault = vault,
-        fallback = manager.modelClient,
         env = env,
     )
     val zoneId = config.resolveZoneId()
     val proactive = ProactiveEngine(
         l1Filter = L1DeterministicFilter(persistenceFile = File(proactiveDir, "l1-filter.json")),
-        l2Judge = CloudProactiveL2Judge(l2ModelClient),
+        l2Judge = CloudProactiveL2Judge(l2ModelClient ?: manager.modelClient),
         restraintGate = ProactiveRestraintGate(
             quietHours = config.toQuietHoursConfig(zoneId),
             budgetConfig = config.toInterruptionBudgetConfig(zoneId),

@@ -134,13 +134,13 @@ final class DesktopAgentSoulStore {
     ) throws -> AmberControl.SoulState {
         try put(
             AmberControl.SoulPutRequest(
-                displayName: displayName,
-                tagline: tagline,
-                soulMarkdown: soulMarkdown,
+                displayName: displayName == state.displayName ? nil : displayName,
+                tagline: tagline == state.tagline ? nil : tagline,
+                soulMarkdown: soulMarkdown == state.soulMarkdown ? nil : soulMarkdown,
                 isDefault: nil,
                 source: source,
-                userAddressing: userAddressing,
-                avatarPresetId: avatarPresetId
+                userAddressing: userAddressing == state.userAddressing ? nil : userAddressing,
+                avatarPresetId: avatarPresetId == state.avatarPresetId ? nil : avatarPresetId
             ),
             emitLocalMutation: true
         )
@@ -159,22 +159,9 @@ final class DesktopAgentSoulStore {
         guard let snap = state.history.first(where: { $0.id == snapshotID }) else {
             throw DesktopRuntimeError.message("找不到对应的历史形象人设快照。")
         }
-        let targetIsDefault = snap.displayName == Self.defaultDisplayName
-            && snap.tagline.isEmpty
-            && snap.soulMarkdown.isEmpty
-            && snap.userAddressing.isEmpty
-            && snap.avatarPresetId.isEmpty
-        return try put(
-            AmberControl.SoulPutRequest(
-                displayName: snap.displayName,
-                tagline: snap.tagline,
-                soulMarkdown: snap.soulMarkdown,
-                isDefault: targetIsDefault,
-                source: source,
-                userAddressing: snap.userAddressing,
-                avatarPresetId: snap.avatarPresetId
-            ),
-            emitLocalMutation: true
+        return try restoreContent(
+            displayName: snap.displayName, tagline: snap.tagline, markdown: snap.soulMarkdown,
+            userAddressing: snap.userAddressing, avatarPresetId: snap.avatarPresetId, source: source
         )
     }
 
@@ -190,39 +177,26 @@ final class DesktopAgentSoulStore {
         )
     }
 
-    func saveConflictBackup(_ draft: DesktopAgentSoulDraft) {
+    func saveConflictBackup(_ draft: DesktopAgentSoulDraft) throws {
+        try JSONEncoder().encode(draft).write(to: conflictBackupFile, options: .atomic)
         conflictBackup = draft
-        persistConflictBackup(draft)
     }
 
     func dismissConflictBackup() {
         guard conflictBackup != nil else { return }
         conflictBackup = nil
-        persistConflictBackup(nil)
+        try? FileManager.default.removeItem(at: conflictBackupFile)
     }
 
     @discardableResult
     func restoreConflictBackup(source: String = "macos_ui") throws -> AmberControl.SoulState {
         guard let backup = conflictBackup else { return state }
-        conflictBackup = nil
-        persistConflictBackup(nil)
-        let targetIsDefault = backup.displayName == Self.defaultDisplayName
-            && backup.tagline.isEmpty
-            && backup.soulMarkdown.isEmpty
-            && backup.userAddressing.isEmpty
-            && backup.avatarPresetId.isEmpty
-        return try put(
-            AmberControl.SoulPutRequest(
-                displayName: backup.displayName,
-                tagline: backup.tagline,
-                soulMarkdown: backup.soulMarkdown,
-                isDefault: targetIsDefault,
-                source: source,
-                userAddressing: backup.userAddressing,
-                avatarPresetId: backup.avatarPresetId
-            ),
-            emitLocalMutation: true
+        let restored = try restoreContent(
+            displayName: backup.displayName, tagline: backup.tagline, markdown: backup.soulMarkdown,
+            userAddressing: backup.userAddressing, avatarPresetId: backup.avatarPresetId, source: source
         )
+        dismissConflictBackup()
+        return restored
     }
 
     func contentMatches(_ remote: AmberControl.SoulState) -> Bool {
@@ -304,22 +278,36 @@ final class DesktopAgentSoulStore {
                 )
         }
 
-        let finalDisplayName = nextIsDefault ? Self.defaultDisplayName : nextDisplayName
-        let finalTagline = nextIsDefault ? "" : nextTagline
-        let finalMarkdown = nextIsDefault ? "" : nextMarkdown
-        let finalUserAddressing = nextIsDefault ? "" : nextUserAddressing
-        let finalAvatarPresetId = nextIsDefault ? "" : nextAvatarPresetId
+        let content = ContentTuple(
+            displayName: nextIsDefault ? Self.defaultDisplayName : nextDisplayName,
+            tagline: nextIsDefault ? "" : nextTagline,
+            soulMarkdown: nextIsDefault ? "" : nextMarkdown,
+            userAddressing: nextIsDefault ? "" : nextUserAddressing,
+            avatarPresetId: nextIsDefault ? "" : nextAvatarPresetId,
+            isDefault: nextIsDefault
+        )
+        return try commit(content, source: resolvedSource, updatedAtMs: request.updatedAtMs, emitLocalMutation: emitLocalMutation)
+    }
 
-        let changed = finalDisplayName != current.displayName
-            || finalTagline != current.tagline
-            || finalMarkdown != current.soulMarkdown
-            || finalUserAddressing != current.userAddressing
-            || finalAvatarPresetId != current.avatarPresetId
-            || nextIsDefault != current.isDefault
-        guard changed else { return current }
+    private func restoreContent(
+        displayName: String, tagline: String, markdown: String, userAddressing: String, avatarPresetId: String, source: String
+    ) throws -> AmberControl.SoulState {
+        let isDefault = displayName == Self.defaultDisplayName && tagline.isEmpty && markdown.isEmpty
+            && userAddressing.isEmpty && avatarPresetId.isEmpty
+        let content = ContentTuple(
+            displayName: displayName, tagline: tagline, soulMarkdown: markdown,
+            userAddressing: userAddressing, avatarPresetId: avatarPresetId, isDefault: isDefault
+        )
+        return try commit(content, source: source, updatedAtMs: nil, emitLocalMutation: true)
+    }
 
+    private func commit(
+        _ content: ContentTuple, source: String, updatedAtMs: Int64?, emitLocalMutation: Bool
+    ) throws -> AmberControl.SoulState {
+        let current = state
+        guard content != currentContent else { return current }
         let now = clockMs()
-        let resolvedUpdatedAt = max(now, max(request.updatedAtMs ?? now, current.updatedAtMs + 1))
+        let resolvedUpdatedAt = max(now, max(updatedAtMs ?? now, current.updatedAtMs + 1))
         let snapTime = max(0, current.updatedAtMs > 0 ? current.updatedAtMs : resolvedUpdatedAt - 1)
         let snapshot = AmberControl.SoulSnapshot(
             id: Self.uniqueSnapshotID(timestampMs: snapTime, existing: current.history),
@@ -334,14 +322,14 @@ final class DesktopAgentSoulStore {
         let updated = AmberControl.SoulState(
             revision: current.revision + 1,
             updatedAtMs: resolvedUpdatedAt,
-            displayName: finalDisplayName,
-            tagline: finalTagline,
-            soulMarkdown: finalMarkdown,
-            isDefault: nextIsDefault,
-            source: resolvedSource,
+            displayName: content.displayName,
+            tagline: content.tagline,
+            soulMarkdown: content.soulMarkdown,
+            isDefault: content.isDefault,
+            source: source,
             history: Array(([snapshot] + current.history).prefix(Self.maxHistory)),
-            userAddressing: finalUserAddressing,
-            avatarPresetId: finalAvatarPresetId
+            userAddressing: content.userAddressing,
+            avatarPresetId: content.avatarPresetId
         )
         try persist(updated)
         if emitLocalMutation {
@@ -352,12 +340,12 @@ final class DesktopAgentSoulStore {
 
     /// Adopts an authoritative remote C-SOUL-V1.1 state from `amberd` verbatim without truncation
     /// and without triggering outbound push or touching `conflictBackup`.
-    func applyRemote(_ remote: AmberControl.SoulState) {
+    func applyRemote(_ remote: AmberControl.SoulState) throws {
         guard remote != state else {
             writeGatewayRevision(remote.revision)
             return
         }
-        try? persist(remote)
+        try persist(remote)
     }
 
     func systemPromptContext() -> String {
@@ -530,19 +518,6 @@ final class DesktopAgentSoulStore {
             return nil
         }
         return decoded
-    }
-
-    private func persistConflictBackup(_ draft: DesktopAgentSoulDraft?) {
-        if let draft {
-            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            if let data = try? encoder.encode(draft) {
-                try? data.write(to: conflictBackupFile, options: .atomic)
-            }
-        } else {
-            try? FileManager.default.removeItem(at: conflictBackupFile)
-        }
     }
 
     static func renderMirrorMarkdown(_ state: AmberControl.SoulState) -> String {

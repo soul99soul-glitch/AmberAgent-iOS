@@ -5,6 +5,7 @@ import Shared
 @MainActor
 final class ChatTimelineChunkCallbacks {
     var boundary: (String, CGFloat?, CGFloat?) -> Void = { _, _, _ in }
+    var openLoadedReply: (MacGatewayCloudDialogueReplyTo) -> Bool = { _ in false }
     var action: (ChatListAction) -> Void = { _ in }
 }
 
