@@ -40,12 +40,13 @@ internal fun loadConfiguredDaemon(
         fallback = manager.modelClient,
         env = env,
     )
+    val zoneId = config.resolveZoneId()
     val proactive = ProactiveEngine(
         l1Filter = L1DeterministicFilter(persistenceFile = File(proactiveDir, "l1-filter.json")),
         l2Judge = CloudProactiveL2Judge(l2ModelClient),
         restraintGate = ProactiveRestraintGate(
-            quietHours = config.toQuietHoursConfig(),
-            budgetConfig = config.toInterruptionBudgetConfig(),
+            quietHours = config.toQuietHoursConfig(zoneId),
+            budgetConfig = config.toInterruptionBudgetConfig(zoneId),
             persistenceFile = File(proactiveDir, "restraint-gate.json"),
         ),
     )
@@ -55,6 +56,7 @@ internal fun loadConfiguredDaemon(
         ownerBinding = ownerBinding, proactiveEngine = proactive,
         searchSources = config.searchSources.split(',').map { it.trim() }.filter { it.isNotEmpty() }, searchMode = config.searchMode,
         workerApprovals = config.workerApprovals,
+        timezone = zoneId,
     )
     val apnsSender = CloudConfigLoader.createApnsPushSenderOrNull(
         config = config,

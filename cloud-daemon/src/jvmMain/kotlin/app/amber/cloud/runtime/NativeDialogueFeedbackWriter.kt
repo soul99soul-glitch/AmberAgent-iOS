@@ -31,10 +31,15 @@ internal class NativeDialogueFeedbackWriter(private val kernel: CloudAgentKernel
             put("previousWaitingText", previousFeedback.orEmpty().take(200))
         }
         val model = kernel.configurationManager?.snapshot()?.model ?: kernel.modelClient
-        val answer = model.generateReply(listOf(
-            UIMessage.system(kernel.soulStore.renderDirectSystemPrompt(extraInstructions = instructions)),
-            UIMessage.user(context.toString()),
-        ), emptyList())
+        val requestMessages = appendCurrentTimeToLastUserMessage(
+            messages = listOf(
+                UIMessage.system(kernel.soulStore.renderDirectSystemPrompt(extraInstructions = instructions)),
+                UIMessage.user(context.toString()),
+            ),
+            nowEpochMs = kernel.clockMs(),
+            zoneId = kernel.timezone,
+        )
+        val answer = model.generateReply(requestMessages, emptyList())
         if (answer.getTools().isNotEmpty() || answer.toText().trim() == "<no-feedback/>") return null
         val text = OutwardTextSanitizer.sanitize(answer.toText(), kernel.router.forbiddenToolNames).take(160).trim()
         val normalized = text.filter(Char::isLetterOrDigit)

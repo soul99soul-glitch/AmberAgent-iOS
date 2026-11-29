@@ -195,6 +195,7 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
             conversationId = ruleConversation,
             recordHit = true,
         )
+        val routerWillAppendUser = input.activeTasks.isNotEmpty() || input.events.any { it.kind != "user_message" }
         kernel.contextManager.prepareRequestMessages(
             systemPrompt = kernel.soulStore.renderRouterSystemPrompt(
                 routerInstructions = ModelRouterBrain.DEFAULT_ROUTER_SYSTEM_PROMPT,
@@ -202,6 +203,7 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
             ),
             memories = memories, conversationId = conversationId.toString(),
             historyMessages = history, tokenBudget = kernel.contextWindowTokens,
+            includeCurrentTime = !routerWillAppendUser,
         )
     }
 

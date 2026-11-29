@@ -236,7 +236,22 @@ class WorkerContextProjectionTest {
                 assertTrue(req[0].toText().isNotBlank(), "step ${idx + 1}: [0] must contain soul/system prompt")
                 assertTrue(req.size >= 2, "step ${idx + 1}: must have anchor at [1]")
                 assertEquals(MessageRole.USER, req[1].role, "step ${idx + 1}: [1] must be USER (A6)")
-                assertEquals(rawAnchorText, req[1].toText(), "step ${idx + 1}: [1] must match brief verbatim")
+                val lastUserIdx = req.indexOfLast { it.role == MessageRole.USER }
+                if (lastUserIdx == 1) {
+                    val lastTextPart = req[1].parts.lastOrNull() as? UIMessagePart.Text
+                    assertTrue(
+                        lastTextPart != null && lastTextPart.text.trim().startsWith("<current-time>"),
+                        "step ${idx + 1}: last USER message must carry <current-time>",
+                    )
+                    assertEquals(
+                        rawAnchorText,
+                        req[1].copy(parts = req[1].parts.dropLast(1)).toText(),
+                        "step ${idx + 1}: [1] must match brief verbatim before ephemeral <current-time>",
+                    )
+                } else {
+                    assertEquals(rawAnchorText, req[1].toText(), "step ${idx + 1}: [1] must match brief verbatim")
+                    assertTrue(req[lastUserIdx].toText().contains("<current-time>"), "step ${idx + 1}: last USER message must carry <current-time>")
+                }
 
                 // A4: <agent_memory> appears at most once across the entire request
                 val memoryTagCount = req.sumOf { msg ->

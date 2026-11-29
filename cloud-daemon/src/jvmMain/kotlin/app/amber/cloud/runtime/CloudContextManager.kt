@@ -3,6 +3,7 @@ package app.amber.cloud.runtime
 import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.cloud.config.CloudDaemonConfig
 import app.amber.cloud.security.CredentialRedactor
 import app.amber.core.context.CompactPlan
 import app.amber.core.context.CompactPolicy
@@ -16,6 +17,7 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.time.ZoneId
 import kotlin.math.max
 import kotlin.uuid.Uuid
 
@@ -48,6 +50,8 @@ class CloudContextManager(
         maxSummaryTokens = 2_000,
     ),
     private val minDeltaMessages: Int = 4,
+    private val zoneIdProvider: () -> ZoneId = { CloudDaemonConfig.DEFAULT_ZONE_ID },
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
 
@@ -221,6 +225,7 @@ class CloudContextManager(
             conversationId = conversationId,
             historyMessages = messages,
             tokenBudget = contextWindowTokens,
+            includeCurrentTime = false,
         )
         return CompactResult(
             status = plan.reason,
@@ -235,7 +240,7 @@ class CloudContextManager(
      * Assembles model request messages while enforcing:
      * 1. Stable L0 System Prompt prefix (`MessageRole.SYSTEM` is ALWAYS first and NEVER evicted by budget fitting - Defect #7).
      * 2. Schema v2 `<context-handoff>` injected as a user message when a checkpoint covers earlier turns.
-     * 3. Dynamic `<memory-context>` appended only to the final user turn (preserving L0 prefix cache hits).
+     * 3. Dynamic `<memory-context>` and ephemeral `<current-time>` appended only to the final user turn (preserving L0 prefix cache hits).
      */
     fun prepareRequestMessages(
         systemPrompt: String,
@@ -243,6 +248,7 @@ class CloudContextManager(
         conversationId: String,
         historyMessages: List<UIMessage>,
         tokenBudget: Int = 32_000,
+        includeCurrentTime: Boolean = true,
     ): List<UIMessage> {
         val coreMemories = memories.filter { it.scope == MemoryScope.CORE || it.pinned }
         val dynamicMemories = memories.filterNot { it.scope == MemoryScope.CORE || it.pinned }
@@ -289,10 +295,17 @@ class CloudContextManager(
             UIMessage.user(handoffText)
         }
 
+        val currentTimeTag = if (includeCurrentTime) {
+            formatCurrentTimeTag(nowEpochMs = clockMs(), zoneId = zoneIdProvider())
+        } else {
+            null
+        }
+        val currentTimeTokens = currentTimeTag?.let(::estimateCurrentTimeTokens) ?: 0
+
         // Defect #7: System messages are pinned and non-evictable!
         val systemTokens = estimateTokens(pinnedSystemMessages)
         val handoffTokens = handoffMessage?.let(::estimateTokens) ?: 0
-        val remainingBudget = max(64, tokenBudget - systemTokens - handoffTokens)
+        val remainingBudget = max(64, tokenBudget - systemTokens - handoffTokens - currentTimeTokens)
 
         val keptTail = mutableListOf<UIMessage>()
         var usedTokens = 0
@@ -305,19 +318,29 @@ class CloudContextManager(
             usedTokens += msgTokens
         }
 
-        // Attach dynamic memories only to the last user message so L0 system prefix stays cache-hot
-        if (dynamicMemories.isNotEmpty() && keptTail.isNotEmpty()) {
+        // Attach dynamic memories and ephemeral current time only to the last user message so L0 system prefix stays cache-hot
+        if (keptTail.isNotEmpty()) {
             val lastUserIdx = keptTail.indexOfLast { it.role == MessageRole.USER }
             if (lastUserIdx >= 0) {
                 val target = keptTail[lastUserIdx]
-                val memoryBlock = buildString {
-                    append("\n\n<memory-context>\n")
-                    dynamicMemories.forEach { append("- ").append(CredentialRedactor.redact(it.content)).append('\n') }
-                    append("</memory-context>")
+                val extraParts = buildList {
+                    if (dynamicMemories.isNotEmpty()) {
+                        val memoryBlock = buildString {
+                            append("\n\n<memory-context>\n")
+                            dynamicMemories.forEach { append("- ").append(CredentialRedactor.redact(it.content)).append('\n') }
+                            append("</memory-context>")
+                        }
+                        add(UIMessagePart.Text(memoryBlock))
+                    }
+                    if (currentTimeTag != null && target.parts.none { it is UIMessagePart.Text && it.text.contains("<current-time>") }) {
+                        add(UIMessagePart.Text("\n\n$currentTimeTag"))
+                    }
                 }
-                keptTail[lastUserIdx] = target.copy(
-                    parts = target.parts + UIMessagePart.Text(memoryBlock)
-                )
+                if (extraParts.isNotEmpty()) {
+                    keptTail[lastUserIdx] = target.copy(
+                        parts = target.parts + extraParts
+                    )
+                }
             }
         }
 

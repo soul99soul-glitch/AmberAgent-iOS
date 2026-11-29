@@ -9,8 +9,13 @@ import app.amber.cloud.runtime.CloudToolRegistry
 import app.amber.cloud.runtime.ExecutionScope
 import app.amber.cloud.security.CredentialRedactor
 import app.amber.cloud.agents.AgentProfile
+import app.amber.cloud.config.CloudDaemonConfig
 import app.amber.cloud.runtime.CloudContextManager
 import app.amber.cloud.runtime.CloudMemoryStore
+import app.amber.cloud.runtime.appendCurrentTimeToLastUserMessage
+import app.amber.cloud.runtime.estimateCurrentTimeTokens
+import app.amber.cloud.runtime.formatCurrentTimeTag
+import app.amber.cloud.runtime.hasCurrentTimeTag
 import app.amber.cloud.soul.CloudSoulStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -20,6 +25,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.json.*
 import kotlinx.serialization.json.JsonObject
@@ -42,6 +48,8 @@ class ModelRouterBrain(
     private val systemPrompt: String = DEFAULT_ROUTER_SYSTEM_PROMPT,
     private val maxReadSteps: Int = 2,
     private val contextMessages: suspend (RouterTurnInput) -> List<UIMessage> = { emptyList() },
+    private val zoneIdProvider: () -> ZoneId = { CloudDaemonConfig.DEFAULT_ZONE_ID },
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) : RouterBrain {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -72,6 +80,15 @@ class ModelRouterBrain(
                     append(CredentialRedactor.redact(input.batchPrompt))
                 }
             )
+        }
+        if (!hasCurrentTimeTag(messages)) {
+            val withTime = appendCurrentTimeToLastUserMessage(
+                messages = messages,
+                nowEpochMs = clockMs(),
+                zoneId = zoneIdProvider(),
+            )
+            messages.clear()
+            messages.addAll(withTime)
         }
         val dispatch = mutableListOf<WorkItemSubmissionSpec>()
         val steer = mutableListOf<RouterSteer>()
@@ -148,6 +165,8 @@ class ModelWorkerTurnRunner(
     private val contextManager: CloudContextManager? = null,
     private val contextWindowTokens: Int = 32_000,
     private val activityThrottleMs: Long = 30_000L,
+    private val zoneIdProvider: () -> ZoneId = { CloudDaemonConfig.DEFAULT_ZONE_ID },
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -356,7 +375,7 @@ class ModelWorkerTurnRunner(
         }
     }
 
-    private fun projectWorkerRequestMessages(
+    internal fun projectWorkerRequestMessages(
         sessionId: String,
         workItemId: String,
         systemPrompt: String,
@@ -395,33 +414,43 @@ class ModelWorkerTurnRunner(
             projectMessageOutputs(msg, inRecentWindow)
         }
 
+        val nowMs = clockMs()
+        val zoneId = zoneIdProvider()
+        val currentTimeTokens = estimateCurrentTimeTokens(formatCurrentTimeTag(nowMs, zoneId))
+
         val manager = contextManager
         if (manager == null) {
-            return buildList {
+            val assembled = buildList {
                 add(UIMessage.system(systemPrompt))
                 if (anchorMessage != null) add(anchorMessage)
                 addAll(projectedHistory)
             }
+            return appendCurrentTimeToLastUserMessage(assembled, nowEpochMs = nowMs, zoneId = zoneId)
         }
 
         val anchorTokens = anchorMessage?.let { manager.estimateTokens(it) } ?: 0
         manager.compactIfNeeded(sessionId, projectedHistory, contextWindowTokens)
-        val remainingBudget = (contextWindowTokens - anchorTokens).coerceAtLeast(64)
+        val remainingBudget = (contextWindowTokens - anchorTokens - currentTimeTokens).coerceAtLeast(64)
         val prepared = manager.prepareRequestMessages(
             systemPrompt = systemPrompt,
             memories = emptyList(),
             conversationId = sessionId,
             historyMessages = projectedHistory,
             tokenBudget = remainingBudget,
+            includeCurrentTime = false,
         )
-        if (anchorMessage == null) return prepared
-        val insertIndex = prepared.indexOfFirst { it.role != MessageRole.SYSTEM }
-            .let { if (it < 0) prepared.size else it }
-        return buildList(prepared.size + 1) {
-            addAll(prepared.subList(0, insertIndex))
-            add(anchorMessage)
-            addAll(prepared.subList(insertIndex, prepared.size))
+        val assembled = if (anchorMessage == null) {
+            prepared
+        } else {
+            val insertIndex = prepared.indexOfFirst { it.role != MessageRole.SYSTEM }
+                .let { if (it < 0) prepared.size else it }
+            buildList(prepared.size + 1) {
+                addAll(prepared.subList(0, insertIndex))
+                add(anchorMessage)
+                addAll(prepared.subList(insertIndex, prepared.size))
+            }
         }
+        return appendCurrentTimeToLastUserMessage(assembled, nowEpochMs = nowMs, zoneId = zoneId)
     }
 
     private fun projectMessageOutputs(message: UIMessage, inRecentWindow: Boolean): UIMessage {

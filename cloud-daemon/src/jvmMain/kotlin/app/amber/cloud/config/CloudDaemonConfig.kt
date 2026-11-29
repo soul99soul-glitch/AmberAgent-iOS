@@ -57,8 +57,11 @@ data class CloudDaemonConfig(
     val apnsTeamId: String = "",
     val apnsTopic: String = "",
     val apnsP8File: String = "",
+    val timezone: String = DEFAULT_TIMEZONE,
 ) {
-    fun toQuietHoursConfig(zoneId: ZoneId = ZoneId.of("Asia/Shanghai")): QuietHoursConfig {
+    fun resolveZoneId(): ZoneId = parseZoneIdOrDefault(timezone)
+
+    fun toQuietHoursConfig(zoneId: ZoneId = resolveZoneId()): QuietHoursConfig {
         val start = runCatching { LocalTime.parse(quietHoursStart.trim()) }.getOrDefault(LocalTime.of(23, 0))
         val end = runCatching { LocalTime.parse(quietHoursEnd.trim()) }.getOrDefault(LocalTime.of(8, 0))
         return QuietHoursConfig(
@@ -69,11 +72,22 @@ data class CloudDaemonConfig(
         )
     }
 
-    fun toInterruptionBudgetConfig(zoneId: ZoneId = ZoneId.of("Asia/Shanghai")): InterruptionBudgetConfig {
+    fun toInterruptionBudgetConfig(zoneId: ZoneId = resolveZoneId()): InterruptionBudgetConfig {
         return InterruptionBudgetConfig(
             dailyMaxPushes = dailyMaxPushes.coerceAtLeast(1),
             zoneId = zoneId,
         )
+    }
+
+    companion object {
+        const val DEFAULT_TIMEZONE: String = "Asia/Shanghai"
+        val DEFAULT_ZONE_ID: ZoneId = ZoneId.of(DEFAULT_TIMEZONE)
+
+        fun parseZoneIdOrDefault(raw: String?): ZoneId {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) return DEFAULT_ZONE_ID
+            return runCatching { ZoneId.of(trimmed) }.getOrDefault(DEFAULT_ZONE_ID)
+        }
     }
 }
 
@@ -151,6 +165,9 @@ object CloudConfigLoader {
     const val KEY_APNS_P8_FILE = "push.apns_p8_file"
     const val ENV_APNS_P8_FILE = "AMBER_APNS_P8_FILE"
     const val KEY_APNS_P8 = "push.apns_p8"
+
+    const val KEY_TIMEZONE = "timezone"
+    const val ENV_TIMEZONE = "AMBER_TIMEZONE"
 
     private val SECRET_MAPPINGS = listOf(
         KEY_TELEGRAM_BOT_TOKEN to ENV_TELEGRAM_BOT_TOKEN,
@@ -232,6 +249,7 @@ object CloudConfigLoader {
             apnsTeamId = resolveValue(KEY_APNS_TEAM_ID, ENV_APNS_TEAM_ID).orEmpty(),
             apnsTopic = resolveValue(KEY_APNS_TOPIC, ENV_APNS_TOPIC).orEmpty(),
             apnsP8File = resolveValue(KEY_APNS_P8_FILE, ENV_APNS_P8_FILE).orEmpty(),
+            timezone = CloudDaemonConfig.parseZoneIdOrDefault(resolveValue(KEY_TIMEZONE, ENV_TIMEZONE)).id,
         )
         vault.getSecret(KEY_APNS_P8)?.let { logger.registerLiteral(it) }
 

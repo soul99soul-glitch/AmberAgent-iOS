@@ -169,6 +169,8 @@ class CloudAgentKernel(
     val workerApprovalTtlMs: Long = 30 * 60_000L,
     proactiveHttpClient: io.ktor.client.HttpClient? = null,
     proactiveDnsResolver: (String) -> List<java.net.InetAddress> = { java.net.InetAddress.getAllByName(it).toList() },
+    val timezone: java.time.ZoneId = proactiveEngine.restraintGate.budgetConfig.zoneId,
+    val clockMs: () -> Long = System::currentTimeMillis,
 ) : ChannelIngress {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -198,7 +200,11 @@ class CloudAgentKernel(
             s.put(app.amber.cloud.soul.SoulPutRequestDto(soulMarkdown = md, isDefault = md.isBlank(), source = "memory_store"))
         }
     }
-    val contextManager = CloudContextManager(checkpointsDir)
+    val contextManager = CloudContextManager(
+        checkpointsDir = checkpointsDir,
+        zoneIdProvider = { timezone },
+        clockMs = clockMs,
+    )
     val toolRegistry = CloudToolRegistry()
     val taskProcesses = app.amber.cloud.tasks.TaskProcessRunner(File(dataDir, "toolchain").also { it.mkdirs() })
     val taskWorkspace = app.amber.cloud.tasks.TaskWorkspace(File(dataDir, "task-workspaces"), taskProcesses)
@@ -252,6 +258,8 @@ class CloudAgentKernel(
         proceduralRuleStore = proceduralRuleStore,
         contextManager = contextManager,
         contextWindowTokens = contextWindowTokens,
+        zoneIdProvider = { timezone },
+        clockMs = clockMs,
     )
     val router: CloudRouter
     private val routerIngress by lazy { CloudRouterIngress(this) }
@@ -453,6 +461,8 @@ class CloudAgentKernel(
                 modelSnapshot = { configurationManager?.snapshot()?.model ?: modelClient },
                 routerTools = { r.routerTools },
                 contextMessages = { input -> routerIngress.contextMessages(input) },
+                zoneIdProvider = { timezone },
+                clockMs = clockMs,
             )
         }
         // Wire gateway decision callbacks into the kernel (V2 Worker approvals must precede V1)
