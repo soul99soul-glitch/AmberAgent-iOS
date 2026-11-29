@@ -31,6 +31,7 @@ struct DesktopCloudSelfSettingsView: View {
                 }
                 if store.connection != nil {
                     remoteConfigCard
+                    deviceConnectorsCard
                     importCard
                     proceduralRulesCard
                     DisclosureGroup("连接详情", isExpanded: $showTechnical) {
@@ -89,6 +90,98 @@ struct DesktopCloudSelfSettingsView: View {
             if let rule = rulePendingRevoke {
                 Text("「\(rule.title)」移除后将立即失效且不可恢复；如需再次启用，需要重新添加并确认。")
             }
+        }
+    }
+
+    // MARK: device connectors (P3 L1)
+
+    private var deviceConnectorsCard: some View {
+        card {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("本机只读连接器（P3 L1）")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.ink)
+                    Spacer()
+                    Text(deviceLoopStatusLabel)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(store.deviceToolLoop?.state == .live ? DesktopTheme.accent : DesktopTheme.inkTertiary)
+                }
+                Text("仅开放只读能力，所有开关默认关闭；关闭后本机直接返回拒绝。私人邮件摘录仅限你授权的原生私聊与当前主模型。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Toggle("Gmail 只读检索与摘录（gws 固定白名单）", isOn: Binding(
+                    get: { store.deviceToolConsent.mailRead },
+                    set: { store.deviceToolConsent.mailRead = $0 }
+                ))
+                .font(.system(size: 12))
+                if store.deviceToolConsent.mailRead {
+                    HStack(spacing: 8) {
+                        TextField("绑定 Gmail 邮箱（如 me@gmail.com）", text: Binding(
+                            get: { store.deviceToolConsent.gmailAccountBinding },
+                            set: { store.deviceToolConsent.gmailAccountBinding = $0 }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                        TextField("gws 绝对路径", text: Binding(
+                            get: { store.deviceToolConsent.gwsExecutablePath },
+                            set: { store.deviceToolConsent.gwsExecutablePath = $0 }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                    }
+                    if let paused = store.deviceToolConsent.state.mailPausedReason {
+                        Text("Gmail 来源已暂停（\(paused)），请检查授权或重新开启开关。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(DesktopTheme.danger)
+                    }
+                }
+                Toggle("Apple 日历只读", isOn: Binding(
+                    get: { store.deviceToolConsent.calendar },
+                    set: { store.deviceToolConsent.calendar = $0 }
+                ))
+                .font(.system(size: 12))
+                Toggle("Apple 提醒事项只读", isOn: Binding(
+                    get: { store.deviceToolConsent.reminders },
+                    set: { store.deviceToolConsent.reminders = $0 }
+                ))
+                .font(.system(size: 12))
+                Toggle("本机历史会话只读搜索", isOn: Binding(
+                    get: { store.deviceToolConsent.history },
+                    set: { store.deviceToolConsent.history = $0 }
+                ))
+                .font(.system(size: 12))
+                Toggle("本机非敏感记忆只读搜索", isOn: Binding(
+                    get: { store.deviceToolConsent.memory },
+                    set: { store.deviceToolConsent.memory = $0 }
+                ))
+                .font(.system(size: 12))
+
+                if let lastSuccess = store.deviceToolConsent.latestSuccessAtMs() {
+                    let formatted = Date(timeIntervalSince1970: Double(lastSuccess) / 1_000.0)
+                        .formatted(date: .abbreviated, time: .shortened)
+                    Text("最近成功读取：\(formatted)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                }
+                if let failure = store.deviceToolConsent.latestFailureCategory() {
+                    Text("最近失败类别：\(failure)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(DesktopTheme.danger)
+                }
+            }
+        }
+    }
+
+    private var deviceLoopStatusLabel: String {
+        switch store.deviceToolLoop?.state {
+        case .live: "长轮询在线 (live)"
+        case .connecting: "连接中…"
+        case .offline: "离线 (offline)"
+        case .revoked: "已吊销"
+        case .stopped, .none: "未启动"
         }
     }
 

@@ -76,8 +76,14 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
             try {
                 val after=call.request.queryParameters["after"]?.toLong()?:0
                 val limit=call.request.queryParameters["limit"]?.toInt()?:100
-                val page = kernel.orchestrationStore.dialogue.page(after, limit, legacyClient = call.isLegacyClient())
-                    .copy(soulRevision = kernel.soulStore.currentRevision())
+                val conversationId=call.request.queryParameters["conversationId"]?.trim()?.takeIf { it.isNotEmpty() }
+                val page = kernel.orchestrationStore.dialogue.page(
+                    after = after,
+                    limit = limit,
+                    legacyClient = call.isLegacyClient(),
+                    conversationId = conversationId,
+                    viewerIsOwner = true,
+                ).copy(soulRevision = kernel.soulStore.currentRevision())
                 call.respondText(json.encodeToString(page),ContentType.Application.Json)
             }catch(_:IllegalArgumentException){call.error(400,"invalid_cursor")}
         }

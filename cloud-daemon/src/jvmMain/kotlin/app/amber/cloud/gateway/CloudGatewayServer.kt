@@ -91,6 +91,7 @@ fun Application.configureCloudGateway(
     if (soulStore != null) configureSoulRoutes(state, soulStore, agentApi)
     if (ruleStore != null) configureProceduralRuleRoutes(state, ruleStore)
     if (proactiveKernel != null) configureProactiveRoutes(state, proactiveKernel)
+    configureDeviceToolRoutes(state, state.deviceToolMailbox)
 
     suspend fun ApplicationCall.respondJson(status: Int, payload: String) {
         respondText(

@@ -132,6 +132,7 @@ actor DesktopCloudClient {
     private let token: String?
     private let session: URLSession
     private let slowSession: URLSession
+    private let longPollSession: URLSession
     private var preferredAddress: String?
 
     init(addrs: [String], port: Int, fingerprint: String, token: String?) {
@@ -146,11 +147,13 @@ actor DesktopCloudClient {
         }
         session = makeSession(timeout: 5)
         slowSession = makeSession(timeout: 25)
+        longPollSession = makeSession(timeout: 35)
     }
 
     deinit {
         session.invalidateAndCancel()
         slowSession.invalidateAndCancel()
+        longPollSession.invalidateAndCancel()
     }
 
     struct PairResponse: Decodable, Sendable {
@@ -245,6 +248,45 @@ actor DesktopCloudClient {
         _ = try await send("POST", "/v1/unpair")
     }
 
+    // MARK: - P3 Device Self-Service Endpoints
+
+    func putDeviceCapabilities(_ payload: DesktopDeviceCapabilitiesPayload) async throws {
+        let encoded = try JSONEncoder().encode(payload)
+        _ = try await send("PUT", "/v2/devices/self/capabilities", rawBody: encoded)
+    }
+
+    func pollDeviceCalls(waitSeconds: Int = 25) async throws -> [DesktopDeviceCallItem] {
+        let clamped = min(max(0, waitSeconds), 25)
+        let data = try await send("GET", "/v2/devices/self/calls?wait=\(clamped)", longPoll: true)
+        guard let rawArray = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            throw DesktopCloudError.invalidResponse
+        }
+        return rawArray.compactMap { entry in
+            guard let callId = entry["callId"] as? String,
+                  let tool = entry["tool"] as? String else { return nil }
+            let rawArgs = (entry["args"] as? [String: Any]) ?? [:]
+            let deadlineAt = (entry["deadlineAt"] as? NSNumber)?.int64Value ?? 0
+            return DesktopDeviceCallItem(
+                callId: callId,
+                tool: tool,
+                args: rawArgs.mapValues(AnySendableValue.from(jsonObject:)),
+                deadlineAt: deadlineAt
+            )
+        }
+    }
+
+    func submitDeviceCallResult(callId: String, payload: DesktopDeviceCallResultPayload) async throws -> Int {
+        let body = try payload.encodeJSONData()
+        let encodedID = callId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? callId
+        let (status, data) = try await sendRaw("POST", "/v2/devices/self/calls/\(encodedID)/result", rawBody: body)
+        if status == 401 { throw DesktopCloudError.unauthorized }
+        if status == 200 || status == 409 || status == 410 || status == 404 || status == 400 {
+            return status
+        }
+        if let mapped = Self.responseError(status: status, data: data) { throw mapped }
+        return status
+    }
+
     func decode<T: Decodable>(_ data: Data) throws -> T {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
@@ -261,9 +303,10 @@ actor DesktopCloudClient {
         _ path: String,
         body: [String: Any]? = nil,
         rawBody: Data? = nil,
-        slow: Bool = false
+        slow: Bool = false,
+        longPoll: Bool = false
     ) async throws -> Data {
-        let (status, data) = try await sendRaw(method, path, body: body, rawBody: rawBody, slow: slow)
+        let (status, data) = try await sendRaw(method, path, body: body, rawBody: rawBody, slow: slow, longPoll: longPoll)
         if let mapped = Self.responseError(status: status, data: data) { throw mapped }
         return data
     }
@@ -273,7 +316,8 @@ actor DesktopCloudClient {
         _ path: String,
         body: [String: Any]? = nil,
         rawBody: Data? = nil,
-        slow: Bool = false
+        slow: Bool = false,
+        longPoll: Bool = false
     ) async throws -> (status: Int, data: Data) {
         let bodyData = try rawBody ?? body.map { try JSONSerialization.data(withJSONObject: $0) }
         let ordered = preferredAddress.map { [$0] + addrs.filter { $0 != preferredAddress } } ?? addrs
@@ -288,7 +332,8 @@ actor DesktopCloudClient {
             let data: Data
             let response: URLResponse
             do {
-                (data, response) = try await (slow ? slowSession : session).data(for: request)
+                let targetSession = longPoll ? longPollSession : (slow ? slowSession : session)
+                (data, response) = try await targetSession.data(for: request)
             } catch {
                 if Task.isCancelled { throw CancellationError() }
                 // The pinning delegate cancels the challenge on mismatch, which surfaces as `.cancelled`.

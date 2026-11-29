@@ -1,0 +1,722 @@
+package app.amber.cloud.gateway
+
+import app.amber.cloud.runtime.ToolRiskPolicy
+import app.amber.cloud.security.CredentialRedactor
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import java.security.SecureRandom
+import java.util.ArrayDeque
+
+@Serializable
+data class DeviceCapabilitiesRequest(
+    val protocol: String = "",
+    val appVersion: String = "",
+    val platform: String = "",
+    val tools: List<String> = emptyList(),
+    val consent: Map<String, Boolean> = emptyMap(),
+    val accountBinding: String? = null,
+    val lastReadAtMs: Long? = null,
+    val lastErrorCategory: String? = null,
+)
+
+@Serializable
+data class DeviceCapabilitiesSnapshot(
+    val deviceId: String,
+    val deviceName: String,
+    val platform: String,
+    val protocol: String,
+    val appVersion: String,
+    val tools: List<String>,
+    val consent: Map<String, Boolean>,
+    val accountBinding: String? = null,
+    val lastReadAtMs: Long? = null,
+    val lastErrorCategory: String? = null,
+    val live: Boolean,
+    val updatedAtMs: Long,
+)
+
+@Serializable
+data class DeviceCallPollItem(
+    val callId: String,
+    val tool: String,
+    val args: JsonObject,
+    val deadlineAt: Long,
+)
+
+@Serializable
+data class DeviceCallResultRequest(
+    val status: String,
+    val result: JsonElement = JsonObject(emptyMap()),
+    val durationMs: Long? = null,
+)
+
+enum class DeviceCallState {
+    QUEUED,
+    DELIVERED,
+    COMPLETED,
+    FAILED,
+    DENIED,
+    EXPIRED,
+    CANCELLED,
+    ;
+
+    val isTerminal: Boolean
+        get() = this == COMPLETED || this == FAILED || this == DENIED || this == EXPIRED || this == CANCELLED
+}
+
+sealed interface DeviceCallSubmitOutcome {
+    data class Accepted(val replayed: Boolean, val status: String) : DeviceCallSubmitOutcome
+    data object Cancelled : DeviceCallSubmitOutcome
+    data object Expired : DeviceCallSubmitOutcome
+    data object NotFound : DeviceCallSubmitOutcome
+    data class Invalid(val reason: String) : DeviceCallSubmitOutcome
+}
+
+sealed interface DeviceInvokeOutcome {
+    data class Completed(
+        val callId: String,
+        val deviceId: String,
+        val status: String,
+        val result: JsonElement,
+        val durationMs: Long?,
+        val capturedAtMs: Long,
+    ) : DeviceInvokeOutcome
+
+    data class Error(
+        val code: String,
+        val message: String,
+        val deviceId: String? = null,
+        val callId: String? = null,
+        val reason: String? = null,
+        val retryAfterSeconds: Long? = null,
+    ) : DeviceInvokeOutcome
+}
+
+/**
+ * Pure in-memory P3 mailbox and device capability registry.
+ *
+ * - No SQLite persistence: after a cloud daemon restart, all prior in-flight calls are gone (semantically expired).
+ * - Device identity comes exclusively from authenticated [PairedDevice] via Bearer token.
+ * - Tool schemas/descriptions are static server-side definitions; devices only announce supported L1 tool names and consents.
+ * - Two-state liveness (`live` / `offline`): live while a long-poll waiter is active or within [LIVE_GRACE_MS] of the last poll return.
+ */
+class DeviceToolMailbox(
+    internal val clockMs: () -> Long = System::currentTimeMillis,
+) {
+    private val lock = Any()
+    private val secureRandom = SecureRandom()
+
+    private data class StoredCapabilities(
+        val deviceId: String,
+        val deviceName: String,
+        val platform: String,
+        val protocol: String,
+        val appVersion: String,
+        val tools: Set<String>,
+        val consent: Map<String, Boolean>,
+        val accountBinding: String?,
+        val lastReadAtMs: Long?,
+        val lastErrorCategory: String?,
+        val updatedAtMs: Long,
+    )
+
+    private data class DeviceLiveness(
+        var activePollers: Int = 0,
+        var lastPollReturnMs: Long = 0L,
+        var lastActiveAtMs: Long = 0L,
+        var waiter: CompletableDeferred<Unit>? = null,
+    )
+
+    private data class CallRecord(
+        val callId: String,
+        val deviceId: String,
+        val tool: String,
+        val args: JsonObject,
+        val background: Boolean,
+        val createdAtMs: Long,
+        val deadlineAtMs: Long,
+        var state: DeviceCallState = DeviceCallState.QUEUED,
+        var terminalAtMs: Long? = null,
+        var submittedStatus: String? = null,
+        var submittedResult: JsonElement? = null,
+        var submittedDurationMs: Long? = null,
+        val completion: CompletableDeferred<DeviceInvokeOutcome> = CompletableDeferred(),
+    )
+
+    private val capabilitiesByDevice = LinkedHashMap<String, StoredCapabilities>()
+    private val livenessByDevice = LinkedHashMap<String, DeviceLiveness>()
+    private val callsById = LinkedHashMap<String, CallRecord>()
+    private val rateWindowByDevice = LinkedHashMap<String, ArrayDeque<Long>>()
+
+    fun updateCapabilities(device: PairedDevice, request: DeviceCapabilitiesRequest): Result<DeviceCapabilitiesSnapshot> {
+        val protocol = request.protocol.trim()
+        if (protocol != PROTOCOL_VERSION) {
+            return Result.failure(IllegalArgumentException("invalid_protocol"))
+        }
+        val normalizedPlatform = device.platform.trim().lowercase().ifEmpty { request.platform.trim().lowercase() }
+        if (normalizedPlatform !in ALLOWED_PLATFORMS) {
+            return Result.failure(IllegalArgumentException("invalid_platform"))
+        }
+        // Only known static P3 L1 tools are accepted; unknown/L2/L3 tools are silently dropped here and rejected at call time.
+        val filteredTools = request.tools
+            .map { it.trim() }
+            .filter { it in ToolRiskPolicy.P3_DEVICE_L1_TOOLS }
+            .toSet()
+        val normalizedConsent = buildMap {
+            for ((k, v) in request.consent) {
+                val key = k.trim()
+                if (key in ALLOWED_CONSENT_KEYS) put(key, v)
+            }
+        }
+        val safeBinding = request.accountBinding
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { CredentialRedactor.redact(it).take(160) }
+        val safeErrorCategory = request.lastErrorCategory
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { CredentialRedactor.redact(it).take(64) }
+
+        val now = clockMs()
+        val stored = StoredCapabilities(
+            deviceId = device.id,
+            deviceName = device.name,
+            platform = normalizedPlatform,
+            protocol = protocol,
+            appVersion = request.appVersion.trim().take(48),
+            tools = filteredTools,
+            consent = normalizedConsent,
+            accountBinding = safeBinding,
+            lastReadAtMs = request.lastReadAtMs?.takeIf { it >= 0L },
+            lastErrorCategory = safeErrorCategory,
+            updatedAtMs = now,
+        )
+        val snapshot = synchronized(lock) {
+            capabilitiesByDevice[device.id] = stored
+            val liveness = livenessByDevice.getOrPut(device.id) { DeviceLiveness() }
+            liveness.lastActiveAtMs = maxOf(liveness.lastActiveAtMs, now)
+            toSnapshotLocked(stored, now)
+        }
+        return Result.success(snapshot)
+    }
+
+    fun capabilitiesOf(deviceId: String): DeviceCapabilitiesSnapshot? = synchronized(lock) {
+        val now = clockMs()
+        capabilitiesByDevice[deviceId]?.let { toSnapshotLocked(it, now) }
+    }
+
+    fun isLive(deviceId: String): Boolean = synchronized(lock) {
+        isLiveLocked(deviceId, clockMs())
+    }
+
+    private fun isLiveLocked(deviceId: String, now: Long): Boolean {
+        val state = livenessByDevice[deviceId] ?: return false
+        if (state.activePollers > 0) return true
+        return state.lastPollReturnMs > 0L && (now - state.lastPollReturnMs) <= LIVE_GRACE_MS
+    }
+
+    fun listCapabilities(): List<DeviceCapabilitiesSnapshot> = synchronized(lock) {
+        val now = clockMs()
+        capabilitiesByDevice.values.map { toSnapshotLocked(it, now) }
+    }
+
+    /**
+     * Ktor suspending long-poll for `GET /v2/devices/self/calls?wait=0..25`.
+     * Atomically transitions drained calls from `QUEUED` to `DELIVERED`, prioritizing foreground calls.
+     */
+    suspend fun pollCalls(device: PairedDevice, waitSeconds: Int): List<DeviceCallPollItem> {
+        require(waitSeconds in 0..MAX_LONG_POLL_SECONDS) { "invalid_wait" }
+        var waiter: CompletableDeferred<Unit>? = null
+        val immediate = synchronized(lock) {
+            val now = clockMs()
+            expireStaleCallsLocked(now)
+            val liveness = livenessByDevice.getOrPut(device.id) { DeviceLiveness() }
+            liveness.activePollers += 1
+            liveness.lastActiveAtMs = now
+            val drained = drainQueuedForDeviceLocked(device.id, now)
+            if (drained.isEmpty() && waitSeconds > 0) {
+                val existing = liveness.waiter
+                waiter = if (existing != null && !existing.isCompleted) {
+                    existing
+                } else {
+                    CompletableDeferred<Unit>().also { liveness.waiter = it }
+                }
+            }
+            drained
+        }
+        try {
+            if (immediate.isNotEmpty() || waitSeconds == 0) {
+                return immediate
+            }
+            withTimeoutOrNull(waitSeconds * 1_000L) {
+                waiter?.await()
+            }
+            return synchronized(lock) {
+                val now = clockMs()
+                expireStaleCallsLocked(now)
+                drainQueuedForDeviceLocked(device.id, now)
+            }
+        } finally {
+            synchronized(lock) {
+                val now = clockMs()
+                val liveness = livenessByDevice.getOrPut(device.id) { DeviceLiveness() }
+                liveness.activePollers = maxOf(0, liveness.activePollers - 1)
+                liveness.lastPollReturnMs = now
+                liveness.lastActiveAtMs = now
+                if (liveness.activePollers == 0) {
+                    liveness.waiter = null
+                }
+            }
+        }
+    }
+
+    private fun drainQueuedForDeviceLocked(deviceId: String, now: Long): List<DeviceCallPollItem> {
+        val pending = callsById.values
+            .filter { it.deviceId == deviceId && it.state == DeviceCallState.QUEUED && it.deadlineAtMs > now }
+            .sortedWith(compareBy<CallRecord> { it.background }.thenBy { it.createdAtMs })
+        if (pending.isEmpty()) return emptyList()
+        return pending.map { rec ->
+            rec.state = DeviceCallState.DELIVERED
+            DeviceCallPollItem(
+                callId = rec.callId,
+                tool = rec.tool,
+                args = rec.args,
+                deadlineAt = rec.deadlineAtMs,
+            )
+        }
+    }
+
+    /**
+     * Submits a device result for `POST /v2/devices/self/calls/{callId}/result`.
+     * - Unknown or cross-device callId -> [DeviceCallSubmitOutcome.NotFound] (404, indistinguishable)
+     * - Cancelled -> [DeviceCallSubmitOutcome.Cancelled] (409)
+     * - Expired -> [DeviceCallSubmitOutcome.Expired] (410)
+     * - First valid submission wins and replays on duplicate submissions (200).
+     */
+    fun submitResult(
+        device: PairedDevice,
+        callId: String,
+        request: DeviceCallResultRequest,
+    ): DeviceCallSubmitOutcome {
+        val status = request.status.trim().lowercase()
+        if (status !in VALID_RESULT_STATUSES) {
+            return DeviceCallSubmitOutcome.Invalid("invalid_result_status")
+        }
+        val cleanCallId = callId.trim()
+        if (cleanCallId.isEmpty() || cleanCallId.length > 128) {
+            return DeviceCallSubmitOutcome.NotFound
+        }
+        var toComplete: Pair<CompletableDeferred<DeviceInvokeOutcome>, DeviceInvokeOutcome>? = null
+        val outcome: DeviceCallSubmitOutcome = synchronized(lock) {
+            val now = clockMs()
+            expireStaleCallsLocked(now)
+            val record = callsById[cleanCallId] ?: return@synchronized DeviceCallSubmitOutcome.NotFound
+            if (record.deviceId != device.id) {
+                // Deliberately indistinguishable from unknown callId.
+                return@synchronized DeviceCallSubmitOutcome.NotFound
+            }
+            when (record.state) {
+                DeviceCallState.CANCELLED -> DeviceCallSubmitOutcome.Cancelled
+                DeviceCallState.EXPIRED -> DeviceCallSubmitOutcome.Expired
+                DeviceCallState.COMPLETED, DeviceCallState.FAILED, DeviceCallState.DENIED -> {
+                    DeviceCallSubmitOutcome.Accepted(
+                        replayed = true,
+                        status = record.submittedStatus ?: status,
+                    )
+                }
+                DeviceCallState.QUEUED, DeviceCallState.DELIVERED -> {
+                    if (now >= record.deadlineAtMs) {
+                        markExpiredLocked(record, now)
+                        return@synchronized DeviceCallSubmitOutcome.Expired
+                    }
+                    record.state = when (status) {
+                        "ok" -> DeviceCallState.COMPLETED
+                        "denied" -> DeviceCallState.DENIED
+                        else -> DeviceCallState.FAILED
+                    }
+                    record.terminalAtMs = now
+                    record.submittedStatus = status
+                    record.submittedResult = request.result
+                    record.submittedDurationMs = request.durationMs?.coerceAtLeast(0L)
+                    val invokeOutcome = DeviceInvokeOutcome.Completed(
+                        callId = record.callId,
+                        deviceId = record.deviceId,
+                        status = status,
+                        result = request.result,
+                        durationMs = record.submittedDurationMs,
+                        capturedAtMs = now,
+                    )
+                    toComplete = record.completion to invokeOutcome
+                    DeviceCallSubmitOutcome.Accepted(replayed = false, status = status)
+                }
+            }
+        }
+        toComplete?.let { (deferred, value) -> deferred.complete(value) }
+        return outcome
+    }
+
+    /**
+     * Explicitly cancels an in-flight call (e.g. turn stop/cancel). Late results will receive HTTP 409.
+     */
+    fun cancelCall(callId: String): Boolean {
+        var toComplete: CompletableDeferred<DeviceInvokeOutcome>? = null
+        var targetDeviceId: String? = null
+        val cancelled = synchronized(lock) {
+            val now = clockMs()
+            val record = callsById[callId] ?: return@synchronized false
+            if (record.state.isTerminal) return@synchronized false
+            record.state = DeviceCallState.CANCELLED
+            record.terminalAtMs = now
+            toComplete = record.completion
+            targetDeviceId = record.deviceId
+            true
+        }
+        if (cancelled) {
+            toComplete?.complete(
+                DeviceInvokeOutcome.Error(
+                    code = "call_cancelled",
+                    message = "设备调用已取消",
+                    deviceId = targetDeviceId,
+                    callId = callId,
+                )
+            )
+        }
+        return cancelled
+    }
+
+    fun getCallState(callId: String): DeviceCallState? = synchronized(lock) {
+        expireStaleCallsLocked(clockMs())
+        callsById[callId]?.state
+    }
+
+    /**
+     * Selects a target device for `device = "auto"` or an explicit `deviceId`.
+     *
+     * Rules:
+     * - Mail tools (`local_mail_search`, `local_mail_read`) are pinned to the authorized Mac device + `accountBinding`.
+     *   Even if another Mac is live, it will NEVER substitute for a pinned Mac or a different binding.
+     * - Calendar/reminders prefer live `ios`, then `macos`.
+     * - History/memory prefer live `macos`, then `ios`.
+     */
+    fun selectTargetDevice(
+        requestedDevice: String,
+        tool: String,
+        pairedDevices: List<PairedDevice>,
+        requiredAccountBinding: String? = null,
+    ): DeviceSelectionResult = synchronized(lock) {
+        val now = clockMs()
+        val pairedById = pairedDevices.associateBy { it.id }
+        val consentKey = consentKeyForTool(tool)
+        val isMailTool = tool in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS
+
+        if (requestedDevice != "auto") {
+            val paired = pairedById[requestedDevice]
+                ?: return@synchronized DeviceSelectionResult.Error("no_capable_device", "目标设备未配对或不存在")
+            val caps = capabilitiesByDevice[paired.id]
+                ?: return@synchronized DeviceSelectionResult.Error(
+                    if (isLiveLocked(paired.id, now)) "device_unsupported" else "device_offline",
+                    "目标设备当前未声明能力或已离线",
+                    deviceId = paired.id,
+                )
+            if (tool !in caps.tools) {
+                return@synchronized DeviceSelectionResult.Error("device_unsupported", "目标设备不支持 $tool", deviceId = paired.id)
+            }
+            if (consentKey != null && caps.consent[consentKey] != true) {
+                return@synchronized DeviceSelectionResult.Error("device_denied", "目标设备未开启 $consentKey 授权开关", deviceId = paired.id)
+            }
+            if (isMailTool && requiredAccountBinding != null && caps.accountBinding != requiredAccountBinding) {
+                return@synchronized DeviceSelectionResult.Error(
+                    "device_denied",
+                    "目标设备的邮件账号绑定与当前授权不一致",
+                    deviceId = paired.id,
+                )
+            }
+            if (!isLiveLocked(paired.id, now)) {
+                return@synchronized DeviceSelectionResult.Offline(paired.id, caps.platform)
+            }
+            return@synchronized DeviceSelectionResult.Selected(paired.id, caps.platform, caps.accountBinding)
+        }
+
+        val capable = capabilitiesByDevice.values.filter { caps ->
+            caps.deviceId in pairedById &&
+                tool in caps.tools &&
+                (consentKey == null || caps.consent[consentKey] == true) &&
+                (!isMailTool || (caps.platform == "macos" && (requiredAccountBinding == null || caps.accountBinding == requiredAccountBinding)))
+        }
+        if (capable.isEmpty()) {
+            // Check whether a device exists with the tool but consent disabled, so error is accurate.
+            val deniedDevice = capabilitiesByDevice.values.firstOrNull { caps ->
+                caps.deviceId in pairedById && tool in caps.tools && consentKey != null && caps.consent[consentKey] != true
+            }
+            if (deniedDevice != null) {
+                return@synchronized DeviceSelectionResult.Error(
+                    "device_denied",
+                    "设备 ${deniedDevice.deviceName} 已关闭 $consentKey 授权开关",
+                    deviceId = deniedDevice.deviceId,
+                )
+            }
+            return@synchronized DeviceSelectionResult.Error("no_capable_device", "当前没有已授权并支持 $tool 的已配对设备")
+        }
+
+        if (isMailTool && requiredAccountBinding == null) {
+            // Personal mail must be pinned to a single authorized Mac binding; never cross-substitute between multiple Macs.
+            val distinctBindings = capable.map { it.deviceId to it.accountBinding }.distinct()
+            if (distinctBindings.size > 1) {
+                return@synchronized DeviceSelectionResult.Error(
+                    "no_capable_device",
+                    "检测到多台授权邮件的 Mac，请明确指定目标设备 ID 以维持账号绑定边界",
+                )
+            }
+            val bound = capable.single()
+            return@synchronized if (isLiveLocked(bound.deviceId, now)) {
+                DeviceSelectionResult.Selected(bound.deviceId, bound.platform, bound.accountBinding)
+            } else {
+                DeviceSelectionResult.Offline(bound.deviceId, bound.platform)
+            }
+        }
+
+        val liveCapable = capable.filter { isLiveLocked(it.deviceId, now) }
+        if (liveCapable.isEmpty()) {
+            val recent = capable.maxByOrNull { livenessByDevice[it.deviceId]?.lastActiveAtMs ?: it.updatedAtMs }!!
+            return@synchronized DeviceSelectionResult.Offline(recent.deviceId, recent.platform)
+        }
+
+        val preferredPlatform = when (tool) {
+            "local_calendar_list", "local_reminders_list" -> "ios"
+            "local_history_search", "local_memory_search", "local_mail_search", "local_mail_read" -> "macos"
+            else -> ""
+        }
+        val chosen = liveCapable.sortedWith(
+            compareByDescending<StoredCapabilities> { it.platform == preferredPlatform }
+                .thenByDescending { livenessByDevice[it.deviceId]?.lastActiveAtMs ?: it.updatedAtMs }
+        ).first()
+        DeviceSelectionResult.Selected(chosen.deviceId, chosen.platform, chosen.accountBinding)
+    }
+
+    sealed interface DeviceSelectionResult {
+        data class Selected(val deviceId: String, val platform: String, val accountBinding: String?) : DeviceSelectionResult
+        data class Offline(val deviceId: String, val platform: String) : DeviceSelectionResult
+        data class Error(val code: String, val message: String, val deviceId: String? = null) : DeviceSelectionResult
+    }
+
+    /**
+     * Enqueues a call to a `live` device and suspends until result, timeout, or coroutine cancellation.
+     * Never queues onto an `offline` device.
+     */
+    suspend fun invoke(
+        deviceId: String,
+        tool: String,
+        args: JsonObject,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+        background: Boolean = false,
+        requiredAccountBinding: String? = null,
+    ): DeviceInvokeOutcome {
+        val clampedTimeoutMs = timeoutMs.coerceIn(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+        val consentKey = consentKeyForTool(tool)
+        val isMailTool = tool in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS
+
+        val created: CallRecord = synchronized(lock) {
+            val now = clockMs()
+            expireStaleCallsLocked(now)
+            pruneOldTerminalCallsLocked(now)
+
+            val caps = capabilitiesByDevice[deviceId]
+                ?: return DeviceInvokeOutcome.Error(
+                    code = if (isLiveLocked(deviceId, now)) "device_unsupported" else "device_offline",
+                    message = "目标设备未上报能力或当前离线",
+                    deviceId = deviceId,
+                )
+            if (tool !in caps.tools) {
+                return DeviceInvokeOutcome.Error("device_unsupported", "目标设备不支持 $tool", deviceId = deviceId)
+            }
+            if (consentKey != null && caps.consent[consentKey] != true) {
+                return DeviceInvokeOutcome.Error("device_denied", "目标设备未开启 $consentKey 授权开关", deviceId = deviceId)
+            }
+            if (isMailTool && requiredAccountBinding != null && caps.accountBinding != requiredAccountBinding) {
+                return DeviceInvokeOutcome.Error("device_denied", "目标设备邮件账号绑定不一致", deviceId = deviceId)
+            }
+            if (!isLiveLocked(deviceId, now)) {
+                return DeviceInvokeOutcome.Error("device_offline", "目标设备当前离线", deviceId = deviceId)
+            }
+
+            // Concurrency limit: max 2 in-flight per device; max 1 background to preserve 1 foreground slot.
+            val inflight = callsById.values.filter { it.deviceId == deviceId && !it.state.isTerminal }
+            if (inflight.size >= MAX_CONCURRENT_PER_DEVICE) {
+                return DeviceInvokeOutcome.Error("rate_limited", "设备并发调用已达上限（≤$MAX_CONCURRENT_PER_DEVICE）", deviceId = deviceId)
+            }
+            if (background && inflight.count { it.background } >= MAX_BACKGROUND_CONCURRENT_PER_DEVICE) {
+                return DeviceInvokeOutcome.Error("rate_limited", "设备后台读并发已达上限（为前台保留 1 个执行位）", deviceId = deviceId)
+            }
+
+            // Rate limit: max 6 calls per minute per device.
+            val window = rateWindowByDevice.getOrPut(deviceId) { ArrayDeque() }
+            while (window.isNotEmpty() && now - window.first() >= RATE_LIMIT_WINDOW_MS) {
+                window.removeFirst()
+            }
+            if (window.size >= MAX_CALLS_PER_MINUTE) {
+                return DeviceInvokeOutcome.Error("rate_limited", "设备调用频率超限（每分钟最多 $MAX_CALLS_PER_MINUTE 次）", deviceId = deviceId)
+            }
+            window.addLast(now)
+
+            val callId = generateCallId()
+            val record = CallRecord(
+                callId = callId,
+                deviceId = deviceId,
+                tool = tool,
+                args = args,
+                background = background,
+                createdAtMs = now,
+                deadlineAtMs = now + clampedTimeoutMs,
+            )
+            callsById[callId] = record
+            livenessByDevice[deviceId]?.waiter?.complete(Unit)
+            record
+        }
+
+        return try {
+            val result = withTimeoutOrNull(clampedTimeoutMs) {
+                created.completion.await()
+            }
+            if (result != null) {
+                result
+            } else {
+                synchronized(lock) {
+                    val now = clockMs()
+                    if (!created.state.isTerminal) {
+                        markExpiredLocked(created, now)
+                    }
+                }
+                DeviceInvokeOutcome.Error(
+                    code = "device_timeout",
+                    message = "设备调用在 ${clampedTimeoutMs}ms 内未返回结果",
+                    deviceId = deviceId,
+                    callId = created.callId,
+                )
+            }
+        } catch (ce: CancellationException) {
+            cancelCall(created.callId)
+            throw ce
+        }
+    }
+
+    /**
+     * Renders compact tail roster for `<connected-devices>...</connected-devices>`,
+     * injected only on the last user turn so the L0 system prompt prefix stays cache-hot.
+     */
+    fun renderConnectedDevicesTail(pairedDevices: List<PairedDevice>): String? = synchronized(lock) {
+        val now = clockMs()
+        val pairedById = pairedDevices.associateBy { it.id }
+        val lines = capabilitiesByDevice.values
+            .filter { it.deviceId in pairedById }
+            .sortedWith(
+                compareByDescending<StoredCapabilities> { isLiveLocked(it.deviceId, now) }
+                    .thenBy { it.deviceName }
+            )
+            .map { caps ->
+                val stateLabel = if (isLiveLocked(caps.deviceId, now)) "live" else "offline"
+                val enabledCapabilities = buildList {
+                    if ("local_mail_search" in caps.tools && caps.consent["mailRead"] == true) add("mail")
+                    if ("local_calendar_list" in caps.tools && caps.consent["calendar"] == true) add("calendar")
+                    if ("local_reminders_list" in caps.tools && caps.consent["reminders"] == true) add("reminders")
+                    if ("local_history_search" in caps.tools && caps.consent["history"] == true) add("history")
+                    if ("local_memory_search" in caps.tools && caps.consent["memory"] == true) add("memory")
+                }.ifEmpty { listOf("none") }.joinToString("/")
+                val safeName = CredentialRedactor.redact(caps.deviceName).replace("\n", " ").take(48)
+                "- $safeName (${caps.deviceId})·$stateLabel·$enabledCapabilities"
+            }
+        if (lines.isEmpty()) return@synchronized null
+        buildString {
+            append("<connected-devices>\n")
+            lines.forEach { append(it).append('\n') }
+            append("</connected-devices>")
+        }
+    }
+
+    private fun toSnapshotLocked(stored: StoredCapabilities, now: Long): DeviceCapabilitiesSnapshot =
+        DeviceCapabilitiesSnapshot(
+            deviceId = stored.deviceId,
+            deviceName = stored.deviceName,
+            platform = stored.platform,
+            protocol = stored.protocol,
+            appVersion = stored.appVersion,
+            tools = stored.tools.sorted(),
+            consent = stored.consent,
+            accountBinding = stored.accountBinding,
+            lastReadAtMs = stored.lastReadAtMs,
+            lastErrorCategory = stored.lastErrorCategory,
+            live = isLiveLocked(stored.deviceId, now),
+            updatedAtMs = stored.updatedAtMs,
+        )
+
+    private fun expireStaleCallsLocked(now: Long) {
+        for (record in callsById.values) {
+            if (!record.state.isTerminal && now >= record.deadlineAtMs) {
+                markExpiredLocked(record, now)
+            }
+        }
+    }
+
+    private fun markExpiredLocked(record: CallRecord, now: Long) {
+        if (record.state.isTerminal) return
+        record.state = DeviceCallState.EXPIRED
+        record.terminalAtMs = now
+        record.completion.complete(
+            DeviceInvokeOutcome.Error(
+                code = "device_timeout",
+                message = "设备调用已过期",
+                deviceId = record.deviceId,
+                callId = record.callId,
+            )
+        )
+    }
+
+    private fun pruneOldTerminalCallsLocked(now: Long) {
+        val iterator = callsById.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next().value
+            val terminalAt = entry.terminalAtMs ?: continue
+            if (now - terminalAt > TERMINAL_RETENTION_MS || callsById.size > MAX_RETAINED_CALLS) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun generateCallId(): String {
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    companion object {
+        const val PROTOCOL_VERSION = "device-tool/1"
+        const val DEFAULT_TIMEOUT_MS = 8_000L
+        const val MIN_TIMEOUT_MS = 200L
+        const val MAX_TIMEOUT_MS = 15_000L
+        const val MAX_LONG_POLL_SECONDS = 25
+        const val LIVE_GRACE_MS = 30_000L
+        const val MAX_CALLS_PER_MINUTE = 6
+        const val RATE_LIMIT_WINDOW_MS = 60_000L
+        const val MAX_CONCURRENT_PER_DEVICE = 2
+        const val MAX_BACKGROUND_CONCURRENT_PER_DEVICE = 1
+        const val MAX_RESULT_PAYLOAD_BYTES = 65_536
+        private const val TERMINAL_RETENTION_MS = 10 * 60_000L
+        private const val MAX_RETAINED_CALLS = 512
+
+        val ALLOWED_PLATFORMS = setOf("ios", "macos", "android", "harmony")
+        val ALLOWED_CONSENT_KEYS = setOf("history", "memory", "calendar", "reminders", "mailRead")
+        val VALID_RESULT_STATUSES = setOf("ok", "error", "denied", "unsupported", "device_locked")
+
+        fun consentKeyForTool(tool: String): String? = when (tool) {
+            "local_mail_search", "local_mail_read" -> "mailRead"
+            "local_calendar_list" -> "calendar"
+            "local_reminders_list" -> "reminders"
+            "local_history_search" -> "history"
+            "local_memory_search" -> "memory"
+            else -> null
+        }
+    }
+}

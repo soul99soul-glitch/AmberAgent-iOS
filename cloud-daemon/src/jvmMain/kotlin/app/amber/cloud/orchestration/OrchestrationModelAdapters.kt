@@ -12,6 +12,9 @@ import app.amber.cloud.agents.AgentProfile
 import app.amber.cloud.config.CloudDaemonConfig
 import app.amber.cloud.runtime.CloudContextManager
 import app.amber.cloud.runtime.CloudMemoryStore
+import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
+import app.amber.cloud.runtime.TurnPrivacyState
+import app.amber.cloud.runtime.appendConnectedDevicesToLastUserMessage
 import app.amber.cloud.runtime.appendCurrentTimeToLastUserMessage
 import app.amber.cloud.runtime.estimateCurrentTimeTokens
 import app.amber.cloud.runtime.formatCurrentTimeTag
@@ -50,6 +53,8 @@ class ModelRouterBrain(
     private val contextMessages: suspend (RouterTurnInput) -> List<UIMessage> = { emptyList() },
     private val zoneIdProvider: () -> ZoneId = { CloudDaemonConfig.DEFAULT_ZONE_ID },
     private val clockMs: () -> Long = System::currentTimeMillis,
+    private val connectedDevicesProvider: () -> String? = { null },
+    private val isHubIsolated: (String) -> Boolean = { false },
 ) : RouterBrain {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -60,8 +65,19 @@ class ModelRouterBrain(
         val ownerPrincipal = input.events.firstOrNull {
             it.kind == "user_message" && it.sourceMessageId in input.ownerAuthorizedMessageIds
         }?.let { CloudPrincipal.OwnerUser(it.senderId, it.channelId) }
-        val ownerOnlyTurn = input.events.all { it.kind == "user_message" && it.sourceMessageId in input.ownerAuthorizedMessageIds }
-        fun availableInTurn(name: String) = ownerOnlyTurn || name !in CloudRouter.WAKEUP_TOOL_NAMES
+        val ownerOnlyTurn = input.events.isNotEmpty() &&
+            input.events.all { it.kind == "user_message" && it.sourceMessageId in input.ownerAuthorizedMessageIds }
+        val conversationId = input.events.firstOrNull()?.conversationId.orEmpty()
+        val hubIsolated = conversationId.isNotEmpty() && isHubIsolated(conversationId)
+        val directPrivateOwnerTurn = ownerOnlyTurn && !hubIsolated &&
+            input.events.all { it.conversationId == PRIMARY_CONVERSATION_ID.toString() || it.channelId == "app" }
+        val nativePrivateOwnerTurn = ownerOnlyTurn && !hubIsolated &&
+            input.events.all { it.channelId == "app" && it.sourceMessageId?.startsWith("native:") == true }
+        val turnPrivacyState = TurnPrivacyState()
+        fun availableInTurn(name: String): Boolean {
+            if (name == "device_tool_invoke") return directPrivateOwnerTurn
+            return ownerOnlyTurn || name !in CloudRouter.WAKEUP_TOOL_NAMES
+        }
         val tools = registry.declaredTools(ExecutionScope.MAIN_AGENT, ownerPrincipal).filter { availableInTurn(it.name) }
         val history = contextMessages(input)
         val messages = history.toMutableList()
@@ -83,12 +99,20 @@ class ModelRouterBrain(
         }
         if (!hasCurrentTimeTag(messages)) {
             val withTime = appendCurrentTimeToLastUserMessage(
-                messages = messages,
+                messages = messages.toList(),
                 nowEpochMs = clockMs(),
                 zoneId = zoneIdProvider(),
             )
             messages.clear()
             messages.addAll(withTime)
+        }
+        if (directPrivateOwnerTurn) {
+            val withDevices = appendConnectedDevicesToLastUserMessage(
+                messages = messages.toList(),
+                connectedDevicesBlock = connectedDevicesProvider(),
+            )
+            messages.clear()
+            messages.addAll(withDevices)
         }
         val dispatch = mutableListOf<WorkItemSubmissionSpec>()
         val steer = mutableListOf<RouterSteer>()
@@ -102,7 +126,7 @@ class ModelRouterBrain(
             val answer = client.streamReply(messages, tools) {}
             val calls = answer.getTools()
             reply = answer.toText().takeIf { it.isNotBlank() } ?: reply
-            if (calls.isEmpty()) return RouterDecision(reply, dispatch, steer, proposal,cancel)
+            if (calls.isEmpty()) return RouterDecision(reply, dispatch, steer, proposal, cancel, turnPrivacyState.usedPrivateMailSource.get())
             var needsFollowup = false
             var finish: WorkerSettlementReport? = null
             val executed = calls.map { call ->
@@ -121,21 +145,32 @@ class ModelRouterBrain(
                 }
                 val out = if (call.toolName in CloudRouter.ROUTER_TOOL_NAMES && availableInTurn(call.toolName)) {
                     runCatching {
-                        withContext(RouterTurnAuthContext(ownerPrincipal != null, input.events.first().conversationId)) {
+                        withContext(
+                            RouterTurnAuthContext(
+                                ownerAuthorized = ownerPrincipal != null,
+                                conversationId = conversationId,
+                                directPrivateOwnerTurn = directPrivateOwnerTurn,
+                                nativePrivateOwnerTurn = nativePrivateOwnerTurn,
+                                isHubIsolated = hubIsolated,
+                                turnPrivacyState = turnPrivacyState,
+                            )
+                        ) {
                             registry.executeGate(call.toolName, args, ExecutionScope.MAIN_AGENT, principal = ownerPrincipal).toString()
                         }
                     }.getOrElse { "{\"ok\":false}" }
+                } else if (call.toolName == "device_tool_invoke") {
+                    "{\"ok\":false,\"error\":\"device_tool_forbidden\"}"
                 } else {
                     "{\"ok\":false,\"error\":\"Router 不允许执行该工具\"}"
                 }
                 call.copy(output = listOf(UIMessagePart.Text(CredentialRedactor.redact(out))))
             }
-            if (!needsFollowup) return RouterDecision(reply, dispatch, steer, proposal,cancel)
+            if (!needsFollowup) return RouterDecision(reply, dispatch, steer, proposal, cancel, turnPrivacyState.usedPrivateMailSource.get())
             messages += answer.copy(parts = answer.parts.map { part ->
                 if (part is UIMessagePart.Tool) executed.firstOrNull { it.toolCallId == part.toolCallId } ?: part else part
             })
         }
-        return RouterDecision(reply, dispatch, steer, proposal,cancel)
+        return RouterDecision(reply, dispatch, steer, proposal, cancel, turnPrivacyState.usedPrivateMailSource.get())
     }
 
     companion object {

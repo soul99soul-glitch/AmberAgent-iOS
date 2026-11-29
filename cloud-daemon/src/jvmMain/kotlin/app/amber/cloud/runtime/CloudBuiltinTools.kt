@@ -51,6 +51,7 @@ internal object CloudBuiltinTools {
         workspaceDir: File,
         deviceContextStore: DeviceContextSnapshotStore? = null,
         pairedIosDevicesProvider: () -> List<PairedDevice> = { emptyList() },
+        deviceToolExecutor: DeviceToolInvokeExecutor? = null,
         proactiveMonitorStore: ProactiveMonitorStore? = null,
         proactiveWebhookStore: ProactiveWebhookStore? = null,
         proactiveWakeupStore: ProactiveWakeupStore? = null,
@@ -260,6 +261,10 @@ internal object CloudBuiltinTools {
                     )
                 }
             )
+        }
+
+        if (deviceToolExecutor != null) {
+            toolRegistry.register(deviceToolExecutor.toolDefinition())
         }
 
         if (proactiveMonitorStore != null) {

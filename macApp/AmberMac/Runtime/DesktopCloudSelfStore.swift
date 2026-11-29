@@ -224,11 +224,15 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
     var pendingPairing: DesktopCloudPairingPayload?
     var notice: Notice?
 
+    let deviceToolConsent: DesktopDeviceToolConsentStore
+    private(set) var deviceToolLoop: DesktopCloudDeviceToolLoop?
     @ObservationIgnored private var client: DesktopCloudClient?
     @ObservationIgnored private var sync: (any DesktopCloudConfigSync)?
     @ObservationIgnored private var rulesSync: (any DesktopCloudRulesSync)?
     @ObservationIgnored private var pairingBootstrapSync: (any DesktopCloudPairingBootstrapSync)?
     @ObservationIgnored private let soulCoordinator: DesktopCloudSoulCoordinator?
+    @ObservationIgnored private let makeDeviceToolTransport: @Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudDeviceToolTransport)?
+    @ObservationIgnored private let autoStartDeviceToolLoop: Bool
     @ObservationIgnored private var poll: Task<Void, Never>?
     @ObservationIgnored private var rulesGeneration = 0
     @ObservationIgnored private var statusGeneration = 0
@@ -244,21 +248,32 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
 
     var lastSoulSyncError: String? { soulCoordinator?.lastSyncError }
 
+    var hasActiveDeviceConnectors: Bool {
+        connection != nil && deviceToolConsent.anyEnabled && (deviceToolLoop?.isRunning == true)
+    }
+
     init(
         settings: DesktopSettings,
         searchSettings: DesktopSearchSettings,
         soulStore: DesktopAgentSoulStore? = nil,
+        calendarService: (any DesktopCalendarService)? = nil,
+        conversationStorage: (any DesktopConversationStorage)? = nil,
+        knowledgeStore: DesktopKnowledgeStore? = nil,
         defaults: UserDefaults = .standard,
         tokens: any DesktopCloudTokenStore = DesktopCloudKeychainTokens(),
         makeSync: (@Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudConfigSync)?)? = nil,
         makeSoulSync: (@Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudSoulSync)?)? = nil,
         makeRulesSync: (@Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudRulesSync)?)? = nil,
-        makePairingBootstrapSync: (@Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudPairingBootstrapSync)?)? = nil
+        makePairingBootstrapSync: (@Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudPairingBootstrapSync)?)? = nil,
+        makeDeviceToolTransport: (@Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudDeviceToolTransport)?)? = nil,
+        autoStartDeviceToolLoop: Bool = false
     ) {
         self.settings = settings
         self.searchSettings = searchSettings
         self.defaults = defaults
         self.tokens = tokens
+        self.autoStartDeviceToolLoop = autoStartDeviceToolLoop
+        self.deviceToolConsent = DesktopDeviceToolConsentStore(defaults: defaults)
         self.soulCoordinator = soulStore.map { DesktopCloudSoulCoordinator(soulStore: $0, defaults: defaults) }
         let kidStore = DesktopCloudPinnedKidStore(defaults: defaults)
         self.makeSoulSync = makeSoulSync ?? { client, _ in
@@ -273,6 +288,17 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         self.makePairingBootstrapSync = makePairingBootstrapSync ?? { client, connection in
             DesktopCloudClientPairingBootstrapSync(client: client, connection: connection)
         }
+        self.makeDeviceToolTransport = makeDeviceToolTransport ?? { client, _ in client }
+        let executor = DesktopDeviceToolExecutor(
+            consentStore: self.deviceToolConsent,
+            calendarService: calendarService,
+            conversationStorage: conversationStorage,
+            knowledgeStore: knowledgeStore
+        )
+        self.deviceToolLoop = DesktopCloudDeviceToolLoop(executor: executor, onRevoked: { [weak self] in
+            self?.forget()
+            self?.notice = Notice(text: DesktopCloudError.unauthorized.localizedDescription, isError: true)
+        })
         if let data = defaults.data(forKey: Self.connectionKey),
            let saved = try? JSONDecoder().decode(DesktopCloudConnection.self, from: data),
            let token = tokens.load(key: Self.tokenKey) {
@@ -299,6 +325,9 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         self.rulesSync = makeRulesSync(client, connection)
         self.pairingBootstrapSync = makePairingBootstrapSync(client, connection)
         soulCoordinator?.attach(gatewayId: connection.gatewayId, sync: makeSoulSync(client, connection))
+        if autoStartDeviceToolLoop, let transport = makeDeviceToolTransport(client, connection) {
+            deviceToolLoop?.attach(transport: transport)
+        }
     }
 
     // MARK: - Pairing
@@ -401,6 +430,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
             status = latest
             isReachable = true
             await soulCoordinator?.reconcile(remoteRevisionHint: latest.soulRevision)
+            await deviceToolLoop?.announceCapabilities()
             await refreshRemoteConfig()
             await refreshRules()
         } catch is CancellationError {
@@ -866,6 +896,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
             DesktopCloudPinnedKidStore(defaults: defaults).unpin(forGateway: gatewayId)
         }
         soulCoordinator?.detach(clearPendingForGateway: revokedGatewayId)
+        deviceToolLoop?.detach()
         defaults.removeObject(forKey: Self.connectionKey)
         connection = nil
         client = nil

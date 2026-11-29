@@ -1,0 +1,433 @@
+import Foundation
+import Testing
+@testable import AmberMac
+
+private actor StubDirectProcessExecutor: DesktopDirectProcessExecuting {
+    private(set) var recordedInvocations: [DesktopProcessInvocation] = []
+    private var responses: [DesktopProcessOutput]
+
+    init(responses: [DesktopProcessOutput]) {
+        self.responses = responses
+    }
+
+    func run(_ invocation: DesktopProcessInvocation) async throws -> DesktopProcessOutput {
+        recordedInvocations.append(invocation)
+        if responses.isEmpty {
+            return DesktopProcessOutput(exitCode: 0, stdout: Data("{}".utf8), stderr: Data(), timedOut: false, stdoutTruncated: false)
+        }
+        return responses.removeFirst()
+    }
+}
+
+@MainActor
+private final class StubReadOnlyCalendarService: DesktopCalendarService {
+    var calendarAuth: DesktopCalendarAuthorization = .granted
+    var remindersAuth: DesktopCalendarAuthorization = .granted
+    var requestAccessCalled = false
+    var writeMethodCalled = false
+    var stubEvents: [DesktopCalendarEventRecord] = []
+    var stubReminders: [DesktopCalendarReminderRecord] = []
+
+    func authorization(for kind: DesktopCalendarKind) -> DesktopCalendarAuthorization {
+        kind == .calendar ? calendarAuth : remindersAuth
+    }
+
+    func requestAccess(for kind: DesktopCalendarKind) async throws {
+        requestAccessCalled = true
+    }
+
+    func events(from start: Date, to end: Date, limit: Int) throws -> [DesktopCalendarEventRecord] {
+        Array(stubEvents.prefix(limit))
+    }
+
+    func createEvent(_ draft: DesktopCalendarEventDraft) throws -> DesktopCalendarEventRecord {
+        writeMethodCalled = true
+        throw DesktopCalendarError.saveFailed("forbidden")
+    }
+
+    func updateEvent(_ draft: DesktopCalendarEventDraft) throws -> DesktopCalendarEventRecord {
+        writeMethodCalled = true
+        throw DesktopCalendarError.saveFailed("forbidden")
+    }
+
+    func deleteEvent(id: String) throws {
+        writeMethodCalled = true
+        throw DesktopCalendarError.saveFailed("forbidden")
+    }
+
+    func reminders(dueBefore: Date?, limit: Int) async throws -> [DesktopCalendarReminderRecord] {
+        Array(stubReminders.prefix(limit))
+    }
+
+    func completeReminder(id: String) throws -> DesktopCalendarReminderRecord {
+        writeMethodCalled = true
+        throw DesktopCalendarError.saveFailed("forbidden")
+    }
+}
+
+private actor StubDeviceToolTransport: DesktopCloudDeviceToolTransport {
+    private(set) var announced: [DesktopDeviceCapabilitiesPayload] = []
+    private(set) var submitted: [(callId: String, payload: DesktopDeviceCallResultPayload)] = []
+    private var queuedPolls: [Result<[DesktopDeviceCallItem], Error>]
+    private var submitStatuses: [Int]
+
+    init(polls: [Result<[DesktopDeviceCallItem], Error>], submitStatuses: [Int] = [200]) {
+        self.queuedPolls = polls
+        self.submitStatuses = submitStatuses
+    }
+
+    func putDeviceCapabilities(_ payload: DesktopDeviceCapabilitiesPayload) async throws {
+        announced.append(payload)
+    }
+
+    func pollDeviceCalls(waitSeconds: Int) async throws -> [DesktopDeviceCallItem] {
+        if queuedPolls.isEmpty {
+            try await Task.sleep(for: .milliseconds(50))
+            return []
+        }
+        return try queuedPolls.removeFirst().get()
+    }
+
+    func submitDeviceCallResult(callId: String, payload: DesktopDeviceCallResultPayload) async throws -> Int {
+        submitted.append((callId, payload))
+        if submitStatuses.isEmpty { return 200 }
+        return submitStatuses.removeFirst()
+    }
+}
+
+@Suite("P3 Mac Device Tool & Gmail Adapter Tests")
+struct DesktopP3DeviceToolAndGmailTests {
+
+    @Test("Direct process validator rejects shells and relative paths")
+    func rejectsShellAndRelativePaths() {
+        #expect(throws: DesktopGWSAdapterError.self) {
+            _ = try DesktopFoundationProcessExecutor.validateExecutablePath("/bin/zsh")
+        }
+        #expect(throws: DesktopGWSAdapterError.self) {
+            _ = try DesktopFoundationProcessExecutor.validateExecutablePath("/bin/sh")
+        }
+        #expect(throws: DesktopGWSAdapterError.self) {
+            _ = try DesktopFoundationProcessExecutor.validateExecutablePath("/usr/bin/env")
+        }
+        #expect(throws: DesktopGWSAdapterError.self) {
+            _ = try DesktopFoundationProcessExecutor.validateExecutablePath("gws")
+        }
+        let valid = try? DesktopFoundationProcessExecutor.validateExecutablePath("/opt/homebrew/bin/gws")
+        #expect(valid?.path == "/opt/homebrew/bin/gws")
+    }
+
+    @Test("GWS invocation builds fixed argv array, JSON params, and restricted environment")
+    func buildsFixedArgvAndRestrictedEnv() throws {
+        let adapter = DesktopGWSGmailAdapter(
+            executablePath: "/opt/homebrew/bin/gws",
+            configDirectory: "/tmp/amber-gws-isolated",
+            expectedAccountBinding: "alice@gmail.com",
+            timeZone: TimeZone(identifier: "Asia/Shanghai")!
+        )
+        let inv = try adapter.buildInvocation(
+            method: .messagesList,
+            params: ["userId": "me", "maxResults": 3, "q": "after:1700000000 invoice"],
+            timeoutSeconds: 20.0
+        )
+        #expect(inv.executablePath == "/opt/homebrew/bin/gws")
+        #expect(inv.arguments.prefix(4) == ["gmail", "users", "messages", "list"])
+        #expect(inv.arguments[4] == "--params")
+        #expect(inv.arguments[6] == "--format")
+        #expect(inv.arguments[7] == "json")
+        #expect(inv.timeoutSeconds == DesktopGWSGmailAdapter.maxTimeoutSeconds)
+        #expect(inv.environment["GOOGLE_WORKSPACE_CLI_CONFIG_DIR"] == "/tmp/amber-gws-isolated")
+        #expect(inv.environment["XDG_CONFIG_HOME"] == "/tmp/amber-gws-isolated")
+        #expect(inv.environment["TZ"] == "Asia/Shanghai")
+        #expect(inv.environment["GOOGLE_WORKSPACE_CLI_TOKEN"] == nil)
+        #expect(inv.environment["HTTP_PROXY"] == nil)
+    }
+
+    @Test("GWS search deduplicates messageId, preserves coverage/truncation, and read strips headers/OTP/reply chains")
+    func searchAndReadParsingAndSanitization() async throws {
+        let fixedNow = Date(timeIntervalSince1970: 1_732_850_000)
+        let profileJSON = #"{"emailAddress":"alice@gmail.com","historyId":"9001"}"#
+        let listJSON = #"{"messages":[{"id":"m1","threadId":"t1"},{"id":"m1","threadId":"t1"},{"id":"m2","threadId":"t1"}],"nextPageToken":"page-2"}"#
+        let getM1 = #"{"id":"m1","threadId":"t1","internalDate":"1732840000000","snippet":"项目方已改交付日期到 12 月 5 日，验证码：849201","payload":{"headers":[{"name":"From","value":"PM <pm@vendor.com>"},{"name":"Subject","value":"交付日期变更"},{"name":"Date","value":"Fri, 29 Nov 2026 09:00:00 +0800"},{"name":"Received","value":"from secret.internal"},{"name":"DKIM-Signature","value":"v=1; a=rsa"}]}}"#
+        let getM2 = #"{"id":"m2","threadId":"t1","internalDate":"1732841000000","snippet":"确认收到","payload":{"headers":[{"name":"From","value":"pm@vendor.com"},{"name":"Subject","value":"Re: 交付日期变更"},{"name":"Date","value":"Fri, 29 Nov 2026 10:00:00 +0800"}]}}"#
+
+        let plainBody = """
+        你好，交付日期已确定推迟到 12 月 5 日。你的验证码：123456，临时 token: sk-ant-api03-secretvalue1234567890，链接 https://track.example.com/click?id=99
+        On Thu, Nov 28, 2026 at 8:00 PM Alice wrote:
+        > 之前约定的是 12 月 1 日
+        """
+        let bodyB64 = Data(plainBody.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let fullM1 = """
+        {"id":"m1","threadId":"t1","internalDate":"1732840000000","payload":{"mimeType":"multipart/mixed","headers":[{"name":"From","value":"pm@vendor.com"},{"name":"Subject","value":"交付日期变更"},{"name":"Received","value":"hidden"}],"parts":[{"mimeType":"text/plain","body":{"data":"\(bodyB64)"}},{"mimeType":"application/pdf","filename":"contract.pdf","body":{"attachmentId":"att-1"}}]}}
+        """
+
+        let stub = StubDirectProcessExecutor(responses: [
+            DesktopProcessOutput(exitCode: 0, stdout: Data(profileJSON.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+            DesktopProcessOutput(exitCode: 0, stdout: Data(listJSON.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+            DesktopProcessOutput(exitCode: 0, stdout: Data(getM1.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+            DesktopProcessOutput(exitCode: 0, stdout: Data(getM2.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+            DesktopProcessOutput(exitCode: 0, stdout: Data(profileJSON.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+            DesktopProcessOutput(exitCode: 0, stdout: Data(fullM1.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+        ])
+        let adapter = DesktopGWSGmailAdapter(
+            executablePath: "/opt/homebrew/bin/gws",
+            configDirectory: "/tmp/amber-gws-test",
+            expectedAccountBinding: "alice@gmail.com",
+            timeZone: TimeZone(identifier: "Asia/Shanghai")!,
+            executor: stub,
+            nowProvider: { fixedNow }
+        )
+
+        let searchResult = try await adapter.search(filter: DesktopMailSearchFilter(query: "交付日期", days: 30), limit: 5)
+        #expect(searchResult.items.count == 2) // deduplicated m1
+        #expect(searchResult.hasMore == true)
+        #expect(searchResult.truncated == true)
+        #expect(searchResult.coverage.timezone == "Asia/Shanghai")
+        #expect(searchResult.coverage.returnedCount == 2)
+        #expect(!searchResult.items[0].snippet.contains("849201"))
+
+        let readResult = try await adapter.read(mailRef: "m1")
+        #expect(readResult.mailRef == "m1")
+        #expect(readResult.truncated == true) // quoted reply chain stripped
+        #expect(readResult.excerpt.contains("12 月 5 日"))
+        #expect(!readResult.excerpt.contains("123456"))
+        #expect(!readResult.excerpt.contains("sk-ant-api03-secretvalue1234567890"))
+        #expect(!readResult.excerpt.contains("之前约定的是 12 月 1 日"))
+        #expect(!readResult.excerpt.contains("track.example.com"))
+        #expect(readResult.excerpt.count <= DesktopGWSGmailAdapter.maxExcerptChars)
+    }
+
+    @Test("GWS error mapping handles invalid_grant, 403 policy/permission/quota, 429, keychain lock, and account binding mismatch")
+    func errorMappingAndBindingChange() async {
+        #expect(
+            DesktopGWSGmailAdapter.mapError(
+                exitCode: 1,
+                stdout: Data(),
+                stderr: Data("oauth2: invalid_grant Token has been expired or revoked".utf8)
+            ) == .reauthRequired(reason: "invalid_grant")
+        )
+        #expect(
+            DesktopGWSGmailAdapter.mapError(
+                exitCode: 1,
+                stdout: Data(),
+                stderr: Data("security: errSecInteractionNotAllowed User interaction is not allowed (keychain is locked)".utf8)
+            ) == .deviceLocked
+        )
+        #expect(
+            DesktopGWSGmailAdapter.mapError(
+                exitCode: 1,
+                stdout: Data(#"{"error":{"code":403,"message":"Admin policy blocked","errors":[{"reason":"org_policy"}]}}"#.utf8),
+                stderr: Data()
+            ) == .policyDenied(reason: "policy_denied")
+        )
+        #expect(
+            DesktopGWSGmailAdapter.mapError(
+                exitCode: 1,
+                stdout: Data(#"{"error":{"code":403,"message":"Rate limit exceeded","errors":[{"reason":"userRateLimitExceeded"}]}}"#.utf8),
+                stderr: Data()
+            ) == .quotaExceeded(retryAfterSeconds: 60)
+        )
+        #expect(
+            DesktopGWSGmailAdapter.mapError(
+                exitCode: 1,
+                stdout: Data(),
+                stderr: Data("HTTP 429 Too Many Requests Retry-After: 45".utf8)
+            ) == .rateLimited(retryAfterSeconds: 45)
+        )
+
+        // Account binding change must throw accountBindingChanged
+        let stub = StubDirectProcessExecutor(responses: [
+            DesktopProcessOutput(
+                exitCode: 0,
+                stdout: Data(#"{"emailAddress":"other@gmail.com"}"#.utf8),
+                stderr: Data(),
+                timedOut: false,
+                stdoutTruncated: false
+            )
+        ])
+        let adapter = DesktopGWSGmailAdapter(
+            executablePath: "/opt/homebrew/bin/gws",
+            configDirectory: "/tmp/amber-gws-test",
+            expectedAccountBinding: "alice@gmail.com",
+            executor: stub
+        )
+        await #expect(throws: DesktopGWSAdapterError.accountBindingChanged(expected: "alice@gmail.com", actual: "other@gmail.com")) {
+            _ = try await adapter.verifyAccountBinding()
+        }
+    }
+
+    @Test("Executor enforces static L1 table, local consent switches, read-only EventKit, and history/memory redaction")
+    @MainActor
+    func executorLocalL1AndConsentBoundaries() async throws {
+        let suiteName = "amber.test.p3.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let consent = DesktopDeviceToolConsentStore(defaults: defaults)
+        // All toggles default to false!
+        #expect(consent.mailRead == false)
+        #expect(consent.calendar == false)
+        #expect(consent.reminders == false)
+        #expect(consent.history == false)
+        #expect(consent.memory == false)
+
+        let calendarStub = StubReadOnlyCalendarService()
+        calendarStub.stubEvents = [
+            DesktopCalendarEventRecord(id: "ev-1", title: "Weekly Sync", start: "2026-11-29 14:00", end: "2026-11-29 15:00", calendar: "Work"),
+        ]
+        calendarStub.stubReminders = [
+            DesktopCalendarReminderRecord(id: "r-1", title: "Send report", due: "2026-11-30 10:00", isCompleted: false, list: "Inbox"),
+            DesktopCalendarReminderRecord(id: "r-2", title: "Done item", due: nil, isCompleted: true, list: "Inbox"),
+        ]
+
+        let conv = DesktopConversation(
+            id: UUID(),
+            title: "Design Discussion",
+            updatedAt: Date(),
+            messages: [
+                DesktopMessage(id: UUID(), role: .user, text: "We discussed Project Phoenix with token sk-ant-api03-abcdefghijklmnop1234"),
+            ]
+        )
+        let storage = DesktopMemoryConversationStorage([conv])
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("p3-mem-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let knowledge = DesktopKnowledgeStore(directory: tmpDir)
+        _ = try knowledge.saveMemory(DesktopMemoryRecord(content: "Prefers dark roast coffee", scope: .longTerm, kind: .user))
+        _ = try knowledge.saveMemory(DesktopMemoryRecord(content: "coffee portal password=supersecret", scope: .longTerm, kind: .note))
+
+        let executor = DesktopDeviceToolExecutor(
+            consentStore: consent,
+            calendarService: calendarStub,
+            conversationStorage: storage,
+            knowledgeStore: knowledge
+        )
+        let futureDeadline = Int64(Date().addingTimeInterval(10).timeIntervalSince1970 * 1_000)
+
+        // 1. Unknown / L3 tool -> unsupported (fail-closed)
+        let l3Res = await executor.execute(DesktopDeviceCallItem(callId: "c1", tool: "terminal_exec", args: [:], deadlineAt: futureDeadline))
+        #expect(l3Res.status == "unsupported")
+
+        // 2. Consent off -> denied
+        let deniedCal = await executor.execute(DesktopDeviceCallItem(
+            callId: "c2",
+            tool: "local_calendar_list",
+            args: ["fromMs": .int(1_000), "toMs": .int(86_401_000)],
+            deadlineAt: futureDeadline
+        ))
+        #expect(deniedCal.status == "denied")
+
+        // 3. Calendar consent on + TCC notDetermined -> denied WITHOUT calling requestAccess
+        consent.calendar = true
+        calendarStub.calendarAuth = .notDetermined
+        let tccDenied = await executor.execute(DesktopDeviceCallItem(
+            callId: "c3",
+            tool: "local_calendar_list",
+            args: ["fromMs": .int(1_000), "toMs": .int(86_401_000)],
+            deadlineAt: futureDeadline
+        ))
+        #expect(tccDenied.status == "denied")
+        #expect(calendarStub.requestAccessCalled == false)
+
+        // 4. Calendar consent on + TCC granted -> ok, no write methods called
+        calendarStub.calendarAuth = .granted
+        let calOk = await executor.execute(DesktopDeviceCallItem(
+            callId: "c4",
+            tool: "local_calendar_list",
+            args: ["fromMs": .int(1_000), "toMs": .int(86_401_000)],
+            deadlineAt: futureDeadline
+        ))
+        #expect(calOk.status == "ok")
+        #expect(calendarStub.writeMethodCalled == false)
+
+        // 5. Reminders consent on -> filters completed by default
+        consent.reminders = true
+        let remOk = await executor.execute(DesktopDeviceCallItem(
+            callId: "c5",
+            tool: "local_reminders_list",
+            args: ["includeCompleted": .bool(false), "limit": .int(10)],
+            deadlineAt: futureDeadline
+        ))
+        #expect(remOk.status == "ok")
+        #expect(remOk.result.objectValue?["count"]?.intValue == 1)
+
+        // 6. History search redacts credentials
+        consent.history = true
+        let histOk = await executor.execute(DesktopDeviceCallItem(
+            callId: "c6",
+            tool: "local_history_search",
+            args: ["query": .string("Phoenix"), "limit": .int(5)],
+            deadlineAt: futureDeadline
+        ))
+        #expect(histOk.status == "ok")
+        let histJSON = String(decoding: try histOk.encodeJSONData(), as: UTF8.self)
+        #expect(histJSON.contains("Phoenix"))
+        #expect(!histJSON.contains("sk-ant-api03-abcdefghijklmnop1234"))
+
+        // 7. Memory search excludes sensitive password records
+        consent.memory = true
+        let memOk = await executor.execute(DesktopDeviceCallItem(
+            callId: "c7",
+            tool: "local_memory_search",
+            args: ["query": .string("coffee"), "limit": .int(5)],
+            deadlineAt: futureDeadline
+        ))
+        #expect(memOk.status == "ok")
+        let memJSON = String(decoding: try memOk.encodeJSONData(), as: UTF8.self)
+        #expect(memJSON.contains("Prefers dark roast coffee"))
+        #expect(!memJSON.contains("supersecret"))
+    }
+
+    @Test("Long-poll loop announces capabilities, executes calls, handles 409, and stops on 401")
+    @MainActor
+    func longPollLoopLifecycle() async throws {
+        let suiteName = "amber.test.p3.loop.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let consent = DesktopDeviceToolConsentStore(defaults: defaults)
+        consent.calendar = true
+        let calendarStub = StubReadOnlyCalendarService()
+        let executor = DesktopDeviceToolExecutor(consentStore: consent, calendarService: calendarStub)
+        let deadline = Int64(Date().addingTimeInterval(10).timeIntervalSince1970 * 1_000)
+
+        let transport = StubDeviceToolTransport(
+            polls: [
+                .success([
+                    DesktopDeviceCallItem(
+                        callId: "call-ok",
+                        tool: "local_calendar_list",
+                        args: ["fromMs": .int(1_000), "toMs": .int(86_401_000)],
+                        deadlineAt: deadline
+                    ),
+                ]),
+                .failure(DesktopCloudError.unauthorized),
+            ],
+            submitStatuses: [409]
+        )
+        var revoked = false
+        let loop = DesktopCloudDeviceToolLoop(
+            executor: executor,
+            appVersion: "1.0.0",
+            pollWaitSeconds: 1,
+            backoffSeconds: 0.05,
+            onRevoked: { revoked = true }
+        )
+        loop.attach(transport: transport)
+        for _ in 0..<40 {
+            if revoked { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(revoked == true)
+        #expect(loop.state == .revoked)
+        let announced = await transport.announced
+        let submitted = await transport.submitted
+        #expect(announced.count >= 1)
+        #expect(announced.first?.protocolVersion == "device-tool/1")
+        #expect(submitted.count == 1)
+        #expect(submitted.first?.callId == "call-ok")
+        #expect(submitted.first?.payload.status == "ok")
+    }
+}

@@ -212,6 +212,7 @@ class CloudAgentKernel(
     val taskToolchain = app.amber.cloud.tasks.TaskToolchain(publicHttp,taskProcesses,taskWorkspace)
     val search = app.amber.cloud.tasks.CloudSearch(publicHttp, vault, searchSources, searchMode, workspace = taskWorkspace)
     val gatewayState = CloudGatewayState(dataDir, soulRevisionProvider = { soulStore.currentRevision() })
+    val deviceToolExecutor = DeviceToolInvokeExecutor(gatewayState = gatewayState, memoryStore = memoryStore, clockMs = clockMs)
     private val approvalHelper = ToolApprovalHelper(vault, gatewayState, conversationStorage)
     val orchestrationStore = CloudOrchestrationStore(dataDir)
     val agentRegistry = AgentRegistry(dataDir, orchestrationStore,
@@ -263,9 +264,28 @@ class CloudAgentKernel(
     )
     val router: CloudRouter
     private val routerIngress by lazy { CloudRouterIngress(this) }
-    val nativeDialogue by lazy { NativeDialogueService(this,{routerIngress.handleInbound(it)}) {id,text->
-        routerIngress.recordReply(PRIMARY_CONVERSATION_ID.toString(),text,Uuid.parse(java.util.UUID.nameUUIDFromBytes(id.toByteArray()).toString()))
-    } }
+    val nativeDialogue by lazy {
+        NativeDialogueService(
+            kernel = this,
+            ingress = { routerIngress.handleInbound(it) },
+            persistScopedReply = { convId, id, text, privateSource ->
+                val targetConv = if (privateSource && !convId.isNullOrBlank() && convId != PRIMARY_CONVERSATION_ID.toString()) {
+                    UUID.nameUUIDFromBytes("private-conv:$convId".toByteArray()).toString()
+                } else {
+                    PRIMARY_CONVERSATION_ID.toString()
+                }
+                val msgUuid = Uuid.parse(UUID.nameUUIDFromBytes(id.toByteArray()).toString())
+                if (targetConv == PRIMARY_CONVERSATION_ID.toString()) {
+                    routerIngress.recordReply(targetConv, text, msgUuid)
+                } else {
+                    routerIngress.recordPrivateScopedReply(targetConv, text, msgUuid)
+                }
+            },
+            persistReply = { id, text ->
+                routerIngress.recordReply(PRIMARY_CONVERSATION_ID.toString(), text, Uuid.parse(UUID.nameUUIDFromBytes(id.toByteArray()).toString()))
+            },
+        )
+    }
     val scheduleRunner by lazy { app.amber.cloud.gateway.CloudScheduleRunner(this) }
     val watchtowerTriggerSource = WatchtowerMonitorTriggerSource(
         monitorStore = proactiveMonitorStore,
@@ -430,7 +450,10 @@ class CloudAgentKernel(
             brain = RouterBrain { RouterDecision() },
             executionToolNames = toolRegistry.availableDefinitions(ExecutionScope.MAIN_AGENT).map { it.name }.toSet(),
             onReply = { conversationId, text -> routerIngress.recordReply(conversationId, text) },
-            onEventsHandled = {events,replies->nativeDialogue.handled(events,replies)},
+            onEventsHandled = { events, replies -> nativeDialogue.handled(events, replies) },
+            onEventsHandledWithPrivacy = { events, replies, containsPrivate ->
+                nativeDialogue.handled(events, replies, containsPrivateDeviceData = containsPrivate)
+            },
             agentCoordinator = AgentRouterCoordinator(orchestrationKernel, agentRegistry, agentRouting) { text, conversationId, agentId ->
                 if (conversationStorage.loadConversation(Uuid.parse(conversationId))?.memoryMode == ConversationMemoryMode.ENABLED) {
                     extractExplicitMemoryIfPresent(text, conversationId, if (agentId == MAIN_AGENT_ID) GLOBAL_MEMORY_AGENT_ID else agentId)
@@ -463,6 +486,11 @@ class CloudAgentKernel(
                 contextMessages = { input -> routerIngress.contextMessages(input) },
                 zoneIdProvider = { timezone },
                 clockMs = clockMs,
+                connectedDevicesProvider = {
+                    val devices = runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList())
+                    gatewayState.deviceToolMailbox.renderConnectedDevicesTail(devices)
+                },
+                isHubIsolated = { convId -> supertagStore.conversationHub(convId) != null },
             )
         }
         // Wire gateway decision callbacks into the kernel (V2 Worker approvals must precede V1)
@@ -736,6 +764,9 @@ class CloudAgentKernel(
             ProactiveUrgency.DIGEST -> "digest"
             ProactiveUrgency.NORMAL -> "normal"
         }
+        val isPrivateSource = delta.topicKey.startsWith("mail:") ||
+            delta.topicKey.startsWith("private:") ||
+            delta.deltaSummary.contains("<untrusted_device_data", ignoreCase = true)
         val eventId = "proactive:$signalId"
         val proactiveEvent = DialogueEvent(
             id = eventId,
@@ -744,19 +775,21 @@ class CloudAgentKernel(
             text = card.markdownBody.take(4_000),
             topicId = eventId,
             workItemId = null,
+            conversationId = PRIMARY_CONVERSATION_ID.toString(),
             proactive = ProactiveEventMeta(
                 signalId = signalId,
                 topicKey = safeTopicKey,
                 category = delta.category.name,
                 title = card.title,
                 urgency = urgencyWire,
-                silent = pushed.restraintVerdict.silentDelivery,
+                silent = pushed.restraintVerdict.silentDelivery || isPrivateSource,
                 sourceLabel = resolveProactiveSourceLabel(delta),
                 actions = if (delta.approvalToolCallId != null) emptyList() else listOf("act", "snooze", "mute"),
                 checkPrompt = safeCheckPrompt,
                 wakeupId = delta.wakeupId,
                 originSignalId = delta.originSignalId,
             ),
+            privateAudienceOnly = isPrivateSource,
         )
         try {
             if (!orchestrationStore.dialogue.append(proactiveEvent)) return pushed
@@ -772,6 +805,8 @@ class CloudAgentKernel(
                     nowMs = System.currentTimeMillis(),
                 )
             }
+            // Fail closed: never deliver externally when durable event persistence fails.
+            return pushed
         }
 
         // 2. Record the proactive card in the primary timeline so context is continuous across restarts
@@ -782,6 +817,11 @@ class CloudAgentKernel(
             messageId = deterministicMsgId,
             createPrimaryIfMissing = true,
         )
+
+        // Private/mail summaries stay strictly in the owner's native private chat; never fan out to IM or lock-screen push previews.
+        if (isPrivateSource) {
+            return pushed.copy(card = card, receipt = firstReceipt)
+        }
 
         // 3. Dispatch outbound card to all registered connectors where the owner has a bound private chat
         for ((kind, connector) in connectors) {
@@ -1244,6 +1284,7 @@ class CloudAgentKernel(
             workspaceDir = workspaceDir,
             deviceContextStore = gatewayState.deviceContextStore,
             pairedIosDevicesProvider = { gatewayState.loadDevicesStrict() },
+            deviceToolExecutor = deviceToolExecutor,
             proactiveMonitorStore = proactiveMonitorStore,
             proactiveWebhookStore = proactiveWebhookStore,
             proactiveWakeupStore = proactiveWakeupStore,

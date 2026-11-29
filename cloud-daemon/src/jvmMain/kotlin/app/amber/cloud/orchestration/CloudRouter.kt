@@ -113,7 +113,14 @@ data class RouterTurnInput(
     val batchPrompt: String,
 )
 
-internal class RouterTurnAuthContext(val ownerAuthorized: Boolean, val conversationId: String) : AbstractCoroutineContextElement(Key) {
+internal class RouterTurnAuthContext(
+    val ownerAuthorized: Boolean,
+    val conversationId: String,
+    val directPrivateOwnerTurn: Boolean = ownerAuthorized,
+    val nativePrivateOwnerTurn: Boolean = ownerAuthorized,
+    val isHubIsolated: Boolean = false,
+    val turnPrivacyState: app.amber.cloud.runtime.TurnPrivacyState? = null,
+) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<RouterTurnAuthContext>
 }
 
@@ -128,6 +135,7 @@ data class RouterDecision(
     val steer: List<RouterSteer> = emptyList(),
     val proposeAgent: AgentProfile? = null,
     val cancel: List<String> = emptyList(),
+    val containsPrivateDeviceData: Boolean = false,
 )
 
 fun interface RouterBrain {
@@ -199,6 +207,7 @@ class CloudRouter(
     private val agentCoordinator: AgentRouterCoordinator? = null,
     private val onTurnCompleted: suspend (RouterTurnInput, List<String>) -> Unit = { _, _ -> },
     private val onEventsHandled: suspend (List<RouterTriggerEvent>, List<String>) -> Unit = { _, _ -> },
+    private val onEventsHandledWithPrivacy: (suspend (List<RouterTriggerEvent>, List<String>, Boolean) -> Unit)? = null,
     private val soulStore: CloudSoulStore? = null,
 ) {
     private val json = Json { encodeDefaults = true; explicitNulls = false }
@@ -466,9 +475,9 @@ class CloudRouter(
         if (replies.isEmpty() && events.any { it.kind == "batch_rollup" }) {
             replies += events.filter { it.kind == "batch_rollup" }.joinToString("\n") { it.summaryText }
         }
-        if (address != null) {
+        if (address != null && !(decision.containsPrivateDeviceData && !native)) {
             for (reply in replies) emit(address, reply, if(native)null else events.first().conversationId)
-        } else if (!native && replies.isNotEmpty()) {
+        } else if (!native && replies.isNotEmpty() && !decision.containsPrivateDeviceData) {
             val convId = events.first().conversationId
             for (reply in replies) {
                 recordOutwardReply(reply, convId)
@@ -483,8 +492,12 @@ class CloudRouter(
             )
         }
         val outwardReplies = replies.map { OutwardTextSanitizer.sanitize(it, forbiddenToolNames) }
-        onEventsHandled(events, outwardReplies)
-        if (replies.isNotEmpty() && decision.dispatch.isEmpty() && events.any { it.kind == "user_message" }) {
+        if (onEventsHandledWithPrivacy != null) {
+            onEventsHandledWithPrivacy.invoke(events, outwardReplies, decision.containsPrivateDeviceData)
+        } else {
+            onEventsHandled(events, outwardReplies)
+        }
+        if (!decision.containsPrivateDeviceData && replies.isNotEmpty() && decision.dispatch.isEmpty() && events.any { it.kind == "user_message" }) {
             onTurnCompleted(input, outwardReplies)
         }
         events.filter { it.kind == "batch_rollup" }
@@ -758,6 +771,7 @@ class CloudRouter(
 
         private val sharedRouterTools = setOf(
             "device_context_read",
+            "device_tool_invoke",
             "proactive_monitor_create",
             "proactive_monitor_list",
             "proactive_monitor_update",

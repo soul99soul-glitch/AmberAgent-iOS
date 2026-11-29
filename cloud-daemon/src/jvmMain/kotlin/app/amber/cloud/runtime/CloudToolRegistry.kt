@@ -230,7 +230,23 @@ class CloudToolRegistry(
         if (def.ownerOnly && !isOwnerAuthorized(scope, principal, recipeDepth)) {
             return buildJsonObject {
                 put("ok", false)
-                put("error", "工具 $toolName 仅限主人 OwnerUser 上下文执行 ($scope)")
+                if (toolName == "device_tool_invoke") {
+                    put("error", "device_tool_forbidden")
+                    put("message", "工具 $toolName 仅限主人 OwnerUser 上下文执行 ($scope)")
+                } else {
+                    put("error", "工具 $toolName 仅限主人 OwnerUser 上下文执行 ($scope)")
+                }
+            }
+        }
+
+        if (toolName == "memory_write") {
+            val turnAuth = kotlinx.coroutines.currentCoroutineContext()[app.amber.cloud.orchestration.RouterTurnAuthContext]
+            if (turnAuth?.turnPrivacyState?.usedPrivateMailSource?.get() == true) {
+                return buildJsonObject {
+                    put("ok", false)
+                    put("error", "private_source_memory_write_forbidden")
+                    put("message", "包含私人邮件来源的轮次禁止自动写入长期记忆")
+                }
             }
         }
 

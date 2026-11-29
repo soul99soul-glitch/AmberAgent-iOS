@@ -1,0 +1,641 @@
+import Foundation
+import Observation
+
+/// Wire DTOs for P3 `/v2/devices/self/*` endpoints.
+struct DesktopDeviceCapabilitiesPayload: Codable, Equatable, Sendable {
+    var protocolVersion: String = "device-tool/1"
+    var appVersion: String
+    var platform: String = "macos"
+    var tools: [String]
+    var consent: [String: Bool]
+    var accountBinding: String?
+    var lastReadAtMs: Int64?
+    var lastErrorCategory: String?
+
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol"
+        case appVersion, platform, tools, consent, accountBinding, lastReadAtMs, lastErrorCategory
+    }
+}
+
+struct DesktopDeviceCallItem: Sendable, Equatable {
+    let callId: String
+    let tool: String
+    let args: [String: AnySendableValue]
+    let deadlineAt: Int64
+}
+
+/// Minimal Sendable JSON value wrapper so P3 args/results cross actor boundaries cleanly in Swift 6.
+enum AnySendableValue: Equatable, Sendable {
+    case string(String)
+    case int(Int64)
+    case double(Double)
+    case bool(Bool)
+    case object([String: AnySendableValue])
+    case array([AnySendableValue])
+    case null
+
+    static func from(jsonObject value: Any) -> AnySendableValue {
+        switch value {
+        case let s as String: return .string(s)
+        case let n as NSNumber:
+            if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                return .bool(n.boolValue)
+            }
+            if n.doubleValue.rounded() == n.doubleValue && abs(n.doubleValue) < Double(Int64.max) {
+                return .int(n.int64Value)
+            }
+            return .double(n.doubleValue)
+        case let dict as [String: Any]:
+            return .object(dict.mapValues(Self.from(jsonObject:)))
+        case let arr as [Any]:
+            return .array(arr.map(Self.from(jsonObject:)))
+        default:
+            return .null
+        }
+    }
+
+    var jsonAny: Any {
+        switch self {
+        case .string(let s): s
+        case .int(let i): i
+        case .double(let d): d
+        case .bool(let b): b
+        case .object(let o): o.mapValues(\.jsonAny)
+        case .array(let a): a.map(\.jsonAny)
+        case .null: NSNull()
+        }
+    }
+
+    var stringValue: String? { if case .string(let s) = self { return s }; return nil }
+    var int64Value: Int64? {
+        switch self {
+        case .int(let i): return i
+        case .double(let d): return Int64(d)
+        default: return nil
+        }
+    }
+    var intValue: Int? { int64Value.map(Int.init) }
+    var boolValue: Bool? { if case .bool(let b) = self { return b }; return nil }
+    var objectValue: [String: AnySendableValue]? { if case .object(let o) = self { return o }; return nil }
+}
+
+struct DesktopDeviceCallResultPayload: Equatable, Sendable {
+    let status: String
+    let result: AnySendableValue
+    let durationMs: Int64
+
+    func encodeJSONData() throws -> Data {
+        let obj: [String: Any] = [
+            "status": status,
+            "result": result.jsonAny,
+            "durationMs": durationMs,
+        ]
+        return try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
+    }
+}
+
+/// Independent opt-in consent switches and non-sensitive diagnostic status for Mac P3 L1 connectors.
+/// All switches default to `false`.
+@MainActor @Observable final class DesktopDeviceToolConsentStore {
+    struct State: Codable, Equatable, Sendable {
+        var mailRead: Bool = false
+        var calendar: Bool = false
+        var reminders: Bool = false
+        var history: Bool = false
+        var memory: Bool = false
+        var gmailAccountBinding: String = ""
+        var gwsExecutablePath: String = "/opt/homebrew/bin/gws"
+        var lastSuccessAtMs: [String: Int64] = [:]
+        var lastFailureCategory: [String: String] = [:]
+        var lastFailureAtMs: [String: Int64] = [:]
+        var mailPausedReason: String? = nil
+    }
+
+    private static let storageKey = "desktop.cloud.p3.consent.v1"
+    @ObservationIgnored private let defaults: UserDefaults
+    private(set) var state: State
+    var onChanged: (@MainActor () -> Void)?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: Self.storageKey),
+           let decoded = try? JSONDecoder().decode(State.self, from: data) {
+            self.state = decoded
+        } else {
+            self.state = State()
+        }
+    }
+
+    var mailRead: Bool {
+        get { state.mailRead }
+        set { update { $0.mailRead = newValue; if newValue { $0.mailPausedReason = nil } } }
+    }
+    var calendar: Bool {
+        get { state.calendar }
+        set { update { $0.calendar = newValue } }
+    }
+    var reminders: Bool {
+        get { state.reminders }
+        set { update { $0.reminders = newValue } }
+    }
+    var history: Bool {
+        get { state.history }
+        set { update { $0.history = newValue } }
+    }
+    var memory: Bool {
+        get { state.memory }
+        set { update { $0.memory = newValue } }
+    }
+    var gmailAccountBinding: String {
+        get { state.gmailAccountBinding }
+        set { update { $0.gmailAccountBinding = newValue.trimmingCharacters(in: .whitespacesAndNewlines) } }
+    }
+    var gwsExecutablePath: String {
+        get { state.gwsExecutablePath }
+        set { update { $0.gwsExecutablePath = newValue.trimmingCharacters(in: .whitespacesAndNewlines) } }
+    }
+
+    var anyEnabled: Bool {
+        state.mailRead || state.calendar || state.reminders || state.history || state.memory
+    }
+
+    var consentMap: [String: Bool] {
+        [
+            "mailRead": state.mailRead && state.mailPausedReason == nil,
+            "calendar": state.calendar,
+            "reminders": state.reminders,
+            "history": state.history,
+            "memory": state.memory,
+        ]
+    }
+
+    func recordSuccess(capability: String, atMs: Int64) {
+        state.lastSuccessAtMs[capability] = atMs
+        state.lastFailureCategory.removeValue(forKey: capability)
+        if capability == "mailRead" {
+            state.mailPausedReason = nil
+        }
+        persist()
+    }
+
+    func recordFailure(capability: String, category: String, atMs: Int64, pauseMail: Bool = false) {
+        state.lastFailureCategory[capability] = category
+        state.lastFailureAtMs[capability] = atMs
+        if pauseMail && capability == "mailRead" {
+            state.mailPausedReason = category
+        }
+        persist()
+    }
+
+    func latestSuccessAtMs() -> Int64? {
+        state.lastSuccessAtMs.values.max()
+    }
+
+    func latestFailureCategory() -> String? {
+        guard let latestKey = state.lastFailureAtMs.max(by: { $0.value < $1.value })?.key else { return nil }
+        return state.lastFailureCategory[latestKey]
+    }
+
+    private func update(_ mutate: (inout State) -> Void) {
+        let old = state
+        mutate(&state)
+        guard state != old else { return }
+        persist()
+        onChanged?()
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(state) {
+            defaults.set(data, forKey: Self.storageKey)
+        }
+    }
+}
+
+/// Mac-local static L1 verifier & executor for P3 `device_tool_invoke` calls.
+///
+/// Enforces:
+/// - Static local L1 whitelist (`max(cloudLevel, localLevel)` fail-closed: unknown/L2/L3 tools return `unsupported`)
+/// - Independent local consent re-check (returns `denied` when switch is off)
+/// - Read-only EventKit reuse (never calls write methods, never triggers background TCC dialogs)
+/// - Local `gws` no-shell Gmail execution
+/// - Sensitive / `localOnly` filtering on `local_memory_search`
+/// - Strict <= 64 KiB serialized payload bound
+@MainActor final class DesktopDeviceToolExecutor {
+    static let maxPayloadBytes = 65_536
+    static let maxCalendarSpanMs: Int64 = 31 * 86_400_000
+
+    static let localAllowedL1Tools: Set<String> = [
+        "local_mail_search",
+        "local_mail_read",
+        "local_calendar_list",
+        "local_reminders_list",
+        "local_history_search",
+        "local_memory_search",
+    ]
+
+    let consentStore: DesktopDeviceToolConsentStore
+    private let calendarService: (any DesktopCalendarService)?
+    private let conversationStorage: (any DesktopConversationStorage)?
+    private let knowledgeStore: DesktopKnowledgeStore?
+    private let makeGmailAdapter: @Sendable (_ executablePath: String, _ accountBinding: String?) -> DesktopGWSGmailAdapter
+    private let nowProvider: @Sendable () -> Date
+
+    init(
+        consentStore: DesktopDeviceToolConsentStore,
+        calendarService: (any DesktopCalendarService)? = nil,
+        conversationStorage: (any DesktopConversationStorage)? = nil,
+        knowledgeStore: DesktopKnowledgeStore? = nil,
+        makeGmailAdapter: (@Sendable (_ executablePath: String, _ accountBinding: String?) -> DesktopGWSGmailAdapter)? = nil,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.consentStore = consentStore
+        self.calendarService = calendarService
+        self.conversationStorage = conversationStorage
+        self.knowledgeStore = knowledgeStore
+        self.nowProvider = nowProvider
+        self.makeGmailAdapter = makeGmailAdapter ?? { path, binding in
+            let configDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("Amber/gws-config", isDirectory: true).path
+            return DesktopGWSGmailAdapter(
+                executablePath: path,
+                configDirectory: configDir,
+                expectedAccountBinding: binding
+            )
+        }
+    }
+
+    func announcedTools() -> [String] {
+        Self.localAllowedL1Tools.sorted()
+    }
+
+    func buildCapabilitiesPayload(appVersion: String) -> DesktopDeviceCapabilitiesPayload {
+        DesktopDeviceCapabilitiesPayload(
+            appVersion: appVersion,
+            platform: "macos",
+            tools: announcedTools(),
+            consent: consentStore.consentMap,
+            accountBinding: consentStore.gmailAccountBinding.isEmpty ? nil : consentStore.gmailAccountBinding,
+            lastReadAtMs: consentStore.latestSuccessAtMs(),
+            lastErrorCategory: consentStore.latestFailureCategory()
+        )
+    }
+
+    func execute(_ call: DesktopDeviceCallItem) async -> DesktopDeviceCallResultPayload {
+        let startedAt = nowProvider()
+        let startedMs = Int64(startedAt.timeIntervalSince1970 * 1_000)
+        func finish(status: String, result: [String: Any]) -> DesktopDeviceCallResultPayload {
+            let elapsed = max(0, Int64(nowProvider().timeIntervalSince1970 * 1_000) - startedMs)
+            return Self.boundedPayload(status: status, result: result, durationMs: elapsed)
+        }
+
+        // 1. Local static L1 classification: unknown / L2 / L3 tools ALWAYS return `unsupported`.
+        guard Self.localAllowedL1Tools.contains(call.tool) else {
+            return finish(status: "unsupported", result: ["reason": "not_in_local_l1_table"])
+        }
+
+        // 2. Local consent double-check.
+        guard let consentKey = Self.consentKey(for: call.tool),
+              consentStore.consentMap[consentKey] == true else {
+            return finish(status: "denied", result: ["reason": "consent_disabled"])
+        }
+
+        let remainingSec = max(0.5, min(14.0, Double(call.deadlineAt - startedMs) / 1_000.0))
+
+        switch call.tool {
+        case "local_mail_search":
+            return await executeMailSearch(args: call.args, timeoutSec: remainingSec, finish: finish)
+        case "local_mail_read":
+            return await executeMailRead(args: call.args, timeoutSec: remainingSec, finish: finish)
+        case "local_calendar_list":
+            return executeCalendarList(args: call.args, startedMs: startedMs, finish: finish)
+        case "local_reminders_list":
+            return await executeRemindersList(args: call.args, startedMs: startedMs, finish: finish)
+        case "local_history_search":
+            return await executeHistorySearch(args: call.args, startedMs: startedMs, finish: finish)
+        case "local_memory_search":
+            return executeMemorySearch(args: call.args, startedMs: startedMs, finish: finish)
+        default:
+            return finish(status: "unsupported", result: ["reason": "not_in_local_l1_table"])
+        }
+    }
+
+    // MARK: - Tool Implementations
+
+    private func executeMailSearch(
+        args: [String: AnySendableValue],
+        timeoutSec: TimeInterval,
+        finish: (String, [String: Any]) -> DesktopDeviceCallResultPayload
+    ) async -> DesktopDeviceCallResultPayload {
+        let filterObj = args["filter"]?.objectValue ?? [:]
+        let filter = DesktopMailSearchFilter(
+            query: filterObj["query"]?.stringValue,
+            from: filterObj["from"]?.stringValue,
+            to: filterObj["to"]?.stringValue,
+            subject: filterObj["subject"]?.stringValue,
+            threadId: filterObj["threadId"]?.stringValue,
+            afterEpochSec: filterObj["afterEpochSec"]?.int64Value,
+            beforeEpochSec: filterObj["beforeEpochSec"]?.int64Value,
+            days: min(max(1, filterObj["days"]?.intValue ?? 30), 365)
+        )
+        let limit = min(max(1, args["limit"]?.intValue ?? 5), 5)
+        let adapter = makeGmailAdapter(consentStore.gwsExecutablePath, consentStore.gmailAccountBinding.isEmpty ? nil : consentStore.gmailAccountBinding)
+        let nowMs = Int64(nowProvider().timeIntervalSince1970 * 1_000)
+        do {
+            let result = try await adapter.search(filter: filter, limit: limit, timeoutSeconds: timeoutSec)
+            consentStore.recordSuccess(capability: "mailRead", atMs: nowMs)
+            return finish("ok", result.jsonObject)
+        } catch let error as DesktopGWSAdapterError {
+            return mapMailError(error, nowMs: nowMs, finish: finish)
+        } catch {
+            consentStore.recordFailure(capability: "mailRead", category: "unknown_error", atMs: nowMs)
+            return finish("error", ["reason": "mail_search_failed", "message": "邮件检索失败"])
+        }
+    }
+
+    private func executeMailRead(
+        args: [String: AnySendableValue],
+        timeoutSec: TimeInterval,
+        finish: (String, [String: Any]) -> DesktopDeviceCallResultPayload
+    ) async -> DesktopDeviceCallResultPayload {
+        guard let mailRef = args["mailRef"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !mailRef.isEmpty else {
+            return finish("error", ["reason": "invalid_args", "message": "缺少 mailRef"])
+        }
+        let adapter = makeGmailAdapter(consentStore.gwsExecutablePath, consentStore.gmailAccountBinding.isEmpty ? nil : consentStore.gmailAccountBinding)
+        let nowMs = Int64(nowProvider().timeIntervalSince1970 * 1_000)
+        do {
+            let result = try await adapter.read(mailRef: mailRef, timeoutSeconds: timeoutSec)
+            consentStore.recordSuccess(capability: "mailRead", atMs: nowMs)
+            return finish("ok", result.jsonObject)
+        } catch let error as DesktopGWSAdapterError {
+            return mapMailError(error, nowMs: nowMs, finish: finish)
+        } catch {
+            consentStore.recordFailure(capability: "mailRead", category: "unknown_error", atMs: nowMs)
+            return finish("error", ["reason": "mail_read_failed", "message": "邮件读取失败"])
+        }
+    }
+
+    private func mapMailError(
+        _ error: DesktopGWSAdapterError,
+        nowMs: Int64,
+        finish: (String, [String: Any]) -> DesktopDeviceCallResultPayload
+    ) -> DesktopDeviceCallResultPayload {
+        switch error {
+        case .deviceLocked:
+            consentStore.recordFailure(capability: "mailRead", category: "device_locked", atMs: nowMs)
+            return finish("device_locked", ["reason": "keychain_locked", "message": "Mac 钥匙串已锁定，无法在后台读取邮件"])
+        case .reauthRequired(let reason):
+            consentStore.recordFailure(capability: "mailRead", category: reason, atMs: nowMs, pauseMail: true)
+            return finish("error", ["reason": reason, "message": "Gmail 授权已失效，请在 Mac 设置页重新授权"])
+        case .accountBindingChanged:
+            consentStore.recordFailure(capability: "mailRead", category: "account_binding_changed", atMs: nowMs, pauseMail: true)
+            return finish("error", ["reason": "account_binding_changed", "message": "检测到 Gmail 登录账号已变更，已暂停该来源并清空引用"])
+        case .policyDenied(let reason):
+            consentStore.recordFailure(capability: "mailRead", category: reason, atMs: nowMs)
+            return finish("error", ["reason": reason, "message": "组织或账号策略拒绝访问 Gmail"])
+        case .permissionDenied(let reason):
+            consentStore.recordFailure(capability: "mailRead", category: reason, atMs: nowMs)
+            return finish("denied", ["reason": reason, "message": "缺少 Gmail 只读权限"])
+        case .quotaExceeded(let retry), .rateLimited(let retry):
+            consentStore.recordFailure(capability: "mailRead", category: error.failureCategory, atMs: nowMs)
+            var payload: [String: Any] = ["reason": error.failureCategory, "message": "Gmail 请求配额受限，请稍后再试"]
+            if let retry { payload["retryAfter"] = retry }
+            return finish("error", payload)
+        case .messageNotFound:
+            return finish("error", ["reason": "not_found", "message": "指定邮件已不可用或已删除"])
+        case .timeout:
+            consentStore.recordFailure(capability: "mailRead", category: "timeout", atMs: nowMs)
+            return finish("error", ["reason": "timeout", "message": "本地读取 Gmail 超时，无法确认是否存在目标邮件"])
+        default:
+            consentStore.recordFailure(capability: "mailRead", category: error.failureCategory, atMs: nowMs)
+            return finish("error", ["reason": error.failureCategory, "message": "Gmail 连接器暂不可用"])
+        }
+    }
+
+    private func executeCalendarList(
+        args: [String: AnySendableValue],
+        startedMs: Int64,
+        finish: (String, [String: Any]) -> DesktopDeviceCallResultPayload
+    ) -> DesktopDeviceCallResultPayload {
+        guard let service = calendarService else {
+            return finish("unsupported", ["reason": "calendar_service_unavailable"])
+        }
+        // Unattended read MUST NOT trigger a TCC dialog; check authorization status only.
+        guard service.authorization(for: .calendar) == .granted else {
+            consentStore.recordFailure(capability: "calendar", category: "tcc_denied", atMs: startedMs)
+            return finish("denied", ["reason": "tcc_denied", "message": "Mac 未授予日历只读权限"])
+        }
+        guard let fromMs = args["fromMs"]?.int64Value,
+              let toMs = args["toMs"]?.int64Value,
+              toMs > fromMs,
+              (toMs - fromMs) <= Self.maxCalendarSpanMs else {
+            return finish("error", ["reason": "invalid_args", "message": "日历查询范围不合法或超过 31 天"])
+        }
+        let start = Date(timeIntervalSince1970: Double(fromMs) / 1_000.0)
+        let end = Date(timeIntervalSince1970: Double(toMs) / 1_000.0)
+        do {
+            let records = try service.events(from: start, to: end, limit: 50)
+            consentStore.recordSuccess(capability: "calendar", atMs: startedMs)
+            let items: [[String: Any]] = records.map { rec in
+                [
+                    "eventId": rec.id,
+                    "title": DesktopHistoryRedaction.redact(rec.title),
+                    "start": rec.start,
+                    "end": rec.end,
+                    "allDay": rec.isAllDay,
+                    "calendar": rec.calendar,
+                    "location": DesktopHistoryRedaction.redact(rec.location),
+                ]
+            }
+            return finish("ok", [
+                "items": items,
+                "count": items.count,
+                "capturedAtMs": startedMs,
+                "truncated": records.count >= 50,
+            ])
+        } catch {
+            consentStore.recordFailure(capability: "calendar", category: "eventkit_error", atMs: startedMs)
+            return finish("error", ["reason": "eventkit_error", "message": "读取本机日历失败"])
+        }
+    }
+
+    private func executeRemindersList(
+        args: [String: AnySendableValue],
+        startedMs: Int64,
+        finish: (String, [String: Any]) -> DesktopDeviceCallResultPayload
+    ) async -> DesktopDeviceCallResultPayload {
+        guard let service = calendarService else {
+            return finish("unsupported", ["reason": "reminders_service_unavailable"])
+        }
+        guard service.authorization(for: .reminders) == .granted else {
+            consentStore.recordFailure(capability: "reminders", category: "tcc_denied", atMs: startedMs)
+            return finish("denied", ["reason": "tcc_denied", "message": "Mac 未授予提醒事项只读权限"])
+        }
+        let includeCompleted = args["includeCompleted"]?.boolValue ?? false
+        let limit = min(max(1, args["limit"]?.intValue ?? 20), 50)
+        do {
+            let fetched = try await service.reminders(dueBefore: nil, limit: max(limit * 2, 50))
+            let filtered = fetched.filter { includeCompleted || !$0.isCompleted }
+            let truncated = filtered.count > limit
+            let slice = Array(filtered.prefix(limit))
+            consentStore.recordSuccess(capability: "reminders", atMs: startedMs)
+            let items: [[String: Any]] = slice.map { rec in
+                var obj: [String: Any] = [
+                    "reminderId": rec.id,
+                    "title": DesktopHistoryRedaction.redact(rec.title),
+                    "completed": rec.isCompleted,
+                    "list": rec.list,
+                ]
+                if let due = rec.due { obj["due"] = due }
+                return obj
+            }
+            return finish("ok", [
+                "items": items,
+                "count": items.count,
+                "capturedAtMs": startedMs,
+                "truncated": truncated,
+            ])
+        } catch {
+            consentStore.recordFailure(capability: "reminders", category: "eventkit_error", atMs: startedMs)
+            return finish("error", ["reason": "eventkit_error", "message": "读取本机提醒事项失败"])
+        }
+    }
+
+    private func executeHistorySearch(
+        args: [String: AnySendableValue],
+        startedMs: Int64,
+        finish: (String, [String: Any]) -> DesktopDeviceCallResultPayload
+    ) async -> DesktopDeviceCallResultPayload {
+        guard let storage = conversationStorage else {
+            return finish("unsupported", ["reason": "history_storage_unavailable"])
+        }
+        guard let query = args["query"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !query.isEmpty else {
+            return finish("error", ["reason": "invalid_args", "message": "缺少搜索关键词"])
+        }
+        let limit = min(max(1, args["limit"]?.intValue ?? 5), 10)
+        let sinceMs = args["sinceMs"]?.int64Value
+        do {
+            let all = try await storage.loadAll()
+            let ordered = all.sorted { $0.updatedAt > $1.updatedAt }
+            var hits: [[String: Any]] = []
+            var hasMore = false
+            for conv in ordered {
+                if let sinceMs, Int64(conv.updatedAt.timeIntervalSince1970 * 1_000) < sinceMs {
+                    continue
+                }
+                let convHits = DesktopHistoryTools.search(query: query, in: conv.messages, covered: [], limit: limit)
+                for hit in convHits {
+                    if hits.count >= limit {
+                        hasMore = true
+                        break
+                    }
+                    hits.append([
+                        "conversationId": conv.id.uuidString.lowercased(),
+                        "title": DesktopHistoryRedaction.redact(conv.title),
+                        "messageId": hit.messageID.uuidString.lowercased(),
+                        "role": hit.role,
+                        "snippet": hit.snippet,
+                    ])
+                }
+                if hasMore { break }
+            }
+            consentStore.recordSuccess(capability: "history", atMs: startedMs)
+            return finish("ok", [
+                "items": hits,
+                "count": hits.count,
+                "capturedAtMs": startedMs,
+                "truncated": hasMore,
+            ])
+        } catch {
+            consentStore.recordFailure(capability: "history", category: "storage_error", atMs: startedMs)
+            return finish("error", ["reason": "storage_error", "message": "检索本机历史记录失败"])
+        }
+    }
+
+    private func executeMemorySearch(
+        args: [String: AnySendableValue],
+        startedMs: Int64,
+        finish: (String, [String: Any]) -> DesktopDeviceCallResultPayload
+    ) -> DesktopDeviceCallResultPayload {
+        guard let knowledgeStore else {
+            return finish("unsupported", ["reason": "memory_store_unavailable"])
+        }
+        guard let query = args["query"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !query.isEmpty else {
+            return finish("error", ["reason": "invalid_args", "message": "缺少记忆搜索关键词"])
+        }
+        let limit = min(max(1, args["limit"]?.intValue ?? 5), 10)
+        let recalled = knowledgeStore.recall(query: query, limit: limit * 2, now: startedMs)
+            .filter { record in
+                !record.archived
+                    && record.scope != .shortTerm
+                    && record.kind != .topic
+                    && !Self.isSensitiveMemory(record.content)
+            }
+        let truncated = recalled.count > limit
+        let items: [[String: Any]] = recalled.prefix(limit).map { rec in
+            [
+                "id": rec.id,
+                "scope": rec.scope.rawValue,
+                "kind": rec.kind.rawValue,
+                "content": String(DesktopHistoryRedaction.redact(rec.content).prefix(400)),
+                "updatedAt": rec.updatedAt,
+                "localOnly": false,
+            ]
+        }
+        consentStore.recordSuccess(capability: "memory", atMs: startedMs)
+        return finish("ok", [
+            "items": items,
+            "count": items.count,
+            "capturedAtMs": startedMs,
+            "truncated": truncated,
+        ])
+    }
+
+    // MARK: - Helpers
+
+    static func consentKey(for tool: String) -> String? {
+        switch tool {
+        case "local_mail_search", "local_mail_read": "mailRead"
+        case "local_calendar_list": "calendar"
+        case "local_reminders_list": "reminders"
+        case "local_history_search": "history"
+        case "local_memory_search": "memory"
+        default: nil
+        }
+    }
+
+    static func isSensitiveMemory(_ content: String) -> Bool {
+        if DesktopHistoryRedaction.redact(content) != content { return true }
+        let pattern = #"(?i)(password|passwd|secret|api[_\s-]?key|access[_\s-]?token|refresh[_\s-]?token|private[_\s-]?key|验证码|otp|口令|密码|银行卡|身份证)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+        let range = NSRange(content.startIndex..., in: content)
+        return regex.firstMatch(in: content, range: range) != nil
+    }
+
+    private static func boundedPayload(
+        status: String,
+        result: [String: Any],
+        durationMs: Int64
+    ) -> DesktopDeviceCallResultPayload {
+        let initial = DesktopDeviceCallResultPayload(
+            status: status,
+            result: .from(jsonObject: result),
+            durationMs: durationMs
+        )
+        if let data = try? initial.encodeJSONData(), data.count <= maxPayloadBytes {
+            return initial
+        }
+        return DesktopDeviceCallResultPayload(
+            status: "error",
+            result: .object([
+                "reason": .string("payload_too_large"),
+                "message": .string("本机工具结果超过 64 KiB 上限，已截断拒绝上传"),
+                "truncated": .bool(true),
+            ]),
+            durationMs: durationMs
+        )
+    }
+}

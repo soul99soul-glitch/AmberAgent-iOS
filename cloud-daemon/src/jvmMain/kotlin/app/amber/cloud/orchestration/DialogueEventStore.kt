@@ -3,6 +3,7 @@ package app.amber.cloud.orchestration
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.execSQL
 import app.amber.cloud.channel.ChannelKind
+import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
 import app.amber.cloud.security.CredentialRedactor
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -118,6 +119,8 @@ object DialogueEventKinds {
     val sourceRefs: List<String>? = null,
     val sourcePaths: List<String>? = null,
     val proactive: ProactiveEventMeta? = null,
+    val audienceOwnerId: String? = null,
+    val privateAudienceOnly: Boolean = false,
 )
 
 @Serializable data class DialoguePage(
@@ -472,7 +475,11 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         }
     }
 
-    fun routerResult(input: DialogueInput, replies: List<String>) = transaction {
+    fun routerResult(
+        input: DialogueInput,
+        replies: List<String>,
+        privateAudienceOnly: Boolean = false,
+    ) = transaction {
         replies.forEachIndexed { n, text ->
             appendEventRawLocked(
                 DialogueEvent(
@@ -490,6 +497,8 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
                     parentRunId = input.parentRunId,
                     observedSeq = input.observedSeq,
                     ledgerId = input.ledgerId,
+                    audienceOwnerId = if (privateAudienceOnly) input.deviceId else null,
+                    privateAudienceOnly = privateAudienceOnly,
                 )
             )
         }
@@ -600,10 +609,20 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         )
     }
 
-    fun page(after: Long, limit: Int, legacyClient: Boolean = false): DialoguePage = synchronized(lock) {
+    fun page(
+        after: Long,
+        limit: Int,
+        legacyClient: Boolean = false,
+        conversationId: String? = null,
+        viewerIsOwner: Boolean = true,
+    ): DialoguePage = synchronized(lock) {
         require(after >= 0 && limit in 1..100)
-        // Filter before LIMIT. A legacy client never advances its cursor for an empty page.
-        val visible = if (legacyClient) """
+        val scopedConv = conversationId?.trim()?.takeIf { it.isNotEmpty() }
+        if (scopedConv != null) {
+            require(scopedConv.length <= 128)
+        }
+        // Filter audience, conversation scope, and legacy kinds BEFORE LIMIT so cursors never leak hidden events.
+        val legacyFilter = if (legacyClient) """
             AND json_extract(e.payload,'$.kind') IN ('user_message','followup','stop_requested','assistant_reply',
                 'input_consumed','input_cancelled','process_event','task_result')
             AND (json_extract(e.payload,'$.kind') <> 'stop_requested' OR (
@@ -612,9 +631,30 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
                     AND json_extract(late.payload,'$.causedByInputId')=e.id)
             ))
         """ else ""
-        val items = db.prepare("SELECT e.seq,e.payload FROM dialogue_events e WHERE e.seq>? $visible ORDER BY e.seq LIMIT ?").use {
-            it.bindLong(1, after); it.bindLong(2, limit.toLong())
-            buildList { while (it.step()) add(json.decodeFromString<DialogueEvent>(it.getText(1)).copy(seq = it.getLong(0))) }
+        val privacyFilter = when {
+            !viewerIsOwner -> " AND COALESCE(json_extract(e.payload,'$.privateAudienceOnly'), 0) = 0 "
+            scopedConv != null -> " AND json_extract(e.payload,'$.conversationId') = ? "
+            else -> """
+                AND (
+                    COALESCE(json_extract(e.payload,'$.privateAudienceOnly'), 0) = 0
+                    OR json_extract(e.payload,'$.conversationId') IS NULL
+                    OR json_extract(e.payload,'$.conversationId') = ?
+                )
+            """
+        }
+        val sql = "SELECT e.seq,e.payload FROM dialogue_events e WHERE e.seq>? $legacyFilter $privacyFilter ORDER BY e.seq LIMIT ?"
+        val items = db.prepare(sql).use { stmt ->
+            var idx = 1
+            stmt.bindLong(idx++, after)
+            if (viewerIsOwner) {
+                stmt.bindText(idx++, scopedConv ?: PRIMARY_CONVERSATION_ID.toString())
+            }
+            stmt.bindLong(idx, limit.toLong())
+            buildList {
+                while (stmt.step()) {
+                    add(json.decodeFromString<DialogueEvent>(stmt.getText(1)).copy(seq = stmt.getLong(0)))
+                }
+            }
         }
         DialoguePage(items, items.lastOrNull()?.seq ?: after)
     }

@@ -226,6 +226,28 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
         ))
     }
 
+    suspend fun recordPrivateScopedReply(
+        conversationId: String,
+        text: String,
+        messageId: Uuid,
+    ) = conversationMutex.withLock {
+        val id = Uuid.parse(conversationId)
+        val conversation = kernel.conversationStorage.loadConversation(id)
+            ?: Conversation(
+                id = id,
+                assistantId = DEFAULT_ASSISTANT_ID,
+                title = "私密会话",
+                messageNodes = emptyList(),
+                memoryMode = ConversationMemoryMode.DISABLED,
+            )
+        val reply = UIMessage.assistant(text).copy(id = messageId)
+        val nodes = conversation.messageNodes
+        kernel.conversationStorage.saveConversation(conversation.copy(
+            messageNodes = if (nodes.any { it.currentMessage.id == reply.id }) nodes else nodes + reply.toMessageNode(),
+            updateAt = Clock.System.now(),
+        ))
+    }
+
     private fun response(message: InboundMessage, text: String) = OutboundMessage(
         channel = message.channel, chatId = message.chatId, threadId = message.threadId,
         replyToMessageId = message.messageId, text = text,

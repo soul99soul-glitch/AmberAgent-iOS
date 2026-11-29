@@ -32,6 +32,18 @@ object ToolRiskPolicy {
     const val DIFF_PREVIEW_LIMIT = 400
     const val TARGET_SUMMARY_LIMIT = 140
 
+    val P3_PERSONAL_MAIL_TOOLS = setOf(
+        "local_mail_search",
+        "local_mail_read",
+    )
+
+    val P3_DEVICE_L1_TOOLS = P3_PERSONAL_MAIL_TOOLS + setOf(
+        "local_calendar_list",
+        "local_reminders_list",
+        "local_history_search",
+        "local_memory_search",
+    )
+
     val L1_READ_ONLY_TOOLS = setOf(
         "history_search",
         "history_fetch",
@@ -41,6 +53,7 @@ object ToolRiskPolicy {
         "host_info",
         "runtime_info",
         "device_context_read",
+        "device_tool_invoke",
         "process_wait",
         "task_finish",
         "web_search",
@@ -53,7 +66,7 @@ object ToolRiskPolicy {
         "proactive_monitor_list",
         "proactive_webhook_list",
         "proactive_wakeup_list",
-    )
+    ) + P3_DEVICE_L1_TOOLS
 
     val L2_REVERSIBLE_WRITE_TOOLS = setOf(
         "workspace_file_write",
@@ -76,6 +89,15 @@ object ToolRiskPolicy {
         "schedule_create",
         "schedule_update",
     )
+
+    /**
+     * Static risk classification for P3 remote device tools.
+     * Unknown or non-L1 tools always fail closed to L3 and are rejected for remote execution.
+     */
+    fun classifyDeviceTool(deviceToolName: String): ToolRiskLevel {
+        val normalized = deviceToolName.trim()
+        return if (normalized in P3_DEVICE_L1_TOOLS) ToolRiskLevel.L1 else ToolRiskLevel.L3
+    }
 
     fun classify(
         toolName: String,

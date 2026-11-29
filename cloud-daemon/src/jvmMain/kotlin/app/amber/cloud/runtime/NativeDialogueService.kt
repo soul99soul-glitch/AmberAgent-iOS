@@ -15,6 +15,7 @@ import java.util.concurrent.ConcurrentHashMap
 class NativeDialogueService(private val kernel: CloudAgentKernel, private val ingress: suspend (InboundMessage)->OutboundMessage,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob()+Dispatchers.IO),
     internal var clockMs: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val persistScopedReply: (suspend (conversationId: String?, id: String, text: String, privateSource: Boolean) -> Unit)? = null,
     private val persistReply:suspend (String,String)->Unit) {
     private val store get()=kernel.orchestrationStore
     private val events get()=store.dialogue
@@ -236,7 +237,11 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         state.window = signature
         state.keptAlive = false
     }
-    suspend fun handled(triggers:List<RouterTriggerEvent>,replies:List<String>) {
+    suspend fun handled(
+        triggers: List<RouterTriggerEvent>,
+        replies: List<String>,
+        containsPrivateDeviceData: Boolean = false,
+    ) {
         triggers.mapNotNull {it.sourceMessageId?.removePrefix("native:")}.forEach {id->
             events.pending("message").firstOrNull {it.id==id}?.let {
                 feedbackMutex.withLock {
@@ -245,8 +250,14 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
                         if (work.isNotEmpty()) commentaryText(raw)
                         else OutwardTextSanitizer.sanitize(raw, kernel.router.forbiddenToolNames).takeIf(String::isNotBlank)
                     }
-                    visible.forEachIndexed {n,text->persistReply("reply:${it.id}:$n",text)}
-                    events.routerResult(it,visible);enqueued.remove(id)
+                    visible.forEachIndexed { n, text ->
+                        if (persistScopedReply != null) {
+                            persistScopedReply.invoke(it.conversationId, "reply:${it.id}:$n", text, containsPrivateDeviceData)
+                        } else {
+                            persistReply("reply:${it.id}:$n", text)
+                        }
+                    }
+                    events.routerResult(it, visible, privateAudienceOnly = containsPrivateDeviceData);enqueued.remove(id)
                     val state = feedback[id]
                     if (visible.isNotEmpty() && state != null) {
                         state.draftJob?.cancel()

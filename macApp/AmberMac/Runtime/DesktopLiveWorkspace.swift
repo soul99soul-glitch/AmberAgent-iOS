@@ -23,7 +23,8 @@ import Foundation
         let text = DesktopKMPProvider()
         let collaborations = DesktopCollaborations(settings: settings, provider: text,
             directory: directory.appendingPathComponent("collaborations", isDirectory: true), notifications: notifications)
-        let plugins = DesktopPluginStore(directory: directory.appendingPathComponent("plugins", isDirectory: true))
+        let calendarService = DesktopEventKitCalendarService()
+        let plugins = DesktopPluginStore(directory: directory.appendingPathComponent("plugins", isDirectory: true), calendarService: calendarService)
         let provider = DesktopAgentProvider(text: text, tasks: tasks, files: files, knowledge: knowledge, mcp: mcp,
             collaborations: collaborations, searchSettings: searchSettings, plugins: plugins)
         let names = plugins.activeRecipeRegisteredTools()
@@ -84,9 +85,18 @@ import Foundation
             self?.boardWriterRequest()
         }
         // Outbound cloud pairing (Mac → cloud amberd). Independent of the local gateway above.
-        cloudSelf = DesktopCloudSelfStore(settings: settings, searchSettings: searchSettings, soulStore: agentSoul)
+        let isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        cloudSelf = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: searchSettings,
+            soulStore: agentSoul,
+            calendarService: calendarService,
+            conversationStorage: storage,
+            knowledgeStore: knowledge,
+            autoStartDeviceToolLoop: !isTestHost
+        )
         // Not as a test host: the title model's key is a Keychain read, which prompts an unsigned test build.
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+        if !isTestHost {
             Task { @MainActor [weak self] in
                 await self?.cloudSelf?.refresh()
                 while true {

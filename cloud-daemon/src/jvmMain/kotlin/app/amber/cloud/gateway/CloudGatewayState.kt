@@ -265,6 +265,7 @@ class CloudGatewayState(
     val schedulesFile = File(dataDir, "schedules.json")
     val tlsIdentityFile = File(dataDir, "tls-identity.p12")
     val deviceContextStore = DeviceContextSnapshotStore(File(dataDir, "device-context"))
+    val deviceToolMailbox = DeviceToolMailbox(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
 
     val identity: GatewayIdentity
 
