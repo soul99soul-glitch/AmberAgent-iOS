@@ -346,6 +346,12 @@ class CloudAgentKernel(
         deviceContextStore = gatewayState.deviceContextStore,
         pairedDevicesProvider = gatewayState::loadDevicesStrict,
     )
+    val agentReactionService: app.amber.cloud.proactive.CloudAgentReactionService =
+        app.amber.cloud.proactive.CloudAgentReactionService(
+            dialogueStore = orchestrationStore.dialogue,
+            restraintGate = proactiveEngine.restraintGate,
+            clockMs = clockMs,
+        )
     val commitmentExtractor: CommitmentExtractor = CommitmentExtractor(
         wakeupStore = proactiveWakeupStore,
         restraintGate = proactiveEngine.restraintGate,
@@ -354,6 +360,26 @@ class CloudAgentKernel(
             runCatching { Uuid.parse(id) }.getOrNull()?.let { conversationStorage.loadConversation(it)?.memoryMode }
         },
         persistenceFile = File(proactiveDir, "commitment-extractor.json"),
+        onOptionalReaction = { convId, anchorId, userText, assistantText, emoji ->
+            val dialogueInput = orchestrationStore.dialogue.findById(anchorId)
+            if (dialogueInput != null) {
+                val logicalConvId = dialogueInput.conversationId?.takeIf { it.isNotBlank() } ?: convId
+                val originLedgerId = dialogueInput.ledgerId?.takeIf { it.isNotBlank() }
+                    ?: app.amber.cloud.orchestration.DEFAULT_CLOUD_ORIGIN_LEDGER_ID
+                agentReactionService.evaluateCompletedTurn(
+                    app.amber.cloud.proactive.CloudAgentReactionService.TurnReactionContext(
+                        turnId = "turn:$anchorId",
+                        ownerId = dialogueInput.deviceId,
+                        conversationId = logicalConvId,
+                        originLedgerId = originLedgerId,
+                        anchorEventId = anchorId,
+                        userText = userText,
+                        assistantText = assistantText,
+                        extractedReaction = emoji,
+                    )
+                )
+            }
+        },
     )
     val openLoopScorer: OpenLoopScorer = OpenLoopScorer(
         store = orchestrationStore.openLoops,
@@ -366,6 +392,20 @@ class CloudAgentKernel(
         },
         zoneIdProvider = { proactiveEngine.restraintGate.budgetConfig.zoneId },
         clockMs = clockMs,
+        onOptionalReaction = { convId, originLedgerId, anchorId, ownerId, userText, assistantText, emoji ->
+            agentReactionService.evaluateCompletedTurn(
+                app.amber.cloud.proactive.CloudAgentReactionService.TurnReactionContext(
+                    turnId = "turn:$anchorId",
+                    ownerId = ownerId,
+                    conversationId = convId,
+                    originLedgerId = originLedgerId,
+                    anchorEventId = anchorId,
+                    userText = userText,
+                    assistantText = assistantText,
+                    extractedReaction = emoji,
+                )
+            )
+        },
     )
     val heartbeatDigOrchestrator: HeartbeatDigOrchestrator by lazy {
         HeartbeatDigOrchestrator(
@@ -558,20 +598,23 @@ class CloudAgentKernel(
                 }
                 if (conversation?.memoryMode == ConversationMemoryMode.ENABLED && input.ownerAuthorizedMessageIds.isNotEmpty()) {
                     val ownerEvents = userEvents.filter { it.sourceMessageId in input.ownerAuthorizedMessageIds }
-                    commitmentExtractor.enqueue(
-                        conversationId = conversation.id.toString(),
-                        userText = ownerEvents.joinToString("\n") { it.summaryText },
-                        // A reply to a mixed batch can describe another sender's commitments.
-                        assistantText = if (ownerEvents.size == input.events.size) replies.joinToString("\n") else "",
-                    )
-                    // Latent OpenLoop scoring: strictly single native private owner Q&A turn without active work items.
                     val singleNative = ownerEvents.singleOrNull()?.takeIf {
                         ownerEvents.size == input.events.size &&
                             it.sourceMessageId?.startsWith("native:") == true &&
                             input.activeTasks.isEmpty()
                     }
-                    if (singleNative != null) {
-                        val nativeEventId = singleNative.sourceMessageId!!.removePrefix("native:")
+                    val nativeEventIdForTurn = singleNative?.sourceMessageId?.removePrefix("native:")
+                    commitmentExtractor.enqueue(
+                        conversationId = conversation.id.toString(),
+                        userText = ownerEvents.joinToString("\n") { it.summaryText },
+                        // A reply to a mixed batch can describe another sender's commitments.
+                        assistantText = if (ownerEvents.size == input.events.size) replies.joinToString("\n") else "",
+                        anchorEventId = nativeEventIdForTurn,
+                    )
+                    // Latent OpenLoop scoring & conservative Agent bubble reaction:
+                    // strictly single native private owner turn without active work items.
+                    if (singleNative != null && nativeEventIdForTurn != null) {
+                        val nativeEventId = nativeEventIdForTurn
                         val dialogueInput = orchestrationStore.dialogue.findById(nativeEventId)
                         val logicalConvId = dialogueInput?.conversationId?.takeIf { it.isNotBlank() } ?: conversation.id.toString()
                         val originLedgerId = dialogueInput?.ledgerId?.takeIf { it.isNotBlank() }
@@ -580,6 +623,24 @@ class CloudAgentKernel(
                             ?: orchestrationStore.dialogue.latestOwnerUserEvent(logicalConvId)?.seq
                             ?: 0L
                         val replyText = replies.joinToString("\n")
+                        runCatching {
+                            agentReactionService.evaluateCompletedTurn(
+                                app.amber.cloud.proactive.CloudAgentReactionService.TurnReactionContext(
+                                    turnId = "turn:$nativeEventId",
+                                    ownerId = dialogueInput?.deviceId ?: singleNative.senderId,
+                                    conversationId = logicalConvId,
+                                    originLedgerId = originLedgerId,
+                                    anchorEventId = nativeEventId,
+                                    userText = singleNative.summaryText,
+                                    assistantText = replyText,
+                                    isSingleOwnerAnchor = true,
+                                    hasDispatchedWork = false,
+                                    hasActiveToolsOrWorkItems = false,
+                                    isErrorOrStopped = false,
+                                    containsPrivateDeviceData = false,
+                                )
+                            )
+                        }
                         lastOpenLoopScoringJob = proactiveScope.launch {
                             runCatching {
                                 openLoopScorer.evaluateCompletedTurn(
@@ -804,6 +865,42 @@ class CloudAgentKernel(
         ) : ProactiveFeedbackResult
 
         data object SignalNotFound : ProactiveFeedbackResult
+    }
+
+    /**
+     * 主人鉴权气泡表情反应入口（§5.2）：
+     * - 校验目标归属、幂等重放、同值不写新事件、409 冲突返回权威状态；
+     * - 仅当目标为主动卡片且用户显式设置 👍/👎 时幂等映射既有正/负反馈（撤回只改显示，不自动解除静音）。
+     */
+    fun putUserMessageReaction(
+        device: app.amber.cloud.gateway.PairedDevice,
+        eventId: String,
+        request: app.amber.cloud.orchestration.DialogueReactionRequest,
+    ): app.amber.cloud.orchestration.DialogueReactionResult {
+        val nowMs = clockMs()
+        val (result, proactiveMeta) = orchestrationStore.dialogue.putUserReaction(
+            deviceId = device.id,
+            eventId = eventId,
+            request = request,
+            viewerIsOwner = true,
+            nowEpochMs = nowMs,
+        )
+        val signalId = proactiveMeta?.signalId?.trim()?.takeIf { it.isNotEmpty() }
+        if (signalId != null && !result.replayed && !result.unchanged && result.emoji != null) {
+            when (result.emoji) {
+                "👍" -> applyProactiveFeedback(
+                    signalId = signalId,
+                    action = ProactiveFeedbackAction.OPENED,
+                    nowEpochMs = nowMs,
+                )
+                "👎" -> applyProactiveFeedback(
+                    signalId = signalId,
+                    action = ProactiveFeedbackAction.DISMISS,
+                    nowEpochMs = nowMs,
+                )
+            }
+        }
+        return result
     }
 
     /**

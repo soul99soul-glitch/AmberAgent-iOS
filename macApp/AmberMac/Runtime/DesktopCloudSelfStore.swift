@@ -506,7 +506,8 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         intervalMinutes: Int? = nil,
         maxDigsPerDay: Int? = nil,
         maxTokensPerDay: Int? = nil,
-        maxDeliveriesPerDay: Int? = nil
+        maxDeliveriesPerDay: Int? = nil,
+        autoReactionsEnabled: Bool? = nil
     ) async {
         guard let client else { return }
         var body: [String: Any] = [:]
@@ -514,6 +515,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         if let maxDigsPerDay { body["heartbeatMaxDigsPerDay"] = maxDigsPerDay }
         if let maxTokensPerDay { body["heartbeatMaxTokensPerDay"] = maxTokensPerDay }
         if let maxDeliveriesPerDay { body["heartbeatMaxDeliveriesPerDay"] = maxDeliveriesPerDay }
+        if let autoReactionsEnabled { body["autoReactionsEnabled"] = autoReactionsEnabled }
         guard !body.isEmpty else { return }
         isUpdatingHeartbeat = true
         defer { isUpdatingHeartbeat = false }
@@ -531,6 +533,25 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                 heartbeatError = error.localizedDescription
             }
         }
+    }
+
+    func updateAutoReactionsEnabled(_ enabled: Bool) async {
+        await updateHeartbeat(autoReactionsEnabled: enabled)
+    }
+
+    func putMessageReaction(
+        target: DesktopMessageOriginRef,
+        requestId: String = UUID().uuidString.lowercased(),
+        baseSeq: Int64,
+        emoji: String?
+    ) async throws -> DesktopMessageReactionResult {
+        guard let client else { throw DesktopCloudError.unreachable }
+        return try await client.putMessageReaction(
+            target: target,
+            requestId: requestId,
+            baseSeq: baseSeq,
+            emoji: emoji
+        )
     }
 
     /// Polls while the settings tab is visible, like DesktopGateway.startPolling but gentler:

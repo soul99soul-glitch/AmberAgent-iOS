@@ -12,7 +12,11 @@ import java.util.UUID
 
 const val DIALOGUE_CONTRACT_SCHEMA_VERSION: Int = 1
 const val DIALOGUE_FEATURE_REPLY_REF_V1: String = "reply-ref-v1"
+const val DIALOGUE_FEATURE_REACTION_V1: String = "reaction-v1"
 const val DEFAULT_CLOUD_ORIGIN_LEDGER_ID: String = "cloud-main"
+
+val MESSAGE_REACTION_WHITELIST: Set<String> = setOf("👍", "🫶", "🎉", "❤️")
+val PROACTIVE_MESSAGE_REACTION_WHITELIST: Set<String> = setOf("👍", "👎", "🫶", "🎉", "❤️")
 
 @Serializable data class DialogueReplyTo(
     val conversationId: String,
@@ -26,6 +30,34 @@ const val DEFAULT_CLOUD_ORIGIN_LEDGER_ID: String = "cloud-main"
     val conversationId: String,
     val originLedgerId: String,
     val eventId: String,
+)
+
+@Serializable data class DialogueReactionTarget(
+    val conversationId: String,
+    val originLedgerId: String,
+    val eventId: String,
+)
+
+@Serializable data class DialogueReactionRequest(
+    val conversationId: String,
+    val originLedgerId: String,
+    val requestId: String,
+    val baseSeq: Long = 0L,
+    val emoji: String? = null,
+)
+
+@Serializable data class DialogueReactionResult(
+    val target: DialogueReactionTarget,
+    val conversationId: String,
+    val originLedgerId: String,
+    val eventId: String,
+    val actor: String,
+    val emoji: String? = null,
+    val seq: Long = 0L,
+    val updatedAtMs: Long = 0L,
+    val replayed: Boolean = false,
+    val unchanged: Boolean = false,
+    val reactionEventId: String? = null,
 )
 
 object DialogueEventKinds {
@@ -43,6 +75,7 @@ object DialogueEventKinds {
     const val LEDGER_IMPORTED = "ledger_imported"
     const val STOP_TOO_LATE = "stop_too_late"
     const val PROACTIVE_MESSAGE = "proactive_message"
+    const val MESSAGE_REACTION = "message_reaction"
 }
 
 @Serializable data class ProactiveEventMeta(
@@ -104,6 +137,8 @@ object DialogueEventKinds {
     val parentRunId: String? = null,
     val observedSeq: Long? = null,
     val ledgerId: String? = null,
+    val originLedgerId: String? = null,
+    val replyTo: DialogueReplyTo? = null,
     val outcomeUnknown: Boolean = false,
     val schemaVersion: Int = DIALOGUE_CONTRACT_SCHEMA_VERSION,
 )
@@ -126,6 +161,7 @@ object DialogueEventKinds {
     val parentRunId: String? = null,
     val observedSeq: Long? = null,
     val ledgerId: String? = null,
+    val originLedgerId: String? = null,
     val outcomeUnknown: Boolean = false,
     val schemaVersion: Int = DIALOGUE_CONTRACT_SCHEMA_VERSION,
     val riskLevel: String? = null,
@@ -137,6 +173,13 @@ object DialogueEventKinds {
     val sourcePaths: List<String>? = null,
     val proactive: ProactiveEventMeta? = null,
     val replyTo: DialogueReplyTo? = null,
+    val target: DialogueReactionTarget? = null,
+    val targetConversationId: String? = null,
+    val targetOriginLedgerId: String? = null,
+    val targetEventId: String? = null,
+    val actor: String? = null,
+    val emoji: String? = null,
+    val updatedAtMs: Long? = null,
     val audienceOwnerId: String? = null,
     val privateAudienceOnly: Boolean = false,
 )
@@ -158,6 +201,7 @@ object DialogueEventKinds {
 
 data class RecordedTaskProcess(val id: String, val owner: String, val pid: Long, val startedAtMs: Long)
 class DialogueConflict(val code: String) : IllegalArgumentException(code)
+class DialogueReactionConflict(val current: DialogueReactionResult) : IllegalArgumentException("reaction_conflict")
 
 /** Uses the orchestration connection and its monitor; input + outward event commit before ACK. */
 class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any) {
@@ -191,6 +235,33 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         db.execSQL("CREATE TABLE IF NOT EXISTS dialogue_plans(id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
         db.execSQL("CREATE TABLE IF NOT EXISTS task_processes(id TEXT PRIMARY KEY,owner TEXT NOT NULL,pid INTEGER NOT NULL,started_ms INTEGER NOT NULL,finished INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("CREATE TABLE IF NOT EXISTS dialogue_work_item_state(work_item_id TEXT PRIMARY KEY,max_epoch INTEGER,lifecycle_state TEXT)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS dialogue_reaction_state(
+                target_key TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                origin_ledger_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                emoji TEXT,
+                seq INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                reaction_event_id TEXT,
+                PRIMARY KEY(target_key, actor)
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS dialogue_reaction_requests(
+                device_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                PRIMARY KEY(device_id, request_id)
+            )
+            """.trimIndent()
+        )
     } }
 
     private fun <T> transaction(block: () -> T): T = synchronized(lock) {
@@ -570,7 +641,9 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         if (target.privateAudienceOnly && !viewerIsOwner) return@synchronized null
         val targetConv = target.conversationId?.trim()?.takeIf { it.isNotEmpty() } ?: PRIMARY_CONVERSATION_ID.toString()
         if (targetConv != convId) return@synchronized null
-        val targetLedger = target.ledgerId?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_CLOUD_ORIGIN_LEDGER_ID
+        val targetLedger = target.originLedgerId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: target.ledgerId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_CLOUD_ORIGIN_LEDGER_ID
         if (targetLedger != ledger) return@synchronized null
         DialogueReplyTo(
             conversationId = convId,
@@ -693,6 +766,379 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         )
     }
 
+    private fun findEventLocked(id: String): DialogueEvent? =
+        db.prepare("SELECT seq,payload FROM dialogue_events WHERE id=?").use {
+            it.bindText(1, id)
+            if (it.step()) json.decodeFromString<DialogueEvent>(it.getText(1)).copy(seq = it.getLong(0)) else null
+        }
+
+    private fun reactionTargetKey(conversationId: String, originLedgerId: String, eventId: String): String =
+        "$conversationId\u0000$originLedgerId\u0000$eventId"
+
+    private data class StoredReactionState(
+        val emoji: String?,
+        val seq: Long,
+        val updatedAtMs: Long,
+        val reactionEventId: String?,
+    )
+
+    private fun getReactionStateLocked(targetKey: String, actor: String): StoredReactionState? =
+        db.prepare("SELECT emoji,seq,updated_at_ms,reaction_event_id FROM dialogue_reaction_state WHERE target_key=? AND actor=?").use {
+            it.bindText(1, targetKey)
+            it.bindText(2, actor)
+            if (it.step()) {
+                StoredReactionState(
+                    emoji = if (it.isNull(0)) null else it.getText(0),
+                    seq = it.getLong(1),
+                    updatedAtMs = it.getLong(2),
+                    reactionEventId = if (it.isNull(3)) null else it.getText(3),
+                )
+            } else null
+        }
+
+    private fun upsertReactionStateLocked(
+        targetKey: String,
+        target: DialogueReactionTarget,
+        actor: String,
+        emoji: String?,
+        seq: Long,
+        updatedAtMs: Long,
+        reactionEventId: String?,
+    ) {
+        db.prepare(
+            """
+            INSERT INTO dialogue_reaction_state(
+                target_key, conversation_id, origin_ledger_id, event_id, actor, emoji, seq, updated_at_ms, reaction_event_id
+            ) VALUES(?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(target_key, actor) DO UPDATE SET
+                emoji=excluded.emoji,
+                seq=excluded.seq,
+                updated_at_ms=excluded.updated_at_ms,
+                reaction_event_id=excluded.reaction_event_id
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.bindText(1, targetKey)
+            stmt.bindText(2, target.conversationId)
+            stmt.bindText(3, target.originLedgerId)
+            stmt.bindText(4, target.eventId)
+            stmt.bindText(5, actor)
+            if (emoji == null) stmt.bindNull(6) else stmt.bindText(6, emoji)
+            stmt.bindLong(7, seq)
+            stmt.bindLong(8, updatedAtMs)
+            if (reactionEventId == null) stmt.bindNull(9) else stmt.bindText(9, reactionEventId)
+            stmt.step()
+        }
+    }
+
+    fun putUserReaction(
+        deviceId: String,
+        eventId: String,
+        request: DialogueReactionRequest,
+        viewerIsOwner: Boolean = true,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): Pair<DialogueReactionResult, ProactiveEventMeta?> = transaction {
+        val cleanEventId = eventId.trim()
+        val cleanConv = request.conversationId.trim()
+        val cleanLedger = request.originLedgerId.trim()
+        val cleanRequestId = request.requestId.trim()
+        require(cleanEventId.isNotEmpty() && cleanEventId.length <= 160) { "invalid_event_id" }
+        require(cleanConv.isNotEmpty() && cleanConv.length <= 128) { "invalid_conversation_id" }
+        require(cleanLedger.isNotEmpty() && cleanLedger.length <= 128) { "invalid_origin_ledger_id" }
+        require(Regex("[A-Za-z0-9._:-]{1,128}").matches(cleanRequestId)) { "invalid_request_id" }
+        require(request.baseSeq >= 0L) { "invalid_base_seq" }
+
+        val normalizedEmoji = request.emoji?.trim()?.takeIf { it.isNotEmpty() }
+        val actor = "user"
+        val fingerprint = OrchestrationHash.sha256Hex(
+            "$cleanConv\u0000$cleanLedger\u0000$cleanEventId\u0000$actor\u0000${normalizedEmoji.orEmpty()}"
+        )
+
+        db.prepare("SELECT fingerprint,result_json FROM dialogue_reaction_requests WHERE device_id=? AND request_id=?").use { stmt ->
+            stmt.bindText(1, deviceId)
+            stmt.bindText(2, cleanRequestId)
+            if (stmt.step()) {
+                if (stmt.getText(0) != fingerprint) {
+                    throw DialogueConflict("request_id_conflict")
+                }
+                val cached = json.decodeFromString<DialogueReactionResult>(stmt.getText(1))
+                val targetEvent = findEventLocked(cleanEventId)
+                return@transaction cached.copy(replayed = true) to targetEvent?.proactive
+            }
+        }
+
+        val targetEvent = findEventLocked(cleanEventId) ?: throw NoSuchElementException("reaction_target_not_found")
+        if (targetEvent.kind !in QUOTABLE_EVENT_KINDS) {
+            throw IllegalArgumentException("reaction_target_unavailable")
+        }
+        if (targetEvent.privateAudienceOnly && !viewerIsOwner) {
+            throw NoSuchElementException("reaction_target_not_found")
+        }
+        val targetConv = targetEvent.conversationId?.trim()?.takeIf { it.isNotEmpty() } ?: PRIMARY_CONVERSATION_ID.toString()
+        if (targetConv != cleanConv) {
+            throw NoSuchElementException("reaction_target_not_found")
+        }
+        val targetLedger = targetEvent.originLedgerId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: targetEvent.ledgerId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_CLOUD_ORIGIN_LEDGER_ID
+        if (targetLedger != cleanLedger) {
+            throw NoSuchElementException("reaction_target_not_found")
+        }
+
+        val isProactive = targetEvent.kind == DialogueEventKinds.PROACTIVE_MESSAGE && targetEvent.proactive != null
+        val allowedEmojis = if (isProactive) PROACTIVE_MESSAGE_REACTION_WHITELIST else MESSAGE_REACTION_WHITELIST
+        if (normalizedEmoji != null && normalizedEmoji !in allowedEmojis) {
+            throw IllegalArgumentException("invalid_reaction_emoji")
+        }
+
+        val target = DialogueReactionTarget(
+            conversationId = targetConv,
+            originLedgerId = targetLedger,
+            eventId = targetEvent.id,
+        )
+        val targetKey = reactionTargetKey(targetConv, targetLedger, targetEvent.id)
+        val existing = getReactionStateLocked(targetKey, actor)
+        val currentEmoji = existing?.emoji
+        val currentSeq = existing?.seq ?: 0L
+        val currentUpdatedAtMs = existing?.updatedAtMs ?: 0L
+        val currentEventId = existing?.reactionEventId
+
+        if (normalizedEmoji == currentEmoji) {
+            val result = DialogueReactionResult(
+                target = target,
+                conversationId = targetConv,
+                originLedgerId = targetLedger,
+                eventId = targetEvent.id,
+                actor = actor,
+                emoji = currentEmoji,
+                seq = currentSeq,
+                updatedAtMs = currentUpdatedAtMs,
+                replayed = false,
+                unchanged = true,
+                reactionEventId = currentEventId,
+            )
+            db.prepare("INSERT OR IGNORE INTO dialogue_reaction_requests(device_id,request_id,fingerprint,result_json) VALUES(?,?,?,?)").use { stmt ->
+                stmt.bindText(1, deviceId)
+                stmt.bindText(2, cleanRequestId)
+                stmt.bindText(3, fingerprint)
+                stmt.bindText(4, json.encodeToString(result))
+                stmt.step()
+            }
+            return@transaction result to targetEvent.proactive
+        }
+
+        if (request.baseSeq != currentSeq) {
+            throw DialogueReactionConflict(
+                current = DialogueReactionResult(
+                    target = target,
+                    conversationId = targetConv,
+                    originLedgerId = targetLedger,
+                    eventId = targetEvent.id,
+                    actor = actor,
+                    emoji = currentEmoji,
+                    seq = currentSeq,
+                    updatedAtMs = currentUpdatedAtMs,
+                    replayed = false,
+                    unchanged = true,
+                    reactionEventId = currentEventId,
+                )
+            )
+        }
+
+        val reactionEventId = "reaction:user:${targetEvent.id}:${OrchestrationHash.sha256Hex("$deviceId|$cleanRequestId").take(16)}"
+        val reactionEvent = DialogueEvent(
+            id = reactionEventId,
+            kind = DialogueEventKinds.MESSAGE_REACTION,
+            role = "system",
+            text = "",
+            topicId = targetEvent.topicId,
+            conversationId = targetConv,
+            ledgerId = targetLedger,
+            originLedgerId = targetLedger,
+            target = target,
+            targetConversationId = targetConv,
+            targetOriginLedgerId = targetLedger,
+            targetEventId = targetEvent.id,
+            actor = actor,
+            emoji = normalizedEmoji,
+            updatedAtMs = nowEpochMs,
+            audienceOwnerId = targetEvent.audienceOwnerId,
+            privateAudienceOnly = targetEvent.privateAudienceOnly,
+        )
+        appendEventRawLocked(reactionEvent)
+        val assignedSeq = db.prepare("SELECT seq FROM dialogue_events WHERE id=?").use { stmt ->
+            stmt.bindText(1, reactionEventId)
+            if (stmt.step()) stmt.getLong(0) else 0L
+        }
+        upsertReactionStateLocked(
+            targetKey = targetKey,
+            target = target,
+            actor = actor,
+            emoji = normalizedEmoji,
+            seq = assignedSeq,
+            updatedAtMs = nowEpochMs,
+            reactionEventId = reactionEventId,
+        )
+        val result = DialogueReactionResult(
+            target = target,
+            conversationId = targetConv,
+            originLedgerId = targetLedger,
+            eventId = targetEvent.id,
+            actor = actor,
+            emoji = normalizedEmoji,
+            seq = assignedSeq,
+            updatedAtMs = nowEpochMs,
+            replayed = false,
+            unchanged = false,
+            reactionEventId = reactionEventId,
+        )
+        db.prepare("INSERT OR IGNORE INTO dialogue_reaction_requests(device_id,request_id,fingerprint,result_json) VALUES(?,?,?,?)").use { stmt ->
+            stmt.bindText(1, deviceId)
+            stmt.bindText(2, cleanRequestId)
+            stmt.bindText(3, fingerprint)
+            stmt.bindText(4, json.encodeToString(result))
+            stmt.step()
+        }
+        result to targetEvent.proactive
+    }
+
+    fun appendDeterministicAgentReaction(
+        turnId: String,
+        target: DialogueReactionTarget,
+        emoji: String,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): DialogueEvent? = transaction {
+        val cleanEmoji = emoji.trim()
+        require(cleanEmoji in MESSAGE_REACTION_WHITELIST) { "invalid_agent_reaction_emoji" }
+        val targetEvent = findEventLocked(target.eventId) ?: return@transaction null
+        if (targetEvent.kind != DialogueEventKinds.USER_MESSAGE && targetEvent.kind != DialogueEventKinds.FOLLOWUP) {
+            return@transaction null
+        }
+        val targetConv = targetEvent.conversationId?.trim()?.takeIf { it.isNotEmpty() } ?: PRIMARY_CONVERSATION_ID.toString()
+        val targetLedger = targetEvent.originLedgerId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: targetEvent.ledgerId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_CLOUD_ORIGIN_LEDGER_ID
+        val normalizedTarget = DialogueReactionTarget(targetConv, targetLedger, targetEvent.id)
+        val deterministicId = "reaction:agent:" + OrchestrationHash.sha256Hex(
+            "$turnId\u0000$targetConv\u0000$targetLedger\u0000${targetEvent.id}"
+        ).take(24)
+        findEventLocked(deterministicId)?.let { return@transaction it }
+
+        val targetKey = reactionTargetKey(targetConv, targetLedger, targetEvent.id)
+        val existing = getReactionStateLocked(targetKey, "agent")
+        if (existing?.emoji != null) {
+            return@transaction existing.reactionEventId?.let(::findEventLocked)
+        }
+
+        val event = DialogueEvent(
+            id = deterministicId,
+            kind = DialogueEventKinds.MESSAGE_REACTION,
+            role = "system",
+            text = "",
+            topicId = targetEvent.topicId,
+            conversationId = targetConv,
+            ledgerId = targetLedger,
+            originLedgerId = targetLedger,
+            target = normalizedTarget,
+            targetConversationId = targetConv,
+            targetOriginLedgerId = targetLedger,
+            targetEventId = targetEvent.id,
+            actor = "agent",
+            emoji = cleanEmoji,
+            updatedAtMs = nowEpochMs,
+            audienceOwnerId = targetEvent.audienceOwnerId,
+            privateAudienceOnly = targetEvent.privateAudienceOnly,
+        )
+        appendEventRawLocked(event)
+        val assignedSeq = db.prepare("SELECT seq FROM dialogue_events WHERE id=?").use { stmt ->
+            stmt.bindText(1, deterministicId)
+            if (stmt.step()) stmt.getLong(0) else 0L
+        }
+        upsertReactionStateLocked(
+            targetKey = targetKey,
+            target = normalizedTarget,
+            actor = "agent",
+            emoji = cleanEmoji,
+            seq = assignedSeq,
+            updatedAtMs = nowEpochMs,
+            reactionEventId = deterministicId,
+        )
+        event.copy(seq = assignedSeq)
+    }
+
+    fun hasAgentReactionInRecentOwnerMessages(conversationId: String, windowSize: Int = 5): Boolean = synchronized(lock) {
+        val scopedConv = conversationId.trim().ifEmpty { PRIMARY_CONVERSATION_ID.toString() }
+        val isPrimary = scopedConv == PRIMARY_CONVERSATION_ID.toString()
+        val sql = if (isPrimary) {
+            """
+            SELECT id FROM dialogue_events
+            WHERE json_extract(payload,'$.kind') IN ('user_message','followup')
+              AND (json_extract(payload,'$.conversationId') = ? OR json_extract(payload,'$.conversationId') IS NULL)
+            ORDER BY seq DESC LIMIT ?
+            """.trimIndent()
+        } else {
+            """
+            SELECT id FROM dialogue_events
+            WHERE json_extract(payload,'$.kind') IN ('user_message','followup')
+              AND json_extract(payload,'$.conversationId') = ?
+            ORDER BY seq DESC LIMIT ?
+            """.trimIndent()
+        }
+        val recentEventIds = db.prepare(sql).use { stmt ->
+            stmt.bindText(1, scopedConv)
+            stmt.bindLong(2, windowSize.coerceAtLeast(1).toLong())
+            buildList {
+                while (stmt.step()) add(stmt.getText(0))
+            }
+        }
+        if (recentEventIds.isEmpty()) return@synchronized false
+        val placeholders = recentEventIds.joinToString(",") { "?" }
+        db.prepare(
+            "SELECT 1 FROM dialogue_reaction_state WHERE conversation_id=? AND actor='agent' AND emoji IS NOT NULL AND event_id IN ($placeholders) LIMIT 1"
+        ).use { stmt ->
+            stmt.bindText(1, scopedConv)
+            recentEventIds.forEachIndexed { idx, id -> stmt.bindText(idx + 2, id) }
+            stmt.step()
+        }
+    }
+
+    fun latestAgentReactionEmoji(conversationId: String): String? = synchronized(lock) {
+        val scopedConv = conversationId.trim().ifEmpty { PRIMARY_CONVERSATION_ID.toString() }
+        db.prepare(
+            "SELECT emoji FROM dialogue_reaction_state WHERE conversation_id=? AND actor='agent' AND emoji IS NOT NULL ORDER BY seq DESC LIMIT 1"
+        ).use { stmt ->
+            stmt.bindText(1, scopedConv)
+            if (stmt.step() && !stmt.isNull(0)) stmt.getText(0) else null
+        }
+    }
+
+    fun previousTextEventBefore(conversationId: String, beforeSeq: Long): DialogueEvent? = synchronized(lock) {
+        if (beforeSeq <= 1L) return@synchronized null
+        val scopedConv = conversationId.trim().ifEmpty { PRIMARY_CONVERSATION_ID.toString() }
+        val isPrimary = scopedConv == PRIMARY_CONVERSATION_ID.toString()
+        val sql = if (isPrimary) {
+            """
+            SELECT seq, payload FROM dialogue_events
+            WHERE seq < ?
+              AND json_extract(payload,'$.kind') IN ('user_message','followup','assistant_reply','proactive_message','task_result')
+              AND (json_extract(payload,'$.conversationId') = ? OR json_extract(payload,'$.conversationId') IS NULL)
+            ORDER BY seq DESC LIMIT 1
+            """.trimIndent()
+        } else {
+            """
+            SELECT seq, payload FROM dialogue_events
+            WHERE seq < ?
+              AND json_extract(payload,'$.kind') IN ('user_message','followup','assistant_reply','proactive_message','task_result')
+              AND json_extract(payload,'$.conversationId') = ?
+            ORDER BY seq DESC LIMIT 1
+            """.trimIndent()
+        }
+        db.prepare(sql).use { stmt ->
+            stmt.bindLong(1, beforeSeq)
+            stmt.bindText(2, scopedConv)
+            if (stmt.step()) json.decodeFromString<DialogueEvent>(stmt.getText(1)).copy(seq = stmt.getLong(0)) else null
+        }
+    }
+
     fun page(
         after: Long,
         limit: Int,
@@ -700,13 +1146,14 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         conversationId: String? = null,
         viewerIsOwner: Boolean = true,
         supportsReplyRef: Boolean = true,
+        supportsReaction: Boolean = true,
     ): DialoguePage = synchronized(lock) {
         require(after >= 0 && limit in 1..100)
         val scopedConv = conversationId?.trim()?.takeIf { it.isNotEmpty() }
         if (scopedConv != null) {
             require(scopedConv.length <= 128)
         }
-        // Filter audience, conversation scope, and legacy kinds BEFORE LIMIT so cursors never leak hidden events.
+        // Filter audience, conversation scope, reaction feature, and legacy kinds BEFORE LIMIT so cursors never leak hidden events.
         val legacyFilter = if (legacyClient) """
             AND json_extract(e.payload,'$.kind') IN ('user_message','followup','stop_requested','assistant_reply',
                 'input_consumed','input_cancelled','process_event','task_result')
@@ -716,6 +1163,9 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
                     AND json_extract(late.payload,'$.causedByInputId')=e.id)
             ))
         """ else ""
+        val reactionFilter = if (legacyClient || !supportsReaction) {
+            " AND json_extract(e.payload,'$.kind') <> 'message_reaction' "
+        } else ""
         val privacyFilter = when {
             !viewerIsOwner -> " AND COALESCE(json_extract(e.payload,'$.privateAudienceOnly'), 0) = 0 "
             scopedConv != null -> " AND json_extract(e.payload,'$.conversationId') = ? "
@@ -727,7 +1177,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
                 )
             """
         }
-        val sql = "SELECT e.seq,e.payload FROM dialogue_events e WHERE e.seq>? $legacyFilter $privacyFilter ORDER BY e.seq LIMIT ?"
+        val sql = "SELECT e.seq,e.payload FROM dialogue_events e WHERE e.seq>? $legacyFilter $reactionFilter $privacyFilter ORDER BY e.seq LIMIT ?"
         val items = db.prepare(sql).use { stmt ->
             var idx = 1
             stmt.bindLong(idx++, after)

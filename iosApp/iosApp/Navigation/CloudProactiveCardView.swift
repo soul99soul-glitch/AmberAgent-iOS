@@ -145,34 +145,126 @@ struct CloudProactiveCardPresentation: Equatable, Sendable {
 
 struct CloudReplyToReferenceCard: View {
     let replyTo: MacGatewayCloudDialogueReplyTo
+    var onTapLoadedTarget: (() -> Bool)? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var expandedUnloadedPreview = false
+
+    private var isUnavailable: Bool {
+        replyTo.unavailable || replyTo.preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                .fill(AmberTheme.accent.opacity(0.75))
-                .frame(width: 3)
+        Button {
+            guard !isUnavailable else { return }
+            if onTapLoadedTarget?() != true {
+                withAnimation(reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.25, dampingFraction: 0.85)) {
+                    expandedUnloadedPreview.toggle()
+                }
+            }
+        } label: {
+            HStack(alignment: .top, spacing: 8) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(isUnavailable ? AmberTheme.muted.opacity(0.45) : AmberTheme.accent.opacity(0.75))
+                    .frame(width: 3)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: replyTo.role == "user" ? macGatewayL("引用原问题") : macGatewayL("引用原回复"))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(AmberTheme.muted)
-                Text(verbatim: replyTo.preview.isEmpty ? macGatewayL("原消息不可用") : replyTo.preview)
-                    .font(.caption)
-                    .foregroundStyle(AmberTheme.foreground2)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: replyTo.role == "user" ? macGatewayL("引用原问题") : macGatewayL("引用原回复"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(AmberTheme.muted)
+                    Text(verbatim: isUnavailable ? macGatewayL("原消息不可用") : replyTo.preview)
+                        .font(.caption)
+                        .foregroundStyle(isUnavailable ? AmberTheme.muted : AmberTheme.foreground2)
+                        .lineLimit(expandedUnloadedPreview ? nil : 2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(AmberTheme.surface2.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.7)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AmberTheme.surface2.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.7)
-        }
+        .buttonStyle(.plain)
+        .disabled(isUnavailable)
         .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(verbatim: isUnavailable ? macGatewayL("原消息不可用") : "\(replyTo.role == "user" ? macGatewayL("引用原问题") : macGatewayL("引用原回复"))：\(replyTo.preview)"))
         .accessibilityIdentifier("chat.cloudReplyTo.\(replyTo.eventId)")
+    }
+}
+
+struct CloudMessageReactionPillsView: View {
+    let targetCanonicalKey: String
+    let reactions: [String: MacGatewayMessageReactionState]
+    var animatedKeys: Set<String> = []
+    var canToggleUserReaction: Bool = true
+    var onToggleUserReaction: ((String) -> Void)? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var orderedEntries: [(actor: String, state: MacGatewayMessageReactionState)] {
+        [MacGatewayMessageReactionConstants.actorAgent, MacGatewayMessageReactionConstants.actorUser].compactMap { actor in
+            guard let state = reactions[actor], !state.emoji.isEmpty else { return nil }
+            return (actor, state)
+        }
+    }
+
+    var body: some View {
+        if !orderedEntries.isEmpty {
+            HStack(spacing: 6) {
+                ForEach(orderedEntries, id: \.actor) { entry in
+                    let isOwn = entry.actor == MacGatewayMessageReactionConstants.actorUser
+                    let animKey = "\(targetCanonicalKey)|\(entry.actor)|\(entry.state.seq)|\(entry.state.emoji)"
+                    let shouldAnimate = animatedKeys.contains(animKey)
+                    Button {
+                        if isOwn && canToggleUserReaction {
+                            onToggleUserReaction?(entry.state.emoji)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(verbatim: entry.state.emoji)
+                                .font(.caption)
+                            Text(verbatim: isOwn ? macGatewayL("你") : "Amber")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(isOwn ? AmberTheme.accent : AmberTheme.muted)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            isOwn ? AmberTheme.accentTint : AmberTheme.surface2,
+                            in: Capsule(style: .continuous)
+                        )
+                        .overlay {
+                            Capsule(style: .continuous)
+                                .strokeBorder(
+                                    isOwn ? AmberTheme.accent.opacity(0.4) : AmberTheme.borderSoft,
+                                    lineWidth: 0.7
+                                )
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .allowsHitTesting(isOwn && canToggleUserReaction && onToggleUserReaction != nil)
+                    .accessibilityLabel(
+                        Text(verbatim: isOwn
+                            ? "你对这条消息回应了 \(entry.state.emoji)"
+                            : "Amber 对这条消息回应了 \(entry.state.emoji)")
+                    )
+                    .transition(
+                        shouldAnimate
+                            ? (reduceMotion ? .opacity : .scale(scale: 0.74).combined(with: .opacity))
+                            : .identity
+                    )
+                }
+            }
+            .animation(
+                reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.26, dampingFraction: 0.74),
+                value: reactions
+            )
+            .accessibilityIdentifier("chat.messageReactions.\(targetCanonicalKey)")
+        }
     }
 }
 
@@ -182,6 +274,15 @@ struct CloudProactiveCardView: View {
     let event: MacGatewayCloudDialogueEvent
     var isHighlighted: Bool = false
     @ObservedObject var store: CloudProactiveStore
+    var reactions: [String: MacGatewayMessageReactionState] = [:]
+    var targetCanonicalKey: String = ""
+    var animatedReactionKeys: Set<String> = []
+    var reactionNotice: String? = nil
+    var canReply: Bool = false
+    var canReact: Bool = false
+    var onReply: (() -> Void)? = nil
+    var onToggleReaction: ((String) -> Void)? = nil
+    var onTapQuote: ((MacGatewayCloudDialogueReplyTo) -> Bool)? = nil
     var onActionCompleted: ((CloudProactiveCardAction) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
@@ -197,11 +298,29 @@ struct CloudProactiveCardView: View {
         event: MacGatewayCloudDialogueEvent,
         isHighlighted: Bool = false,
         store: CloudProactiveStore = .shared,
+        reactions: [String: MacGatewayMessageReactionState] = [:],
+        targetCanonicalKey: String = "",
+        animatedReactionKeys: Set<String> = [],
+        reactionNotice: String? = nil,
+        canReply: Bool = false,
+        canReact: Bool = false,
+        onReply: (() -> Void)? = nil,
+        onToggleReaction: ((String) -> Void)? = nil,
+        onTapQuote: ((MacGatewayCloudDialogueReplyTo) -> Bool)? = nil,
         onActionCompleted: ((CloudProactiveCardAction) -> Void)? = nil
     ) {
         self.event = event
         self.isHighlighted = isHighlighted
         self._store = ObservedObject(wrappedValue: store)
+        self.reactions = reactions
+        self.targetCanonicalKey = targetCanonicalKey
+        self.animatedReactionKeys = animatedReactionKeys
+        self.reactionNotice = reactionNotice
+        self.canReply = canReply
+        self.canReact = canReact
+        self.onReply = onReply
+        self.onToggleReaction = onToggleReaction
+        self.onTapQuote = onTapQuote
         self.onActionCompleted = onActionCompleted
     }
 
@@ -236,7 +355,9 @@ struct CloudProactiveCardView: View {
             headerSection(model)
 
             if let replyTo = event.replyTo {
-                CloudReplyToReferenceCard(replyTo: replyTo)
+                CloudReplyToReferenceCard(replyTo: replyTo) {
+                    onTapQuote?(replyTo) ?? false
+                }
             }
 
             Text(verbatim: model.bodyText)
@@ -245,6 +366,23 @@ struct CloudProactiveCardView: View {
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
+
+            if !reactions.isEmpty {
+                CloudMessageReactionPillsView(
+                    targetCanonicalKey: targetCanonicalKey.isEmpty ? event.id : targetCanonicalKey,
+                    reactions: reactions,
+                    animatedKeys: animatedReactionKeys,
+                    canToggleUserReaction: canReact,
+                    onToggleUserReaction: onToggleReaction
+                )
+            }
+
+            if let reactionNotice, !reactionNotice.isEmpty {
+                Text(verbatim: reactionNotice)
+                    .font(.caption2)
+                    .foregroundStyle(AmberTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if !model.actions.isEmpty {
                 actionBar(model)
@@ -260,6 +398,25 @@ struct CloudProactiveCardView: View {
         .overlay {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(borderColor, lineWidth: borderLineWidth)
+        }
+        .contextMenu {
+            if canReply, let onReply {
+                Button {
+                    onReply()
+                } label: {
+                    Label(macGatewayL("引用回复"), systemImage: "arrowshape.turn.up.left")
+                }
+            }
+            if canReact, let onToggleReaction {
+                let currentEmoji = reactions[MacGatewayMessageReactionConstants.actorUser]?.emoji
+                ForEach(MacGatewayMessageReactionConstants.proactiveWhitelist, id: \.self) { emoji in
+                    Button {
+                        onToggleReaction(emoji)
+                    } label: {
+                        Text(verbatim: currentEmoji == emoji ? "\(emoji) 撤回" : emoji)
+                    }
+                }
+            }
         }
         .animation(.easeInOut(duration: 0.22), value: isHighlighted)
         .accessibilityElement(children: .contain)

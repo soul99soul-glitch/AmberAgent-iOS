@@ -3,13 +3,16 @@ import Foundation
 
 @MainActor final class DesktopKMPConversationStorage: DesktopConversationStorage {
     private let repository: DesktopConversationRepository
+    private let interactionSidecar: DesktopMessageInteractionSidecarStore
 
     init(directory: URL) {
         repository = DesktopConversationRepository(directory: directory.path)
+        interactionSidecar = DesktopMessageInteractionSidecarStore(directory: directory)
     }
 
     func loadAll() async throws -> [DesktopConversation] {
         try DesktopJSON.decode([DesktopConversation].self, from: await repository.loadAll())
+            .map { interactionSidecar.hydrate($0) }
     }
 
     func listSummaries() async throws -> [DesktopConversationSummary] {
@@ -23,12 +26,15 @@ import Foundation
 
     func load(_ id: UUID) async throws -> DesktopConversation? {
         guard let json = try await repository.load(id: id.uuidString) else { return nil }
-        return try DesktopJSON.decode(DesktopConversation.self, from: json)
+        let decoded = try DesktopJSON.decode(DesktopConversation.self, from: json)
+        return interactionSidecar.hydrate(decoded)
     }
 
     func save(_ conversation: DesktopConversation) async throws -> DesktopConversation {
-        try DesktopJSON.decode(DesktopConversation.self,
+        interactionSidecar.record(conversation: conversation)
+        let saved = try DesktopJSON.decode(DesktopConversation.self,
             from: await repository.save(json: DesktopJSON.encode(conversation)))
+        return interactionSidecar.hydrate(saved)
     }
 
     func updateMetadata(_ id: UUID, title: String?, isPinned: Bool?) async throws {
@@ -51,26 +57,37 @@ import Foundation
     }
 
     func regenerate(_ conversation: DesktopConversation, messageID: UUID, responseID: UUID) async throws -> DesktopConversation {
-        try DesktopJSON.decode(DesktopConversation.self, from: await repository.regenerate(
+        interactionSidecar.record(conversation: conversation)
+        let updated = try DesktopJSON.decode(DesktopConversation.self, from: await repository.regenerate(
             json: DesktopJSON.encode(conversation), messageId: messageID.uuidString, responseId: responseID.uuidString))
+        return interactionSidecar.hydrate(updated)
     }
 
     func editMessage(_ conversation: DesktopConversation, messageID: UUID, textPartIndex: Int, text: String, responseID: UUID) async throws -> DesktopConversation {
-        try DesktopJSON.decode(DesktopConversation.self, from: await repository.editMessage(
+        interactionSidecar.record(conversation: conversation)
+        let updated = try DesktopJSON.decode(DesktopConversation.self, from: await repository.editMessage(
             json: DesktopJSON.encode(conversation), messageId: messageID.uuidString,
             textPartIndex: Int32(textPartIndex), text: text, responseId: responseID.uuidString))
+        return interactionSidecar.hydrate(updated)
     }
 
     func deleteMessage(_ conversation: DesktopConversation, messageID: UUID) async throws -> DesktopConversation {
-        try DesktopJSON.decode(DesktopConversation.self, from: await repository.deleteMessage(
+        interactionSidecar.record(conversation: conversation)
+        let updated = try DesktopJSON.decode(DesktopConversation.self, from: await repository.deleteMessage(
             json: DesktopJSON.encode(conversation), messageId: messageID.uuidString))
+        return interactionSidecar.hydrate(updated)
     }
 
     func selectVariant(_ conversation: DesktopConversation, messageID: UUID, variantID: UUID) async throws -> DesktopConversation {
-        try DesktopJSON.decode(DesktopConversation.self, from: await repository.selectVariant(
+        interactionSidecar.record(conversation: conversation)
+        let updated = try DesktopJSON.decode(DesktopConversation.self, from: await repository.selectVariant(
             json: DesktopJSON.encode(conversation), messageId: messageID.uuidString, variantId: variantID.uuidString))
+        return interactionSidecar.hydrate(updated)
     }
 
-    func delete(_ id: UUID) async throws { try await repository.delete(id: id.uuidString) }
+    func delete(_ id: UUID) async throws {
+        interactionSidecar.removeConversation(id)
+        try await repository.delete(id: id.uuidString)
+    }
 }
 

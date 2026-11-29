@@ -542,6 +542,22 @@ extension ChatView {
             router.navigate(to: .subAgentConversation(id: id))
         case let .openToolDetail(tool):
             duetSelectedToolTarget = ToolDetailTarget(tool: tool)
+        case let .quoteReply(reply):
+            let convId = conversationStore.currentConversation?.id.toHexDashString() ?? reply.conversationId
+            composerState.localPendingReplyTo = MacGatewayCloudDialogueReplyTo(
+                conversationId: convId,
+                originLedgerId: "local:\(convId)",
+                eventId: reply.eventId,
+                role: reply.role,
+                preview: reply.preview
+            )
+        case let .toggleLocalReaction(messageId, emoji):
+            let convId = conversationStore.currentConversation?.id.toHexDashString() ?? "local"
+            conversationStore.interactionStore.toggleLocalUserReaction(
+                emoji: emoji,
+                for: messageId,
+                in: convId
+            )
         case .primaryConfiguration:
             openPrimaryConfigurationAction()
         case .modelDefaults:

@@ -129,6 +129,8 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
             parentRunId = input.parentRunId,
             observedSeq = input.observedSeq,
             ledgerId = input.ledgerId,
+            originLedgerId = input.ledgerId?.takeIf { it.isNotBlank() } ?: DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+            replyTo = input.replyTo,
         )
     }
     private fun enqueue(input: DialogueInput) {

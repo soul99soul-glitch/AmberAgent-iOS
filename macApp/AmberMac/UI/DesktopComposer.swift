@@ -25,6 +25,39 @@ struct DesktopComposer: View {
                 if !workspace.pendingAttachments.isEmpty {
                     attachmentList
                 }
+                if let pendingReply = workspace.pendingReplyTo {
+                    HStack(alignment: .center, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(DesktopTheme.accent)
+                            .frame(width: 3, height: 28)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(pendingReply.role == "user" ? "引用你的原消息" : "引用 Amber 的回复")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(DesktopTheme.inkSecondary)
+                            Text(pendingReply.preview.isEmpty ? "原消息不可用" : pendingReply.preview)
+                                .font(.system(size: 12))
+                                .foregroundStyle(DesktopTheme.inkTertiary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                        Button {
+                            workspace.cancelReplyDraft()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(DesktopTheme.inkTertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("取消引用")
+                        .accessibilityLabel("取消引用")
+                        .accessibilityIdentifier("cancel-reply-draft")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(DesktopTheme.paperSide, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
+                    .accessibilityIdentifier("composer-reply-draft-bar")
+                }
                 if !matchingSlashCommands.isEmpty || showsBoostSlashCommand {
                     slashCommandBar
                 }

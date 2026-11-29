@@ -2297,4 +2297,173 @@ extension MacGatewayCloudDialogueTests {
             hasTrimmedInput: false, isSubmittingCloudDialogue: false, composerState: composer, store: store
         ) == nil, "Already stop-requested work item must leave stop mode immediately")
     }
+
+    @Test("M3 iOS cloud features negotiation, 3-ID quote reply, PUT /reaction 200+409 convergence, dual-ledger folding, and sidecar persistence")
+    @MainActor
+    func m3QuoteReactionNegotiationFoldingAndPersistence() async throws {
+        let suiteName = "test.cloudDialogue.m3.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let connection = MacGatewayConnection(
+            gatewayId: "gw-m3", name: "Amber Cloud", addrs: ["cloud.example"],
+            port: 443, fingerprint: "fp-m3", deviceId: "dev-m3"
+        )
+        actor M3RequestRecorder {
+            var postBodies: [Data] = []
+            var putPaths: [String] = []
+            var reactionAttempts = 0
+            func recordPost(_ data: Data) { postBodies.append(data) }
+            func recordPut(_ path: String) -> Int {
+                putPaths.append(path)
+                reactionAttempts += 1
+                return reactionAttempts
+            }
+        }
+        let recorder = M3RequestRecorder()
+        let client = MacGatewayClient(
+            addrs: ["cloud.example"], port: 443, fingerprint: "fp-m3", token: "tok-m3",
+            transport: { request, _ in
+                let url = try #require(request.url)
+                #expect(request.value(forHTTPHeaderField: "X-Amber-Dialogue-Version") == "1")
+                #expect(request.value(forHTTPHeaderField: "X-Amber-Dialogue-Features") == "reply-ref-v1,reaction-v1")
+                let headers = ["X-Amber-Dialogue-Features": "reaction-v1,reply-ref-v1"]
+                if request.httpMethod == "POST", url.path == "/v2/dialogue/messages" {
+                    let data = request.httpBody ?? Data()
+                    await recorder.recordPost(data)
+                    let receipt = MacGatewayCloudDialogueReceipt(
+                        eventId: "evt-user-2", requestId: "req-q-1", topicId: "topic-m3",
+                        workItemIds: [], state: .received, replayed: false,
+                        conversationId: "conv-m3", originLedgerId: "cloud-main"
+                    )
+                    let resp = HTTPURLResponse(url: url, statusCode: 202, httpVersion: "HTTP/1.1", headerFields: headers)!
+                    return (try JSONEncoder().encode(receipt), resp)
+                }
+                if request.httpMethod == "PUT", url.path == "/v2/dialogue/messages/evt-a1/reaction" {
+                    let attempt = await recorder.recordPut(url.path)
+                    if attempt == 1 {
+                        // Simulate 409 reaction_conflict returning authoritative current state
+                        let conflictBody = """
+                        {"error":"reaction_conflict","current":{"conversationId":"conv-m3","originLedgerId":"cloud-main","eventId":"evt-a1","actor":"user","emoji":"❤️","seq":15,"updatedAtMs":1760000000000,"unchanged":true}}
+                        """
+                        let resp = HTTPURLResponse(url: url, statusCode: 409, httpVersion: "HTTP/1.1", headerFields: headers)!
+                        return (Data(conflictBody.utf8), resp)
+                    } else {
+                        // Withdraw returns 200 OK emoji=null
+                        let okBody = """
+                        {"conversationId":"conv-m3","originLedgerId":"cloud-main","eventId":"evt-a1","actor":"user","emoji":null,"seq":16,"updatedAtMs":1760000001000,"replayed":false,"unchanged":false,"reactionEventId":"reaction:user:evt-a1:w1"}
+                        """
+                        let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+                        return (Data(okBody.utf8), resp)
+                    }
+                }
+                let pageJSON = """
+                {
+                  "items": [
+                    {"seq": 1, "id": "r-before-target", "kind": "message_reaction", "role": "system", "text": "", "topicId": "t1",
+                     "conversationId": "conv-m3", "originLedgerId": "cloud-main",
+                     "target": {"conversationId": "conv-m3", "originLedgerId": "cloud-main", "eventId": "evt-a1"},
+                     "actor": "agent", "emoji": "🎉", "updatedAtMs": 1000},
+                    {"seq": 2, "id": "r-other-ledger", "kind": "message_reaction", "role": "system", "text": "", "topicId": "t1",
+                     "conversationId": "conv-m3", "originLedgerId": "mac-local",
+                     "target": {"conversationId": "conv-m3", "originLedgerId": "mac-local", "eventId": "evt-a1"},
+                     "actor": "agent", "emoji": "👍", "updatedAtMs": 1000},
+                    {"seq": 3, "id": "evt-a1", "kind": "assistant_reply", "role": "assistant", "text": "云端回复", "topicId": "t1",
+                     "conversationId": "conv-m3", "originLedgerId": "cloud-main"}
+                  ],
+                  "nextCursor": 3
+                }
+                """
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+                return (Data(pageJSON.utf8), resp)
+            }
+        )
+
+        let store = MacGatewayStore(defaults: defaults)
+        store.configureForTesting(connection: connection, client: client)
+        store.cloudDialogueConversationId = "conv-m3"
+        defer { store.stopCloudDialoguePolling() }
+
+        // 1. Initial history poll negotiates features, folds reactions before target arrives, isolates dual ledgers,
+        //    never creates reaction bubbles, and NEVER animates historical replay!
+        let pollResult = await store.pollCloudDialogueEvents()
+        _ = try pollResult.get()
+        #expect(store.cloudDialogueFeatureSupport.replyRef == true)
+        #expect(store.cloudDialogueFeatureSupport.reaction == true)
+        #expect(store.cloudDialogueVisibleEvents.map(\.id) == ["evt-a1"])
+        let cloudEvent = try #require(store.cloudDialogueVisibleEvents.first)
+        #expect(store.cloudReactions(for: cloudEvent)["agent"]?.emoji == "🎉")
+        let macShadowEvent = MacGatewayCloudDialogueEvent(
+            seq: 3, id: "evt-a1", kind: .assistantReply, role: "assistant", text: "Mac 回复",
+            topicId: "t1", conversationId: "conv-m3", originLedgerId: "mac-local"
+        )
+        #expect(store.cloudReactions(for: macShadowEvent)["agent"]?.emoji == "👍")
+        #expect(store.cloudDialogueAnimatedReactionKeys.isEmpty, "History replay must NOT animate reactions")
+
+        // 2. Quote reply sends ONLY 3 canonical IDs (never raw preview text)
+        store.startCloudReply(to: cloudEvent)
+        let pendingQuote = try #require(store.cloudDialoguePendingReplyTo)
+        let sendRes = await store.sendCloudDialogueMessage(
+            text: "同意这个方案",
+            requestId: "req-q-1",
+            conversationId: "conv-m3",
+            replyTo: pendingQuote
+        )
+        _ = try sendRes.get()
+        let rawPost = try #require(await recorder.postBodies.first)
+        let postJSON = try #require(try JSONSerialization.jsonObject(with: rawPost) as? [String: Any])
+        let wireReplyTo = try #require(postJSON["replyTo"] as? [String: Any])
+        #expect(wireReplyTo["conversationId"] as? String == "conv-m3")
+        #expect(wireReplyTo["originLedgerId"] as? String == "cloud-main")
+        #expect(wireReplyTo["eventId"] as? String == "evt-a1")
+        #expect(wireReplyTo["preview"] == nil, "Must NEVER upload quoted preview text to cloud")
+
+        // 3. Local-only unmirrored quote is refused before cloud send
+        let localQuote = MacGatewayCloudDialogueReplyTo(
+            conversationId: "conv-m3", originLedgerId: "local:conv-m3", eventId: "local-msg-1",
+            role: "user", preview: "本地未同步消息"
+        )
+        let localRefused = await store.sendCloudDialogueMessage(
+            text: "带本地引用发云端",
+            requestId: "req-q-local-refused",
+            conversationId: "conv-m3",
+            replyTo: localQuote
+        )
+        if case .success = localRefused {
+            Issue.record("Local-only unmirrored quote must be rejected before cloud send")
+        }
+
+        // 4. PUT /reaction 409 converges to authoritative state (❤️ @ seq 15), then withdraw succeeds (nil @ seq 16)
+        let conflictRes = try await store.setCloudMessageReaction(for: cloudEvent, emoji: "👍").get()
+        #expect(conflictRes.conflict == true)
+        #expect(store.cloudReactions(for: cloudEvent)["user"]?.emoji == "❤️")
+        #expect(store.cloudReactions(for: cloudEvent)["user"]?.seq == 15)
+
+        let withdrawRes = try await store.setCloudMessageReaction(for: cloudEvent, emoji: nil).get()
+        #expect(withdrawRes.emoji == nil)
+        #expect(store.cloudReactions(for: cloudEvent)["user"] == nil)
+
+        // 5. IOSMessageInteractionStore sidecar persistence + markReplyTargetsUnavailable on delete
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-m3-sidecar-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let sidecarURL = tmpDir.appendingPathComponent("message-interactions-v1.json")
+        let sidecar1 = IOSMessageInteractionStore(fileURL: sidecarURL)
+        let origin = MacGatewayMessageOriginRef(conversationId: "c1", originLedgerId: "local:c1", eventId: "m2")
+        let localReply = MacGatewayCloudDialogueReplyTo(conversationId: "c1", originLedgerId: "local:c1", eventId: "m1", role: "user", preview: "原始问题")
+        sidecar1.recordOriginAndReply(originRef: origin, replyTo: localReply, for: "m2", in: "c1")
+        sidecar1.toggleLocalUserReaction(emoji: "👍", for: "m2", in: "c1")
+
+        // Reload fresh instance simulating app restart
+        let sidecar2 = IOSMessageInteractionStore(fileURL: sidecarURL)
+        let restored = sidecar2.metadata(for: "m2", in: "c1")
+        #expect(restored.originRef == origin)
+        #expect(restored.replyTo?.preview == "原始问题")
+        #expect(restored.reactions["user"]?.emoji == "👍")
+
+        // Deleting m1 marks m2's quote unavailable and clears cached preview
+        sidecar2.markReplyTargetsUnavailable(deletedMessageId: "m1", in: "c1")
+        let afterDelete = sidecar2.metadata(for: "m2", in: "c1")
+        #expect(afterDelete.replyTo?.unavailable == true)
+        #expect(afterDelete.replyTo?.preview == "")
+    }
 }

@@ -406,6 +406,7 @@ class CloudRouter(
                 detail = CredentialRedactor.redact(e.stackTraceToString()), nowMs = clockMs())
             RouterDecision(reply = app.amber.cloud.runtime.cloudFailureSummary(e))
         }
+        val turnErrored = decision.reply != null && kernel.store.dialogue.plan(planId) == null && shouldFreezePlan && decision.dispatch.isEmpty() && decision.steer.isEmpty() && decision.cancel.isEmpty() && decision.proposeAgent == null
 
         val replies = mutableListOf<String>()
         decision.proposeAgent?.let { profile ->
@@ -497,7 +498,7 @@ class CloudRouter(
         } else {
             onEventsHandled(events, outwardReplies)
         }
-        if (!decision.containsPrivateDeviceData && replies.isNotEmpty() && decision.dispatch.isEmpty() && events.any { it.kind == "user_message" }) {
+        if (!turnErrored && !decision.containsPrivateDeviceData && replies.isNotEmpty() && decision.dispatch.isEmpty() && decision.cancel.isEmpty() && events.any { it.kind == "user_message" }) {
             onTurnCompleted(input, outwardReplies)
         }
         events.filter { it.kind == "batch_rollup" }

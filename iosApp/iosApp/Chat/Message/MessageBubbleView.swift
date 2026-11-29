@@ -48,6 +48,8 @@ private final class MessageBubbleActionBox {
     var onOpenMiniApp: (String) -> Void = { _ in }
     var onOpenMiniApps: () -> Void = {}
     var onOpenSubagentConversation: ((String) -> Void)? = nil
+    var onQuoteReply: ((MacGatewayCloudDialogueReplyTo) -> Void)? = nil
+    var onToggleLocalReaction: ((String) -> Void)? = nil
     var artifactPinAction: ChatArtifactPinHandler? = nil
     var workspaceStore: IOSWorkspaceStore? = nil
     var completionFeedback: ChatCompletionFeedback? = nil
@@ -74,6 +76,8 @@ struct MessageBubbleView: View {
     var onOpenMiniApp: (String) -> Void = { _ in }
     var onOpenMiniApps: () -> Void = {}
     var onOpenSubagentConversation: ((String) -> Void)? = nil
+    var onQuoteReply: ((MacGatewayCloudDialogueReplyTo) -> Void)? = nil
+    var onToggleLocalReaction: ((String) -> Void)? = nil
     var isGenerating: Bool = false
     /// Global chat busy flag (any in-flight generation), used by MiniApp modify gate.
     var isChatGenerationActive: Bool = false
@@ -127,6 +131,8 @@ struct MessageBubbleView: View {
             actionBox.onOpenMiniApp = onOpenMiniApp
             actionBox.onOpenMiniApps = onOpenMiniApps
             actionBox.onOpenSubagentConversation = onOpenSubagentConversation
+            actionBox.onQuoteReply = onQuoteReply
+            actionBox.onToggleLocalReaction = onToggleLocalReaction
             actionBox.artifactPinAction = artifactPinAction
             actionBox.workspaceStore = workspaceStore
             actionBox.completionFeedback = completionFeedback
@@ -511,6 +517,8 @@ private struct MessageBubbleStatefulContent: View {
     private var onOpenMiniApp: (String) -> Void { actions.onOpenMiniApp }
     private var onOpenMiniApps: () -> Void { actions.onOpenMiniApps }
     private var onOpenSubagentConversation: ((String) -> Void)? { actions.onOpenSubagentConversation }
+    private var onQuoteReply: ((MacGatewayCloudDialogueReplyTo) -> Void)? { actions.onQuoteReply }
+    private var onToggleLocalReaction: ((String) -> Void)? { actions.onToggleLocalReaction }
     private var artifactPinAction: ChatArtifactPinHandler? { actions.artifactPinAction }
 
     private var isUser: Bool {
@@ -843,6 +851,34 @@ private struct MessageBubbleStatefulContent: View {
 
     @ViewBuilder
     private var messageActions: some View {
+        if let onQuoteReply {
+            Button {
+                let msgId = ChatMessageProjector.messageId(for: message)
+                let reply = MacGatewayCloudDialogueReplyTo(
+                    conversationId: "local",
+                    originLedgerId: "local:chat",
+                    eventId: msgId,
+                    role: isUser ? "user" : "assistant",
+                    preview: MacGatewayCloudDialogueReplyTo.sanitizedPreview(from: MessageBubbleView.copyText(for: message))
+                )
+                onQuoteReply(reply)
+            } label: {
+                Label("引用回复", systemImage: "arrowshape.turn.up.left")
+            }
+        }
+        if let onToggleLocalReaction {
+            Menu {
+                ForEach(MacGatewayMessageReactionConstants.regularWhitelist, id: \.self) { emoji in
+                    Button {
+                        onToggleLocalReaction(emoji)
+                    } label: {
+                        Text(verbatim: emoji)
+                    }
+                }
+            } label: {
+                Label("表情回应", systemImage: "face.smiling")
+            }
+        }
         if canBranch {
             if isUser {
                 Button {

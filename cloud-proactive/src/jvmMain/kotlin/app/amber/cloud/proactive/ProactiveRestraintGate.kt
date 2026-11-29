@@ -185,6 +185,7 @@ data class RestraintStatusSnapshot(
     val pulseEnabled: Boolean = true,
     val pulseTime: String = "08:30",
     val commitmentExtractionEnabled: Boolean = true,
+    val autoReactionsEnabled: Boolean = true,
     val mutedTopics: List<MutedTopicDto> = emptyList(),
     val heartbeatIntervalMinutes: Int = HeartbeatConfig.DEFAULT_INTERVAL_MINUTES,
     val heartbeatMaxDigsPerDay: Int = HeartbeatConfig.DEFAULT_MAX_DIGS_PER_DAY,
@@ -227,6 +228,7 @@ class ProactiveRestraintGate(
         val pulseEnabled: Boolean = true,
         val pulseTime: String = "08:30",
         val commitmentExtractionEnabled: Boolean = true,
+        val autoReactionsEnabled: Boolean = true,
         val appliedFeedbackKeys: List<String> = emptyList(),
         val urgentDay: String? = null,
         val urgentPushesToday: Int = 0,
@@ -280,6 +282,7 @@ class ProactiveRestraintGate(
     private var pulseEnabled: Boolean = true
     private var pulseTime: LocalTime = LocalTime.of(8, 30)
     private var commitmentExtractionEnabled: Boolean = true
+    private var autoReactionsEnabled: Boolean = true
     private var lastGlobalPushEpochMs: Long = Long.MIN_VALUE
     private val lastPushByTopic = mutableMapOf<String, Long>()
     private val consecutiveIgnoresByTopic = mutableMapOf<String, Int>()
@@ -315,6 +318,7 @@ class ProactiveRestraintGate(
         pulseEnabled: Boolean? = null,
         pulseTime: String? = null,
         commitmentExtractionEnabled: Boolean? = null,
+        autoReactionsEnabled: Boolean? = null,
         heartbeatIntervalMinutes: Int? = null,
         heartbeatMaxDigsPerDay: Int? = null,
         heartbeatMaxTokensPerDay: Int? = null,
@@ -335,6 +339,7 @@ class ProactiveRestraintGate(
             this.pulseTime
         }
         val nextCommitmentExtractionEnabled = commitmentExtractionEnabled ?: this.commitmentExtractionEnabled
+        val nextAutoReactionsEnabled = autoReactionsEnabled ?: this.autoReactionsEnabled
 
         val nextHeartbeatInterval = heartbeatIntervalMinutes ?: heartbeatConfig.intervalMinutes
         val nextHeartbeatMaxDigs = heartbeatMaxDigsPerDay ?: heartbeatConfig.maxDigsPerDay
@@ -355,6 +360,7 @@ class ProactiveRestraintGate(
             pulseEnabledValue = nextPulseEnabled,
             pulseTimeValue = nextPulseTime,
             commitmentExtractionEnabledValue = nextCommitmentExtractionEnabled,
+            autoReactionsEnabledValue = nextAutoReactionsEnabled,
             heartbeatValue = nextHeartbeat,
             heartbeatConfigVersionValue = nextVersion,
         )
@@ -363,6 +369,7 @@ class ProactiveRestraintGate(
         this.pulseEnabled = nextPulseEnabled
         this.pulseTime = nextPulseTime
         this.commitmentExtractionEnabled = nextCommitmentExtractionEnabled
+        this.autoReactionsEnabled = nextAutoReactionsEnabled
         this.heartbeatConfig = nextHeartbeat
         this.heartbeatConfigVersion = nextVersion
         return statusSnapshot(nowEpochMs)
@@ -412,6 +419,7 @@ class ProactiveRestraintGate(
             pulseEnabled = pulseEnabled,
             pulseTime = pulseTime.format(TIME_FMT),
             commitmentExtractionEnabled = commitmentExtractionEnabled,
+            autoReactionsEnabled = autoReactionsEnabled,
             mutedTopics = activeMutedTopics,
             heartbeatIntervalMinutes = heartbeatConfig.intervalMinutes,
             heartbeatMaxDigsPerDay = heartbeatConfig.maxDigsPerDay,
@@ -1058,6 +1066,7 @@ class ProactiveRestraintGate(
         pulseEnabled = state.pulseEnabled
         pulseTime = loadedPulseTime
         commitmentExtractionEnabled = state.commitmentExtractionEnabled
+        autoReactionsEnabled = state.autoReactionsEnabled
         lastGlobalPushEpochMs = state.lastGlobalPushEpochMs
         lastPushByTopic.clear()
         lastPushByTopic.putAll(state.lastPushByTopic)
@@ -1112,6 +1121,7 @@ class ProactiveRestraintGate(
         pulseEnabledValue: Boolean = pulseEnabled,
         pulseTimeValue: LocalTime = pulseTime,
         commitmentExtractionEnabledValue: Boolean = commitmentExtractionEnabled,
+        autoReactionsEnabledValue: Boolean = autoReactionsEnabled,
         heartbeatValue: HeartbeatConfig = heartbeatConfig,
         heartbeatConfigVersionValue: Long = heartbeatConfigVersion,
     ) {
@@ -1122,6 +1132,7 @@ class ProactiveRestraintGate(
             pulseEnabledValue = pulseEnabledValue,
             pulseTimeValue = pulseTimeValue,
             commitmentExtractionEnabledValue = commitmentExtractionEnabledValue,
+            autoReactionsEnabledValue = autoReactionsEnabledValue,
             heartbeatValue = heartbeatValue,
             heartbeatConfigVersionValue = heartbeatConfigVersionValue,
         )
@@ -1140,6 +1151,7 @@ class ProactiveRestraintGate(
         pulseEnabledValue: Boolean = pulseEnabled,
         pulseTimeValue: LocalTime = pulseTime,
         commitmentExtractionEnabledValue: Boolean = commitmentExtractionEnabled,
+        autoReactionsEnabledValue: Boolean = autoReactionsEnabled,
         heartbeatValue: HeartbeatConfig = heartbeatConfig,
         heartbeatConfigVersionValue: Long = heartbeatConfigVersion,
     ): PersistedRestraintState = PersistedRestraintState(
@@ -1159,6 +1171,7 @@ class ProactiveRestraintGate(
         pulseEnabled = pulseEnabledValue,
         pulseTime = pulseTimeValue.format(TIME_FMT),
         commitmentExtractionEnabled = commitmentExtractionEnabledValue,
+        autoReactionsEnabled = autoReactionsEnabledValue,
         appliedFeedbackKeys = appliedFeedbackKeys.toList().takeLast(MAX_APPLIED_FEEDBACK_KEYS),
         urgentDay = urgentDay?.toString(),
         urgentPushesToday = urgentPushesToday,

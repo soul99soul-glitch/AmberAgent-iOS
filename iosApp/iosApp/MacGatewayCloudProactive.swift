@@ -158,6 +158,7 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
     var pulseEnabled: Bool = true
     var pulseTime: String = "08:30"
     var commitmentExtractionEnabled: Bool = true
+    var autoReactionsEnabled: Bool = true
     var mutedTopics: [CloudProactiveMutedTopic] = []
     var heartbeatIntervalMinutes: Int = 0
     var heartbeatMaxDigsPerDay: Int = 8
@@ -183,6 +184,7 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
         pulseEnabled: Bool = true,
         pulseTime: String = "08:30",
         commitmentExtractionEnabled: Bool = true,
+        autoReactionsEnabled: Bool = true,
         mutedTopics: [CloudProactiveMutedTopic] = [],
         heartbeatIntervalMinutes: Int = 0,
         heartbeatMaxDigsPerDay: Int = 8,
@@ -207,6 +209,7 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
         self.pulseEnabled = pulseEnabled
         self.pulseTime = pulseTime
         self.commitmentExtractionEnabled = commitmentExtractionEnabled
+        self.autoReactionsEnabled = autoReactionsEnabled
         self.mutedTopics = mutedTopics
         self.heartbeatIntervalMinutes = heartbeatIntervalMinutes
         self.heartbeatMaxDigsPerDay = heartbeatMaxDigsPerDay
@@ -224,7 +227,7 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
         case quietHoursEnabled, quietHoursStart, quietHoursEnd, zoneId
         case dailyMaxPushes, pushesToday, remainingToday
         case bufferedPulseCount, mutedTopicsCount
-        case pulseEnabled, pulseTime, commitmentExtractionEnabled, mutedTopics
+        case pulseEnabled, pulseTime, commitmentExtractionEnabled, autoReactionsEnabled, mutedTopics
         case heartbeatIntervalMinutes, heartbeatMaxDigsPerDay, heartbeatMaxTokensPerDay, heartbeatMaxDeliveriesPerDay
         case heartbeatDigsToday, heartbeatTokensUsedToday, heartbeatTokensReservedToday, heartbeatDeliveriesToday
         case heartbeatLastCheckAtMs, heartbeatNextEligibleAtMs
@@ -244,6 +247,7 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
         pulseEnabled = try container.decodeIfPresent(Bool.self, forKey: .pulseEnabled) ?? true
         pulseTime = try container.decodeIfPresent(String.self, forKey: .pulseTime) ?? "08:30"
         commitmentExtractionEnabled = try container.decodeIfPresent(Bool.self, forKey: .commitmentExtractionEnabled) ?? true
+        autoReactionsEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoReactionsEnabled) ?? true
         mutedTopics = try container.decodeIfPresent([CloudProactiveMutedTopic].self, forKey: .mutedTopics) ?? []
         heartbeatIntervalMinutes = try container.decodeIfPresent(Int.self, forKey: .heartbeatIntervalMinutes) ?? 0
         heartbeatMaxDigsPerDay = try container.decodeIfPresent(Int.self, forKey: .heartbeatMaxDigsPerDay) ?? 8
@@ -438,6 +442,7 @@ struct CloudProactiveRestraintPatch: Codable, Equatable, Sendable {
     var pulseEnabled: Bool? = nil
     var pulseTime: String? = nil
     var commitmentExtractionEnabled: Bool? = nil
+    var autoReactionsEnabled: Bool? = nil
     var heartbeatIntervalMinutes: Int? = nil
     var heartbeatMaxDigsPerDay: Int? = nil
     var heartbeatMaxTokensPerDay: Int? = nil
@@ -451,6 +456,7 @@ struct CloudProactiveRestraintPatch: Codable, Equatable, Sendable {
         pulseEnabled: Bool? = nil,
         pulseTime: String? = nil,
         commitmentExtractionEnabled: Bool? = nil,
+        autoReactionsEnabled: Bool? = nil,
         heartbeatIntervalMinutes: Int? = nil,
         heartbeatMaxDigsPerDay: Int? = nil,
         heartbeatMaxTokensPerDay: Int? = nil,
@@ -463,6 +469,7 @@ struct CloudProactiveRestraintPatch: Codable, Equatable, Sendable {
         self.pulseEnabled = pulseEnabled
         self.pulseTime = pulseTime
         self.commitmentExtractionEnabled = commitmentExtractionEnabled
+        self.autoReactionsEnabled = autoReactionsEnabled
         self.heartbeatIntervalMinutes = heartbeatIntervalMinutes
         self.heartbeatMaxDigsPerDay = heartbeatMaxDigsPerDay
         self.heartbeatMaxTokensPerDay = heartbeatMaxTokensPerDay

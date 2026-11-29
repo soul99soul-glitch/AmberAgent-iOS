@@ -30,6 +30,10 @@ final class DesktopWorkspace {
     var nonEmptyConversationIDs: Set<UUID> = []
     var selectedID: UUID?
     var draft = ""
+    var pendingReplyDrafts: [UUID: DesktopReplyTo] = [:]
+    var reactionLedger = DesktopReactionFoldingLedger()
+    var animatedReactionKeys: Set<String> = []
+    var pendingReplyTo: DesktopReplyTo? { selectedID.flatMap { pendingReplyDrafts[$0] } }
     /// Composer mode: plain chat, or send the draft to the model council, which reports back into this conversation.
     var composerMode = DesktopComposerMode.chat
     var composerRunID: UUID?
@@ -680,9 +684,175 @@ final class DesktopWorkspace {
 
     @discardableResult
     func deleteMessage(_ messageID: UUID) -> Task<Void, Never>? {
-        mutateBranch(messageID: messageID) { conversation, _ in
-            try await self.storage.deleteMessage(conversation, messageID: messageID)
+        let deletedIDString = messageID.uuidString.lowercased()
+        let ownerConvID = selectedID
+        return mutateBranch(messageID: messageID) { conversation, _ in
+            var updated = try await self.storage.deleteMessage(conversation, messageID: messageID)
+            var touched = false
+            for idx in updated.messages.indices {
+                if let ref = updated.messages[idx].replyTo,
+                   ref.eventId.lowercased() == deletedIDString {
+                    updated.messages[idx].replyTo = DesktopReplyTo(
+                        conversationId: ref.conversationId,
+                        originLedgerId: ref.originLedgerId,
+                        eventId: ref.eventId,
+                        role: ref.role,
+                        preview: "",
+                        unavailable: true
+                    )
+                    touched = true
+                }
+            }
+            if touched {
+                updated = try await self.storage.save(updated)
+            }
+            if let ownerConvID, self.pendingReplyDrafts[ownerConvID]?.eventId.lowercased() == deletedIDString {
+                self.pendingReplyDrafts[ownerConvID] = nil
+            }
+            return updated
         }
+    }
+
+    // MARK: - M3 Daily Quote Reply & Bubble Reactions
+
+    func startReply(to message: DesktopMessage, in conversationID: UUID) {
+        guard message.role == .user || message.role == .assistant else { return }
+        let convString = conversationID.uuidString.lowercased()
+        let ref = message.originRef ?? DesktopMessageOriginRef(
+            conversationId: convString,
+            originLedgerId: "local:\(convString)",
+            eventId: message.id.uuidString.lowercased()
+        )
+        pendingReplyDrafts[conversationID] = DesktopReplyTo(
+            conversationId: ref.conversationId,
+            originLedgerId: ref.originLedgerId,
+            eventId: ref.eventId,
+            role: message.role == .user ? "user" : "assistant",
+            preview: DesktopReplyTo.sanitizedPreview(from: message.text)
+        )
+    }
+
+    func cancelReplyDraft(for conversationID: UUID? = nil) {
+        guard let id = conversationID ?? selectedID else { return }
+        pendingReplyDrafts[id] = nil
+    }
+
+    /// Per §5.1: local-only unmirrored quotes cannot silently upload raw text to cloud execution;
+    /// keep the draft and ask the user to cancel the quote explicitly before sending to cloud.
+    func canSendPendingReply(toCloudTarget: Bool, in conversationID: UUID? = nil) -> Bool {
+        guard let id = conversationID ?? selectedID, let reply = pendingReplyDrafts[id] else { return true }
+        if toCloudTarget && reply.originRef.isLocalLedger {
+            return false
+        }
+        return true
+    }
+
+    func toggleUserReaction(emoji: String, on messageID: UUID, in conversationID: UUID) {
+        guard DesktopMessageReactionConstants.proactiveWhitelist.contains(emoji) else { return }
+        guard let convIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+              let msgIndex = conversations[convIndex].messages.firstIndex(where: { $0.id == messageID }) else { return }
+        let message = conversations[convIndex].messages[msgIndex]
+        let convString = conversationID.uuidString.lowercased()
+        let target = message.originRef ?? DesktopMessageOriginRef(
+            conversationId: convString,
+            originLedgerId: "local:\(convString)",
+            eventId: message.id.uuidString.lowercased()
+        )
+        let current = message.reactions[DesktopMessageReactionConstants.actorUser]
+        let nextEmoji: String? = (current?.emoji == emoji) ? nil : emoji
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+
+        if target.isLocalLedger || cloudSelf?.connection == nil {
+            let nextSeq = (current?.seq ?? 0) + 1
+            let applied = reactionLedger.apply(
+                reactionEventId: nil,
+                target: target,
+                actor: DesktopMessageReactionConstants.actorUser,
+                emoji: nextEmoji,
+                seq: nextSeq,
+                updatedAtMs: nowMs,
+                sourceLedgerId: target.originLedgerId
+            )
+            if applied {
+                conversations[convIndex].messages[msgIndex].originRef = target
+                conversations[convIndex].messages[msgIndex].reactions = reactionLedger.reactions(for: target)
+                if let nextEmoji {
+                    animatedReactionKeys.insert("\(target.canonicalKey)|user|\(nextSeq)|\(nextEmoji)")
+                }
+                let updatedConv = conversations[convIndex]
+                Task { _ = try? await storage.save(updatedConv) }
+            }
+            return
+        }
+
+        let baseSeq = current?.seq ?? reactionLedger.currentSeq(for: target, actor: DesktopMessageReactionConstants.actorUser)
+        Task { [weak self] in
+            guard let self, let cloudSelf = self.cloudSelf else { return }
+            do {
+                let res = try await cloudSelf.putMessageReaction(target: target, baseSeq: baseSeq, emoji: nextEmoji)
+                self.applyIncomingReactionEvent(
+                    reactionEventId: res.reactionEventId,
+                    target: res.resolvedTarget,
+                    actor: res.actor,
+                    emoji: res.emoji,
+                    seq: res.seq,
+                    updatedAtMs: res.updatedAtMs > 0 ? res.updatedAtMs : nowMs,
+                    sourceLedgerId: res.resolvedTarget.originLedgerId,
+                    isLiveEvent: !res.conflict && res.emoji != nil,
+                    allowEqualSeq: res.conflict || res.replayed || res.unchanged
+                )
+            } catch {
+                self.recordError("更新表情失败：\(error.localizedDescription)", owner: conversationID)
+            }
+        }
+    }
+
+    /// Consumes a `message_reaction` event without creating bubbles, triggering generation, or writing memory.
+    @discardableResult
+    func applyIncomingReactionEvent(
+        reactionEventId: String?,
+        target: DesktopMessageOriginRef,
+        actor: String,
+        emoji: String?,
+        seq: Int64,
+        updatedAtMs: Int64,
+        sourceLedgerId: String,
+        isLiveEvent: Bool,
+        allowEqualSeq: Bool = false
+    ) -> Bool {
+        let changed = reactionLedger.apply(
+            reactionEventId: reactionEventId,
+            target: target,
+            actor: actor,
+            emoji: emoji,
+            seq: seq,
+            updatedAtMs: updatedAtMs,
+            sourceLedgerId: sourceLedgerId,
+            allowEqualSeq: allowEqualSeq
+        )
+        guard changed else { return false }
+        var attached = false
+        for convIndex in conversations.indices {
+            for msgIndex in conversations[convIndex].messages.indices {
+                let msg = conversations[convIndex].messages[msgIndex]
+                let candidateRef = msg.originRef ?? DesktopMessageOriginRef(
+                    conversationId: conversations[convIndex].id.uuidString.lowercased(),
+                    originLedgerId: "local:\(conversations[convIndex].id.uuidString.lowercased())",
+                    eventId: msg.id.uuidString.lowercased()
+                )
+                if candidateRef == target {
+                    conversations[convIndex].messages[msgIndex].reactions = reactionLedger.reactions(for: target)
+                    attached = true
+                    let snapshot = conversations[convIndex]
+                    Task { _ = try? await storage.save(snapshot) }
+                }
+            }
+        }
+        if isLiveEvent, attached, let emoji, !emoji.isEmpty {
+            let normActor = actor.lowercased() == "user" ? "user" : "agent"
+            animatedReactionKeys.insert("\(target.canonicalKey)|\(normActor)|\(seq)|\(emoji)")
+        }
+        return true
     }
 
     @discardableResult
@@ -851,6 +1021,14 @@ final class DesktopWorkspace {
         // turn-invariant prefix and read as a system rule.
         if !memoryContext.isEmpty, let lastUser = messages.lastIndex(where: { $0.role == .user }) {
             messages.insert(DesktopMessage(role: .user, text: memoryContext), at: lastUser)
+        }
+        // Append authorized quote context at the tail of the triggering user turn as data (never in system prefix, §5.1).
+        if let lastUser = messages.lastIndex(where: { $0.role == .user }),
+           let replyTo = messages[lastUser].replyTo,
+           !replyTo.unavailable,
+           !replyTo.preview.isEmpty {
+            let escaped = replyTo.preview.replacingOccurrences(of: "</reply_context>", with: "&lt;/reply_context&gt;")
+            messages[lastUser].text += "\n\n<reply_context role=\"\(replyTo.role)\" eventId=\"\(replyTo.eventId)\">\(escaped)</reply_context>"
         }
         contextNotices[conversationID] = fit.trimmed
             ? "本轮已省略最早的 \(fit.droppedCount) 条消息以满足模型窗口；原消息仍完整保留在会话中。"

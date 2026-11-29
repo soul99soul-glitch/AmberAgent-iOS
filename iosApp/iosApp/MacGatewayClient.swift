@@ -776,8 +776,13 @@ actor MacGatewayClient {
     struct MacGatewayRawResponse: Sendable {
         var status: Int
         var data: Data
+        var headers: [String: String] = [:]
         var errorCode: String? { (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String }
         var currentRevision: Int? { (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["currentRevision"] as? Int }
+        func headerValue(_ name: String) -> String? {
+            let lower = name.lowercased()
+            return headers.first { $0.key.lowercased() == lower }?.value
+        }
     }
 
     func sendData(
@@ -839,7 +844,20 @@ actor MacGatewayClient {
                 continue
             }
             preferredAddress = address
-            return MacGatewayRawResponse(status: (response as? HTTPURLResponse)?.statusCode ?? 0, data: data)
+            let httpResponse = response as? HTTPURLResponse
+            var responseHeaders: [String: String] = [:]
+            if let all = httpResponse?.allHeaderFields {
+                for (k, v) in all {
+                    if let ks = k as? String, let vs = v as? String {
+                        responseHeaders[ks] = vs
+                    }
+                }
+            }
+            return MacGatewayRawResponse(
+                status: httpResponse?.statusCode ?? 0,
+                data: data,
+                headers: responseHeaders
+            )
         }
         throw sawPinMismatch ? MacGatewayError.certificateMismatch : MacGatewayError.unreachable
     }

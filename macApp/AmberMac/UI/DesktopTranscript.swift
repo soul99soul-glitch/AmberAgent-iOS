@@ -19,6 +19,8 @@ struct DesktopTranscript: View {
     @State private var find = DesktopConversationFind()
     @FocusState private var findFocused: Bool
     @State private var confirmation: MessageConfirmation?
+    @State private var quoteHighlightedMessageID: UUID?
+    @State private var quoteHighlightTask: Task<Void, Never>?
 
     private var mutationsDisabled: Bool {
         workspace.isLoading || workspace.isConversationGenerating(conversation.id)
@@ -62,7 +64,8 @@ struct DesktopTranscript: View {
                 DesktopTranscriptStack(eager: windowed) {
                     ForEach(visibleRows, id: \.element.rowIdentity) { index, message in
                         let following = conversation.messages.count - index - 1
-                        let highlighted = findPresented && find.currentMessageID == message.id
+                        let highlighted = (findPresented && find.currentMessageID == message.id)
+                            || quoteHighlightedMessageID == message.id
                         let layout = rowLayout(message)
                         // A streaming reply out of the window keeps its last height until the reader comes back
                         // (growth below the viewport is invisible), so history reading costs no per-chunk layout.
@@ -93,8 +96,30 @@ struct DesktopTranscript: View {
                                 ? "正在使用工具…" : status?.phrase,
                             isSupplementTarget: isSupplementSelected,
                             isTaskStopping: taskStopping,
+                            animatedReactionKeys: workspace.animatedReactionKeys,
                             onToggleSupplement: { if let taskToken { workspace.toggleSupplementTarget(taskToken) } },
                             onStopTask: { if let taskToken { workspace.stopTask(taskToken) } else { workspace.stop(message.id) } },
+                            onReply: { workspace.startReply(to: message, in: conversation.id) },
+                            onToggleReaction: { emoji in workspace.toggleUserReaction(emoji: emoji, on: message.id, in: conversation.id) },
+                            onTapQuote: { replyTo in
+                                if let target = conversation.messages.first(where: {
+                                    $0.originRef == replyTo.originRef || $0.id.uuidString.lowercased() == replyTo.eventId.lowercased()
+                                }) {
+                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                        proxy.scrollTo(target.rowIdentity, anchor: .center)
+                                    }
+                                    quoteHighlightTask?.cancel()
+                                    quoteHighlightedMessageID = target.id
+                                    quoteHighlightTask = Task { @MainActor in
+                                        try? await Task.sleep(for: .seconds(1.6))
+                                        if !Task.isCancelled && quoteHighlightedMessageID == target.id {
+                                            quoteHighlightedMessageID = nil
+                                        }
+                                    }
+                                    return true
+                                }
+                                return false
+                            },
                             onExport: { DesktopFileActions.exportMessage(workspace, messageID: message.id) },
                             onEdit: { editingMessage = MessageEditDraft(id: message.id, ownerID: conversation.id,
                                 text: message.textForEditing, followingCount: following) },
@@ -396,26 +421,36 @@ private struct DesktopMessageRow: View, Equatable {
     let personaPhrase: String?
     let isSupplementTarget: Bool
     let isTaskStopping: Bool
+    let animatedReactionKeys: Set<String>
     let onToggleSupplement: () -> Void
     let onStopTask: () -> Void
+    let onReply: () -> Void
+    let onToggleReaction: (String) -> Void
+    let onTapQuote: (DesktopReplyTo) -> Bool
     let onExport: () -> Void
     let onEdit: () -> Void
     let onRegenerate: () -> Void
     let onDelete: () -> Void
     let onSelectVariant: (Int) -> Void
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
     @State private var menuOpen = false
     @State private var copied = false
     @State private var speechError: String?
     @State private var shareAnchor = DesktopShareAnchor()
+    @State private var quotePreviewExpanded = false
 
     init(message: DesktopMessage, conversationID: UUID, settings: DesktopSettings, speech: DesktopSpeechPlayer,
          shelf: DesktopArtifactShelf, reasoningExpansion: DesktopReasoningExpansion,
          layoutWidth: CGFloat = 680,
          mutationsDisabled: Bool, highlighted: Bool, followingCount: Int,
          activeTaskToken: UUID? = nil, personaPhrase: String? = nil, isSupplementTarget: Bool = false, isTaskStopping: Bool = false,
+         animatedReactionKeys: Set<String> = [],
          onToggleSupplement: @escaping () -> Void = {}, onStopTask: @escaping () -> Void = {},
+         onReply: @escaping () -> Void = {},
+         onToggleReaction: @escaping (String) -> Void = { _ in },
+         onTapQuote: @escaping (DesktopReplyTo) -> Bool = { _ in false },
          onExport: @escaping () -> Void,
          onEdit: @escaping () -> Void, onRegenerate: @escaping () -> Void,
          onDelete: @escaping () -> Void, onSelectVariant: @escaping (Int) -> Void) {
@@ -428,8 +463,12 @@ private struct DesktopMessageRow: View, Equatable {
         self.activeTaskToken = activeTaskToken
         self.isSupplementTarget = isSupplementTarget
         self.isTaskStopping = isTaskStopping
+        self.animatedReactionKeys = animatedReactionKeys
         self.onToggleSupplement = onToggleSupplement
         self.onStopTask = onStopTask
+        self.onReply = onReply
+        self.onToggleReaction = onToggleReaction
+        self.onTapQuote = onTapQuote
         self.onExport = onExport
         self.onEdit = onEdit; self.onRegenerate = onRegenerate; self.onDelete = onDelete
         self.onSelectVariant = onSelectVariant
@@ -445,6 +484,7 @@ private struct DesktopMessageRow: View, Equatable {
                 && lhs.activeTaskToken == rhs.activeTaskToken
                 && lhs.isSupplementTarget == rhs.isSupplementTarget
                 && lhs.isTaskStopping == rhs.isTaskStopping
+                && lhs.animatedReactionKeys == rhs.animatedReactionKeys
                 && lhs.settings === rhs.settings && lhs.speech === rhs.speech && lhs.shelf === rhs.shelf
                 && lhs.reasoningExpansion === rhs.reasoningExpansion
         }
@@ -554,24 +594,37 @@ private struct DesktopMessageRow: View, Equatable {
                 .frame(height: 24)
             }
             if let replyTo = message.replyTo {
-                HStack(alignment: .top, spacing: 8) {
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(DesktopTheme.accent.opacity(0.75))
-                        .frame(width: 3)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(replyTo.role == "user" ? "引用你的原消息" : "引用原回复")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                        Text(replyTo.preview.isEmpty ? "原消息不可用" : replyTo.preview)
-                            .font(.system(size: 12))
-                            .foregroundStyle(DesktopTheme.inkSecondary)
-                            .lineLimit(2)
+                let isUnavailable = replyTo.unavailable || replyTo.preview.isEmpty
+                Button {
+                    guard !isUnavailable else { return }
+                    if !onTapQuote(replyTo) {
+                        withAnimation(reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.25, dampingFraction: 0.85)) {
+                            quotePreviewExpanded.toggle()
+                        }
                     }
+                } label: {
+                    HStack(alignment: .top, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(isUnavailable ? DesktopTheme.inkTertiary.opacity(0.4) : DesktopTheme.accent.opacity(0.75))
+                            .frame(width: 3)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(replyTo.role == "user" ? "引用你的原消息" : "引用原回复")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(DesktopTheme.inkTertiary)
+                            Text(isUnavailable ? "原消息不可用" : replyTo.preview)
+                                .font(.system(size: 12))
+                                .foregroundStyle(isUnavailable ? DesktopTheme.inkTertiary : DesktopTheme.inkSecondary)
+                                .lineLimit(quotePreviewExpanded ? nil : 2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
+                .buttonStyle(.plain)
+                .help(isUnavailable ? "原消息已不可用" : "点击定位原消息，未载入时展开预览")
             }
             if !message.reasoning.isEmpty {
                 DesktopReasoningCard(reasoning: message.reasoning,
@@ -623,6 +676,63 @@ private struct DesktopMessageRow: View, Equatable {
                     .font(.system(size: 14))
                     .foregroundStyle(DesktopTheme.inkTertiary)
                     .modifier(DesktopSoftShimmer(active: true))
+            }
+            if !message.reactions.isEmpty {
+                let orderedActors = [DesktopMessageReactionConstants.actorAgent, DesktopMessageReactionConstants.actorUser]
+                    .compactMap { actor -> (String, DesktopMessageReactionState)? in
+                        guard let state = message.reactions[actor], !state.emoji.isEmpty else { return nil }
+                        return (actor, state)
+                    }
+                if !orderedActors.isEmpty {
+                    let targetKey = (message.originRef ?? DesktopMessageOriginRef(
+                        conversationId: conversationID.uuidString.lowercased(),
+                        originLedgerId: "local:\(conversationID.uuidString.lowercased())",
+                        eventId: message.id.uuidString.lowercased()
+                    )).canonicalKey
+                    HStack(spacing: 6) {
+                        ForEach(orderedActors, id: \.0) { actor, state in
+                            let isOwn = actor == DesktopMessageReactionConstants.actorUser
+                            let animKey = "\(targetKey)|\(actor)|\(state.seq)|\(state.emoji)"
+                            let shouldAnimate = animatedReactionKeys.contains(animKey)
+                            Button {
+                                if isOwn { onToggleReaction(state.emoji) }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(state.emoji)
+                                        .font(.system(size: 12))
+                                    Text(isOwn ? "你" : "Amber")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(isOwn ? DesktopTheme.accent : DesktopTheme.inkSecondary)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    isOwn ? DesktopTheme.honeySoft : DesktopTheme.paperDeep,
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        isOwn ? DesktopTheme.accent.opacity(0.45) : DesktopTheme.hairline,
+                                        lineWidth: 0.75
+                                    )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .allowsHitTesting(isOwn)
+                            .help(isOwn ? "点击撤回你的表情回应" : "Amber 的回应")
+                            .accessibilityLabel(isOwn ? "你对这条消息回应了 \(state.emoji)" : "Amber 对这条消息回应了 \(state.emoji)")
+                            .transition(
+                                shouldAnimate
+                                    ? (reduceMotion ? .opacity : .scale(scale: 0.72).combined(with: .opacity))
+                                    : .identity
+                            )
+                        }
+                    }
+                    .animation(
+                        reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.26, dampingFraction: 0.72),
+                        value: message.reactions
+                    )
+                }
             }
             if message.unsupportedPartCount > 0 {
                 Label("另有 \(message.unsupportedPartCount) 项内容暂未显示，原始数据已保留。", systemImage: "tray.full")
@@ -814,6 +924,8 @@ private struct DesktopMessageRow: View, Equatable {
                 if let pin = pinnedMessage { shelf.unpin(pin.id, in: conversationID) }
                 else { shelf.pin(messageID: message.id, kind: .message, text: message.text, in: conversationID) }
             },
+            onReply: onReply,
+            onToggleReaction: onToggleReaction,
             onExport: onExport,
             onShare: { shareAnchor.share(message.text) },
             onEdit: onEdit, onRegenerate: onRegenerate, onDelete: onDelete,

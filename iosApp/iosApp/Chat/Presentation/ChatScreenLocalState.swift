@@ -147,6 +147,7 @@ struct ChatComposerLocalState {
     var unifiedMacFollowupWorkItemId: String? = nil
     var unifiedFollowupTargetRole: MacGatewayEndpointRole? = nil
     var sharePrefillNotice: String? = nil
+    var localPendingReplyTo: MacGatewayCloudDialogueReplyTo? = nil
 
     /// Consumes an explicit card follow-up target (if armed) while keeping the user's selected
     /// bottom-bar execution target intact for subsequent sends.

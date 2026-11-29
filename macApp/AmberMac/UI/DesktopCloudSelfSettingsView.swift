@@ -177,6 +177,15 @@ struct DesktopCloudSelfSettingsView: View {
                             .font(.system(size: 11))
                             .foregroundStyle(DesktopTheme.inkTertiary)
                     }
+
+                    Divider()
+                    Toggle("自动气泡表情（Agent 克制档，最近 5 条主人消息最多 1 次）", isOn: Binding(
+                        get: { r.autoReactionsEnabled },
+                        set: { enabled in Task { await store.updateAutoReactionsEnabled(enabled) } }
+                    ))
+                    .font(.system(size: 12))
+                    .disabled(store.isUpdatingHeartbeat)
+                    .accessibilityIdentifier("cloud-auto-reactions-toggle")
                 }
 
                 if let watches = store.proactiveSummary?.mailWatches, !watches.isEmpty {

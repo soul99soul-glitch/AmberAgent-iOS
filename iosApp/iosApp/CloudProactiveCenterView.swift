@@ -858,6 +858,27 @@ struct CloudProactiveCenterView: View {
                 }())
             }
 
+            Divider()
+
+            Toggle(isOn: Binding(
+                get: { restraint.autoReactionsEnabled },
+                set: { newValue in
+                    applyRestraintPatch(CloudProactiveRestraintPatch(autoReactionsEnabled: newValue))
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: macGatewayL("自动气泡表情"))
+                        .font(.body)
+                        .foregroundStyle(AmberTheme.foreground)
+                    Text(verbatim: macGatewayL("Agent 克制档：最近 5 条主人消息最多贴 1 次，保留完整文字答复"))
+                        .font(.caption)
+                        .foregroundStyle(AmberTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .disabled(isUpdatingRestraint)
+            .accessibilityIdentifier("proactive.restraint.autoReactionsToggle")
+
             if let watches = store.summary?.mailWatches, !watches.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(verbatim: "已授权邮件跟进（\(watches.count)）")

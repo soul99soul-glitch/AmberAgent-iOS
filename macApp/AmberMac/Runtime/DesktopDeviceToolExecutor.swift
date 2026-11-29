@@ -676,6 +676,8 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         let recalled = knowledgeStore.recall(query: query, limit: limit * 2, now: startedMs)
             .filter { record in
                 !record.archived
+                    && !record.localOnly
+                    && !record.deleted
                     && record.scope != .shortTerm
                     && record.kind != .topic
                     && !Self.isSensitiveMemory(record.content)

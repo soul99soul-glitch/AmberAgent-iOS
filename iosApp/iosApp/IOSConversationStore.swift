@@ -81,6 +81,7 @@ final class IOSConversationStore {
     let artifactStore: IOSConversationArtifactStore
     let recapStore: IOSConversationRecapStore
     let intelligentUIStateStore: IOSIntelligentUIStateStore
+    let interactionStore: IOSMessageInteractionStore
 
     /// Shared by the foreground panel and background completion callbacks.
     /// The generator holds this store as unowned to keep ownership one-way.
@@ -241,6 +242,9 @@ final class IOSConversationStore {
         )
         self.intelligentUIStateStore = IOSIntelligentUIStateStore(
             fileURL: directory.appendingPathComponent("task-ui-drafts.json")
+        )
+        self.interactionStore = IOSMessageInteractionStore(
+            fileURL: directory.appendingPathComponent("message-interactions-v1.json")
         )
         self.listPreviewsFileURL = previewsURL
         self.listIconsFileURL = iconsURL

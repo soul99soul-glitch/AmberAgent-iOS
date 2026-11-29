@@ -1,8 +1,12 @@
 package app.amber.cloud.gateway
 
 import app.amber.cloud.orchestration.DIALOGUE_CONTRACT_SCHEMA_VERSION
+import app.amber.cloud.orchestration.DIALOGUE_FEATURE_REACTION_V1
 import app.amber.cloud.orchestration.DIALOGUE_FEATURE_REPLY_REF_V1
 import app.amber.cloud.orchestration.DialogueConflict
+import app.amber.cloud.orchestration.DialogueReactionConflict
+import app.amber.cloud.orchestration.DialogueReactionRequest
+import app.amber.cloud.orchestration.DialogueReactionResult
 import app.amber.cloud.orchestration.DialogueReplyRefInput
 import app.amber.cloud.runtime.CloudAgentKernel
 import io.ktor.http.*
@@ -15,7 +19,10 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 
 @Serializable private data class DialogueRequest(
     val requestId: String,
@@ -41,7 +48,7 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
             ?.toSet()
             .orEmpty()
     fun ApplicationCall.negotiateDialogueFeatures(): Set<String> {
-        val supported = setOf(DIALOGUE_FEATURE_REPLY_REF_V1)
+        val supported = setOf(DIALOGUE_FEATURE_REPLY_REF_V1, DIALOGUE_FEATURE_REACTION_V1)
         val negotiated = requestedDialogueFeatures().intersect(supported)
         if (negotiated.isNotEmpty()) {
             response.header("X-Amber-Dialogue-Features", negotiated.sorted().joinToString(","))
@@ -96,14 +103,49 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
         post("/v2/work-items/{id}/stop"){call.submit("stop")}
         get("/v2/dialogue/receipts/{requestId}"){
             val device=call.device()?:return@get
+            call.negotiateDialogueFeatures()
             val receipt = kernel.nativeDialogue.receipt(device, call.parameters["requestId"].orEmpty(), legacyClient = call.isLegacyClient())
                 ?: return@get call.error(404, "receipt_not_found")
             call.respondText(json.encodeToString(receipt),ContentType.Application.Json)
+        }
+        put("/v2/dialogue/messages/{eventId}/reaction") {
+            val device = call.device() ?: return@put
+            call.negotiateDialogueFeatures()
+            val rawEventId = call.parameters["eventId"].orEmpty()
+            val decodedEventId = runCatching {
+                URLDecoder.decode(rawEventId, StandardCharsets.UTF_8)
+            }.getOrDefault(rawEventId)
+            try {
+                val text = call.receiveText()
+                require(text.length <= 16_384)
+                val body = json.decodeFromString<DialogueReactionRequest>(text)
+                val result = kernel.putUserMessageReaction(device = device, eventId = decodedEventId, request = body)
+                call.respondText(json.encodeToString(result), ContentType.Application.Json, HttpStatusCode.OK)
+            } catch (e: DialogueReactionConflict) {
+                val payload = buildJsonObject {
+                    put("error", JsonPrimitive("reaction_conflict"))
+                    put("current", json.encodeToJsonElement(DialogueReactionResult.serializer(), e.current))
+                }
+                call.respondText(json.encodeToString(JsonObject.serializer(), payload), ContentType.Application.Json, HttpStatusCode.Conflict)
+            } catch (e: DialogueConflict) {
+                call.error(409, e.code)
+            } catch (_: NoSuchElementException) {
+                call.error(404, "reaction_target_not_found")
+            } catch (e: IllegalArgumentException) {
+                val code = when (e.message) {
+                    "invalid_reaction_emoji", "reaction_target_unavailable",
+                    "invalid_event_id", "invalid_conversation_id",
+                    "invalid_origin_ledger_id", "invalid_request_id", "invalid_base_seq" -> e.message!!
+                    else -> "invalid_request"
+                }
+                call.error(400, code)
+            }
         }
         get("/v2/dialogue/events"){
             call.device()?:return@get
             val negotiated = call.negotiateDialogueFeatures()
             val supportsReplyRef = DIALOGUE_FEATURE_REPLY_REF_V1 in negotiated
+            val supportsReaction = DIALOGUE_FEATURE_REACTION_V1 in negotiated
             try {
                 val after=call.request.queryParameters["after"]?.toLong()?:0
                 val limit=call.request.queryParameters["limit"]?.toInt()?:100
@@ -115,6 +157,7 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
                     conversationId = conversationId,
                     viewerIsOwner = true,
                     supportsReplyRef = supportsReplyRef,
+                    supportsReaction = supportsReaction,
                 ).copy(soulRevision = kernel.soulStore.currentRevision())
                 val pageObject = json.encodeToJsonElement(app.amber.cloud.orchestration.DialoguePage.serializer(), page).jsonObject
                 val payload = JsonObject(pageObject + ("memoryRev" to JsonPrimitive(kernel.memoryStore.currentMemoryRev())))

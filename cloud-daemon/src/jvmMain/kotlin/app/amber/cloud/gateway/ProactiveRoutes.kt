@@ -690,6 +690,11 @@ internal fun Application.configureProactiveRoutes(
                     "commitment_extraction_enabled",
                     rejectNull = false,
                 )
+                val autoReactionsEnabled = parseStrictBoolean(
+                    "autoReactionsEnabled",
+                    "auto_reactions_enabled",
+                    rejectNull = true,
+                )
                 val heartbeatIntervalMinutes = parseStrictInt("heartbeatIntervalMinutes", "heartbeat_interval_minutes", rejectNull = true)
                 val heartbeatMaxDigsPerDay = parseStrictInt("heartbeatMaxDigsPerDay", "heartbeat_max_digs_per_day", rejectNull = true)
                 val heartbeatMaxTokensPerDay = parseStrictInt("heartbeatMaxTokensPerDay", "heartbeat_max_tokens_per_day", rejectNull = true)
@@ -707,6 +712,7 @@ internal fun Application.configureProactiveRoutes(
                     pulseEnabled = pulseEnabled,
                     pulseTime = pulseTime,
                     commitmentExtractionEnabled = commitmentExtractionEnabled,
+                    autoReactionsEnabled = autoReactionsEnabled,
                     heartbeatIntervalMinutes = heartbeatIntervalMinutes,
                     heartbeatMaxDigsPerDay = heartbeatMaxDigsPerDay,
                     heartbeatMaxTokensPerDay = heartbeatMaxTokensPerDay,
@@ -719,6 +725,7 @@ internal fun Application.configureProactiveRoutes(
                         "device" to device.id,
                         "dailyMaxPushes" to updated.dailyMaxPushes.toString(),
                         "heartbeatIntervalMinutes" to updated.heartbeatIntervalMinutes.toString(),
+                        "autoReactionsEnabled" to updated.autoReactionsEnabled.toString(),
                     ),
                 )
                 val resp = buildJsonObject {

@@ -297,6 +297,11 @@ struct DesktopP3DeviceToolAndGmailTests {
         let knowledge = DesktopKnowledgeStore(directory: tmpDir)
         _ = try knowledge.saveMemory(DesktopMemoryRecord(content: "Prefers dark roast coffee", scope: .longTerm, kind: .user))
         _ = try knowledge.saveMemory(DesktopMemoryRecord(content: "coffee portal password=supersecret", scope: .longTerm, kind: .note))
+        var localOnlyMem = DesktopMemoryRecord(content: "Prefers localOnly coffee beans on Mac only", scope: .longTerm, kind: .user)
+        localOnlyMem.localOnly = true
+        _ = try knowledge.saveMemory(localOnlyMem)
+        let savedToDelete = try knowledge.saveMemory(DesktopMemoryRecord(content: "Prefers deleted coffee grinder", scope: .longTerm, kind: .user))
+        try knowledge.deleteMemory(id: savedToDelete.id)
 
         let executor = DesktopDeviceToolExecutor(
             consentStore: consent,
@@ -366,7 +371,7 @@ struct DesktopP3DeviceToolAndGmailTests {
         #expect(histJSON.contains("Phoenix"))
         #expect(!histJSON.contains("sk-ant-api03-abcdefghijklmnop1234"))
 
-        // 7. Memory search excludes sensitive password records
+        // 7. Memory search excludes sensitive, localOnly, and deleted records (I3)
         consent.memory = true
         let memOk = await executor.execute(DesktopDeviceCallItem(
             callId: "c7",
@@ -378,6 +383,84 @@ struct DesktopP3DeviceToolAndGmailTests {
         let memJSON = String(decoding: try memOk.encodeJSONData(), as: UTF8.self)
         #expect(memJSON.contains("Prefers dark roast coffee"))
         #expect(!memJSON.contains("supersecret"))
+        #expect(!memJSON.contains("localOnly coffee beans"))
+        #expect(!memJSON.contains("deleted coffee grinder"))
+    }
+
+    @Test("M3 DesktopMessage legacy JSON compatibility, sidecar persistence, dual-ledger reaction folding, and feature negotiation")
+    func m3DesktopMessagePersistenceAndDualLedgerReactions() throws {
+        // 1. Legacy JSON without originRef / replyTo / reactions decodes cleanly with defaults
+        let legacyID = UUID()
+        let legacyJSON = """
+        {"id":"\(legacyID.uuidString)","role":"assistant","text":"旧版消息","reasoning":"","state":"complete","unsupportedPartCount":0,"variantIDs":[],"images":[],"tools":[]}
+        """
+        let decodedLegacy = try JSONDecoder().decode(DesktopMessage.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.id == legacyID)
+        #expect(decodedLegacy.originRef == nil)
+        #expect(decodedLegacy.replyTo == nil)
+        #expect(decodedLegacy.reactions.isEmpty)
+
+        // 2. Round-trip with originRef, replyTo, reactions + sidecar hydration across restart
+        let convID = UUID()
+        let ref = DesktopMessageOriginRef(conversationId: convID.uuidString.lowercased(), originLedgerId: "cloud-main", eventId: "evt-100")
+        let reply = DesktopReplyTo(conversationId: ref.conversationId, originLedgerId: "cloud-main", eventId: "evt-99", role: "user", preview: "交付日期确定了吗？")
+        let msg = DesktopMessage(
+            id: UUID(),
+            role: .assistant,
+            text: "已确认改到周五",
+            originRef: ref,
+            replyTo: reply,
+            reactions: ["agent": DesktopMessageReactionState(emoji: "🫶", seq: 12, updatedAtMs: 1_760_000_000_000, sourceLedgerId: "cloud-main")]
+        )
+        let encoded = try JSONEncoder().encode(msg)
+        let redecoded = try JSONDecoder().decode(DesktopMessage.self, from: encoded)
+        #expect(redecoded.originRef == ref)
+        #expect(redecoded.replyTo == reply)
+        #expect(redecoded.reactions["agent"]?.emoji == "🫶")
+
+        let sidecarDir = FileManager.default.temporaryDirectory.appendingPathComponent("mac-m3-sidecar-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: sidecarDir) }
+        let sidecar = DesktopMessageInteractionSidecarStore(directory: sidecarDir)
+        let conv = DesktopConversation(id: convID, title: "M3", updatedAt: Date(), messages: [msg])
+        sidecar.record(conversation: conv)
+        // Simulate KMP round-trip stripping Swift-only fields, then fresh sidecar instance after restart
+        let stripped = DesktopConversation(id: convID, title: "M3", updatedAt: Date(), messages: [DesktopMessage(id: msg.id, role: .assistant, text: msg.text)])
+        let reopenedSidecar = DesktopMessageInteractionSidecarStore(directory: sidecarDir)
+        let hydrated = reopenedSidecar.hydrate(stripped)
+        #expect(hydrated.messages.first?.originRef == ref)
+        #expect(hydrated.messages.first?.replyTo == reply)
+        #expect(hydrated.messages.first?.reactions["agent"]?.emoji == "🫶")
+
+        // 3. Dual-ledger isolation with same eventId, reaction-before-target folding, seq ordering & withdraw
+        var ledger = DesktopReactionFoldingLedger()
+        let cloudTarget = DesktopMessageOriginRef(conversationId: "conv-1", originLedgerId: "cloud-main", eventId: "evt-same")
+        let macTarget = DesktopMessageOriginRef(conversationId: "conv-1", originLedgerId: "mac-local", eventId: "evt-same")
+        let applied1 = ledger.apply(reactionEventId: "r-1", target: cloudTarget, actor: "agent", emoji: "🎉", seq: 10, updatedAtMs: 1000, sourceLedgerId: "cloud-main")
+        let applied2 = ledger.apply(reactionEventId: "r-2", target: macTarget, actor: "agent", emoji: "👍", seq: 2, updatedAtMs: 1000, sourceLedgerId: "mac-local")
+        #expect(applied1)
+        #expect(applied2)
+        #expect(ledger.reactions(for: cloudTarget)["agent"]?.emoji == "🎉")
+        #expect(ledger.reactions(for: macTarget)["agent"]?.emoji == "👍")
+        // Stale seq on same source is ignored
+        let appliedStale = ledger.apply(reactionEventId: "r-3", target: cloudTarget, actor: "agent", emoji: "❤️", seq: 9, updatedAtMs: 2000, sourceLedgerId: "cloud-main")
+        #expect(!appliedStale)
+        #expect(ledger.reactions(for: cloudTarget)["agent"]?.emoji == "🎉")
+        // Newer seq withdrawal clears reaction
+        let appliedWithdraw = ledger.apply(reactionEventId: "r-4", target: cloudTarget, actor: "agent", emoji: nil, seq: 11, updatedAtMs: 3000, sourceLedgerId: "cloud-main")
+        #expect(appliedWithdraw)
+        #expect(ledger.reactions(for: cloudTarget)["agent"] == nil)
+        #expect(ledger.reactions(for: macTarget)["agent"]?.emoji == "👍")
+
+        // 4. Feature negotiation & autoReactionsEnabled default/decoding
+        let parsedFeatures = DesktopDialogueFeatureSupport.parse("reaction-v1, reply-ref-v1")
+        #expect(parsedFeatures.negotiated && parsedFeatures.replyRef && parsedFeatures.reaction)
+        let legacyFeatures = DesktopDialogueFeatureSupport.parse(nil)
+        #expect(!legacyFeatures.negotiated && !legacyFeatures.replyRef && !legacyFeatures.reaction)
+
+        let defaultRestraint = try JSONDecoder().decode(DesktopCloudRestraintSnapshot.self, from: Data("{}".utf8))
+        #expect(defaultRestraint.autoReactionsEnabled == true)
+        let disabledRestraint = try JSONDecoder().decode(DesktopCloudRestraintSnapshot.self, from: Data(#"{"autoReactionsEnabled":false}"#.utf8))
+        #expect(disabledRestraint.autoReactionsEnabled == false)
     }
 
     @Test("Long-poll loop announces capabilities, executes calls, handles 409, and stops on 401")

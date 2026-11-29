@@ -395,6 +395,49 @@ extension ChatView {
                                     .foregroundStyle(AmberTheme.muted)
                             }
 
+                            if let activeReply = (isCloudMainDialogueActive
+                                ? (MacGatewayStore.shared.cloudDialoguePendingReplyTo ?? composerState.localPendingReplyTo)
+                                : composerState.localPendingReplyTo),
+                               !collapsesComposerForDuetPanel {
+                                HStack(spacing: 8) {
+                                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                                        .fill(AmberTheme.accent)
+                                        .frame(width: 3, height: 26)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(verbatim: activeReply.role == "user" ? macGatewayL("引用原问题") : macGatewayL("引用原回复"))
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(AmberTheme.muted)
+                                        Text(verbatim: activeReply.preview.isEmpty ? macGatewayL("原消息不可用") : activeReply.preview)
+                                            .font(.caption)
+                                            .foregroundStyle(AmberTheme.foreground2)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        if isCloudMainDialogueActive {
+                                            MacGatewayStore.shared.cancelCloudReply()
+                                        }
+                                        composerState.localPendingReplyTo = nil
+                                        composerState.cloudDialogueErrorMessage = nil
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(AmberTheme.muted)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(Text(verbatim: macGatewayL("取消引用")))
+                                    .accessibilityIdentifier("chat.composer.cancelReplyDraft")
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .stroke(AmberTheme.borderSoft, lineWidth: 0.75)
+                                }
+                                .accessibilityIdentifier("chat.composer.replyDraftBar")
+                            }
+
                             if let cloudError = composerState.cloudDialogueErrorMessage,
                                !collapsesComposerForDuetPanel {
                                 Text(verbatim: cloudError)
@@ -792,8 +835,26 @@ extension ChatView {
         }
         composerState.sharePrefillNotice = nil
         composerState.cloudDialogueErrorMessage = nil
+        let pendingLocalReply = composerState.localPendingReplyTo
         viewportState.followPaused = false
         if viewModel.sendMessage(startsGenerationAfterInsertion: true) {
+            if let pendingLocalReply,
+               let convId = currentConversationIdString,
+               let latestUser = viewModel.messages.last(where: { $0.role == MessageRole.user }) {
+                let msgId = ChatMessageProjector.messageId(for: latestUser)
+                let localOrigin = MacGatewayMessageOriginRef(
+                    conversationId: convId,
+                    originLedgerId: "local:\(convId)",
+                    eventId: msgId
+                )
+                conversationStore.interactionStore.recordOriginAndReply(
+                    originRef: localOrigin,
+                    replyTo: pendingLocalReply,
+                    for: msgId,
+                    in: convId
+                )
+                composerState.localPendingReplyTo = nil
+            }
             dismissKeyboard()
         }
     }
@@ -850,6 +911,21 @@ extension ChatView {
 
     private func sendCloudDialogueFromComposer(text: String) {
         let store = MacGatewayStore.shared
+        // §5.1: local-only unmirrored quote must NOT silently upload raw text to cloud;
+        // keep draft and ask the user to explicitly cancel the quote first.
+        if let localReply = composerState.localPendingReplyTo, localReply.originRef.isLocalLedger {
+            composerState.cloudDialogueErrorMessage = macGatewayL("这条引用来自未同步的本地消息，请先点击取消引用再发送到云端")
+            return
+        }
+        let pendingReply = store.cloudDialoguePendingReplyTo
+        if let pendingReply, pendingReply.originRef.isLocalLedger {
+            composerState.cloudDialogueErrorMessage = macGatewayL("这条引用来自未同步的本地消息，请先点击取消引用再发送到云端")
+            return
+        }
+        if pendingReply != nil, !store.cloudDialogueFeatureSupport.replyRef {
+            composerState.cloudDialogueErrorMessage = macGatewayL("当前云端版本不支持引用回复，请先取消引用后再发送")
+            return
+        }
         let resolvedTarget = effectiveCloudDialogueTarget
         let targetWorkItemId = resolvedTarget?.workItemId
         let wasAutoSelected = resolvedTarget?.isAutoSelected == true
@@ -867,12 +943,14 @@ extension ChatView {
                 result = await store.sendCloudWorkItemInput(
                     workItemId: targetWorkItemId,
                     text: text,
-                    requestId: submission.requestId
+                    requestId: submission.requestId,
+                    replyTo: pendingReply
                 )
             } else {
                 result = await store.sendCloudDialogueMessage(
                     text: text,
-                    requestId: submission.requestId
+                    requestId: submission.requestId,
+                    replyTo: pendingReply
                 )
             }
             var currentDraft = composerInputController.currentText() ?? viewModel.inputText
@@ -903,6 +981,7 @@ extension ChatView {
             }
             if case .success(let receipt) = result {
                 if receipt.state != .cancelled {
+                    store.cancelCloudReply()
                     composerState.cloudDialogueTaskNotice = nil
                     viewModel.suggestionMessageSubmitted(text)
                 }

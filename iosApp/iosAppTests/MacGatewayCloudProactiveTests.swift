@@ -1341,4 +1341,26 @@ struct MacGatewayCloudProactiveTests {
         )
         #expect(CloudProactiveCenterPresentation.pendingWakeups(from: summaryForSort).map(\.id) == ["wk_early", "wk_late"])
     }
+
+    @Test("M3 autoReactionsEnabled defaults to true and patches cleanly via PATCH /v2/proactive/restraint")
+    @MainActor
+    func autoReactionsEnabledRestraintSnapshotAndPatch() async throws {
+        let defaultSnap = try JSONDecoder().decode(CloudProactiveRestraintSnapshot.self, from: Data("{}".utf8))
+        #expect(defaultSnap.autoReactionsEnabled == true)
+
+        let server = MockProactiveServer { method, path, body in
+            if method == "PATCH", path == "/v2/proactive/restraint" {
+                let data = body?.data(using: .utf8) ?? Data()
+                let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                let enabled = obj["autoReactionsEnabled"] as? Bool ?? true
+                return (200, """
+                {"restraint":{"quietHoursEnabled":true,"quietHoursStart":"23:00","quietHoursEnd":"08:00","dailyMaxPushes":5,"autoReactionsEnabled":\(enabled)}}
+                """)
+            }
+            return (404, #"{"error":"not_found"}"#)
+        }
+        let client = makeClient(server: server)
+        let updated = try await client.updateProactiveRestraint(CloudProactiveRestraintPatch(autoReactionsEnabled: false))
+        #expect(updated.autoReactionsEnabled == false)
+    }
 }

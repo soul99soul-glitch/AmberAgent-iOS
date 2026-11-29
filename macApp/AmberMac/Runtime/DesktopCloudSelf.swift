@@ -61,13 +61,14 @@ struct DesktopCloudRestraintSnapshot: Codable, Equatable, Sendable {
     var heartbeatDeliveriesToday: Int = 0
     var heartbeatLastCheckAtMs: Int64? = nil
     var heartbeatNextEligibleAtMs: Int64? = nil
+    var autoReactionsEnabled: Bool = true
 
     private enum CodingKeys: String, CodingKey {
         case quietHoursEnabled, quietHoursStart, quietHoursEnd, zoneId
         case dailyMaxPushes, pushesToday, remainingToday
         case heartbeatIntervalMinutes, heartbeatMaxDigsPerDay, heartbeatMaxTokensPerDay, heartbeatMaxDeliveriesPerDay
         case heartbeatDigsToday, heartbeatTokensUsedToday, heartbeatTokensReservedToday, heartbeatDeliveriesToday
-        case heartbeatLastCheckAtMs, heartbeatNextEligibleAtMs
+        case heartbeatLastCheckAtMs, heartbeatNextEligibleAtMs, autoReactionsEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -89,6 +90,7 @@ struct DesktopCloudRestraintSnapshot: Codable, Equatable, Sendable {
         heartbeatDeliveriesToday = try c.decodeIfPresent(Int.self, forKey: .heartbeatDeliveriesToday) ?? 0
         heartbeatLastCheckAtMs = try c.decodeIfPresent(Int64.self, forKey: .heartbeatLastCheckAtMs)
         heartbeatNextEligibleAtMs = try c.decodeIfPresent(Int64.self, forKey: .heartbeatNextEligibleAtMs)
+        autoReactionsEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoReactionsEnabled) ?? true
     }
 
     init() {}
@@ -334,6 +336,52 @@ actor DesktopCloudClient {
         return env.restraint
     }
 
+    private static let dialogueHeaders: [String: String] = [
+        "X-Amber-Dialogue-Version": "1",
+        DesktopMessageReactionConstants.dialogueFeaturesHeader: DesktopMessageReactionConstants.defaultFeaturesHeaderValue,
+    ]
+
+    private(set) var negotiatedDialogueFeatures: DesktopDialogueFeatureSupport = DesktopDialogueFeatureSupport()
+
+    /// `PUT /v2/dialogue/messages/{eventId}/reaction` — handles 200 (applied/replayed/unchanged) and 409 (`reaction_conflict` + `current`).
+    func putMessageReaction(
+        target: DesktopMessageOriginRef,
+        requestId: String,
+        baseSeq: Int64,
+        emoji: String?
+    ) async throws -> DesktopMessageReactionResult {
+        guard target.isValid, !target.isLocalLedger else {
+            throw DesktopCloudError.server("invalid_reaction_target")
+        }
+        let encodedID = target.eventId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? target.eventId
+        let payload = DesktopMessageReactionRequest(
+            conversationId: target.conversationId,
+            originLedgerId: target.originLedgerId,
+            requestId: requestId,
+            baseSeq: max(0, baseSeq),
+            emoji: emoji
+        )
+        let bodyData = try JSONEncoder().encode(payload)
+        let (status, data, headers) = try await sendRawWithHeaders(
+            "PUT",
+            "/v2/dialogue/messages/\(encodedID)/reaction",
+            rawBody: bodyData,
+            headers: Self.dialogueHeaders
+        )
+        if let echoed = headers.first(where: { $0.key.lowercased() == DesktopMessageReactionConstants.dialogueFeaturesHeader.lowercased() })?.value {
+            negotiatedDialogueFeatures = DesktopDialogueFeatureSupport.parse(echoed)
+        }
+        if status == 409,
+           let envelope = try? JSONDecoder().decode(DesktopMessageReactionConflictEnvelope.self, from: data),
+           envelope.error == "reaction_conflict" {
+            var converged = envelope.current
+            converged.conflict = true
+            return converged
+        }
+        if let mapped = Self.responseError(status: status, data: data) { throw mapped }
+        return try decode(data)
+    }
+
     func fetchSoul() async throws -> AmberControl.SoulState {
         try decode(await send("GET", "/v2/soul"))
     }
@@ -429,6 +477,19 @@ actor DesktopCloudClient {
         slow: Bool = false,
         longPoll: Bool = false
     ) async throws -> (status: Int, data: Data) {
+        let res = try await sendRawWithHeaders(method, path, body: body, rawBody: rawBody, slow: slow, longPoll: longPoll)
+        return (res.status, res.data)
+    }
+
+    func sendRawWithHeaders(
+        _ method: String,
+        _ path: String,
+        body: [String: Any]? = nil,
+        rawBody: Data? = nil,
+        headers: [String: String] = [:],
+        slow: Bool = false,
+        longPoll: Bool = false
+    ) async throws -> (status: Int, data: Data, headers: [String: String]) {
         let bodyData = try rawBody ?? body.map { try JSONSerialization.data(withJSONObject: $0) }
         let ordered = preferredAddress.map { [$0] + addrs.filter { $0 != preferredAddress } } ?? addrs
         var sawPinMismatch = false
@@ -439,6 +500,7 @@ actor DesktopCloudClient {
             request.httpBody = bodyData
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+            for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
             let data: Data
             let response: URLResponse
             do {
@@ -451,8 +513,17 @@ actor DesktopCloudClient {
                 continue
             }
             preferredAddress = address
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            return (status, data)
+            let httpResponse = response as? HTTPURLResponse
+            let status = httpResponse?.statusCode ?? 0
+            var responseHeaders: [String: String] = [:]
+            if let all = httpResponse?.allHeaderFields {
+                for (k, v) in all {
+                    if let ks = k as? String, let vs = v as? String {
+                        responseHeaders[ks] = vs
+                    }
+                }
+            }
+            return (status, data, responseHeaders)
         }
         throw sawPinMismatch ? DesktopCloudError.certificateMismatch : DesktopCloudError.unreachable
     }

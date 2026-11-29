@@ -172,8 +172,17 @@ extension DesktopWorkspace {
                 attachmentDraftAnchors[id] = nil
                 return
             }
-            let message = try provider.userMessage(id: UUID(), text: submission.text, attachments: submission.attachments)
+            let pendingReply = pendingReplyDrafts[id]
+            var message = try provider.userMessage(id: UUID(), text: submission.text, attachments: submission.attachments)
+            let convString = id.uuidString.lowercased()
+            message.originRef = DesktopMessageOriginRef(
+                conversationId: convString,
+                originLedgerId: "local:\(convString)",
+                eventId: message.id.uuidString.lowercased()
+            )
+            message.replyTo = pendingReply
             conversations[index].messages.append(message)
+            pendingReplyDrafts[id] = nil
             if let continuation {
                 intelligentUIHost.recordReceipt(continuation, userMessageID: message.id)
             }

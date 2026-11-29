@@ -5,21 +5,25 @@ import SwiftUI
 // MARK: - Cloud Dialogue v1 Contract (/v2/dialogue/* & /v2/work-items/{id}/inputs|stop)
 
 /// Request body for `POST /v2/dialogue/messages` and `POST /v2/work-items/{id}/inputs`.
-/// Encodes `requestId`, `text`, and optional `conversationId` (omitted when `nil` for legacy server compatibility).
+/// Encodes `requestId`, `text`, optional `conversationId`, and optional canonical 3-ID `replyTo`
+/// (never uploads quoted raw text).
 struct MacGatewayCloudDialogueInputRequest: Codable, Equatable, Sendable {
     var requestId: String
     var text: String
     var conversationId: String?
+    var replyTo: MacGatewayCloudDialogueReplyRefInput? = nil
 
     init(
         requestId: String = UUID().uuidString.lowercased(),
         text: String,
-        conversationId: String? = nil
+        conversationId: String? = nil,
+        replyTo: MacGatewayCloudDialogueReplyRefInput? = nil
     ) {
         self.requestId = requestId
         self.text = text
         let trimmedConversationId = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.conversationId = (trimmedConversationId?.isEmpty == false) ? trimmedConversationId : nil
+        self.replyTo = replyTo?.isValid == true ? replyTo : nil
     }
 
     var validationError: String? {
@@ -108,6 +112,8 @@ struct MacGatewayCloudDialogueReceipt: Codable, Equatable, Sendable {
     var epoch: Int64? = nil
     var observedSeq: Int64? = nil
     var ledgerId: String? = nil
+    var originLedgerId: String? = nil
+    var replyTo: MacGatewayCloudDialogueReplyTo? = nil
     var outcomeUnknown: Bool? = nil
 
     init(
@@ -127,6 +133,8 @@ struct MacGatewayCloudDialogueReceipt: Codable, Equatable, Sendable {
         epoch: Int64? = nil,
         observedSeq: Int64? = nil,
         ledgerId: String? = nil,
+        originLedgerId: String? = nil,
+        replyTo: MacGatewayCloudDialogueReplyTo? = nil,
         outcomeUnknown: Bool? = nil
     ) {
         self.eventId = eventId
@@ -145,6 +153,8 @@ struct MacGatewayCloudDialogueReceipt: Codable, Equatable, Sendable {
         self.epoch = epoch
         self.observedSeq = observedSeq
         self.ledgerId = ledgerId
+        self.originLedgerId = originLedgerId
+        self.replyTo = replyTo
         self.outcomeUnknown = outcomeUnknown
     }
 }
@@ -160,6 +170,7 @@ enum MacGatewayCloudDialogueEventKind: String, Codable, Equatable, CaseIterable,
     case processEvent = "process_event"
     case taskResult = "task_result"
     case proactiveMessage = "proactive_message"
+    case messageReaction = "message_reaction"
     case unknown
 
     init(from decoder: Decoder) throws {
@@ -259,6 +270,78 @@ enum MacGatewayCloudDialogueOutcome: String, Codable, Equatable, CaseIterable, S
     }
 }
 
+enum MacGatewayMessageReactionConstants {
+    static let actorUser = "user"
+    static let actorAgent = "agent"
+    static let defaultCloudOriginLedgerId = "cloud-main"
+    static let regularWhitelist: [String] = ["👍", "🫶", "🎉", "❤️"]
+    static let proactiveWhitelist: [String] = ["👍", "👎", "🫶", "🎉", "❤️"]
+    static let featuresHeader = "X-Amber-Dialogue-Features"
+    static let featureReplyRefV1 = "reply-ref-v1"
+    static let featureReactionV1 = "reaction-v1"
+    static let defaultFeaturesHeaderValue = "reply-ref-v1,reaction-v1"
+}
+
+struct MacGatewayDialogueFeatureSupport: Codable, Equatable, Sendable {
+    var negotiated: Bool = false
+    var replyRef: Bool = false
+    var reaction: Bool = false
+    var raw: [String] = []
+
+    static func parse(_ headerValue: String?) -> MacGatewayDialogueFeatureSupport {
+        guard let trimmed = headerValue?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return MacGatewayDialogueFeatureSupport()
+        }
+        var seen = Set<String>()
+        var tokens: [String] = []
+        for part in trimmed.split(separator: ",") {
+            let tok = part.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !tok.isEmpty, seen.insert(tok).inserted {
+                tokens.append(tok)
+            }
+        }
+        return MacGatewayDialogueFeatureSupport(
+            negotiated: true,
+            replyRef: seen.contains(MacGatewayMessageReactionConstants.featureReplyRefV1),
+            reaction: seen.contains(MacGatewayMessageReactionConstants.featureReactionV1),
+            raw: tokens
+        )
+    }
+}
+
+struct MacGatewayMessageOriginRef: Codable, Equatable, Hashable, Sendable {
+    var conversationId: String
+    var originLedgerId: String
+    var eventId: String
+
+    var isValid: Bool {
+        !conversationId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !originLedgerId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !eventId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var isLocalLedger: Bool {
+        originLedgerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("local:")
+    }
+
+    var canonicalKey: String {
+        "\(conversationId.trimmingCharacters(in: .whitespacesAndNewlines))|\(originLedgerId.trimmingCharacters(in: .whitespacesAndNewlines))|\(eventId.trimmingCharacters(in: .whitespacesAndNewlines))"
+    }
+}
+
+/// Strictly 3 canonical IDs submitted to cloud on quote reply (never raw text).
+struct MacGatewayCloudDialogueReplyRefInput: Codable, Equatable, Sendable {
+    var conversationId: String
+    var originLedgerId: String
+    var eventId: String
+
+    var isValid: Bool {
+        !conversationId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !originLedgerId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !eventId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
 /// Read-only canonical reply anchor returned by `GET /v2/dialogue/events` when `reply-ref-v1` is negotiated.
 struct MacGatewayCloudDialogueReplyTo: Codable, Equatable, Sendable {
     var conversationId: String
@@ -266,6 +349,378 @@ struct MacGatewayCloudDialogueReplyTo: Codable, Equatable, Sendable {
     var eventId: String
     var role: String
     var preview: String
+    var unavailable: Bool = false
+
+    init(
+        conversationId: String,
+        originLedgerId: String,
+        eventId: String,
+        role: String,
+        preview: String,
+        unavailable: Bool = false
+    ) {
+        self.conversationId = conversationId
+        self.originLedgerId = originLedgerId
+        self.eventId = eventId
+        self.role = role
+        self.preview = unavailable ? "" : preview
+        self.unavailable = unavailable
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationId, originLedgerId, eventId, role, preview, unavailable
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId) ?? ""
+        originLedgerId = try c.decodeIfPresent(String.self, forKey: .originLedgerId) ?? ""
+        eventId = try c.decodeIfPresent(String.self, forKey: .eventId) ?? ""
+        role = try c.decodeIfPresent(String.self, forKey: .role) ?? "user"
+        unavailable = try c.decodeIfPresent(Bool.self, forKey: .unavailable) ?? false
+        preview = unavailable ? "" : (try c.decodeIfPresent(String.self, forKey: .preview) ?? "")
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(conversationId, forKey: .conversationId)
+        try c.encode(originLedgerId, forKey: .originLedgerId)
+        try c.encode(eventId, forKey: .eventId)
+        try c.encode(role, forKey: .role)
+        try c.encode(unavailable ? "" : preview, forKey: .preview)
+        if unavailable {
+            try c.encode(true, forKey: .unavailable)
+        }
+    }
+
+    var originRef: MacGatewayMessageOriginRef {
+        MacGatewayMessageOriginRef(conversationId: conversationId, originLedgerId: originLedgerId, eventId: eventId)
+    }
+
+    var wireRefInput: MacGatewayCloudDialogueReplyRefInput {
+        MacGatewayCloudDialogueReplyRefInput(conversationId: conversationId, originLedgerId: originLedgerId, eventId: eventId)
+    }
+
+    static func sanitizedPreview(from raw: String, maxCharacters: Int = 80) -> String {
+        let collapsed = raw
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return "" }
+        if collapsed.count <= maxCharacters { return collapsed }
+        return String(collapsed.prefix(maxCharacters)).trimmingCharacters(in: .whitespaces) + "…"
+    }
+}
+
+struct MacGatewayMessageReactionState: Codable, Equatable, Sendable {
+    var emoji: String
+    var seq: Int64 = 0
+    var updatedAtMs: Int64 = 0
+    var sourceLedgerId: String = ""
+}
+
+struct MacGatewayCloudDialogueReactionRequest: Codable, Equatable, Sendable {
+    var conversationId: String
+    var originLedgerId: String
+    var requestId: String
+    var baseSeq: Int64
+    var emoji: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationId, originLedgerId, requestId, baseSeq, emoji
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(conversationId, forKey: .conversationId)
+        try c.encode(originLedgerId, forKey: .originLedgerId)
+        try c.encode(requestId, forKey: .requestId)
+        try c.encode(baseSeq, forKey: .baseSeq)
+        if let emoji {
+            try c.encode(emoji, forKey: .emoji)
+        } else {
+            try c.encodeNil(forKey: .emoji)
+        }
+    }
+}
+
+struct MacGatewayCloudDialogueReactionResult: Codable, Equatable, Sendable {
+    var target: MacGatewayMessageOriginRef? = nil
+    var conversationId: String = ""
+    var originLedgerId: String = ""
+    var eventId: String = ""
+    var actor: String = MacGatewayMessageReactionConstants.actorUser
+    var emoji: String? = nil
+    var seq: Int64 = 0
+    var updatedAtMs: Int64 = 0
+    var replayed: Bool = false
+    var unchanged: Bool = false
+    var conflict: Bool = false
+    var reactionEventId: String? = nil
+
+    var resolvedTarget: MacGatewayMessageOriginRef {
+        if let target, target.isValid { return target }
+        return MacGatewayMessageOriginRef(conversationId: conversationId, originLedgerId: originLedgerId, eventId: eventId)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case target, conversationId, originLedgerId, eventId, actor, emoji, seq, updatedAtMs, replayed, unchanged, conflict, reactionEventId
+    }
+
+    init(
+        target: MacGatewayMessageOriginRef? = nil,
+        conversationId: String = "",
+        originLedgerId: String = "",
+        eventId: String = "",
+        actor: String = MacGatewayMessageReactionConstants.actorUser,
+        emoji: String? = nil,
+        seq: Int64 = 0,
+        updatedAtMs: Int64 = 0,
+        replayed: Bool = false,
+        unchanged: Bool = false,
+        conflict: Bool = false,
+        reactionEventId: String? = nil
+    ) {
+        self.target = target
+        self.conversationId = conversationId
+        self.originLedgerId = originLedgerId
+        self.eventId = eventId
+        self.actor = actor
+        self.emoji = emoji
+        self.seq = seq
+        self.updatedAtMs = updatedAtMs
+        self.replayed = replayed
+        self.unchanged = unchanged
+        self.conflict = conflict
+        self.reactionEventId = reactionEventId
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        target = try c.decodeIfPresent(MacGatewayMessageOriginRef.self, forKey: .target)
+        conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId) ?? target?.conversationId ?? ""
+        originLedgerId = try c.decodeIfPresent(String.self, forKey: .originLedgerId) ?? target?.originLedgerId ?? ""
+        eventId = try c.decodeIfPresent(String.self, forKey: .eventId) ?? target?.eventId ?? ""
+        actor = try c.decodeIfPresent(String.self, forKey: .actor) ?? MacGatewayMessageReactionConstants.actorUser
+        emoji = try c.decodeIfPresent(String.self, forKey: .emoji)
+        seq = try c.decodeIfPresent(Int64.self, forKey: .seq) ?? 0
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+        replayed = try c.decodeIfPresent(Bool.self, forKey: .replayed) ?? false
+        unchanged = try c.decodeIfPresent(Bool.self, forKey: .unchanged) ?? false
+        conflict = try c.decodeIfPresent(Bool.self, forKey: .conflict) ?? false
+        reactionEventId = try c.decodeIfPresent(String.self, forKey: .reactionEventId)
+    }
+}
+
+struct MacGatewayCloudDialogueReactionConflictEnvelope: Codable, Equatable, Sendable {
+    var error: String
+    var current: MacGatewayCloudDialogueReactionResult
+}
+
+struct MacGatewayFoldedReactionEntry: Codable, Equatable, Sendable {
+    var target: MacGatewayMessageOriginRef
+    var actor: String
+    var emoji: String?
+    var seq: Int64
+    var updatedAtMs: Int64
+    var sourceLedgerId: String
+}
+
+/// Dual-ledger isolated reaction folding store persisted alongside cloud dialogue cursor (§5.2).
+struct MacGatewayReactionFoldingLedger: Codable, Equatable, Sendable {
+    var entries: [String: MacGatewayFoldedReactionEntry] = [:]
+    var seenReactionEventIDs: [String] = []
+
+    static func key(target: MacGatewayMessageOriginRef, actor: String) -> String {
+        "\(target.canonicalKey)|\(actor.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
+
+    @discardableResult
+    mutating func apply(
+        reactionEventId: String?,
+        target: MacGatewayMessageOriginRef,
+        actor rawActor: String,
+        emoji rawEmoji: String?,
+        seq: Int64,
+        updatedAtMs: Int64,
+        sourceLedgerId: String,
+        allowEqualSeq: Bool = false
+    ) -> Bool {
+        guard target.isValid else { return false }
+        if let reactionEventId, !reactionEventId.isEmpty, seenReactionEventIDs.contains(reactionEventId) {
+            return false
+        }
+        let actor = rawActor.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == MacGatewayMessageReactionConstants.actorUser
+            ? MacGatewayMessageReactionConstants.actorUser
+            : MacGatewayMessageReactionConstants.actorAgent
+        let trimmedEmoji = rawEmoji?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let emoji: String? = (trimmedEmoji?.isEmpty == false) ? trimmedEmoji : nil
+        let storageKey = Self.key(target: target, actor: actor)
+        if let existing = entries[storageKey] {
+            if existing.sourceLedgerId == sourceLedgerId {
+                if allowEqualSeq {
+                    if seq < existing.seq { return false }
+                } else {
+                    if seq <= existing.seq { return false }
+                }
+            } else if updatedAtMs < existing.updatedAtMs {
+                return false
+            }
+        }
+        entries[storageKey] = MacGatewayFoldedReactionEntry(
+            target: target,
+            actor: actor,
+            emoji: emoji,
+            seq: seq,
+            updatedAtMs: updatedAtMs,
+            sourceLedgerId: sourceLedgerId
+        )
+        if let reactionEventId, !reactionEventId.isEmpty {
+            seenReactionEventIDs.append(reactionEventId)
+            if seenReactionEventIDs.count > 500 {
+                seenReactionEventIDs.removeFirst(seenReactionEventIDs.count - 500)
+            }
+        }
+        return true
+    }
+
+    func reactions(for target: MacGatewayMessageOriginRef) -> [String: MacGatewayMessageReactionState] {
+        guard target.isValid else { return [:] }
+        var out: [String: MacGatewayMessageReactionState] = [:]
+        for actor in [MacGatewayMessageReactionConstants.actorUser, MacGatewayMessageReactionConstants.actorAgent] {
+            if let entry = entries[Self.key(target: target, actor: actor)],
+               let emoji = entry.emoji?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !emoji.isEmpty {
+                out[actor] = MacGatewayMessageReactionState(
+                    emoji: emoji,
+                    seq: entry.seq,
+                    updatedAtMs: entry.updatedAtMs,
+                    sourceLedgerId: entry.sourceLedgerId
+                )
+            }
+        }
+        return out
+    }
+
+    func currentSeq(for target: MacGatewayMessageOriginRef, actor: String = MacGatewayMessageReactionConstants.actorUser) -> Int64 {
+        entries[Self.key(target: target, actor: actor)]?.seq ?? 0
+    }
+}
+
+/// Per-message interaction metadata persisted in an atomic sidecar by `IOSConversationStore`
+/// (preserves `originRef`, `replyTo`, and `reactions` without breaking KMP `Shared.framework` ABI).
+struct IOSMessageInteractionMetadata: Codable, Equatable, Sendable {
+    var originRef: MacGatewayMessageOriginRef? = nil
+    var replyTo: MacGatewayCloudDialogueReplyTo? = nil
+    var reactions: [String: MacGatewayMessageReactionState] = [:]
+
+    var isEmpty: Bool { originRef == nil && replyTo == nil && reactions.isEmpty }
+}
+
+@MainActor
+@Observable
+final class IOSMessageInteractionStore {
+    private let fileURL: URL
+    private(set) var byConversation: [String: [String: IOSMessageInteractionMetadata]] = [:]
+    private(set) var revision: UInt64 = 0
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+        if let data = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode([String: [String: IOSMessageInteractionMetadata]].self, from: data) {
+            self.byConversation = decoded
+        }
+    }
+
+    func metadata(for messageId: String, in conversationId: String) -> IOSMessageInteractionMetadata {
+        byConversation[conversationId.lowercased()]?[messageId.lowercased()] ?? IOSMessageInteractionMetadata()
+    }
+
+    func setMetadata(_ meta: IOSMessageInteractionMetadata, for messageId: String, in conversationId: String) {
+        let convKey = conversationId.lowercased()
+        let msgKey = messageId.lowercased()
+        var convMap = byConversation[convKey] ?? [:]
+        if meta.isEmpty {
+            convMap.removeValue(forKey: msgKey)
+        } else {
+            convMap[msgKey] = meta
+        }
+        if convMap.isEmpty {
+            byConversation.removeValue(forKey: convKey)
+        } else {
+            byConversation[convKey] = convMap
+        }
+        revision &+= 1
+        persist()
+    }
+
+    func recordOriginAndReply(
+        originRef: MacGatewayMessageOriginRef?,
+        replyTo: MacGatewayCloudDialogueReplyTo?,
+        for messageId: String,
+        in conversationId: String
+    ) {
+        var meta = metadata(for: messageId, in: conversationId)
+        if let originRef { meta.originRef = originRef }
+        if let replyTo { meta.replyTo = replyTo }
+        setMetadata(meta, for: messageId, in: conversationId)
+    }
+
+    func toggleLocalUserReaction(emoji: String, for messageId: String, in conversationId: String) {
+        guard MacGatewayMessageReactionConstants.proactiveWhitelist.contains(emoji) else { return }
+        var meta = metadata(for: messageId, in: conversationId)
+        let convKey = conversationId.lowercased()
+        let msgKey = messageId.lowercased()
+        let localLedger = "local:\(convKey)"
+        if meta.originRef == nil {
+            meta.originRef = MacGatewayMessageOriginRef(conversationId: convKey, originLedgerId: localLedger, eventId: msgKey)
+        }
+        let current = meta.reactions[MacGatewayMessageReactionConstants.actorUser]
+        if current?.emoji == emoji {
+            meta.reactions.removeValue(forKey: MacGatewayMessageReactionConstants.actorUser)
+        } else {
+            let nextSeq = (current?.seq ?? 0) + 1
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+            meta.reactions[MacGatewayMessageReactionConstants.actorUser] = MacGatewayMessageReactionState(
+                emoji: emoji,
+                seq: nextSeq,
+                updatedAtMs: nowMs,
+                sourceLedgerId: localLedger
+            )
+        }
+        setMetadata(meta, for: messageId, in: conversationId)
+    }
+
+    func markReplyTargetsUnavailable(deletedMessageId: String, in conversationId: String) {
+        let convKey = conversationId.lowercased()
+        let targetId = deletedMessageId.lowercased()
+        guard var convMap = byConversation[convKey] else { return }
+        var changed = false
+        for (msgId, var meta) in convMap {
+            if let ref = meta.replyTo, ref.eventId.lowercased() == targetId {
+                meta.replyTo = MacGatewayCloudDialogueReplyTo(
+                    conversationId: ref.conversationId,
+                    originLedgerId: ref.originLedgerId,
+                    eventId: ref.eventId,
+                    role: ref.role,
+                    preview: "",
+                    unavailable: true
+                )
+                convMap[msgId] = meta
+                changed = true
+            }
+        }
+        guard changed else { return }
+        byConversation[convKey] = convMap
+        revision &+= 1
+        persist()
+    }
+
+    private func persist() {
+        let dir = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard let data = try? JSONEncoder().encode(byConversation) else { return }
+        try? data.write(to: fileURL, options: .atomic)
+    }
 }
 
 /// Event item returned by `GET /v2/dialogue/events`.
@@ -288,18 +743,27 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
     var epoch: Int64? = nil
     var observedSeq: Int64? = nil
     var ledgerId: String? = nil
+    var originLedgerId: String? = nil
     var outcomeUnknown: Bool? = nil
     var sourceRefs: [String]? = nil
     var sourcePaths: [String]? = nil
     var proactive: MacGatewayCloudProactiveMeta? = nil
     var replyTo: MacGatewayCloudDialogueReplyTo? = nil
+    var target: MacGatewayMessageOriginRef? = nil
+    var targetConversationId: String? = nil
+    var targetOriginLedgerId: String? = nil
+    var targetEventId: String? = nil
+    var actor: String? = nil
+    var emoji: String? = nil
+    var updatedAtMs: Int64? = nil
 
     private enum CodingKeys: String, CodingKey {
         case seq, id, kind, role, text, topicId
         case workItemId, outcome, soulRevision, conversationId
         case causedByInputId, causedByRequestId, parentRunId
-        case executorKind, executorId, epoch, observedSeq, ledgerId, outcomeUnknown
+        case executorKind, executorId, epoch, observedSeq, ledgerId, originLedgerId, outcomeUnknown
         case sourceRefs, sourcePaths, proactive, replyTo
+        case target, targetConversationId, targetOriginLedgerId, targetEventId, actor, emoji, updatedAtMs
     }
 
     init(from decoder: Decoder) throws {
@@ -307,9 +771,9 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         seq = try container.decode(Int64.self, forKey: .seq)
         id = try container.decode(String.self, forKey: .id)
         kind = try container.decode(MacGatewayCloudDialogueEventKind.self, forKey: .kind)
-        role = try container.decode(String.self, forKey: .role)
-        text = try container.decode(String.self, forKey: .text)
-        topicId = try container.decode(String.self, forKey: .topicId)
+        role = try container.decodeIfPresent(String.self, forKey: .role) ?? "system"
+        text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
+        topicId = try container.decodeIfPresent(String.self, forKey: .topicId) ?? ""
         workItemId = try container.decodeIfPresent(String.self, forKey: .workItemId)
         outcome = try container.decodeIfPresent(MacGatewayCloudDialogueOutcome.self, forKey: .outcome)
         soulRevision = try container.decodeIfPresent(Int64.self, forKey: .soulRevision)
@@ -322,11 +786,19 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         epoch = try container.decodeIfPresent(Int64.self, forKey: .epoch)
         observedSeq = try container.decodeIfPresent(Int64.self, forKey: .observedSeq)
         ledgerId = try container.decodeIfPresent(String.self, forKey: .ledgerId)
+        originLedgerId = try container.decodeIfPresent(String.self, forKey: .originLedgerId)
         outcomeUnknown = try container.decodeIfPresent(Bool.self, forKey: .outcomeUnknown)
         sourceRefs = try container.decodeIfPresent([String].self, forKey: .sourceRefs)
         sourcePaths = try container.decodeIfPresent([String].self, forKey: .sourcePaths)
         proactive = try container.decodeIfPresent(MacGatewayCloudProactiveMeta.self, forKey: .proactive)
         replyTo = try container.decodeIfPresent(MacGatewayCloudDialogueReplyTo.self, forKey: .replyTo)
+        target = try container.decodeIfPresent(MacGatewayMessageOriginRef.self, forKey: .target)
+        targetConversationId = try container.decodeIfPresent(String.self, forKey: .targetConversationId)
+        targetOriginLedgerId = try container.decodeIfPresent(String.self, forKey: .targetOriginLedgerId)
+        targetEventId = try container.decodeIfPresent(String.self, forKey: .targetEventId)
+        actor = try container.decodeIfPresent(String.self, forKey: .actor)
+        emoji = try container.decodeIfPresent(String.self, forKey: .emoji)
+        updatedAtMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtMs)
     }
 
     init(
@@ -348,11 +820,19 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         epoch: Int64? = nil,
         observedSeq: Int64? = nil,
         ledgerId: String? = nil,
+        originLedgerId: String? = nil,
         outcomeUnknown: Bool? = nil,
         sourceRefs: [String]? = nil,
         sourcePaths: [String]? = nil,
         proactive: MacGatewayCloudProactiveMeta? = nil,
-        replyTo: MacGatewayCloudDialogueReplyTo? = nil
+        replyTo: MacGatewayCloudDialogueReplyTo? = nil,
+        target: MacGatewayMessageOriginRef? = nil,
+        targetConversationId: String? = nil,
+        targetOriginLedgerId: String? = nil,
+        targetEventId: String? = nil,
+        actor: String? = nil,
+        emoji: String? = nil,
+        updatedAtMs: Int64? = nil
     ) {
         self.seq = seq
         self.id = id
@@ -372,11 +852,43 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         self.epoch = epoch
         self.observedSeq = observedSeq
         self.ledgerId = ledgerId
+        self.originLedgerId = originLedgerId
         self.outcomeUnknown = outcomeUnknown
         self.sourceRefs = sourceRefs
         self.sourcePaths = sourcePaths
         self.proactive = proactive
         self.replyTo = replyTo
+        self.target = target
+        self.targetConversationId = targetConversationId
+        self.targetOriginLedgerId = targetOriginLedgerId
+        self.targetEventId = targetEventId
+        self.actor = actor
+        self.emoji = emoji
+        self.updatedAtMs = updatedAtMs
+    }
+
+    func resolvedOriginRef(
+        defaultConversationId: String,
+        defaultLedgerId: String = MacGatewayMessageReactionConstants.defaultCloudOriginLedgerId
+    ) -> MacGatewayMessageOriginRef {
+        let conv = (conversationId?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? defaultConversationId
+        let ledger = (originLedgerId?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (ledgerId?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? defaultLedgerId
+        return MacGatewayMessageOriginRef(conversationId: conv, originLedgerId: ledger, eventId: id)
+    }
+
+    func resolvedReactionTarget(
+        defaultConversationId: String,
+        defaultLedgerId: String = MacGatewayMessageReactionConstants.defaultCloudOriginLedgerId
+    ) -> MacGatewayMessageOriginRef? {
+        if let target, target.isValid { return target }
+        let conv = (targetConversationId ?? conversationId)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? defaultConversationId
+        let ledger = (targetOriginLedgerId ?? originLedgerId ?? ledgerId)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedLedger = (ledger?.isEmpty == false) ? ledger! : defaultLedgerId
+        let evt = targetEventId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let candidate = MacGatewayMessageOriginRef(conversationId: conv, originLedgerId: resolvedLedger, eventId: evt)
+        return candidate.isValid ? candidate : nil
     }
 
     var displaySourceAnnotations: [String] {
@@ -725,6 +1237,7 @@ struct MacGatewayCloudDialoguePersistedSubmission: Codable, Equatable, Identifia
     var isOutcomeUnknown: Bool = false
     var isAbandoned: Bool = false
     var isUnifiedDelegation: Bool = false
+    var replyTo: MacGatewayCloudDialogueReplyTo? = nil
 
     init(
         gatewayId: String,
@@ -741,7 +1254,8 @@ struct MacGatewayCloudDialoguePersistedSubmission: Codable, Equatable, Identifia
         isOutcomeUnknown: Bool = false,
         isAbandoned: Bool = false,
         retryOfWorkItemId: String? = nil,
-        isUnifiedDelegation: Bool = false
+        isUnifiedDelegation: Bool = false,
+        replyTo: MacGatewayCloudDialogueReplyTo? = nil
     ) {
         self.gatewayId = gatewayId
         self.deviceId = deviceId
@@ -758,11 +1272,12 @@ struct MacGatewayCloudDialoguePersistedSubmission: Codable, Equatable, Identifia
         self.isUnifiedDelegation = isUnifiedDelegation
         self.isAbandoned = isAbandoned
         self.retryOfWorkItemId = retryOfWorkItemId
+        self.replyTo = replyTo
     }
 
     private enum CodingKeys: String, CodingKey {
         case gatewayId, deviceId, kind, requestId, workItemId, text, receipt, lastError, updatedAt
-        case isConfirmedNotExecuted, conversationId, isOutcomeUnknown, isAbandoned, retryOfWorkItemId, isUnifiedDelegation
+        case isConfirmedNotExecuted, conversationId, isOutcomeUnknown, isAbandoned, retryOfWorkItemId, isUnifiedDelegation, replyTo
     }
 
     init(from decoder: Decoder) throws {
@@ -782,6 +1297,7 @@ struct MacGatewayCloudDialoguePersistedSubmission: Codable, Equatable, Identifia
         retryOfWorkItemId = try c.decodeIfPresent(String.self, forKey: .retryOfWorkItemId)
         isUnifiedDelegation = try c.decodeIfPresent(Bool.self, forKey: .isUnifiedDelegation) ?? false
         isAbandoned = try c.decodeIfPresent(Bool.self, forKey: .isAbandoned) ?? false
+        replyTo = try c.decodeIfPresent(MacGatewayCloudDialogueReplyTo.self, forKey: .replyTo)
     }
 
     /// True ONLY when there is no trusted execution receipt yet and the request has not been deterministically rejected.
@@ -813,6 +1329,7 @@ struct MacGatewayCloudDialoguePersistedEnvelope: Codable, Equatable, Sendable {
     var dismissedUnifiedMacRunIds: [String]? = nil
     var trimmedInputEventIds: Set<String>? = nil
     var journalID: UUID? = nil
+    var reactionLedger: MacGatewayReactionFoldingLedger? = nil
 }
 
 /// Transport state of the `/v2/dialogue/*` session channel on the paired gateway.
@@ -864,7 +1381,7 @@ enum MacGatewayCloudDialogueSessionHealth: Equatable, Sendable {
 extension MacGatewayClient {
     private static let dialogueHeaders = [
         "X-Amber-Dialogue-Version": "1",
-        "X-Amber-Dialogue-Features": "reply-ref-v1",
+        MacGatewayMessageReactionConstants.featuresHeader: MacGatewayMessageReactionConstants.defaultFeaturesHeaderValue,
     ]
 
     private static let dialoguePathAllowed: CharacterSet = {
@@ -989,9 +1506,99 @@ extension MacGatewayClient {
 
     /// `GET /v2/dialogue/events?after=0&limit=100`
     func dialogueEvents(after: Int64 = 0, limit: Int = 100) async throws -> MacGatewayCloudDialogueEventsPage {
+        try await dialogueEventsWithFeatures(after: after, limit: limit).page
+    }
+
+    func dialogueEventsWithFeatures(
+        after: Int64 = 0,
+        limit: Int = 100
+    ) async throws -> (page: MacGatewayCloudDialogueEventsPage, features: MacGatewayDialogueFeatureSupport) {
         let clampedAfter = max(0, after)
         let clampedLimit = min(max(limit, 1), 100)
-        return try decode(await send("GET", "/v2/dialogue/events?after=\(clampedAfter)&limit=\(clampedLimit)", headers: Self.dialogueHeaders))
+        let response = try await requestData(
+            "GET",
+            "/v2/dialogue/events?after=\(clampedAfter)&limit=\(clampedLimit)",
+            headers: Self.dialogueHeaders
+        )
+        let features = MacGatewayDialogueFeatureSupport.parse(
+            response.headerValue(MacGatewayMessageReactionConstants.featuresHeader)
+        )
+        switch response.status {
+        case 200..<300:
+            let page: MacGatewayCloudDialogueEventsPage = try decode(response.data)
+            return (page, features)
+        case 401:
+            throw MacGatewayError.unauthorized
+        case 403:
+            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode
+            throw MacGatewayError.forbidden(message ?? "HTTP \(response.status)")
+        case 409:
+            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode
+            throw MacGatewayError.conflict(message ?? "HTTP \(response.status)")
+        default:
+            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode
+            throw MacGatewayError.server(message ?? "HTTP \(response.status)")
+        }
+    }
+
+    /// `PUT /v2/dialogue/messages/{eventId}/reaction` — handles 200 (applied/replayed/unchanged)
+    /// and 409 (`reaction_conflict` + authoritative `current` state).
+    func putDialogueReaction(
+        target: MacGatewayMessageOriginRef,
+        requestId: String = UUID().uuidString.lowercased(),
+        baseSeq: Int64,
+        emoji: String?
+    ) async throws -> (result: MacGatewayCloudDialogueReactionResult, features: MacGatewayDialogueFeatureSupport) {
+        guard target.isValid, !target.isLocalLedger else {
+            throw MacGatewayError.server("invalid_reaction_target")
+        }
+        guard MacGatewayCloudTaskRequest.isValidRequestId(requestId) else {
+            throw MacGatewayError.server(IOSAppLocalization.string("请求 ID 格式无效", defaultValue: "请求 ID 格式无效"))
+        }
+        let encodedId = Self.encodeDialoguePathSegment(target.eventId)
+        let payload = MacGatewayCloudDialogueReactionRequest(
+            conversationId: target.conversationId,
+            originLedgerId: target.originLedgerId,
+            requestId: requestId,
+            baseSeq: max(0, baseSeq),
+            emoji: emoji
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bodyData = try encoder.encode(payload)
+        let response = try await requestData(
+            "PUT",
+            "/v2/dialogue/messages/\(encodedId)/reaction",
+            bodyData: bodyData,
+            headers: Self.dialogueHeaders,
+            slow: true
+        )
+        let features = MacGatewayDialogueFeatureSupport.parse(
+            response.headerValue(MacGatewayMessageReactionConstants.featuresHeader)
+        )
+        if response.status == 409,
+           let envelope = try? JSONDecoder().decode(MacGatewayCloudDialogueReactionConflictEnvelope.self, from: response.data),
+           envelope.error == "reaction_conflict" {
+            var converged = envelope.current
+            converged.conflict = true
+            return (converged, features)
+        }
+        switch response.status {
+        case 200..<300:
+            let decoded: MacGatewayCloudDialogueReactionResult = try decode(response.data)
+            return (decoded, features)
+        case 401:
+            throw MacGatewayError.unauthorized
+        case 403:
+            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode
+            throw MacGatewayError.forbidden(message ?? "HTTP \(response.status)")
+        case 409:
+            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode
+            throw MacGatewayError.conflict(message ?? "HTTP \(response.status)")
+        default:
+            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode
+            throw MacGatewayError.server(message ?? "HTTP \(response.status)")
+        }
     }
 }
 
@@ -1209,7 +1816,7 @@ extension MacGatewayStore {
             switch event.kind {
             case .userMessage, .followup, .assistantReply, .taskResult, .stopRequested, .proactiveMessage:
                 true
-            case .stopTooLate, .processEvent, .inputConsumed, .inputCancelled, .unknown:
+            case .messageReaction, .stopTooLate, .processEvent, .inputConsumed, .inputCancelled, .unknown:
                 false
             }
         }
@@ -1748,6 +2355,7 @@ extension MacGatewayStore {
         cloudDialogueFollowups = normalized.followups
         cloudDialogueProgressByWorkItem = normalized.progressByWorkItem
         cloudDialogueSubmissions = normalized.submissions
+        cloudDialogueReactionLedger = normalized.reactionLedger ?? MacGatewayReactionFoldingLedger()
         let restoredDismissed = normalized.dismissedUnifiedMacRunIds ?? []
         dismissedUnifiedMacRunIdOrder = restoredDismissed
         dismissedUnifiedMacRunIds = Set(restoredDismissed)
@@ -2042,7 +2650,8 @@ extension MacGatewayStore {
             progressByWorkItem: cloudDialogueProgressByWorkItem, submissions: cloudDialogueSubmissions,
             conversationId: cloudDialogueConversationId,
             dismissedUnifiedMacRunIds: persistedDismissed.isEmpty ? nil : persistedDismissed,
-            trimmedInputEventIds: cloudDialogueTrimmedInputEventIds.isEmpty ? nil : cloudDialogueTrimmedInputEventIds
+            trimmedInputEventIds: cloudDialogueTrimmedInputEventIds.isEmpty ? nil : cloudDialogueTrimmedInputEventIds,
+            reactionLedger: cloudDialogueReactionLedger.entries.isEmpty ? nil : cloudDialogueReactionLedger
         )
     }
 
@@ -2233,6 +2842,11 @@ extension MacGatewayStore {
         cloudDialogueProgressByWorkItem = [:]
         cloudDialogueSubmissions = []
         cloudDialogueFirstSeenAtByEventId = [:]
+        cloudDialogueFeatureSupport = MacGatewayDialogueFeatureSupport()
+        cloudDialogueReactionLedger = MacGatewayReactionFoldingLedger()
+        cloudDialogueAnimatedReactionKeys.removeAll()
+        cloudDialogueReactionNotice = nil
+        cloudDialoguePendingReplyTo = nil
         selectedCloudDialogueWorkItemId = nil
         busyCloudDialogueRequestIds = []
         dismissedUnifiedMacRunIds = []
@@ -2249,7 +2863,8 @@ extension MacGatewayStore {
         requestId: String = UUID().uuidString.lowercased(),
         conversationId: String? = nil,
         retryOfWorkItemId: String? = nil,
-        isUnifiedDelegation: Bool = false
+        isUnifiedDelegation: Bool = false,
+        replyTo: MacGatewayCloudDialogueReplyTo? = nil
     ) async -> Result<MacGatewayCloudDialogueReceipt, Error> {
         guard let connection, let client else {
             return .failure(MacGatewayError.server(localized("未与云端或 Mac 配对")))
@@ -2258,6 +2873,10 @@ extension MacGatewayStore {
             $0.requestId == requestId && $0.kind == .mainMessage
         }
         let effectiveText = existing?.text ?? text
+        let effectiveReplyTo = existing?.replyTo ?? replyTo
+        if let effectiveReplyTo, effectiveReplyTo.originRef.isLocalLedger {
+            return .failure(MacGatewayError.server(localized("该引用来自未同步的本地消息，请先取消引用后再发送到云端")))
+        }
         let effectiveConversationId = if let existing {
             existing.conversationId
         } else if retryOfWorkItemId != nil {
@@ -2268,7 +2887,8 @@ extension MacGatewayStore {
         let request = MacGatewayCloudDialogueInputRequest(
             requestId: requestId,
             text: effectiveText,
-            conversationId: effectiveConversationId
+            conversationId: effectiveConversationId,
+            replyTo: effectiveReplyTo?.wireRefInput
         )
         if let validationError = request.validationError {
             return .failure(MacGatewayError.server(validationError))
@@ -2289,7 +2909,8 @@ extension MacGatewayStore {
                     isConfirmedNotExecuted: false,
                     conversationId: request.conversationId,
                     retryOfWorkItemId: existing?.retryOfWorkItemId ?? retryOfWorkItemId,
-                    isUnifiedDelegation: existing?.isUnifiedDelegation ?? isUnifiedDelegation
+                    isUnifiedDelegation: existing?.isUnifiedDelegation ?? isUnifiedDelegation,
+                    replyTo: effectiveReplyTo
                 )
             )
             if !isUnifiedDelegation, existing == nil, retryOfWorkItemId == nil, let explicitId = Self.nonEmptyTrimmed(conversationId) {
@@ -2349,7 +2970,8 @@ extension MacGatewayStore {
         text: String,
         requestId: String = UUID().uuidString.lowercased(),
         conversationId: String? = nil,
-        isUnifiedDelegation: Bool = false
+        isUnifiedDelegation: Bool = false,
+        replyTo: MacGatewayCloudDialogueReplyTo? = nil
     ) async -> Result<MacGatewayCloudDialogueReceipt, Error> {
         guard let connection, let client else {
             return .failure(MacGatewayError.server(localized("未与云端或 Mac 配对")))
@@ -2359,6 +2981,10 @@ extension MacGatewayStore {
         }
         let effectiveWorkItemId = existing?.workItemId ?? workItemId
         let effectiveText = existing?.text ?? text
+        let effectiveReplyTo = existing?.replyTo ?? replyTo
+        if let effectiveReplyTo, effectiveReplyTo.originRef.isLocalLedger {
+            return .failure(MacGatewayError.server(localized("该引用来自未同步的本地消息，请先取消引用后再发送到云端")))
+        }
         let effectiveConversationId = if let existing {
             existing.conversationId
         } else {
@@ -2367,7 +2993,8 @@ extension MacGatewayStore {
         let request = MacGatewayCloudDialogueInputRequest(
             requestId: requestId,
             text: effectiveText,
-            conversationId: effectiveConversationId
+            conversationId: effectiveConversationId,
+            replyTo: effectiveReplyTo?.wireRefInput
         )
         if let validationError = request.validationError {
             return .failure(MacGatewayError.server(validationError))
@@ -2387,7 +3014,8 @@ extension MacGatewayStore {
                     updatedAt: Date(),
                     isConfirmedNotExecuted: false,
                     conversationId: request.conversationId,
-                    isUnifiedDelegation: existing?.isUnifiedDelegation ?? isUnifiedDelegation
+                    isUnifiedDelegation: existing?.isUnifiedDelegation ?? isUnifiedDelegation,
+                    replyTo: effectiveReplyTo
                 )
             )
             upsertFollowupRecord(
@@ -2725,8 +3353,11 @@ extension MacGatewayStore {
         guard !Task.isCancelled, self.client === client else { return .failure(CancellationError()) }
         let currentCursor = cloudDialogueCursor
         do {
-            let page = try await client.dialogueEvents(after: currentCursor, limit: limit)
+            let (page, negotiatedFeatures) = try await client.dialogueEventsWithFeatures(after: currentCursor, limit: limit)
             guard !Task.isCancelled, self.client === client else { return .failure(CancellationError()) }
+            if negotiatedFeatures != cloudDialogueFeatureSupport {
+                cloudDialogueFeatureSupport = negotiatedFeatures
+            }
             if cloudDialogueTransportState != .healthy {
                 cloudDialogueTransportState = .healthy
             }
@@ -2856,8 +3487,42 @@ extension MacGatewayStore {
         let expectsFirstReply = isAwaitingCloudMainReply
         var newlyAcceptedEvents: [MacGatewayCloudDialogueEvent] = []
         var didApplySyntheticProgress = false
+        let isLivePollBatch = previousCursor > 0
+        var didMutateReactions = false
         for event in sortedIncoming {
             if event.kind == .unknown {
+                continue
+            }
+            // M3: intercept message_reaction before bubble/timeline insertion, generation, or memory handling.
+            if event.kind == .messageReaction {
+                let defaultConv = cloudDialogueConversationId ?? "00000000-0000-0000-0000-000000000001"
+                if let target = event.resolvedReactionTarget(defaultConversationId: defaultConv) {
+                    let sourceLedger = event.originLedgerId ?? event.ledgerId ?? target.originLedgerId
+                    let actor = event.actor ?? MacGatewayMessageReactionConstants.actorAgent
+                    let updatedAtMs = event.updatedAtMs ?? Int64(now.timeIntervalSince1970 * 1_000)
+                    let applied = cloudDialogueReactionLedger.apply(
+                        reactionEventId: event.id,
+                        target: target,
+                        actor: actor,
+                        emoji: event.emoji,
+                        seq: event.seq,
+                        updatedAtMs: updatedAtMs,
+                        sourceLedgerId: sourceLedger
+                    )
+                    if applied {
+                        didMutateReactions = true
+                        let targetLoaded = eventsById[target.eventId] != nil
+                        if isLivePollBatch, targetLoaded, let emoji = event.emoji, !emoji.isEmpty {
+                            let normActor = actor.lowercased() == MacGatewayMessageReactionConstants.actorUser
+                                ? MacGatewayMessageReactionConstants.actorUser
+                                : MacGatewayMessageReactionConstants.actorAgent
+                            cloudDialogueAnimatedReactionKeys.insert("\(target.canonicalKey)|\(normActor)|\(event.seq)|\(emoji)")
+                            if cloudDialogueAnimatedReactionKeys.count > 120 {
+                                cloudDialogueAnimatedReactionKeys.removeFirst()
+                            }
+                        }
+                    }
+                }
                 continue
             }
             // Deduplicate by stable event.id so duplicate or overlapping pages apply each event at most once,
@@ -2941,7 +3606,7 @@ extension MacGatewayStore {
             cloudDialogueCursor = nextCursor
         }
         let didTrimWindow = trimCloudDialogueMemoryWindowIfNeeded()
-        return eventsChanged || !newlyAcceptedEvents.isEmpty || didApplySyntheticProgress || cursorChanged || didTrimWindow
+        return eventsChanged || !newlyAcceptedEvents.isEmpty || didApplySyntheticProgress || didMutateReactions || cursorChanged || didTrimWindow
     }
 
     private func resolveWorkItemProgress(
@@ -3176,8 +3841,99 @@ extension MacGatewayStore {
         case .proactiveMessage:
             break
 
+        case .messageReaction:
+            break
+
         case .unknown:
             break
+        }
+    }
+
+    // MARK: - M3 Cloud Quote Reply & Bubble Reactions
+
+    func cloudReactions(for event: MacGatewayCloudDialogueEvent) -> [String: MacGatewayMessageReactionState] {
+        let defaultConv = cloudDialogueConversationId ?? "00000000-0000-0000-0000-000000000001"
+        let ref = event.resolvedOriginRef(defaultConversationId: defaultConv)
+        return cloudDialogueReactionLedger.reactions(for: ref)
+    }
+
+    func startCloudReply(to event: MacGatewayCloudDialogueEvent) {
+        guard event.kind == .userMessage || event.kind == .followup || event.kind == .assistantReply || event.kind == .proactiveMessage || event.kind == .taskResult else {
+            return
+        }
+        let defaultConv = cloudDialogueConversationId ?? "00000000-0000-0000-0000-000000000001"
+        let ref = event.resolvedOriginRef(defaultConversationId: defaultConv)
+        let role = (event.role == "user" || event.kind == .userMessage || event.kind == .followup) ? "user" : "assistant"
+        cloudDialoguePendingReplyTo = MacGatewayCloudDialogueReplyTo(
+            conversationId: ref.conversationId,
+            originLedgerId: ref.originLedgerId,
+            eventId: ref.eventId,
+            role: role,
+            preview: MacGatewayCloudDialogueReplyTo.sanitizedPreview(from: cloudDialogueDisplayText(for: event))
+        )
+    }
+
+    func cancelCloudReply() {
+        cloudDialoguePendingReplyTo = nil
+    }
+
+    /// Sends `PUT /v2/dialogue/messages/{eventId}/reaction`, converges on 409 conflict, and for
+    /// proactive cards idempotently maps explicit `👍`/`👎` to positive/negative feedback (withdrawal
+    /// only updates display and surfaces a lightweight explanation).
+    @discardableResult
+    func setCloudMessageReaction(
+        for event: MacGatewayCloudDialogueEvent,
+        emoji: String?,
+        requestId: String = UUID().uuidString.lowercased()
+    ) async -> Result<MacGatewayCloudDialogueReactionResult, Error> {
+        guard let client else {
+            return .failure(MacGatewayError.server(localized("未与云端或 Mac 配对")))
+        }
+        let defaultConv = cloudDialogueConversationId ?? "00000000-0000-0000-0000-000000000001"
+        let target = event.resolvedOriginRef(defaultConversationId: defaultConv)
+        let prevEmoji = cloudDialogueReactionLedger.reactions(for: target)[MacGatewayMessageReactionConstants.actorUser]?.emoji
+        let baseSeq = cloudDialogueReactionLedger.currentSeq(for: target, actor: MacGatewayMessageReactionConstants.actorUser)
+        do {
+            let (result, features) = try await client.putDialogueReaction(
+                target: target,
+                requestId: requestId,
+                baseSeq: baseSeq,
+                emoji: emoji
+            )
+            guard self.client === client else { return .failure(CancellationError()) }
+            if features.negotiated {
+                cloudDialogueFeatureSupport = features
+            }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+            let resolvedTarget = result.resolvedTarget
+            let applied = cloudDialogueReactionLedger.apply(
+                reactionEventId: result.reactionEventId,
+                target: resolvedTarget,
+                actor: result.actor,
+                emoji: result.emoji,
+                seq: result.seq,
+                updatedAtMs: result.updatedAtMs > 0 ? result.updatedAtMs : nowMs,
+                sourceLedgerId: resolvedTarget.originLedgerId,
+                allowEqualSeq: result.conflict || result.replayed || result.unchanged
+            )
+            if applied, !result.conflict, let activeEmoji = result.emoji, !activeEmoji.isEmpty {
+                cloudDialogueAnimatedReactionKeys.insert("\(resolvedTarget.canonicalKey)|user|\(result.seq)|\(activeEmoji)")
+            }
+            if event.kind == .proactiveMessage,
+               let signalId = event.proactive?.signalId,
+               !signalId.isEmpty {
+                if !result.conflict && result.emoji == nil && (prevEmoji == "👍" || prevEmoji == "👎") {
+                    cloudDialogueReactionNotice = localized("已撤回表情显示，不会自动解除已执行的静音设置")
+                } else {
+                    cloudDialogueReactionNotice = nil
+                }
+            }
+            persistCloudDialogueState()
+            return .success(result)
+        } catch {
+            guard self.client === client else { return .failure(CancellationError()) }
+            _ = forgetIfRevoked(error, for: client)
+            return .failure(error)
         }
     }
 

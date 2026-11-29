@@ -99,6 +99,7 @@ data class OpenLoopScoreDto(
     @SerialName("target_url") val targetUrl: String? = null,
     @SerialName("reactivate_loop_id") val reactivateLoopId: String? = null,
     @SerialName("resolved_loop_ids") val resolvedLoopIds: List<String> = emptyList(),
+    val reaction: String? = null,
 )
 
 @Serializable
@@ -150,6 +151,7 @@ class OpenLoopScorer(
     private val memoryModeProvider: suspend (String) -> ConversationMemoryMode?,
     private val zoneIdProvider: () -> ZoneId = { restraintGate.budgetConfig.zoneId },
     private val clockMs: () -> Long = System::currentTimeMillis,
+    private val onOptionalReaction: (suspend (conversationId: String, originLedgerId: String, anchorEventId: String, ownerId: String, userText: String, assistantText: String, emoji: String) -> Unit)? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -255,6 +257,12 @@ class OpenLoopScorer(
         ) ?: return null
 
         val parsed = parseScore(reply.toText()) ?: return null
+        val extractedEmoji = parsed.reaction?.trim()?.takeIf { it.isNotEmpty() }
+        if (extractedEmoji != null) {
+            runCatching {
+                onOptionalReaction?.invoke(cleanConv, originLedgerId, anchorEventId, ownerId, cleanUser, assistantText, extractedEmoji)
+            }
+        }
         for (resolvedId in parsed.resolvedLoopIds) {
             if (candidateLoops.any { it.id == resolvedId }) {
                 store.closeLoop(resolvedId, OpenLoopRecord.STATUS_RESOLVED, nowMs)

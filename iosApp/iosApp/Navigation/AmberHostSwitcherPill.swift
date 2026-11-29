@@ -645,7 +645,7 @@ struct AmberInlineCloudMainDialogueView: View {
                         emptyCloudConversationCard
                     } else {
                         ForEach(store.cloudDialogueVisibleEvents) { event in
-                            cloudEventBubble(event, isAssistantContinuation: continuationIDs.contains(event.id))
+                            cloudEventBubble(event, isAssistantContinuation: continuationIDs.contains(event.id), proxy: proxy)
                                 .chatLiveEntrance(key: "cloud-entry:\(event.id)", isLive: store.cloudDialogueEntranceEventIds.contains(event.id)) {
                                     store.cloudDialogueEntranceEventIds.remove(event.id)
                                 }
@@ -985,12 +985,40 @@ struct AmberInlineCloudMainDialogueView: View {
     }
 
     @ViewBuilder
-    private func cloudEventBubble(_ event: MacGatewayCloudDialogueEvent, isAssistantContinuation: Bool) -> some View {
+    private func cloudEventBubble(_ event: MacGatewayCloudDialogueEvent, isAssistantContinuation: Bool, proxy: ScrollViewProxy) -> some View {
+        let defaultConv = store.cloudDialogueConversationId ?? "00000000-0000-0000-0000-000000000001"
+        let originKey = event.resolvedOriginRef(defaultConversationId: defaultConv).canonicalKey
+        let reactions = store.cloudReactions(for: event)
+        let canReply = store.cloudDialogueFeatureSupport.replyRef
+        let canReact = store.cloudDialogueFeatureSupport.reaction
+        let onTapQuote: (MacGatewayCloudDialogueReplyTo) -> Bool = { replyTo in
+            if store.cloudDialogueVisibleEvents.contains(where: { $0.id == replyTo.eventId }) {
+                focusProactiveEvent(replyTo.eventId, proxy: proxy)
+                return true
+            }
+            return false
+        }
+        let onToggleReaction: (String) -> Void = { emoji in
+            let current = reactions[MacGatewayMessageReactionConstants.actorUser]?.emoji
+            let next: String? = (current == emoji) ? nil : emoji
+            Task { @MainActor in
+                _ = await store.setCloudMessageReaction(for: event, emoji: next)
+            }
+        }
         if event.kind == .proactiveMessage {
             CloudProactiveCardView(
                 event: event,
                 isHighlighted: highlightedProactiveEventId == event.id,
-                store: proactiveStore
+                store: proactiveStore,
+                reactions: reactions,
+                targetCanonicalKey: originKey,
+                animatedReactionKeys: store.cloudDialogueAnimatedReactionKeys,
+                reactionNotice: store.cloudDialogueReactionNotice,
+                canReply: canReply,
+                canReact: canReact,
+                onReply: { store.startCloudReply(to: event) },
+                onToggleReaction: onToggleReaction,
+                onTapQuote: onTapQuote
             )
         } else {
             let followup = store.cloudDialogueFollowup(for: event)
@@ -1003,7 +1031,16 @@ struct AmberInlineCloudMainDialogueView: View {
                 } : nil,
                 isFollowupCancelled: followup?.state == .cancelled,
                 isAssistantContinuation: isAssistantContinuation,
-                userSendEntranceKey: store.cloudUserSendEntranceKey(for: event)
+                userSendEntranceKey: store.cloudUserSendEntranceKey(for: event),
+                isHighlighted: highlightedProactiveEventId == event.id,
+                reactions: reactions,
+                targetCanonicalKey: originKey,
+                animatedReactionKeys: store.cloudDialogueAnimatedReactionKeys,
+                canReply: canReply,
+                canReact: canReact,
+                onReply: { store.startCloudReply(to: event) },
+                onToggleReaction: onToggleReaction,
+                onTapQuote: onTapQuote
             )
         }
     }
@@ -1054,21 +1091,75 @@ struct CloudDialogueMessageRow: View {
     var isAssistantContinuation = false
     var userSendEntranceKey: String? = nil
     var isHighlighted = false
+    var reactions: [String: MacGatewayMessageReactionState] = [:]
+    var targetCanonicalKey: String = ""
+    var animatedReactionKeys: Set<String> = []
+    var canReply: Bool = false
+    var canReact: Bool = false
+    var onReply: (() -> Void)? = nil
+    var onToggleReaction: ((String) -> Void)? = nil
+    var onTapQuote: ((MacGatewayCloudDialogueReplyTo) -> Bool)? = nil
+
+    @ViewBuilder
+    private var cloudMessageContextMenu: some View {
+        if canReply, let onReply {
+            Button {
+                onReply()
+            } label: {
+                Label(macGatewayL("引用回复"), systemImage: "arrowshape.turn.up.left")
+            }
+        }
+        if canReact, let onToggleReaction {
+            let currentEmoji = reactions[MacGatewayMessageReactionConstants.actorUser]?.emoji
+            ForEach(MacGatewayMessageReactionConstants.regularWhitelist, id: \.self) { emoji in
+                Button {
+                    onToggleReaction(emoji)
+                } label: {
+                    Text(verbatim: currentEmoji == emoji ? "\(emoji) 撤回" : emoji)
+                }
+            }
+        }
+    }
 
     var body: some View {
         if event.kind == .proactiveMessage {
-            CloudProactiveCardView(event: event, isHighlighted: isHighlighted)
+            CloudProactiveCardView(
+                event: event,
+                isHighlighted: isHighlighted,
+                reactions: reactions,
+                targetCanonicalKey: targetCanonicalKey,
+                animatedReactionKeys: animatedReactionKeys,
+                canReply: canReply,
+                canReact: canReact,
+                onReply: onReply,
+                onToggleReaction: onToggleReaction,
+                onTapQuote: onTapQuote
+            )
         } else if event.role == "user" || event.kind == .userMessage || event.kind == .followup {
             VStack(alignment: .trailing, spacing: 6) {
                 if let replyTo = event.replyTo {
-                    CloudReplyToReferenceCard(replyTo: replyTo)
+                    CloudReplyToReferenceCard(replyTo: replyTo) {
+                        onTapQuote?(replyTo) ?? false
+                    }
                 }
                 AmberCloudFollowupBubbleRow(
                     text: text,
                     statusText: followupStatus,
                     isCancelled: isFollowupCancelled
                 )
+                .contextMenu { cloudMessageContextMenu }
+                if !reactions.isEmpty {
+                    CloudMessageReactionPillsView(
+                        targetCanonicalKey: targetCanonicalKey.isEmpty ? event.id : targetCanonicalKey,
+                        reactions: reactions,
+                        animatedKeys: animatedReactionKeys,
+                        canToggleUserReaction: canReact,
+                        onToggleUserReaction: onToggleReaction
+                    )
+                }
             }
+            .padding(isHighlighted ? 4 : 0)
+            .background(isHighlighted ? AmberTheme.accent.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .chatUserSendEntrance(key: userSendEntranceKey)
         } else {
             ChatAssistantStack {
@@ -1076,9 +1167,21 @@ struct CloudDialogueMessageRow: View {
                     HStack(alignment: .firstTextBaseline, spacing: 6) { ChatAgentName() }
                 }
                 if let replyTo = event.replyTo {
-                    CloudReplyToReferenceCard(replyTo: replyTo)
+                    CloudReplyToReferenceCard(replyTo: replyTo) {
+                        onTapQuote?(replyTo) ?? false
+                    }
                 }
                 CloudReplyCompletionText(event: event, text: text, feedback: feedback)
+                    .contextMenu { cloudMessageContextMenu }
+                if !reactions.isEmpty {
+                    CloudMessageReactionPillsView(
+                        targetCanonicalKey: targetCanonicalKey.isEmpty ? event.id : targetCanonicalKey,
+                        reactions: reactions,
+                        animatedKeys: animatedReactionKeys,
+                        canToggleUserReaction: canReact,
+                        onToggleUserReaction: onToggleReaction
+                    )
+                }
                 if !event.displaySourceAnnotations.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {

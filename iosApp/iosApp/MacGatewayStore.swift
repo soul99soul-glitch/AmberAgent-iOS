@@ -289,6 +289,11 @@ final class MacGatewayStore {
     @ObservationIgnored var dismissedUnifiedMacRunIdOrder: [String] = []
     var cloudDialogueLastError: String?
     var cloudDialogueTransportState: MacGatewayCloudDialogueTransportState = .unknown
+    var cloudDialogueFeatureSupport = MacGatewayDialogueFeatureSupport()
+    var cloudDialogueReactionLedger = MacGatewayReactionFoldingLedger()
+    var cloudDialogueAnimatedReactionKeys: Set<String> = []
+    var cloudDialogueReactionNotice: String? = nil
+    var cloudDialoguePendingReplyTo: MacGatewayCloudDialogueReplyTo? = nil
     /// Cloud configuration (/v2 config API): non-secret remote view plus fetch/
     /// import state. Owned here so behavior extensions in CloudConfigStore.swift
     /// stay tracked by @Observable.

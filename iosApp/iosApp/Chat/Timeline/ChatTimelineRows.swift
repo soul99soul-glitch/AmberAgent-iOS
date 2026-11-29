@@ -43,6 +43,10 @@ struct ChatSwiftUIMessageBubble: View, @MainActor Equatable {
             onOpenMiniApp: { appId in onAction(.openMiniApp(appId: appId)) },
             onOpenMiniApps: { onAction(.openMiniApps) },
             onOpenSubagentConversation: { onAction(.openSubagentConversation(id: $0)) },
+            onQuoteReply: { onAction(.quoteReply($0)) },
+            onToggleLocalReaction: { emoji in
+                onAction(.toggleLocalReaction(messageId: row.messageId, emoji: emoji))
+            },
             isGenerating: row.isLast && isGenerationActive,
             isChatGenerationActive: isGenerationActive,
             isLastMessage: row.isLast,
@@ -287,6 +291,10 @@ private struct ChatMessageHostedBubble: View {
             onOpenMiniApp: { appId in onAction(.openMiniApp(appId: appId)) },
             onOpenMiniApps: { onAction(.openMiniApps) },
             onOpenSubagentConversation: { onAction(.openSubagentConversation(id: $0)) },
+            onQuoteReply: { onAction(.quoteReply($0)) },
+            onToggleLocalReaction: { emoji in
+                onAction(.toggleLocalReaction(messageId: model.row.messageId, emoji: emoji))
+            },
             isGenerating: (model.isTaskLive || (model.row.isLast && !model.usesIndependentTasks)) && isGenerationActive,
             isChatGenerationActive: isGenerationActive,
             isLastMessage: model.row.isLast || model.isTaskLive,

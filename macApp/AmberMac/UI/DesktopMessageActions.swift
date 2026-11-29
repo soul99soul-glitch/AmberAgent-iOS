@@ -6,6 +6,8 @@ struct DesktopMessageActionItems: View {
     let mutationsDisabled: Bool
     let isPinned: Bool
     let onTogglePin: () -> Void
+    let onReply: (() -> Void)?
+    let onToggleReaction: ((String) -> Void)?
     let onExport: () -> Void
     let onShare: () -> Void
     let onEdit: () -> Void
@@ -13,8 +15,53 @@ struct DesktopMessageActionItems: View {
     let onDelete: () -> Void
     let onSpeechError: (String) -> Void
 
+    init(
+        message: DesktopMessage,
+        speech: DesktopSpeechPlayer,
+        mutationsDisabled: Bool,
+        isPinned: Bool,
+        onTogglePin: @escaping () -> Void,
+        onReply: (() -> Void)? = nil,
+        onToggleReaction: ((String) -> Void)? = nil,
+        onExport: @escaping () -> Void,
+        onShare: @escaping () -> Void,
+        onEdit: @escaping () -> Void,
+        onRegenerate: @escaping () -> Void,
+        onDelete: @escaping () -> Void,
+        onSpeechError: @escaping (String) -> Void
+    ) {
+        self.message = message
+        self.speech = speech
+        self.mutationsDisabled = mutationsDisabled
+        self.isPinned = isPinned
+        self.onTogglePin = onTogglePin
+        self.onReply = onReply
+        self.onToggleReaction = onToggleReaction
+        self.onExport = onExport
+        self.onShare = onShare
+        self.onEdit = onEdit
+        self.onRegenerate = onRegenerate
+        self.onDelete = onDelete
+        self.onSpeechError = onSpeechError
+    }
+
     var body: some View {
         Group {
+            if let onReply, message.role == .user || message.role == .assistant {
+                Button("引用回复", systemImage: "arrowshape.turn.up.left", action: onReply)
+            }
+            if let onToggleReaction, message.role == .user || message.role == .assistant {
+                let currentEmoji = message.reactions[DesktopMessageReactionConstants.actorUser]?.emoji
+                Menu("表情回应", systemImage: "face.smiling") {
+                    ForEach(DesktopMessageReactionConstants.regularWhitelist, id: \.self) { emoji in
+                        Button {
+                            onToggleReaction(emoji)
+                        } label: {
+                            Text(currentEmoji == emoji ? "\(emoji) 撤回" : emoji)
+                        }
+                    }
+                }
+            }
             if message.role == .user || message.role == .assistant, !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 if speech.isSpeaking && speech.currentMessageID == message.id {
                     Button("停止朗读", systemImage: "speaker.slash") { speech.stop() }

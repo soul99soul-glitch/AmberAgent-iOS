@@ -44,6 +44,7 @@ class CommitmentExtractor(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val persistenceFile: File? = null,
     queueCapacity: Int = DEFAULT_QUEUE_CAPACITY,
+    private val onOptionalReaction: (suspend (conversationId: String, anchorEventId: String, userText: String, assistantText: String, emoji: String) -> Unit)? = null,
 ) : Closeable {
 
     private sealed interface QueueCommand {
@@ -51,6 +52,7 @@ class CommitmentExtractor(
             val conversationId: String,
             val userText: String,
             val assistantText: String,
+            val anchorEventId: String? = null,
         ) : QueueCommand
 
         data class Barrier(val deferred: CompletableDeferred<Unit>) : QueueCommand
@@ -74,6 +76,7 @@ class CommitmentExtractor(
     @Serializable
     internal data class ExtractionResponseDto(
         val commitments: List<CommitmentItemDto> = emptyList(),
+        val reaction: String? = null,
     )
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -112,6 +115,7 @@ class CommitmentExtractor(
         conversationId: String,
         userText: String,
         assistantText: String,
+        anchorEventId: String? = null,
     ): Boolean {
         val cleanConv = conversationId.trim()
         val cleanUser = userText.trim()
@@ -124,6 +128,7 @@ class CommitmentExtractor(
                 conversationId = cleanConv,
                 userText = CredentialRedactor.redact(cleanUser).take(MAX_INPUT_USER_CHARS),
                 assistantText = CredentialRedactor.redact(assistantText.trim()).take(MAX_INPUT_ASSISTANT_CHARS),
+                anchorEventId = anchorEventId,
             )
         ).isSuccess
     }
@@ -204,6 +209,14 @@ class CommitmentExtractor(
         // 再次确认隐私开关未在模型返回期间被关闭
         if (!restraintGate.statusSnapshot(commitNowMs).commitmentExtractionEnabled) return
         if (runCatching { memoryModeProvider(turn.conversationId) }.getOrNull() != ConversationMemoryMode.ENABLED) return
+
+        val extractedEmoji = parsed.reaction?.trim()?.takeIf { it.isNotEmpty() }
+        val anchorId = turn.anchorEventId?.trim()?.takeIf { it.isNotEmpty() }
+        if (extractedEmoji != null && anchorId != null) {
+            runCatching {
+                onOptionalReaction?.invoke(turn.conversationId, anchorId, turn.userText, turn.assistantText, extractedEmoji)
+            }
+        }
 
         val seenInBatch = mutableSetOf<String>()
         for (item in parsed.commitments.take(MAX_COMMITMENTS_PER_TURN)) {

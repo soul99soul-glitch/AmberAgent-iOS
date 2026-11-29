@@ -280,12 +280,423 @@ enum DesktopMessageDisplayBlock: Equatable, Sendable {
     case tool(DesktopToolCall)
 }
 
+struct DesktopMessageOriginRef: Codable, Equatable, Hashable, Sendable {
+    var conversationId: String
+    var originLedgerId: String
+    var eventId: String
+
+    var isValid: Bool {
+        !conversationId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !originLedgerId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !eventId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var isLocalLedger: Bool {
+        originLedgerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("local:")
+    }
+
+    var canonicalKey: String {
+        "\(conversationId.trimmingCharacters(in: .whitespacesAndNewlines))|\(originLedgerId.trimmingCharacters(in: .whitespacesAndNewlines))|\(eventId.trimmingCharacters(in: .whitespacesAndNewlines))"
+    }
+}
+
 struct DesktopReplyTo: Codable, Equatable, Sendable {
     var conversationId: String
     var originLedgerId: String
     var eventId: String
     var role: String
     var preview: String
+    var unavailable: Bool = false
+
+    init(
+        conversationId: String,
+        originLedgerId: String,
+        eventId: String,
+        role: String,
+        preview: String,
+        unavailable: Bool = false
+    ) {
+        self.conversationId = conversationId
+        self.originLedgerId = originLedgerId
+        self.eventId = eventId
+        self.role = role
+        self.preview = unavailable ? "" : preview
+        self.unavailable = unavailable
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationId, originLedgerId, eventId, role, preview, unavailable
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId) ?? ""
+        originLedgerId = try c.decodeIfPresent(String.self, forKey: .originLedgerId) ?? ""
+        eventId = try c.decodeIfPresent(String.self, forKey: .eventId) ?? ""
+        role = try c.decodeIfPresent(String.self, forKey: .role) ?? "user"
+        unavailable = try c.decodeIfPresent(Bool.self, forKey: .unavailable) ?? false
+        preview = unavailable ? "" : (try c.decodeIfPresent(String.self, forKey: .preview) ?? "")
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(conversationId, forKey: .conversationId)
+        try c.encode(originLedgerId, forKey: .originLedgerId)
+        try c.encode(eventId, forKey: .eventId)
+        try c.encode(role, forKey: .role)
+        try c.encode(unavailable ? "" : preview, forKey: .preview)
+        if unavailable {
+            try c.encode(true, forKey: .unavailable)
+        }
+    }
+
+    var originRef: DesktopMessageOriginRef {
+        DesktopMessageOriginRef(conversationId: conversationId, originLedgerId: originLedgerId, eventId: eventId)
+    }
+
+    static func sanitizedPreview(from raw: String, maxCharacters: Int = 80) -> String {
+        let collapsed = raw
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return "" }
+        if collapsed.count <= maxCharacters { return collapsed }
+        return String(collapsed.prefix(maxCharacters)).trimmingCharacters(in: .whitespaces) + "…"
+    }
+}
+
+enum DesktopMessageReactionConstants {
+    static let actorUser = "user"
+    static let actorAgent = "agent"
+    static let regularWhitelist: [String] = ["👍", "🫶", "🎉", "❤️"]
+    static let proactiveWhitelist: [String] = ["👍", "👎", "🫶", "🎉", "❤️"]
+    static let dialogueFeaturesHeader = "X-Amber-Dialogue-Features"
+    static let featureReplyRefV1 = "reply-ref-v1"
+    static let featureReactionV1 = "reaction-v1"
+    static let defaultFeaturesHeaderValue = "reply-ref-v1,reaction-v1"
+}
+
+struct DesktopDialogueFeatureSupport: Codable, Equatable, Sendable {
+    var negotiated: Bool = false
+    var replyRef: Bool = false
+    var reaction: Bool = false
+    var raw: [String] = []
+
+    static func parse(_ headerValue: String?) -> DesktopDialogueFeatureSupport {
+        guard let trimmed = headerValue?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return DesktopDialogueFeatureSupport()
+        }
+        var seen = Set<String>()
+        var tokens: [String] = []
+        for part in trimmed.split(separator: ",") {
+            let tok = part.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !tok.isEmpty, seen.insert(tok).inserted {
+                tokens.append(tok)
+            }
+        }
+        return DesktopDialogueFeatureSupport(
+            negotiated: true,
+            replyRef: seen.contains(DesktopMessageReactionConstants.featureReplyRefV1),
+            reaction: seen.contains(DesktopMessageReactionConstants.featureReactionV1),
+            raw: tokens
+        )
+    }
+}
+
+struct DesktopMessageReactionState: Codable, Equatable, Sendable {
+    var emoji: String
+    var seq: Int64 = 0
+    var updatedAtMs: Int64 = 0
+    var sourceLedgerId: String = ""
+}
+
+struct DesktopMessageReactionRequest: Codable, Equatable, Sendable {
+    var conversationId: String
+    var originLedgerId: String
+    var requestId: String
+    var baseSeq: Int64
+    var emoji: String?
+
+    func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(conversationId, forKey: .conversationId)
+        try c.encode(originLedgerId, forKey: .originLedgerId)
+        try c.encode(requestId, forKey: .requestId)
+        try c.encode(baseSeq, forKey: .baseSeq)
+        if let emoji {
+            try c.encode(emoji, forKey: .emoji)
+        } else {
+            try c.encodeNil(forKey: .emoji)
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationId, originLedgerId, requestId, baseSeq, emoji
+    }
+}
+
+struct DesktopMessageReactionResult: Codable, Equatable, Sendable {
+    var target: DesktopMessageOriginRef? = nil
+    var conversationId: String = ""
+    var originLedgerId: String = ""
+    var eventId: String = ""
+    var actor: String = DesktopMessageReactionConstants.actorUser
+    var emoji: String? = nil
+    var seq: Int64 = 0
+    var updatedAtMs: Int64 = 0
+    var replayed: Bool = false
+    var unchanged: Bool = false
+    var conflict: Bool = false
+    var reactionEventId: String? = nil
+
+    var resolvedTarget: DesktopMessageOriginRef {
+        if let target, target.isValid { return target }
+        return DesktopMessageOriginRef(conversationId: conversationId, originLedgerId: originLedgerId, eventId: eventId)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case target, conversationId, originLedgerId, eventId, actor, emoji, seq, updatedAtMs, replayed, unchanged, conflict, reactionEventId
+    }
+
+    init(
+        target: DesktopMessageOriginRef? = nil,
+        conversationId: String = "",
+        originLedgerId: String = "",
+        eventId: String = "",
+        actor: String = DesktopMessageReactionConstants.actorUser,
+        emoji: String? = nil,
+        seq: Int64 = 0,
+        updatedAtMs: Int64 = 0,
+        replayed: Bool = false,
+        unchanged: Bool = false,
+        conflict: Bool = false,
+        reactionEventId: String? = nil
+    ) {
+        self.target = target
+        self.conversationId = conversationId
+        self.originLedgerId = originLedgerId
+        self.eventId = eventId
+        self.actor = actor
+        self.emoji = emoji
+        self.seq = seq
+        self.updatedAtMs = updatedAtMs
+        self.replayed = replayed
+        self.unchanged = unchanged
+        self.conflict = conflict
+        self.reactionEventId = reactionEventId
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        target = try c.decodeIfPresent(DesktopMessageOriginRef.self, forKey: .target)
+        conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId) ?? target?.conversationId ?? ""
+        originLedgerId = try c.decodeIfPresent(String.self, forKey: .originLedgerId) ?? target?.originLedgerId ?? ""
+        eventId = try c.decodeIfPresent(String.self, forKey: .eventId) ?? target?.eventId ?? ""
+        actor = try c.decodeIfPresent(String.self, forKey: .actor) ?? DesktopMessageReactionConstants.actorUser
+        emoji = try c.decodeIfPresent(String.self, forKey: .emoji)
+        seq = try c.decodeIfPresent(Int64.self, forKey: .seq) ?? 0
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+        replayed = try c.decodeIfPresent(Bool.self, forKey: .replayed) ?? false
+        unchanged = try c.decodeIfPresent(Bool.self, forKey: .unchanged) ?? false
+        conflict = try c.decodeIfPresent(Bool.self, forKey: .conflict) ?? false
+        reactionEventId = try c.decodeIfPresent(String.self, forKey: .reactionEventId)
+    }
+}
+
+struct DesktopMessageReactionConflictEnvelope: Codable, Equatable, Sendable {
+    var error: String
+    var current: DesktopMessageReactionResult
+}
+
+struct DesktopFoldedReactionEntry: Codable, Equatable, Sendable {
+    var target: DesktopMessageOriginRef
+    var actor: String
+    var emoji: String?
+    var seq: Int64
+    var updatedAtMs: Int64
+    var sourceLedgerId: String
+}
+
+/// Dual-ledger isolated reaction folding store (§5.2):
+/// - Keys by `(conversationId, originLedgerId, eventId)` + `actor`, preventing same-eventId collision across ledgers.
+/// - Overwrites only when `seq` increases within the same `sourceLedgerId` (never compares seq across independent ledgers).
+/// - Holds folded reactions for targets not yet loaded in the viewport so they attach automatically when the message arrives.
+/// - Tracks newly arrived visible events separately from history replay so only fresh visible reactions animate.
+struct DesktopReactionFoldingLedger: Codable, Equatable, Sendable {
+    var entries: [String: DesktopFoldedReactionEntry] = [:]
+    var cursor: Int64 = 0
+    var seenReactionEventIDs: [String] = []
+
+    private enum CodingKeys: String, CodingKey {
+        case entries, cursor, seenReactionEventIDs
+    }
+
+    static func key(target: DesktopMessageOriginRef, actor: String) -> String {
+        "\(target.canonicalKey)|\(actor.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
+
+    @discardableResult
+    mutating func apply(
+        reactionEventId: String?,
+        target: DesktopMessageOriginRef,
+        actor rawActor: String,
+        emoji rawEmoji: String?,
+        seq: Int64,
+        updatedAtMs: Int64,
+        sourceLedgerId: String,
+        allowEqualSeq: Bool = false
+    ) -> Bool {
+        guard target.isValid else { return false }
+        if let reactionEventId, !reactionEventId.isEmpty, seenReactionEventIDs.contains(reactionEventId) {
+            return false
+        }
+        let actor = rawActor.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == DesktopMessageReactionConstants.actorUser
+            ? DesktopMessageReactionConstants.actorUser
+            : DesktopMessageReactionConstants.actorAgent
+        let emoji = rawEmoji?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let storageKey = Self.key(target: target, actor: actor)
+        if let existing = entries[storageKey] {
+            if existing.sourceLedgerId == sourceLedgerId {
+                if allowEqualSeq {
+                    if seq < existing.seq { return false }
+                } else {
+                    if seq <= existing.seq { return false }
+                }
+            } else if updatedAtMs < existing.updatedAtMs {
+                return false
+            }
+        }
+        entries[storageKey] = DesktopFoldedReactionEntry(
+            target: target,
+            actor: actor,
+            emoji: emoji,
+            seq: seq,
+            updatedAtMs: updatedAtMs,
+            sourceLedgerId: sourceLedgerId
+        )
+        if let reactionEventId, !reactionEventId.isEmpty {
+            seenReactionEventIDs.append(reactionEventId)
+            if seenReactionEventIDs.count > 500 {
+                seenReactionEventIDs.removeFirst(seenReactionEventIDs.count - 500)
+            }
+        }
+        return true
+    }
+
+    func reactions(for target: DesktopMessageOriginRef) -> [String: DesktopMessageReactionState] {
+        guard target.isValid else { return [:] }
+        var out: [String: DesktopMessageReactionState] = [:]
+        for actor in [DesktopMessageReactionConstants.actorUser, DesktopMessageReactionConstants.actorAgent] {
+            if let entry = entries[Self.key(target: target, actor: actor)],
+               let emoji = entry.emoji?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !emoji.isEmpty {
+                out[actor] = DesktopMessageReactionState(
+                    emoji: emoji,
+                    seq: entry.seq,
+                    updatedAtMs: entry.updatedAtMs,
+                    sourceLedgerId: entry.sourceLedgerId
+                )
+            }
+        }
+        return out
+    }
+
+    func currentSeq(for target: DesktopMessageOriginRef, actor: String = DesktopMessageReactionConstants.actorUser) -> Int64 {
+        entries[Self.key(target: target, actor: actor)]?.seq ?? 0
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+struct DesktopMessageInteractionMetadata: Codable, Equatable, Sendable {
+    var originRef: DesktopMessageOriginRef? = nil
+    var replyTo: DesktopReplyTo? = nil
+    var reactions: [String: DesktopMessageReactionState] = [:]
+
+    var isEmpty: Bool { originRef == nil && replyTo == nil && reactions.isEmpty }
+}
+
+/// Atomic sidecar persisting `originRef`, `replyTo`, and `reactions` per `(conversationID, messageID)`
+/// alongside KMP conversation storage without altering KMP `Shared.framework` ABI.
+final class DesktopMessageInteractionSidecarStore: @unchecked Sendable {
+    private let fileURL: URL
+    private let lock = NSLock()
+    private var cache: [String: [String: DesktopMessageInteractionMetadata]]?
+
+    init(directory: URL) {
+        self.fileURL = directory.appendingPathComponent("message-interactions-v1.json")
+    }
+
+    func record(conversation: DesktopConversation) {
+        lock.lock()
+        defer { lock.unlock() }
+        var root = loadLocked()
+        let convKey = conversation.id.uuidString.lowercased()
+        var byMessage: [String: DesktopMessageInteractionMetadata] = [:]
+        for message in conversation.messages {
+            let meta = DesktopMessageInteractionMetadata(
+                originRef: message.originRef,
+                replyTo: message.replyTo,
+                reactions: message.reactions
+            )
+            if !meta.isEmpty {
+                byMessage[message.id.uuidString.lowercased()] = meta
+            }
+        }
+        if byMessage.isEmpty {
+            root.removeValue(forKey: convKey)
+        } else {
+            root[convKey] = byMessage
+        }
+        persistLocked(root)
+    }
+
+    func hydrate(_ conversation: DesktopConversation) -> DesktopConversation {
+        lock.lock()
+        defer { lock.unlock() }
+        let root = loadLocked()
+        let convKey = conversation.id.uuidString.lowercased()
+        guard let byMessage = root[convKey], !byMessage.isEmpty else { return conversation }
+        var copy = conversation
+        for idx in copy.messages.indices {
+            let msgKey = copy.messages[idx].id.uuidString.lowercased()
+            guard let meta = byMessage[msgKey] else { continue }
+            if copy.messages[idx].originRef == nil { copy.messages[idx].originRef = meta.originRef }
+            if copy.messages[idx].replyTo == nil { copy.messages[idx].replyTo = meta.replyTo }
+            if copy.messages[idx].reactions.isEmpty { copy.messages[idx].reactions = meta.reactions }
+        }
+        return copy
+    }
+
+    func removeConversation(_ id: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        var root = loadLocked()
+        let convKey = id.uuidString.lowercased()
+        if root.removeValue(forKey: convKey) != nil {
+            persistLocked(root)
+        }
+    }
+
+    private func loadLocked() -> [String: [String: DesktopMessageInteractionMetadata]] {
+        if let cache { return cache }
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode([String: [String: DesktopMessageInteractionMetadata]].self, from: data) else {
+            cache = [:]
+            return [:]
+        }
+        cache = decoded
+        return decoded
+    }
+
+    private func persistLocked(_ root: [String: [String: DesktopMessageInteractionMetadata]]) {
+        cache = root
+        let dir = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard let data = try? JSONEncoder().encode(root) else { return }
+        try? data.write(to: fileURL, options: .atomic)
+    }
 }
 
 struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
@@ -305,7 +716,9 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     var audios: [DesktopAudioMedia] = []
     var tools: [DesktopToolCall] = []
     var parts: [DesktopMessageContentPart] = []
+    var originRef: DesktopMessageOriginRef? = nil
     var replyTo: DesktopReplyTo? = nil
+    var reactions: [String: DesktopMessageReactionState] = [:]
 
     var variantIndex: Int { variantIDs.firstIndex(of: id) ?? 0 }
     var variantCount: Int { max(1, variantIDs.count) }
@@ -317,7 +730,10 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
          variantIDs: [UUID] = [], editableTextPartIndex: Int? = nil, editableText: String? = nil,
          estimatedTokens: Int? = nil, images: [DesktopMessageImage] = [], videos: [DesktopVideoMedia] = [],
          audios: [DesktopAudioMedia] = [], tools: [DesktopToolCall] = [],
-         parts: [DesktopMessageContentPart] = [], replyTo: DesktopReplyTo? = nil) {
+         parts: [DesktopMessageContentPart] = [],
+         originRef: DesktopMessageOriginRef? = nil,
+         replyTo: DesktopReplyTo? = nil,
+         reactions: [String: DesktopMessageReactionState] = [:]) {
         self.id = id
         self.role = role
         self.text = text
@@ -334,13 +750,15 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         self.audios = audios
         self.tools = tools
         self.parts = parts
+        self.originRef = originRef
         self.replyTo = replyTo
+        self.reactions = reactions
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, reasoning, state, canonicalJSON, unsupportedPartCount
         case variantIDs, editableTextPartIndex, editableText, estimatedTokens
-        case images, videos, audios, tools, parts, replyTo
+        case images, videos, audios, tools, parts, originRef, replyTo, reactions
     }
 
     init(from decoder: any Decoder) throws {
@@ -361,7 +779,9 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         audios = try container.decodeIfPresent([DesktopAudioMedia].self, forKey: .audios) ?? []
         tools = try container.decodeIfPresent([DesktopToolCall].self, forKey: .tools) ?? []
         parts = try container.decodeIfPresent([DesktopMessageContentPart].self, forKey: .parts) ?? []
+        originRef = try container.decodeIfPresent(DesktopMessageOriginRef.self, forKey: .originRef)
         replyTo = try container.decodeIfPresent(DesktopReplyTo.self, forKey: .replyTo)
+        reactions = try container.decodeIfPresent([String: DesktopMessageReactionState].self, forKey: .reactions) ?? [:]
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -382,7 +802,9 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         if !audios.isEmpty { try container.encode(audios, forKey: .audios) }
         try container.encode(tools, forKey: .tools)
         if !parts.isEmpty { try container.encode(parts, forKey: .parts) }
+        try container.encodeIfPresent(originRef, forKey: .originRef)
         try container.encodeIfPresent(replyTo, forKey: .replyTo)
+        if !reactions.isEmpty { try container.encode(reactions, forKey: .reactions) }
     }
 
     /// Ordered content parts preserving the exact sequence of text, images, media, and tools across
