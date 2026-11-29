@@ -358,6 +358,7 @@ class DialogueContractV1Test {
         val legacyEventJson = """{"id":"e1","kind":"input_consumed","role":"system","text":"ok","topicId":"t1","workItemId":"w1","seq":5,"unknownExtra":123}"""
         val event = json.decodeFromString<DialogueEvent>(legacyEventJson)
         assertNull(event.causedByInputId)
+        assertNull(event.createdAtMs)
         assertFalse(event.outcomeUnknown)
         assertEquals(DIALOGUE_CONTRACT_SCHEMA_VERSION, event.schemaVersion)
 
@@ -370,5 +371,66 @@ class DialogueContractV1Test {
         val legacyPageJson = """{"items":[],"nextCursor":0,"extraFuture":[]}"""
         val page = json.decodeFromString<DialoguePage>(legacyPageJson)
         assertEquals(DIALOGUE_CONTRACT_SCHEMA_VERSION, page.schemaVersion)
+    }
+
+    @Test
+    fun append_stamps_createdAtMs_and_preserves_explicit_or_idempotent_import() {
+        val dir = Files.createTempDirectory("dialogue-created-at-ms").toFile()
+        val store = CloudOrchestrationStore(dir)
+        try {
+            val dialogue = store.dialogue
+            val before = System.currentTimeMillis()
+            assertTrue(
+                dialogue.append(
+                    DialogueEvent(
+                        id = "evt-auto-ts",
+                        kind = DialogueEventKinds.USER_MESSAGE,
+                        role = "user",
+                        text = "hello",
+                        topicId = "topic-ts",
+                        conversationId = "conv-ts",
+                    )
+                )
+            )
+            val after = System.currentTimeMillis()
+            val explicitTs = 1_760_000_123_456L
+            assertTrue(
+                dialogue.append(
+                    DialogueEvent(
+                        id = "evt-explicit-ts",
+                        kind = DialogueEventKinds.ASSISTANT_REPLY,
+                        role = "assistant",
+                        text = "world",
+                        topicId = "topic-ts",
+                        conversationId = "conv-ts",
+                        createdAtMs = explicitTs,
+                    )
+                )
+            )
+            val page = dialogue.page(after = 0, limit = 10, conversationId = "conv-ts")
+            assertEquals(2, page.items.size)
+            val autoStamped = page.items[0].createdAtMs
+            assertNotNull(autoStamped)
+            assertTrue(autoStamped in before..after, "Expected $autoStamped in $before..$after")
+            assertEquals(explicitTs, page.items[1].createdAtMs)
+
+            // Idempotent re-import without createdAtMs must not conflict with server-stamped row.
+            val importEvent = DialogueEvent(
+                id = "evt-ledger-ts",
+                kind = DialogueEventKinds.USER_MESSAGE,
+                role = "user",
+                text = "offline",
+                topicId = "topic-ledger",
+                conversationId = "conv-ts",
+            )
+            val firstImport = dialogue.importLedgerEvents("local:conv-ts", listOf(importEvent))
+            assertEquals(1, firstImport.importedCount)
+            val secondImport = dialogue.importLedgerEvents("local:conv-ts", listOf(importEvent))
+            assertEquals(0, secondImport.importedCount)
+            assertEquals(1, secondImport.duplicateCount)
+        } finally {
+            store.close()
+            dir.deleteRecursively()
+        }
     }
 }

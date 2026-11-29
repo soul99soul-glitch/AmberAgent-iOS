@@ -188,6 +188,7 @@ object DialogueEventKinds {
     val targetEventId: String? = null,
     val actor: String? = null,
     val emoji: String? = null,
+    val createdAtMs: Long? = null,
     val updatedAtMs: Long? = null,
     val audienceOwnerId: String? = null,
     val privateAudienceOnly: Boolean = false,
@@ -784,10 +785,12 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
 
     internal fun appendEventInActiveTransactionLocked(event: DialogueEvent): Boolean = appendEventRawLocked(event)
 
-    private fun appendEventRawLocked(event: DialogueEvent): Boolean =
-        db.prepare("INSERT OR IGNORE INTO dialogue_events(id,payload) VALUES(?,?) RETURNING id").use {
-            it.bindText(1, event.id); it.bindText(2, json.encodeToString(event)); it.step()
+    private fun appendEventRawLocked(event: DialogueEvent): Boolean {
+        val stamped = if (event.createdAtMs != null) event else event.copy(createdAtMs = System.currentTimeMillis())
+        return db.prepare("INSERT OR IGNORE INTO dialogue_events(id,payload) VALUES(?,?) RETURNING id").use {
+            it.bindText(1, stamped.id); it.bindText(2, json.encodeToString(stamped)); it.step()
         }
+    }
 
     fun append(event: DialogueEvent): Boolean = transaction {
         if (!appendEventRawLocked(event)) return@transaction false
@@ -827,7 +830,12 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             }
             if (existingPayload != null) {
                 val existing = json.decodeFromString<DialogueEvent>(existingPayload)
-                val canonicalExisting = existing.copy(seq = 0L, ledgerId = existing.ledgerId ?: normalized.ledgerId, mailConsentReceipt = null)
+                val canonicalExisting = existing.copy(
+                    seq = 0L,
+                    ledgerId = existing.ledgerId ?: normalized.ledgerId,
+                    mailConsentReceipt = null,
+                    createdAtMs = if (normalized.createdAtMs == null) null else existing.createdAtMs,
+                )
                 val canonicalIncoming = normalized.copy(seq = 0L, ledgerId = normalized.ledgerId ?: existing.ledgerId)
                 if (canonicalExisting != canonicalIncoming) {
                     throw DialogueConflict("ledger_event_conflict")
