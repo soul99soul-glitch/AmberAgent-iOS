@@ -60,6 +60,7 @@ struct DesktopAgentSoulEditorView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var nameDraft = ""
+    @State private var userAddressingDraft = ""
     @State private var taglineDraft = ""
     @State private var markdownDraft = ""
     @State private var historyExpanded = false
@@ -79,12 +80,14 @@ struct DesktopAgentSoulEditorView: View {
     private var isDirty: Bool {
         let normalizedName = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveName = normalizedName.isEmpty ? DesktopAgentSoulStore.defaultDisplayName : normalizedName
+        let normalizedAddressing = userAddressingDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedTagline = taglineDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedMarkdown = markdownDraft
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return effectiveName != soulStore.displayName
+            || normalizedAddressing != soulStore.userAddressing
             || normalizedTagline != soulStore.tagline
             || normalizedMarkdown != soulStore.soulMarkdown
     }
@@ -93,6 +96,9 @@ struct DesktopAgentSoulEditorView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 statusHeaderCard
+                if let backup = soulStore.conflictBackup {
+                    conflictBackupBanner(backup)
+                }
                 identityFieldsCard
                 markdownEditorCard
                 if !soulStore.history.isEmpty {
@@ -109,6 +115,7 @@ struct DesktopAgentSoulEditorView: View {
             hasUnsavedChanges = isDirty
         }
         .onChange(of: nameDraft) { _, _ in hasUnsavedChanges = isDirty }
+        .onChange(of: userAddressingDraft) { _, _ in hasUnsavedChanges = isDirty }
         .onChange(of: taglineDraft) { _, _ in hasUnsavedChanges = isDirty }
         .onChange(of: markdownDraft) { _, _ in hasUnsavedChanges = isDirty }
         .alert("操作未完成", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
@@ -188,6 +195,36 @@ struct DesktopAgentSoulEditorView: View {
         .help(errorText ?? "已配对云端主机，修改会自动与 /v2/soul 双向同步")
     }
 
+    private func conflictBackupBanner(_ backup: DesktopAgentSoulDraft) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("检测到人设冲突，已采用云端版本")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(DesktopTheme.ink)
+                Text(backup.reason ?? "你的本机版本「\(backup.displayName)」已保留在独立备份槽，可一键恢复。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+                    .lineLimit(2)
+            }
+            Spacer()
+            Button("恢复本机版本") {
+                perform {
+                    _ = try soulStore.restoreConflictBackup(source: "macos_ui")
+                    loadDraftFromStore()
+                }
+            }
+            .controlSize(.small)
+            .buttonStyle(.desktopProminent)
+            Button("忽略") {
+                soulStore.dismissConflictBackup()
+            }
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(DesktopTheme.honeySoft, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DesktopTheme.border(colorScheme)))
+    }
+
     private var identityFieldsCard: some View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
@@ -198,7 +235,17 @@ struct DesktopAgentSoulEditorView: View {
                     .textFieldStyle(.desktop)
                     .accessibilityLabel("形象人设称呼")
             }
-            .frame(width: 210)
+            .frame(width: 170)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("对你的称呼")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+                TextField("可选，例如：老板、老张", text: $userAddressingDraft)
+                    .textFieldStyle(.desktop)
+                    .accessibilityLabel("对用户的称呼")
+            }
+            .frame(width: 170)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("一句话签名")
@@ -321,6 +368,7 @@ struct DesktopAgentSoulEditorView: View {
 
     private func loadDraftFromStore() {
         nameDraft = soulStore.displayName
+        userAddressingDraft = soulStore.userAddressing
         taglineDraft = soulStore.tagline
         markdownDraft = soulStore.soulMarkdown
         hasUnsavedChanges = false
@@ -330,17 +378,22 @@ struct DesktopAgentSoulEditorView: View {
         perform {
             let trimmedName = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedName = trimmedName.isEmpty ? DesktopAgentSoulStore.defaultDisplayName : trimmedName
+            let trimmedAddressing = userAddressingDraft.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedTagline = taglineDraft.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedMarkdown = markdownDraft.trimmingCharacters(in: .whitespacesAndNewlines)
             if resolvedName == DesktopAgentSoulStore.defaultDisplayName,
+               trimmedAddressing.isEmpty,
                trimmedTagline.isEmpty,
-               trimmedMarkdown.isEmpty {
+               trimmedMarkdown.isEmpty,
+               soulStore.avatarPresetId.isEmpty {
                 _ = try soulStore.resetToDefault(source: "macos_ui")
             } else {
                 _ = try soulStore.update(
                     displayName: resolvedName,
                     tagline: trimmedTagline,
                     soulMarkdown: trimmedMarkdown,
+                    userAddressing: trimmedAddressing,
+                    avatarPresetId: soulStore.avatarPresetId,
                     source: "macos_ui"
                 )
             }

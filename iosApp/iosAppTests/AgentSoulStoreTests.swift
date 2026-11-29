@@ -505,5 +505,310 @@ final class AgentSoulStoreTests: XCTestCase {
         _ = await gatewayStore.syncCloudSoulIfNeeded(forcePull: true, soulStore: soulStore)
         let leakedPuts = await putCounterC.count
         XCTAssertEqual(leakedPuts, 0, "前序网关同步得到的人设不得在重配对全新网关（revision=0）时静默自动上传外泄")
+        XCTAssertEqual(soulStore.conflictBackup?.displayName, "网关B管家", "切到新网关时前序网关人设应存入独立 conflictBackup 槽")
+    }
+
+    // MARK: - C-SOUL-V1.1 专项单测
+
+    func testSoulV11UnifiedLimitsAndNoRemoteTruncation() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var appliedPresets: [AmberPersonaPreset] = []
+        let store = AgentSoulStore(userDefaults: defaults, notePoster: { _ in }, avatarPresetApplier: { appliedPresets.append($0) })
+
+        // 1. 统一长度上限 64/200/32_000/32/48 仅用于用户输入
+        XCTAssertEqual(AgentSoulStore.maximumNameLength, 64)
+        XCTAssertEqual(AgentSoulStore.maximumTaglineLength, 200)
+        XCTAssertEqual(AgentSoulStore.maximumSoulLength, 32_000)
+        XCTAssertEqual(AgentSoulStore.maximumUserAddressingLength, 32)
+        XCTAssertEqual(AgentSoulStore.maximumAvatarPresetIdLength, 48)
+
+        _ = store.update(
+            displayName: String(repeating: "名", count: 80),
+            tagline: String(repeating: "签", count: 250),
+            soulPrompt: String(repeating: "文", count: 35_000),
+            userAddressing: String(repeating: "称", count: 40),
+            avatarPresetId: String(repeating: "a", count: 60),
+            source: .manual
+        )
+        XCTAssertEqual(store.displayName.count, 64)
+        XCTAssertEqual(store.tagline.count, 200)
+        XCTAssertEqual(store.soulPrompt.count, 32_000)
+        XCTAssertEqual(store.userAddressing.count, 32)
+        XCTAssertEqual(store.avatarPresetId.count, 48)
+        XCTAssertTrue(store.systemPromptSection.contains(store.userAddressing))
+
+        // 2. 应用远端内容时一律不截断（即使远端超过 32_000 / 20_000 字）
+        let remoteMarkdown = String(repeating: "远端正文。", count: 7_000) // 35,000 chars
+        let remoteName = String(repeating: "远", count: 70)
+        _ = store.applyCloudSoulSnapshot(
+            CloudSoulSnapshotPayload(
+                revision: 3,
+                updatedAtMs: 1_793_500_050_000,
+                displayName: remoteName,
+                tagline: String(repeating: "远", count: 210),
+                soulMarkdown: remoteMarkdown,
+                userAddressing: "老板",
+                avatarPresetId: "amber_crystal",
+                isDefault: false,
+                source: "mac_ui"
+            ),
+            gatewayId: "gw-no-clamp"
+        )
+        XCTAssertEqual(store.displayName.count, 70)
+        XCTAssertEqual(store.tagline.count, 210)
+        XCTAssertEqual(store.soulPrompt.count, remoteMarkdown.count)
+        XCTAssertEqual(store.userAddressing, "老板")
+        XCTAssertEqual(store.avatarPresetId, "amber_crystal")
+        XCTAssertEqual(appliedPresets.last, .amberCrystal)
+
+        // 3. 不认识的预设头像 ID 显示默认头像（.amberFox），自定义图片不同步
+        _ = store.applyCloudSoulSnapshot(
+            CloudSoulSnapshotPayload(
+                revision: 4,
+                updatedAtMs: 1_793_500_051_000,
+                displayName: "测试",
+                tagline: "",
+                soulMarkdown: "正文",
+                userAddressing: "老板",
+                avatarPresetId: "unknown_harmony_preset",
+                isDefault: false,
+                source: "harmony_ui"
+            ),
+            gatewayId: "gw-no-clamp"
+        )
+        XCTAssertEqual(store.avatarPresetId, "unknown_harmony_preset")
+        XCTAssertEqual(appliedPresets.last, .amberFox)
+        XCTAssertNil(AgentSoulStore.syncableAvatarPresetId(for: .customPortrait))
+        XCTAssertEqual(AgentSoulStore.syncableAvatarPresetId(for: .amberCrystal), "amber_crystal")
+    }
+
+    func testSoulV11OfflineEditPersistsPendingAndForcePullDoesNotOverwrite() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        actor Recorder {
+            var puts: [CloudSoulPutRequestPayload] = []
+            var gets = 0
+            func addPut(_ req: CloudSoulPutRequestPayload) { puts.append(req) }
+            func incGet() { gets += 1 }
+        }
+        let recorder = Recorder()
+
+        let store1 = AgentSoulStore(userDefaults: defaults, notePoster: { _ in })
+        _ = store1.applyCloudSoulSnapshot(
+            CloudSoulSnapshotPayload(
+                revision: 3,
+                updatedAtMs: 1000,
+                displayName: "旧版云端",
+                tagline: "old",
+                soulMarkdown: "old body",
+                isDefault: false,
+                source: "mac_ui"
+            ),
+            gatewayId: "gw-offline"
+        )
+        // 断网编辑（无 client），应落盘 pendingPush=true 且不改动 syncedRevision=3
+        _ = store1.update(
+            displayName: "断网新角色",
+            tagline: "断网签名",
+            soulPrompt: "断网正文",
+            userAddressing: "主人",
+            source: .manual
+        )
+        XCTAssertTrue(store1.pendingPush)
+        XCTAssertEqual(store1.lastSyncedRevision, 3)
+
+        // 模拟杀进程冷启动重新加载
+        let reloadedStore = AgentSoulStore(userDefaults: defaults, notePoster: { _ in })
+        XCTAssertTrue(reloadedStore.pendingPush)
+        XCTAssertEqual(reloadedStore.lastSyncedRevision, 3)
+        XCTAssertEqual(reloadedStore.displayName, "断网新角色")
+
+        let client = MacGatewayClient(
+            addrs: ["cloud.example"],
+            port: 443,
+            fingerprint: "fp",
+            token: "tok",
+            transport: { req, _ in
+                let url = req.url!
+                if req.httpMethod == "GET" && url.path == "/v2/soul" {
+                    await recorder.incGet()
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    return (Data(#"{"revision":3,"displayName":"旧版云端","tagline":"old","soulMarkdown":"old body","isDefault":false,"updatedAtMs":1000,"source":"mac_ui","history":[]}"#.utf8), resp)
+                }
+                if req.httpMethod == "PUT" && url.path == "/v2/soul" {
+                    let body = try JSONDecoder().decode(CloudSoulPutRequestPayload.self, from: req.httpBody!)
+                    await recorder.addPut(body)
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    let json = #"""
+                    {
+                      "revision": 4,
+                      "displayName": "断网新角色",
+                      "tagline": "断网签名",
+                      "soulMarkdown": "断网正文",
+                      "userAddressing": "主人",
+                      "avatarPresetId": "",
+                      "isDefault": false,
+                      "updatedAtMs": 2000,
+                      "source": "ios_ui",
+                      "history": []
+                    }
+                    """#
+                    return (Data(json.utf8), resp)
+                }
+                return (Data(), HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!)
+            }
+        )
+        let gatewayStore = MacGatewayStore(defaults: defaults)
+        gatewayStore.configureForTesting(
+            connection: .init(gatewayId: "gw-offline", name: "Cloud", addrs: ["cloud.example"], port: 443, fingerprint: "fp", deviceId: "dev-1"),
+            client: client
+        )
+
+        // 冷启动 forcePull 绝不能越过 pendingPush 覆盖断网编辑
+        let synced = await gatewayStore.syncCloudSoulIfNeeded(forcePull: true, soulStore: reloadedStore)
+        XCTAssertTrue(synced)
+        let puts = await recorder.puts
+        let gets = await recorder.gets
+        XCTAssertEqual(gets, 0, "有 pendingPush 时 forcePull 必须先 PUT 而不是先 GET 覆盖本地")
+        XCTAssertEqual(puts.count, 1)
+        XCTAssertEqual(puts.first?.baseRevision, 3)
+        XCTAssertEqual(puts.first?.displayName, "断网新角色")
+        XCTAssertEqual(puts.first?.userAddressing, "主人")
+        XCTAssertEqual(reloadedStore.lastSyncedRevision, 4)
+        XCTAssertFalse(reloadedStore.pendingPush)
+    }
+
+    func testSoulV11Conflict409SavesIndependentBackupAndOneClickRestorePushesWithLatestBaseRevision() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        actor ServerState {
+            var revision: Int64 = 5
+            var putBaseRevisions: [Int64?] = []
+            func handlePut(_ req: CloudSoulPutRequestPayload) -> (Int, String) {
+                putBaseRevisions.append(req.baseRevision)
+                if let base = req.baseRevision, base != revision {
+                    let conflictJSON = #"""
+                    {
+                      "error": "soul_revision_conflict",
+                      "current": {
+                        "revision": 5,
+                        "displayName": "Mac端胜出版本",
+                        "tagline": "Mac签名",
+                        "soulMarkdown": "Mac正文",
+                        "userAddressing": "老大",
+                        "avatarPresetId": "amber_crystal",
+                        "isDefault": false,
+                        "updatedAtMs": 5000,
+                        "source": "mac_ui",
+                        "history": [
+                          {"id": "h-cloud-1", "displayName": "云端历史", "tagline": "", "soulMarkdown": "hist", "updatedAtMs": 4000, "source": "mac_ui"}
+                        ]
+                      }
+                    }
+                    """#
+                    return (409, conflictJSON)
+                }
+                revision += 1
+                let okJSON = """
+                {
+                  "revision": \(revision),
+                  "displayName": "\(req.displayName)",
+                  "tagline": "\(req.tagline)",
+                  "soulMarkdown": "\(req.soulMarkdown)",
+                  "userAddressing": "\(req.userAddressing ?? "")",
+                  "avatarPresetId": "\(req.avatarPresetId ?? "")",
+                  "isDefault": false,
+                  "updatedAtMs": 6000,
+                  "source": "ios_ui",
+                  "history": []
+                }
+                """
+                return (200, okJSON)
+            }
+        }
+        let server = ServerState()
+        let soulStore = AgentSoulStore(userDefaults: defaults, notePoster: { _ in })
+        _ = soulStore.applyCloudSoulSnapshot(
+            CloudSoulSnapshotPayload(revision: 4, updatedAtMs: 4000, displayName: "共同基线", tagline: "", soulMarkdown: "base", isDefault: false),
+            gatewayId: "gw-409"
+        )
+
+        let client = MacGatewayClient(
+            addrs: ["cloud.example"],
+            port: 443,
+            fingerprint: "fp",
+            token: "tok",
+            transport: { req, _ in
+                let url = req.url!
+                let body = try JSONDecoder().decode(CloudSoulPutRequestPayload.self, from: req.httpBody!)
+                let (status, json) = await server.handlePut(body)
+                let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (Data(json.utf8), resp)
+            }
+        )
+        let gatewayStore = MacGatewayStore(defaults: defaults)
+        gatewayStore.setCloudSoulDebounceDurationForTesting(.seconds(60))
+        gatewayStore.configureForTesting(
+            connection: .init(gatewayId: "gw-409", name: "Cloud", addrs: ["cloud.example"], port: 443, fingerprint: "fp", deviceId: "dev-1"),
+            client: client
+        )
+        gatewayStore.bindCloudSoulStoreIfNeeded(soulStore)
+
+        // 本地编辑，服务端已悄悄升到 rev 5
+        _ = soulStore.update(displayName: "iOS本地草稿", tagline: "本地签名", soulPrompt: "本地正文", userAddressing: "哥们", source: .manual)
+        XCTAssertTrue(soulStore.pendingPush)
+
+        _ = await gatewayStore.reconcileCloudSoul(trigger: .localMutation, hint: nil, soulStore: soulStore)
+        XCTAssertEqual(soulStore.displayName, "Mac端胜出版本")
+        XCTAssertEqual(soulStore.lastSyncedRevision, 5)
+        XCTAssertFalse(soulStore.pendingPush)
+        // 独立 conflictBackup 槽未被远端 history 覆盖
+        XCTAssertEqual(soulStore.snapshots.first?.id, "h-cloud-1")
+        XCTAssertEqual(soulStore.conflictBackup?.displayName, "iOS本地草稿")
+        XCTAssertEqual(soulStore.conflictBackup?.userAddressing, "哥们")
+
+        // 一键恢复本机版本 -> 写回本地、置 pending、用最新 baseRevision = 5 推送 -> 200 rev 6
+        XCTAssertTrue(soulStore.restoreConflictBackup())
+        XCTAssertNil(soulStore.conflictBackup)
+        XCTAssertTrue(soulStore.pendingPush)
+        _ = await gatewayStore.reconcileCloudSoul(trigger: .localMutation, hint: nil, soulStore: soulStore)
+        XCTAssertEqual(soulStore.displayName, "iOS本地草稿")
+        XCTAssertEqual(soulStore.lastSyncedRevision, 6)
+        XCTAssertFalse(soulStore.pendingPush)
+        let bases = await server.putBaseRevisions
+        XCTAssertEqual(bases, [4, 5])
+    }
+
+    func testSoulV11PairedDisablesHeuristicRegexWriteWhileKeepingStructuredDirectiveAndTool() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let soulStore = AgentSoulStore(userDefaults: defaults, notePoster: { _ in })
+        soulStore.prepareForGatewayIfNeeded("gw-paired")
+
+        // 已配对时启发式正则不得写 store（防坑 #5）
+        let heuristicWrote = AgentSoulCloudBridge.syncFromTurnIfNeeded(
+            userText: "把你的人设改成逗逼靠谱的赵大哥",
+            assistantText: "好嘞，从下一句起就按赵大哥的性子来！",
+            allowHeuristicInference: true,
+            store: soulStore
+        )
+        XCTAssertFalse(heuristicWrote, "已配对时必须禁用启发式正则直接写 store")
+        XCTAssertTrue(soulStore.isDefault)
+
+        // 结构化指令 `<amber_soul_update>` 仍保留可用
+        let directiveWrote = AgentSoulCloudBridge.syncFromTurnIfNeeded(
+            userText: "改一下人设",
+            assistantText: #"好的 <amber_soul_update>{"displayName":"苏东坡","userAddressing":"贤弟","soulPrompt":"豁达风趣"}</amber_soul_update>"#,
+            allowHeuristicInference: true,
+            store: soulStore
+        )
+        XCTAssertTrue(directiveWrote)
+        XCTAssertEqual(soulStore.displayName, "苏东坡")
+        XCTAssertEqual(soulStore.userAddressing, "贤弟")
     }
 }

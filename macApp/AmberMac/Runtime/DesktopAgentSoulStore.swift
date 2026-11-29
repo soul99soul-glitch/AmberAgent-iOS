@@ -2,11 +2,40 @@ import Foundation
 import Observation
 @preconcurrency import GatewayCore
 
-/// Authoritative macOS C-SOUL-V1 persona store («形象人设»).
+struct DesktopAgentSoulDraft: Codable, Equatable, Sendable {
+    var displayName: String
+    var tagline: String
+    var soulMarkdown: String
+    var userAddressing: String
+    var avatarPresetId: String
+    var updatedAtMs: Int64
+    var reason: String?
+
+    init(
+        displayName: String,
+        tagline: String = "",
+        soulMarkdown: String = "",
+        userAddressing: String = "",
+        avatarPresetId: String = "",
+        updatedAtMs: Int64 = 0,
+        reason: String? = nil
+    ) {
+        self.displayName = displayName
+        self.tagline = tagline
+        self.soulMarkdown = soulMarkdown
+        self.userAddressing = userAddressing
+        self.avatarPresetId = avatarPresetId
+        self.updatedAtMs = updatedAtMs
+        self.reason = reason
+    }
+}
+
+/// Authoritative macOS C-SOUL-V1.1 persona store («形象人设»).
 ///
 /// Decouples immutable `<host-core-discipline>` from mutable `<agent-soul>` role persona,
-/// maintains an 8-snapshot rollback stack, mirrors one-way to `SOUL.md`, and distinguishes
-/// local mutations from remote sync adoption so two-way `/v2/soul` sync never loops.
+/// maintains an 8-snapshot rollback stack, keeps an independent `conflictBackup` slot outside
+/// `history`, mirrors one-way to `SOUL.md`, and distinguishes local mutations from remote sync
+/// adoption so two-way `/v2/soul` sync never loops or truncates remote content.
 @MainActor @Observable
 final class DesktopAgentSoulStore {
     static let defaultDisplayName = "Amber"
@@ -14,6 +43,17 @@ final class DesktopAgentSoulStore {
     static let maxDisplayNameChars = 64
     static let maxTaglineChars = 200
     static let maxMarkdownChars = 32_000
+    static let maxUserAddressingChars = 32
+    static let maxAvatarPresetIdChars = 48
+
+    struct ContentTuple: Equatable, Sendable {
+        var displayName: String
+        var tagline: String
+        var soulMarkdown: String
+        var userAddressing: String
+        var avatarPresetId: String
+        var isDefault: Bool
+    }
 
     static let immutableHostDisciplinePrompt = """
     <host-core-discipline>
@@ -31,15 +71,29 @@ final class DesktopAgentSoulStore {
     """
 
     private(set) var state: AmberControl.SoulState
+    private(set) var conflictBackup: DesktopAgentSoulDraft?
 
     var revision: Int64 { state.revision }
     var updatedAtMs: Int64 { state.updatedAtMs }
     var displayName: String { state.displayName }
     var tagline: String { state.tagline }
     var soulMarkdown: String { state.soulMarkdown }
+    var userAddressing: String { state.userAddressing }
+    var avatarPresetId: String { state.avatarPresetId }
     var isDefault: Bool { state.isDefault }
     var source: String { state.source }
     var history: [AmberControl.SoulSnapshot] { state.history }
+
+    var currentContent: ContentTuple {
+        ContentTuple(
+            displayName: state.displayName,
+            tagline: state.tagline,
+            soulMarkdown: state.soulMarkdown,
+            userAddressing: state.userAddressing,
+            avatarPresetId: state.avatarPresetId,
+            isDefault: state.isDefault
+        )
+    }
 
     @ObservationIgnored let directory: URL
     @ObservationIgnored let gatewayRevisionFile: URL?
@@ -50,6 +104,7 @@ final class DesktopAgentSoulStore {
     @ObservationIgnored var onLocalMutation: ((AmberControl.SoulState) -> Void)?
 
     private var stateFile: URL { directory.appendingPathComponent("agent_soul.json") }
+    private var conflictBackupFile: URL { directory.appendingPathComponent("agent_soul_conflict_backup.json") }
 
     init(
         knowledge: DesktopKnowledgeStore? = nil,
@@ -65,6 +120,7 @@ final class DesktopAgentSoulStore {
         self.state = AmberControl.SoulState()
         knowledge?.soulStore = self
         self.state = loadOrInitialize()
+        self.conflictBackup = loadConflictBackup()
     }
 
     @discardableResult
@@ -72,6 +128,8 @@ final class DesktopAgentSoulStore {
         displayName: String? = nil,
         tagline: String? = nil,
         soulMarkdown: String? = nil,
+        userAddressing: String? = nil,
+        avatarPresetId: String? = nil,
         source: String = "macos_ui"
     ) throws -> AmberControl.SoulState {
         try put(
@@ -80,7 +138,9 @@ final class DesktopAgentSoulStore {
                 tagline: tagline,
                 soulMarkdown: soulMarkdown,
                 isDefault: nil,
-                source: source
+                source: source,
+                userAddressing: userAddressing,
+                avatarPresetId: avatarPresetId
             ),
             emitLocalMutation: true
         )
@@ -102,16 +162,83 @@ final class DesktopAgentSoulStore {
         let targetIsDefault = snap.displayName == Self.defaultDisplayName
             && snap.tagline.isEmpty
             && snap.soulMarkdown.isEmpty
+            && snap.userAddressing.isEmpty
+            && snap.avatarPresetId.isEmpty
         return try put(
             AmberControl.SoulPutRequest(
                 displayName: snap.displayName,
                 tagline: snap.tagline,
                 soulMarkdown: snap.soulMarkdown,
                 isDefault: targetIsDefault,
-                source: source
+                source: source,
+                userAddressing: snap.userAddressing,
+                avatarPresetId: snap.avatarPresetId
             ),
             emitLocalMutation: true
         )
+    }
+
+    func makeDraft(reason: String? = nil) -> DesktopAgentSoulDraft {
+        DesktopAgentSoulDraft(
+            displayName: state.displayName,
+            tagline: state.tagline,
+            soulMarkdown: state.soulMarkdown,
+            userAddressing: state.userAddressing,
+            avatarPresetId: state.avatarPresetId,
+            updatedAtMs: state.updatedAtMs > 0 ? state.updatedAtMs : clockMs(),
+            reason: reason
+        )
+    }
+
+    func saveConflictBackup(_ draft: DesktopAgentSoulDraft) {
+        conflictBackup = draft
+        persistConflictBackup(draft)
+    }
+
+    func dismissConflictBackup() {
+        guard conflictBackup != nil else { return }
+        conflictBackup = nil
+        persistConflictBackup(nil)
+    }
+
+    @discardableResult
+    func restoreConflictBackup(source: String = "macos_ui") throws -> AmberControl.SoulState {
+        guard let backup = conflictBackup else { return state }
+        conflictBackup = nil
+        persistConflictBackup(nil)
+        let targetIsDefault = backup.displayName == Self.defaultDisplayName
+            && backup.tagline.isEmpty
+            && backup.soulMarkdown.isEmpty
+            && backup.userAddressing.isEmpty
+            && backup.avatarPresetId.isEmpty
+        return try put(
+            AmberControl.SoulPutRequest(
+                displayName: backup.displayName,
+                tagline: backup.tagline,
+                soulMarkdown: backup.soulMarkdown,
+                isDefault: targetIsDefault,
+                source: source,
+                userAddressing: backup.userAddressing,
+                avatarPresetId: backup.avatarPresetId
+            ),
+            emitLocalMutation: true
+        )
+    }
+
+    func contentMatches(_ remote: AmberControl.SoulState) -> Bool {
+        let remoteName = (remote.isDefault || remote.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            ? Self.defaultDisplayName
+            : remote.displayName
+        let remoteTagline = remote.isDefault ? "" : remote.tagline
+        let remoteMarkdown = remote.isDefault ? "" : remote.soulMarkdown
+        let remoteAddressing = remote.isDefault ? "" : remote.userAddressing
+        let remotePreset = remote.isDefault ? "" : remote.avatarPresetId
+        return state.displayName == remoteName
+            && state.tagline == remoteTagline
+            && state.soulMarkdown == remoteMarkdown
+            && state.userAddressing == remoteAddressing
+            && state.avatarPresetId == remotePreset
+            && state.isDefault == remote.isDefault
     }
 
     @discardableResult
@@ -138,6 +265,8 @@ final class DesktopAgentSoulStore {
         try Self.rejectPlaceholderIfPresent(request.displayName, field: "displayName")
         try Self.rejectPlaceholderIfPresent(request.tagline, field: "tagline")
         try Self.rejectPlaceholderIfPresent(request.soulMarkdown, field: "soulMarkdown")
+        try Self.rejectPlaceholderIfPresent(request.userAddressing, field: "userAddressing")
+        try Self.rejectPlaceholderIfPresent(request.avatarPresetId, field: "avatarPresetId")
 
         let current = state
         let cleanSource = Self.sanitizeSingleLine(request.source, maxChars: 48)
@@ -147,25 +276,45 @@ final class DesktopAgentSoulStore {
         let nextDisplayName: String
         let nextTagline: String
         let nextMarkdown: String
+        let nextUserAddressing: String
+        let nextAvatarPresetId: String
         let nextIsDefault: Bool
 
         if resetRequested {
             nextDisplayName = Self.defaultDisplayName
             nextTagline = ""
             nextMarkdown = ""
+            nextUserAddressing = ""
+            nextAvatarPresetId = ""
             nextIsDefault = true
         } else {
             let rawName = request.displayName.map { Self.sanitizeSingleLine($0, maxChars: Self.maxDisplayNameChars) }
             nextDisplayName = (rawName?.isEmpty == false ? rawName : nil) ?? current.displayName
             nextTagline = request.tagline.map { Self.sanitizeSingleLine($0, maxChars: Self.maxTaglineChars) } ?? current.tagline
             nextMarkdown = request.soulMarkdown.map { Self.sanitizeMultiline($0, maxChars: Self.maxMarkdownChars) } ?? current.soulMarkdown
+            nextUserAddressing = request.userAddressing.map { Self.sanitizeSingleLine($0, maxChars: Self.maxUserAddressingChars) } ?? current.userAddressing
+            nextAvatarPresetId = request.avatarPresetId.map { Self.sanitizeSingleLine($0, maxChars: Self.maxAvatarPresetIdChars) } ?? current.avatarPresetId
             nextIsDefault = request.isDefault
-                ?? (nextDisplayName == Self.defaultDisplayName && nextTagline.isEmpty && nextMarkdown.isEmpty)
+                ?? (
+                    nextDisplayName == Self.defaultDisplayName
+                        && nextTagline.isEmpty
+                        && nextMarkdown.isEmpty
+                        && nextUserAddressing.isEmpty
+                        && nextAvatarPresetId.isEmpty
+                )
         }
 
-        let changed = nextDisplayName != current.displayName
-            || nextTagline != current.tagline
-            || nextMarkdown != current.soulMarkdown
+        let finalDisplayName = nextIsDefault ? Self.defaultDisplayName : nextDisplayName
+        let finalTagline = nextIsDefault ? "" : nextTagline
+        let finalMarkdown = nextIsDefault ? "" : nextMarkdown
+        let finalUserAddressing = nextIsDefault ? "" : nextUserAddressing
+        let finalAvatarPresetId = nextIsDefault ? "" : nextAvatarPresetId
+
+        let changed = finalDisplayName != current.displayName
+            || finalTagline != current.tagline
+            || finalMarkdown != current.soulMarkdown
+            || finalUserAddressing != current.userAddressing
+            || finalAvatarPresetId != current.avatarPresetId
             || nextIsDefault != current.isDefault
         guard changed else { return current }
 
@@ -178,17 +327,21 @@ final class DesktopAgentSoulStore {
             tagline: current.tagline,
             soulMarkdown: current.soulMarkdown,
             updatedAtMs: snapTime,
-            source: current.source
+            source: current.source,
+            userAddressing: current.userAddressing,
+            avatarPresetId: current.avatarPresetId
         )
         let updated = AmberControl.SoulState(
             revision: current.revision + 1,
             updatedAtMs: resolvedUpdatedAt,
-            displayName: nextIsDefault ? Self.defaultDisplayName : nextDisplayName,
-            tagline: nextIsDefault ? "" : nextTagline,
-            soulMarkdown: nextIsDefault ? "" : nextMarkdown,
+            displayName: finalDisplayName,
+            tagline: finalTagline,
+            soulMarkdown: finalMarkdown,
             isDefault: nextIsDefault,
             source: resolvedSource,
-            history: Array(([snapshot] + current.history).prefix(Self.maxHistory))
+            history: Array(([snapshot] + current.history).prefix(Self.maxHistory)),
+            userAddressing: finalUserAddressing,
+            avatarPresetId: finalAvatarPresetId
         )
         try persist(updated)
         if emitLocalMutation {
@@ -197,7 +350,8 @@ final class DesktopAgentSoulStore {
         return updated
     }
 
-    /// Adopts an authoritative remote C-SOUL-V1 state from `amberd` without triggering outbound push.
+    /// Adopts an authoritative remote C-SOUL-V1.1 state from `amberd` verbatim without truncation
+    /// and without triggering outbound push or touching `conflictBackup`.
     func applyRemote(_ remote: AmberControl.SoulState) {
         guard remote != state else {
             writeGatewayRevision(remote.revision)
@@ -216,17 +370,24 @@ final class DesktopAgentSoulStore {
 
     func rolePersonaBlock() -> String {
         if state.isDefault {
-            return """
-            <agent-soul is_default="true" revision="\(state.revision)">
-            当前形象人设：你是 Amber，主人的跨端个人 AI 智能体与常驻伙伴。保持自然、简洁、可靠、实事求是。
-            </agent-soul>
-            """
+            var lines = [
+                #"<agent-soul is_default="true" revision="\#(state.revision)">"#,
+                "当前形象人设：你是 Amber，主人的跨端个人 AI 智能体与常驻伙伴。保持自然、简洁、可靠、实事求是。"
+            ]
+            if !state.userAddressing.isEmpty {
+                lines.append("- 对用户的称呼：\(state.userAddressing)")
+            }
+            lines.append("</agent-soul>")
+            return lines.joined(separator: "\n")
         }
         var lines = [
             #"<agent-soul is_default="false" revision="\#(state.revision)">"#,
             "当前全端共享形象人设（请全程以此身份、称呼与口吻和主人自然交流）：",
             "- 名字/自称：\(state.displayName)"
         ]
+        if !state.userAddressing.isEmpty {
+            lines.append("- 对用户的称呼：\(state.userAddressing)")
+        }
         if !state.tagline.isEmpty {
             lines.append("- 一句话签名：\(state.tagline)")
         }
@@ -246,6 +407,8 @@ final class DesktopAgentSoulStore {
                     "displayName": $0.displayName,
                     "tagline": $0.tagline,
                     "soulMarkdown": $0.soulMarkdown,
+                    "userAddressing": $0.userAddressing,
+                    "avatarPresetId": $0.avatarPresetId,
                     "updatedAtMs": $0.updatedAtMs,
                     "source": $0.source
                 ]
@@ -257,6 +420,8 @@ final class DesktopAgentSoulStore {
                 "displayName": state.displayName,
                 "tagline": state.tagline,
                 "soulMarkdown": state.soulMarkdown,
+                "userAddressing": state.userAddressing,
+                "avatarPresetId": state.avatarPresetId,
                 "isDefault": state.isDefault,
                 "source": state.source,
                 "history": historyObjects
@@ -266,8 +431,10 @@ final class DesktopAgentSoulStore {
             let displayName = Self.stringArg(arguments, keys: ["display_name", "displayName"])
             let tagline = Self.stringArg(arguments, keys: ["tagline"])
             let soulMarkdown = Self.stringArg(arguments, keys: ["soul_markdown", "soulMarkdown", "soulPrompt"])
-            if !reset && displayName == nil && tagline == nil && soulMarkdown == nil {
-                throw DesktopRuntimeError.message("请提供 display_name、tagline、soul_markdown 之一，或设置 reset_to_default=true。")
+            let userAddressing = Self.stringArg(arguments, keys: ["user_addressing", "userAddressing"])
+            let avatarPresetId = Self.stringArg(arguments, keys: ["avatar_preset_id", "avatarPresetId"])
+            if !reset && displayName == nil && tagline == nil && soulMarkdown == nil && userAddressing == nil && avatarPresetId == nil {
+                throw DesktopRuntimeError.message("请提供 display_name、tagline、soul_markdown、user_addressing、avatar_preset_id 之一，或设置 reset_to_default=true。")
             }
             let beforeRevision = state.revision
             let updated = try put(
@@ -276,7 +443,9 @@ final class DesktopAgentSoulStore {
                     tagline: tagline,
                     soulMarkdown: soulMarkdown,
                     isDefault: reset ? true : nil,
-                    source: "macos_chat_self_update"
+                    source: "macos_chat_self_update",
+                    userAddressing: userAddressing,
+                    avatarPresetId: avatarPresetId
                 ),
                 emitLocalMutation: true
             )
@@ -288,6 +457,8 @@ final class DesktopAgentSoulStore {
                 "displayName": updated.displayName,
                 "tagline": updated.tagline,
                 "soulMarkdown": updated.soulMarkdown,
+                "userAddressing": updated.userAddressing,
+                "avatarPresetId": updated.avatarPresetId,
                 "isDefault": updated.isDefault,
                 "source": updated.source,
                 "note": "形象人设已持久更新，请立即以新的身份与口吻回复主人。"
@@ -352,6 +523,28 @@ final class DesktopAgentSoulStore {
         try? Data("\(revision)\n".utf8).write(to: gatewayRevisionFile, options: .atomic)
     }
 
+    private func loadConflictBackup() -> DesktopAgentSoulDraft? {
+        guard FileManager.default.fileExists(atPath: conflictBackupFile.path),
+              let data = try? Data(contentsOf: conflictBackupFile),
+              let decoded = try? JSONDecoder().decode(DesktopAgentSoulDraft.self, from: data) else {
+            return nil
+        }
+        return decoded
+    }
+
+    private func persistConflictBackup(_ draft: DesktopAgentSoulDraft?) {
+        if let draft {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? encoder.encode(draft) {
+                try? data.write(to: conflictBackupFile, options: .atomic)
+            }
+        } else {
+            try? FileManager.default.removeItem(at: conflictBackupFile)
+        }
+    }
+
     static func renderMirrorMarkdown(_ state: AmberControl.SoulState) -> String {
         if state.isDefault {
             return ""
@@ -359,6 +552,9 @@ final class DesktopAgentSoulStore {
         var parts: [String] = []
         if state.displayName != defaultDisplayName {
             parts.append("# \(state.displayName)")
+        }
+        if !state.userAddressing.isEmpty {
+            parts.append("对用户的称呼：\(state.userAddressing)")
         }
         if !state.tagline.isEmpty {
             parts.append("> \(state.tagline)")

@@ -14,6 +14,7 @@ final class DesktopAgentSoulTests: XCTestCase {
         var fetchCalls = 0
         var putRequests: [AmberControl.SoulPutRequest] = []
         var simulatedError: (any Error)?
+        var simulatedBadRequest: String?
 
         func fetchSoul() async throws -> AmberControl.SoulState {
             fetchCalls += 1
@@ -21,10 +22,32 @@ final class DesktopAgentSoulTests: XCTestCase {
             return remote
         }
 
-        func putSoul(_ request: AmberControl.SoulPutRequest) async throws -> AmberControl.SoulState {
+        func putSoul(_ request: AmberControl.SoulPutRequest) async throws -> DesktopCloudSoulPutOutcome {
             putRequests.append(request)
             if let simulatedError { throw simulatedError }
+            if let simulatedBadRequest { return .badRequest(simulatedBadRequest) }
+
             let reset = request.isDefault == true
+            let nextDisplayName = reset ? "Amber" : (request.displayName ?? remote.displayName)
+            let nextTagline = reset ? "" : (request.tagline ?? remote.tagline)
+            let nextMarkdown = reset ? "" : (request.soulMarkdown ?? remote.soulMarkdown)
+            let nextAddressing = reset ? "" : (request.userAddressing ?? remote.userAddressing)
+            let nextPreset = reset ? "" : (request.avatarPresetId ?? remote.avatarPresetId)
+            let nextIsDefault = reset ? true : (request.isDefault ?? false)
+
+            let changed = nextDisplayName != remote.displayName
+                || nextTagline != remote.tagline
+                || nextMarkdown != remote.soulMarkdown
+                || nextAddressing != remote.userAddressing
+                || nextPreset != remote.avatarPresetId
+                || nextIsDefault != remote.isDefault
+            if !changed {
+                return .accepted(remote)
+            }
+            if let base = request.baseRevision, base != remote.revision {
+                return .conflict(current: remote)
+            }
+
             let nextRev = remote.revision + 1
             let snap = AmberControl.SoulSnapshot(
                 id: "snap_\(max(0, remote.updatedAtMs))",
@@ -32,20 +55,24 @@ final class DesktopAgentSoulTests: XCTestCase {
                 tagline: remote.tagline,
                 soulMarkdown: remote.soulMarkdown,
                 updatedAtMs: remote.updatedAtMs,
-                source: remote.source
+                source: remote.source,
+                userAddressing: remote.userAddressing,
+                avatarPresetId: remote.avatarPresetId
             )
             let updated = AmberControl.SoulState(
                 revision: nextRev,
                 updatedAtMs: max(remote.updatedAtMs + 1, request.updatedAtMs ?? 1_000),
-                displayName: reset ? "Amber" : (request.displayName ?? remote.displayName),
-                tagline: reset ? "" : (request.tagline ?? remote.tagline),
-                soulMarkdown: reset ? "" : (request.soulMarkdown ?? remote.soulMarkdown),
-                isDefault: reset ? true : (request.isDefault ?? false),
+                displayName: nextDisplayName,
+                tagline: nextTagline,
+                soulMarkdown: nextMarkdown,
+                isDefault: nextIsDefault,
                 source: request.source ?? "remote_put",
-                history: Array(([snap] + remote.history).prefix(8))
+                history: Array(([snap] + remote.history).prefix(8)),
+                userAddressing: nextAddressing,
+                avatarPresetId: nextPreset
             )
             remote = updated
-            return updated
+            return .accepted(updated)
         }
     }
 
@@ -256,5 +283,157 @@ final class DesktopAgentSoulTests: XCTestCase {
         XCTAssertEqual(putReply.soul?.displayName, "李太白")
         XCTAssertEqual(putReply.soul?.revision, 1)
         XCTAssertEqual(soulStore.displayName, "李太白")
+    }
+
+    func testSoulV11BaseRevisionConflictBackupRestoreAndPassthroughWithoutClockComparison() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suiteName = "test.soulV11.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let knowledge = DesktopKnowledgeStore(directory: root)
+        let soulStore = DesktopAgentSoulStore(knowledge: knowledge)
+        let fakeSync = FakeCloudSoulSync()
+        let coordinator = DesktopCloudSoulCoordinator(soulStore: soulStore, defaults: defaults)
+        coordinator.debounceDuration = .seconds(60) // explicit reconcile calls in test
+        coordinator.attach(gatewayId: "cloud-gw-v11", sync: fakeSync)
+
+        // 1. Pull initial rev 4 with 20,000-char markdown, userAddressing, and avatarPresetId (zero truncation!)
+        let longMarkdown = String(repeating: "长人设段落。", count: 3_500) // 21,000 chars
+        fakeSync.remote = AmberControl.SoulState(
+            revision: 4,
+            updatedAtMs: 5_000,
+            displayName: "诸葛孔明",
+            tagline: "淡泊明志",
+            soulMarkdown: longMarkdown,
+            isDefault: false,
+            source: "ios_ui",
+            history: [
+                AmberControl.SoulSnapshot(
+                    id: "snap_cloud_1",
+                    displayName: "云端旧史",
+                    tagline: "",
+                    soulMarkdown: "旧史",
+                    updatedAtMs: 4_000,
+                    source: "ios_ui"
+                )
+            ],
+            userAddressing: "主公",
+            avatarPresetId: "amber_crystal"
+        )
+        await coordinator.reconcile(remoteRevisionHint: 4)
+        XCTAssertEqual(soulStore.soulMarkdown.count, longMarkdown.count)
+        XCTAssertEqual(soulStore.userAddressing, "主公")
+        XCTAssertEqual(soulStore.avatarPresetId, "amber_crystal")
+        XCTAssertTrue(soulStore.rolePersonaBlock().contains("主公"))
+        XCTAssertEqual(coordinator.syncedRevision, 4)
+
+        // 2. Concurrent edit: cloud advances to rev 5 with an OLDER wall-clock updatedAtMs than Mac's edit!
+        //    V1.1 must use baseRevision (4 != 5 -> 409), NOT updatedAtMs clock comparison.
+        fakeSync.remote = AmberControl.SoulState(
+            revision: 5,
+            updatedAtMs: 5_100,
+            displayName: "云端胜出版本",
+            tagline: "iOS刚保存",
+            soulMarkdown: "云端最新正文",
+            isDefault: false,
+            source: "ios_ui",
+            history: [
+                AmberControl.SoulSnapshot(
+                    id: "snap_cloud_5",
+                    displayName: "诸葛孔明",
+                    tagline: "淡泊明志",
+                    soulMarkdown: "prev",
+                    updatedAtMs: 5_000,
+                    source: "ios_ui",
+                    userAddressing: "主公",
+                    avatarPresetId: "amber_crystal"
+                )
+            ],
+            userAddressing: "老板",
+            avatarPresetId: "amber_crystal"
+        )
+
+        // Mac edits locally (local store revision bumps, updatedAtMs is much newer)
+        _ = try soulStore.update(
+            displayName: "Mac本机草稿",
+            tagline: "Mac离线改的签名",
+            soulMarkdown: "Mac本机离线正文",
+            userAddressing: "老张"
+        )
+        XCTAssertTrue(coordinator.hasPendingLocalPush)
+        XCTAssertEqual(coordinator.syncedRevision, 4, "syncedRevision must only hold server revision")
+
+        await coordinator.reconcile(remoteRevisionHint: 5)
+        XCTAssertEqual(fakeSync.putRequests.last?.baseRevision, 4)
+        XCTAssertEqual(fakeSync.putRequests.last?.avatarPresetId, "amber_crystal", "macOS must pass through avatarPresetId without dropping it")
+        XCTAssertEqual(fakeSync.putRequests.last?.userAddressing, "老张")
+
+        // 409 adopted cloud rev 5 and preserved Mac draft in independent conflictBackup slot (not overwritten by remote history!)
+        XCTAssertFalse(coordinator.hasPendingLocalPush)
+        XCTAssertEqual(coordinator.syncedRevision, 5)
+        XCTAssertEqual(soulStore.displayName, "云端胜出版本")
+        XCTAssertEqual(soulStore.userAddressing, "老板")
+        XCTAssertEqual(soulStore.history.first?.id, "snap_cloud_5")
+        let backup = try XCTUnwrap(soulStore.conflictBackup)
+        XCTAssertEqual(backup.displayName, "Mac本机草稿")
+        XCTAssertEqual(backup.userAddressing, "老张")
+        XCTAssertEqual(backup.avatarPresetId, "amber_crystal")
+
+        // Backup survives restart from disk
+        let reloadedStore = DesktopAgentSoulStore(directory: root)
+        XCTAssertEqual(reloadedStore.conflictBackup?.displayName, "Mac本机草稿")
+
+        // 3. One-click restore pushes conflictBackup with latest baseRevision = 5 -> succeeds as rev 6
+        _ = try soulStore.restoreConflictBackup(source: "macos_ui")
+        XCTAssertNil(soulStore.conflictBackup)
+        XCTAssertTrue(coordinator.hasPendingLocalPush)
+        await coordinator.reconcile(remoteRevisionHint: nil)
+        XCTAssertEqual(fakeSync.putRequests.last?.baseRevision, 5)
+        XCTAssertEqual(coordinator.syncedRevision, 6)
+        XCTAssertEqual(soulStore.displayName, "Mac本机草稿")
+        XCTAssertEqual(soulStore.avatarPresetId, "amber_crystal")
+        XCTAssertFalse(coordinator.hasPendingLocalPush)
+
+        // 4. 400 badRequest clears pendingPush to prevent infinite retry loop
+        fakeSync.simulatedBadRequest = "invalid_soul_payload"
+        _ = try soulStore.update(tagline: "触发400")
+        XCTAssertTrue(coordinator.hasPendingLocalPush)
+        await coordinator.reconcile(remoteRevisionHint: nil)
+        XCTAssertFalse(coordinator.hasPendingLocalPush)
+    }
+
+    func testSoulV11FirstAttachSeedAndForeignGatewayBackup() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suiteName = "test.soulV11First.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let soulStore = DesktopAgentSoulStore(directory: root)
+        _ = try soulStore.update(displayName: "本机自建人设", tagline: "离线创建", soulMarkdown: "本机正文", userAddressing: "大佬")
+
+        let fakeSync = FakeCloudSoulSync()
+        let coordinator = DesktopCloudSoulCoordinator(soulStore: soulStore, defaults: defaults)
+        coordinator.debounceDuration = .seconds(60)
+        coordinator.attach(gatewayId: "gw-seed", sync: fakeSync)
+
+        // Cloud is rev 0 -> seeds with baseRevision = 0
+        await coordinator.reconcile(remoteRevisionHint: 0)
+        XCTAssertEqual(fakeSync.putRequests.count, 1)
+        XCTAssertEqual(fakeSync.putRequests.first?.baseRevision, 0)
+        XCTAssertEqual(coordinator.syncedRevision, 1)
+        XCTAssertEqual(fakeSync.remote.displayName, "本机自建人设")
+        XCTAssertEqual(fakeSync.remote.userAddressing, "大佬")
+
+        // Detach gw-seed and attach fresh gw-other (rev 0) -> must NOT leak; puts old persona into conflictBackup
+        coordinator.detach(clearPendingForGateway: "gw-seed")
+        let freshSync = FakeCloudSoulSync()
+        coordinator.attach(gatewayId: "gw-other", sync: freshSync)
+        await coordinator.reconcile(remoteRevisionHint: nil)
+        XCTAssertEqual(freshSync.putRequests.count, 0, "Foreign gateway persona must never leak to new rev-0 gateway")
+        XCTAssertTrue(soulStore.isDefault)
+        XCTAssertEqual(soulStore.conflictBackup?.displayName, "本机自建人设")
     }
 }
