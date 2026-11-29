@@ -4195,6 +4195,13 @@ extension MacGatewayStore {
                 )
             }
             if let relatedSubmission { coveredRequestIds.insert(relatedSubmission.requestId) }
+            let initialUserEvent = cloudDialogueEvents.first { event in
+                event.kind == .userMessage && (
+                    event.workItemId == progress.workItemId ||
+                    (event.workItemId == nil && !progress.topicId.isEmpty && event.topicId == progress.topicId) ||
+                    (relatedSubmission != nil && event.causedByRequestId == relatedSubmission?.requestId)
+                )
+            }
             let relatedUserEvent = cloudDialogueEvents.last { event in
                 (event.kind == .userMessage || event.kind == .followup) && (
                     event.workItemId == progress.workItemId ||
@@ -4266,7 +4273,7 @@ extension MacGatewayStore {
                     isBusy: isBusy,
                     canFollowup: progress.isLive && !progress.isStopRequested && !progress.needsOutcomeUnknownAction && !progress.workItemId.hasPrefix("topic:"),
                     canStop: progress.isLive && !progress.isStopRequested && !progress.needsOutcomeUnknownAction && !progress.workItemId.hasPrefix("topic:"),
-                    sortSeq: max(progress.lastEventSeq, relatedResultEvent?.seq ?? 0)
+                    sortSeq: initialUserEvent?.seq ?? max(progress.lastEventSeq, relatedResultEvent?.seq ?? 0)
                 )
             )
         }
@@ -4289,6 +4296,12 @@ extension MacGatewayStore {
             let workItemId = submission.workItemId ?? submission.receipt?.workItemIds.first
             let isBusy = busyCloudDialogueRequestIds.contains(submission.requestId)
             let isUnconfirmed = submission.isAwaitingReceiptConfirmation && !isBusy
+            let matchedUserEvent = cloudDialogueEvents.first { event in
+                event.kind == .userMessage && (
+                    (submission.receipt?.eventId != nil && event.id == submission.receipt?.eventId) ||
+                    event.causedByRequestId == submission.requestId
+                )
+            }
             let directReply = submission.receipt.flatMap { receipt -> MacGatewayCloudDialogueEvent? in
                 guard submission.kind == .mainMessage, receipt.workItemIds.isEmpty else { return nil }
                 return cloudDialogueEvents.last { event in
@@ -4345,7 +4358,9 @@ extension MacGatewayStore {
                     isBusy: isBusy,
                     canFollowup: submission.kind == .mainMessage && workItemId != nil && !submission.isAbandoned && !submission.isConfirmedNotExecuted,
                     canStop: submission.kind == .mainMessage && !submission.isAbandoned && !submission.isConfirmedNotExecuted,
-                    sortSeq: Int64(1_000_000 + index)
+                    // `cloudDialogueSubmissions` stores newest-first (`insert(..., at: 0)`). Prefer real server seq
+                    // so completed direct replies stay aligned with workItem events; reverse index for inflight items.
+                    sortSeq: matchedUserEvent?.seq ?? directReply?.seq ?? Int64(1_000_000 + (matchingSubmissions.count - 1 - index))
                 )
             )
         }

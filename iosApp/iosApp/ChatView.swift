@@ -265,15 +265,28 @@ struct ChatView: View {
             guard !Task.isCancelled else { return }
             collapseSiteMemoryComposerIfNeeded()
         }
-        .sheet(isPresented: $composerState.isModelSheetPresented) {
-            ComposerModelSheet(sharedSettings: sharedSettings, currentModel: composerCurrentModelSelection) { model in
-                sharedSettings.setCurrentAssistantChatModelId(model.id)
-                sharedSettings.syncLegacySettingsStoreForCurrentChat(settingsStore)
-                viewModel.reasoningLevel = sharedSettings.currentAssistantReasoningLevel()
-                viewModel.bumpMessageRevision(reason: .settingsRefresh)
-                composerState.isModelSheetPresented = false
+        .task(id: isCloudModelTargetActive) {
+            guard isCloudModelTargetActive else { return }
+            let cloudStore = MacGatewayStore.shared
+            if cloudStore.cloudConfig == nil, !cloudStore.cloudConfigLoading {
+                await cloudStore.refreshCloudConfig()
             }
-            .amberFloatingSheet(detents: [.medium, .large])
+        }
+        .sheet(isPresented: $composerState.isModelSheetPresented) {
+            if isCloudModelTargetActive {
+                CloudConfigSettingsView(sharedSettings: sharedSettings, store: MacGatewayStore.shared)
+                    .environment(router)
+                    .amberFloatingSheet(detents: [.large])
+            } else {
+                ComposerModelSheet(sharedSettings: sharedSettings, currentModel: composerCurrentModelSelection) { model in
+                    sharedSettings.setCurrentAssistantChatModelId(model.id)
+                    sharedSettings.syncLegacySettingsStoreForCurrentChat(settingsStore)
+                    viewModel.reasoningLevel = sharedSettings.currentAssistantReasoningLevel()
+                    viewModel.bumpMessageRevision(reason: .settingsRefresh)
+                    composerState.isModelSheetPresented = false
+                }
+                .amberFloatingSheet(detents: [.medium, .large])
+            }
         }
         .sheet(item: $messageEditDraft) { draft in
             ChatMessageEditSheet(draft: draft) { messageId, newText in

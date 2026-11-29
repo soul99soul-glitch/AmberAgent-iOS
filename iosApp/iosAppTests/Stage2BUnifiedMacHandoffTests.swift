@@ -1277,4 +1277,147 @@ struct Stage2BUnifiedMacHandoffTests {
         #expect(projection.runs.count == 1)
         #expect(projection.standalone.map(\.id) == [standaloneApproval.id])
     }
+
+    @Test @MainActor func unifiedDelegatedRunsStayChronologicalOldestFirstAcrossDirectRepliesAndInflightSubmissions() async throws {
+        let convId = "conv-order-chronological"
+        let reqFirst = "550e8400-e29b-41d4-a716-446655441001"
+        let reqSecond = "550e8400-e29b-41d4-a716-446655441002"
+        let transport: MacGatewayClient.Transport = { request, _ in
+            let url = try #require(request.url)
+            if request.httpMethod == "POST", url.path == "/v2/dialogue/messages" {
+                let body = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+                if body.contains(reqFirst) {
+                    return Self.jsonResponse(url: url, status: 202, json: """
+                        {"eventId":"evt-in-1","requestId":"\(reqFirst)","topicId":"topic-1",
+                         "workItemIds":[],"state":"received","replayed":false}
+                        """)
+                }
+                if body.contains(reqSecond) {
+                    return Self.jsonResponse(url: url, status: 202, json: """
+                        {"eventId":"evt-in-2","requestId":"\(reqSecond)","topicId":"topic-2",
+                         "workItemIds":[],"state":"received","replayed":false}
+                        """)
+                }
+            }
+            return Self.jsonResponse(url: url, status: 200, json: #"{"items":[],"nextCursor":0}"#)
+        }
+        let (store, defaults, suiteName) = try makeTestStore(suiteSuffix: "ChronologicalOrder", transport: transport)
+        defer {
+            store.stopCloudDialoguePolling()
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        // 1. Both inflight (no server events yet): first sent must stay above second sent.
+        _ = try await store.delegateInUnifiedTimeline(
+            to: .cloud, text: "大宋的白月光", conversationId: convId, requestId: reqFirst
+        ).get()
+        store.stopCloudDialoguePolling()
+        _ = try await store.delegateInUnifiedTimeline(
+            to: .cloud, text: "我是说，大宋的白月光是你赵匡胤", conversationId: convId, requestId: reqSecond
+        ).get()
+        store.stopCloudDialoguePolling()
+
+        let bothInflight = store.allUnifiedDelegatedRuns(for: convId)
+        #expect(bothInflight.map(\.promptText) == ["大宋的白月光", "我是说，大宋的白月光是你赵匡胤"])
+
+        // 2. First completes via directReply (seq 10) while second is still inflight awaiting progress.
+        let directReplyJSON = """
+        {
+          "items": [
+            {
+              "seq": 10,
+              "id": "evt-reply-1",
+              "kind": "assistant_reply",
+              "role": "assistant",
+              "text": "论国事，俺的白月光是燕云十六州。",
+              "topicId": "topic-1",
+              "outcome": "completed",
+              "causedByRequestId": "\(reqFirst)",
+              "causedByInputId": "evt-in-1",
+              "conversationId": "\(convId)"
+            }
+          ],
+          "nextCursor": 10,
+          "conversationId": "\(convId)"
+        }
+        """
+        store.ingestCloudDialogueEventsPage(
+            try JSONDecoder().decode(MacGatewayCloudDialogueEventsPage.self, from: Data(directReplyJSON.utf8)),
+            requestedAfter: 0
+        )
+
+        let firstDoneSecondInflight = store.allUnifiedDelegatedRuns(for: convId)
+        #expect(firstDoneSecondInflight.map(\.promptText) == ["大宋的白月光", "我是说，大宋的白月光是你赵匡胤"])
+        #expect(firstDoneSecondInflight.first?.badge == .completed)
+        #expect(firstDoneSecondInflight.last?.badge == .running)
+
+        // 3. Second later progresses as a workItem (seq 12): older directReply (seq 10) still stays above it.
+        let secondProgressJSON = """
+        {
+          "items": [
+            {
+              "seq": 12,
+              "id": "evt-work-2",
+              "kind": "process_event",
+              "role": "system",
+              "text": "云端正在思考…",
+              "topicId": "topic-2",
+              "workItemId": "work:second-2",
+              "causedByRequestId": "\(reqSecond)",
+              "conversationId": "\(convId)"
+            }
+          ],
+          "nextCursor": 12,
+          "conversationId": "\(convId)"
+        }
+        """
+        store.ingestCloudDialogueEventsPage(
+            try JSONDecoder().decode(MacGatewayCloudDialogueEventsPage.self, from: Data(secondProgressJSON.utf8)),
+            requestedAfter: 10
+        )
+
+        let firstDoneSecondWorkItem = store.allUnifiedDelegatedRuns(for: convId)
+        #expect(firstDoneSecondWorkItem.map(\.promptText) == ["大宋的白月光", "我是说，大宋的白月光是你赵匡胤"])
+    }
+
+    @Test func composerModelDisplayLabelFollowsSelectedExecutionTarget() {
+        // Cloud target displays cloud model or loading/unconfigured label, never local model.
+        #expect(
+            ChatView.composerModelDisplayLabel(
+                isCloudTarget: true, isMacTarget: false,
+                cloudModelId: "gpt-5.4-cloud", cloudLoading: false,
+                macModelId: nil, localModelId: "local-gpt-4o"
+            ) == "gpt-5.4-cloud"
+        )
+        #expect(
+            ChatView.composerModelDisplayLabel(
+                isCloudTarget: true, isMacTarget: false,
+                cloudModelId: nil, cloudLoading: true,
+                macModelId: nil, localModelId: "local-gpt-4o"
+            ) == "云端模型…"
+        )
+        #expect(
+            ChatView.composerModelDisplayLabel(
+                isCloudTarget: true, isMacTarget: false,
+                cloudModelId: "  ", cloudLoading: false,
+                macModelId: nil, localModelId: "local-gpt-4o"
+            ) == "未配置云端模型"
+        )
+        // Mac target displays Mac model if available or neutral label, never local model.
+        #expect(
+            ChatView.composerModelDisplayLabel(
+                isCloudTarget: false, isMacTarget: true,
+                cloudModelId: "gpt-5.4-cloud", cloudLoading: false,
+                macModelId: nil, localModelId: "local-gpt-4o"
+            ) == "Mac 端模型"
+        )
+        // Local target retains local model id.
+        #expect(
+            ChatView.composerModelDisplayLabel(
+                isCloudTarget: false, isMacTarget: false,
+                cloudModelId: "gpt-5.4-cloud", cloudLoading: false,
+                macModelId: nil, localModelId: "local-gpt-4o"
+            ) == "local-gpt-4o"
+        )
+    }
 }

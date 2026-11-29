@@ -463,6 +463,9 @@ struct UnifiedDelegatedTimelineStreamView: View {
 
     @Environment(\.locale) private var locale
     @State private var runs: [MacDelegatedTimelineRun] = []
+    @State private var hydratedConversationKey: String?
+    @State private var animateResultRunIDs: Set<String> = []
+    @State private var seenResultRunIDs: Set<String> = []
     @State private var actionError: String?
     private let store = MacGatewayStore.shared
 
@@ -473,6 +476,7 @@ struct UnifiedDelegatedTimelineStreamView: View {
                     let targetSlot = store.slot(for: run.endpointRole)
                     UnifiedDelegatedTimelineTurnView(
                         run: run,
+                        shouldAnimateResultEntrance: animateResultRunIDs.contains(run.id),
                         onRecheckPending: {
                             performAction { try await targetSlot.recheckPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId).get() }
                         },
@@ -516,12 +520,30 @@ struct UnifiedDelegatedTimelineStreamView: View {
             }
         }
         .task(id: "\(conversationId ?? "")|\(locale.identifier)") {
+            let taskKey = "\(conversationId ?? "")|\(locale.identifier)"
             let updates = Observations { @MainActor in
                 let approvals = store.allActiveApprovalCardItems(for: conversationId)
                 return store.allUnifiedDelegatedRuns(for: conversationId, approvals: approvals)
             }
             for await update in updates {
                 guard !Task.isCancelled else { break }
+                let resultIDs = Set(update.compactMap { run -> String? in
+                    guard let text = run.resultText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !text.isEmpty else { return nil }
+                    return run.id
+                })
+                if hydratedConversationKey != taskKey {
+                    // Cold load / conversation switch: mark existing completed runs as already seen so they never replay entrance fade.
+                    hydratedConversationKey = taskKey
+                    seenResultRunIDs = resultIDs
+                    animateResultRunIDs = []
+                } else {
+                    let newlyArrived = resultIDs.subtracting(seenResultRunIDs)
+                    if !newlyArrived.isEmpty {
+                        animateResultRunIDs.formUnion(newlyArrived)
+                        seenResultRunIDs.formUnion(newlyArrived)
+                    }
+                }
                 if runs != update { runs = update }
             }
         }
@@ -572,6 +594,7 @@ private struct UnifiedDelegatedTimelineTurnView: View {
     }
 
     let run: MacDelegatedTimelineRun
+    let shouldAnimateResultEntrance: Bool
     let onRecheckPending: () -> Void
     let onCancelPending: () -> Void
     let onRecheckUnknown: () -> Void
@@ -581,7 +604,11 @@ private struct UnifiedDelegatedTimelineTurnView: View {
     let onStop: () -> Void
     let onOpenApproval: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.chatCompletionFeedback) private var completionFeedback
     @State private var pendingConfirmation: PendingConfirmation? = nil
+    @State private var resultRevealed = false
+    @State private var completionAnimation = ChatReplyCompletionAnimation()
 
     private var trimmedResultText: String? {
         guard let raw = run.resultText?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -611,20 +638,46 @@ private struct UnifiedDelegatedTimelineTurnView: View {
     }
 
     var body: some View {
+        let userEntranceKey = run.requestId.map { "unified-user:\($0)" }
         VStack(alignment: .leading, spacing: 0) {
             ChatUserMessageRow {
                 ChatUserBubble(text: run.promptText)
             }
+            .chatUserSendEntrance(key: userEntranceKey)
             .padding(.top, 14)
 
             ChatAssistantStack {
                 ChatAgentName(sourceSuffix: run.endpointRole.assistantSourceSuffix)
 
                 if let resultText = trimmedResultText {
+                    let effectiveOpacity = (shouldAnimateResultEntrance && !reduceMotion && !resultRevealed)
+                        ? 0.0
+                        : completionAnimation.opacity
                     ChatAssistantText {
                         ChatAssistantMarkdownView(
                             markdown: resultText,
                             renderCacheNamespace: "unified-remote:\(run.id)"
+                        )
+                    }
+                    .opacity(effectiveOpacity)
+                    .onAppear {
+                        guard shouldAnimateResultEntrance else {
+                            resultRevealed = true
+                            return
+                        }
+                        if reduceMotion {
+                            resultRevealed = true
+                        } else if !resultRevealed {
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                resultRevealed = true
+                            }
+                        }
+                        completionFeedback?.didDrain(
+                            runID: run.workItemId ?? run.requestId ?? run.id,
+                            messageID: run.id,
+                            partIndex: 0,
+                            text: resultText,
+                            onCompletion: { completionAnimation.play(reduceMotion: reduceMotion) }
                         )
                     }
                     if run.badge != .completed,

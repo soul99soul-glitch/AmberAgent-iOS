@@ -460,9 +460,10 @@ extension ChatView {
                                                     .composerDockGlass(cornerRadius: 15)
                                             }
                                             .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.96, haptic: .selection))
+                                            .disabled(!composerModelPickerEnabled)
                                             .frame(minHeight: 44)
                                             .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                                            .accessibilityLabel("切换模型，当前 \(composerModelLabel)")
+                                            .accessibilityLabel(composerModelPickerEnabled ? "切换模型，当前 \(composerModelLabel)" : "当前目标模型 \(composerModelLabel)")
 
                                             Spacer()
 
@@ -815,6 +816,7 @@ extension ChatView {
         }
 
         let taken = composerState.takeUnifiedRemoteTarget(executionTarget: effectiveExecutionTarget)
+        ChatUserSendEntranceGate.arm("unified-user:\(request.requestId)")
         viewModel.inputText = ""
         dismissKeyboard()
         scrollToBottomSource = .button
@@ -970,10 +972,19 @@ extension ChatView {
     }
 
     private func openComposerModelSheet() {
+        guard composerModelPickerEnabled else { return }
         composerState.activeComposerPanel = nil
         if let currentText = composerInputController.currentText(),
            currentText != viewModel.inputText {
             viewModel.inputText = currentText
+        }
+        if isCloudModelTargetActive {
+            let cloudStore = MacGatewayStore.shared
+            if cloudStore.cloudConfig == nil, !cloudStore.cloudConfigLoading {
+                Task { @MainActor in
+                    await cloudStore.refreshCloudConfig()
+                }
+            }
         }
         composerState.isModelSheetPresented = true
         Task { @MainActor in
@@ -990,16 +1001,16 @@ extension ChatView {
     private var inputPlaceholder: String {
         if let targetRole = activeUnifiedDelegationRole {
             let placeholderKey: String = if composerState.unifiedMacFollowupWorkItemId != nil {
-                "输入给 \(targetRole.displayName) 任务的补充修改要求…"
+                "补充给 \(targetRole.displayName)任务..."
             } else {
-                "交代给 \(targetRole.displayName) 后台执行（完成后回到当前时间线）…"
+                "发消息给 \(targetRole.displayName)..."
             }
             return IOSAppLocalization.string(placeholderKey, defaultValue: placeholderKey)
         }
         if isCloudMainDialogueActive {
             let cloudKey = effectiveCloudDialogueTarget == nil
-                ? "发消息给云端真身..."
-                : "向当前云端任务追加补充说明..."
+                ? "发消息给 云端..."
+                : "补充当前云端任务..."
             return IOSAppLocalization.string(cloudKey, defaultValue: cloudKey)
         }
         let key: String = switch configurationIssue {
@@ -1098,9 +1109,57 @@ extension ChatView {
             composerState.isModelSheetPresented
     }
 
+    var isCloudModelTargetActive: Bool {
+        isCloudMainDialogueActive || effectiveExecutionTarget == .cloud
+    }
+
+    private var isMacModelTargetActive: Bool {
+        !isCloudMainDialogueActive && effectiveExecutionTarget == .mac
+    }
+
+    private var composerModelPickerEnabled: Bool {
+        if isCloudModelTargetActive { return true }
+        if isMacModelTargetActive { return false }
+        return true
+    }
+
+    static func composerModelDisplayLabel(
+        isCloudTarget: Bool,
+        isMacTarget: Bool,
+        cloudModelId: String?,
+        cloudLoading: Bool,
+        macModelId: String?,
+        localModelId: String
+    ) -> String {
+        if isCloudTarget {
+            if let modelId = cloudModelId?.trimmingCharacters(in: .whitespacesAndNewlines), !modelId.isEmpty {
+                return modelId
+            }
+            return IOSAppLocalization.string(
+                cloudLoading ? "云端模型…" : "未配置云端模型",
+                defaultValue: cloudLoading ? "云端模型…" : "未配置云端模型"
+            )
+        }
+        if isMacTarget {
+            if let modelId = macModelId?.trimmingCharacters(in: .whitespacesAndNewlines), !modelId.isEmpty {
+                return modelId
+            }
+            return IOSAppLocalization.string("Mac 端模型", defaultValue: "Mac 端模型")
+        }
+        let trimmed = localModelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "未选择模型" : trimmed
+    }
+
     private var composerModelLabel: String {
-        let modelId = composerCurrentModelID
-        return modelId.isEmpty ? "未选择模型" : modelId
+        let cloudStore = MacGatewayStore.shared
+        return Self.composerModelDisplayLabel(
+            isCloudTarget: isCloudModelTargetActive,
+            isMacTarget: isMacModelTargetActive,
+            cloudModelId: cloudStore.cloudConfig?.model?.modelId,
+            cloudLoading: cloudStore.cloudConfigLoading,
+            macModelId: cloudStore.macSlot?.cloudConfig?.model?.modelId,
+            localModelId: composerCurrentModelID
+        )
     }
 
     private var composerCurrentModelID: String {
