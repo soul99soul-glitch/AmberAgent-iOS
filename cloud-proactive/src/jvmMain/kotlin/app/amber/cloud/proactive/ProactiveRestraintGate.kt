@@ -54,6 +54,77 @@ data class InterruptionBudgetConfig(
 )
 
 /**
+ * 可配置后台心跳预算与调度参数（对齐共识终稿 §4.2）：
+ * - `intervalMinutes`: 0 表示关闭，启用有效范围 `15..1440`（推荐 30），无第二个 enabled 开关；
+ * - `maxDigsPerDay`: 每日实际补挖次数上限 `0..48`（默认 8）；
+ * - `maxTokensPerDay`: 每日新功能模型 token 上限 `0..500_000`（默认 60_000）；
+ * - `maxDeliveriesPerDay`: 每日主动补充条数上限 `0..5`（默认 2，实际与全局日额取较小值）。
+ */
+data class HeartbeatConfig(
+    val intervalMinutes: Int = DEFAULT_INTERVAL_MINUTES,
+    val maxDigsPerDay: Int = DEFAULT_MAX_DIGS_PER_DAY,
+    val maxTokensPerDay: Int = DEFAULT_MAX_TOKENS_PER_DAY,
+    val maxDeliveriesPerDay: Int = DEFAULT_MAX_DELIVERIES_PER_DAY,
+) {
+    val isEnabled: Boolean
+        get() = intervalMinutes > 0
+
+    init {
+        validateIntervalMinutes(intervalMinutes)
+        validateMaxDigsPerDay(maxDigsPerDay)
+        validateMaxTokensPerDay(maxTokensPerDay)
+        validateMaxDeliveriesPerDay(maxDeliveriesPerDay)
+    }
+
+    companion object {
+        const val DEFAULT_INTERVAL_MINUTES = 0
+        const val RECOMMENDED_INTERVAL_MINUTES = 30
+        const val MIN_ACTIVE_INTERVAL_MINUTES = 15
+        const val MAX_INTERVAL_MINUTES = 1_440
+        const val DEFAULT_MAX_DIGS_PER_DAY = 8
+        const val MAX_DIGS_PER_DAY = 48
+        const val DEFAULT_MAX_TOKENS_PER_DAY = 60_000
+        const val MAX_TOKENS_PER_DAY = 500_000
+        const val DEFAULT_MAX_DELIVERIES_PER_DAY = 2
+        const val MAX_DELIVERIES_PER_DAY = 5
+
+        fun validateIntervalMinutes(value: Int) {
+            require(value == 0 || value in MIN_ACTIVE_INTERVAL_MINUTES..MAX_INTERVAL_MINUTES) {
+                "heartbeatIntervalMinutes 必须为 0（关闭）或 $MIN_ACTIVE_INTERVAL_MINUTES..$MAX_INTERVAL_MINUTES 之间的整数"
+            }
+        }
+
+        fun validateMaxDigsPerDay(value: Int) {
+            require(value in 0..MAX_DIGS_PER_DAY) {
+                "heartbeatMaxDigsPerDay 必须在 0..$MAX_DIGS_PER_DAY 之间"
+            }
+        }
+
+        fun validateMaxTokensPerDay(value: Int) {
+            require(value in 0..MAX_TOKENS_PER_DAY) {
+                "heartbeatMaxTokensPerDay 必须在 0..$MAX_TOKENS_PER_DAY 之间"
+            }
+        }
+
+        fun validateMaxDeliveriesPerDay(value: Int) {
+            require(value in 0..MAX_DELIVERIES_PER_DAY) {
+                "heartbeatMaxDeliveriesPerDay 必须在 0..$MAX_DELIVERIES_PER_DAY 之间"
+            }
+        }
+    }
+}
+
+/**
+ * 单次新功能模型调用的当日 token 原子预留凭据（§4.3.2）。
+ * 预留时即按上界持久化计入当日消耗；完成后按真实 usage 结算释放多余额度，崩溃/超时/缺失 usage 则保守保留上界。
+ */
+data class HeartbeatTokenReservation(
+    val id: String,
+    val day: LocalDate,
+    val reservedTokens: Int,
+)
+
+/**
  * 节制阀门裁决结果。
  */
 sealed class RestraintVerdict {
@@ -115,15 +186,27 @@ data class RestraintStatusSnapshot(
     val pulseTime: String = "08:30",
     val commitmentExtractionEnabled: Boolean = true,
     val mutedTopics: List<MutedTopicDto> = emptyList(),
+    val heartbeatIntervalMinutes: Int = HeartbeatConfig.DEFAULT_INTERVAL_MINUTES,
+    val heartbeatMaxDigsPerDay: Int = HeartbeatConfig.DEFAULT_MAX_DIGS_PER_DAY,
+    val heartbeatMaxTokensPerDay: Int = HeartbeatConfig.DEFAULT_MAX_TOKENS_PER_DAY,
+    val heartbeatMaxDeliveriesPerDay: Int = HeartbeatConfig.DEFAULT_MAX_DELIVERIES_PER_DAY,
+    val heartbeatDigsToday: Int = 0,
+    val heartbeatTokensUsedToday: Int = 0,
+    val heartbeatTokensReservedToday: Int = 0,
+    val heartbeatDeliveriesToday: Int = 0,
+    val heartbeatLastCheckAtMs: Long? = null,
+    val heartbeatNextEligibleAtMs: Long? = null,
+    val heartbeatConfigVersion: Long = 0L,
 )
 
 /**
- * 四维节制守门员（静默时段 + 打扰预算桶 + 渠道分级 + 负反馈自动降频），支持 0600 原子持久化。
+ * 四维节制守门员（静默时段 + 打扰预算桶 + 渠道分级 + 负反馈自动降频）与可配置心跳预算守门，支持 0600 原子持久化。
  */
 class ProactiveRestraintGate(
     quietHours: QuietHoursConfig = QuietHoursConfig(),
     budgetConfig: InterruptionBudgetConfig = InterruptionBudgetConfig(),
     private val persistenceFile: File? = null,
+    private val heartbeatSeed: HeartbeatConfig = HeartbeatConfig(),
 ) {
     @Serializable
     private data class PersistedRestraintState(
@@ -148,12 +231,24 @@ class ProactiveRestraintGate(
         val urgentDay: String? = null,
         val urgentPushesToday: Int = 0,
         val pendingFeedbackByTopic: Map<String, String> = emptyMap(),
+        val heartbeatIntervalMinutes: Int? = null,
+        val heartbeatMaxDigsPerDay: Int? = null,
+        val heartbeatMaxTokensPerDay: Int? = null,
+        val heartbeatMaxDeliveriesPerDay: Int? = null,
+        val heartbeatDay: String? = null,
+        val heartbeatDigsToday: Int = 0,
+        val heartbeatTokensToday: Int = 0,
+        val heartbeatDeliveriesToday: Int = 0,
+        val heartbeatLastCheckAtMs: Long? = null,
+        val heartbeatConfigVersion: Long = 0L,
+        val consumedHeartbeatSignalIds: List<String> = emptyList(),
     )
 
     companion object {
         private const val MAX_PULSE_ITEMS = 100
         private const val MAX_APPLIED_FEEDBACK_KEYS = 500
         private const val MAX_PENDING_FEEDBACK_TOPICS = 500
+        private const val MAX_CONSUMED_HEARTBEAT_SIGNALS = 200
         private const val MAX_DAILY_URGENT_PUSHES = 10
         private val HH_MM_REGEX = Regex("""^([01]\d|2[0-3]):[0-5]\d$""")
         private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
@@ -174,6 +269,10 @@ class ProactiveRestraintGate(
     var budgetConfig: InterruptionBudgetConfig = budgetConfig
         private set
 
+    @Volatile
+    var heartbeatConfig: HeartbeatConfig = heartbeatSeed
+        private set
+
     private var currentDay: LocalDate? = null
     private var pushesToday: Int = 0
     private var urgentDay: LocalDate? = null
@@ -189,6 +288,17 @@ class ProactiveRestraintGate(
     private val bufferedExpiredWakeupIds = LinkedHashSet<String>()
     private val appliedFeedbackKeys = LinkedHashSet<String>()
     private val pendingFeedbackByTopic = LinkedHashMap<String, String>()
+
+    private var heartbeatDay: LocalDate? = null
+    private var heartbeatDigsToday: Int = 0
+    private var heartbeatTokensToday: Int = 0
+    private var heartbeatDeliveriesToday: Int = 0
+    private var heartbeatLastCheckAtMs: Long? = null
+    private var heartbeatConfigVersion: Long = 0L
+    private val consumedHeartbeatSignalIds = LinkedHashSet<String>()
+    private val activeTokenReservations = LinkedHashMap<String, HeartbeatTokenReservation>()
+    private var tokenReservationSeq: Long = 0L
+
     private var committedState: PersistedRestraintState? = null
 
     init {
@@ -205,6 +315,11 @@ class ProactiveRestraintGate(
         pulseEnabled: Boolean? = null,
         pulseTime: String? = null,
         commitmentExtractionEnabled: Boolean? = null,
+        heartbeatIntervalMinutes: Int? = null,
+        heartbeatMaxDigsPerDay: Int? = null,
+        heartbeatMaxTokensPerDay: Int? = null,
+        heartbeatMaxDeliveriesPerDay: Int? = null,
+        nowEpochMs: Long = System.currentTimeMillis(),
     ): RestraintStatusSnapshot {
         val nextStart = quietHoursStart?.trim()?.let { LocalTime.parse(it) } ?: quietHours.start
         val nextEnd = quietHoursEnd?.trim()?.let { LocalTime.parse(it) } ?: quietHours.end
@@ -221,25 +336,65 @@ class ProactiveRestraintGate(
         }
         val nextCommitmentExtractionEnabled = commitmentExtractionEnabled ?: this.commitmentExtractionEnabled
 
+        val nextHeartbeatInterval = heartbeatIntervalMinutes ?: heartbeatConfig.intervalMinutes
+        val nextHeartbeatMaxDigs = heartbeatMaxDigsPerDay ?: heartbeatConfig.maxDigsPerDay
+        val nextHeartbeatMaxTokens = heartbeatMaxTokensPerDay ?: heartbeatConfig.maxTokensPerDay
+        val nextHeartbeatMaxDeliveries = heartbeatMaxDeliveriesPerDay ?: heartbeatConfig.maxDeliveriesPerDay
+        val nextHeartbeat = HeartbeatConfig(
+            intervalMinutes = nextHeartbeatInterval,
+            maxDigsPerDay = nextHeartbeatMaxDigs,
+            maxTokensPerDay = nextHeartbeatMaxTokens,
+            maxDeliveriesPerDay = nextHeartbeatMaxDeliveries,
+        )
+        val heartbeatChanged = nextHeartbeat != heartbeatConfig
+        val nextVersion = if (heartbeatChanged) heartbeatConfigVersion + 1L else heartbeatConfigVersion
+
         persistToDisk(
             quiet = nextQuiet,
             budget = nextBudget,
             pulseEnabledValue = nextPulseEnabled,
             pulseTimeValue = nextPulseTime,
             commitmentExtractionEnabledValue = nextCommitmentExtractionEnabled,
+            heartbeatValue = nextHeartbeat,
+            heartbeatConfigVersionValue = nextVersion,
         )
         quietHours = nextQuiet
         budgetConfig = nextBudget
         this.pulseEnabled = nextPulseEnabled
         this.pulseTime = nextPulseTime
         this.commitmentExtractionEnabled = nextCommitmentExtractionEnabled
-        return statusSnapshot()
+        this.heartbeatConfig = nextHeartbeat
+        this.heartbeatConfigVersion = nextVersion
+        return statusSnapshot(nowEpochMs)
     }
 
     @Synchronized
     fun statusSnapshot(nowEpochMs: Long = System.currentTimeMillis()): RestraintStatusSnapshot {
         val today = Instant.ofEpochMilli(nowEpochMs).atZone(budgetConfig.zoneId).toLocalDate()
-        val effectivePushesToday = if (currentDay == today) pushesToday else 0
+        val effectivePushesToday = when {
+            currentDay == today -> pushesToday
+            currentDay?.isAfter(today) == true -> pushesToday
+            else -> 0
+        }
+        val effectiveHeartbeatDigs = when {
+            heartbeatDay == today -> heartbeatDigsToday
+            heartbeatDay?.isAfter(today) == true -> heartbeatDigsToday
+            else -> 0
+        }
+        val effectiveHeartbeatTokens = when {
+            heartbeatDay == today -> heartbeatTokensToday
+            heartbeatDay?.isAfter(today) == true -> heartbeatTokensToday
+            else -> 0
+        }
+        val effectiveHeartbeatDeliveries = when {
+            heartbeatDay == today -> heartbeatDeliveriesToday
+            heartbeatDay?.isAfter(today) == true -> heartbeatDeliveriesToday
+            else -> 0
+        }
+        val effectiveReserved = activeTokenReservations.values
+            .filter { it.day == heartbeatDay || it.day == today }
+            .sumOf { it.reservedTokens }
+        val nextEligibleAtMs = computeNextEligibleHeartbeatAtMsLocked(nowEpochMs)
         val activeMutedTopics = mutedUntilByTopic.entries
             .filter { nowEpochMs < it.value }
             .sortedBy { it.key }
@@ -258,7 +413,256 @@ class ProactiveRestraintGate(
             pulseTime = pulseTime.format(TIME_FMT),
             commitmentExtractionEnabled = commitmentExtractionEnabled,
             mutedTopics = activeMutedTopics,
+            heartbeatIntervalMinutes = heartbeatConfig.intervalMinutes,
+            heartbeatMaxDigsPerDay = heartbeatConfig.maxDigsPerDay,
+            heartbeatMaxTokensPerDay = heartbeatConfig.maxTokensPerDay,
+            heartbeatMaxDeliveriesPerDay = heartbeatConfig.maxDeliveriesPerDay,
+            heartbeatDigsToday = effectiveHeartbeatDigs,
+            heartbeatTokensUsedToday = effectiveHeartbeatTokens,
+            heartbeatTokensReservedToday = effectiveReserved,
+            heartbeatDeliveriesToday = effectiveHeartbeatDeliveries,
+            heartbeatLastCheckAtMs = heartbeatLastCheckAtMs,
+            heartbeatNextEligibleAtMs = nextEligibleAtMs,
+            heartbeatConfigVersion = heartbeatConfigVersion,
         )
+    }
+
+    private fun computeNextEligibleHeartbeatAtMsLocked(nowEpochMs: Long): Long? {
+        if (!heartbeatConfig.isEnabled) return null
+        val intervalMs = heartbeatConfig.intervalMinutes * 60_000L
+        val base = heartbeatLastCheckAtMs?.let { it + intervalMs } ?: nowEpochMs
+        return maxOf(base, nowEpochMs)
+    }
+
+    /**
+     * 按配置时区滚动心跳自然日计数；时钟回拨（`today < heartbeatDay`）严禁重开日额。
+     * 返回 true 表示当前日期已被重置（dirty）。
+     */
+    private fun rolloverHeartbeatDayLocked(nowEpochMs: Long): Boolean {
+        val today = Instant.ofEpochMilli(nowEpochMs).atZone(budgetConfig.zoneId).toLocalDate()
+        val recorded = heartbeatDay
+        if (recorded == today) return false
+        if (recorded != null && recorded.isAfter(today)) {
+            // Clock rollback: never reopen daily quotas.
+            return false
+        }
+        heartbeatDay = today
+        heartbeatDigsToday = 0
+        heartbeatTokensToday = 0
+        heartbeatDeliveriesToday = 0
+        return true
+    }
+
+    @Synchronized
+    fun currentHeartbeatConfigVersion(): Long = heartbeatConfigVersion
+
+    /**
+     * 判断当前时刻是否具备一次心跳调度资格（§4.2 & §4.3.1）：
+     * - 心跳未关闭（intervalMinutes > 0）；
+     * - 不处于静默时段；
+     * - 距上次检查已满 `intervalMinutes`（时钟回拨不触发，时钟前跳仅触发本次）。
+     */
+    @Synchronized
+    fun isHeartbeatTickDue(nowEpochMs: Long): Boolean {
+        if (!heartbeatConfig.isEnabled) return false
+        if (quietHours.isInQuietHours(nowEpochMs)) return false
+        val last = heartbeatLastCheckAtMs ?: return true
+        if (nowEpochMs < last) return false
+        val intervalMs = heartbeatConfig.intervalMinutes * 60_000L
+        return (nowEpochMs - last) >= intervalMs
+    }
+
+    /**
+     * 判断当日是否还有剩余补挖额度（不含静默时段检查）。
+     */
+    @Synchronized
+    fun hasRemainingHeartbeatDigs(nowEpochMs: Long): Boolean {
+        rolloverHeartbeatDayLocked(nowEpochMs)
+        return heartbeatConfig.maxDigsPerDay > 0 && heartbeatDigsToday < heartbeatConfig.maxDigsPerDay
+    }
+
+    /**
+     * 记录一次心跳检查完成时间，防止时钟前跳或重启后补跑错过的所有 tick。
+     */
+    @Synchronized
+    fun recordHeartbeatCheck(nowEpochMs: Long) {
+        rolloverHeartbeatDayLocked(nowEpochMs)
+        val prev = heartbeatLastCheckAtMs
+        if (prev == null || nowEpochMs >= prev) {
+            heartbeatLastCheckAtMs = nowEpochMs
+            persistToDisk()
+        }
+    }
+
+    /**
+     * 出站前原子占用一次当日补挖额度（调用真正发出即记一次，包括超时；离线/关机/撤权在调用前拦截不扣额）。
+     */
+    @Synchronized
+    fun tryConsumeHeartbeatDig(nowEpochMs: Long): Boolean {
+        if (!heartbeatConfig.isEnabled) return false
+        if (quietHours.isInQuietHours(nowEpochMs)) return false
+        rolloverHeartbeatDayLocked(nowEpochMs)
+        if (heartbeatConfig.maxDigsPerDay <= 0 || heartbeatDigsToday >= heartbeatConfig.maxDigsPerDay) {
+            return false
+        }
+        heartbeatDigsToday += 1
+        val prev = heartbeatLastCheckAtMs
+        if (prev == null || nowEpochMs >= prev) {
+            heartbeatLastCheckAtMs = nowEpochMs
+        }
+        persistToDisk()
+        return true
+    }
+
+    /**
+     * 为单次新功能模型调用原子预留当日 token 额度（输入上界 + 可强制最大输出）。
+     * 预留时即按上界持久化计入 `heartbeatTokensToday`；结算时按实际 usage 退还多余部分。
+     * 崩溃/超时/缺失 usage 时自然按上界保守记账。
+     */
+    @Synchronized
+    fun reserveHeartbeatTokens(estimatedUpperBoundTokens: Int, nowEpochMs: Long): HeartbeatTokenReservation? {
+        if (estimatedUpperBoundTokens <= 0) return null
+        if (heartbeatConfig.maxTokensPerDay <= 0) return null
+        rolloverHeartbeatDayLocked(nowEpochMs)
+        if (heartbeatTokensToday + estimatedUpperBoundTokens > heartbeatConfig.maxTokensPerDay) {
+            return null
+        }
+        val day = heartbeatDay ?: Instant.ofEpochMilli(nowEpochMs).atZone(budgetConfig.zoneId).toLocalDate()
+        val id = "tok_${++tokenReservationSeq}_${nowEpochMs}"
+        val reservation = HeartbeatTokenReservation(id = id, day = day, reservedTokens = estimatedUpperBoundTokens)
+        heartbeatTokensToday += estimatedUpperBoundTokens
+        activeTokenReservations[id] = reservation
+        try {
+            persistToDisk()
+        } catch (t: Throwable) {
+            activeTokenReservations.remove(id)
+            throw t
+        }
+        return reservation
+    }
+
+    /**
+     * 结算一次 token 预留：
+     * - `actualUsedTokens != null`：释放多预留部分（或补记超额部分），并落盘；
+     * - `actualUsedTokens == null`（缺失 usage / 超时 / 失败）：保留预留上界不变，仅清除活跃预留标记。
+     */
+    @Synchronized
+    fun settleHeartbeatTokens(
+        reservation: HeartbeatTokenReservation,
+        actualUsedTokens: Int?,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ) {
+        val removed = activeTokenReservations.remove(reservation.id) ?: return
+        rolloverHeartbeatDayLocked(nowEpochMs)
+        if (actualUsedTokens != null && actualUsedTokens >= 0 && heartbeatDay == removed.day) {
+            val delta = actualUsedTokens - removed.reservedTokens
+            heartbeatTokensToday = (heartbeatTokensToday + delta).coerceAtLeast(0)
+            persistToDisk()
+        }
+    }
+
+    @Synchronized
+    fun remainingHeartbeatTokensToday(nowEpochMs: Long): Int {
+        rolloverHeartbeatDayLocked(nowEpochMs)
+        return (heartbeatConfig.maxTokensPerDay - heartbeatTokensToday).coerceAtLeast(0)
+    }
+
+    @Synchronized
+    fun hasConsumedHeartbeatSignal(signalId: String): Boolean {
+        val clean = signalId.trim()
+        return clean.isNotEmpty() && clean in consumedHeartbeatSignalIds
+    }
+
+    /**
+     * 心跳/补挖补充消息的最终单次消费型守门（§4.2 & §4.3.5）：
+     * - 同一 `signalId` 在 gate 持久化状态中仅扣额一次，崩溃重放不重复扣额；
+     * - 校验心跳开启、静默时段、全局日额与 `heartbeatMaxDeliveriesPerDay` 的较小值、话题冷却与静音；
+     * - 私有来源（`isPrivateSource = true`）严禁写入晨报缓冲，且强制静默投递（`silentDelivery = true`）。
+     */
+    @Synchronized
+    fun evaluateAndConsumeHeartbeatDelivery(
+        signalId: String,
+        topicKey: String,
+        summary: String,
+        score: Int,
+        noteworthy: Boolean,
+        nowEpochMs: Long,
+        isPrivateSource: Boolean,
+    ): RestraintVerdict {
+        val cleanSignalId = signalId.trim()
+        require(cleanSignalId.isNotEmpty()) { "signalId 不能为空" }
+
+        if (!heartbeatConfig.isEnabled) {
+            return RestraintVerdict.DeferredByBudget(
+                reason = "后台心跳已关闭，撤销待发布资格",
+                bufferedForMorningBriefing = false,
+            )
+        }
+        rolloverHeartbeatDayLocked(nowEpochMs)
+        val effectiveDailyCap = minOf(heartbeatConfig.maxDeliveriesPerDay, budgetConfig.dailyMaxPushes)
+        if (effectiveDailyCap <= 0) {
+            return RestraintVerdict.DeferredByBudget(
+                reason = "每日主动补充上限为 0",
+                bufferedForMorningBriefing = false,
+            )
+        }
+        // Idempotent replay after crash between gate persist and SQLite append: never double-charge.
+        if (cleanSignalId in consumedHeartbeatSignalIds) {
+            val tier = when {
+                isPrivateSource -> 2
+                score >= 20 -> 3
+                score >= 14 -> 2
+                else -> 1
+            }
+            return RestraintVerdict.AllowedToPush(
+                remainingDailyBudget = (effectiveDailyCap - heartbeatDeliveriesToday).coerceAtLeast(0),
+                tier = tier,
+                silentDelivery = isPrivateSource || tier <= 2,
+                urgency = ProactiveUrgency.NORMAL,
+            )
+        }
+        if (heartbeatDeliveriesToday >= effectiveDailyCap) {
+            return RestraintVerdict.DeferredByBudget(
+                reason = "今日主动补充条数已达上限 ($effectiveDailyCap 条/天)",
+                bufferedForMorningBriefing = false,
+            )
+        }
+
+        val verdict = evaluateAndConsume(
+            topicKey = topicKey,
+            summary = if (isPrivateSource) "" else summary,
+            score = score,
+            noteworthy = noteworthy,
+            nowEpochMs = nowEpochMs,
+            isScheduledBriefing = false,
+            urgency = ProactiveUrgency.NORMAL,
+            userRequested = false,
+            signalId = cleanSignalId,
+            allowMorningBuffer = !isPrivateSource,
+        )
+        if (verdict is RestraintVerdict.AllowedToPush) {
+            heartbeatDeliveriesToday += 1
+            consumedHeartbeatSignalIds.add(cleanSignalId)
+            while (consumedHeartbeatSignalIds.size > MAX_CONSUMED_HEARTBEAT_SIGNALS) {
+                val iter = consumedHeartbeatSignalIds.iterator()
+                if (!iter.hasNext()) break
+                iter.next()
+                iter.remove()
+            }
+            persistToDisk()
+            val finalTier = if (isPrivateSource && verdict.tier > 2) 2 else verdict.tier
+            val finalSilent = isPrivateSource || verdict.silentDelivery
+            val remainingCombined = minOf(
+                verdict.remainingDailyBudget,
+                (effectiveDailyCap - heartbeatDeliveriesToday).coerceAtLeast(0),
+            )
+            return verdict.copy(
+                remainingDailyBudget = remainingCombined,
+                tier = finalTier,
+                silentDelivery = finalSilent,
+            )
+        }
+        return verdict
     }
 
     /**
@@ -374,6 +778,7 @@ class ProactiveRestraintGate(
         urgency: ProactiveUrgency = ProactiveUrgency.NORMAL,
         userRequested: Boolean = false,
         signalId: String? = null,
+        allowMorningBuffer: Boolean = true,
     ): RestraintVerdict {
         val cleanSignalId = signalId?.trim()?.takeIf { it.isNotEmpty() }
         val exemptFromImplicitIgnore = isScheduledBriefing || (urgency == ProactiveUrgency.URGENT && userRequested)
@@ -469,13 +874,15 @@ class ProactiveRestraintGate(
 
         // 1. 静默时段硬拦截（默认 23:00–08:00 严禁任何 IM 主动推送，攒入次日晨报）
         if (quietHours.isInQuietHours(nowEpochMs)) {
-            if (noteworthy && summary.isNotBlank()) {
+            val buffered = allowMorningBuffer && noteworthy && summary.isNotBlank()
+            if (buffered) {
                 bufferForMorning(summary)
                 dirty = true
             }
             if (dirty) persistToDisk()
             return RestraintVerdict.SuppressedQuietHours(
                 reason = "当前处于静默时段 (${quietHours.start}–${quietHours.end})，已暂存至次日晨间简报",
+                bufferedForMorningBriefing = buffered,
             )
         }
 
@@ -509,7 +916,7 @@ class ProactiveRestraintGate(
         }
 
         if (!noteworthy || score < effectiveMinScore) {
-            if (noteworthy && score >= budgetConfig.defaultMinScore && summary.isNotBlank()) {
+            if (allowMorningBuffer && noteworthy && score >= budgetConfig.defaultMinScore && summary.isNotBlank()) {
                 bufferForMorning(summary)
                 dirty = true
             }
@@ -525,10 +932,12 @@ class ProactiveRestraintGate(
         // 这里对 >= effectiveMinScore 的事项继续检查冷却与日预算桶
         val lastTopicPush = lastPushByTopic[topicKey]
         if (lastTopicPush != null && nowEpochMs - lastTopicPush < budgetConfig.topicCooldownMs) {
-            bufferForMorning(summary)
+            val buffered = allowMorningBuffer && summary.isNotBlank()
+            if (buffered) bufferForMorning(summary)
             persistToDisk()
             return RestraintVerdict.DeferredByBudget(
                 reason = "同一话题 ($topicKey) 处于冷却间隔内",
+                bufferedForMorningBriefing = buffered,
             )
         }
 
@@ -537,18 +946,22 @@ class ProactiveRestraintGate(
             nowEpochMs - lastGlobalPushEpochMs < budgetConfig.globalCooldownMs &&
             score < 20
         ) {
-            bufferForMorning(summary)
+            val buffered = allowMorningBuffer && summary.isNotBlank()
+            if (buffered) bufferForMorning(summary)
             persistToDisk()
             return RestraintVerdict.DeferredByBudget(
                 reason = "全局主动触达冷却间隔未满",
+                bufferedForMorningBriefing = buffered,
             )
         }
 
         if (pushesToday >= budgetConfig.dailyMaxPushes) {
-            bufferForMorning(summary)
+            val buffered = allowMorningBuffer && summary.isNotBlank()
+            if (buffered) bufferForMorning(summary)
             persistToDisk()
             return RestraintVerdict.DeferredByBudget(
                 reason = "今日主动强触达预算已用尽 (${budgetConfig.dailyMaxPushes} 次/天)，已转入 Pulse 简报汇总",
+                bufferedForMorningBriefing = buffered,
             )
         }
 
@@ -565,7 +978,7 @@ class ProactiveRestraintGate(
                     budgetConfig.defaultMinScore
                 }
                 if (score < updatedMinScore) {
-                    if (score >= budgetConfig.defaultMinScore && summary.isNotBlank()) {
+                    if (allowMorningBuffer && score >= budgetConfig.defaultMinScore && summary.isNotBlank()) {
                         bufferForMorning(summary)
                     }
                     persistToDisk()
@@ -664,6 +1077,33 @@ class ProactiveRestraintGate(
                 recordPendingFeedback(topic, sig)
             }
         }
+        // 旧文件缺字段时仅用 config/env 种子补齐，已持久化的用户选择在重启后绝不被种子覆盖
+        val loadedInterval = state.heartbeatIntervalMinutes?.takeIf {
+            it == 0 || it in HeartbeatConfig.MIN_ACTIVE_INTERVAL_MINUTES..HeartbeatConfig.MAX_INTERVAL_MINUTES
+        } ?: heartbeatSeed.intervalMinutes
+        val loadedMaxDigs = state.heartbeatMaxDigsPerDay?.takeIf {
+            it in 0..HeartbeatConfig.MAX_DIGS_PER_DAY
+        } ?: heartbeatSeed.maxDigsPerDay
+        val loadedMaxTokens = state.heartbeatMaxTokensPerDay?.takeIf {
+            it in 0..HeartbeatConfig.MAX_TOKENS_PER_DAY
+        } ?: heartbeatSeed.maxTokensPerDay
+        val loadedMaxDeliveries = state.heartbeatMaxDeliveriesPerDay?.takeIf {
+            it in 0..HeartbeatConfig.MAX_DELIVERIES_PER_DAY
+        } ?: heartbeatSeed.maxDeliveriesPerDay
+        heartbeatConfig = HeartbeatConfig(
+            intervalMinutes = loadedInterval,
+            maxDigsPerDay = loadedMaxDigs,
+            maxTokensPerDay = loadedMaxTokens,
+            maxDeliveriesPerDay = loadedMaxDeliveries,
+        )
+        heartbeatDay = state.heartbeatDay?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        heartbeatDigsToday = state.heartbeatDigsToday.coerceAtLeast(0)
+        heartbeatTokensToday = state.heartbeatTokensToday.coerceAtLeast(0)
+        heartbeatDeliveriesToday = state.heartbeatDeliveriesToday.coerceAtLeast(0)
+        heartbeatLastCheckAtMs = state.heartbeatLastCheckAtMs
+        heartbeatConfigVersion = state.heartbeatConfigVersion.coerceAtLeast(0L)
+        consumedHeartbeatSignalIds.clear()
+        consumedHeartbeatSignalIds.addAll(state.consumedHeartbeatSignalIds.takeLast(MAX_CONSUMED_HEARTBEAT_SIGNALS))
     }
 
     private fun persistToDisk(
@@ -672,9 +1112,19 @@ class ProactiveRestraintGate(
         pulseEnabledValue: Boolean = pulseEnabled,
         pulseTimeValue: LocalTime = pulseTime,
         commitmentExtractionEnabledValue: Boolean = commitmentExtractionEnabled,
+        heartbeatValue: HeartbeatConfig = heartbeatConfig,
+        heartbeatConfigVersionValue: Long = heartbeatConfigVersion,
     ) {
         val file = persistenceFile ?: return
-        val state = stateSnapshot(quiet, budget, pulseEnabledValue, pulseTimeValue, commitmentExtractionEnabledValue)
+        val state = stateSnapshot(
+            quiet = quiet,
+            budget = budget,
+            pulseEnabledValue = pulseEnabledValue,
+            pulseTimeValue = pulseTimeValue,
+            commitmentExtractionEnabledValue = commitmentExtractionEnabledValue,
+            heartbeatValue = heartbeatValue,
+            heartbeatConfigVersionValue = heartbeatConfigVersionValue,
+        )
         try {
             ProactiveFilePersistence.atomicWrite0600(file, persistenceJson.encodeToString(state))
         } catch (failure: Exception) {
@@ -690,6 +1140,8 @@ class ProactiveRestraintGate(
         pulseEnabledValue: Boolean = pulseEnabled,
         pulseTimeValue: LocalTime = pulseTime,
         commitmentExtractionEnabledValue: Boolean = commitmentExtractionEnabled,
+        heartbeatValue: HeartbeatConfig = heartbeatConfig,
+        heartbeatConfigVersionValue: Long = heartbeatConfigVersion,
     ): PersistedRestraintState = PersistedRestraintState(
         quietHoursEnabled = quiet.enabled,
         quietHoursStart = quiet.start.format(TIME_FMT),
@@ -711,5 +1163,16 @@ class ProactiveRestraintGate(
         urgentDay = urgentDay?.toString(),
         urgentPushesToday = urgentPushesToday,
         pendingFeedbackByTopic = pendingFeedbackByTopic.toMap(),
+        heartbeatIntervalMinutes = heartbeatValue.intervalMinutes,
+        heartbeatMaxDigsPerDay = heartbeatValue.maxDigsPerDay,
+        heartbeatMaxTokensPerDay = heartbeatValue.maxTokensPerDay,
+        heartbeatMaxDeliveriesPerDay = heartbeatValue.maxDeliveriesPerDay,
+        heartbeatDay = heartbeatDay?.toString(),
+        heartbeatDigsToday = heartbeatDigsToday,
+        heartbeatTokensToday = heartbeatTokensToday,
+        heartbeatDeliveriesToday = heartbeatDeliveriesToday,
+        heartbeatLastCheckAtMs = heartbeatLastCheckAtMs,
+        heartbeatConfigVersion = heartbeatConfigVersionValue,
+        consumedHeartbeatSignalIds = consumedHeartbeatSignalIds.toList().takeLast(MAX_CONSUMED_HEARTBEAT_SIGNALS),
     )
 }

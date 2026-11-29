@@ -40,9 +40,21 @@ class CloudConfigurationManager internal constructor(
     private val encryption = ConfigurationEncryption(vault, gatewayId)
 
     val modelClient: CloudModelClient = object : CloudModelClient {
+        override val supportsBoundedOutput: Boolean
+            get() = snapshot().model.supportsBoundedOutput
+
         override suspend fun generateReply(messages: List<app.amber.ai.ui.UIMessage>, tools: List<app.amber.ai.core.Tool>): app.amber.ai.ui.UIMessage {
             val pinned = currentCoroutineContext()[RuntimeConfigurationSnapshot] ?: snapshot()
             return pinned.model.generateReply(messages, tools)
+        }
+
+        override suspend fun generateReplyBounded(
+            messages: List<app.amber.ai.ui.UIMessage>,
+            tools: List<app.amber.ai.core.Tool>,
+            maxOutputTokens: Int,
+        ): app.amber.ai.ui.UIMessage {
+            val pinned = currentCoroutineContext()[RuntimeConfigurationSnapshot] ?: snapshot()
+            return pinned.model.generateReplyBounded(messages, tools, maxOutputTokens)
         }
 
         override suspend fun streamReply(

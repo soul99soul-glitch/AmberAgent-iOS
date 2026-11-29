@@ -48,6 +48,7 @@ internal fun loadConfiguredDaemon(
             quietHours = config.toQuietHoursConfig(zoneId),
             budgetConfig = config.toInterruptionBudgetConfig(zoneId),
             persistenceFile = File(proactiveDir, "restraint-gate.json"),
+            heartbeatSeed = config.toHeartbeatConfig(),
         ),
     )
     val kernel = CloudAgentKernel(
@@ -57,6 +58,7 @@ internal fun loadConfiguredDaemon(
         searchSources = config.searchSources.split(',').map { it.trim() }.filter { it.isNotEmpty() }, searchMode = config.searchMode,
         workerApprovals = config.workerApprovals,
         timezone = zoneId,
+        publicL2ModelClient = l2ModelClient,
     )
     val apnsSender = CloudConfigLoader.createApnsPushSenderOrNull(
         config = config,

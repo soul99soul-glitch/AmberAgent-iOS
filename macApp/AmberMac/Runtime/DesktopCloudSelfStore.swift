@@ -206,6 +206,9 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
     /// Remote config snapshot; nil until fetched. Never contains secret values.
     private(set) var remoteConfig: DesktopCloudRemoteConfig?
     private(set) var remoteConfigError: String?
+    private(set) var proactiveSummary: DesktopCloudProactiveSummary?
+    private(set) var isUpdatingHeartbeat = false
+    private(set) var heartbeatError: String?
     private(set) var isImporting = false
     private(set) var isSoulSyncing = false
     /// Procedural rule cards managed on the paired daemon (`GET /v2/rules`).
@@ -433,6 +436,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
             await deviceToolLoop?.announceCapabilities()
             await refreshRemoteConfig()
             await refreshRules()
+            await refreshProactiveSummary()
         } catch is CancellationError {
         } catch {
             guard self.client === client, generation == statusGeneration else { return }
@@ -452,6 +456,51 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
             guard self.client === client else { return }
             if forgetIfRevoked(error) { return }
             remoteConfigError = error.localizedDescription
+        }
+    }
+
+    func refreshProactiveSummary() async {
+        guard let client else { return }
+        do {
+            let summary = try await client.fetchProactiveSummary()
+            guard self.client === client else { return }
+            proactiveSummary = summary
+            heartbeatError = nil
+        } catch is CancellationError {
+        } catch {
+            guard self.client === client else { return }
+            _ = forgetIfRevoked(error)
+        }
+    }
+
+    func updateHeartbeat(
+        intervalMinutes: Int? = nil,
+        maxDigsPerDay: Int? = nil,
+        maxTokensPerDay: Int? = nil,
+        maxDeliveriesPerDay: Int? = nil
+    ) async {
+        guard let client else { return }
+        var body: [String: Any] = [:]
+        if let intervalMinutes { body["heartbeatIntervalMinutes"] = intervalMinutes }
+        if let maxDigsPerDay { body["heartbeatMaxDigsPerDay"] = maxDigsPerDay }
+        if let maxTokensPerDay { body["heartbeatMaxTokensPerDay"] = maxTokensPerDay }
+        if let maxDeliveriesPerDay { body["heartbeatMaxDeliveriesPerDay"] = maxDeliveriesPerDay }
+        guard !body.isEmpty else { return }
+        isUpdatingHeartbeat = true
+        defer { isUpdatingHeartbeat = false }
+        do {
+            let updated = try await client.patchProactiveRestraint(body)
+            guard self.client === client else { return }
+            var current = proactiveSummary ?? DesktopCloudProactiveSummary()
+            current.restraint = updated
+            proactiveSummary = current
+            heartbeatError = nil
+        } catch is CancellationError {
+        } catch {
+            guard self.client === client else { return }
+            if !forgetIfRevoked(error) {
+                heartbeatError = error.localizedDescription
+            }
         }
     }
 

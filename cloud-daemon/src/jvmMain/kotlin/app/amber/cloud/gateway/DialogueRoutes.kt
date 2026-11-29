@@ -1,7 +1,9 @@
 package app.amber.cloud.gateway
 
 import app.amber.cloud.orchestration.DIALOGUE_CONTRACT_SCHEMA_VERSION
+import app.amber.cloud.orchestration.DIALOGUE_FEATURE_REPLY_REF_V1
 import app.amber.cloud.orchestration.DialogueConflict
+import app.amber.cloud.orchestration.DialogueReplyRefInput
 import app.amber.cloud.runtime.CloudAgentKernel
 import io.ktor.http.*
 import io.ktor.server.application.*
@@ -22,11 +24,27 @@ import kotlinx.serialization.json.Json
     val parentRunId: String? = null,
     val observedSeq: Long? = null,
     val ledgerId: String? = null,
+    val replyTo: DialogueReplyRefInput? = null,
 )
 internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:CloudAgentKernel) {
     val json=Json {encodeDefaults=true; ignoreUnknownKeys=true}
     fun ApplicationCall.isLegacyClient() =
         request.header("X-Amber-Dialogue-Version") != DIALOGUE_CONTRACT_SCHEMA_VERSION.toString()
+    fun ApplicationCall.requestedDialogueFeatures(): Set<String> =
+        request.header("X-Amber-Dialogue-Features")
+            ?.split(',')
+            ?.map { it.trim().lowercase() }
+            ?.filter { it.isNotEmpty() }
+            ?.toSet()
+            .orEmpty()
+    fun ApplicationCall.negotiateDialogueFeatures(): Set<String> {
+        val supported = setOf(DIALOGUE_FEATURE_REPLY_REF_V1)
+        val negotiated = requestedDialogueFeatures().intersect(supported)
+        if (negotiated.isNotEmpty()) {
+            response.header("X-Amber-Dialogue-Features", negotiated.sorted().joinToString(","))
+        }
+        return negotiated
+    }
     suspend fun ApplicationCall.error(code:Int,message:String)=respondText("{\"error\":\"$message\"}",ContentType.Application.Json,HttpStatusCode.fromValue(code))
     suspend fun ApplicationCall.device():PairedDevice? {
         val token=request.header(HttpHeaders.Authorization)?.takeIf {it.startsWith("Bearer ",true)}?.substringAfter(' ')
@@ -37,6 +55,7 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
     }
     suspend fun ApplicationCall.submit(kind:String) {
         val device=device()?:return
+        negotiateDialogueFeatures()
         try {
             val text=receiveText();require(text.length<=100_000)
             val body=json.decodeFromString<DialogueRequest>(text)
@@ -53,13 +72,20 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
                 parentRunId = body.parentRunId,
                 observedSeq = body.observedSeq,
                 ledgerId = body.ledgerId,
+                replyToRef = body.replyTo,
                 legacyClient = isLegacyClient(),
             )
             respondText(json.encodeToString(receipt),ContentType.Application.Json,
                 if(kind=="stop"||receipt.replayed||receipt.state=="cancelled")HttpStatusCode.OK else HttpStatusCode.Accepted)
         }catch(e:DialogueConflict){error(409,e.code)}
         catch(_:NoSuchElementException){error(404,"task_not_found")}
-        catch(e:IllegalArgumentException){error(if(e.message=="task_terminal")409 else 400,if(e.message=="task_terminal")"task_terminal" else "invalid_request")}
+        catch(e:IllegalArgumentException){
+            when (e.message) {
+                "task_terminal" -> error(409, "task_terminal")
+                "reply_target_unavailable" -> error(400, "reply_target_unavailable")
+                else -> error(400, "invalid_request")
+            }
+        }
     }
     routing {
         post("/v2/dialogue/messages"){call.submit("message")}
@@ -73,6 +99,8 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
         }
         get("/v2/dialogue/events"){
             call.device()?:return@get
+            val negotiated = call.negotiateDialogueFeatures()
+            val supportsReplyRef = DIALOGUE_FEATURE_REPLY_REF_V1 in negotiated
             try {
                 val after=call.request.queryParameters["after"]?.toLong()?:0
                 val limit=call.request.queryParameters["limit"]?.toInt()?:100
@@ -83,6 +111,7 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
                     legacyClient = call.isLegacyClient(),
                     conversationId = conversationId,
                     viewerIsOwner = true,
+                    supportsReplyRef = supportsReplyRef,
                 ).copy(soulRevision = kernel.soulStore.currentRevision())
                 call.respondText(json.encodeToString(page),ContentType.Application.Json)
             }catch(_:IllegalArgumentException){call.error(400,"invalid_cursor")}

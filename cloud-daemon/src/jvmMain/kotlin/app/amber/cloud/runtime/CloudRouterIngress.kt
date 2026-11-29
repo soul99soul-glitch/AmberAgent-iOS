@@ -196,13 +196,22 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
             recordHit = true,
         )
         val routerWillAppendUser = input.activeTasks.isNotEmpty() || input.events.any { it.kind != "user_message" }
+        val replyToContext = nativeId?.let { kernel.orchestrationStore.dialogue.findById(it)?.replyTo }
+        val historyWithReplyContext = if (replyToContext != null && history.isNotEmpty() && history.last().role == app.amber.ai.core.MessageRole.USER) {
+            val lastUser = history.last()
+            val safePreview = replyToContext.preview.replace("</reply_context>", "&lt;/reply_context&gt;")
+            val suffix = "\n\n<reply_context role=\"${replyToContext.role}\" eventId=\"${replyToContext.eventId}\">$safePreview</reply_context>"
+            history.dropLast(1) + lastUser.copy(parts = lastUser.parts + app.amber.ai.ui.UIMessagePart.Text(suffix))
+        } else {
+            history
+        }
         kernel.contextManager.prepareRequestMessages(
             systemPrompt = kernel.soulStore.renderRouterSystemPrompt(
                 routerInstructions = ModelRouterBrain.DEFAULT_ROUTER_SYSTEM_PROMPT,
                 activeRules = activeRules,
             ),
             memories = memories, conversationId = conversationId.toString(),
-            historyMessages = history, tokenBudget = kernel.contextWindowTokens,
+            historyMessages = historyWithReplyContext, tokenBudget = kernel.contextWindowTokens,
             includeCurrentTime = !routerWillAppendUser,
         )
     }

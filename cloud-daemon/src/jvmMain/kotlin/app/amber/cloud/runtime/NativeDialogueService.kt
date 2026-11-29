@@ -33,11 +33,18 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         target: String?,
         conversationId: String? = null,
         epoch: Long? = null,
+        replyToRef: DialogueReplyRefInput? = null,
     ): String {
         val raw = buildString {
             append(kind).append('\u0000').append(target.orEmpty()).append('\u0000').append(text)
             if (conversationId != null) append("\u0000conv:").append(conversationId)
             if (epoch != null) append("\u0000epoch:").append(epoch)
+            if (replyToRef != null) {
+                append("\u0000reply:")
+                    .append(replyToRef.conversationId.trim()).append('|')
+                    .append(replyToRef.originLedgerId.trim()).append('|')
+                    .append(replyToRef.eventId.trim())
+            }
         }
         return OrchestrationHash.sha256Hex(raw)
     }
@@ -55,6 +62,7 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         parentRunId: String? = null,
         observedSeq: Long? = null,
         ledgerId: String? = null,
+        replyToRef: DialogueReplyRefInput? = null,
         legacyClient: Boolean = false,
     ): DialogueReceipt {
         require(Regex("[A-Za-z0-9._:-]{1,128}").matches(requestId))
@@ -65,6 +73,11 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         val targetWorkItem = workItemId?.let { store.getWorkItem(it) ?: throw NoSuchElementException() }
         val topic = targetWorkItem?.let(::topic) ?: UUID.randomUUID().toString()
         val resolvedConversationId = conversationId ?: targetWorkItem?.conversationId
+        val effectiveConvForReply = resolvedConversationId ?: PRIMARY_CONVERSATION_ID.toString()
+        val resolvedReplyTo = replyToRef?.let { ref ->
+            events.resolveAuthorizedReplyTo(ref, expectedConversationId = effectiveConvForReply, viewerIsOwner = true)
+                ?: throw IllegalArgumentException("reply_target_unavailable")
+        }
         val input = DialogueInput(
             id = UUID.randomUUID().toString(),
             deviceId = device.id,
@@ -80,10 +93,11 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
             parentRunId = parentRunId,
             observedSeq = observedSeq,
             ledgerId = ledgerId,
+            replyTo = resolvedReplyTo,
         )
         val (accepted, replayed) = events.accept(
             input,
-            fingerprint(kind, text, workItemId, conversationId = conversationId, epoch = epoch),
+            fingerprint(kind, text, workItemId, conversationId = conversationId, epoch = epoch, replyToRef = replyToRef),
         )
         if (legacyClient && rejectedForLegacy(accepted)) throw DialogueConflict("task_terminal")
         if (events.disposition(accepted.id) == "received") {

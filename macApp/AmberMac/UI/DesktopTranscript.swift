@@ -553,6 +553,26 @@ private struct DesktopMessageRow: View, Equatable {
                 }
                 .frame(height: 24)
             }
+            if let replyTo = message.replyTo {
+                HStack(alignment: .top, spacing: 8) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(DesktopTheme.accent.opacity(0.75))
+                        .frame(width: 3)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(replyTo.role == "user" ? "引用你的原消息" : "引用原回复")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                        Text(replyTo.preview.isEmpty ? "原消息不可用" : replyTo.preview)
+                            .font(.system(size: 12))
+                            .foregroundStyle(DesktopTheme.inkSecondary)
+                            .lineLimit(2)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
+            }
             if !message.reasoning.isEmpty {
                 DesktopReasoningCard(reasoning: message.reasoning,
                     thinking: message.state == .streaming && message.text.isEmpty,

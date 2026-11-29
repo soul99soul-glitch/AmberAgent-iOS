@@ -430,4 +430,152 @@ struct DesktopP3DeviceToolAndGmailTests {
         #expect(submitted.first?.callId == "call-ok")
         #expect(submitted.first?.payload.status == "ok")
     }
+
+    @Test("GWS history.list filters messagesAdded only, ignores label-only changes, skips single 404, and rebuilds on expired history 404")
+    func historyDeltaPaginationAnd404Classification() async throws {
+        let fixedNow = Date(timeIntervalSince1970: 1_732_900_000)
+        let profileJSON = #"{"emailAddress":"alice@gmail.com","historyId":"2005"}"#
+        // Contains: label-only record (must be ignored), message m-missing (404 skipped), and message m-hit (matches narrow filter)
+        let historyPage1JSON = """
+        {
+          "historyId": "2010",
+          "nextPageToken": "tok-page-2",
+          "history": [
+            {"id":"2001","labelsAdded":[{"message":{"id":"m-label-only","threadId":"t-old"},"labelIds":["STARRED"]}]},
+            {"id":"2002","messagesAdded":[{"message":{"id":"m-missing","threadId":"t-1"}},{"message":{"id":"m-hit","threadId":"t-2"}}]}
+          ]
+        }
+        """
+        let bodyB64 = Data("项目交付日期改到 12 月 5 日".utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let hitMsgJSON = """
+        {"id":"m-hit","threadId":"t-2","internalDate":"1732899000000","payload":{"mimeType":"text/plain","headers":[{"name":"From","value":"pm@vendor.com"},{"name":"Subject","value":"交付日期更新"},{"name":"Date","value":"2026-11-29"}],"body":{"data":"\(bodyB64)"}}}
+        """
+        let missing404 = #"{"error":{"code":404,"message":"Requested entity was not found."}}"#
+
+        let stub = StubDirectProcessExecutor(responses: [
+            DesktopProcessOutput(exitCode: 0, stdout: Data(profileJSON.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+            DesktopProcessOutput(exitCode: 0, stdout: Data(historyPage1JSON.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+            DesktopProcessOutput(exitCode: 1, stdout: Data(missing404.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+            DesktopProcessOutput(exitCode: 0, stdout: Data(hitMsgJSON.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+        ])
+        let adapter = DesktopGWSGmailAdapter(
+            executablePath: "/opt/homebrew/bin/gws",
+            configDirectory: "/tmp/amber-gws-test",
+            expectedAccountBinding: "alice@gmail.com",
+            timeZone: TimeZone(identifier: "Asia/Shanghai")!,
+            executor: stub,
+            nowProvider: { fixedNow }
+        )
+
+        let delta = try await adapter.fetchMailDelta(
+            startHistoryId: "2000",
+            continuation: nil,
+            filter: DesktopMailWatchFilter(from: "pm@vendor.com", keywords: ["交付"]),
+            maxMatches: 5
+        )
+        #expect(delta.historyId == "2010")
+        #expect(delta.nextPageToken == "tok-page-2")
+        #expect(delta.skippedUnavailableCount == 1)
+        #expect(delta.rebuiltFromExpiredHistory == false)
+        #expect(delta.items.count == 1)
+        #expect(delta.items[0].mailRef == "m-hit")
+        #expect(delta.items[0].excerpt.contains("12 月 5 日"))
+
+        // Verify direct argv invocation used `gmail users history list` (never shell)
+        let invocations = await stub.recordedInvocations
+        #expect(invocations[1].arguments.prefix(4) == ["gmail", "users", "history", "list"])
+
+        // Expired history 404 -> rebuild baseline within authorized window, honestly mark gapDetected when exceeding 7d window
+        let rescanListJSON = #"{"messages":[{"id":"m-hit","threadId":"t-2"}]}"#
+        let catchupHistoryJSON = #"{"historyId":"2099","history":[]}"#
+        let expiredStub = StubDirectProcessExecutor(responses: [
+            DesktopProcessOutput(exitCode: 0, stdout: Data(profileJSON.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+            DesktopProcessOutput(exitCode: 1, stdout: Data(missing404.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+            DesktopProcessOutput(exitCode: 0, stdout: Data(rescanListJSON.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+            DesktopProcessOutput(exitCode: 0, stdout: Data(hitMsgJSON.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+            DesktopProcessOutput(exitCode: 0, stdout: Data(catchupHistoryJSON.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+        ])
+        let expiredAdapter = DesktopGWSGmailAdapter(
+            executablePath: "/opt/homebrew/bin/gws",
+            configDirectory: "/tmp/amber-gws-test",
+            expectedAccountBinding: "alice@gmail.com",
+            executor: expiredStub,
+            nowProvider: { fixedNow }
+        )
+        let nowMs = Int64(fixedNow.timeIntervalSince1970 * 1_000)
+        let rebuilt = try await expiredAdapter.fetchMailDelta(
+            startHistoryId: "100",
+            filter: DesktopMailWatchFilter(from: "pm@vendor.com"),
+            lastFullCheckAtMs: nowMs - 10 * 86_400_000, // 10 days ago -> exceeds 7-day rescan window -> gapDetected=true
+            windowStartMs: nowMs - 7 * 86_400_000,
+            windowEndMs: nowMs
+        )
+        #expect(rebuilt.rebuiltFromExpiredHistory == true)
+        #expect(rebuilt.gapDetected == true)
+        #expect(rebuilt.historyId == "2099")
+        #expect(rebuilt.items.count == 1)
+    }
+
+    @Test("Executor enforces independent mailWatch consent for local_mail_delta and DesktopMessage preserves replyTo with legacy JSON compat")
+    @MainActor
+    func mailDeltaConsentAndDesktopReplyToCompat() async throws {
+        let suiteName = "amber.test.m2b.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let consent = DesktopDeviceToolConsentStore(defaults: defaults)
+        consent.mailRead = true
+        consent.gmailAccountBinding = "alice@gmail.com"
+        #expect(consent.mailWatch == false)
+
+        let profileJSON = #"{"emailAddress":"alice@gmail.com","historyId":"5001"}"#
+        let stub = StubDirectProcessExecutor(responses: [
+            DesktopProcessOutput(exitCode: 0, stdout: Data(profileJSON.utf8), stderr: Data(), timedOut: false, stdoutTruncated: false),
+        ])
+        let executor = DesktopDeviceToolExecutor(
+            consentStore: consent,
+            makeGmailAdapter: { path, binding in
+                DesktopGWSGmailAdapter(executablePath: path, configDirectory: "/tmp/gws", expectedAccountBinding: binding, executor: stub)
+            }
+        )
+        let deadline = Int64(Date().addingTimeInterval(10).timeIntervalSince1970 * 1_000)
+
+        // mailWatch off -> denied even when mailRead is on
+        let denied = await executor.execute(DesktopDeviceCallItem(
+            callId: "delta-1",
+            tool: "local_mail_delta",
+            args: ["watchRef": .string("mw-1"), "accountBinding": .string("alice@gmail.com")],
+            deadlineAt: deadline
+        ))
+        #expect(denied.status == "denied")
+
+        // Enable independent mailWatch -> ok and records lastFullMailWatchCheckAtMs
+        consent.mailWatch = true
+        let armed = await executor.execute(DesktopDeviceCallItem(
+            callId: "delta-2",
+            tool: "local_mail_delta",
+            args: ["watchRef": .string("mw-1"), "accountBinding": .string("alice@gmail.com")],
+            deadlineAt: deadline
+        ))
+        #expect(armed.status == "ok")
+        #expect(armed.result.objectValue?["historyId"]?.stringValue == "5001")
+        #expect(consent.state.lastFullMailWatchCheckAtMs != nil)
+
+        // DesktopMessage replyTo round-trip + legacy JSON without replyTo decodes cleanly
+        let legacyJSON = #"{"id":"00000000-0000-0000-0000-000000000001","role":"assistant","text":"旧消息"}"#
+        let decodedLegacy = try JSONDecoder().decode(DesktopMessage.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.replyTo == nil)
+
+        let withReply = DesktopMessage(
+            role: .assistant,
+            text: "已查到新日期",
+            replyTo: DesktopReplyTo(conversationId: "conv-1", originLedgerId: "cloud-main", eventId: "evt-1", role: "user", preview: "日期改了吗？")
+        )
+        let roundTrip = try JSONDecoder().decode(DesktopMessage.self, from: try JSONEncoder().encode(withReply))
+        #expect(roundTrip.replyTo?.eventId == "evt-1")
+        #expect(roundTrip.replyTo?.preview == "日期改了吗？")
+    }
 }

@@ -259,6 +259,15 @@ enum MacGatewayCloudDialogueOutcome: String, Codable, Equatable, CaseIterable, S
     }
 }
 
+/// Read-only canonical reply anchor returned by `GET /v2/dialogue/events` when `reply-ref-v1` is negotiated.
+struct MacGatewayCloudDialogueReplyTo: Codable, Equatable, Sendable {
+    var conversationId: String
+    var originLedgerId: String
+    var eventId: String
+    var role: String
+    var preview: String
+}
+
 /// Event item returned by `GET /v2/dialogue/events`.
 struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable {
     var seq: Int64
@@ -283,13 +292,14 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
     var sourceRefs: [String]? = nil
     var sourcePaths: [String]? = nil
     var proactive: MacGatewayCloudProactiveMeta? = nil
+    var replyTo: MacGatewayCloudDialogueReplyTo? = nil
 
     private enum CodingKeys: String, CodingKey {
         case seq, id, kind, role, text, topicId
         case workItemId, outcome, soulRevision, conversationId
         case causedByInputId, causedByRequestId, parentRunId
         case executorKind, executorId, epoch, observedSeq, ledgerId, outcomeUnknown
-        case sourceRefs, sourcePaths, proactive
+        case sourceRefs, sourcePaths, proactive, replyTo
     }
 
     init(from decoder: Decoder) throws {
@@ -316,6 +326,7 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         sourceRefs = try container.decodeIfPresent([String].self, forKey: .sourceRefs)
         sourcePaths = try container.decodeIfPresent([String].self, forKey: .sourcePaths)
         proactive = try container.decodeIfPresent(MacGatewayCloudProactiveMeta.self, forKey: .proactive)
+        replyTo = try container.decodeIfPresent(MacGatewayCloudDialogueReplyTo.self, forKey: .replyTo)
     }
 
     init(
@@ -340,7 +351,8 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         outcomeUnknown: Bool? = nil,
         sourceRefs: [String]? = nil,
         sourcePaths: [String]? = nil,
-        proactive: MacGatewayCloudProactiveMeta? = nil
+        proactive: MacGatewayCloudProactiveMeta? = nil,
+        replyTo: MacGatewayCloudDialogueReplyTo? = nil
     ) {
         self.seq = seq
         self.id = id
@@ -364,6 +376,7 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         self.sourceRefs = sourceRefs
         self.sourcePaths = sourcePaths
         self.proactive = proactive
+        self.replyTo = replyTo
     }
 
     var displaySourceAnnotations: [String] {
@@ -846,7 +859,10 @@ enum MacGatewayCloudDialogueSessionHealth: Equatable, Sendable {
 // MARK: - Client Endpoints
 
 extension MacGatewayClient {
-    private static let dialogueHeaders = ["X-Amber-Dialogue-Version": "1"]
+    private static let dialogueHeaders = [
+        "X-Amber-Dialogue-Version": "1",
+        "X-Amber-Dialogue-Features": "reply-ref-v1",
+    ]
 
     private static let dialoguePathAllowed: CharacterSet = {
         var allowed = CharacterSet.urlPathAllowed

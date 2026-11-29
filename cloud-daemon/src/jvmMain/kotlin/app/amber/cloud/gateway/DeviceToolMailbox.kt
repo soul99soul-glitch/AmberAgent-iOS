@@ -487,7 +487,7 @@ class DeviceToolMailbox(
 
         val preferredPlatform = when (tool) {
             "local_calendar_list", "local_reminders_list" -> "ios"
-            "local_history_search", "local_memory_search", "local_mail_search", "local_mail_read" -> "macos"
+            "local_history_search", "local_memory_search", "local_mail_search", "local_mail_read", "local_mail_delta" -> "macos"
             else -> ""
         }
         val chosen = liveCapable.sortedWith(
@@ -620,6 +620,7 @@ class DeviceToolMailbox(
                 val stateLabel = if (isLiveLocked(caps.deviceId, now)) "live" else "offline"
                 val enabledCapabilities = buildList {
                     if ("local_mail_search" in caps.tools && caps.consent["mailRead"] == true) add("mail")
+                    if ("local_mail_delta" in caps.tools && caps.consent["mailWatch"] == true) add("mailWatch")
                     if ("local_calendar_list" in caps.tools && caps.consent["calendar"] == true) add("calendar")
                     if ("local_reminders_list" in caps.tools && caps.consent["reminders"] == true) add("reminders")
                     if ("local_history_search" in caps.tools && caps.consent["history"] == true) add("history")
@@ -707,11 +708,12 @@ class DeviceToolMailbox(
         private const val MAX_RETAINED_CALLS = 512
 
         val ALLOWED_PLATFORMS = setOf("ios", "macos", "android", "harmony")
-        val ALLOWED_CONSENT_KEYS = setOf("history", "memory", "calendar", "reminders", "mailRead")
+        val ALLOWED_CONSENT_KEYS = setOf("history", "memory", "calendar", "reminders", "mailRead", "mailWatch")
         val VALID_RESULT_STATUSES = setOf("ok", "error", "denied", "unsupported", "device_locked")
 
         fun consentKeyForTool(tool: String): String? = when (tool) {
             "local_mail_search", "local_mail_read" -> "mailRead"
+            "local_mail_delta" -> "mailWatch"
             "local_calendar_list" -> "calendar"
             "local_reminders_list" -> "reminders"
             "local_history_search" -> "history"

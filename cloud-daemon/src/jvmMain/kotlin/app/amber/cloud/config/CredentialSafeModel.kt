@@ -17,9 +17,37 @@ internal fun credentialSafeModel(delegate: CloudModelClient, credentials: Collec
         else -> value
     }
     fun message(value: UIMessage) = value.copy(parts = value.parts.map(::part))
-    return CloudModelClient { messages, tools ->
-        try { message(delegate.generateReply(messages.map(::message), tools)) }
-        catch (e: CancellationException) { throw e }
-        catch (e: Exception) { throw IllegalStateException(safe(e.message.orEmpty())) }
+    return object : CloudModelClient {
+        override val supportsBoundedOutput: Boolean
+            get() = delegate.supportsBoundedOutput
+
+        override suspend fun generateReply(
+            messages: List<UIMessage>,
+            tools: List<app.amber.ai.core.Tool>,
+        ): UIMessage {
+            return try { message(delegate.generateReply(messages.map(::message), tools)) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { throw IllegalStateException(safe(e.message.orEmpty())) }
+        }
+
+        override suspend fun generateReplyBounded(
+            messages: List<UIMessage>,
+            tools: List<app.amber.ai.core.Tool>,
+            maxOutputTokens: Int,
+        ): UIMessage {
+            return try { message(delegate.generateReplyBounded(messages.map(::message), tools, maxOutputTokens)) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { throw IllegalStateException(safe(e.message.orEmpty())) }
+        }
+
+        override suspend fun streamReply(
+            messages: List<UIMessage>,
+            tools: List<app.amber.ai.core.Tool>,
+            onActivity: (app.amber.cloud.runtime.StreamActivity) -> Unit,
+        ): UIMessage {
+            return try { message(delegate.streamReply(messages.map(::message), tools, onActivity)) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { throw IllegalStateException(safe(e.message.orEmpty())) }
+        }
     }
 }

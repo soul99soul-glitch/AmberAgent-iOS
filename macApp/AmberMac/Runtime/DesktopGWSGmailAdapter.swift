@@ -5,6 +5,7 @@ import Foundation
 enum DesktopGWSMethod: String, Sendable, Equatable, CaseIterable {
     case messagesList = "users.messages.list"
     case messagesGet = "users.messages.get"
+    case historyList = "users.history.list"
     case getProfile = "users.getProfile"
 
     /// Fixed argv prefix passed directly to `Foundation.Process` (never via a shell).
@@ -12,6 +13,7 @@ enum DesktopGWSMethod: String, Sendable, Equatable, CaseIterable {
         switch self {
         case .messagesList: ["gmail", "users", "messages", "list"]
         case .messagesGet: ["gmail", "users", "messages", "get"]
+        case .historyList: ["gmail", "users", "history", "list"]
         case .getProfile: ["gmail", "users", "getProfile"]
         }
     }
@@ -173,6 +175,7 @@ enum DesktopGWSAdapterError: Error, Equatable, Sendable {
     case quotaExceeded(retryAfterSeconds: Int?)
     case rateLimited(retryAfterSeconds: Int?)
     case accountBindingChanged(expected: String, actual: String)
+    case historyExpired
     case messageNotFound
     case invalidResponse(String)
     case upstreamError(reason: String)
@@ -188,6 +191,7 @@ enum DesktopGWSAdapterError: Error, Equatable, Sendable {
         case .quotaExceeded: "quota_exceeded"
         case .rateLimited: "rate_limited"
         case .accountBindingChanged: "account_binding_changed"
+        case .historyExpired: "history_expired"
         case .messageNotFound: "not_found"
         case .invalidResponse: "invalid_response"
         case .upstreamError(let reason): reason
@@ -269,6 +273,69 @@ struct DesktopMailSearchResult: Equatable, Sendable {
             "truncated": truncated,
             "capturedAtMs": capturedAtMs,
         ]
+    }
+}
+
+struct DesktopMailWatchFilter: Equatable, Sendable {
+    var from: String?
+    var subject: String?
+    var threadId: String?
+    var keywords: [String] = []
+}
+
+struct DesktopMailDeltaItem: Equatable, Sendable {
+    var mailRef: String
+    var threadId: String
+    var subject: String
+    var from: String
+    var date: String
+    var receivedAtMs: Int64?
+    var excerpt: String
+    var changeType: String = "messageAdded"
+    var rediscoveredAfterGap: Bool = false
+
+    var jsonObject: [String: Any] {
+        var obj: [String: Any] = [
+            "mailRef": mailRef,
+            "threadId": threadId,
+            "subject": subject,
+            "from": from,
+            "date": date,
+            "excerpt": excerpt,
+            "changeType": changeType,
+            "rediscoveredAfterGap": rediscoveredAfterGap,
+        ]
+        if let receivedAtMs { obj["receivedAtMs"] = receivedAtMs }
+        return obj
+    }
+}
+
+struct DesktopMailDeltaResult: Equatable, Sendable {
+    var historyId: String
+    var nextPageToken: String?
+    var items: [DesktopMailDeltaItem]
+    var skippedUnavailableCount: Int
+    var rebuiltFromExpiredHistory: Bool
+    var gapDetected: Bool
+    var gapFromMs: Int64?
+    var gapToMs: Int64?
+    var truncated: Bool
+    var capturedAtMs: Int64
+
+    var jsonObject: [String: Any] {
+        var obj: [String: Any] = [
+            "historyId": historyId,
+            "items": items.map(\.jsonObject),
+            "skippedUnavailableCount": skippedUnavailableCount,
+            "rebuiltFromExpiredHistory": rebuiltFromExpiredHistory,
+            "gapDetected": gapDetected,
+            "truncated": truncated,
+            "capturedAtMs": capturedAtMs,
+        ]
+        if let nextPageToken { obj["nextPageToken"] = nextPageToken }
+        if let gapFromMs { obj["gapFromMs"] = gapFromMs }
+        if let gapToMs { obj["gapToMs"] = gapToMs }
+        return obj
     }
 }
 
@@ -404,7 +471,7 @@ final class DesktopGWSGmailAdapter: Sendable {
 
     // MARK: - Operations
 
-    func verifyAccountBinding(timeoutSeconds: TimeInterval = 4.0) async throws -> String {
+    func fetchProfile(timeoutSeconds: TimeInterval = 4.0) async throws -> (email: String, historyId: String) {
         let invocation = try buildInvocation(
             method: .getProfile,
             params: ["userId": "me"],
@@ -418,7 +485,19 @@ final class DesktopGWSGmailAdapter: Sendable {
         if let expected = expectedAccountBinding, expected != email {
             throw DesktopGWSAdapterError.accountBindingChanged(expected: expected, actual: email)
         }
-        return email
+        let historyId: String
+        if let str = json["historyId"] as? String, !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            historyId = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let num = json["historyId"] as? NSNumber {
+            historyId = num.stringValue
+        } else {
+            historyId = ""
+        }
+        return (email, historyId)
+    }
+
+    func verifyAccountBinding(timeoutSeconds: TimeInterval = 4.0) async throws -> String {
+        try await fetchProfile(timeoutSeconds: timeoutSeconds).email
     }
 
     func search(
@@ -529,6 +608,318 @@ final class DesktopGWSGmailAdapter: Sendable {
         )
         let msgJSON = try await runAndDecodeJSON(invocation)
         return Self.parseReadResult(msgJSON, requestedRef: cleanRef, capturedAtMs: capturedAtMs)
+    }
+
+    /// Scoped Gmail incremental delta via `users.history.list` (M2b, §2.5-2.6):
+    /// - Strictly inspects `messagesAdded` only (label-only changes never emit new progress).
+    /// - Filters locally against narrow watch criteria (`from` / `subject` / `threadId` / `keywords`).
+    /// - Preserves opaque string `historyId` and `nextPageToken` without advancing high-water mid-pagination.
+    /// - Distinguishes expired history 404 (rebuilds baseline within authorized window & honestly reports gaps)
+    ///   from single-message 404 (skips unavailable message and increments `skippedUnavailableCount`).
+    func fetchMailDelta(
+        startHistoryId: String?,
+        continuation: String? = nil,
+        filter: DesktopMailWatchFilter,
+        lastFullCheckAtMs: Int64? = nil,
+        windowStartMs: Int64? = nil,
+        windowEndMs: Int64? = nil,
+        maxMatches: Int = 5,
+        timeoutSeconds: TimeInterval = DesktopGWSGmailAdapter.defaultTimeoutSeconds
+    ) async throws -> DesktopMailDeltaResult {
+        let now = nowProvider()
+        let capturedAtMs = Int64(now.timeIntervalSince1970 * 1_000)
+        let clampedMax = min(max(1, maxMatches), 5)
+
+        let profile = try await fetchProfile(timeoutSeconds: min(3.0, timeoutSeconds * 0.35))
+        let cleanStart = startHistoryId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        guard let startCursor = cleanStart else {
+            // Initial baseline arming: record current high-water historyId without replaying historical inbox.
+            return DesktopMailDeltaResult(
+                historyId: profile.historyId,
+                nextPageToken: nil,
+                items: [],
+                skippedUnavailableCount: 0,
+                rebuiltFromExpiredHistory: false,
+                gapDetected: false,
+                gapFromMs: nil,
+                gapToMs: nil,
+                truncated: false,
+                capturedAtMs: capturedAtMs
+            )
+        }
+
+        var params: [String: Any] = [
+            "userId": "me",
+            "startHistoryId": startCursor,
+            "historyTypes": ["messageAdded"],
+            "maxResults": 100,
+        ]
+        if let token = continuation?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            params["pageToken"] = token
+        }
+
+        let historyInvocation = try buildInvocation(
+            method: .historyList,
+            params: params,
+            timeoutSeconds: min(5.0, timeoutSeconds * 0.5)
+        )
+
+        let historyJSON: [String: Any]
+        do {
+            historyJSON = try await runAndDecodeJSON(historyInvocation)
+        } catch DesktopGWSAdapterError.messageNotFound {
+            // 404 on users.history.list specifically indicates an expired/invalid historyId cursor (§2.6).
+            return try await rebuildFromExpiredHistory(
+                newHighWater: profile.historyId,
+                filter: filter,
+                lastFullCheckAtMs: lastFullCheckAtMs,
+                windowStartMs: windowStartMs,
+                windowEndMs: windowEndMs,
+                maxMatches: clampedMax,
+                capturedAtMs: capturedAtMs,
+                timeoutSeconds: timeoutSeconds
+            )
+        }
+
+        let pageHistoryId: String
+        if let str = historyJSON["historyId"] as? String, !str.isEmpty {
+            pageHistoryId = str
+        } else if let num = historyJSON["historyId"] as? NSNumber {
+            pageHistoryId = num.stringValue
+        } else {
+            pageHistoryId = profile.historyId.isEmpty ? startCursor : profile.historyId
+        }
+        let nextPageToken = (historyJSON["nextPageToken"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+
+        // Extract ONLY messagesAdded; label additions/removals never produce new progress.
+        let historyRecords = historyJSON["history"] as? [[String: Any]] ?? []
+        var addedMessageIDs: [(id: String, threadId: String)] = []
+        var seenIDs = Set<String>()
+        for rec in historyRecords {
+            guard let added = rec["messagesAdded"] as? [[String: Any]] else { continue }
+            for entry in added {
+                guard let msg = entry["message"] as? [String: Any],
+                      let id = msg["id"] as? String, !id.isEmpty else { continue }
+                guard seenIDs.insert(id).inserted else { continue }
+                let threadId = (msg["threadId"] as? String) ?? ""
+                addedMessageIDs.append((id: id, threadId: threadId))
+            }
+        }
+
+        var matched: [DesktopMailDeltaItem] = []
+        var skippedUnavailable = 0
+        var truncated = nextPageToken != nil
+        for candidate in addedMessageIDs {
+            if matched.count >= clampedMax {
+                truncated = true
+                break
+            }
+            if let filterThread = filter.threadId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+               !candidate.threadId.isEmpty,
+               candidate.threadId != filterThread {
+                continue
+            }
+            let getInv = try buildInvocation(
+                method: .messagesGet,
+                params: ["userId": "me", "id": candidate.id, "format": "full"],
+                timeoutSeconds: min(3.5, timeoutSeconds * 0.45)
+            )
+            do {
+                let msgJSON = try await runAndDecodeJSON(getInv)
+                let parsed = Self.parseReadResult(msgJSON, requestedRef: candidate.id, capturedAtMs: capturedAtMs)
+                if Self.matchesWatchFilter(parsed, filter: filter) {
+                    matched.append(
+                        DesktopMailDeltaItem(
+                            mailRef: parsed.mailRef,
+                            threadId: parsed.threadId,
+                            subject: parsed.subject,
+                            from: parsed.from,
+                            date: parsed.date,
+                            receivedAtMs: parsed.receivedAtMs,
+                            excerpt: parsed.excerpt,
+                            changeType: "messageAdded",
+                            rediscoveredAfterGap: false
+                        )
+                    )
+                }
+            } catch DesktopGWSAdapterError.messageNotFound {
+                // Single-message 404: message vanished/deleted; skip without failing whole page (§2.6).
+                skippedUnavailable += 1
+                continue
+            }
+        }
+
+        return DesktopMailDeltaResult(
+            historyId: pageHistoryId,
+            nextPageToken: nextPageToken,
+            items: matched,
+            skippedUnavailableCount: skippedUnavailable,
+            rebuiltFromExpiredHistory: false,
+            gapDetected: false,
+            gapFromMs: nil,
+            gapToMs: nil,
+            truncated: truncated,
+            capturedAtMs: capturedAtMs
+        )
+    }
+
+    private func rebuildFromExpiredHistory(
+        newHighWater: String,
+        filter: DesktopMailWatchFilter,
+        lastFullCheckAtMs: Int64?,
+        windowStartMs: Int64?,
+        windowEndMs: Int64?,
+        maxMatches: Int,
+        capturedAtMs: Int64,
+        timeoutSeconds: TimeInterval
+    ) async throws -> DesktopMailDeltaResult {
+        let effectiveEndMs = min(windowEndMs ?? capturedAtMs, capturedAtMs)
+        let desiredStartMs = lastFullCheckAtMs ?? windowStartMs ?? (capturedAtMs - 72 * 3_600_000)
+        // Authorized bounded rescan window capped at 7 days (§2.6).
+        let maxRescanFloorMs = capturedAtMs - 7 * 86_400_000
+        let authorizedFloorMs = max(windowStartMs ?? maxRescanFloorMs, maxRescanFloorMs)
+        let effectiveStartMs = max(desiredStartMs, authorizedFloorMs)
+        let exceededWindow = desiredStartMs < authorizedFloorMs
+
+        let searchFilter = DesktopMailSearchFilter(
+            query: filter.keywords.joined(separator: " ").nilIfEmpty,
+            from: filter.from,
+            subject: filter.subject,
+            threadId: filter.threadId,
+            afterEpochSec: effectiveStartMs / 1_000,
+            beforeEpochSec: (effectiveEndMs / 1_000) + 60,
+            days: 7
+        )
+        let built = Self.buildGmailQuery(filter: searchFilter, now: Date(timeIntervalSince1970: Double(capturedAtMs) / 1_000.0))
+        let listInv = try buildInvocation(
+            method: .messagesList,
+            params: ["userId": "me", "q": built.query, "maxResults": maxMatches],
+            timeoutSeconds: min(4.0, timeoutSeconds * 0.45)
+        )
+        let listJSON = try await runAndDecodeJSON(listInv)
+        let hasMore = (listJSON["nextPageToken"] as? String)?.isEmpty == false
+        let rawMessages = listJSON["messages"] as? [[String: Any]] ?? []
+
+        var items: [DesktopMailDeltaItem] = []
+        var skippedUnavailable = 0
+        var seenIDs = Set<String>()
+        for entry in rawMessages {
+            guard let id = entry["id"] as? String, !id.isEmpty, seenIDs.insert(id).inserted else { continue }
+            let getInv = try buildInvocation(
+                method: .messagesGet,
+                params: ["userId": "me", "id": id, "format": "full"],
+                timeoutSeconds: min(3.0, timeoutSeconds * 0.35)
+            )
+            do {
+                let msgJSON = try await runAndDecodeJSON(getInv)
+                let parsed = Self.parseReadResult(msgJSON, requestedRef: id, capturedAtMs: capturedAtMs)
+                if Self.matchesWatchFilter(parsed, filter: filter) {
+                    let strictlyAfterLastCheck: Bool
+                    if let lastCheck = lastFullCheckAtMs, let recv = parsed.receivedAtMs {
+                        strictlyAfterLastCheck = recv > lastCheck
+                    } else {
+                        strictlyAfterLastCheck = false
+                    }
+                    items.append(
+                        DesktopMailDeltaItem(
+                            mailRef: parsed.mailRef,
+                            threadId: parsed.threadId,
+                            subject: parsed.subject,
+                            from: parsed.from,
+                            date: parsed.date,
+                            receivedAtMs: parsed.receivedAtMs,
+                            excerpt: parsed.excerpt,
+                            changeType: "messageAdded",
+                            rediscoveredAfterGap: !strictlyAfterLastCheck
+                        )
+                    )
+                }
+            } catch DesktopGWSAdapterError.messageNotFound {
+                skippedUnavailable += 1
+            }
+            if items.count >= maxMatches { break }
+        }
+
+        // Catch up any changes that arrived while rescanning from `newHighWater` (§2.6).
+        var finalHighWater = newHighWater
+        if !newHighWater.isEmpty {
+            let catchupInv = try buildInvocation(
+                method: .historyList,
+                params: ["userId": "me", "startHistoryId": newHighWater, "historyTypes": ["messageAdded"], "maxResults": 20],
+                timeoutSeconds: min(2.5, timeoutSeconds * 0.25)
+            )
+            if let catchupJSON = try? await runAndDecodeJSON(catchupInv) {
+                if let str = catchupJSON["historyId"] as? String, !str.isEmpty {
+                    finalHighWater = str
+                }
+                let records = catchupJSON["history"] as? [[String: Any]] ?? []
+                for rec in records {
+                    for added in (rec["messagesAdded"] as? [[String: Any]] ?? []) {
+                        guard items.count < maxMatches,
+                              let msg = added["message"] as? [String: Any],
+                              let id = msg["id"] as? String, !id.isEmpty,
+                              seenIDs.insert(id).inserted else { continue }
+                        let getInv = try buildInvocation(
+                            method: .messagesGet,
+                            params: ["userId": "me", "id": id, "format": "full"],
+                            timeoutSeconds: 2.5
+                        )
+                        if let msgJSON = try? await runAndDecodeJSON(getInv) {
+                            let parsed = Self.parseReadResult(msgJSON, requestedRef: id, capturedAtMs: capturedAtMs)
+                            if Self.matchesWatchFilter(parsed, filter: filter) {
+                                items.append(
+                                    DesktopMailDeltaItem(
+                                        mailRef: parsed.mailRef,
+                                        threadId: parsed.threadId,
+                                        subject: parsed.subject,
+                                        from: parsed.from,
+                                        date: parsed.date,
+                                        receivedAtMs: parsed.receivedAtMs,
+                                        excerpt: parsed.excerpt,
+                                        changeType: "messageAdded",
+                                        rediscoveredAfterGap: false
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let gapDetected = exceededWindow || hasMore
+        return DesktopMailDeltaResult(
+            historyId: finalHighWater,
+            nextPageToken: nil,
+            items: items,
+            skippedUnavailableCount: skippedUnavailable,
+            rebuiltFromExpiredHistory: true,
+            gapDetected: gapDetected,
+            gapFromMs: gapDetected ? desiredStartMs : nil,
+            gapToMs: gapDetected ? effectiveStartMs : nil,
+            truncated: hasMore,
+            capturedAtMs: capturedAtMs
+        )
+    }
+
+    static func matchesWatchFilter(_ read: DesktopMailReadResult, filter: DesktopMailWatchFilter) -> Bool {
+        if let from = filter.from?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nilIfEmpty {
+            if !read.from.lowercased().contains(from) { return false }
+        }
+        if let subject = filter.subject?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nilIfEmpty {
+            if !read.subject.lowercased().contains(subject) { return false }
+        }
+        if let threadId = filter.threadId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            if read.threadId != threadId { return false }
+        }
+        let haystack = "\(read.subject)\n\(read.from)\n\(read.excerpt)".lowercased()
+        for kw in filter.keywords {
+            let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !trimmed.isEmpty && !haystack.contains(trimmed) {
+                return false
+            }
+        }
+        return true
     }
 
     // MARK: - Parsing, Sanitization & Error Mapping

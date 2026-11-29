@@ -117,7 +117,8 @@ class NativeDialogueReliabilityTest {
         val contexts = CopyOnWriteArrayList<String>()
         val k = CloudAgentKernel(dir, CloudModelClient { messages, tools ->
             if (messages.first().toText().contains("<native-wait-feedback>")) return@CloudModelClient UIMessage.assistant("这项检查我会继续，你先稍等一下。")
-            val text = messages.last().toText().lineSequence().last()
+            val rawUser = messages.last().toText().substringBefore("<current-time>").trim()
+            val text = rawUser.lineSequence().lastOrNull { it.isNotBlank() }.orEmpty()
             if (tools.any { it.name == "dispatch_work" }) {
                 contexts += messages.joinToString { it.toText() }
                 when {

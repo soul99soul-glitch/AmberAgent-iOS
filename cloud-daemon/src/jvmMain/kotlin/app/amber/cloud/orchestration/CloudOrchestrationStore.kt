@@ -45,6 +45,7 @@ class CloudOrchestrationStore(
     private val driver = BundledSQLiteDriver()
     private val connection: SQLiteConnection
     val dialogue by lazy { DialogueEventStore(connection, this) }
+    val openLoops by lazy { OpenLoopStore(connection, this, dialogue) }
 
     private val ringBuffer = ArrayDeque<DiagnosticEventEntry>(ringBufferCapacity)
 

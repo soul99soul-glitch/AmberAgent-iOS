@@ -141,6 +141,41 @@ struct CloudProactiveCardPresentation: Equatable, Sendable {
     }
 }
 
+// MARK: - Read-only Reply Reference Card (§5.1)
+
+struct CloudReplyToReferenceCard: View {
+    let replyTo: MacGatewayCloudDialogueReplyTo
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(AmberTheme.accent.opacity(0.75))
+                .frame(width: 3)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: replyTo.role == "user" ? macGatewayL("引用原问题") : macGatewayL("引用原回复"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(AmberTheme.muted)
+                Text(verbatim: replyTo.preview.isEmpty ? macGatewayL("原消息不可用") : replyTo.preview)
+                    .font(.caption)
+                    .foregroundStyle(AmberTheme.foreground2)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AmberTheme.surface2.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.7)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("chat.cloudReplyTo.\(replyTo.eventId)")
+    }
+}
+
 // MARK: - Structured Proactive Timeline Card
 
 struct CloudProactiveCardView: View {
@@ -199,6 +234,10 @@ struct CloudProactiveCardView: View {
         let model = presentation
         VStack(alignment: .leading, spacing: 11) {
             headerSection(model)
+
+            if let replyTo = event.replyTo {
+                CloudReplyToReferenceCard(replyTo: replyTo)
+            }
 
             Text(verbatim: model.bodyText)
                 .font(.subheadline)

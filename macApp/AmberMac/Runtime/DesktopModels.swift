@@ -280,6 +280,14 @@ enum DesktopMessageDisplayBlock: Equatable, Sendable {
     case tool(DesktopToolCall)
 }
 
+struct DesktopReplyTo: Codable, Equatable, Sendable {
+    var conversationId: String
+    var originLedgerId: String
+    var eventId: String
+    var role: String
+    var preview: String
+}
+
 struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     var id = UUID()
     var role: DesktopMessageRole
@@ -297,6 +305,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     var audios: [DesktopAudioMedia] = []
     var tools: [DesktopToolCall] = []
     var parts: [DesktopMessageContentPart] = []
+    var replyTo: DesktopReplyTo? = nil
 
     var variantIndex: Int { variantIDs.firstIndex(of: id) ?? 0 }
     var variantCount: Int { max(1, variantIDs.count) }
@@ -308,7 +317,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
          variantIDs: [UUID] = [], editableTextPartIndex: Int? = nil, editableText: String? = nil,
          estimatedTokens: Int? = nil, images: [DesktopMessageImage] = [], videos: [DesktopVideoMedia] = [],
          audios: [DesktopAudioMedia] = [], tools: [DesktopToolCall] = [],
-         parts: [DesktopMessageContentPart] = []) {
+         parts: [DesktopMessageContentPart] = [], replyTo: DesktopReplyTo? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -325,12 +334,13 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         self.audios = audios
         self.tools = tools
         self.parts = parts
+        self.replyTo = replyTo
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, reasoning, state, canonicalJSON, unsupportedPartCount
         case variantIDs, editableTextPartIndex, editableText, estimatedTokens
-        case images, videos, audios, tools, parts
+        case images, videos, audios, tools, parts, replyTo
     }
 
     init(from decoder: any Decoder) throws {
@@ -351,6 +361,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         audios = try container.decodeIfPresent([DesktopAudioMedia].self, forKey: .audios) ?? []
         tools = try container.decodeIfPresent([DesktopToolCall].self, forKey: .tools) ?? []
         parts = try container.decodeIfPresent([DesktopMessageContentPart].self, forKey: .parts) ?? []
+        replyTo = try container.decodeIfPresent(DesktopReplyTo.self, forKey: .replyTo)
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -371,6 +382,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         if !audios.isEmpty { try container.encode(audios, forKey: .audios) }
         try container.encode(tools, forKey: .tools)
         if !parts.isEmpty { try container.encode(parts, forKey: .parts) }
+        try container.encodeIfPresent(replyTo, forKey: .replyTo)
     }
 
     /// Ordered content parts preserving the exact sequence of text, images, media, and tools across

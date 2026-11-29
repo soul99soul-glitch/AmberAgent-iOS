@@ -10,6 +10,7 @@ import app.amber.cloud.channels.TelegramChannel
 import app.amber.cloud.gateway.ApnsConfig
 import app.amber.cloud.gateway.ApnsPushSender
 import app.amber.cloud.gateway.PairedDevice
+import app.amber.cloud.proactive.HeartbeatConfig
 import app.amber.cloud.proactive.InterruptionBudgetConfig
 import app.amber.cloud.proactive.QuietHoursConfig
 import app.amber.cloud.security.CredentialRedactor
@@ -47,6 +48,10 @@ data class CloudDaemonConfig(
     val quietHoursStart: String = "23:00",
     val quietHoursEnd: String = "08:00",
     val dailyMaxPushes: Int = 5,
+    val heartbeatIntervalMinutes: Int = HeartbeatConfig.DEFAULT_INTERVAL_MINUTES,
+    val heartbeatMaxDigsPerDay: Int = HeartbeatConfig.DEFAULT_MAX_DIGS_PER_DAY,
+    val heartbeatMaxTokensPerDay: Int = HeartbeatConfig.DEFAULT_MAX_TOKENS_PER_DAY,
+    val heartbeatMaxDeliveriesPerDay: Int = HeartbeatConfig.DEFAULT_MAX_DELIVERIES_PER_DAY,
     val searchSources: String = "bing,duckduckgo",
     val searchMode: String = "fallback",
     val modelProvider: String = "claude",
@@ -76,6 +81,21 @@ data class CloudDaemonConfig(
         return InterruptionBudgetConfig(
             dailyMaxPushes = dailyMaxPushes.coerceAtLeast(1),
             zoneId = zoneId,
+        )
+    }
+
+    fun toHeartbeatConfig(): HeartbeatConfig {
+        val interval = heartbeatIntervalMinutes.takeIf {
+            it == 0 || it in HeartbeatConfig.MIN_ACTIVE_INTERVAL_MINUTES..HeartbeatConfig.MAX_INTERVAL_MINUTES
+        } ?: HeartbeatConfig.DEFAULT_INTERVAL_MINUTES
+        val digs = heartbeatMaxDigsPerDay.coerceIn(0, HeartbeatConfig.MAX_DIGS_PER_DAY)
+        val tokens = heartbeatMaxTokensPerDay.coerceIn(0, HeartbeatConfig.MAX_TOKENS_PER_DAY)
+        val deliveries = heartbeatMaxDeliveriesPerDay.coerceIn(0, HeartbeatConfig.MAX_DELIVERIES_PER_DAY)
+        return HeartbeatConfig(
+            intervalMinutes = interval,
+            maxDigsPerDay = digs,
+            maxTokensPerDay = tokens,
+            maxDeliveriesPerDay = deliveries,
         )
     }
 
@@ -146,6 +166,14 @@ object CloudConfigLoader {
     const val ENV_PROACTIVE_QUIET_END = "AMBER_PROACTIVE_QUIET_HOURS_END"
     const val KEY_PROACTIVE_DAILY_MAX_PUSHES = "proactive.daily_max_pushes"
     const val ENV_PROACTIVE_DAILY_MAX_PUSHES = "AMBER_PROACTIVE_DAILY_MAX_PUSHES"
+    const val KEY_PROACTIVE_HEARTBEAT_INTERVAL_MINUTES = "proactive.heartbeat_interval_minutes"
+    const val ENV_PROACTIVE_HEARTBEAT_INTERVAL_MINUTES = "AMBER_PROACTIVE_HEARTBEAT_INTERVAL_MINUTES"
+    const val KEY_PROACTIVE_HEARTBEAT_MAX_DIGS_PER_DAY = "proactive.heartbeat_max_digs_per_day"
+    const val ENV_PROACTIVE_HEARTBEAT_MAX_DIGS_PER_DAY = "AMBER_PROACTIVE_HEARTBEAT_MAX_DIGS_PER_DAY"
+    const val KEY_PROACTIVE_HEARTBEAT_MAX_TOKENS_PER_DAY = "proactive.heartbeat_max_tokens_per_day"
+    const val ENV_PROACTIVE_HEARTBEAT_MAX_TOKENS_PER_DAY = "AMBER_PROACTIVE_HEARTBEAT_MAX_TOKENS_PER_DAY"
+    const val KEY_PROACTIVE_HEARTBEAT_MAX_DELIVERIES_PER_DAY = "proactive.heartbeat_max_deliveries_per_day"
+    const val ENV_PROACTIVE_HEARTBEAT_MAX_DELIVERIES_PER_DAY = "AMBER_PROACTIVE_HEARTBEAT_MAX_DELIVERIES_PER_DAY"
 
     const val KEY_MODEL_PROVIDER = "model.provider"
     const val ENV_MODEL_PROVIDER = "AMBER_MODEL_PROVIDER"
@@ -239,6 +267,14 @@ object CloudConfigLoader {
             quietHoursStart = resolveValue(KEY_PROACTIVE_QUIET_START, ENV_PROACTIVE_QUIET_START) ?: "23:00",
             quietHoursEnd = resolveValue(KEY_PROACTIVE_QUIET_END, ENV_PROACTIVE_QUIET_END) ?: "08:00",
             dailyMaxPushes = resolveValue(KEY_PROACTIVE_DAILY_MAX_PUSHES, ENV_PROACTIVE_DAILY_MAX_PUSHES)?.toIntOrNull() ?: 5,
+            heartbeatIntervalMinutes = resolveValue(KEY_PROACTIVE_HEARTBEAT_INTERVAL_MINUTES, ENV_PROACTIVE_HEARTBEAT_INTERVAL_MINUTES)?.toIntOrNull()
+                ?: HeartbeatConfig.DEFAULT_INTERVAL_MINUTES,
+            heartbeatMaxDigsPerDay = resolveValue(KEY_PROACTIVE_HEARTBEAT_MAX_DIGS_PER_DAY, ENV_PROACTIVE_HEARTBEAT_MAX_DIGS_PER_DAY)?.toIntOrNull()
+                ?: HeartbeatConfig.DEFAULT_MAX_DIGS_PER_DAY,
+            heartbeatMaxTokensPerDay = resolveValue(KEY_PROACTIVE_HEARTBEAT_MAX_TOKENS_PER_DAY, ENV_PROACTIVE_HEARTBEAT_MAX_TOKENS_PER_DAY)?.toIntOrNull()
+                ?: HeartbeatConfig.DEFAULT_MAX_TOKENS_PER_DAY,
+            heartbeatMaxDeliveriesPerDay = resolveValue(KEY_PROACTIVE_HEARTBEAT_MAX_DELIVERIES_PER_DAY, ENV_PROACTIVE_HEARTBEAT_MAX_DELIVERIES_PER_DAY)?.toIntOrNull()
+                ?: HeartbeatConfig.DEFAULT_MAX_DELIVERIES_PER_DAY,
             searchSources = resolveValue("search.sources", "AMBER_SEARCH_SOURCES") ?: "bing,duckduckgo",
             searchMode = resolveValue("search.mode", "AMBER_SEARCH_MODE") ?: "fallback",
             modelProvider = resolveValue(KEY_MODEL_PROVIDER, ENV_MODEL_PROVIDER) ?: "claude",

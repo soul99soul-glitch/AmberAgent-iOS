@@ -11,6 +11,22 @@ import kotlinx.serialization.json.Json
 import java.util.UUID
 
 const val DIALOGUE_CONTRACT_SCHEMA_VERSION: Int = 1
+const val DIALOGUE_FEATURE_REPLY_REF_V1: String = "reply-ref-v1"
+const val DEFAULT_CLOUD_ORIGIN_LEDGER_ID: String = "cloud-main"
+
+@Serializable data class DialogueReplyTo(
+    val conversationId: String,
+    val originLedgerId: String,
+    val eventId: String,
+    val role: String = "user",
+    val preview: String = "",
+)
+
+@Serializable data class DialogueReplyRefInput(
+    val conversationId: String,
+    val originLedgerId: String,
+    val eventId: String,
+)
 
 object DialogueEventKinds {
     const val USER_MESSAGE = "user_message"
@@ -65,6 +81,7 @@ object DialogueEventKinds {
     val parentRunId: String? = null,
     val observedSeq: Long? = null,
     val ledgerId: String? = null,
+    val replyTo: DialogueReplyTo? = null,
     val schemaVersion: Int = DIALOGUE_CONTRACT_SCHEMA_VERSION,
     // Stored at admission so a legacy retry can distinguish a rejected input from one cancelled later.
     internal val closedOnArrival: Boolean = false,
@@ -119,6 +136,7 @@ object DialogueEventKinds {
     val sourceRefs: List<String>? = null,
     val sourcePaths: List<String>? = null,
     val proactive: ProactiveEventMeta? = null,
+    val replyTo: DialogueReplyTo? = null,
     val audienceOwnerId: String? = null,
     val privateAudienceOnly: Boolean = false,
 )
@@ -297,6 +315,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         parentRunId = parentRunId,
         observedSeq = observedSeq,
         ledgerId = ledgerId,
+        replyTo = replyTo,
     )
 
     fun find(deviceId: String, requestId: String): DialogueInput? = synchronized(lock) {
@@ -530,6 +549,71 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         }
     }
 
+    /**
+     * 校验并构造规范只读引用（§5.1）：
+     * - 仅允许引用当前逻辑会话内已存在且未删除的可引用消息（user_message/followup/assistant_reply/proactive_message/task_result）；
+     * - 服务端生成权威 role 与最多 80 个字素的脱敏单行预览；
+     * - 跨会话、不存在、不可引用类型或无权访问统一返回 null，不暴露旁路预览。
+     */
+    fun resolveAuthorizedReplyTo(
+        ref: DialogueReplyRefInput,
+        expectedConversationId: String,
+        viewerIsOwner: Boolean = true,
+    ): DialogueReplyTo? = synchronized(lock) {
+        val convId = ref.conversationId.trim()
+        val ledger = ref.originLedgerId.trim()
+        val targetId = ref.eventId.trim()
+        if (convId.isEmpty() || ledger.isEmpty() || targetId.isEmpty()) return@synchronized null
+        if (convId != expectedConversationId.trim()) return@synchronized null
+        val target = findEvent(targetId) ?: return@synchronized null
+        if (target.kind !in QUOTABLE_EVENT_KINDS) return@synchronized null
+        if (target.privateAudienceOnly && !viewerIsOwner) return@synchronized null
+        val targetConv = target.conversationId?.trim()?.takeIf { it.isNotEmpty() } ?: PRIMARY_CONVERSATION_ID.toString()
+        if (targetConv != convId) return@synchronized null
+        val targetLedger = target.ledgerId?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_CLOUD_ORIGIN_LEDGER_ID
+        if (targetLedger != ledger) return@synchronized null
+        DialogueReplyTo(
+            conversationId = convId,
+            originLedgerId = targetLedger,
+            eventId = target.id,
+            role = target.role.ifBlank { if (target.kind == DialogueEventKinds.USER_MESSAGE || target.kind == DialogueEventKinds.FOLLOWUP) "user" else "assistant" },
+            preview = buildSanitizedReplyPreview(target.text),
+        )
+    }
+
+    /**
+     * 查询某逻辑会话最新的用户消息事件（供 OpenLoop 发布前事务重核 source head）。
+     */
+    fun latestOwnerUserEventLocked(conversationId: String): DialogueEvent? {
+        val scopedConv = conversationId.trim().ifEmpty { PRIMARY_CONVERSATION_ID.toString() }
+        val isPrimary = scopedConv == PRIMARY_CONVERSATION_ID.toString()
+        val sql = if (isPrimary) {
+            """
+            SELECT seq, payload FROM dialogue_events
+            WHERE json_extract(payload,'$.kind') IN ('user_message','followup')
+              AND (json_extract(payload,'$.conversationId') = ? OR json_extract(payload,'$.conversationId') IS NULL)
+            ORDER BY seq DESC LIMIT 1
+            """.trimIndent()
+        } else {
+            """
+            SELECT seq, payload FROM dialogue_events
+            WHERE json_extract(payload,'$.kind') IN ('user_message','followup')
+              AND json_extract(payload,'$.conversationId') = ?
+            ORDER BY seq DESC LIMIT 1
+            """.trimIndent()
+        }
+        return db.prepare(sql).use { stmt ->
+            stmt.bindText(1, scopedConv)
+            if (stmt.step()) json.decodeFromString<DialogueEvent>(stmt.getText(1)).copy(seq = stmt.getLong(0)) else null
+        }
+    }
+
+    fun latestOwnerUserEvent(conversationId: String): DialogueEvent? = synchronized(lock) {
+        latestOwnerUserEventLocked(conversationId)
+    }
+
+    internal fun appendEventInActiveTransactionLocked(event: DialogueEvent): Boolean = appendEventRawLocked(event)
+
     private fun appendEventRawLocked(event: DialogueEvent): Boolean =
         db.prepare("INSERT OR IGNORE INTO dialogue_events(id,payload) VALUES(?,?) RETURNING id").use {
             it.bindText(1, event.id); it.bindText(2, json.encodeToString(event)); it.step()
@@ -615,6 +699,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         legacyClient: Boolean = false,
         conversationId: String? = null,
         viewerIsOwner: Boolean = true,
+        supportsReplyRef: Boolean = true,
     ): DialoguePage = synchronized(lock) {
         require(after >= 0 && limit in 1..100)
         val scopedConv = conversationId?.trim()?.takeIf { it.isNotEmpty() }
@@ -652,11 +737,47 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             stmt.bindLong(idx, limit.toLong())
             buildList {
                 while (stmt.step()) {
-                    add(json.decodeFromString<DialogueEvent>(stmt.getText(1)).copy(seq = stmt.getLong(0)))
+                    val decoded = json.decodeFromString<DialogueEvent>(stmt.getText(1)).copy(seq = stmt.getLong(0))
+                    add(if (supportsReplyRef && !legacyClient) decoded else decoded.copy(replyTo = null))
                 }
             }
         }
         DialoguePage(items, items.lastOrNull()?.seq ?: after)
+    }
+
+    companion object {
+        val QUOTABLE_EVENT_KINDS = setOf(
+            DialogueEventKinds.USER_MESSAGE,
+            DialogueEventKinds.FOLLOWUP,
+            DialogueEventKinds.ASSISTANT_REPLY,
+            DialogueEventKinds.PROACTIVE_MESSAGE,
+            DialogueEventKinds.TASK_RESULT,
+        )
+
+        /**
+         * 生成最多 80 个字素簇的脱敏单行预览（§5.1）。
+         */
+        fun buildSanitizedReplyPreview(raw: String, maxGraphemes: Int = 80): String {
+            val singleLine = CredentialRedactor.redact(raw)
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (singleLine.isEmpty()) return ""
+            val breaker = java.text.BreakIterator.getCharacterInstance(java.util.Locale.ROOT)
+            breaker.setText(singleLine)
+            var count = 0
+            var endIdx = 0
+            var next = breaker.next()
+            while (next != java.text.BreakIterator.DONE && count < maxGraphemes) {
+                endIdx = next
+                count += 1
+                next = breaker.next()
+            }
+            return if (endIdx < singleLine.length) {
+                singleLine.substring(0, endIdx).trimEnd() + "…"
+            } else {
+                singleLine
+            }
+        }
     }
 
     fun plan(id: String): RouterDecision? = synchronized(lock) {

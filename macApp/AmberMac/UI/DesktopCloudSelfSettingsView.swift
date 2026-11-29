@@ -16,6 +16,7 @@ struct DesktopCloudSelfSettingsView: View {
     @State private var newRuleInstruction = ""
     @State private var rulePendingRevoke: DesktopProceduralRule?
     @State private var copiedFieldID: String?
+    @State private var customHeartbeatMinutesText = ""
 
     var body: some View {
         ScrollView {
@@ -31,6 +32,7 @@ struct DesktopCloudSelfSettingsView: View {
                 }
                 if store.connection != nil {
                     remoteConfigCard
+                    heartbeatCard
                     deviceConnectorsCard
                     importCard
                     proceduralRulesCard
@@ -93,6 +95,144 @@ struct DesktopCloudSelfSettingsView: View {
         }
     }
 
+    // MARK: heartbeat & mail watch (M2a/M2b)
+
+    private static let heartbeatPresetIntervals: [(label: String, minutes: Int)] = [
+        ("关闭", 0),
+        ("15 分钟", 15),
+        ("30 分钟（推荐）", 30),
+        ("60 分钟", 60),
+        ("120 分钟", 120),
+        ("240 分钟", 240),
+    ]
+
+    private var heartbeatCard: some View {
+        let restraint = store.proactiveSummary?.restraint
+        let interval = restraint?.heartbeatIntervalMinutes ?? 0
+        return card {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("后台心跳与补挖（M2）")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.ink)
+                    Spacer()
+                    Text(interval == 0 ? "已关闭" : "每 \(interval) 分钟")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(interval > 0 ? DesktopTheme.accent : DesktopTheme.inkTertiary)
+                }
+                Text("在非静默时段按检查资格间隔补查公开未完事项与已授权邮件跟进；所有变更经唯一 PATCH /v2/proactive/restraint 原子落盘。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 6) {
+                    ForEach(Self.heartbeatPresetIntervals, id: \.minutes) { preset in
+                        Button(preset.label) {
+                            Task { await store.updateHeartbeat(intervalMinutes: preset.minutes) }
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(interval == preset.minutes ? DesktopTheme.accent : nil)
+                        .controlSize(.small)
+                        .disabled(store.isUpdatingHeartbeat)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    TextField("自定义间隔（15–1440 分钟）", text: $customHeartbeatMinutesText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                        .frame(maxWidth: 200)
+                    Button("应用自定义") {
+                        let trimmed = customHeartbeatMinutesText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let mins = Int(trimmed), (15...1440).contains(mins) {
+                            Task {
+                                await store.updateHeartbeat(intervalMinutes: mins)
+                                customHeartbeatMinutesText = ""
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(store.isUpdatingHeartbeat || {
+                        let trimmed = customHeartbeatMinutesText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard let mins = Int(trimmed) else { return true }
+                        return !(15...1440).contains(mins)
+                    }())
+                }
+
+                if let r = restraint {
+                    HStack(spacing: 12) {
+                        Text("今日检查 \(r.heartbeatDigsToday)/\(r.heartbeatMaxDigsPerDay)")
+                        Text("·")
+                        Text("Token \(r.heartbeatTokensUsedToday)/\(r.heartbeatMaxTokensPerDay)")
+                        Text("·")
+                        Text("补充 \(r.heartbeatDeliveriesToday)/\(min(r.heartbeatMaxDeliveriesPerDay, r.dailyMaxPushes))")
+                    }
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+
+                    if let lastCheck = r.heartbeatLastCheckAtMs {
+                        let formatted = Date(timeIntervalSince1970: Double(lastCheck) / 1_000.0)
+                            .formatted(date: .abbreviated, time: .shortened)
+                        Text("最近一次云端心跳检查：\(formatted)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                    }
+                }
+
+                if let watches = store.proactiveSummary?.mailWatches, !watches.isEmpty {
+                    Divider()
+                    Text("已授权邮件跟进（\(watches.count)）")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DesktopTheme.ink)
+                    ForEach(watches) { watch in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(watch.filterSummary.isEmpty ? watch.accountBinding : watch.filterSummary)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(DesktopTheme.ink)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(mailWatchStatusLabel(watch.lastCheckStatus))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(watch.gapDetected ? DesktopTheme.danger : DesktopTheme.inkSecondary)
+                            }
+                            if let fullMs = watch.lastFullCheckAtMs {
+                                let t = Date(timeIntervalSince1970: Double(fullMs) / 1_000.0)
+                                    .formatted(date: .abbreviated, time: .shortened)
+                                Text("最近完整检查：\(t)")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(DesktopTheme.inkTertiary)
+                            }
+                            if watch.gapDetected {
+                                Text("这段时间未完整检查（游标重建曾超出覆盖窗口）")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(DesktopTheme.danger)
+                            }
+                        }
+                    }
+                }
+
+                if let err = store.heartbeatError {
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(DesktopTheme.danger)
+                }
+            }
+        }
+    }
+
+    private func mailWatchStatusLabel(_ raw: String) -> String {
+        switch raw {
+        case "waiting_device_offline": "等待 Mac 上线"
+        case "consent_disabled": "本机未开启 mailWatch"
+        case "history_gap": "存在未覆盖缺口"
+        case "paginating": "分页续读中"
+        case "matched_delivered": "已命中交付"
+        case "armed", "ok": "正常观察中"
+        default: raw
+        }
+    }
+
     // MARK: device connectors (P3 L1)
 
     private var deviceConnectorsCard: some View {
@@ -134,6 +274,23 @@ struct DesktopCloudSelfSettingsView: View {
                     }
                     if let paused = store.deviceToolConsent.state.mailPausedReason {
                         Text("Gmail 来源已暂停（\(paused)），请检查授权或重新开启开关。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(DesktopTheme.danger)
+                    }
+                    Toggle("Gmail 后台增量跟进（独立 mailWatch 授权）", isOn: Binding(
+                        get: { store.deviceToolConsent.mailWatch },
+                        set: { store.deviceToolConsent.mailWatch = $0 }
+                    ))
+                    .font(.system(size: 12))
+                    if let fullCheck = store.deviceToolConsent.state.lastFullMailWatchCheckAtMs {
+                        let formatted = Date(timeIntervalSince1970: Double(fullCheck) / 1_000.0)
+                            .formatted(date: .abbreviated, time: .shortened)
+                        Text("本机邮件跟进最近完整检查：\(formatted)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                    }
+                    if let gap = store.deviceToolConsent.state.mailWatchGapNotice {
+                        Text(gap)
                             .font(.system(size: 11))
                             .foregroundStyle(DesktopTheme.danger)
                     }

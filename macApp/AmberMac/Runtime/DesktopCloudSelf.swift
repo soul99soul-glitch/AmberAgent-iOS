@@ -43,6 +43,95 @@ struct DesktopCloudConnection: Codable, Equatable, Sendable {
     var deviceId: String
 }
 
+struct DesktopCloudRestraintSnapshot: Codable, Equatable, Sendable {
+    var quietHoursEnabled: Bool = true
+    var quietHoursStart: String = "23:00"
+    var quietHoursEnd: String = "08:00"
+    var zoneId: String = "Asia/Shanghai"
+    var dailyMaxPushes: Int = 5
+    var pushesToday: Int = 0
+    var remainingToday: Int = 5
+    var heartbeatIntervalMinutes: Int = 0
+    var heartbeatMaxDigsPerDay: Int = 8
+    var heartbeatMaxTokensPerDay: Int = 60_000
+    var heartbeatMaxDeliveriesPerDay: Int = 2
+    var heartbeatDigsToday: Int = 0
+    var heartbeatTokensUsedToday: Int = 0
+    var heartbeatTokensReservedToday: Int = 0
+    var heartbeatDeliveriesToday: Int = 0
+    var heartbeatLastCheckAtMs: Int64? = nil
+    var heartbeatNextEligibleAtMs: Int64? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case quietHoursEnabled, quietHoursStart, quietHoursEnd, zoneId
+        case dailyMaxPushes, pushesToday, remainingToday
+        case heartbeatIntervalMinutes, heartbeatMaxDigsPerDay, heartbeatMaxTokensPerDay, heartbeatMaxDeliveriesPerDay
+        case heartbeatDigsToday, heartbeatTokensUsedToday, heartbeatTokensReservedToday, heartbeatDeliveriesToday
+        case heartbeatLastCheckAtMs, heartbeatNextEligibleAtMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        quietHoursEnabled = try c.decodeIfPresent(Bool.self, forKey: .quietHoursEnabled) ?? true
+        quietHoursStart = try c.decodeIfPresent(String.self, forKey: .quietHoursStart) ?? "23:00"
+        quietHoursEnd = try c.decodeIfPresent(String.self, forKey: .quietHoursEnd) ?? "08:00"
+        zoneId = try c.decodeIfPresent(String.self, forKey: .zoneId) ?? "Asia/Shanghai"
+        dailyMaxPushes = try c.decodeIfPresent(Int.self, forKey: .dailyMaxPushes) ?? 5
+        pushesToday = try c.decodeIfPresent(Int.self, forKey: .pushesToday) ?? 0
+        remainingToday = try c.decodeIfPresent(Int.self, forKey: .remainingToday) ?? 0
+        heartbeatIntervalMinutes = try c.decodeIfPresent(Int.self, forKey: .heartbeatIntervalMinutes) ?? 0
+        heartbeatMaxDigsPerDay = try c.decodeIfPresent(Int.self, forKey: .heartbeatMaxDigsPerDay) ?? 8
+        heartbeatMaxTokensPerDay = try c.decodeIfPresent(Int.self, forKey: .heartbeatMaxTokensPerDay) ?? 60_000
+        heartbeatMaxDeliveriesPerDay = try c.decodeIfPresent(Int.self, forKey: .heartbeatMaxDeliveriesPerDay) ?? 2
+        heartbeatDigsToday = try c.decodeIfPresent(Int.self, forKey: .heartbeatDigsToday) ?? 0
+        heartbeatTokensUsedToday = try c.decodeIfPresent(Int.self, forKey: .heartbeatTokensUsedToday) ?? 0
+        heartbeatTokensReservedToday = try c.decodeIfPresent(Int.self, forKey: .heartbeatTokensReservedToday) ?? 0
+        heartbeatDeliveriesToday = try c.decodeIfPresent(Int.self, forKey: .heartbeatDeliveriesToday) ?? 0
+        heartbeatLastCheckAtMs = try c.decodeIfPresent(Int64.self, forKey: .heartbeatLastCheckAtMs)
+        heartbeatNextEligibleAtMs = try c.decodeIfPresent(Int64.self, forKey: .heartbeatNextEligibleAtMs)
+    }
+
+    init() {}
+}
+
+struct DesktopCloudMailWatchSummary: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var conversationId: String
+    var pairedDeviceId: String
+    var accountBinding: String
+    var status: String
+    var lastFullCheckAtMs: Int64? = nil
+    var lastCheckStatus: String = "pending"
+    var gapDetected: Bool = false
+    var gapFromMs: Int64? = nil
+    var gapToMs: Int64? = nil
+    var expiresAtMs: Int64
+    var filterSummary: String = ""
+}
+
+struct DesktopCloudProactiveSummary: Codable, Equatable, Sendable {
+    var restraint: DesktopCloudRestraintSnapshot = DesktopCloudRestraintSnapshot()
+    var openLoopsCount: Int = 0
+    var mailWatches: [DesktopCloudMailWatchSummary] = []
+
+    private enum CodingKeys: String, CodingKey {
+        case restraint, openLoopsCount, mailWatches
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        restraint = try c.decodeIfPresent(DesktopCloudRestraintSnapshot.self, forKey: .restraint) ?? DesktopCloudRestraintSnapshot()
+        openLoopsCount = try c.decodeIfPresent(Int.self, forKey: .openLoopsCount) ?? 0
+        mailWatches = try c.decodeIfPresent([DesktopCloudMailWatchSummary].self, forKey: .mailWatches) ?? []
+    }
+
+    init() {}
+}
+
+struct DesktopCloudRestraintEnvelope: Codable, Equatable, Sendable {
+    var restraint: DesktopCloudRestraintSnapshot
+}
+
 /// `/v1/status` fields this client uses; the cloud may send more (sessions, health) which we ignore.
 struct DesktopCloudStatus: Decodable, Equatable, Sendable {
     struct Gateway: Decodable, Equatable, Sendable { var id: String; var name: String }
@@ -233,6 +322,15 @@ actor DesktopCloudClient {
 
     func status() async throws -> DesktopCloudStatus {
         try decode(await send("GET", "/v1/status"))
+    }
+
+    func fetchProactiveSummary() async throws -> DesktopCloudProactiveSummary {
+        try decode(await send("GET", "/v2/proactive/summary"))
+    }
+
+    func patchProactiveRestraint(_ fields: [String: Any]) async throws -> DesktopCloudRestraintSnapshot {
+        let env: DesktopCloudRestraintEnvelope = try decode(await send("PATCH", "/v2/proactive/restraint", body: fields))
+        return env.restraint
     }
 
     func fetchSoul() async throws -> AmberControl.SoulState {

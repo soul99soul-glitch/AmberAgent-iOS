@@ -35,6 +35,7 @@ object ToolRiskPolicy {
     val P3_PERSONAL_MAIL_TOOLS = setOf(
         "local_mail_search",
         "local_mail_read",
+        "local_mail_delta",
     )
 
     val P3_DEVICE_L1_TOOLS = P3_PERSONAL_MAIL_TOOLS + setOf(

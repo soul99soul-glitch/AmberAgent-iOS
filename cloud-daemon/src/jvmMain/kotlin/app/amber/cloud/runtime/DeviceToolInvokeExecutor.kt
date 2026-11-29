@@ -134,6 +134,10 @@ class DeviceToolInvokeExecutor(
         if (toolName.isEmpty()) {
             return errorResponse("invalid_args", "缺少 tool 参数")
         }
+        if (toolName == "local_mail_delta") {
+            gatewayState.recordAudit("device-call", mapOf("tool" to toolName, "status" to "forbidden_background_only"))
+            return errorResponse("device_tool_forbidden", "local_mail_delta 仅限已授权的后台邮件跟进调度器调用")
+        }
         if (ToolRiskPolicy.classifyDeviceTool(toolName) != ToolRiskLevel.L1) {
             gatewayState.recordAudit("device-call", mapOf("tool" to toolName, "status" to "rejected_non_l1"))
             return errorResponse("device_unsupported", "工具 $toolName 不在允许的 P3 L1 只读白名单内")

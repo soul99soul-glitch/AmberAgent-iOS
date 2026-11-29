@@ -159,6 +159,16 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
     var pulseTime: String = "08:30"
     var commitmentExtractionEnabled: Bool = true
     var mutedTopics: [CloudProactiveMutedTopic] = []
+    var heartbeatIntervalMinutes: Int = 0
+    var heartbeatMaxDigsPerDay: Int = 8
+    var heartbeatMaxTokensPerDay: Int = 60_000
+    var heartbeatMaxDeliveriesPerDay: Int = 2
+    var heartbeatDigsToday: Int = 0
+    var heartbeatTokensUsedToday: Int = 0
+    var heartbeatTokensReservedToday: Int = 0
+    var heartbeatDeliveriesToday: Int = 0
+    var heartbeatLastCheckAtMs: Int64? = nil
+    var heartbeatNextEligibleAtMs: Int64? = nil
 
     init(
         quietHoursEnabled: Bool = true,
@@ -173,7 +183,17 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
         pulseEnabled: Bool = true,
         pulseTime: String = "08:30",
         commitmentExtractionEnabled: Bool = true,
-        mutedTopics: [CloudProactiveMutedTopic] = []
+        mutedTopics: [CloudProactiveMutedTopic] = [],
+        heartbeatIntervalMinutes: Int = 0,
+        heartbeatMaxDigsPerDay: Int = 8,
+        heartbeatMaxTokensPerDay: Int = 60_000,
+        heartbeatMaxDeliveriesPerDay: Int = 2,
+        heartbeatDigsToday: Int = 0,
+        heartbeatTokensUsedToday: Int = 0,
+        heartbeatTokensReservedToday: Int = 0,
+        heartbeatDeliveriesToday: Int = 0,
+        heartbeatLastCheckAtMs: Int64? = nil,
+        heartbeatNextEligibleAtMs: Int64? = nil
     ) {
         self.quietHoursEnabled = quietHoursEnabled
         self.quietHoursStart = quietHoursStart
@@ -188,6 +208,16 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
         self.pulseTime = pulseTime
         self.commitmentExtractionEnabled = commitmentExtractionEnabled
         self.mutedTopics = mutedTopics
+        self.heartbeatIntervalMinutes = heartbeatIntervalMinutes
+        self.heartbeatMaxDigsPerDay = heartbeatMaxDigsPerDay
+        self.heartbeatMaxTokensPerDay = heartbeatMaxTokensPerDay
+        self.heartbeatMaxDeliveriesPerDay = heartbeatMaxDeliveriesPerDay
+        self.heartbeatDigsToday = heartbeatDigsToday
+        self.heartbeatTokensUsedToday = heartbeatTokensUsedToday
+        self.heartbeatTokensReservedToday = heartbeatTokensReservedToday
+        self.heartbeatDeliveriesToday = heartbeatDeliveriesToday
+        self.heartbeatLastCheckAtMs = heartbeatLastCheckAtMs
+        self.heartbeatNextEligibleAtMs = heartbeatNextEligibleAtMs
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -195,6 +225,9 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
         case dailyMaxPushes, pushesToday, remainingToday
         case bufferedPulseCount, mutedTopicsCount
         case pulseEnabled, pulseTime, commitmentExtractionEnabled, mutedTopics
+        case heartbeatIntervalMinutes, heartbeatMaxDigsPerDay, heartbeatMaxTokensPerDay, heartbeatMaxDeliveriesPerDay
+        case heartbeatDigsToday, heartbeatTokensUsedToday, heartbeatTokensReservedToday, heartbeatDeliveriesToday
+        case heartbeatLastCheckAtMs, heartbeatNextEligibleAtMs
     }
 
     init(from decoder: Decoder) throws {
@@ -212,7 +245,32 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
         pulseTime = try container.decodeIfPresent(String.self, forKey: .pulseTime) ?? "08:30"
         commitmentExtractionEnabled = try container.decodeIfPresent(Bool.self, forKey: .commitmentExtractionEnabled) ?? true
         mutedTopics = try container.decodeIfPresent([CloudProactiveMutedTopic].self, forKey: .mutedTopics) ?? []
+        heartbeatIntervalMinutes = try container.decodeIfPresent(Int.self, forKey: .heartbeatIntervalMinutes) ?? 0
+        heartbeatMaxDigsPerDay = try container.decodeIfPresent(Int.self, forKey: .heartbeatMaxDigsPerDay) ?? 8
+        heartbeatMaxTokensPerDay = try container.decodeIfPresent(Int.self, forKey: .heartbeatMaxTokensPerDay) ?? 60_000
+        heartbeatMaxDeliveriesPerDay = try container.decodeIfPresent(Int.self, forKey: .heartbeatMaxDeliveriesPerDay) ?? 2
+        heartbeatDigsToday = try container.decodeIfPresent(Int.self, forKey: .heartbeatDigsToday) ?? 0
+        heartbeatTokensUsedToday = try container.decodeIfPresent(Int.self, forKey: .heartbeatTokensUsedToday) ?? 0
+        heartbeatTokensReservedToday = try container.decodeIfPresent(Int.self, forKey: .heartbeatTokensReservedToday) ?? 0
+        heartbeatDeliveriesToday = try container.decodeIfPresent(Int.self, forKey: .heartbeatDeliveriesToday) ?? 0
+        heartbeatLastCheckAtMs = try container.decodeIfPresent(Int64.self, forKey: .heartbeatLastCheckAtMs)
+        heartbeatNextEligibleAtMs = try container.decodeIfPresent(Int64.self, forKey: .heartbeatNextEligibleAtMs)
     }
+}
+
+struct CloudProactiveMailWatchSummary: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var conversationId: String
+    var pairedDeviceId: String
+    var accountBinding: String
+    var status: String
+    var lastFullCheckAtMs: Int64? = nil
+    var lastCheckStatus: String = "pending"
+    var gapDetected: Bool = false
+    var gapFromMs: Int64? = nil
+    var gapToMs: Int64? = nil
+    var expiresAtMs: Int64
+    var filterSummary: String = ""
 }
 
 struct CloudProactiveRunHistoryEntry: Codable, Equatable, Identifiable, Sendable {
@@ -334,23 +392,29 @@ struct CloudProactiveSummary: Codable, Equatable, Sendable {
     var restraint: CloudProactiveRestraintSnapshot
     var recentRuns: [CloudProactiveRunHistoryEntry] = []
     var wakeups: [CloudProactiveWakeupRecord] = []
+    var openLoopsCount: Int = 0
+    var mailWatches: [CloudProactiveMailWatchSummary] = []
 
     init(
         monitors: [CloudProactiveMonitorRecord] = [],
         webhooks: [CloudProactiveWebhookRecord] = [],
         restraint: CloudProactiveRestraintSnapshot = CloudProactiveRestraintSnapshot(),
         recentRuns: [CloudProactiveRunHistoryEntry] = [],
-        wakeups: [CloudProactiveWakeupRecord] = []
+        wakeups: [CloudProactiveWakeupRecord] = [],
+        openLoopsCount: Int = 0,
+        mailWatches: [CloudProactiveMailWatchSummary] = []
     ) {
         self.monitors = monitors
         self.webhooks = webhooks
         self.restraint = restraint
         self.recentRuns = recentRuns
         self.wakeups = wakeups
+        self.openLoopsCount = openLoopsCount
+        self.mailWatches = mailWatches
     }
 
     private enum CodingKeys: String, CodingKey {
-        case monitors, webhooks, restraint, recentRuns, wakeups
+        case monitors, webhooks, restraint, recentRuns, wakeups, openLoopsCount, mailWatches
     }
 
     init(from decoder: Decoder) throws {
@@ -361,6 +425,8 @@ struct CloudProactiveSummary: Codable, Equatable, Sendable {
             ?? CloudProactiveRestraintSnapshot()
         recentRuns = try container.decodeIfPresent([CloudProactiveRunHistoryEntry].self, forKey: .recentRuns) ?? []
         wakeups = try container.decodeIfPresent([CloudProactiveWakeupRecord].self, forKey: .wakeups) ?? []
+        openLoopsCount = try container.decodeIfPresent(Int.self, forKey: .openLoopsCount) ?? 0
+        mailWatches = try container.decodeIfPresent([CloudProactiveMailWatchSummary].self, forKey: .mailWatches) ?? []
     }
 }
 
@@ -372,6 +438,10 @@ struct CloudProactiveRestraintPatch: Codable, Equatable, Sendable {
     var pulseEnabled: Bool? = nil
     var pulseTime: String? = nil
     var commitmentExtractionEnabled: Bool? = nil
+    var heartbeatIntervalMinutes: Int? = nil
+    var heartbeatMaxDigsPerDay: Int? = nil
+    var heartbeatMaxTokensPerDay: Int? = nil
+    var heartbeatMaxDeliveriesPerDay: Int? = nil
 
     init(
         quietHoursEnabled: Bool? = nil,
@@ -380,7 +450,11 @@ struct CloudProactiveRestraintPatch: Codable, Equatable, Sendable {
         dailyMaxPushes: Int? = nil,
         pulseEnabled: Bool? = nil,
         pulseTime: String? = nil,
-        commitmentExtractionEnabled: Bool? = nil
+        commitmentExtractionEnabled: Bool? = nil,
+        heartbeatIntervalMinutes: Int? = nil,
+        heartbeatMaxDigsPerDay: Int? = nil,
+        heartbeatMaxTokensPerDay: Int? = nil,
+        heartbeatMaxDeliveriesPerDay: Int? = nil
     ) {
         self.quietHoursEnabled = quietHoursEnabled
         self.quietHoursStart = quietHoursStart
@@ -389,6 +463,10 @@ struct CloudProactiveRestraintPatch: Codable, Equatable, Sendable {
         self.pulseEnabled = pulseEnabled
         self.pulseTime = pulseTime
         self.commitmentExtractionEnabled = commitmentExtractionEnabled
+        self.heartbeatIntervalMinutes = heartbeatIntervalMinutes
+        self.heartbeatMaxDigsPerDay = heartbeatMaxDigsPerDay
+        self.heartbeatMaxTokensPerDay = heartbeatMaxTokensPerDay
+        self.heartbeatMaxDeliveriesPerDay = heartbeatMaxDeliveriesPerDay
     }
 }
 

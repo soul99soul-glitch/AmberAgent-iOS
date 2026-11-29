@@ -61,9 +61,30 @@ class KmpProviderModelClient(
     private val streamOpenAIProvider by lazy { openAIProviderWithClient(resolvedStreamHttpClient) }
     private val streamClaudeProvider by lazy { claudeProviderWithClient(resolvedStreamHttpClient) }
 
-    override suspend fun generateReply(messages: List<UIMessage>, tools: List<Tool>): UIMessage {
+    override val supportsBoundedOutput: Boolean
+        get() = providerSetting is ProviderSetting.OpenAI || providerSetting is ProviderSetting.Claude
+
+    override suspend fun generateReply(messages: List<UIMessage>, tools: List<Tool>): UIMessage =
+        generateReplyInternal(messages, tools, maxOutputTokens = null)
+
+    override suspend fun generateReplyBounded(
+        messages: List<UIMessage>,
+        tools: List<Tool>,
+        maxOutputTokens: Int,
+    ): UIMessage {
+        require(maxOutputTokens in 1..32_768) { "maxOutputTokens 必须在 1..32768 之间" }
+        return generateReplyInternal(messages, tools, maxOutputTokens = maxOutputTokens)
+    }
+
+    private suspend fun generateReplyInternal(
+        messages: List<UIMessage>,
+        tools: List<Tool>,
+        maxOutputTokens: Int?,
+    ): UIMessage {
         val params = TextGenerationParams(
-            model = Model(modelId = modelId, abilities = if (tools.isEmpty()) emptyList() else listOf(ModelAbility.TOOL)), tools = tools,
+            model = Model(modelId = modelId, abilities = if (tools.isEmpty()) emptyList() else listOf(ModelAbility.TOOL)),
+            tools = tools,
+            maxTokens = maxOutputTokens,
         )
         repeat(2) { attempt ->
             try {

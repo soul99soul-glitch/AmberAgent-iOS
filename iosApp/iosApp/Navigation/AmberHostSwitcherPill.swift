@@ -1059,16 +1059,24 @@ struct CloudDialogueMessageRow: View {
         if event.kind == .proactiveMessage {
             CloudProactiveCardView(event: event, isHighlighted: isHighlighted)
         } else if event.role == "user" || event.kind == .userMessage || event.kind == .followup {
-            AmberCloudFollowupBubbleRow(
-                text: text,
-                statusText: followupStatus,
-                isCancelled: isFollowupCancelled
-            )
+            VStack(alignment: .trailing, spacing: 6) {
+                if let replyTo = event.replyTo {
+                    CloudReplyToReferenceCard(replyTo: replyTo)
+                }
+                AmberCloudFollowupBubbleRow(
+                    text: text,
+                    statusText: followupStatus,
+                    isCancelled: isFollowupCancelled
+                )
+            }
             .chatUserSendEntrance(key: userSendEntranceKey)
         } else {
             ChatAssistantStack {
                 if event.role == "assistant", !isAssistantContinuation {
                     HStack(alignment: .firstTextBaseline, spacing: 6) { ChatAgentName() }
+                }
+                if let replyTo = event.replyTo {
+                    CloudReplyToReferenceCard(replyTo: replyTo)
                 }
                 CloudReplyCompletionText(event: event, text: text, feedback: feedback)
                 if !event.displaySourceAnnotations.isEmpty {

@@ -273,6 +273,7 @@ struct CloudProactiveCenterView: View {
     @State private var githubRepoSlug = ""
     @State private var githubDeliveryMode = "digest"
     @State private var isSubmittingGitHubMonitor = false
+    @State private var customHeartbeatMinutesText = ""
 
     init(
         store: CloudProactiveStore? = nil,
@@ -766,12 +767,120 @@ struct CloudProactiveCenterView: View {
                 .disabled(isUpdatingRestraint)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
+
+                MacGatewayRowDivider()
+                heartbeatControlsRow(restraint)
             }
             MacGatewaySectionFooter(
                 text: snapshot.quotaSummaryText
+                    + " · "
+                    + heartbeatUsageSummary(restraint)
                     + (restraint.zoneId.isEmpty ? "" : " · \(restraint.zoneId)")
             )
         }
+    }
+
+    private static let heartbeatPresetIntervals: [(label: String, minutes: Int)] = [
+        ("关闭", 0),
+        ("15m", 15),
+        ("30m", 30),
+        ("60m", 60),
+        ("120m", 120),
+        ("240m", 240),
+    ]
+
+    private func heartbeatUsageSummary(_ r: CloudProactiveRestraintSnapshot) -> String {
+        let state = r.heartbeatIntervalMinutes == 0 ? "心跳关闭" : "心跳每 \(r.heartbeatIntervalMinutes) 分钟"
+        let effectiveDeliveries = min(r.heartbeatMaxDeliveriesPerDay, r.dailyMaxPushes)
+        return "\(state)（检查 \(r.heartbeatDigsToday)/\(r.heartbeatMaxDigsPerDay) · Token \(r.heartbeatTokensUsedToday)/\(r.heartbeatMaxTokensPerDay) · 补充 \(r.heartbeatDeliveriesToday)/\(effectiveDeliveries)）"
+    }
+
+    @ViewBuilder
+    private func heartbeatControlsRow(_ restraint: CloudProactiveRestraintSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: macGatewayL("后台心跳补挖"))
+                        .font(.body)
+                        .foregroundStyle(AmberTheme.foreground)
+                    Text(verbatim: macGatewayL("按间隔检查未完公开事项与已授权邮件跟进，0 即关闭，推荐 30 分钟"))
+                        .font(.caption)
+                        .foregroundStyle(AmberTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Text(verbatim: restraint.heartbeatIntervalMinutes == 0 ? macGatewayL("已关闭") : "\(restraint.heartbeatIntervalMinutes)m")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(restraint.heartbeatIntervalMinutes > 0 ? AmberTheme.accent : AmberTheme.muted)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Self.heartbeatPresetIntervals, id: \.minutes) { preset in
+                        let selected = restraint.heartbeatIntervalMinutes == preset.minutes
+                        Button {
+                            guard !selected else { return }
+                            applyRestraintPatch(CloudProactiveRestraintPatch(heartbeatIntervalMinutes: preset.minutes))
+                        } label: {
+                            Text(verbatim: preset.label)
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .foregroundStyle(selected ? .white : AmberTheme.foreground)
+                                .background(
+                                    selected ? AmberTheme.accent : AmberTheme.surface2,
+                                    in: Capsule(style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isUpdatingRestraint)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("自定义 15–1440 分钟", text: $customHeartbeatMinutesText)
+                    .keyboardType(.numberPad)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                Button(macGatewayL("应用")) {
+                    let trimmed = customHeartbeatMinutesText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let mins = Int(trimmed), (15...1440).contains(mins) {
+                        applyRestraintPatch(CloudProactiveRestraintPatch(heartbeatIntervalMinutes: mins))
+                        customHeartbeatMinutesText = ""
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .disabled(isUpdatingRestraint || {
+                    let trimmed = customHeartbeatMinutesText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard let mins = Int(trimmed) else { return true }
+                    return !(15...1440).contains(mins)
+                }())
+            }
+
+            if let watches = store.summary?.mailWatches, !watches.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: "已授权邮件跟进（\(watches.count)）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AmberTheme.foreground)
+                    ForEach(watches) { watch in
+                        HStack(spacing: 6) {
+                            Text(verbatim: watch.filterSummary.isEmpty ? watch.accountBinding : watch.filterSummary)
+                                .font(.caption2)
+                                .foregroundStyle(AmberTheme.foreground2)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(verbatim: watch.gapDetected ? "存在未完整检查缺口" : watch.lastCheckStatus)
+                                .font(.caption2)
+                                .foregroundStyle(watch.gapDetected ? MacDelegationSemanticInk.danger : AmberTheme.muted)
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 
     // MARK: - Watchtower Monitors

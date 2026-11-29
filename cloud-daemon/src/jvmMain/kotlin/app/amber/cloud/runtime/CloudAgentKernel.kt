@@ -49,9 +49,12 @@ import app.amber.cloud.proactive.CloudProactiveL2Judge
 import app.amber.cloud.proactive.CommitmentExtractor
 import app.amber.cloud.proactive.DailyPulseTriggerSource
 import app.amber.cloud.proactive.DeviceContextPrepTriggerSource
+import app.amber.cloud.proactive.HeartbeatDigOrchestrator
+import app.amber.cloud.proactive.HeartbeatTickOutcome
 import app.amber.cloud.proactive.InterruptionBudgetConfig
 import app.amber.cloud.proactive.L1DeterministicFilter
 import app.amber.cloud.proactive.L1Outcome
+import app.amber.cloud.proactive.OpenLoopScorer
 import app.amber.cloud.proactive.ProactiveEngine
 import app.amber.cloud.proactive.ProactiveFeedbackAction
 import app.amber.cloud.proactive.ProactiveFilePersistence
@@ -121,6 +124,19 @@ fun interface CloudModelClient {
         tools: List<Tool>,
     ): UIMessage
 
+    /**
+     * 是否支持逐请求强制最大输出 token 上限（用于 §4.3.2 事前 token 预算预留）。
+     * 无法强制输出上限的 provider 保持 false，新功能会跳过可选模型调用。
+     */
+    val supportsBoundedOutput: Boolean
+        get() = false
+
+    suspend fun generateReplyBounded(
+        messages: List<UIMessage>,
+        tools: List<Tool>,
+        maxOutputTokens: Int,
+    ): UIMessage = generateReply(messages, tools)
+
     suspend fun streamReply(
         messages: List<UIMessage>,
         tools: List<Tool>,
@@ -171,6 +187,7 @@ class CloudAgentKernel(
     proactiveDnsResolver: (String) -> List<java.net.InetAddress> = { java.net.InetAddress.getAllByName(it).toList() },
     val timezone: java.time.ZoneId = proactiveEngine.restraintGate.budgetConfig.zoneId,
     val clockMs: () -> Long = System::currentTimeMillis,
+    val publicL2ModelClient: CloudModelClient? = null,
 ) : ChannelIngress {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -334,11 +351,79 @@ class CloudAgentKernel(
         },
         persistenceFile = File(proactiveDir, "commitment-extractor.json"),
     )
+    val openLoopScorer: OpenLoopScorer = OpenLoopScorer(
+        store = orchestrationStore.openLoops,
+        restraintGate = proactiveEngine.restraintGate,
+        wakeupStore = proactiveWakeupStore,
+        modelClientProvider = { configurationManager?.snapshot()?.model ?: modelClient },
+        memoryModeProvider = { id ->
+            runCatching { Uuid.parse(id) }.getOrNull()?.let { conversationStorage.loadConversation(it)?.memoryMode }
+                ?: if (id == PRIMARY_CONVERSATION_ID.toString()) ConversationMemoryMode.ENABLED else null
+        },
+        zoneIdProvider = { proactiveEngine.restraintGate.budgetConfig.zoneId },
+        clockMs = clockMs,
+    )
+    val heartbeatDigOrchestrator: HeartbeatDigOrchestrator by lazy {
+        HeartbeatDigOrchestrator(
+            openLoopStore = orchestrationStore.openLoops,
+            restraintGate = proactiveEngine.restraintGate,
+            runHistoryStore = proactiveRunHistoryStore,
+            deviceToolMailbox = gatewayState.deviceToolMailbox,
+            pairedDevicesProvider = { runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList()) },
+            mainModelProvider = { configurationManager?.snapshot()?.model ?: modelClient },
+            publicJudgeModelProvider = { publicL2ModelClient ?: configurationManager?.snapshot()?.model ?: modelClient },
+            searchProvider = { configurationManager?.snapshot()?.search ?: search },
+            publicHttp = publicHttp,
+            memoryModeProvider = { id ->
+                runCatching { Uuid.parse(id) }.getOrNull()?.let { conversationStorage.loadConversation(it)?.memoryMode }
+                    ?: ConversationMemoryMode.ENABLED
+            },
+            onPublishedProjection = { convId, eventId, title, text, isPrivate ->
+                val msgUuid = Uuid.parse(UUID.nameUUIDFromBytes(eventId.toByteArray()).toString())
+                val formatted = "【补充进展 · $title】\n$text"
+                if (isPrivate && convId != PRIMARY_CONVERSATION_ID.toString()) {
+                    val scopedConv = UUID.nameUUIDFromBytes("private-conv:$convId".toByteArray()).toString()
+                    routerIngress.recordPrivateScopedReply(scopedConv, formatted, msgUuid)
+                } else {
+                    routerIngress.recordReply(
+                        PRIMARY_CONVERSATION_ID.toString(),
+                        formatted,
+                        messageId = msgUuid,
+                        createPrimaryIfMissing = true,
+                    )
+                }
+            },
+            onPublicHighTierNotify = { _, signalId, title, text, tier, silent ->
+                if (tier >= 3 && !silent) {
+                    val card = app.amber.cloud.channel.OutboundCard(
+                        title = title,
+                        markdownBody = text,
+                    )
+                    gatewayState.sendToPairedAppleDevices("proactive-push-failed") { device ->
+                        gatewayState.buildProactivePushPayload(
+                            device = device,
+                            card = card,
+                            signalId = signalId,
+                            silentDelivery = false,
+                            urgency = ProactiveUrgency.NORMAL,
+                        )
+                    }
+                }
+            },
+            clockMs = clockMs,
+        )
+    }
 
     private val connectors = ConcurrentHashMap<ChannelKind, ChannelConnector>()
     private val pendingRunsBySessionKey = ConcurrentHashMap<String, PendingRunRecord>()
     private val proactiveScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var proactiveJob: Job? = null
+    @Volatile private var activeHeartbeatDigJob: Job? = null
+    @Volatile private var lastOpenLoopScoringJob: Job? = null
+
+    suspend fun awaitOpenLoopScoringIdle() {
+        lastOpenLoopScoringJob?.join()
+    }
 
     data class PendingRunRecord(
         val runId: String,
@@ -475,6 +560,40 @@ class CloudAgentKernel(
                         // A reply to a mixed batch can describe another sender's commitments.
                         assistantText = if (ownerEvents.size == input.events.size) replies.joinToString("\n") else "",
                     )
+                    // Latent OpenLoop scoring: strictly single native private owner Q&A turn without active work items.
+                    val singleNative = ownerEvents.singleOrNull()?.takeIf {
+                        ownerEvents.size == input.events.size &&
+                            it.sourceMessageId?.startsWith("native:") == true &&
+                            input.activeTasks.isEmpty()
+                    }
+                    if (singleNative != null) {
+                        val nativeEventId = singleNative.sourceMessageId!!.removePrefix("native:")
+                        val dialogueInput = orchestrationStore.dialogue.findById(nativeEventId)
+                        val logicalConvId = dialogueInput?.conversationId?.takeIf { it.isNotBlank() } ?: conversation.id.toString()
+                        val originLedgerId = dialogueInput?.ledgerId?.takeIf { it.isNotBlank() }
+                            ?: app.amber.cloud.orchestration.DEFAULT_CLOUD_ORIGIN_LEDGER_ID
+                        val sourceHeadSeq = orchestrationStore.dialogue.findEvent(nativeEventId)?.seq
+                            ?: orchestrationStore.dialogue.latestOwnerUserEvent(logicalConvId)?.seq
+                            ?: 0L
+                        val replyText = replies.joinToString("\n")
+                        lastOpenLoopScoringJob = proactiveScope.launch {
+                            runCatching {
+                                openLoopScorer.evaluateCompletedTurn(
+                                    ownerId = dialogueInput?.deviceId ?: singleNative.senderId,
+                                    conversationId = logicalConvId,
+                                    originLedgerId = originLedgerId,
+                                    anchorEventId = nativeEventId,
+                                    userText = singleNative.summaryText,
+                                    assistantText = replyText,
+                                    sourceHeadSeq = sourceHeadSeq,
+                                    quotedLoopEventId = dialogueInput?.replyTo?.eventId,
+                                    containsPrivateDeviceData = false,
+                                    isMixedBatch = false,
+                                    hasActiveWorkItems = false,
+                                )
+                            }
+                        }
+                    }
                 }
             },
             soulStore = soulStore,
@@ -588,9 +707,34 @@ class CloudAgentKernel(
         orchestrationKernel.shutdownForRestart()
         router.shutdown()
         commitmentExtractor.close()
+        activeHeartbeatDigJob?.cancel()
+        activeHeartbeatDigJob = null
         proactiveJob?.cancel()
         proactiveJob = null
     }
+
+    /**
+     * 在独立协程中启动至多 1 个有界可取消的心跳补挖作业（不阻塞 pollAllSources 与普通对话，§4.3.1）。
+     */
+    fun launchBoundedHeartbeatDigIfIdle(nowOverrideMs: Long? = null): Boolean {
+        if (activeHeartbeatDigJob?.isActive == true || heartbeatDigOrchestrator.isDigRunning) return false
+        activeHeartbeatDigJob = proactiveScope.launch {
+            try {
+                heartbeatDigOrchestrator.runTick(nowOverrideMs)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Keep daemon loop alive on transient fetch/judge errors
+            }
+        }
+        return true
+    }
+
+    /**
+     * 同步执行一次心跳补挖 tick（便于可控时钟单元测试验证完整链路）。
+     */
+    suspend fun runHeartbeatDigTick(nowOverrideMs: Long? = null): HeartbeatTickOutcome =
+        heartbeatDigOrchestrator.runTick(nowOverrideMs)
 
     val isProactiveLoopRunning: Boolean
         get() = proactiveJob?.isActive == true
@@ -600,9 +744,10 @@ class CloudAgentKernel(
      * the kernel's restraint gate (quiet hours + interruption budget) to the owner's private chats.
      */
     suspend fun runProactiveCycle(nowOverrideMs: Long? = null): List<ProactiveRunResult> {
-        val nowMs = nowOverrideMs ?: System.currentTimeMillis()
+        val nowMs = nowOverrideMs ?: clockMs()
         supertagMaintenance.runDue(nowMs)
         scheduleRunner.runDue(nowMs)
+        launchBoundedHeartbeatDigIfIdle(nowMs)
         if (orchestrationStore.listAutomations().isNotEmpty()) {
             orchestrationKernel.runDueAutomations(nowMs) { envelope, _, sessionId ->
                 val convUuid = runCatching { Uuid.parse(sessionId) }.getOrNull()
@@ -685,6 +830,14 @@ class CloudAgentKernel(
             nowEpochMs = nowEpochMs,
             muteHours = clampedMute,
         ) {
+            if (action == ProactiveFeedbackAction.MUTE_TOPIC) {
+                val matchingLoops = orchestrationStore.openLoops.listLoops(
+                    statuses = app.amber.cloud.orchestration.OpenLoopStore.ACTIVE_OR_OBSERVING_STATUSES,
+                ).filter { it.details.topicKey == topicKey || "mail:watch:${it.authRef}" == topicKey }
+                for (loop in matchingLoops) {
+                    orchestrationStore.openLoops.closeLoop(loop.id, app.amber.cloud.orchestration.OpenLoopRecord.STATUS_MUTED, nowEpochMs)
+                }
+            }
             if (action == ProactiveFeedbackAction.SNOOZE) {
                 proactiveWakeupStore.upsertSnooze(
                     originSignalId = signalId,
@@ -775,7 +928,7 @@ class CloudAgentKernel(
             text = card.markdownBody.take(4_000),
             topicId = eventId,
             workItemId = null,
-            conversationId = PRIMARY_CONVERSATION_ID.toString(),
+            conversationId = if (isPrivateSource) PRIMARY_CONVERSATION_ID.toString() else null,
             proactive = ProactiveEventMeta(
                 signalId = signalId,
                 topicKey = safeTopicKey,
