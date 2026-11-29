@@ -28,6 +28,8 @@ data class SoulSnapshotDto(
     val soulMarkdown: String,
     val updatedAtMs: Long,
     val source: String,
+    val userAddressing: String = "",
+    val avatarPresetId: String = "",
 )
 
 @Serializable
@@ -40,6 +42,8 @@ data class SoulStateDto(
     val isDefault: Boolean = true,
     val source: String = "default",
     val history: List<SoulSnapshotDto> = emptyList(),
+    val userAddressing: String = "",
+    val avatarPresetId: String = "",
 )
 
 @Serializable
@@ -50,7 +54,14 @@ data class SoulPutRequestDto(
     val isDefault: Boolean? = null,
     val updatedAtMs: Long? = null,
     val source: String? = null,
+    val baseRevision: Long? = null,
+    val userAddressing: String? = null,
+    val avatarPresetId: String? = null,
 )
+
+class SoulRevisionConflictException(
+    val current: SoulStateDto,
+) : RuntimeException("soul_revision_conflict")
 
 /**
  * Authoritative C-SOUL-V1 store for `amberd`.
@@ -97,6 +108,8 @@ class CloudSoulStore(
         rejectPlaceholderIfPresent(request.displayName, "displayName")
         rejectPlaceholderIfPresent(request.tagline, "tagline")
         rejectPlaceholderIfPresent(request.soulMarkdown, "soulMarkdown")
+        rejectPlaceholderIfPresent(request.userAddressing, "userAddressing")
+        rejectPlaceholderIfPresent(request.avatarPresetId, "avatarPresetId")
 
         val current = cached
         val cleanSource = sanitizeSingleLine(request.source, maxChars = 48).ifEmpty { "manual" }
@@ -105,28 +118,54 @@ class CloudSoulStore(
         val nextDisplayName: String
         val nextTagline: String
         val nextMarkdown: String
+        val nextUserAddressing: String
+        val nextAvatarPresetId: String
         val nextIsDefault: Boolean
 
         if (resetRequested) {
             nextDisplayName = DEFAULT_DISPLAY_NAME
             nextTagline = ""
             nextMarkdown = ""
+            nextUserAddressing = ""
+            nextAvatarPresetId = ""
             nextIsDefault = true
         } else {
             val rawName = request.displayName?.let { sanitizeSingleLine(it, MAX_DISPLAY_NAME_CHARS) }
             nextDisplayName = rawName?.takeIf { it.isNotEmpty() } ?: current.displayName
             nextTagline = request.tagline?.let { sanitizeSingleLine(it, MAX_TAGLINE_CHARS) } ?: current.tagline
             nextMarkdown = request.soulMarkdown?.let { sanitizeMultiline(it, MAX_MARKDOWN_CHARS) } ?: current.soulMarkdown
+            nextUserAddressing = request.userAddressing?.let { sanitizeSingleLine(it, MAX_USER_ADDRESSING_CHARS) }
+                ?: current.userAddressing
+            nextAvatarPresetId = request.avatarPresetId?.let { sanitizeSingleLine(it, MAX_AVATAR_PRESET_ID_CHARS) }
+                ?: current.avatarPresetId
             nextIsDefault = request.isDefault
-                ?: (nextDisplayName == DEFAULT_DISPLAY_NAME && nextTagline.isEmpty() && nextMarkdown.isEmpty())
+                ?: (
+                    nextDisplayName == DEFAULT_DISPLAY_NAME &&
+                        nextTagline.isEmpty() &&
+                        nextMarkdown.isEmpty() &&
+                        nextUserAddressing.isEmpty() &&
+                        nextAvatarPresetId.isEmpty()
+                    )
         }
 
-        val changed = nextDisplayName != current.displayName ||
-            nextTagline != current.tagline ||
-            nextMarkdown != current.soulMarkdown ||
+        val finalDisplayName = if (nextIsDefault) DEFAULT_DISPLAY_NAME else nextDisplayName
+        val finalTagline = if (nextIsDefault) "" else nextTagline
+        val finalMarkdown = if (nextIsDefault) "" else nextMarkdown
+        val finalUserAddressing = if (nextIsDefault) "" else nextUserAddressing
+        val finalAvatarPresetId = if (nextIsDefault) "" else nextAvatarPresetId
+
+        val changed = finalDisplayName != current.displayName ||
+            finalTagline != current.tagline ||
+            finalMarkdown != current.soulMarkdown ||
+            finalUserAddressing != current.userAddressing ||
+            finalAvatarPresetId != current.avatarPresetId ||
             nextIsDefault != current.isDefault
 
         if (!changed) return current
+
+        if (request.baseRevision != null && request.baseRevision != current.revision) {
+            throw SoulRevisionConflictException(current)
+        }
 
         val resolvedUpdatedAtMs = maxOf(nowMs, request.updatedAtMs ?: nowMs, current.updatedAtMs + 1L)
         val snapTimestamp = if (current.updatedAtMs > 0L) current.updatedAtMs else resolvedUpdatedAtMs - 1L
@@ -137,16 +176,20 @@ class CloudSoulStore(
             soulMarkdown = current.soulMarkdown,
             updatedAtMs = snapTimestamp.coerceAtLeast(0L),
             source = current.source,
+            userAddressing = current.userAddressing,
+            avatarPresetId = current.avatarPresetId,
         )
         val updated = SoulStateDto(
             revision = current.revision + 1L,
             updatedAtMs = resolvedUpdatedAtMs,
-            displayName = if (nextIsDefault) DEFAULT_DISPLAY_NAME else nextDisplayName,
-            tagline = if (nextIsDefault) "" else nextTagline,
-            soulMarkdown = if (nextIsDefault) "" else nextMarkdown,
+            displayName = finalDisplayName,
+            tagline = finalTagline,
+            soulMarkdown = finalMarkdown,
             isDefault = nextIsDefault,
             source = cleanSource,
             history = (listOf(snapshot) + current.history).take(MAX_HISTORY),
+            userAddressing = finalUserAddressing,
+            avatarPresetId = finalAvatarPresetId,
         )
         persist(updated)
         return updated
@@ -161,6 +204,8 @@ class CloudSoulStore(
             put("displayName", state.displayName)
             put("tagline", state.tagline)
             put("soulMarkdown", state.soulMarkdown)
+            put("userAddressing", state.userAddressing)
+            put("avatarPresetId", state.avatarPresetId)
             put("isDefault", state.isDefault)
             put("source", state.source)
             put("history", compactJson.encodeToJsonElement(state.history))
@@ -178,11 +223,13 @@ class CloudSoulStore(
         val displayName = args.stringArg("display_name", "displayName")
         val tagline = args.stringArg("tagline")
         val soulMarkdown = args.stringArg("soul_markdown", "soulMarkdown", "soulPrompt")
+        val userAddressing = args.stringArg("user_addressing", "userAddressing")
+        val avatarPresetId = args.stringArg("avatar_preset_id", "avatarPresetId")
 
-        if (!reset && displayName == null && tagline == null && soulMarkdown == null) {
+        if (!reset && displayName == null && tagline == null && soulMarkdown == null && userAddressing == null && avatarPresetId == null) {
             return buildJsonObject {
                 put("ok", false)
-                put("error", "请提供 display_name、tagline、soul_markdown 之一，或设置 reset_to_default=true")
+                put("error", "请提供 display_name、tagline、soul_markdown、user_addressing、avatar_preset_id 之一，或设置 reset_to_default=true")
             }
         }
 
@@ -194,6 +241,8 @@ class CloudSoulStore(
                 soulMarkdown = soulMarkdown,
                 isDefault = if (reset) true else null,
                 source = "chat_self_update",
+                userAddressing = userAddressing,
+                avatarPresetId = avatarPresetId,
             )
         )
         return buildJsonObject {
@@ -204,6 +253,8 @@ class CloudSoulStore(
             put("displayName", updated.displayName)
             put("tagline", updated.tagline)
             put("soulMarkdown", updated.soulMarkdown)
+            put("userAddressing", updated.userAddressing)
+            put("avatarPresetId", updated.avatarPresetId)
             put("isDefault", updated.isDefault)
             put("source", updated.source)
         }
@@ -239,6 +290,9 @@ class CloudSoulStore(
             buildString {
                 append("<agent-soul is_default=\"true\" revision=\"").append(state.revision).append("\">\n")
                 append("当前形象人设：你是 Amber，主人的跨端个人 AI 智能体与常驻伙伴。保持自然、简洁、可靠、实事求是。\n")
+                if (state.userAddressing.isNotBlank()) {
+                    append("- 对用户的称呼：").append(state.userAddressing).append('\n')
+                }
                 append("</agent-soul>")
             }
         } else {
@@ -246,6 +300,9 @@ class CloudSoulStore(
                 append("<agent-soul is_default=\"false\" revision=\"").append(state.revision).append("\">\n")
                 append("当前全端共享形象人设（请全程以此身份、称呼与口吻和主人自然交流）：\n")
                 append("- 名字/自称：").append(state.displayName).append('\n')
+                if (state.userAddressing.isNotBlank()) {
+                    append("- 对用户的称呼：").append(state.userAddressing).append('\n')
+                }
                 if (state.tagline.isNotBlank()) {
                     append("- 一句话签名：").append(state.tagline).append('\n')
                 }
@@ -307,6 +364,9 @@ class CloudSoulStore(
         }
         return buildString {
             append("# 形象人设 (").append(state.displayName).append(")\n")
+            if (state.userAddressing.isNotBlank()) {
+                append('\n').append("对用户的称呼：").append(state.userAddressing).append('\n')
+            }
             if (state.tagline.isNotBlank()) {
                 append('\n').append("> ").append(state.tagline).append('\n')
             }
@@ -366,6 +426,8 @@ class CloudSoulStore(
         const val MAX_DISPLAY_NAME_CHARS = 64
         const val MAX_TAGLINE_CHARS = 200
         const val MAX_MARKDOWN_CHARS = 32_000
+        const val MAX_USER_ADDRESSING_CHARS = 32
+        const val MAX_AVATAR_PRESET_ID_CHARS = 48
 
         const val IMMUTABLE_HOST_DISCIPLINE_PROMPT = """
 <host-core-discipline>

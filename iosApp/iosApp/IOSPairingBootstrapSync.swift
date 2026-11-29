@@ -518,9 +518,19 @@ enum IOSPairingBootstrapImporter {
                 _ = resolvedSoulStore.applyCloudSoulSnapshot(
                     soul,
                     gatewayId: gatewayId,
-                    acceptAuthoritativeRevision: true
+                    acceptAuthoritativeRevision: true,
+                    clearPending: true,
+                    saveConflictBackupOnFirstAttach: true
                 )
                 soulSynced = true
+            } else {
+                _ = resolvedSoulStore.applyCloudSoulSnapshot(
+                    soul,
+                    gatewayId: gatewayId,
+                    acceptAuthoritativeRevision: true,
+                    clearPending: true,
+                    saveConflictBackupOnFirstAttach: true
+                )
             }
         }
 

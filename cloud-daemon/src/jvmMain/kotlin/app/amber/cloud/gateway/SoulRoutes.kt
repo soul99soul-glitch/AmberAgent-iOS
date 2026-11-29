@@ -3,6 +3,7 @@ package app.amber.cloud.gateway
 import app.amber.cloud.security.PlaceholderCredentialException
 import app.amber.cloud.soul.CloudSoulStore
 import app.amber.cloud.soul.SoulPutRequestDto
+import app.amber.cloud.soul.SoulRevisionConflictException
 import app.amber.cloud.soul.SoulStateDto
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -15,11 +16,18 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.put
 import io.ktor.server.routing.routing
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+
+@Serializable
+private data class SoulConflictResponseDto(
+    val error: String = "soul_revision_conflict",
+    val current: SoulStateDto,
+)
 
 /**
  * C-SOUL-V1 endpoints (`GET /v2/soul`, `PUT /v2/soul`, plus `/v2/dialogue/timeline` alias).
@@ -94,6 +102,12 @@ internal fun Application.configureSoulRoutes(
                 )
                 val payload = json.encodeToString(SoulStateDto.serializer(), updated)
                 call.respondText(payload, ContentType.Application.Json, HttpStatusCode.OK)
+            } catch (conflict: SoulRevisionConflictException) {
+                val payload = json.encodeToString(
+                    SoulConflictResponseDto.serializer(),
+                    SoulConflictResponseDto(current = conflict.current),
+                )
+                call.respondText(payload, ContentType.Application.Json, HttpStatusCode.Conflict)
             } catch (_: SerializationException) {
                 call.respondError(400, "invalid_soul_payload")
             } catch (_: PlaceholderCredentialException) {

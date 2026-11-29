@@ -317,7 +317,11 @@ struct AgentEmbodimentHomeSheet: View {
                 .presentationDetents([.large])
         }
         .task {
-            await MacGatewayStore.shared.syncCloudSoulIfNeeded(forcePull: true, soulStore: soul)
+            await MacGatewayStore.shared.reconcileCloudSoul(trigger: .foreground, hint: nil, soulStore: soul)
+        }
+        .onChange(of: AmberPersonaStore.shared.preset) { _, newPreset in
+            guard let presetId = AgentSoulStore.syncableAvatarPresetId(for: newPreset) else { return }
+            _ = soul.updateAvatarPresetId(presetId, source: .manual)
         }
     }
 
@@ -505,8 +509,67 @@ struct AgentEmbodimentHomeSheet: View {
     private var soulSection: some View {
         let presentation = AgentSoulPresentation.parse(soulPrompt: soul.soulPrompt, tagline: soul.tagline)
         return VStack(spacing: 14) {
+            if let backup = soul.conflictBackup {
+                conflictBackupBanner(backup)
+            }
             soulMainCard(presentation: presentation)
             snapshotSectionCard
+        }
+    }
+
+    private func conflictBackupBanner(_ backup: AgentSoulDraft) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(AgentEmbodimentPalette.accent)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(IOSAppLocalization.string("检测到人设冲突，已采用云端版本", defaultValue: "检测到人设冲突，已采用云端版本"))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(AgentEmbodimentPalette.ink)
+                    Text(backup.reason ?? IOSAppLocalization.string("你的本机版本「\(backup.displayName)」已保留在备份槽，可一键恢复。", defaultValue: "你的本机版本「\(backup.displayName)」已保留在备份槽，可一键恢复。"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(AgentEmbodimentPalette.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+            }
+            HStack(spacing: 8) {
+                Button {
+                    _ = soul.restoreConflictBackup()
+                } label: {
+                    Text(IOSAppLocalization.string("恢复本机版本", defaultValue: "恢复本机版本"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(AgentEmbodimentPalette.accent)
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .background(Capsule(style: .continuous).fill(AgentEmbodimentPalette.accentSoftBg))
+                        .overlay {
+                            Capsule(style: .continuous).strokeBorder(AgentEmbodimentPalette.accentBorder, lineWidth: 1)
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("embodiment.restoreConflictBackup")
+
+                Button {
+                    soul.dismissConflictBackup()
+                } label: {
+                    Text(IOSAppLocalization.string("忽略", defaultValue: "忽略"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(AgentEmbodimentPalette.inkSecondary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("embodiment.dismissConflictBackup")
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(AgentEmbodimentPalette.cardElevated))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(AgentEmbodimentPalette.accentBorder, lineWidth: 1)
         }
     }
 
@@ -534,6 +597,20 @@ struct AgentEmbodimentHomeSheet: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("embodiment.editSoulButton")
+            }
+
+            if !soul.userAddressing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                HStack(spacing: 6) {
+                    Text(IOSAppLocalization.string("对你的称呼", defaultValue: "对你的称呼"))
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(AgentEmbodimentPalette.accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(AgentEmbodimentPalette.accentSoftBg))
+                    Text(soul.userAddressing)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(AgentEmbodimentPalette.inkSecondary)
+                }
             }
 
             if !presentation.traits.isEmpty {
@@ -853,6 +930,7 @@ struct AgentSoulEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
+    @State private var userAddressing = ""
     @State private var tagline = ""
     @State private var soulText = ""
 
@@ -862,6 +940,10 @@ struct AgentSoulEditorSheet: View {
                 Section(IOSAppLocalization.string("称呼", defaultValue: "称呼")) {
                     TextField("Amber", text: $name)
                         .accessibilityIdentifier("soulEditor.name")
+                }
+                Section(IOSAppLocalization.string("对你的称呼", defaultValue: "对你的称呼")) {
+                    TextField(IOSAppLocalization.string("可选，例如：老板、老张", defaultValue: "可选，例如：老板、老张"), text: $userAddressing)
+                        .accessibilityIdentifier("soulEditor.userAddressing")
                 }
                 Section(IOSAppLocalization.string("一句话签名", defaultValue: "一句话签名")) {
                     TextField(IOSAppLocalization.string("可选", defaultValue: "可选"), text: $tagline)
@@ -885,6 +967,7 @@ struct AgentSoulEditorSheet: View {
                             displayName: name,
                             tagline: tagline,
                             soulPrompt: soulText,
+                            userAddressing: userAddressing,
                             summary: IOSAppLocalization.string("手动编辑", defaultValue: "手动编辑"),
                             source: .manual
                         )
@@ -896,6 +979,7 @@ struct AgentSoulEditorSheet: View {
             }
             .onAppear {
                 name = store.displayName
+                userAddressing = store.userAddressing
                 tagline = store.tagline
                 soulText = store.soulPrompt
             }

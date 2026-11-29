@@ -17,10 +17,38 @@ public enum AmberControl {
         public var soulMarkdown: String
         public var updatedAtMs: Int64
         public var source: String
+        public var userAddressing: String
+        public var avatarPresetId: String
 
-        public init(id: String, displayName: String, tagline: String, soulMarkdown: String, updatedAtMs: Int64, source: String) {
+        public init(
+            id: String,
+            displayName: String,
+            tagline: String,
+            soulMarkdown: String,
+            updatedAtMs: Int64,
+            source: String,
+            userAddressing: String = "",
+            avatarPresetId: String = ""
+        ) {
             self.id = id; self.displayName = displayName; self.tagline = tagline
             self.soulMarkdown = soulMarkdown; self.updatedAtMs = updatedAtMs; self.source = source
+            self.userAddressing = userAddressing; self.avatarPresetId = avatarPresetId
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, displayName, tagline, soulMarkdown, updatedAtMs, source, userAddressing, avatarPresetId
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decode(String.self, forKey: .id)
+            displayName = try container.decodeIfPresent(String.self, forKey: .displayName) ?? "Amber"
+            tagline = try container.decodeIfPresent(String.self, forKey: .tagline) ?? ""
+            soulMarkdown = try container.decodeIfPresent(String.self, forKey: .soulMarkdown) ?? ""
+            updatedAtMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+            source = try container.decodeIfPresent(String.self, forKey: .source) ?? "default"
+            userAddressing = try container.decodeIfPresent(String.self, forKey: .userAddressing) ?? ""
+            avatarPresetId = try container.decodeIfPresent(String.self, forKey: .avatarPresetId) ?? ""
         }
     }
 
@@ -33,12 +61,43 @@ public enum AmberControl {
         public var isDefault: Bool
         public var source: String
         public var history: [SoulSnapshot]
+        public var userAddressing: String
+        public var avatarPresetId: String
 
-        public init(revision: Int64 = 0, updatedAtMs: Int64 = 0, displayName: String = "Amber", tagline: String = "",
-                    soulMarkdown: String = "", isDefault: Bool = true, source: String = "default", history: [SoulSnapshot] = []) {
+        public init(
+            revision: Int64 = 0,
+            updatedAtMs: Int64 = 0,
+            displayName: String = "Amber",
+            tagline: String = "",
+            soulMarkdown: String = "",
+            isDefault: Bool = true,
+            source: String = "default",
+            history: [SoulSnapshot] = [],
+            userAddressing: String = "",
+            avatarPresetId: String = ""
+        ) {
             self.revision = revision; self.updatedAtMs = updatedAtMs; self.displayName = displayName
             self.tagline = tagline; self.soulMarkdown = soulMarkdown; self.isDefault = isDefault
             self.source = source; self.history = history
+            self.userAddressing = userAddressing; self.avatarPresetId = avatarPresetId
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case revision, updatedAtMs, displayName, tagline, soulMarkdown, isDefault, source, history, userAddressing, avatarPresetId
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            revision = try container.decodeIfPresent(Int64.self, forKey: .revision) ?? 0
+            updatedAtMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+            displayName = try container.decodeIfPresent(String.self, forKey: .displayName) ?? "Amber"
+            tagline = try container.decodeIfPresent(String.self, forKey: .tagline) ?? ""
+            soulMarkdown = try container.decodeIfPresent(String.self, forKey: .soulMarkdown) ?? ""
+            isDefault = try container.decodeIfPresent(Bool.self, forKey: .isDefault) ?? true
+            source = try container.decodeIfPresent(String.self, forKey: .source) ?? "default"
+            history = try container.decodeIfPresent([SoulSnapshot].self, forKey: .history) ?? []
+            userAddressing = try container.decodeIfPresent(String.self, forKey: .userAddressing) ?? ""
+            avatarPresetId = try container.decodeIfPresent(String.self, forKey: .avatarPresetId) ?? ""
         }
     }
 
@@ -49,11 +108,24 @@ public enum AmberControl {
         public var isDefault: Bool?
         public var updatedAtMs: Int64?
         public var source: String?
+        public var baseRevision: Int64?
+        public var userAddressing: String?
+        public var avatarPresetId: String?
 
-        public init(displayName: String? = nil, tagline: String? = nil, soulMarkdown: String? = nil,
-                    isDefault: Bool? = nil, updatedAtMs: Int64? = nil, source: String? = nil) {
+        public init(
+            displayName: String? = nil,
+            tagline: String? = nil,
+            soulMarkdown: String? = nil,
+            isDefault: Bool? = nil,
+            updatedAtMs: Int64? = nil,
+            source: String? = nil,
+            baseRevision: Int64? = nil,
+            userAddressing: String? = nil,
+            avatarPresetId: String? = nil
+        ) {
             self.displayName = displayName; self.tagline = tagline; self.soulMarkdown = soulMarkdown
             self.isDefault = isDefault; self.updatedAtMs = updatedAtMs; self.source = source
+            self.baseRevision = baseRevision; self.userAddressing = userAddressing; self.avatarPresetId = avatarPresetId
         }
     }
 

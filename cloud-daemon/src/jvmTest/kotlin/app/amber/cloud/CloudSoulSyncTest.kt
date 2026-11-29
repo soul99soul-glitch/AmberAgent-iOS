@@ -310,5 +310,171 @@ class CloudSoulSyncTest {
         }
     }
 
+    @Test
+    fun c_soul_v1_1_optimistic_lock_409_same_content_200_seed_race_and_new_fields() = testApplication {
+        val dir = Files.createTempDirectory("amber-soul-v11").toFile()
+        val kernel = CloudAgentKernel(
+            dataDir = dir,
+            modelClient = CloudModelClient { _, _ -> UIMessage.assistant("好。") },
+            masterSecretOverride = "soul-v11-test-secret",
+        )
+        val paired = kernel.gatewayState.pairDevice(
+            secret = kernel.gatewayState.issuePairingTicket(),
+            platform = "ios",
+            deviceName = "Test iPhone",
+        ) as CloudGatewayState.PairResult.Success
+
+        application {
+            configureCloudGateway(kernel.gatewayState, agentApi = AgentCentricApi(kernel))
+        }
+
+        try {
+            // 1. Seed write with baseRevision = 0 succeeds -> rev = 1, clamps userAddressing(32) & avatarPresetId(48)
+            val longAddressing = "亲爱的" + "主".repeat(40)
+            val longPreset = "preset_" + "x".repeat(60)
+            val seedResp = client.put("/v2/soul") {
+                bearerAuth(paired.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """
+                    {
+                      "baseRevision": 0,
+                      "displayName": "诸葛亮",
+                      "tagline": "鞠躬尽瘁",
+                      "soulMarkdown": "羽扇纶巾，从容沉稳。",
+                      "userAddressing": "$longAddressing",
+                      "avatarPresetId": "$longPreset",
+                      "source": "ios_ui"
+                    }
+                    """.trimIndent(),
+                )
+            }
+            assertEquals(200, seedResp.status.value)
+            val seeded = json.decodeFromString<SoulStateDto>(seedResp.bodyAsText())
+            assertEquals(1L, seeded.revision)
+            assertEquals(32, seeded.userAddressing.length)
+            assertEquals(48, seeded.avatarPresetId.length)
+            assertFalse(seeded.isDefault)
+            assertContains(kernel.soulStore.renderRolePersonaBlock(), seeded.userAddressing)
+            assertContains(kernel.soulStore.renderDirectSystemPrompt(), seeded.userAddressing)
+
+            // 2. Concurrent second seed write (baseRevision = 0) with different content -> 409 + current
+            val raceResp = client.put("/v2/soul") {
+                bearerAuth(paired.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """
+                    {
+                      "baseRevision": 0,
+                      "displayName": "司马懿",
+                      "tagline": "鹰视狼顾",
+                      "soulMarkdown": "深谋远虑。",
+                      "userAddressing": "主公",
+                      "avatarPresetId": "amber_crystal",
+                      "source": "macos_ui"
+                    }
+                    """.trimIndent(),
+                )
+            }
+            assertEquals(409, raceResp.status.value)
+            val conflictObj = json.parseToJsonElement(raceResp.bodyAsText()).jsonObject
+            assertEquals("soul_revision_conflict", conflictObj["error"]!!.jsonPrimitive.content)
+            val conflictCurrent = json.decodeFromString(SoulStateDto.serializer(), conflictObj["current"]!!.toString())
+            assertEquals(1L, conflictCurrent.revision)
+            assertEquals("诸葛亮", conflictCurrent.displayName)
+            assertEquals(seeded.userAddressing, conflictCurrent.userAddressing)
+            assertEquals(seeded.avatarPresetId, conflictCurrent.avatarPresetId)
+
+            // 3. Same content returns 200 current WITHOUT incrementing revision, even with stale baseRevision
+            val sameContentStaleBase = client.put("/v2/soul") {
+                bearerAuth(paired.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """
+                    {
+                      "baseRevision": 0,
+                      "displayName": "诸葛亮",
+                      "tagline": "鞠躬尽瘁",
+                      "soulMarkdown": "羽扇纶巾，从容沉稳。",
+                      "userAddressing": "${seeded.userAddressing}",
+                      "avatarPresetId": "${seeded.avatarPresetId}"
+                    }
+                    """.trimIndent(),
+                )
+            }
+            assertEquals(200, sameContentStaleBase.status.value)
+            val unchanged = json.decodeFromString<SoulStateDto>(sameContentStaleBase.bodyAsText())
+            assertEquals(1L, unchanged.revision)
+
+            // 4. Matching baseRevision = 1 updates new fields and records previous userAddressing/avatarPresetId in history
+            val updateResp = client.put("/v2/soul") {
+                bearerAuth(paired.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """
+                    {
+                      "baseRevision": 1,
+                      "userAddressing": "老板",
+                      "avatarPresetId": "amber_crystal",
+                      "source": "ios_ui"
+                    }
+                    """.trimIndent(),
+                )
+            }
+            assertEquals(200, updateResp.status.value)
+            val updated = json.decodeFromString<SoulStateDto>(updateResp.bodyAsText())
+            assertEquals(2L, updated.revision)
+            assertEquals("诸葛亮", updated.displayName)
+            assertEquals("老板", updated.userAddressing)
+            assertEquals("amber_crystal", updated.avatarPresetId)
+            assertEquals(seeded.userAddressing, updated.history.first().userAddressing)
+            assertEquals(seeded.avatarPresetId, updated.history.first().avatarPresetId)
+            assertContains(kernel.soulStore.renderRolePersonaBlock(), "老板")
+
+            // 5. Legacy client omitting baseRevision/userAddressing/avatarPresetId keeps existing new fields
+            val legacyResp = client.put("/v2/soul") {
+                bearerAuth(paired.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"tagline":"淡泊明志"}""")
+            }
+            assertEquals(200, legacyResp.status.value)
+            val legacyUpdated = json.decodeFromString<SoulStateDto>(legacyResp.bodyAsText())
+            assertEquals(3L, legacyUpdated.revision)
+            assertEquals("淡泊明志", legacyUpdated.tagline)
+            assertEquals("老板", legacyUpdated.userAddressing)
+            assertEquals("amber_crystal", legacyUpdated.avatarPresetId)
+
+            // 6. Placeholder credential in userAddressing still rejected with 400
+            val placeholderResp = client.put("/v2/soul") {
+                bearerAuth(paired.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"baseRevision":3,"userAddressing":"[REDACTED]"}""")
+            }
+            assertEquals(400, placeholderResp.status.value)
+            assertEquals(
+                "placeholder_credential_rejected",
+                json.parseToJsonElement(placeholderResp.bodyAsText()).jsonObject["error"]!!.jsonPrimitive.content,
+            )
+
+            // 7. Reset clears userAddressing & avatarPresetId and bumps revision
+            val resetResp = client.put("/v2/soul") {
+                bearerAuth(paired.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"baseRevision":3,"isDefault":true}""")
+            }
+            assertEquals(200, resetResp.status.value)
+            val resetState = json.decodeFromString<SoulStateDto>(resetResp.bodyAsText())
+            assertEquals(4L, resetState.revision)
+            assertTrue(resetState.isDefault)
+            assertEquals("", resetState.userAddressing)
+            assertEquals("", resetState.avatarPresetId)
+            assertEquals("老板", resetState.history.first().userAddressing)
+            assertEquals("amber_crystal", resetState.history.first().avatarPresetId)
+        } finally {
+            kernel.orchestrationStore.close()
+            dir.deleteRecursively()
+        }
+    }
+
     private fun stepForOwnerUpdate(counter: AtomicInteger): Int = counter.incrementAndGet()
 }
