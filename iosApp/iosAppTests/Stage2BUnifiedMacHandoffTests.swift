@@ -1211,4 +1211,70 @@ struct Stage2BUnifiedMacHandoffTests {
         #expect(bounded.contains("cloud-work:work:still-present"))
         #expect(bounded.last == "cloud-work:work:stale-299")
     }
+
+    @Test func unifiedTimelineAssistantNameFormatsSourceAndSplitsStandaloneApprovals() {
+        #expect(ChatAgentName.displayLabel(base: "赵匡胤", sourceSuffix: nil) == "赵匡胤")
+        #expect(ChatAgentName.displayLabel(base: "赵匡胤", sourceSuffix: MacGatewayEndpointRole.cloud.assistantSourceSuffix) == "赵匡胤·云端")
+        #expect(ChatAgentName.displayLabel(base: "赵匡胤", sourceSuffix: MacGatewayEndpointRole.mac.assistantSourceSuffix) == "赵匡胤·Mac")
+        #expect(ChatAgentName.displayLabel(base: "   ", sourceSuffix: MacGatewayEndpointRole.cloud.assistantSourceSuffix) == "\(AgentSoulStore.defaultDisplayName)·云端")
+
+        let attachedApproval = MacGatewayApprovalCardItem(
+            sessionKey: "s1",
+            toolCallId: "tc-attached",
+            tool: "write_file",
+            summary: "修改配置",
+            detail: nil,
+            diffPreview: nil,
+            targetDeviceName: "Mac",
+            highRisk: false,
+            requiresLocalApproval: false,
+            riskLevel: nil,
+            workItemId: "work:1",
+            conversationId: "conv-1",
+            endpointRole: .mac
+        )
+        let standaloneApproval = MacGatewayApprovalCardItem(
+            sessionKey: "s2",
+            toolCallId: "tc-standalone",
+            tool: "run_shell",
+            summary: "独立待审批",
+            detail: nil,
+            diffPreview: nil,
+            targetDeviceName: "云端",
+            highRisk: false,
+            requiresLocalApproval: false,
+            riskLevel: nil,
+            workItemId: nil,
+            conversationId: "conv-1",
+            endpointRole: .cloud
+        )
+        let run = MacDelegatedTimelineRun(
+            id: "mac-work:work:1",
+            endpointRole: .mac,
+            endpointName: "Mac",
+            requestId: "req-1",
+            workItemId: "work:1",
+            conversationId: "conv-1",
+            promptText: "帮我改一下配置",
+            badge: .awaitingMacApproval,
+            statusLine: "等待审批",
+            resultText: nil,
+            sourceAnnotations: [],
+            isReceiptUnconfirmed: false,
+            isOutcomeUnknown: false,
+            pendingApproval: attachedApproval,
+            lastError: nil,
+            isBusy: false,
+            canFollowup: true,
+            canStop: true,
+            sortSeq: 1
+        )
+
+        let projection = UnifiedDelegatedTimelineProjection.make(
+            runs: [run],
+            approvals: [attachedApproval, standaloneApproval]
+        )
+        #expect(projection.runs.count == 1)
+        #expect(projection.standalone.map(\.id) == [standaloneApproval.id])
+    }
 }

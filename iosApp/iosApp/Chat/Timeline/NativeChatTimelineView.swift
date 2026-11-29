@@ -38,6 +38,8 @@ struct NativeChatTimelineView: View {
     var onAction: (ChatListAction) -> Void
     var onViewportStateChange: (ChatViewportState) -> Void
     var onDismissKeyboard: () -> Void
+    var onUnifiedDelegationFollowup: ((String, MacGatewayEndpointRole) -> Void)? = nil
+    var onUnifiedDelegationOpenApproval: ((MacGatewayApprovalCardItem) -> Void)? = nil
     var topContentClearance: CGFloat = 0
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1077,11 +1079,25 @@ struct NativeChatTimelineView: View {
                 ContextCompactTimelineMarker(state: state)
             }
         case .bottomAnchor:
-            Color.clear
-                .frame(height: ChatLayout.bottomRestGap)
-                .id(ChatLayout.bottomAnchorID)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 0) {
+                if onUnifiedDelegationFollowup != nil || onUnifiedDelegationOpenApproval != nil {
+                    UnifiedDelegatedTimelineStreamView(
+                        conversationId: currentConversationID,
+                        onFollowup: { workItemId, role in
+                            onUnifiedDelegationFollowup?(workItemId, role)
+                        },
+                        onOpenApproval: { approval in
+                            onUnifiedDelegationOpenApproval?(approval)
+                        }
+                    )
+                    .id(currentConversationID ?? "")
+                }
+                Color.clear
+                    .frame(height: ChatLayout.bottomRestGap)
+                    .id(ChatLayout.bottomAnchorID)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
         }
     }
 

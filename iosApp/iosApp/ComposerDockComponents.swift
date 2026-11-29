@@ -353,11 +353,11 @@ struct ComposerDockCircleGlass: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            // 单一 glassEffect 调用 —— 只让可空的 tint 参数在 accent ↔ nil 间变化,保持视图身份
-            // 不变。垫上轻量材质底与细边,保证后台回前台首帧(CABackdropLayer 重连前)玻璃圆钮持续可见。
+            // 非交互发送/停止键保持 `.regular` 常量玻璃参数（与左侧输入胶囊一致），避免发送同帧
+            // `Glass.tint` 动态切换触发系统独立材质 morph 滞后；发送色/停止红色由底层填充与细边表达。
             let effect: Glass = interactive
                 ? .regular.tint(tint).interactive()
-                : .regular.tint(tint)
+                : .regular
             content
                 .background {
                     Circle()

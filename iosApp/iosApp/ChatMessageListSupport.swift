@@ -48,12 +48,22 @@ struct ChatAssistantStack<Content: View>: View {
 }
 
 struct ChatAgentName: View {
+    var sourceSuffix: String? = nil
     private var agentName: Bool { IOSChatRenderPreferences.shared.agentName }
+
+    nonisolated static func displayLabel(base: String, sourceSuffix: String?) -> String {
+        let trimmedBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBase = trimmedBase.isEmpty ? AgentSoulStore.defaultDisplayName : trimmedBase
+        guard let suffix = sourceSuffix?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !suffix.isEmpty else {
+            return resolvedBase
+        }
+        return "\(resolvedBase)·\(suffix)"
+    }
 
     var body: some View {
         if agentName {
-            let name = AgentSoulStore.shared.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-            Text(name.isEmpty ? AgentSoulStore.defaultDisplayName : name)
+            Text(Self.displayLabel(base: AgentSoulStore.shared.displayName, sourceSuffix: sourceSuffix))
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(AmberTheme.muted)
                 .padding(.leading, 4)

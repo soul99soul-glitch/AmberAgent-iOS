@@ -1065,13 +1065,8 @@ struct ChatView: View {
     private var unifiedMacDelegationDock: some View {
         let macGateway = MacGatewayStore.shared
         if macGateway.hasAnyPairedEndpoint {
-            UnifiedMacDelegationTimelineSection(
+            UnifiedMacStandaloneApprovalDock(
                 conversationId: currentConversationIdString,
-                onFollowup: { workItemId, role in
-                    composerState.unifiedMacFollowupWorkItemId = workItemId
-                    composerState.unifiedFollowupTargetRole = role
-                    composerState.isInputFocused = true
-                },
                 onOpenApproval: { approval in
                     activeMacApprovalCard = approval
                 }
@@ -1112,6 +1107,14 @@ struct ChatView: View {
                 onAction: handleChatListAction,
                 onViewportStateChange: applyCollectionViewportState,
                 onDismissKeyboard: dismissKeyboard,
+                onUnifiedDelegationFollowup: { workItemId, role in
+                    composerState.unifiedMacFollowupWorkItemId = workItemId
+                    composerState.unifiedFollowupTargetRole = role
+                    composerState.isInputFocused = true
+                },
+                onUnifiedDelegationOpenApproval: { approval in
+                    activeMacApprovalCard = approval
+                },
                 topContentClearance: topBarContentClearance
             )
             .environment(\.intelligentUIHost, viewModel.intelligentUIHost)

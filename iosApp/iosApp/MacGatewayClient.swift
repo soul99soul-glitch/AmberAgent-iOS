@@ -19,6 +19,16 @@ enum MacGatewayEndpointRole: String, Codable, CaseIterable, Identifiable, Hashab
         }
     }
 
+    /// 统一主对话流助手发送者名后缀（如 `赵匡胤·云端`、`赵匡胤·Mac`）。
+    var assistantSourceSuffix: String {
+        switch self {
+        case .cloud:
+            IOSAppLocalization.string("云端", defaultValue: "云端")
+        case .mac:
+            "Mac"
+        }
+    }
+
     var iconName: String {
         switch self {
         case .cloud: "icloud"

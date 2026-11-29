@@ -817,6 +817,8 @@ extension ChatView {
         let taken = composerState.takeUnifiedRemoteTarget(executionTarget: effectiveExecutionTarget)
         viewModel.inputText = ""
         dismissKeyboard()
+        scrollToBottomSource = .button
+        scrollToBottomTrigger &+= 1
         // Start on the current actor so the validated pairing and draft are still the ones selected at tap.
         Task.immediate { @MainActor in
             let result = await store.delegateInUnifiedTimeline(
@@ -1335,6 +1337,8 @@ private struct ChatComposerInputDockRow: View {
                 onStop: onStopGeneration
             )
         }
+        // 将输入胶囊与右侧 54pt 圆钮锁在同一几何组，确保键盘 safeArea 下移时同步位移无滞后。
+        .geometryGroup()
     }
 }
 

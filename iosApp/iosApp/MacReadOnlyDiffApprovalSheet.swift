@@ -399,70 +399,130 @@ private struct ReadOnlyDiffLine: Identifiable {
     }
 }
 
-// MARK: - Unified Timeline Mac Delegation Cards
+// MARK: - Unified Timeline Remote Delegation Views
 
-struct UnifiedMacDelegationTimelineSection: View {
-    let conversationId: String?
-    private struct Projection: Equatable, Sendable {
-        var runs: [MacDelegatedTimelineRun]
-        var standalone: [MacGatewayApprovalCardItem]
+struct UnifiedDelegatedTimelineProjection: Equatable, Sendable {
+    var runs: [MacDelegatedTimelineRun]
+    var standalone: [MacGatewayApprovalCardItem]
+
+    static func make(
+        runs: [MacDelegatedTimelineRun],
+        approvals: [MacGatewayApprovalCardItem]
+    ) -> Self {
+        let attached = Set(runs.compactMap { $0.pendingApproval?.id })
+        return Self(runs: runs, standalone: approvals.filter { !attached.contains($0.id) })
     }
+}
+
+/// 底部安全区仅保留未归属任何主时间线 run 的独立待审批轻量提示；常规运行与已完成轮次已融进主对话流。
+struct UnifiedMacStandaloneApprovalDock: View {
+    let conversationId: String?
+    let onOpenApproval: (MacGatewayApprovalCardItem) -> Void
+
     @Environment(\.locale) private var locale
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var projection = Projection(runs: [], standalone: [])
-    @State private var actionError: String?
+    @State private var standalone: [MacGatewayApprovalCardItem] = []
     private let store = MacGatewayStore.shared
+
+    var body: some View {
+        if !standalone.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(standalone) { approval in
+                    MacPendingApprovalTimelineBanner(approval: approval) {
+                        onOpenApproval(approval)
+                    }
+                }
+            }
+            .padding(.horizontal, ChatLayout.contentHorizontalInset)
+            .padding(.top, 6)
+            .padding(.bottom, 4)
+            .accessibilityIdentifier("chat.unifiedTimeline.standaloneApprovals")
+        }
+        Color.clear
+            .frame(height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task(id: "\(conversationId ?? "")|\(locale.identifier)") {
+                let updates = Observations { @MainActor in
+                    let approvals = store.allActiveApprovalCardItems(for: conversationId)
+                    let runs = store.allUnifiedDelegatedRuns(for: conversationId, approvals: approvals)
+                    return UnifiedDelegatedTimelineProjection.make(runs: runs, approvals: approvals).standalone
+                }
+                for await update in updates {
+                    guard !Task.isCancelled else { break }
+                    if standalone != update { standalone = update }
+                }
+            }
+    }
+}
+
+/// 融进主 `NativeChatTimelineView` 对话流的云端 / Mac 委派轮次（原生用户气泡 + 来源助手名 + 原生助手正文/进度）。
+struct UnifiedDelegatedTimelineStreamView: View {
+    let conversationId: String?
     let onFollowup: (String, MacGatewayEndpointRole) -> Void
     let onOpenApproval: (MacGatewayApprovalCardItem) -> Void
 
-    private var maxCardAreaHeight: CGFloat {
-        dynamicTypeSize.isAccessibilitySize ? 280 : 220
-    }
-
-    private func dismissKeyboard() {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-    }
+    @Environment(\.locale) private var locale
+    @State private var runs: [MacDelegatedTimelineRun] = []
+    @State private var actionError: String?
+    private let store = MacGatewayStore.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if !projection.runs.isEmpty || !projection.standalone.isEmpty {
-                ViewThatFits(in: .vertical) {
-                    cards
-                        .padding(.horizontal, ChatLayout.contentHorizontalInset)
-                        .fixedSize(horizontal: false, vertical: true)
+            if !runs.isEmpty {
+                ForEach(runs) { run in
+                    let targetSlot = store.slot(for: run.endpointRole)
+                    UnifiedDelegatedTimelineTurnView(
+                        run: run,
+                        onRecheckPending: {
+                            performAction { try await targetSlot.recheckPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId).get() }
+                        },
+                        onCancelPending: {
+                            performAction {
+                                guard await targetSlot.cancelPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId) else {
+                                    throw MacGatewayError.server(macGatewayL("未能确认取消，请重新核对 \(run.endpointRole.displayName) 状态"))
+                                }
+                            }
+                        },
+                        onRecheckUnknown: {
+                            if let id = run.workItemId { performAction { _ = try await targetSlot.recheckOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
+                        },
+                        onRetryUnknown: {
+                            if let id = run.workItemId { performAction { _ = try await targetSlot.retryOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
+                        },
+                        onAbandonUnknown: {
+                            if let id = run.workItemId { _ = targetSlot.abandonOutcomeUnknownCloudWorkItem(workItemId: id) }
+                        },
+                        onFollowup: {
+                            if let id = run.workItemId { onFollowup(id, run.endpointRole) }
+                        },
+                        onStop: {
+                            if let id = run.workItemId { performAction { _ = try await targetSlot.stopCloudWorkItem(workItemId: id).get() } }
+                        },
+                        onOpenApproval: {
+                            if let approval = run.pendingApproval { onOpenApproval(approval) }
+                        }
+                    )
+                }
+                .accessibilityIdentifier("chat.unifiedTimeline.macDelegations")
 
-                    ScrollView(.vertical, showsIndicators: false) {
-                        cards.padding(.horizontal, ChatLayout.contentHorizontalInset)
-                    }
-                    .scrollDismissesKeyboard(.interactively)
-                    .scrollBounceBehavior(.basedOnSize)
-                }
-                .frame(maxHeight: maxCardAreaHeight)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    dismissKeyboard()
-                }
                 if let actionError {
                     Text(verbatim: actionError)
                         .font(.caption)
                         .foregroundStyle(MacDelegationSemanticInk.warning)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, ChatLayout.contentHorizontalInset)
-                        .padding(.top, 4)
+                        .padding(.top, 8)
                 }
             }
         }
         .task(id: "\(conversationId ?? "")|\(locale.identifier)") {
             let updates = Observations { @MainActor in
                 let approvals = store.allActiveApprovalCardItems(for: conversationId)
-                let runs = store.allUnifiedDelegatedRuns(for: conversationId, approvals: approvals)
-                let attached = Set(runs.compactMap { $0.pendingApproval?.id })
-                return Projection(runs: runs, standalone: approvals.filter { !attached.contains($0.id) })
+                return store.allUnifiedDelegatedRuns(for: conversationId, approvals: approvals)
             }
             for await update in updates {
                 guard !Task.isCancelled else { break }
-                if projection != update { projection = update }
+                if runs != update { runs = update }
             }
         }
     }
@@ -474,60 +534,9 @@ struct UnifiedMacDelegationTimelineSection: View {
             catch { actionError = error.localizedDescription }
         }
     }
-
-    private var cards: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(projection.runs) { run in
-                let targetSlot = store.slot(for: run.endpointRole)
-                UnifiedMacDelegationRunCard(
-                    run: run,
-                    onRecheckPending: {
-                        performAction { try await targetSlot.recheckPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId).get() }
-                    },
-                    onCancelPending: {
-                        performAction {
-                            guard await targetSlot.cancelPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId) else {
-                                throw MacGatewayError.server(macGatewayL("未能确认取消，请重新核对 \(run.endpointRole.displayName) 状态"))
-                            }
-                        }
-                    },
-                    onRecheckUnknown: {
-                        if let id = run.workItemId { performAction { _ = try await targetSlot.recheckOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
-                    },
-                    onRetryUnknown: {
-                        if let id = run.workItemId { performAction { _ = try await targetSlot.retryOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
-                    },
-                    onAbandonUnknown: {
-                        if let id = run.workItemId { _ = targetSlot.abandonOutcomeUnknownCloudWorkItem(workItemId: id) }
-                    },
-                    onFollowup: {
-                        if let id = run.workItemId { onFollowup(id, run.endpointRole) }
-                    },
-                    onStop: {
-                        if let id = run.workItemId { performAction { _ = try await targetSlot.stopCloudWorkItem(workItemId: id).get() } }
-                    },
-                    onOpenApproval: {
-                        if let approval = run.pendingApproval { onOpenApproval(approval) }
-                    },
-                    onDismissCard: {
-                        store.dismissUnifiedDelegatedRun(run)
-                    }
-                )
-            }
-
-            ForEach(projection.standalone) { approval in
-                MacPendingApprovalTimelineBanner(approval: approval) {
-                    onOpenApproval(approval)
-                }
-            }
-        }
-        .padding(.top, 10)
-        .padding(.bottom, 6)
-        .accessibilityIdentifier("chat.unifiedTimeline.macDelegations")
-    }
 }
 
-private struct UnifiedMacDelegationRunCard: View {
+private struct UnifiedDelegatedTimelineTurnView: View {
     private enum PendingConfirmation: Equatable {
         case retryUnknown
         case abandonUnknown
@@ -571,135 +580,99 @@ private struct UnifiedMacDelegationRunCard: View {
     let onFollowup: () -> Void
     let onStop: () -> Void
     let onOpenApproval: () -> Void
-    let onDismissCard: () -> Void
 
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var pendingConfirmation: PendingConfirmation? = nil
 
-    private var canDismissCard: Bool {
-        run.canDismissCard
+    private var trimmedResultText: String? {
+        guard let raw = run.resultText?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return raw
     }
 
-    private var badgeTint: Color {
-        switch run.badge {
-        case .running, .followup: return AmberTheme.accent
-        case .awaitingMacApproval, .outcomeUnknown: return MacDelegationSemanticInk.warning
-        case .completed: return MacDelegationSemanticInk.success
-        case .failed: return MacDelegationSemanticInk.danger
-        case .cancelled, .retried, .trackingEnded: return AmberTheme.muted
-        }
+    private var isLiveProgress: Bool {
+        (run.badge == .running || run.badge == .followup) && !run.isReceiptUnconfirmed
     }
 
-    private var badgeFillTint: Color {
+    private var progressOutcome: MacGatewayCloudDialogueOutcome? {
         switch run.badge {
-        case .running, .followup: return AmberTheme.accent
-        case .awaitingMacApproval, .outcomeUnknown: return AmberTheme.accentAmber
-        case .completed: return AmberTheme.accentGreen
-        case .failed: return AmberTheme.accentRed
-        case .cancelled, .retried, .trackingEnded: return AmberTheme.muted
+        case .running, .followup:
+            return run.isReceiptUnconfirmed ? .unknown : nil
+        case .awaitingMacApproval:
+            return .blocked
+        case .outcomeUnknown:
+            return .unknown
+        case .completed:
+            return .completed
+        case .failed:
+            return .failed
+        case .cancelled, .retried, .trackingEnded:
+            return .cancelled
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 8) {
-                HStack(spacing: 4) {
-                    Image(systemName: run.endpointRole.iconName)
-                        .font(.caption2.weight(.semibold))
-                    Text(verbatim: "[\(run.badge.label(for: run.endpointRole))]")
-                        .font(.caption2.weight(.semibold))
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-                }
-                .foregroundStyle(badgeTint)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(badgeFillTint.opacity(0.12), in: Capsule(style: .continuous))
-                .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: false)
-                .accessibilityIdentifier("chat.macRun.badge.\(run.endpointRole.rawValue).\(run.badge.rawValue)")
-
-                if run.isBusy {
-                    ProgressView().controlSize(.mini)
-                }
-
-                Spacer(minLength: 4)
-
-                if run.canStop, run.workItemId != nil, !run.isReceiptUnconfirmed {
-                    Button(action: onStop) {
-                        Text("停止")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(MacDelegationSemanticInk.danger)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 28)
-                            .background(AmberTheme.accentRed.opacity(0.11), in: Capsule(style: .continuous))
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.vertical, -8)
-                    .padding(.trailing, -4)
-                } else if canDismissCard {
-                    Button(action: onDismissCard) {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(AmberTheme.muted)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.vertical, -10)
-                    .padding(.trailing, -10)
-                    .accessibilityLabel(macGatewayL("关闭卡片"))
-                    .accessibilityIdentifier("chat.macRun.dismiss.\(run.id)")
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            ChatUserMessageRow {
+                ChatUserBubble(text: run.promptText)
             }
+            .padding(.top, 14)
 
-            Text(verbatim: run.promptText)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(AmberTheme.foreground)
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 5 : 3)
-                .fixedSize(horizontal: false, vertical: true)
+            ChatAssistantStack {
+                ChatAgentName(sourceSuffix: run.endpointRole.assistantSourceSuffix)
 
-            if let resultText = run.resultText, !resultText.isEmpty, run.badge == .completed {
-                Text(verbatim: resultText)
-                    .font(.subheadline)
-                    .foregroundStyle(AmberTheme.foreground2)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text(verbatim: run.statusLine)
-                    .font(.caption)
-                    .foregroundStyle(run.isOutcomeUnknown || run.isReceiptUnconfirmed ? MacDelegationSemanticInk.warning : AmberTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if !run.sourceAnnotations.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(run.sourceAnnotations, id: \.self) { source in
-                            HStack(spacing: 4) {
-                                Image(systemName: "doc.text")
-                                    .font(.caption2)
-                                Text(verbatim: source)
-                                    .font(.caption2.monospaced())
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(AmberTheme.muted)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(AmberTheme.surface2, in: Capsule(style: .continuous))
+                if let resultText = trimmedResultText {
+                    ChatAssistantText {
+                        ChatAssistantMarkdownView(
+                            markdown: resultText,
+                            renderCacheNamespace: "unified-remote:\(run.id)"
+                        )
+                    }
+                    if run.badge != .completed,
+                       !run.statusLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       run.statusLine.trimmingCharacters(in: .whitespacesAndNewlines) != resultText {
+                        Text(verbatim: run.statusLine)
+                            .font(.caption)
+                            .foregroundStyle(run.badge == .failed ? MacDelegationSemanticInk.danger : AmberTheme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    HStack(alignment: .center, spacing: 8) {
+                        AmberCloudTaskProgressRowView(
+                            headline: run.statusLine,
+                            isLive: isLiveProgress,
+                            outcome: progressOutcome
+                        )
+                        if run.isBusy {
+                            ProgressView().controlSize(.mini)
                         }
                     }
                 }
-            }
 
-            actionBar
+                if !run.sourceAnnotations.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(run.sourceAnnotations, id: \.self) { source in
+                                HStack(spacing: 4) {
+                                    Image(systemName: "doc.text")
+                                        .font(.caption2)
+                                    Text(verbatim: source)
+                                        .font(.caption2.monospaced())
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(AmberTheme.muted)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(AmberTheme.surface2, in: Capsule(style: .continuous))
+                            }
+                        }
+                    }
+                }
+
+                actionBar
+            }
+            .padding(.top, 14)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(13)
-        .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .stroke(AmberTheme.borderSoft, lineWidth: 0.75)
-        }
+        .accessibilityIdentifier("chat.macRun.turn.\(run.endpointRole.rawValue).\(run.id)")
         .confirmationDialog(
             pendingConfirmation?.title ?? "",
             isPresented: Binding(
@@ -730,11 +703,14 @@ private struct UnifiedMacDelegationRunCard: View {
 
     @ViewBuilder
     private var actionBar: some View {
+        let showsStop = run.canStop && run.workItemId != nil && !run.isReceiptUnconfirmed
+        let showsFollowup = run.canFollowup && run.workItemId != nil
+        let showsApproval = run.pendingApproval != nil
+
         if run.isOutcomeUnknown, run.workItemId != nil {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     compactPill("重查状态", tint: AmberTheme.accent, isProminent: true, action: onRecheckUnknown)
-                    Spacer(minLength: 6)
                     compactPill("确认未执行后重试", tint: MacDelegationSemanticInk.warning, fillTint: AmberTheme.accentAmber) {
                         pendingConfirmation = .retryUnknown
                     }
@@ -760,7 +736,6 @@ private struct UnifiedMacDelegationRunCard: View {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
                     compactPill("重查状态", tint: AmberTheme.accent, isProminent: true, action: onRecheckPending)
-                    Spacer(minLength: 6)
                     compactPill("显式取消", tint: MacDelegationSemanticInk.danger, fillTint: AmberTheme.accentRed) {
                         pendingConfirmation = .cancelPending
                     }
@@ -774,22 +749,30 @@ private struct UnifiedMacDelegationRunCard: View {
             }
             .padding(.vertical, -4)
             .accessibilityIdentifier("chat.macRun.weakNetworkActions")
-        } else if run.pendingApproval != nil || (run.canFollowup && run.workItemId != nil) {
+        } else if showsApproval || showsFollowup || showsStop {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
-                    if run.pendingApproval != nil {
+                    if showsApproval {
                         compactPill("查看 Diff 并审批", tint: MacDelegationSemanticInk.warning, fillTint: AmberTheme.accentAmber, action: onOpenApproval)
                     }
-                    if run.canFollowup, run.workItemId != nil {
+                    if showsFollowup {
                         compactPill("点名补充修改", tint: AmberTheme.accent, action: onFollowup)
+                    }
+                    if showsStop {
+                        compactPill("停止", tint: MacDelegationSemanticInk.danger, fillTint: AmberTheme.accentRed, action: onStop)
                     }
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    if run.pendingApproval != nil {
+                    if showsApproval {
                         compactPill("查看 Diff 并审批", tint: MacDelegationSemanticInk.warning, fillTint: AmberTheme.accentAmber, action: onOpenApproval)
                     }
-                    if run.canFollowup, run.workItemId != nil {
-                        compactPill("点名补充修改", tint: AmberTheme.accent, action: onFollowup)
+                    HStack(spacing: 8) {
+                        if showsFollowup {
+                            compactPill("点名补充修改", tint: AmberTheme.accent, action: onFollowup)
+                        }
+                        if showsStop {
+                            compactPill("停止", tint: MacDelegationSemanticInk.danger, fillTint: AmberTheme.accentRed, action: onStop)
+                        }
                     }
                 }
             }
