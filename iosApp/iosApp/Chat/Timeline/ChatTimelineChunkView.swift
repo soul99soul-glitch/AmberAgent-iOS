@@ -9,7 +9,7 @@ final class ChatTimelineChunkCallbacks {
     var action: (ChatListAction) -> Void = { _ in }
 }
 
-struct ChatTimelineChunkView<EntryContent: View>: View, @MainActor Equatable {
+struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, @MainActor Equatable {
     let chunk: NativeTimelineChunk
     let presentationSignature: Int
     let firstEntryID: String?
@@ -19,6 +19,8 @@ struct ChatTimelineChunkView<EntryContent: View>: View, @MainActor Equatable {
     let hasActivityAnchor: Bool
     let contextCompactState: ChatContextCompactState
     let callbacks: ChatTimelineChunkCallbacks
+    let delegatedAfterEntry: [String: [UnifiedDelegatedTimelineRow]]
+    let delegatedRowView: (UnifiedDelegatedTimelineRow) -> DelegatedContent
     let entryView: (NativeTimelineEntry) -> EntryContent
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -26,6 +28,7 @@ struct ChatTimelineChunkView<EntryContent: View>: View, @MainActor Equatable {
         return lhs.chunk.signature == rhs.chunk.signature &&
             lhs.presentationSignature == rhs.presentationSignature &&
             lhs.activity == rhs.activity &&
+            lhs.delegatedAfterEntry == rhs.delegatedAfterEntry &&
             lhs.hasActivityAnchor == rhs.hasActivityAnchor
     }
 
@@ -92,6 +95,9 @@ struct ChatTimelineChunkView<EntryContent: View>: View, @MainActor Equatable {
                             : ChatLayout.assistantPartSpacing)
                     ChatTimelineActivityRowView(activity: activity, showAgentName: showHeaderOnActivity, onAction: { callbacks.action($0) })
                         .padding(.top, activityTopSpacing)
+                }
+                if let rows = delegatedAfterEntry[entry.id] {
+                    ForEach(rows, content: delegatedRowView)
                 }
             }
         }

@@ -43,7 +43,8 @@ struct NativeChatTimelineView: View {
     var topContentClearance: CGFloat = 0
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
+    @Environment(\.locale) private var locale
+    @State private var delegatedTimeline = UnifiedDelegatedTimeline()
     @State private var chunkCallbacks = ChatTimelineChunkCallbacks()
     @State private var timelineStreamOwner = UUID()
     @State private var viewportState = ChatViewportState()
@@ -135,6 +136,17 @@ struct NativeChatTimelineView: View {
                 ? contentHashCache.streamingTailLayoutToken(for: row)
                 : contentHashCache.contentHash(for: row)
         }
+        let showsDelegations = onUnifiedDelegationFollowup != nil || onUnifiedDelegationOpenApproval != nil
+        let delegatedID = showsDelegations ? currentConversationID : nil
+        let cloud = MacGatewayStore.shared.slot(for: .cloud)
+        let readScope = delegatedID.flatMap { MacGatewayDialogueReadScope(store: cloud, conversationId: $0) }
+        let delegatedScope = UnifiedDelegatedTimelineScope(conversationId: delegatedID, readScope: readScope,
+                                                          locale: locale.identifier)
+        let delegatedRows = delegatedTimeline.rows(in: delegatedScope)
+        let hiddenThrough = !delegatedRows.isEmpty && startIndex > 0
+            ? ChatContextSnapshot.date(from: messages[startIndex - 1].createdAt) : nil
+        let placement = NativeTimelineDelegatedPlacement(entries: projection.entries, sortedRows: delegatedRows, after: hiddenThrough)
+        let firstLocalEntryID = placement.leading.isEmpty ? projection.entries.first?.id : nil
         let firstHistoryMessageEntry = projection.entries.first(where: { $0.kind == .message })
         let historyLoadTriggerID = startIndex > 0 ? firstHistoryMessageEntry?.id : nil
         let hasActivityAnchor = activity.map { status in
@@ -185,6 +197,7 @@ struct NativeChatTimelineView: View {
                         }
                         // Only materialize the loaded history window. Its eager height model
                         // keeps the existing live-tail and bottom-follow geometry stable.
+                        ForEach(placement.leading, content: delegatedRowView)
                         ForEach(NativeTimelineChunk.group(projection.entries)) { chunk in
                             let chunkActivity = activity.flatMap { value in
                                 chunk.messageIDs.contains(value.anchorMessageID) ||
@@ -192,13 +205,14 @@ struct NativeChatTimelineView: View {
                             }
                             ChatTimelineChunkView(
                                 chunk: chunk,
-                                presentationSignature: chunkPresentationSignature(chunk, firstEntryID: projection.entries.first?.id,
+                                presentationSignature: chunkPresentationSignature(chunk, firstEntryID: firstLocalEntryID,
                                     historyLoadTriggerID: historyLoadTriggerID, display: displaySettingSignature,
                                     generative: generativeUiSettingSignature, turnStageAnchorID: entryContext.turnStageAnchorID),
-                                firstEntryID: projection.entries.first?.id, historyLoadTriggerID: historyLoadTriggerID,
+                                firstEntryID: firstLocalEntryID, historyLoadTriggerID: historyLoadTriggerID,
                                 historyBoundaryIDs: historyBoundaryIDs, activity: chunkActivity,
                                 hasActivityAnchor: hasActivityAnchor, contextCompactState: contextCompactState,
                                 callbacks: chunkCallbacks,
+                                delegatedAfterEntry: placement.rows(in: chunk), delegatedRowView: delegatedRowView,
                                 entryView: { entryView($0, context: entryContext) }
                             ).equatable()
                         }
@@ -274,7 +288,7 @@ struct NativeChatTimelineView: View {
             .scrollEdgeEffectStyle(.soft, for: .top)
             .scrollIndicators(.hidden)
             .overlay(alignment: .top) {
-                if projection.entries.contains(where: { $0.kind == .emptyState }) {
+                if delegatedRows.isEmpty, projection.entries.contains(where: { $0.kind == .emptyState }) {
                     // The welcome decoration has no message to follow when the composer grows.
                     ViewThatFits(in: .vertical) {
                         ChatEmptyState()
@@ -404,7 +418,7 @@ struct NativeChatTimelineView: View {
                         distanceToBottom: effectiveDistanceToBottom,
                         visibleHeight: geometry.visibleHeight,
                         contentHeight: geometry.contentHeight,
-                        hasMessages: !messages.isEmpty,
+                        hasMessages: !messages.isEmpty || !delegatedRows.isEmpty,
                         userInteracting: nativeUserScrollActive,
                         driverPausedForUser: isNativeScrollDriverActive && scrollDriver.isPausedForUser
                     )
@@ -442,6 +456,8 @@ struct NativeChatTimelineView: View {
                 consumeExternalScrollToBottomTriggerIfNeeded()
                 scrollToMessageAnchorIfAvailable()
             }
+            .modifier(ScopedCloudDialoguePolling(store: cloud, scope: readScope, history: delegatedTimeline.history))
+            .task(id: delegatedScope) { await delegatedTimeline.observe(delegatedScope, store: .shared) }
             .task(id: turnStage?.pushingRevision) {
                 guard let revision = turnStage?.pushingRevision else { return }
                 do { try await Task.sleep(for: ChatTurnStage.pushSettleDelay) } catch { return }
@@ -1087,27 +1103,19 @@ struct NativeChatTimelineView: View {
                 ContextCompactTimelineMarker(state: state)
             }
         case .bottomAnchor:
-            VStack(alignment: .leading, spacing: 0) {
-                if onUnifiedDelegationFollowup != nil || onUnifiedDelegationOpenApproval != nil {
-                    UnifiedDelegatedTimelineStreamView(
-                        conversationId: currentConversationID,
-                        onQuote: { onAction(.quoteScopedCloudMessage($0)) },
-                        onFollowup: { workItemId, role in
-                            onUnifiedDelegationFollowup?(workItemId, role)
-                        },
-                        onOpenApproval: { approval in
-                            onUnifiedDelegationOpenApproval?(approval)
-                        }
-                    )
-                    .id(currentConversationID ?? "")
-                }
-                Color.clear
-                    .frame(height: ChatLayout.bottomRestGap)
-                    .id(ChatLayout.bottomAnchorID)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
+            Color.clear
+                .frame(height: ChatLayout.bottomRestGap)
+                .id(ChatLayout.bottomAnchorID)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
+    }
+
+    private func delegatedRowView(_ row: UnifiedDelegatedTimelineRow) -> some View {
+        UnifiedDelegatedTimelineRowView(row: row, conversationId: currentConversationID, scopedHistory: delegatedTimeline.history,
+            onQuote: { onAction(.quoteScopedCloudMessage($0)) },
+            onFollowup: { onUnifiedDelegationFollowup?($0, $1) },
+            onOpenApproval: { onUnifiedDelegationOpenApproval?($0) })
     }
 
     private func nativeMessageRenderModel(

@@ -785,6 +785,7 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
     var targetEventId: String? = nil
     var actor: String? = nil
     var emoji: String? = nil
+    var createdAtMs: Int64? = nil
     var updatedAtMs: Int64? = nil
     var privateAudienceOnly = false
     var audienceOwnerId: String? = nil
@@ -795,7 +796,7 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         case causedByInputId, causedByRequestId, parentRunId
         case executorKind, executorId, epoch, observedSeq, ledgerId, originLedgerId, outcomeUnknown
         case sourceRefs, sourcePaths, proactive, replyTo
-        case target, targetConversationId, targetOriginLedgerId, targetEventId, actor, emoji, updatedAtMs
+        case target, targetConversationId, targetOriginLedgerId, targetEventId, actor, emoji, createdAtMs, updatedAtMs
     }
 
     init(from decoder: Decoder) throws {
@@ -832,6 +833,7 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         targetEventId = try container.decodeIfPresent(String.self, forKey: .targetEventId)
         actor = try container.decodeIfPresent(String.self, forKey: .actor)
         emoji = try container.decodeIfPresent(String.self, forKey: .emoji)
+        createdAtMs = try container.decodeIfPresent(Int64.self, forKey: .createdAtMs)
         updatedAtMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtMs)
     }
 
@@ -866,6 +868,7 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         targetEventId: String? = nil,
         actor: String? = nil,
         emoji: String? = nil,
+        createdAtMs: Int64? = nil,
         updatedAtMs: Int64? = nil,
         privateAudienceOnly: Bool = false,
         audienceOwnerId: String? = nil
@@ -902,7 +905,12 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         self.emoji = emoji
         self.audienceOwnerId = audienceOwnerId
         self.privateAudienceOnly = privateAudienceOnly
+        self.createdAtMs = createdAtMs
         self.updatedAtMs = updatedAtMs
+    }
+
+    var timelineDate: Date? {
+        (createdAtMs ?? updatedAtMs).map { Date(timeIntervalSince1970: Double($0) / 1_000) }
     }
 
     var requiresConversationScope: Bool {
@@ -1277,6 +1285,7 @@ struct MacGatewayCloudDialoguePersistedSubmission: Codable, Equatable, Identifia
     var text: String?
     var receipt: MacGatewayCloudDialogueReceipt?
     var lastError: String?
+    var createdAt: Date?
     var updatedAt: Date
     var isConfirmedNotExecuted: Bool = false
     /// The conversationId on the original POST, including an omitted value.
@@ -1313,6 +1322,7 @@ struct MacGatewayCloudDialoguePersistedSubmission: Codable, Equatable, Identifia
         self.text = text
         self.receipt = receipt
         self.lastError = lastError
+        self.createdAt = updatedAt
         self.updatedAt = updatedAt
         self.isConfirmedNotExecuted = isConfirmedNotExecuted
         self.conversationId = conversationId
@@ -1324,7 +1334,7 @@ struct MacGatewayCloudDialoguePersistedSubmission: Codable, Equatable, Identifia
     }
 
     private enum CodingKeys: String, CodingKey {
-        case gatewayId, deviceId, kind, requestId, workItemId, text, receipt, lastError, updatedAt
+        case gatewayId, deviceId, kind, requestId, workItemId, text, receipt, lastError, createdAt, updatedAt
         case isConfirmedNotExecuted, conversationId, isOutcomeUnknown, isAbandoned, retryOfWorkItemId, isUnifiedDelegation, replyTo
     }
 
@@ -1339,6 +1349,7 @@ struct MacGatewayCloudDialoguePersistedSubmission: Codable, Equatable, Identifia
         receipt = try c.decodeIfPresent(MacGatewayCloudDialogueReceipt.self, forKey: .receipt)
         lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
         isConfirmedNotExecuted = try c.decodeIfPresent(Bool.self, forKey: .isConfirmedNotExecuted) ?? false
         conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId)
         isOutcomeUnknown = try c.decodeIfPresent(Bool.self, forKey: .isOutcomeUnknown) ?? false
@@ -2418,6 +2429,7 @@ extension MacGatewayStore {
         Self.recordCloudDialogueSizeDiagnostic(byteCount: size)
         isCloudMainDialogueSelected = normalized.isCloudMainDialogueSelected
         cloudDialogueConversationId = Self.nonEmptyTrimmed(normalized.conversationId)
+        cloudDialogueInitialHistoryThroughSeq = nil
         cloudDialogueCursor = normalized.cursor
         cloudDialogueEvents = normalized.events
         cloudDialogueTrimmedInputEventIds = normalized.trimmedInputEventIds ?? []
@@ -2917,6 +2929,7 @@ extension MacGatewayStore {
         cloudDialogueFollowups = []
         cloudDialogueProgressByWorkItem = [:]
         cloudDialogueSubmissions = []
+        cloudDialogueInitialHistoryThroughSeq = nil
         cloudDialogueFirstSeenAtByEventId = [:]
         cloudDialogueFeatureSupport = MacGatewayDialogueFeatureSupport()
         cloudDialogueInteractionHistoryCursor = nil
@@ -3462,20 +3475,15 @@ extension MacGatewayStore {
                 await syncCloudMemoryIfNeeded(trigger: .dialogueHint, observedRev: memRev)
                 guard !Task.isCancelled, self.client === client else { return .failure(CancellationError()) }
             }
-            if !page.items.isEmpty {
-                let didMutate = ingestCloudDialogueEventsPage(
-                    page,
-                    requestedAfter: currentCursor,
-                    skipSoulSync: pulledAuthoritativeSoul
-                )
-                if didMutate {
-                    persistCloudDialogueState()
-                    notifyWatchRemoteStateChanged()
-                    // A terminal page can end hidden polling before its ambiguous inputs get another receipt check.
-                    if !shouldPollCloudDialogue {
-                        await reconcileFlaggedCloudDialogueFollowups(for: client)
-                        guard self.client === client else { return .failure(CancellationError()) }
-                    }
+            let didMutate = ingestCloudDialogueEventsPage(page, requestedAfter: currentCursor, limit: limit,
+                                                         skipSoulSync: pulledAuthoritativeSoul)
+            if didMutate {
+                persistCloudDialogueState()
+                notifyWatchRemoteStateChanged()
+                // A terminal page can end hidden polling before its ambiguous inputs get another receipt check.
+                if !shouldPollCloudDialogue {
+                    await reconcileFlaggedCloudDialogueFollowups(for: client)
+                    guard self.client === client else { return .failure(CancellationError()) }
                 }
             }
             if negotiatedFeatures.replyRef && negotiatedFeatures.reaction {
@@ -3594,8 +3602,13 @@ extension MacGatewayStore {
     func ingestCloudDialogueEventsPage(
         _ page: MacGatewayCloudDialogueEventsPage,
         requestedAfter: Int64,
+        limit: Int = 100,
         skipSoulSync: Bool = false
     ) -> Bool {
+        // The time a backlog is downloaded cannot date its historical turns.
+        if cloudDialogueInitialHistoryThroughSeq == nil, page.items.count < limit {
+            cloudDialogueInitialHistoryThroughSeq = max(requestedAfter, page.items.map(\.seq).max() ?? requestedAfter)
+        }
         // Empty page must NOT advance cursor.
         guard !page.items.isEmpty else { return false }
         let pageHasAuthoritativeSoulRevision = page.soulRevision != nil
@@ -4408,7 +4421,9 @@ extension MacGatewayStore {
 
     private func upsertSubmission(_ submission: MacGatewayCloudDialoguePersistedSubmission) {
         if let idx = cloudDialogueSubmissions.firstIndex(where: { $0.requestId == submission.requestId }) {
-            cloudDialogueSubmissions[idx] = submission
+            var retry = submission
+            retry.createdAt = cloudDialogueSubmissions[idx].createdAt ?? cloudDialogueSubmissions[idx].updatedAt
+            cloudDialogueSubmissions[idx] = retry
         } else {
             cloudDialogueSubmissions.insert(submission, at: 0)
         }
@@ -4774,6 +4789,7 @@ struct MacDelegatedTimelineRun: Identifiable, Equatable, Sendable {
     var canFollowup: Bool
     var canStop: Bool
     var sortSeq: Int64
+    var timelineDate: Date? = nil
 
     var canDismissCard: Bool {
         guard !isBusy, !isReceiptUnconfirmed, !isOutcomeUnknown, pendingApproval == nil else {
@@ -5099,6 +5115,17 @@ extension MacGatewayStore {
         }
     }
 
+    private func delegatedTurnDate(submission: MacGatewayCloudDialoguePersistedSubmission?,
+                                   event: MacGatewayCloudDialogueEvent?, taskDate: Date? = nil) -> Date? {
+        if let created = submission?.createdAt { return created }
+        if let ms = event?.createdAtMs { return Date(timeIntervalSince1970: Double(ms) / 1_000) }
+        let observed = event.flatMap { event -> Date? in
+            guard let through = cloudDialogueInitialHistoryThroughSeq, event.seq > through else { return nil }
+            return cloudDialogueFirstSeenAtByEventId[event.id]
+        }
+        return [taskDate, observed, event?.timelineDate, submission?.updatedAt].compactMap { $0 }.min()
+    }
+
     /// Equatable projection of Mac-delegated runs belonging to the given unified conversation timeline.
     /// Includes localized status text. The dock observes this projection outside view evaluation.
     func unifiedMacDelegatedRuns(
@@ -5186,6 +5213,9 @@ extension MacGatewayStore {
             let resolvedRequestId = relatedSubmission?.requestId
                 ?? Self.nonEmptyTrimmed(relatedResultEvent?.causedByRequestId)
                 ?? (relatedUserEvent?.kind == .userMessage ? Self.nonEmptyTrimmed(relatedUserEvent?.causedByRequestId) : nil)
+            let firstEvent = initialUserEvent ?? cloudDialogueEvents.first { $0.workItemId == progress.workItemId }
+            let taskDate = cloudTasks.first { $0.workItemId == progress.workItemId }?.createdAt
+            let timelineDate = delegatedTurnDate(submission: relatedSubmission, event: firstEvent, taskDate: taskDate)
             runs.append(
                 MacDelegatedTimelineRun(
                     id: "\(endpointRole.rawValue)-work:\(progress.workItemId)",
@@ -5206,7 +5236,8 @@ extension MacGatewayStore {
                     isBusy: isBusy,
                     canFollowup: progress.isLive && !progress.isStopRequested && !progress.needsOutcomeUnknownAction && !progress.workItemId.hasPrefix("topic:"),
                     canStop: progress.isLive && !progress.isStopRequested && !progress.needsOutcomeUnknownAction && !progress.workItemId.hasPrefix("topic:"),
-                    sortSeq: initialUserEvent?.seq ?? max(progress.lastEventSeq, relatedResultEvent?.seq ?? 0)
+                    sortSeq: initialUserEvent?.seq ?? max(progress.lastEventSeq, relatedResultEvent?.seq ?? 0),
+                    timelineDate: timelineDate
                 )
             )
         }
@@ -5293,7 +5324,8 @@ extension MacGatewayStore {
                     canStop: submission.kind == .mainMessage && !submission.isAbandoned && !submission.isConfirmedNotExecuted,
                     // `cloudDialogueSubmissions` stores newest-first (`insert(..., at: 0)`). Prefer real server seq
                     // so completed direct replies stay aligned with workItem events; reverse index for inflight items.
-                    sortSeq: matchedUserEvent?.seq ?? directReply?.seq ?? Int64(1_000_000 + (matchingSubmissions.count - 1 - index))
+                    sortSeq: matchedUserEvent?.seq ?? directReply?.seq ?? Int64(1_000_000 + (matchingSubmissions.count - 1 - index)),
+                    timelineDate: delegatedTurnDate(submission: submission, event: matchedUserEvent)
                 )
             )
         }
@@ -5347,7 +5379,14 @@ final class ScopedCloudDialogueHistory {
     private var reactions = MacGatewayReactionFoldingLedger()
     private(set) var features = MacGatewayDialogueFeatureSupport()
     private var events: [MacGatewayCloudDialogueEvent] = []
+    private var liveArrivalDates: [MacGatewayMessageOriginRef: Date] = [:]
+    @ObservationIgnored private var caughtUp = false
+
     @ObservationIgnored private(set) var cursor: Int64 = 0
+
+    func timelineDate(for event: MacGatewayCloudDialogueEvent) -> Date? {
+        event.timelineDate ?? liveArrivalDates[event.timelineOrigin]
+    }
 
     func rows(in expected: MacGatewayDialogueReadScope?) -> [MacGatewayCloudDialogueEvent] {
         expected != nil && scope == expected ? events : []
@@ -5394,6 +5433,8 @@ final class ScopedCloudDialogueHistory {
     func reset(to scope: MacGatewayDialogueReadScope?) {
         self.scope = scope
         cursor = 0
+        caughtUp = false
+        liveArrivalDates = [:]
         reactions = MacGatewayReactionFoldingLedger()
         features = MacGatewayDialogueFeatureSupport()
         if !events.isEmpty { events = [] }
@@ -5410,6 +5451,7 @@ final class ScopedCloudDialogueHistory {
         if support != features { features = support }
         if store.cloudDialogueFeatureSupport != support { store.cloudDialogueFeatureSupport = support }
         let previous = cursor
+        let observedAt = Date()
         var updated = events
         var updatedReactions = reactions
         var seen = Set(events.map(\.timelineOrigin))
@@ -5426,6 +5468,11 @@ final class ScopedCloudDialogueHistory {
             switch event.kind {
             case .userMessage, .followup, .assistantReply, .taskResult, .proactiveMessage:
                 if seen.insert(event.timelineOrigin).inserted {
+                    // A cold history page can arrive after a new local send.
+                    // Only events observed after catch-up get a live arrival time.
+                    if caughtUp, event.timelineDate == nil {
+                        liveArrivalDates[event.timelineOrigin] = observedAt
+                    }
                     updated.append(MacGatewayStore.cloudDialogueDisplayEvent(event))
                     store.finishScopedDialogueTurn(event, conversationId: expected.conversationId)
                 }
@@ -5439,7 +5486,13 @@ final class ScopedCloudDialogueHistory {
         if !page.items.isEmpty {
             cursor = max(cursor, max(page.nextCursor, page.items.map(\.seq).max() ?? 0))
         }
-        return cursor > previous && page.items.count == 100
+        let hasNextPage = cursor > previous && page.items.count == 100
+        if !hasNextPage { caughtUp = true }
+        if updated.count > events.count {
+            let retained = Set(events.map(\.timelineOrigin))
+            liveArrivalDates = liveArrivalDates.filter { retained.contains($0.key) }
+        }
+        return hasNextPage
     }
 }
 

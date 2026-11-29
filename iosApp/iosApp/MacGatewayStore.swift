@@ -281,6 +281,7 @@ final class MacGatewayStore {
     var cloudPersonaStartCursor: Int64 = 0
     var cloudDialogueProgressByWorkItem: [String: MacGatewayCloudDialogueWorkItemProgress] = [:]
     var cloudDialogueSubmissions: [MacGatewayCloudDialoguePersistedSubmission] = []
+    var cloudDialogueInitialHistoryThroughSeq: Int64?
     var cloudDialogueFirstSeenAtByEventId: [String: Date] = [:]
     @ObservationIgnored let cloudCompletionFeedback = ChatCompletionFeedback()
     var selectedCloudDialogueWorkItemId: String?

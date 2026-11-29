@@ -167,7 +167,7 @@ extension ChatContextSnapshot {
         return duration > 0 ? duration : nil
     }
 
-    private static func date(from localDateTime: Kotlinx_datetimeLocalDateTime) -> Date? {
+    static func date(from localDateTime: Kotlinx_datetimeLocalDateTime) -> Date? {
         var components = DateComponents()
         components.calendar = Calendar.current
         components.timeZone = TimeZone.current

@@ -8,6 +8,58 @@ import Shared
 
 @MainActor
 final class ChatMessageProjectionTests: ChatMessageProjectionTestCase {
+    func testMixedTimelineKeepsLocalStreamAndDelegatedTurnsInSendOrderAcrossPages() throws {
+        func time(_ hour: Int32) -> Kotlinx_datetimeLocalDateTime {
+            Kotlinx_datetimeLocalDateTime(year: 2026, month: 11, day: 29, hour: hour, minute: 0, second: 0, nanosecond: 0)
+        }
+        func message(_ hour: Int32, _ role: MessageRole) -> UIMessage {
+            UIMessage(id: KotlinUuid.companion.random(), role: role,
+                parts: [UIMessagePart.Text(text: "local", metadata: nil)], annotations: [],
+                createdAt: time(hour), finishedAt: nil, modelId: nil, usage: nil, translation: nil)
+        }
+        let messages = [message(9, .user), message(15, .user), message(15, .assistant)]
+        let localIDs = messages.map { ChatMessageProjector.messageId(for: $0) }
+        let store = MacGatewayStore(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        let mac = MacGatewayConnection(gatewayId: "mac", name: "Mac", addrs: ["example.test"], port: 443,
+                                       fingerprint: "fixture", deviceId: "phone")
+        store.configureForTesting(role: .mac, connection: mac, client: MacGatewayClient(addrs: mac.addrs,
+            port: mac.port, fingerprint: mac.fingerprint, token: "fixture"))
+        for hour: Int32 in [10, 17] {
+            let date = try XCTUnwrap(ChatContextSnapshot.date(from: time(hour)))
+            var submission = MacGatewayCloudDialoguePersistedSubmission(gatewayId: "gw", deviceId: "phone", kind: .mainMessage,
+                requestId: "r\(hour)", workItemId: nil, text: "remote", receipt: nil, lastError: nil,
+                updatedAt: date, conversationId: "chat")
+            submission.updatedAt = .distantFuture // A later receipt must not move an old turn.
+            store.slot(for: hour == 17 ? .mac : .cloud).cloudDialogueSubmissions.insert(submission, at: 0)
+        }
+        store.cloudDialogueProgressByWorkItem["legacy"] = .init(workItemId: "legacy", topicId: "old",
+            statusLine: "done", processEventCount: 0, lastEventSeq: 99, outcome: .completed, conversationId: "chat")
+        let rows = UnifiedDelegatedTimelineRow.make(runs: store.allUnifiedDelegatedRuns(for: "chat"), store: store,
+            history: ScopedCloudDialogueHistory(), scope: nil, conversationId: "chat", animated: [])
+        let legacy = "cloud-work:legacy", morning = "cloud-sub:r10", evening = "mac-sub:r17"
+
+        func order(_ rows: [UnifiedDelegatedTimelineRow], start: Int = 0) -> [String] {
+            let projection = NativeTimelineProjector.build(messages: messages, event: .assistantStreamDelta,
+                isGenerationActive: true, streamedMessageIDs: [localIDs[2]], startIndex: start)
+            let placement = NativeTimelineDelegatedPlacement(entries: projection.entries, sortedRows: rows,
+                after: start > 0 ? ChatContextSnapshot.date(from: messages[start - 1].createdAt) : nil)
+            var result = placement.leading.map(\.id)
+            for chunk in NativeTimelineChunk.group(projection.entries) {
+                let afterEntry = placement.rows(in: chunk)
+                for entry in chunk.entries {
+                    if let id = entry.messageId { result.append(id) }
+                    if entry.kind == .bottomAnchor { result.append(ChatLayout.bottomAnchorID) }
+                    result += (afterEntry[entry.id] ?? []).map(\.id)
+                }
+            }
+            return result
+        }
+        XCTAssertEqual(order(rows), [legacy, localIDs[0], morning, localIDs[1], localIDs[2], evening, ChatLayout.bottomAnchorID])
+        XCTAssertEqual(order(rows.filter { $0.id != evening }), [legacy, localIDs[0], morning, localIDs[1], localIDs[2], ChatLayout.bottomAnchorID])
+        XCTAssertEqual(order(rows, start: 1), [morning, localIDs[1], localIDs[2], evening, ChatLayout.bottomAnchorID])
+    }
+
+
 
     func testNonTailConcurrentTaskKeepsLiveRenderingAndReleasesItOnCompletion() throws {
         let a = UIMessage.companion.assistant(prompt: "A partial")

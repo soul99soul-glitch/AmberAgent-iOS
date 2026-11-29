@@ -56,6 +56,16 @@ final class ChatNativeTimelineReplayHistoryTests: ChatNativeTimelineReplayTestCa
         let model = ChatViewModel(settingsStore: settings, sharedSettings: shared, autoGenerateResponses: false)
         model.conversationStore = conversations
         model.reloadFromStore()
+        let conversationID = try XCTUnwrap(model.currentConversationId?.toHexDashString())
+        let gateway = MacGatewayStore.shared
+        let oldCloudTurns = (0..<8).map { index in
+            MacGatewayCloudDialoguePersistedSubmission(gatewayId: "fixture", deviceId: "fixture", kind: .mainMessage,
+                requestId: UUID().uuidString, workItemId: nil, text: "上午云端轮次 \(index)", receipt: nil,
+                lastError: nil, updatedAt: Date(timeIntervalSince1970: Double(index + 1)), conversationId: conversationID)
+        }
+        gateway.cloudDialogueSubmissions.append(contentsOf: oldCloudTurns)
+        defer { gateway.cloudDialogueSubmissions.removeAll { $0.conversationId == conversationID } }
+        XCTAssertEqual(gateway.allUnifiedDelegatedRuns(for: conversationID).count, oldCloudTurns.count)
         let root = ChatView(settingsStore: settings, sharedSettings: shared, viewModel: model)
             .environment(conversations)
             .environment(ConversationActivityCenter(conversationStore: conversations))
@@ -108,6 +118,17 @@ final class ChatNativeTimelineReplayHistoryTests: ChatNativeTimelineReplayTestCa
         attachment.name = "composer-after-send"
         attachment.lifetime = .keepAlways
         add(attachment)
+
+        let replyText = "本机实时回复已经出现在新消息下方。"
+        model.generationActiveOverrideForTesting = { _ in true }
+        model.messages.append(makeAssistantMessage(text: replyText, finished: false))
+        model.bumpMessageRevision(reason: .streamDelta)
+        try await Task.sleep(for: .milliseconds(600))
+        let reply = try XCTUnwrap(ScrollFrameProbe.paragraph(in: host.view, withPrefix: replyText))
+        let replyFrame = reply.convert(reply.bounds, to: window)
+        XCTAssertGreaterThanOrEqual(replyFrame.minY, anchorFrame.maxY - 1)
+        XCTAssertLessThan(replyFrame.maxY, input.convert(input.bounds, to: window).minY)
+
     }
 
     func testArmedSendPushesUserBubbleUpAndHandsOffToStreaming() async throws {

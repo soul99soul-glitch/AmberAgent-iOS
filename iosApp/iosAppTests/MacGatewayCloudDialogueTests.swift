@@ -6,6 +6,29 @@ import UIKit
 
 @Suite("Mac Gateway Cloud Dialogue v1", .serialized)
 struct MacGatewayCloudDialogueTests {
+    @Test @MainActor func delegatedWorkDatesDistinguishBackfillFromLiveArrival() throws {
+        let store = MacGatewayStore(defaults: try #require(UserDefaults(suiteName: UUID().uuidString)))
+        func item(_ seq: Int64, _ work: String, updated: Int64? = nil) -> MacGatewayCloudDialogueEvent {
+            MacGatewayCloudDialogueEvent(seq: seq, id: work, kind: .processEvent, role: "assistant",
+                text: "working", topicId: work, workItemId: work, conversationId: "chat", updatedAtMs: updated)
+        }
+        let old = item(5, "legacy"), dated = item(6, "dated", updated: 1500), live = item(7, "live")
+        _ = store.ingestCloudDialogueEventsPage(.init(items: [old], nextCursor: 5), requestedAfter: 0, limit: 1)
+        _ = store.ingestCloudDialogueEventsPage(.init(items: [dated], nextCursor: 6), requestedAfter: 5, limit: 2)
+        _ = store.ingestCloudDialogueEventsPage(.init(items: [live], nextCursor: 7), requestedAfter: 6)
+        let runs = store.allUnifiedDelegatedRuns(for: "chat")
+        #expect(runs.count == 3)
+        #expect(runs.first { $0.workItemId == "legacy" }?.timelineDate == nil)
+        #expect(runs.first { $0.workItemId == "dated" }?.timelineDate == Date(timeIntervalSince1970: 1.5))
+        let arrival = try #require(store.cloudDialogueFirstSeenAtByEventId["live"])
+        #expect(runs.first { $0.workItemId == "live" }?.timelineDate == arrival)
+
+        let record = Data(#"{"gatewayId":"g","deviceId":"d","kind":"mainMessage","requestId":"r","updatedAt":100,"conversationId":"chat"}"#.utf8)
+        store.cloudDialogueSubmissions = [try JSONDecoder().decode(MacGatewayCloudDialoguePersistedSubmission.self, from: record)]
+        #expect(store.allUnifiedDelegatedRuns(for: "chat").first { $0.requestId == "r" }?.timelineDate
+                == Date(timeIntervalSinceReferenceDate: 100))
+    }
+
 
     @Test @MainActor func newCloudAcknowledgmentActuallyClaimsEntranceButHistoryDoesNot() async throws {
         let defaults = try #require(UserDefaults(suiteName: "CloudEntrance-\(UUID().uuidString)"))
@@ -424,8 +447,10 @@ struct MacGatewayCloudDialogueTests {
         #expect(firstMsg.workItemIds == ["work:1"])
         #expect(!firstMsg.replayed)
 
+        let firstSentAt = try #require(store.cloudDialogueSubmissions.first { $0.requestId == msgReqId }?.createdAt)
         let replayedMsg = try await store.sendCloudDialogueMessage(text: "帮我检查今天的服务状态", requestId: msgReqId).get()
         store.stopCloudDialoguePolling()
+        #expect(store.cloudDialogueSubmissions.first { $0.requestId == msgReqId }?.createdAt == firstSentAt)
         #expect(replayedMsg.replayed)
         #expect(replayedMsg.eventId == "evt-msg-1")
 

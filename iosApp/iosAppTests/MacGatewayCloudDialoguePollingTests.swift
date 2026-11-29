@@ -542,7 +542,7 @@ extension MacGatewayCloudDialoguePollingTests {
                     posts.append(try #require(request.httpBody))
                     json = #"{"eventId":"ack","requestId":"quoted","topicId":"t","workItemIds":[],"state":"received","replayed":false,"conversationId":"original"}"#
                 } else if URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(URLQueryItem(name: "conversationId", value: "original")) == true {
-                    json = #"{"items":[{"seq":1,"id":"source","kind":"assistant_reply","role":"assistant","text":"private fixture","topicId":"t","conversationId":"original","originLedgerId":"cloud-main","privateAudienceOnly":true,"audienceOwnerId":"owner"}],"nextCursor":1}"#
+                    json = #"{"items":[{"seq":1,"id":"source","causedByRequestId":"original-send","kind":"assistant_reply","role":"assistant","text":"private fixture","topicId":"t","conversationId":"original","originLedgerId":"cloud-main","privateAudienceOnly":true,"audienceOwnerId":"owner"}],"nextCursor":1}"#
                 } else { json = #"{"items":[],"nextCursor":0}"# }
                 return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
                     headerFields: ["X-Amber-Dialogue-Features": "reply-ref-v1,reaction-v1"])!)
@@ -559,6 +559,20 @@ extension MacGatewayCloudDialoguePollingTests {
         history.reset(to: scope)
         _ = try await history.readPage(store: store, scope: scope)
         let event = try #require(history.rows(in: scope).first)
+        let sentAt = Date(timeIntervalSince1970: 10)
+        store.cloudDialogueSubmissions = [.init(gatewayId: "cloud1", deviceId: "owner", kind: .mainMessage,
+            requestId: "original-send", workItemId: nil, text: "original input", receipt: nil, lastError: nil,
+            updatedAt: sentAt, conversationId: "original")]
+        let timeline = UnifiedDelegatedTimelineRow.make(runs: store.allUnifiedDelegatedRuns(for: "original"),
+            store: store, history: history, scope: scope, conversationId: "original", animated: [])
+        #expect(timeline.count == 1)
+        guard case let .turn(run, attached, _) = timeline.first else {
+            Issue.record("Expected the private reply inside its original cloud turn")
+            return
+        }
+        #expect(run.timelineDate == sentAt)
+        #expect(attached.map(\.id) == [event.id])
+        #expect(store.cloudDialogueEvents.isEmpty)
         let draft = try #require(history.replyDraft(for: event, in: scope))
         #expect(draft.reply.preview == "private fixture")
         for (role, conversation): (MacGatewayEndpointRole?, String) in [(nil, "original"), (.mac, "original"), (.cloud, "other")] {
@@ -623,6 +637,14 @@ extension MacGatewayCloudDialoguePollingTests {
         let history = ScopedCloudDialogueHistory()
         history.reset(to: scope)
         _ = try await history.readPage(store: store, scope: scope)
+        func timelineRows(_ expected: MacGatewayDialogueReadScope?) -> [UnifiedDelegatedTimelineRow] {
+            UnifiedDelegatedTimelineRow.make(runs: [], store: store, history: history, scope: expected,
+                                             conversationId: expected?.conversationId, animated: [])
+        }
+        let visible = timelineRows(scope)
+        #expect(visible.map(\.id) == history.rows(in: scope).map { "scoped:" + $0.timelineOrigin.canonicalKey })
+        #expect(visible.allSatisfy { $0.date == nil }, "Undated initial history must sort ahead of a new local turn")
+        #expect(timelineRows(MacGatewayDialogueReadScope(store: store, conversationId: "B")).isEmpty)
         #expect(history.rows(in: scope).map(\.id) == ["private", "open-loop"])
         #expect(history.rows(in: MacGatewayDialogueReadScope(store: store, conversationId: "B")).isEmpty)
         #expect(history.mainTimeline(publicEvents: store.cloudDialogueVisibleEvents, scope: scope).map(\.id)

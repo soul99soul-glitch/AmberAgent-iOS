@@ -56,3 +56,45 @@ struct NativeTimelineChunk: Identifiable {
         }
     }
 }
+
+/// Keep every local row in its original chunk. A remote turn occupies the gap
+/// after the preceding visible message, including when another local turn is appended.
+struct NativeTimelineDelegatedPlacement {
+    var leading: [UnifiedDelegatedTimelineRow] = []
+    var afterEntry: [String: [UnifiedDelegatedTimelineRow]] = [:]
+
+    init(entries: [NativeTimelineEntry], sortedRows: [UnifiedDelegatedTimelineRow], after hiddenThrough: Date?) {
+        guard !sortedRows.isEmpty else { return }
+        var remaining = sortedRows[...]
+        if let hiddenThrough {
+            remaining = remaining.drop { ($0.date ?? .distantPast) <= hiddenThrough }
+        }
+        var preceding: String?
+        func place(_ rows: ArraySlice<UnifiedDelegatedTimelineRow>) {
+            guard !rows.isEmpty else { return }
+            if let preceding { afterEntry[preceding, default: []].append(contentsOf: rows) }
+            else { leading.append(contentsOf: rows) }
+        }
+        for entry in entries {
+            if let message = entry.message {
+                if let boundary = ChatContextSnapshot.date(from: message.createdAt) {
+                    let older = remaining.prefix { ($0.date ?? .distantPast) <= boundary }
+                    place(older)
+                    remaining = remaining.dropFirst(older.count)
+                }
+                preceding = entry.id
+            } else if entry.kind == .contextMarker {
+                preceding = entry.id
+            }
+            if remaining.isEmpty { break }
+        }
+        place(remaining)
+    }
+
+    func rows(in chunk: NativeTimelineChunk) -> [String: [UnifiedDelegatedTimelineRow]] {
+        guard !afterEntry.isEmpty else { return [:] }
+        return Dictionary(uniqueKeysWithValues: chunk.entries.compactMap { entry in
+            afterEntry[entry.id].map { (entry.id, $0) }
+        })
+    }
+}

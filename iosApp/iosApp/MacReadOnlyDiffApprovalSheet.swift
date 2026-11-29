@@ -455,139 +455,69 @@ struct UnifiedMacStandaloneApprovalDock: View {
     }
 }
 
-/// 融进主 `NativeChatTimelineView` 对话流的云端 / Mac 委派轮次（原生用户气泡 + 来源助手名 + 原生助手正文/进度）。
-struct UnifiedDelegatedTimelineStreamView: View {
-    let conversationId: String?
-    let onQuote: (ScopedCloudReplyDraft) -> Void
-    let onFollowup: (String, MacGatewayEndpointRole) -> Void
-    let onOpenApproval: (MacGatewayApprovalCardItem) -> Void
+enum UnifiedDelegatedTimelineRow: Identifiable, Equatable {
+    case turn(MacDelegatedTimelineRun, attached: [MacGatewayCloudDialogueEvent], animate: Bool)
+    case event(MacGatewayCloudDialogueEvent, Date?)
 
-    @Environment(\.locale) private var locale
-    @State private var scopedHistory = ScopedCloudDialogueHistory()
-    private var readScope: MacGatewayDialogueReadScope? {
-        MacGatewayDialogueReadScope(store: store.slot(for: .cloud), conversationId: conversationId)
-    }
-    @State private var runs: [MacDelegatedTimelineRun] = []
-    @State private var hydratedConversationKey: String?
-    @State private var animateResultRunIDs: Set<String> = []
-    @State private var seenResultRunIDs: Set<String> = []
-    @State private var actionError: String?
-    private let store = MacGatewayStore.shared
-
-    private func scopedRow(_ event: MacGatewayCloudDialogueEvent, store: MacGatewayStore) -> some View {
-        ScopedCloudDialogueRow(event: event, store: store, history: scopedHistory, onReply: {
-            guard let draft = scopedHistory.replyDraft(for: event, in: readScope) else {
-                actionError = macGatewayL("原消息不可用")
-                return
-            }
-            onQuote(draft)
-        })
+    var id: String {
+        switch self {
+        case let .turn(run, _, _): run.id
+        case let .event(event, _): "scoped:" + event.timelineOrigin.canonicalKey
+        }
     }
 
-    var body: some View {
+    var date: Date? {
+        switch self {
+        case let .turn(run, _, _): run.timelineDate
+        case let .event(_, date): date
+        }
+    }
+
+    private var sequence: Int64 {
+        switch self {
+        case let .turn(run, _, _): run.sortSeq
+        case let .event(event, _): event.seq
+        }
+    }
+
+    @MainActor
+    static func make(runs: [MacDelegatedTimelineRun], store: MacGatewayStore, history: ScopedCloudDialogueHistory,
+                     scope: MacGatewayDialogueReadScope?, conversationId: String?, animated: Set<String>) -> [Self] {
         let directRequests = Set(runs.compactMap { run in
             run.endpointRole == .cloud && run.workItemId == nil ? run.requestId : nil
         })
         let cloud = store.slot(for: .cloud)
-        let rows = Dictionary(grouping: scopedHistory.rows(in: readScope)) { event -> String? in
+        let rows = Dictionary(grouping: history.rows(in: scope)) { event -> String? in
             if let id = event.causedByRequestId, directRequests.contains(id) { return id }
-            // The input event itself may omit requestId. Its receipt is the authoritative link.
-            guard event.kind == .userMessage else { return nil }
+            // A scoped input or its reply can carry only the input ID from the receipt.
+            guard let inputID = event.kind == .userMessage ? event.id : event.causedByInputId else { return nil }
             return directRequests.first { id in
                 guard let receipt = cloud.cloudDialogueReceipts[id], receipt.conversationId == conversationId,
-                      receipt.eventId == event.id else { return false }
+                      receipt.eventId == inputID else { return false }
                 return (receipt.originLedgerId ?? receipt.ledgerId ?? MacGatewayMessageReactionConstants.defaultCloudOriginLedgerId)
                     == event.timelineOrigin.originLedgerId
             }
         }
-        VStack(alignment: .leading, spacing: 0) {
-            if !runs.isEmpty {
-                ForEach(runs) { run in
-                    let targetSlot = store.slot(for: run.endpointRole)
-                    let attached = run.endpointRole == .cloud && run.workItemId == nil
-                        ? run.requestId.flatMap { rows[$0] } ?? [] : []
-                    UnifiedDelegatedTimelineTurnView(
-                        run: Self.settling(run, with: attached),
-                        shouldAnimateResultEntrance: animateResultRunIDs.contains(run.id),
-                        onRecheckPending: {
-                            performAction { try await targetSlot.recheckPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId).get() }
-                        },
-                        onCancelPending: {
-                            performAction {
-                                guard await targetSlot.cancelPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId) else {
-                                    throw MacGatewayError.server(macGatewayL("未能确认取消，请重新核对 \(run.endpointRole.displayName) 状态"))
-                                }
-                            }
-                        },
-                        onRecheckUnknown: {
-                            if let id = run.workItemId { performAction { _ = try await targetSlot.recheckOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
-                        },
-                        onRetryUnknown: {
-                            if let id = run.workItemId { performAction { _ = try await targetSlot.retryOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
-                        },
-                        onAbandonUnknown: {
-                            if let id = run.workItemId { _ = targetSlot.abandonOutcomeUnknownCloudWorkItem(workItemId: id) }
-                        },
-                        onFollowup: {
-                            if let id = run.workItemId { onFollowup(id, run.endpointRole) }
-                        },
-                        onStop: {
-                            if let id = run.workItemId { performAction { _ = try await targetSlot.stopCloudWorkItem(workItemId: id).get() } }
-                        },
-                        onOpenApproval: {
-                            if let approval = run.pendingApproval { onOpenApproval(approval) }
-                        }
-                    )
-                    // The delegated turn already presents this request's own prompt.
-                    ForEach(attached.filter { $0.kind != .userMessage }, id: \.timelineOrigin) { event in
-                        scopedRow(event, store: targetSlot)
-                            .padding(.vertical, 6)
-                    }
-                }
-                .accessibilityIdentifier("chat.unifiedTimeline.macDelegations")
-
-                if let actionError {
-                    Text(verbatim: actionError)
-                        .font(.caption)
-                        .foregroundStyle(MacDelegationSemanticInk.warning)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 8)
-                }
-            }
-            ForEach(rows[nil] ?? [], id: \.timelineOrigin) { event in
-                scopedRow(event, store: store.slot(for: .cloud))
-                    .padding(.vertical, 6)
-            }
+        var result = runs.map { run -> Self in
+            let attached = run.endpointRole == .cloud && run.workItemId == nil
+                ? run.requestId.flatMap { rows[$0] } ?? [] : []
+            return .turn(settling(run, with: attached), attached: attached.filter { $0.kind != .userMessage },
+                         animate: animated.contains(run.id))
         }
-        .modifier(ScopedCloudDialoguePolling(store: store.slot(for: .cloud), scope: readScope, history: scopedHistory))
-        .task(id: "\(conversationId ?? "")|\(locale.identifier)") {
-            let taskKey = "\(conversationId ?? "")|\(locale.identifier)"
-            let updates = Observations { @MainActor in
-                let approvals = store.allActiveApprovalCardItems(for: conversationId)
-                return store.allUnifiedDelegatedRuns(for: conversationId, approvals: approvals)
+        for event in rows[nil] ?? [] {
+            let owningTurn = runs.first { run in
+                run.endpointRole == .cloud && (
+                    (event.causedByRequestId != nil && event.causedByRequestId == run.requestId) ||
+                    (event.workItemId != nil && event.workItemId == run.workItemId)
+                )
             }
-            for await update in updates {
-                guard !Task.isCancelled else { break }
-                let resultIDs = Set(update.compactMap { run -> String? in
-                    guard let text = run.resultText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !text.isEmpty else { return nil }
-                    return run.id
-                })
-                if hydratedConversationKey != taskKey {
-                    // Cold load / conversation switch: mark existing completed runs as already seen so they never replay entrance fade.
-                    hydratedConversationKey = taskKey
-                    seenResultRunIDs = resultIDs
-                    animateResultRunIDs = []
-                } else {
-                    let newlyArrived = resultIDs.subtracting(seenResultRunIDs)
-                    if !newlyArrived.isEmpty {
-                        animateResultRunIDs.formUnion(newlyArrived)
-                        seenResultRunIDs.formUnion(newlyArrived)
-                    }
-                }
-                if runs != update { runs = update }
-            }
+            result.append(.event(event, history.timelineDate(for: event) ?? owningTurn?.timelineDate))
+        }
+        return result.sorted {
+            let lhs = $0.date ?? .distantPast, rhs = $1.date ?? .distantPast
+            if lhs != rhs { return lhs < rhs }
+            if $0.sequence != $1.sequence { return $0.sequence < $1.sequence }
+            return $0.id < $1.id
         }
     }
 
@@ -606,6 +536,124 @@ struct UnifiedDelegatedTimelineStreamView: View {
         finished.canStop = false
         finished.isReceiptUnconfirmed = false
         return finished
+    }
+}
+
+struct UnifiedDelegatedTimelineScope: Equatable {
+    let conversationId: String?
+    let readScope: MacGatewayDialogueReadScope?
+    let locale: String
+}
+
+@MainActor @Observable
+final class UnifiedDelegatedTimeline {
+    let history = ScopedCloudDialogueHistory()
+    private var scope: UnifiedDelegatedTimelineScope?
+    private var rows: [UnifiedDelegatedTimelineRow] = []
+
+    func rows(in expected: UnifiedDelegatedTimelineScope) -> [UnifiedDelegatedTimelineRow] {
+        scope == expected ? rows : []
+    }
+
+    func observe(_ expected: UnifiedDelegatedTimelineScope, store: MacGatewayStore) async {
+        guard let id = expected.conversationId else { return }
+        var seenResults: Set<String>?
+        var animated: Set<String> = []
+        let updates = Observations { @MainActor in
+            let runs = store.allUnifiedDelegatedRuns(for: id)
+            let results = Set(runs.compactMap { run in
+                run.resultText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? run.id : nil
+            })
+            if let seenResults { animated.formUnion(results.subtracting(seenResults)) }
+            seenResults = (seenResults ?? []).union(results)
+            return UnifiedDelegatedTimelineRow.make(runs: runs, store: store, history: self.history,
+                scope: expected.readScope, conversationId: id, animated: animated)
+        }
+        for await update in updates {
+            guard !Task.isCancelled else { return }
+            if scope != expected { scope = expected }
+            if rows != update { rows = update }
+        }
+    }
+}
+
+/// One delegated turn or standalone scoped event, rendered at its chronological position.
+struct UnifiedDelegatedTimelineRowView: View {
+    let row: UnifiedDelegatedTimelineRow
+    let conversationId: String?
+    let scopedHistory: ScopedCloudDialogueHistory
+    let onQuote: (ScopedCloudReplyDraft) -> Void
+    let onFollowup: (String, MacGatewayEndpointRole) -> Void
+    let onOpenApproval: (MacGatewayApprovalCardItem) -> Void
+    @State private var actionError: String?
+    private let store = MacGatewayStore.shared
+
+    private func scopedRow(_ event: MacGatewayCloudDialogueEvent, store: MacGatewayStore) -> some View {
+        ScopedCloudDialogueRow(event: event, store: store, history: scopedHistory, onReply: {
+            guard let draft = scopedHistory.replyDraft(for: event, in: MacGatewayDialogueReadScope(store: store, conversationId: conversationId)) else {
+                actionError = macGatewayL("原消息不可用")
+                return
+            }
+            onQuote(draft)
+        })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            switch row {
+            case let .turn(run, attached, animate):
+                let targetSlot = store.slot(for: run.endpointRole)
+                UnifiedDelegatedTimelineTurnView(
+                    run: run,
+                    shouldAnimateResultEntrance: animate,
+                    onRecheckPending: {
+                        performAction { try await targetSlot.recheckPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId).get() }
+                    },
+                    onCancelPending: {
+                        performAction {
+                            guard await targetSlot.cancelPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId) else {
+                                throw MacGatewayError.server(macGatewayL("未能确认取消，请重新核对 \(run.endpointRole.displayName) 状态"))
+                            }
+                        }
+                    },
+                    onRecheckUnknown: {
+                        if let id = run.workItemId { performAction { _ = try await targetSlot.recheckOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
+                    },
+                    onRetryUnknown: {
+                        if let id = run.workItemId { performAction { _ = try await targetSlot.retryOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
+                    },
+                    onAbandonUnknown: {
+                        if let id = run.workItemId { _ = targetSlot.abandonOutcomeUnknownCloudWorkItem(workItemId: id) }
+                    },
+                    onFollowup: {
+                        if let id = run.workItemId { onFollowup(id, run.endpointRole) }
+                    },
+                    onStop: {
+                        if let id = run.workItemId { performAction { _ = try await targetSlot.stopCloudWorkItem(workItemId: id).get() } }
+                    },
+                    onOpenApproval: {
+                        if let approval = run.pendingApproval { onOpenApproval(approval) }
+                    }
+                )
+                // The delegated turn already presents this request's own prompt.
+                ForEach(attached, id: \.timelineOrigin) { event in
+                    scopedRow(event, store: targetSlot)
+                        .padding(.vertical, 6)
+                }
+            case let .event(event, _):
+                scopedRow(event, store: store.slot(for: .cloud))
+                    .padding(.vertical, 6)
+            }
+            if let actionError {
+                Text(verbatim: actionError)
+                    .font(.caption)
+                    .foregroundStyle(MacDelegationSemanticInk.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 8)
+            }
+        }
+        .accessibilityIdentifier("chat.unifiedTimeline.macDelegations")
     }
 
     private func performAction(_ action: @escaping @MainActor () async throws -> Void) {
