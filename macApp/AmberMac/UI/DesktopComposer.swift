@@ -376,7 +376,7 @@ struct DesktopComposer: View {
                     DesktopTurnToolProgress(
                         tools: msg.tools,
                         isStreaming: msg.state == .streaming,
-                        hasReplyText: !msg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        hasReplyText: !msg.plainDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     )
                 }
                 HStack(spacing: 8) {
@@ -385,18 +385,16 @@ struct DesktopComposer: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(DesktopTheme.ink)
                         .lineLimit(1)
-                    if let toolProgress {
-                        Text("· \(toolProgress.headline)")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(DesktopTheme.inkSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    } else {
-                        Text(isStopping ? "· 正在停止…" : "· 正在处理…")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                            .lineLimit(1)
-                    }
+                    DesktopPacedInlineStatusText(
+                        active: !isStopping,
+                        rawStatus: toolProgress.map { "· \($0.headline)" },
+                        fallbackStatus: "· 正在处理…",
+                        inactiveText: "· 正在停止…"
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(toolProgress != nil ? DesktopTheme.inkSecondary : DesktopTheme.inkTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     Spacer(minLength: 6)
                     if !isStopping {
                         Button {

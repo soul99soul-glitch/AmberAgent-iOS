@@ -62,12 +62,13 @@ struct DesktopMessageActionItems: View {
                     }
                 }
             }
-            if message.role == .user || message.role == .assistant, !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let readableText = message.plainDisplayText
+            if message.role == .user || message.role == .assistant, !readableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 if speech.isSpeaking && speech.currentMessageID == message.id {
                     Button("停止朗读", systemImage: "speaker.slash") { speech.stop() }
                 } else {
                     Button("朗读消息", systemImage: "speaker.wave.2") {
-                        if !speech.speak(text: message.text, messageID: message.id) {
+                        if !speech.speak(text: readableText, messageID: message.id) {
                             onSpeechError(speech.error ?? "无法开始朗读，请检查系统声音。")
                         }
                     }
@@ -76,7 +77,7 @@ struct DesktopMessageActionItems: View {
             if speech.isSpeaking && speech.currentMessageID != message.id {
                 Button("停止朗读", systemImage: "speaker.slash") { speech.stop() }
             }
-            if !message.text.isEmpty {
+            if !readableText.isEmpty {
                 Button(isPinned ? "从产物架移除" : "固定到产物架", systemImage: isPinned ? "pin.slash" : "pin", action: onTogglePin)
                 Button("导出此消息…", systemImage: "square.and.arrow.down", action: onExport)
                 Button("分享…", systemImage: "square.and.arrow.up", action: onShare)

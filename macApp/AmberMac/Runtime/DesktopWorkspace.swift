@@ -1134,6 +1134,7 @@ final class DesktopWorkspace {
         let stableSystem = [settings.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines), stableContext,
                             workspaceContext(conversationID) ?? "",
                             DesktopIntelligentUIRequestPolicy.systemPrompt(enabled: settings.intelligentUIEnabled),
+                            ASSISTANT_BUBBLE_SPLIT_PROMPT,
                             DesktopDeepSeekBoost.systemSuffix(enabled: boost.isEnabled(conversationID), configuration: configuration)]
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
         // The budget has to measure the whole request, but trimming may only touch turns: fit the history first

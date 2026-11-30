@@ -14,7 +14,8 @@ extension DesktopConversationExport {
         let messages = conversation.messages.map { message in
             var sections = ["## " + roleTitle(message.role)]
             if !message.reasoning.isEmpty { sections.append("### 思考过程\n\n" + message.reasoning) }
-            if !message.text.isEmpty { sections.append(message.text) }
+            let exportedText = message.plainDisplayText
+            if !exportedText.isEmpty { sections.append(exportedText) }
             for (index, image) in message.images.enumerated() {
                 let name = imageName(image, index: index).replacingOccurrences(of: "\\", with: "\\\\")
                     .replacingOccurrences(of: "]", with: "\\]").replacingOccurrences(of: "[", with: "\\[")
@@ -105,7 +106,7 @@ extension DesktopConversationExport {
             if !message.reasoning.isEmpty {
                 result.append(NSAttributedString(string: "思考过程\n" + message.reasoning + "\n\n", attributes: attributes(size: 10, color: 0.4)))
             }
-            appendBlocks(DesktopMarkdownParser.parse(message.text), to: result)
+            appendBlocks(DesktopMarkdownParser.parse(message.plainDisplayText), to: result)
             appendImages(message.images, to: result)
             if !message.tools.isEmpty {
                 result.append(NSAttributedString(string: message.tools.map { DesktopToolActivity($0).summary }.joined(separator: "\n") + "\n",

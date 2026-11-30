@@ -11,7 +11,7 @@ struct DesktopConversationFind: Equatable {
     static func matches(_ query: String, in messages: [DesktopMessage]) -> [UUID] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return [] }
-        return messages.filter { $0.text.range(of: query, options: .caseInsensitive) != nil }.map(\.id)
+        return messages.filter { $0.plainDisplayText.range(of: query, options: .caseInsensitive) != nil }.map(\.id)
     }
 
     /// Recomputes matches, keeping the current message selected when it still matches.

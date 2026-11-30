@@ -517,6 +517,10 @@ private struct DesktopMessageRow: View, Equatable {
         message.orderedDisplayBlocks(streaming: message.state == .streaming)
     }
 
+    private var hasVisibleAssistantText: Bool {
+        !message.plainDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 12) {
             if message.role != .user {
@@ -594,13 +598,14 @@ private struct DesktopMessageRow: View, Equatable {
                         }
                     }
                     Spacer().overlay(alignment: .leading) {
-                        if !message.text.isEmpty, !isTaskStopping {
-                            Text(personaPhrase ?? "")
-                                .lineLimit(1)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(DesktopTheme.inkSecondary)
-                                .contentTransition(.opacity)
-                                .animation(.easeInOut(duration: 0.18), value: personaPhrase)
+                        if hasVisibleAssistantText, !isTaskStopping {
+                            DesktopPacedInlineStatusText(
+                                active: message.state == .streaming && !isTaskStopping,
+                                rawStatus: personaPhrase
+                            )
+                            .lineLimit(1)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(DesktopTheme.inkSecondary)
                         }
                     }
                     actionButtons.opacity(hovering || menuOpen ? 1 : 0).allowsHitTesting(hovering || menuOpen)
@@ -666,7 +671,7 @@ private struct DesktopMessageRow: View, Equatable {
                    let progress = DesktopTurnToolProgress(
                        tools: message.tools,
                        isStreaming: message.state == .streaming,
-                       hasReplyText: !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                       hasReplyText: hasVisibleAssistantText
                    ) {
                     DesktopTurnToolProgressBar(
                         progress: progress,
@@ -680,16 +685,18 @@ private struct DesktopMessageRow: View, Equatable {
                     assistantBlockView(block, blockIndex: blockIndex)
                 }
             }
-            if message.text.isEmpty, message.state == .streaming, message.role != .user,
+            if !hasVisibleAssistantText, message.state == .streaming, message.role != .user,
                message.images.isEmpty, message.videos.isEmpty, message.audios.isEmpty,
                message.tools.isEmpty || settings.hidesToolCalls {
-                Text(message.tools.isEmpty ? personaPhrase ?? "正在等待回复…" : "正在使用工具…")
-                    .lineLimit(1)
-                    .contentTransition(.opacity)
-                    .animation(.easeInOut(duration: 0.18), value: personaPhrase)
-                    .font(.system(size: 14))
-                    .foregroundStyle(DesktopTheme.inkTertiary)
-                    .modifier(DesktopSoftShimmer(active: true))
+                DesktopPacedInlineStatusText(
+                    active: message.state == .streaming && !isTaskStopping,
+                    rawStatus: message.tools.isEmpty ? personaPhrase : "正在使用工具…",
+                    fallbackStatus: message.tools.isEmpty ? "正在等待回复…" : "正在使用工具…"
+                )
+                .lineLimit(1)
+                .font(.system(size: 14))
+                .foregroundStyle(DesktopTheme.inkTertiary)
+                .modifier(DesktopSoftShimmer(active: true))
             }
             if !message.reactions.isEmpty {
                 DesktopReactionPillRow(
@@ -799,17 +806,50 @@ private struct DesktopMessageRow: View, Equatable {
             let textPartIndex = orderedBlocks.prefix(blockIndex).reduce(into: 0) { count, item in
                 if case .text = item { count += 1 }
             }
-            DesktopMarkdown(
-                text: segment,
-                fontFamily: settings.messageFontFamily,
-                fontSize: settings.messageFontSize,
-                streaming: message.state == .streaming,
-                maxWidth: max(280, layoutWidth),
-                messageID: message.id.uuidString,
-                textPartIndex: textPartIndex,
-                isMessageComplete: message.state == .complete
-            )
-            .environment(\.desktopCodePinning, codePinning)
+            let bubbles = message.role == .assistant
+                ? splitExplicitAssistantBubbles(
+                    text: segment,
+                    stripIncompleteStreamingTail: message.state == .streaming
+                )
+                : [segment]
+            if bubbles.count > 1 {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(bubbles.enumerated()), id: \.offset) { bubbleIndex, bubbleText in
+                        let isTailBubble = message.state == .streaming && bubbleIndex == bubbles.count - 1
+                        DesktopMarkdown(
+                            text: bubbleText,
+                            fontFamily: settings.messageFontFamily,
+                            fontSize: settings.messageFontSize,
+                            streaming: isTailBubble,
+                            maxWidth: max(248, layoutWidth - 32),
+                            messageID: message.id.uuidString,
+                            textPartIndex: textPartIndex,
+                            isMessageComplete: message.state == .complete
+                        )
+                        .environment(\.desktopCodePinning, codePinning)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .frame(maxWidth: max(280, layoutWidth), alignment: .leading)
+                        .background(DesktopTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(DesktopTheme.hairline, lineWidth: 0.75)
+                        )
+                    }
+                }
+            } else if let single = bubbles.first {
+                DesktopMarkdown(
+                    text: single,
+                    fontFamily: settings.messageFontFamily,
+                    fontSize: settings.messageFontSize,
+                    streaming: message.state == .streaming,
+                    maxWidth: max(280, layoutWidth),
+                    messageID: message.id.uuidString,
+                    textPartIndex: textPartIndex,
+                    isMessageComplete: message.state == .complete
+                )
+                .environment(\.desktopCodePinning, codePinning)
+            }
         case .images(let images):
             if images.count == 1, let first = images.first {
                 DesktopMessageImageView(
@@ -836,11 +876,12 @@ private struct DesktopMessageRow: View, Equatable {
 
     private var actionButtons: some View {
         HStack(spacing: 2) {
-            if !message.text.isEmpty || !message.images.isEmpty {
+            let copyText = message.plainDisplayText
+            if !copyText.isEmpty || !message.images.isEmpty {
                 Button {
-                    if !message.text.isEmpty {
+                    if !copyText.isEmpty {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(message.text, forType: .string)
+                        NSPasteboard.general.setString(copyText, forType: .string)
                         copied = true
                     } else if let firstImage = message.images.first {
                         copied = DesktopRemoteImageCache.shared.copyImageToPasteboard(from: firstImage.url)
@@ -851,8 +892,8 @@ private struct DesktopMessageRow: View, Equatable {
                         .foregroundStyle(copied ? DesktopTheme.accent : DesktopTheme.inkTertiary)
                 }
                 .buttonStyle(DesktopQuietButtonStyle())
-                .help(copied ? "已复制" : (message.text.isEmpty ? "复制图片" : "复制消息"))
-                .accessibilityLabel(message.text.isEmpty ? "复制图片" : "复制消息")
+                .help(copied ? "已复制" : (copyText.isEmpty ? "复制图片" : "复制消息"))
+                .accessibilityLabel(copyText.isEmpty ? "复制图片" : "复制消息")
             }
             Menu {
                 messageActions
@@ -872,7 +913,7 @@ private struct DesktopMessageRow: View, Equatable {
     }
 
     private var pinnedMessage: DesktopPinnedSnippet? {
-        shelf.pinnedSnippet(messageID: message.id, kind: .message, text: message.text, in: conversationID)
+        shelf.pinnedSnippet(messageID: message.id, kind: .message, text: message.plainDisplayText, in: conversationID)
     }
 
     private var codePinning: DesktopCodePinning {
@@ -892,12 +933,12 @@ private struct DesktopMessageRow: View, Equatable {
             isPinned: pinnedMessage != nil,
             onTogglePin: {
                 if let pin = pinnedMessage { shelf.unpin(pin.id, in: conversationID) }
-                else { shelf.pin(messageID: message.id, kind: .message, text: message.text, in: conversationID) }
+                else { shelf.pin(messageID: message.id, kind: .message, text: message.plainDisplayText, in: conversationID) }
             },
             onReply: onReply,
             onToggleReaction: onToggleReaction,
             onExport: onExport,
-            onShare: { shareAnchor.share(message.text) },
+            onShare: { shareAnchor.share(message.plainDisplayText) },
             onEdit: onEdit, onRegenerate: onRegenerate, onDelete: onDelete,
             onSpeechError: { speechError = $0 })
     }

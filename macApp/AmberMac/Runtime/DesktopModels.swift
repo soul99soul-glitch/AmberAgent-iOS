@@ -355,7 +355,8 @@ struct DesktopReplyTo: Codable, Equatable, Sendable {
     }
 
     static func sanitizedPreview(from raw: String, maxCharacters: Int = 80) -> String {
-        let collapsed = raw
+        let stripped = stripAssistantBubbleSplitMarkers(text: raw)
+        let collapsed = stripped
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !collapsed.isEmpty else { return "" }

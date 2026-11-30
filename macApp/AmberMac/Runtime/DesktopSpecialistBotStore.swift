@@ -463,7 +463,8 @@ final class DesktopSpecialistBotStore {
     }
 
     nonisolated static func sanitizePreview(_ raw: String) -> String {
-        let collapsed = raw
+        let stripped = stripAssistantBubbleSplitMarkers(text: raw)
+        let collapsed = stripped
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard collapsed.count > maxPreviewLength else { return collapsed }

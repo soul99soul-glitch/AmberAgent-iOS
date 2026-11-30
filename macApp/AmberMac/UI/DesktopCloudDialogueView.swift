@@ -66,6 +66,7 @@ struct DesktopCloudDialogueView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 12) {
                             ForEach(session.projection.messages, id: \.origin) { event in
+                                let assistantBubbles = event.isUser ? [] : splitExplicitAssistantBubbles(text: event.text)
                                 VStack(alignment: .leading, spacing: 6) {
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 6) {
@@ -99,7 +100,12 @@ struct DesktopCloudDialogueView: View {
                                                     .foregroundStyle(.secondary)
                                             }.buttonStyle(.plain)
                                         }
-                                        Text(event.text).textSelection(.enabled)
+                                        if !event.isUser, assistantBubbles.count > 1 {
+                                            Text(assistantBubbles[0]).textSelection(.enabled)
+                                        } else {
+                                            Text(event.isUser ? event.text : stripAssistantBubbleSplitMarkers(text: event.text))
+                                                .textSelection(.enabled)
+                                        }
                                     }
                                     .padding(10)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -113,6 +119,24 @@ struct DesktopCloudDialogueView: View {
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                                             .strokeBorder(DesktopTheme.hairline, lineWidth: 0.75)
                                     )
+                                    if !event.isUser, assistantBubbles.count > 1 {
+                                        ForEach(Array(assistantBubbles.dropFirst().enumerated()), id: \.offset) { _, segment in
+                                            Text(segment)
+                                                .textSelection(.enabled)
+                                                .padding(10)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .background(
+                                                    highlighted == event.origin
+                                                        ? Color.accentColor.opacity(0.14)
+                                                        : DesktopTheme.card.opacity(0.65),
+                                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                )
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                        .strokeBorder(DesktopTheme.hairline, lineWidth: 0.75)
+                                                )
+                                        }
+                                    }
                                     if let origin = event.origin, session.projection.features.reaction {
                                         let folded = session.projection.reactions.reactions(for: origin)
                                         if !folded.isEmpty {

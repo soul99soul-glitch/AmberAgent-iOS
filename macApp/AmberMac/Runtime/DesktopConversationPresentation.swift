@@ -92,7 +92,8 @@ enum DesktopConversationPresentation {
     }
 
     static func plainText(_ text: String) -> String {
-        let lines = text.components(separatedBy: .newlines)
+        let cleaned = stripAssistantBubbleSplitMarkers(text: text)
+        let lines = cleaned.components(separatedBy: .newlines)
         var parts: [String] = []
         var fence: (Character, Int)?
         var inTable = false

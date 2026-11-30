@@ -178,7 +178,8 @@ extension DesktopScheduleRunRecord {
         guard record.shouldNotify else { return false }
         var info = ["scheduleRunID": record.id.uuidString.lowercased(), "outcome": record.status.rawValue]
         if let id = record.conversationID { info["conversationID"] = id.uuidString.lowercased() }
-        let body = record.status == .completed ? (record.summary ?? "打开 Amber 查看结果。") : (record.error.map { String($0.prefix(120)) } ?? "打开 Amber 查看原因。")
+        let summary = record.summary.map { stripAssistantBubbleSplitMarkers(text: $0) }
+        let body = record.status == .completed ? (summary ?? "打开 Amber 查看结果。") : (record.error.map { String($0.prefix(120)) } ?? "打开 Amber 查看原因。")
         return await deliver(identifier: "amber.schedule." + record.id.uuidString.lowercased(),
             title: "⏱ \(taskName) " + (record.status == .completed ? "已完成" : "未完成"), body: body, userInfo: info, category: nil)
     }

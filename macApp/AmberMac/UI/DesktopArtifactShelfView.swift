@@ -49,15 +49,16 @@ struct DesktopArtifactShelfView: View {
                 Text(pin.createdAt, format: .dateTime.month().day().hour().minute())
                     .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
             }
-            Text(pin.text)
+            let displayText = pin.kind == .message ? stripAssistantBubbleSplitMarkers(text: pin.text) : pin.text
+            Text(displayText)
                 .font(pin.kind == .code ? .system(size: 12, design: .monospaced) : .callout)
                 .lineLimit(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .help(pin.text)
+                .help(displayText)
             HStack(spacing: 12) {
                 Button(copiedID == pin.id ? "已复制" : "复制", systemImage: copiedID == pin.id ? "checkmark" : "doc.on.doc") {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(pin.text, forType: .string)
+                    NSPasteboard.general.setString(displayText, forType: .string)
                     copiedID = pin.id
                 }
                 Button("定位原消息", systemImage: "scope") { onLocate(pin.messageID) }

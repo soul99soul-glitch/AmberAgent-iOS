@@ -149,6 +149,69 @@ struct DesktopToolCallCard: View {
 
 }
 
+/// Reusable single-line status label paced by `DesktopInlineStatusPacer` (3.0s leading+trailing throttle,
+/// immediate clear on terminal/stop).
+struct DesktopPacedInlineStatusText: View {
+    let active: Bool
+    let rawStatus: String?
+    var fallbackStatus: String? = nil
+    var inactiveText: String? = nil
+    var minIntervalMs: Int64 = DESKTOP_INLINE_STATUS_MIN_UPDATE_INTERVAL_MS
+    @State private var pacer: DesktopInlineStatusPacer
+
+    init(
+        active: Bool,
+        rawStatus: String?,
+        fallbackStatus: String? = nil,
+        inactiveText: String? = nil,
+        minIntervalMs: Int64 = DESKTOP_INLINE_STATUS_MIN_UPDATE_INTERVAL_MS
+    ) {
+        self.active = active
+        self.rawStatus = rawStatus
+        self.fallbackStatus = fallbackStatus
+        self.inactiveText = inactiveText
+        self.minIntervalMs = minIntervalMs
+        _pacer = State(initialValue: DesktopInlineStatusPacer(minIntervalMs: minIntervalMs))
+    }
+
+    private var displayedText: String {
+        if active {
+            if let paced = pacer.displayedText {
+                return paced
+            }
+            if let raw = rawStatus?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                return raw
+            }
+            if let fallback = fallbackStatus?.trimmingCharacters(in: .whitespacesAndNewlines), !fallback.isEmpty {
+                return fallback
+            }
+            return ""
+        }
+        return inactiveText ?? ""
+    }
+
+    var body: some View {
+        Text(displayedText)
+            .contentTransition(.opacity)
+            .animation(.easeInOut(duration: 0.18), value: displayedText)
+            .onAppear {
+                pacer.update(active: active, rawStatus: rawStatus, fallbackStatus: fallbackStatus)
+            }
+            .onChange(of: active) { _, newValue in
+                pacer.update(active: newValue, rawStatus: rawStatus, fallbackStatus: fallbackStatus)
+            }
+            .onChange(of: rawStatus) { _, newValue in
+                pacer.update(active: active, rawStatus: newValue, fallbackStatus: fallbackStatus)
+            }
+            .onChange(of: fallbackStatus) { _, newValue in
+                pacer.update(active: active, rawStatus: rawStatus, fallbackStatus: newValue)
+            }
+            .onDisappear {
+                pacer.reset()
+            }
+    }
+}
+
 /// Single-line in-place tool progress bar for an entire assistant turn.
 /// Replaces per-tool cards in the transcript so multi-step ReAct progress updates in a single line.
 struct DesktopTurnToolProgressBar: View {
@@ -177,7 +240,11 @@ struct DesktopTurnToolProgressBar: View {
             } label: {
                 HStack(spacing: 7) {
                     statusIcon
-                    Text(progress.headline)
+                    DesktopPacedInlineStatusText(
+                        active: progress.isStreaming && progress.status == .running,
+                        rawStatus: progress.headline,
+                        inactiveText: progress.headline
+                    )
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(hovering || expanded ? DesktopTheme.ink : DesktopTheme.inkSecondary)
                         .lineLimit(1)
