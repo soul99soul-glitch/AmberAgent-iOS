@@ -30,16 +30,10 @@ enum DesktopCurrentTime {
 
     /// Transiently prepends `<current_time>...</current_time>\n\n` to the last `.user` message in a request array.
     /// Does not modify stored messages or system prompts.
-    static func inject(
-        into messages: [DesktopMessage],
-        enabled: Bool,
-        now: Date = Date(),
-        timeZone: TimeZone = .current
-    ) -> [DesktopMessage] {
-        guard enabled, let lastUserIndex = messages.lastIndex(where: { $0.role == .user }) else {
+    static func inject(prefix: String, into messages: [DesktopMessage]) -> [DesktopMessage] {
+        guard !prefix.isEmpty, let lastUserIndex = messages.lastIndex(where: { $0.role == .user }) else {
             return messages
         }
-        let prefix = tag(now: now, timeZone: timeZone) + "\n\n"
         var updated = messages
         var target = updated[lastUserIndex]
         target.text = prefix + target.text

@@ -99,6 +99,7 @@ struct DesktopProactiveCard: Codable, Equatable, Identifiable, Sendable {
 
 struct DesktopAgentNotesState: Equatable, Sendable {
     var notes: [DesktopAgentNoteItem] = []
+    var retiredArchivedNoteIds: Set<String> = []
     var pinnedCloudSignalIds: Set<String> = []
     var readCloudSignalIds: Set<String> = []
     var archivedCloudSignalIds: Set<String> = []
@@ -107,6 +108,7 @@ struct DesktopAgentNotesState: Equatable, Sendable {
 private struct PersistedAgentNotesEnvelope: Codable, Sendable {
     var version: Int = 1
     var notes: [DesktopAgentNoteItem] = []
+    var retiredArchivedNoteIds: [String]? = nil
     var pinnedCloudSignalIds: [String] = []
     var readCloudSignalIds: [String] = []
     var archivedCloudSignalIds: [String] = []
@@ -137,11 +139,10 @@ final class DesktopAgentNotesStore {
     nonisolated static let maxBodyLength = 4_000
     nonisolated static let maxAuthorLength = 48
     nonisolated static let maxStoredNotes = 240
-    nonisolated static let maxTrackedCloudIds = 500
-
     private(set) var state: DesktopAgentNotesState
 
     @ObservationIgnored private let storageFile: URL?
+    @ObservationIgnored private let loadFailed: Bool
     @ObservationIgnored private let clockMs: () -> Int64
     @ObservationIgnored private let idGenerator: () -> String
 
@@ -153,7 +154,13 @@ final class DesktopAgentNotesStore {
         self.storageFile = storageFile
         self.clockMs = clockMs
         self.idGenerator = idGenerator
-        self.state = Self.loadFromDisk(storageFile)
+        do {
+            self.state = try Self.loadFromDisk(storageFile)
+            self.loadFailed = false
+        } catch {
+            self.state = DesktopAgentNotesState()
+            self.loadFailed = true
+        }
     }
 
     func listActive() -> [DesktopAgentNoteItem] {
@@ -206,6 +213,7 @@ final class DesktopAgentNotesStore {
             return existing
         }
 
+        let wasArchived = explicitId.map(state.retiredArchivedNoteIds.contains) ?? false
         let item = DesktopAgentNoteItem(
             id: explicitId ?? idGenerator(),
             authorBotId: cleanBotId,
@@ -216,13 +224,18 @@ final class DesktopAgentNotesStore {
             body: cleanBody,
             createdAtMs: clockMs(),
             conversationId: cleanConvId,
-            pinned: pinned,
-            read: false,
-            archived: false,
+            pinned: pinned && !wasArchived,
+            read: wasArchived,
+            archived: wasArchived,
             sourceKind: sourceKind
         )
+        guard !wasArchived else { return item }
         var next = state
-        next.notes = Array(([item] + state.notes).prefix(Self.maxStoredNotes))
+        next.notes.insert(item, at: 0)
+        if next.notes.count > Self.maxStoredNotes {
+            let evicted = next.notes.removeLast()
+            if evicted.archived { next.retiredArchivedNoteIds.insert(evicted.id) }
+        }
         try commit(next)
         return item
     }
@@ -265,7 +278,7 @@ final class DesktopAgentNotesStore {
         guard let key = signalId.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmptyNote else { return false }
         guard !state.readCloudSignalIds.contains(key) else { return false }
         var next = state
-        next.readCloudSignalIds = Self.capSet(state.readCloudSignalIds.union([key]))
+        next.readCloudSignalIds.insert(key)
         try commit(next)
         return true
     }
@@ -280,7 +293,7 @@ final class DesktopAgentNotesStore {
             next.pinnedCloudSignalIds.remove(key)
             nowPinned = false
         } else {
-            next.pinnedCloudSignalIds = Self.capSet(next.pinnedCloudSignalIds.union([key]))
+            next.pinnedCloudSignalIds.insert(key)
             nowPinned = true
         }
         try commit(next)
@@ -292,8 +305,8 @@ final class DesktopAgentNotesStore {
         guard let key = signalId.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmptyNote else { return false }
         guard !state.archivedCloudSignalIds.contains(key) else { return false }
         var next = state
-        next.archivedCloudSignalIds = Self.capSet(state.archivedCloudSignalIds.union([key]))
-        next.readCloudSignalIds = Self.capSet(state.readCloudSignalIds.union([key]))
+        next.archivedCloudSignalIds.insert(key)
+        next.readCloudSignalIds.remove(key)
         next.pinnedCloudSignalIds.remove(key)
         try commit(next)
         return true
@@ -302,10 +315,14 @@ final class DesktopAgentNotesStore {
     // MARK: - Persistence
 
     private func commit(_ next: DesktopAgentNotesState) throws {
+        guard !loadFailed else {
+            throw DesktopAgentNotesError.storageFailure("原有便签数据无法读取，请先检查数据文件。")
+        }
         if let storageFile {
             let envelope = PersistedAgentNotesEnvelope(
                 version: 1,
                 notes: next.notes,
+                retiredArchivedNoteIds: next.retiredArchivedNoteIds.sorted(),
                 pinnedCloudSignalIds: next.pinnedCloudSignalIds.sorted(),
                 readCloudSignalIds: next.readCloudSignalIds.sorted(),
                 archivedCloudSignalIds: next.archivedCloudSignalIds.sorted()
@@ -319,13 +336,12 @@ final class DesktopAgentNotesStore {
         state = next
     }
 
-    private nonisolated static func loadFromDisk(_ file: URL?) -> DesktopAgentNotesState {
-        guard let file, FileManager.default.fileExists(atPath: file.path) else {
-            return DesktopAgentNotesState()
-        }
+    private nonisolated static func loadFromDisk(_ file: URL?) throws -> DesktopAgentNotesState {
+        guard let file else { return DesktopAgentNotesState() }
         do {
             let data = try Data(contentsOf: file)
             let envelope = try JSONDecoder().decode(PersistedAgentNotesEnvelope.self, from: data)
+            guard envelope.version == 1 else { throw CocoaError(.fileReadCorruptFile) }
             var seen = Set<String>()
             let notes = envelope.notes.filter { note in
                 let cleanId = note.id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -335,11 +351,13 @@ final class DesktopAgentNotesStore {
             }
             return DesktopAgentNotesState(
                 notes: Array(notes.prefix(maxStoredNotes)),
-                pinnedCloudSignalIds: capSet(envelope.pinnedCloudSignalIds.compactMap(\.nilIfBlankNote)),
-                readCloudSignalIds: capSet(envelope.readCloudSignalIds.compactMap(\.nilIfBlankNote)),
-                archivedCloudSignalIds: capSet(envelope.archivedCloudSignalIds.compactMap(\.nilIfBlankNote))
+                retiredArchivedNoteIds: Set(envelope.retiredArchivedNoteIds ?? [])
+                    .union(notes.dropFirst(maxStoredNotes).filter(\.archived).map(\.id)),
+                pinnedCloudSignalIds: Set(envelope.pinnedCloudSignalIds.compactMap(\.nilIfBlankNote)),
+                readCloudSignalIds: Set(envelope.readCloudSignalIds.compactMap(\.nilIfBlankNote)),
+                archivedCloudSignalIds: Set(envelope.archivedCloudSignalIds.compactMap(\.nilIfBlankNote))
             )
-        } catch {
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return DesktopAgentNotesState()
         }
     }
@@ -375,11 +393,10 @@ final class DesktopAgentNotesStore {
     // MARK: - Helpers
 
     nonisolated static func deriveTitleFromBody(_ body: String) -> String {
-        let trimChars = CharacterSet(charactersIn: "#-*>• ").union(.whitespaces)
         let firstLine = body
             .replacingOccurrences(of: "\r\n", with: "\n")
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map { String($0).trimmingCharacters(in: trimChars) }
+            .split(separator: "\n")
+            .lazy.map { DesktopNoteMarkdownPreview.stripSyntax(String($0)) }
             .first { !$0.isEmpty } ?? ""
         return sanitizeSingleLine(firstLine, maxLength: 32)
     }
@@ -394,14 +411,6 @@ final class DesktopAgentNotesStore {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count > maxLength else { return trimmed }
         return String(trimmed.prefix(max(1, maxLength - 1))).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
-    }
-
-    private nonisolated static func capSet<S: Sequence>(_ values: S) -> Set<String> where S.Element == String {
-        let list = Array(Set(values))
-        if list.count <= maxTrackedCloudIds {
-            return Set(list)
-        }
-        return Set(list.sorted().suffix(maxTrackedCloudIds))
     }
 }
 
@@ -444,7 +453,7 @@ struct DesktopNotesWallProjection: Equatable, Sendable {
 enum DesktopNotesWallBuilder {
     static let defaultMainPersonaName = "Amber"
 
-    static func sanitizeNoteBody(_ raw: String) -> String {
+    static func sanitizeNoteTitle(_ raw: String) -> String {
         let noUUID = raw.replacingOccurrences(
             of: #"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"#,
             with: "",
@@ -469,8 +478,8 @@ enum DesktopNotesWallBuilder {
 
         // 1. On-device persisted notes (leave_note / local scheduled tasks / heartbeat).
         for note in notesState.notes where !note.archived {
-            let cleanBody = sanitizeNoteBody(note.body)
-            let strippedTitle = DesktopNoteMarkdownPreview.stripSyntax(sanitizeNoteBody(note.title))
+            let cleanBody = note.body.trimmingCharacters(in: .newlines)
+            let strippedTitle = DesktopNoteMarkdownPreview.stripSyntax(sanitizeNoteTitle(note.title))
             let firstBodyLine = cleanBody.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
             let cleanTitle = strippedTitle.isEmpty ? DesktopNoteMarkdownPreview.stripSyntax(firstBodyLine) : strippedTitle
             if cleanTitle.isEmpty && cleanBody.isEmpty { continue }
@@ -525,8 +534,8 @@ enum DesktopNotesWallBuilder {
             if feedback == "dismiss" || feedback == "mute_topic" { continue }
             if notesState.archivedCloudSignalIds.contains(card.signalId) { continue }
 
-            let cleanBody = sanitizeNoteBody(card.text)
-            let strippedTitle = DesktopNoteMarkdownPreview.stripSyntax(sanitizeNoteBody(card.title))
+            let cleanBody = card.text.trimmingCharacters(in: .newlines)
+            let strippedTitle = DesktopNoteMarkdownPreview.stripSyntax(sanitizeNoteTitle(card.title))
             let cleanTitle = strippedTitle.isEmpty ? "主动发现" : strippedTitle
             if cleanTitle.isEmpty && cleanBody.isEmpty { continue }
 

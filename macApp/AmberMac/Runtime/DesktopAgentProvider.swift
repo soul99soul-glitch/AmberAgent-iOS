@@ -182,7 +182,7 @@ import CryptoKit
             do {
                 try Task.checkCancellation()
                 let id = try await tasks.begin(conversationID: context.conversationID,
-                    title: messages.last(where: { $0.role == .user })?.text ?? "工具任务", cancel: { generation.cancel() })
+                    title: context.taskTitle ?? "工具任务", cancel: { generation.cancel() })
                 runID = id
                 let executor = DesktopAgentExecutor(runID: id, owner: context.conversationID, tasks: tasks,
                     files: files, knowledge: knowledge, mcp: mcp, declarations: declarations, exposure: exposure,

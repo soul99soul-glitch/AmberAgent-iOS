@@ -222,6 +222,7 @@ extension DesktopWorkspace {
                         approvalPolicy: policy,
                         toolRounds: settings.agentToolRoundLimit,
                         runMinutes: settings.agentRunMinutes,
+                        taskTitle: history.last(where: { $0.role == .user })?.text,
                         persistTurns: { [weak self] turns in
                             await self?.persistDialogueTurns(turns, owner: conversationID, prefixIDs: prefixIDs) ?? false
                         },

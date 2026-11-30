@@ -116,6 +116,7 @@ struct DesktopRunContext: Sendable {
     let runMinutes: Int?
     let isSpecialistBot: Bool
     let relayHop: Int
+    let taskTitle: String?
     let persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)?
     let drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])?
     /// Stored transcript plus the ids the active summary covers, for the read-only history tools.
@@ -127,7 +128,7 @@ struct DesktopRunContext: Sendable {
 
     init(conversationID: UUID, toolsEnabled: Bool, subagentsEnabled: Bool = false, approvalPolicy: DesktopApprovalPolicy? = nil,
         toolRounds: Int? = nil, runMinutes: Int? = nil,
-        isSpecialistBot: Bool = false, relayHop: Int = 0,
+        isSpecialistBot: Bool = false, relayHop: Int = 0, taskTitle: String? = nil,
         persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)? = nil,
         drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])? = nil,
         historySnapshot: (@MainActor @Sendable () -> (messages: [DesktopMessage], coveredIDs: Set<UUID>))? = nil,
@@ -139,6 +140,7 @@ struct DesktopRunContext: Sendable {
         self.subagentsEnabled = subagentsEnabled; self.approvalPolicy = approvalPolicy
         self.toolRounds = toolRounds; self.runMinutes = runMinutes
         self.isSpecialistBot = isSpecialistBot; self.relayHop = relayHop
+        self.taskTitle = taskTitle
         self.persistTurns = persistTurns
         self.drainSteer = drainSteer; self.historySnapshot = historySnapshot
         self.executeBotTool = executeBotTool; self.applyLocalReaction = applyLocalReaction

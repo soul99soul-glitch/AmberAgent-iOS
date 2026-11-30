@@ -140,6 +140,7 @@ final class DesktopPersonalTodoStore {
     private(set) var state: DesktopPersonalTodoState
 
     @ObservationIgnored private let storageFile: URL?
+    @ObservationIgnored private let loadFailed: Bool
     @ObservationIgnored private let clockMs: () -> Int64
     @ObservationIgnored private let idGenerator: () -> String
 
@@ -151,7 +152,13 @@ final class DesktopPersonalTodoStore {
         self.storageFile = storageFile
         self.clockMs = clockMs
         self.idGenerator = idGenerator
-        self.state = Self.loadFromDisk(storageFile)
+        do {
+            self.state = try Self.loadFromDisk(storageFile)
+            self.loadFailed = false
+        } catch {
+            self.state = DesktopPersonalTodoState()
+            self.loadFailed = true
+        }
     }
 
     func list() -> [DesktopPersonalTodoItem] {
@@ -277,6 +284,7 @@ final class DesktopPersonalTodoStore {
         sourceLabel: String? = nil
     ) throws -> DesktopPersonalTodoItem? {
         guard let index = state.items.firstIndex(where: { $0.id == id }),
+              state.items[index].kind == .suggested, !state.items[index].completed,
               let cleanConvId = conversationId.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmptyTodo else {
             return nil
         }
@@ -378,6 +386,9 @@ final class DesktopPersonalTodoStore {
     // MARK: - Persistence
 
     private func commit(_ next: DesktopPersonalTodoState) throws {
+        guard !loadFailed else {
+            throw DesktopPersonalTodoError.storageFailure("原有待办数据无法读取，请先检查数据文件。")
+        }
         if let storageFile {
             let envelope = PersistedPersonalTodoEnvelope(
                 version: 1,
@@ -395,13 +406,12 @@ final class DesktopPersonalTodoStore {
         state = next
     }
 
-    private nonisolated static func loadFromDisk(_ file: URL?) -> DesktopPersonalTodoState {
-        guard let file, FileManager.default.fileExists(atPath: file.path) else {
-            return DesktopPersonalTodoState()
-        }
+    private nonisolated static func loadFromDisk(_ file: URL?) throws -> DesktopPersonalTodoState {
+        guard let file else { return DesktopPersonalTodoState() }
         do {
             let data = try Data(contentsOf: file)
             let envelope = try JSONDecoder().decode(PersistedPersonalTodoEnvelope.self, from: data)
+            guard envelope.version == 1 else { throw CocoaError(.fileReadCorruptFile) }
             var seen = Set<String>()
             let items = envelope.items.filter { item in
                 let cleanId = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -415,7 +425,7 @@ final class DesktopPersonalTodoStore {
                 completedExternalIds: capSet(envelope.completedExternalIds.compactMap(\.nilIfBlankTodo)),
                 dismissedExternalIds: capSet(envelope.dismissedExternalIds.compactMap(\.nilIfBlankTodo))
             )
-        } catch {
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return DesktopPersonalTodoState()
         }
     }
@@ -684,7 +694,10 @@ enum DesktopTaskInboxBuilder {
             let extId = DesktopPersonalTodoStore.localTaskExternalId(task.id)
             if todoState.dismissedExternalIds.contains(extId) { continue }
             if task.status == .cancelled { continue }
-            let cleanTitle = DesktopPersonalTodoStore.sanitizeSingleLine(task.title, maxLength: 96)
+            let title = task.title.replacingOccurrences(
+                of: #"^<current_time>[^<\n]+</current_time>\s*"#, with: "", options: .regularExpression
+            )
+            let cleanTitle = DesktopPersonalTodoStore.sanitizeSingleLine(title, maxLength: 96)
             if isPlaceholderTitle(cleanTitle) { continue }
 
             let isRunning = task.status == .running

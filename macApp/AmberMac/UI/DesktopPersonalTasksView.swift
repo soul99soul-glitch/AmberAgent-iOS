@@ -13,6 +13,7 @@ struct DesktopPersonalTasksView: View {
     var onOpenScheduleBoard: (() -> Void)? = nil
 
     @State private var doneExpanded = false
+    @State private var showsSaveError = false
 
     private var projection: DesktopTaskInboxProjection {
         workspace.taskInboxProjection()
@@ -69,8 +70,9 @@ struct DesktopPersonalTasksView: View {
                                         onOpenConversation: openAction(for: entry),
                                         onDelegateSuggestion: entry.todoItem.map { item in
                                             {
-                                                workspace.delegateSuggestedTodo(item)
-                                                onFocusComposer()
+                                                applyTaskChange {
+                                                    if try workspace.delegateSuggestedTodo(item) { onFocusComposer() }
+                                                }
                                             }
                                         }
                                     )
@@ -90,9 +92,11 @@ struct DesktopPersonalTasksView: View {
                                 leadingSystemImage: nil,
                                 trailingActionTitle: "清空已完成",
                                 onTrailingAction: {
-                                    _ = try? workspace.personalTodos.clearCompleted(
-                                        completedExternalIdsToDismiss: current.completedExternalIdsInView
-                                    )
+                                    applyTaskChange {
+                                        _ = try workspace.personalTodos.clearCompleted(
+                                            completedExternalIdsToDismiss: current.completedExternalIdsInView
+                                        )
+                                    }
                                 }
                             ) {
                                 ForEach(visibleDone) { entry in
@@ -134,6 +138,11 @@ struct DesktopPersonalTasksView: View {
             }
         }
         .background(DesktopTheme.paper)
+        .alert("无法保存任务更改", isPresented: $showsSaveError) {
+            Button("确定", role: .cancel) {}
+        } message: {
+            Text("请检查本机任务数据文件与磁盘空间后重试。")
+        }
     }
 
     private var header: some View {
@@ -235,26 +244,40 @@ struct DesktopPersonalTasksView: View {
     }
 
     private func toggleComplete(_ entry: DesktopTaskInboxEntry) {
-        if entry.isExternal {
-            _ = try? workspace.personalTodos.toggleExternalCompleted(entry.rawId)
-        } else {
-            _ = try? workspace.personalTodos.toggleCompleted(id: entry.rawId)
+        applyTaskChange {
+            if entry.isExternal {
+                _ = try workspace.personalTodos.toggleExternalCompleted(entry.rawId)
+            } else {
+                _ = try workspace.personalTodos.toggleCompleted(id: entry.rawId)
+            }
         }
     }
 
     private func togglePin(_ entry: DesktopTaskInboxEntry) {
-        if entry.isExternal {
-            _ = try? workspace.personalTodos.toggleExternalPinned(entry.rawId)
-        } else {
-            _ = try? workspace.personalTodos.togglePinned(id: entry.rawId)
+        applyTaskChange {
+            if entry.isExternal {
+                _ = try workspace.personalTodos.toggleExternalPinned(entry.rawId)
+            } else {
+                _ = try workspace.personalTodos.togglePinned(id: entry.rawId)
+            }
         }
     }
 
     private func deleteEntry(_ entry: DesktopTaskInboxEntry) {
-        if entry.isExternal {
-            _ = try? workspace.personalTodos.dismissExternal(entry.rawId)
-        } else {
-            _ = try? workspace.personalTodos.delete(id: entry.rawId)
+        applyTaskChange {
+            if entry.isExternal {
+                _ = try workspace.personalTodos.dismissExternal(entry.rawId)
+            } else {
+                _ = try workspace.personalTodos.delete(id: entry.rawId)
+            }
+        }
+    }
+
+    private func applyTaskChange(_ change: () throws -> Void) {
+        do {
+            try change()
+        } catch {
+            showsSaveError = true
         }
     }
 }

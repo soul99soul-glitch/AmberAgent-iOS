@@ -261,25 +261,45 @@ final class DesktopWorkspace {
     }
 
     /// Adopts a "为你发现" suggested item into active execution and prepares a follow-up draft in the main conversation.
-    func delegateSuggestedTodo(_ item: DesktopPersonalTodoItem) {
-        selectMainConversation()
-        guard let targetID = resolvedMainConversationID ?? selectedID else { return }
-        _ = try? personalTodos.adoptAndAttachConversation(
+    func delegateSuggestedTodo(_ item: DesktopPersonalTodoItem) throws -> Bool {
+        if resolvedMainConversationID == nil { createConversation() }
+        guard let targetID = resolvedMainConversationID,
+              let adopted = try personalTodos.adoptAndAttachConversation(
             id: item.id,
             conversationId: targetID.uuidString.lowercased(),
             sourceLabel: "主对话"
-        )
-        var prompt = "请帮我处理这项待办：\(item.title)"
-        let cleanNote = item.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        ) else { return false }
+        select(targetID)
+        cloudDialoguePresented = false
+        var prompt = "请帮我处理这项待办：\(adopted.title)"
+        let cleanNote = adopted.note.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanNote.isEmpty {
             prompt += "\n补充背景：\(cleanNote)"
         }
         draft = prompt
-        activeSurface = .chat
+        return true
     }
 
     /// Opens the source conversation (or main conversation) from a sticky note and seeds a natural follow-up draft.
     func continueNoteInChat(_ entry: DesktopNotesWallEntry) {
+        let cleanExcerpt = DesktopNoteMarkdownPreview.stripSyntax(entry.body)
+        let clippedExcerpt = cleanExcerpt.count > 160 ? String(cleanExcerpt.prefix(159)) + "…" : cleanExcerpt
+        let prompt: String
+        if let checkPrompt = entry.cloudCard?.checkPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !checkPrompt.isEmpty {
+            prompt = checkPrompt
+        } else if !clippedExcerpt.isEmpty && clippedExcerpt != entry.title {
+            prompt = "关于便签「\(entry.title)」，我们接着聊聊：\n\(clippedExcerpt)"
+        } else {
+            prompt = "关于便签「\(entry.title)」，我们接着聊聊。"
+        }
+
+        if entry.isCloudCard, let session = cloudSelf?.dialogueSession {
+            selectMainConversation()
+            session.select(DesktopCloudDialogueProjection.primaryConversationID)
+            session.draft = prompt
+            setPreferredMainHost(.cloud)
+            return
+        }
         if let botId = entry.authorBotId, specialistBots.find(id: botId) != nil {
             selectSpecialistBot(botId)
         } else if let convID = entry.conversationId,
@@ -288,15 +308,8 @@ final class DesktopWorkspace {
         } else {
             selectMainConversation()
         }
-        let cleanExcerpt = DesktopNoteMarkdownPreview.stripSyntax(entry.body)
-        let clippedExcerpt = cleanExcerpt.count > 160 ? String(cleanExcerpt.prefix(159)) + "…" : cleanExcerpt
-        if let checkPrompt = entry.cloudCard?.checkPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !checkPrompt.isEmpty {
-            draft = checkPrompt
-        } else if !clippedExcerpt.isEmpty && clippedExcerpt != entry.title {
-            draft = "关于便签「\(entry.title)」，我们接着聊聊：\n\(clippedExcerpt)"
-        } else {
-            draft = "关于便签「\(entry.title)」，我们接着聊聊。"
-        }
+        cloudDialoguePresented = false
+        draft = prompt
         activeSurface = .chat
     }
 
@@ -1125,7 +1138,8 @@ final class DesktopWorkspace {
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
         // The budget has to measure the whole request, but trimming may only touch turns: fit the history first
         // and pass the prefix and recall as overhead, so the system block can never be dropped.
-        let overhead = [stableSystem, memoryContext].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let timePrefix = settings.injectCurrentTimePerTurn ? DesktopCurrentTime.tag(now: now, timeZone: timeZone) + "\n\n" : ""
+        let overhead = [stableSystem, memoryContext, timePrefix].filter { !$0.isEmpty }.joined(separator: "\n\n")
         let fit = DesktopContextBudget.fitting(
             insights.prepare(messages: history, conversationID: conversationID), model: model, extraText: overhead)
         var messages = fit.messages
@@ -1159,12 +1173,7 @@ final class DesktopWorkspace {
         }
         // Transiently prepend `<current_time>...</current_time>` to the trailing user message when enabled.
         // Never mutates stored conversation messages or the turn-invariant system prefix.
-        messages = DesktopCurrentTime.inject(
-            into: messages,
-            enabled: settings.injectCurrentTimePerTurn,
-            now: now,
-            timeZone: timeZone
-        )
+        messages = DesktopCurrentTime.inject(prefix: timePrefix, into: messages)
         contextNotices[conversationID] = fit.trimmed
             ? "本轮已省略最早的 \(fit.droppedCount) 条消息以满足模型窗口；原消息仍完整保留在会话中。"
             : nil

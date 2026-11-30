@@ -12,6 +12,7 @@ struct DesktopNotesWallView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedNoteID: String?
+    @State private var noteToContinue: DesktopNotesWallEntry?
 
     private var projection: DesktopNotesWallProjection {
         workspace.notesWallProjection()
@@ -71,34 +72,32 @@ struct DesktopNotesWallView: View {
             }
         }
         .background(DesktopTheme.paper)
-        .task {
-            if let session = workspace.cloudSelf?.dialogueSession {
-                if session.conversationID.isEmpty {
-                    session.select(DesktopCloudDialogueProjection.primaryConversationID)
-                }
-                await session.refresh()
-            }
+        .task(id: workspace.cloudSelf?.dialogueSession.map(ObjectIdentifier.init)) {
+            await workspace.cloudSelf?.dialogueSession?.refreshProactiveCards()
         }
         .sheet(isPresented: Binding(
             get: { selectedNoteID != nil && projection.findById(selectedNoteID) != nil },
             set: { if !$0 { selectedNoteID = nil } }
-        )) {
+        ), onDismiss: {
+            if let noteToContinue {
+                self.noteToContinue = nil
+                workspace.continueNoteInChat(noteToContinue)
+                onFocusComposer()
+            }
+        }) {
             if let entry = projection.findById(selectedNoteID) {
                 DesktopNoteDetailSheet(
                     entry: entry,
                     fontFamily: workspace.settings.messageFontFamily,
                     fontSize: workspace.settings.messageFontSize,
                     onContinueInChat: {
+                        noteToContinue = entry
                         selectedNoteID = nil
-                        workspace.continueNoteInChat(entry)
-                        onFocusComposer()
                     },
-                    onTogglePin: {
-                        togglePin(entry)
-                    },
+                    onTogglePin: { try togglePin(entry) },
                     onArchive: {
+                        try archiveEntry(entry)
                         selectedNoteID = nil
-                        archiveEntry(entry)
                     },
                     onDismiss: {
                         selectedNoteID = nil
@@ -182,19 +181,19 @@ struct DesktopNotesWallView: View {
         selectedNoteID = entry.id
     }
 
-    private func togglePin(_ entry: DesktopNotesWallEntry) {
+    private func togglePin(_ entry: DesktopNotesWallEntry) throws {
         if entry.isCloudCard {
-            _ = try? workspace.agentNotes.toggleCloudCardPinned(signalId: entry.rawId)
+            _ = try workspace.agentNotes.toggleCloudCardPinned(signalId: entry.rawId)
         } else {
-            _ = try? workspace.agentNotes.togglePinned(id: entry.rawId)
+            _ = try workspace.agentNotes.togglePinned(id: entry.rawId)
         }
     }
 
-    private func archiveEntry(_ entry: DesktopNotesWallEntry) {
+    private func archiveEntry(_ entry: DesktopNotesWallEntry) throws {
         if entry.isCloudCard {
-            _ = try? workspace.agentNotes.archiveCloudCard(signalId: entry.rawId)
+            _ = try workspace.agentNotes.archiveCloudCard(signalId: entry.rawId)
         } else {
-            _ = try? workspace.agentNotes.archive(id: entry.rawId)
+            _ = try workspace.agentNotes.archive(id: entry.rawId)
         }
     }
 
@@ -403,13 +402,13 @@ private struct DesktopNoteDetailSheet: View {
     let fontFamily: DesktopMessageFontFamily
     let fontSize: Double
     let onContinueInChat: () -> Void
-    let onTogglePin: () -> Void
-    let onArchive: () -> Void
+    let onTogglePin: () throws -> Void
+    let onArchive: () throws -> Void
     let onDismiss: () -> Void
+    @State private var showsSaveError = false
 
     var body: some View {
         let relTime = DesktopTaskInboxBuilder.formatRelativeTime(timestampMs: entry.createdAtMs)
-        let strippedBody = DesktopNoteMarkdownPreview.stripSyntax(entry.body)
 
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 10) {
@@ -450,7 +449,7 @@ private struct DesktopNoteDetailSheet: View {
                             .foregroundStyle(DesktopTheme.ink)
                             .textSelection(.enabled)
                     }
-                    if !entry.body.isEmpty && strippedBody != entry.title {
+                    if !entry.body.isEmpty && entry.body != entry.title {
                         DesktopMarkdown(
                             text: entry.body,
                             fontFamily: fontFamily,
@@ -475,12 +474,12 @@ private struct DesktopNoteDetailSheet: View {
                 }
                 .buttonStyle(.desktopProminent)
 
-                Button(entry.pinned ? "取消置顶" : "置顶", action: onTogglePin)
+                Button(entry.pinned ? "取消置顶" : "置顶") { save(onTogglePin) }
                     .buttonStyle(.desktopActionPill)
 
                 Spacer()
 
-                Button("知道了", action: onArchive)
+                Button("知道了") { save(onArchive) }
                     .buttonStyle(.desktopActionPill)
             }
         }
@@ -488,6 +487,19 @@ private struct DesktopNoteDetailSheet: View {
         .frame(width: 600, height: 500)
         .background(DesktopTheme.paper)
         .tint(DesktopTheme.accent)
+        .alert("无法保存便签更改", isPresented: $showsSaveError) {
+            Button("确定", role: .cancel) {}
+        } message: {
+            Text("请检查本机便签数据文件与磁盘空间后重试。")
+        }
+    }
+
+    private func save(_ change: () throws -> Void) {
+        do {
+            try change()
+        } catch {
+            showsSaveError = true
+        }
     }
 }
 

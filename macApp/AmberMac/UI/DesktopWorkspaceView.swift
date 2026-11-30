@@ -743,7 +743,11 @@ struct DesktopWorkspaceView: View {
             workspace.openPersonalTasksSurface()
         }) {
             HStack(spacing: 10) {
-                DesktopCraftIcon(glyph: .terminalTask, tone: .amber, size: 22)
+                Image(systemName: "checklist")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(DesktopTheme.accentInk)
+                    .frame(width: 22, height: 22)
+                    .background(DesktopTheme.honeySoft, in: RoundedRectangle(cornerRadius: 6))
                 Text("任务").font(.system(size: 13, weight: .medium)).foregroundStyle(DesktopTheme.ink)
                 Spacer(minLength: 0)
                 if badgeCount > 0 {

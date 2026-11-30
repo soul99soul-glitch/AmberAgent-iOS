@@ -71,6 +71,15 @@ struct DesktopCloudDialogueProjection: Codable, Sendable {
     /// Older cached projections discarded server creation times. Re-read that scope once.
     var timestampVersion: Int? = 1
 
+    var proactiveCards: [DesktopProactiveCard] {
+        var seen = Set<String>()
+        return messages.reversed().compactMap { event in
+            guard let card = DesktopProactiveCard.fromDialogueEvent(event),
+                  seen.insert(card.signalId).inserted else { return nil }
+            return card
+        }
+    }
+
     mutating func apply(
         _ page: DesktopCloudDialoguePage,
         conversationID: String,
@@ -155,22 +164,12 @@ extension DesktopCloudClient {
     private(set) var historicalConversations: [String: String] = [:]
     private(set) var discovering = false
     private var discoveryCursor: Int64 = 0
+    private var primaryNotesProjection = DesktopCloudDialogueProjection()
+    private var refreshingPrimaryNotes = false
 
     /// Projected cloud proactive cards from the live or cached primary dialogue stream, for the Notes wall.
     var proactiveCards: [DesktopProactiveCard] {
-        var events = projection.messages
-        if events.isEmpty || conversationID != DesktopCloudDialogueProjection.primaryConversationID {
-            let primaryFile = file(DesktopCloudDialogueProjection.primaryConversationID)
-            if let cached = try? JSONDecoder().decode(DesktopCloudDialogueProjection.self, from: Data(contentsOf: primaryFile)) {
-                events = cached.messages
-            }
-        }
-        var seen = Set<String>()
-        return events.reversed().compactMap { event -> DesktopProactiveCard? in
-            guard let card = DesktopProactiveCard.fromDialogueEvent(event),
-                  seen.insert(card.signalId).inserted else { return nil }
-            return card
-        }
+        primaryNotesProjection.proactiveCards
     }
 
     init(client: DesktopCloudClient, connection: DesktopCloudConnection) {
@@ -178,6 +177,7 @@ extension DesktopCloudClient {
         let binding = [connection.gatewayId, connection.fingerprint, connection.deviceId].joined(separator: "\u{0}")
         cacheDirectory = URL.cachesDirectory.appendingPathComponent("Amber/cloud-dialogue")
             .appendingPathComponent(Self.digest(binding), isDirectory: true)
+        primaryNotesProjection = cachedProjection(DesktopCloudDialogueProjection.primaryConversationID)
     }
     private static func digest(_ value: String) -> String {
         SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -189,6 +189,7 @@ extension DesktopCloudClient {
         historicalConversations = [:]
         try? FileManager.default.removeItem(at: cacheDirectory)
         projection = DesktopCloudDialogueProjection()
+        primaryNotesProjection = DesktopCloudDialogueProjection()
         draft = ""
         reply = nil
         retry = nil
@@ -207,12 +208,13 @@ extension DesktopCloudClient {
         draft = ""
         reply = nil
         retry = nil
-        let cached = try? JSONDecoder().decode(DesktopCloudDialogueProjection.self, from: Data(contentsOf: file(id)))
-        if let cached, cached.timestampVersion == 1 {
-            projection = cached
-        } else {
-            projection = .init()
-        }
+        projection = cachedProjection(id)
+    }
+
+    private func cachedProjection(_ id: String) -> DesktopCloudDialogueProjection {
+        guard let cached = try? JSONDecoder().decode(DesktopCloudDialogueProjection.self, from: Data(contentsOf: file(id))),
+              cached.timestampVersion == 1 else { return .init() }
+        return cached
     }
 
     private func handle(_ failure: Error, duringRefresh: Bool = false) {
@@ -227,7 +229,8 @@ extension DesktopCloudClient {
     private func persist(_ new: DesktopCloudDialogueProjection, id: String) throws {
         try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
         try JSONEncoder().encode(new).write(to: file(id), options: .atomic)
-        projection = new
+        if conversationID == id { projection = new }
+        if id == DesktopCloudDialogueProjection.primaryConversationID { primaryNotesProjection = new }
     }
 
     /// The unscoped feed is the authenticated public index. Private messages are fetched only on opening their scope.
@@ -280,6 +283,40 @@ extension DesktopCloudClient {
                 }
             }
         } catch { if active, selectionVersion == version { handle(error, duringRefresh: true) } }
+    }
+
+    /// Update the notes feed without changing an open cloud conversation or its draft.
+    func refreshProactiveCards() async {
+        let id = DesktopCloudDialogueProjection.primaryConversationID
+        if conversationID == id {
+            await refresh()
+            return
+        }
+        guard active, !refreshingPrimaryNotes else { return }
+        refreshingPrimaryNotes = true
+        defer { refreshingPrimaryNotes = false }
+        do {
+            let version = selectionVersion
+            var next = primaryNotesProjection
+            while !Task.isCancelled {
+                let previous = next.cursor
+                let (page, features) = try await client.dialoguePage(conversationID: id, after: previous)
+                guard active, selectionVersion == version, !Task.isCancelled else { return }
+                if previous > 0, next.features != features {
+                    next = .init()
+                    continue
+                }
+                next.features = features
+                next.apply(page, conversationID: id)
+                if page.items.count < 100 || page.nextCursor <= previous { break }
+            }
+            if !Task.isCancelled,
+               next.cursor != primaryNotesProjection.cursor || next.features != primaryNotesProjection.features {
+                try persist(next, id: id)
+            }
+        } catch {
+            if active, (error as? DesktopCloudError) == .unauthorized { onRevoked?() }
+        }
     }
 
     func send() async {

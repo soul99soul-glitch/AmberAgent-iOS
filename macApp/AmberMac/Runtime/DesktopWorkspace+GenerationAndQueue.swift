@@ -499,6 +499,7 @@ extension DesktopWorkspace {
                     runMinutes: settings.agentRunMinutes,
                     isSpecialistBot: isSpecialistBotSession,
                     relayHop: relayHop,
+                    taskTitle: resolvedUserMessage?.text.isEmpty == false ? resolvedUserMessage?.text : resolvedTitle,
                     persistTurns: { [weak self] turns in
                         guard let self else { return false }
                         return await self.persistAgentTurns(turns, owner: conversationID, token: token)

@@ -5,6 +5,9 @@ import XCTest
 @MainActor
 final class DesktopTimeTasksNotesTests: XCTestCase {
     private final class StubProvider: DesktopTextProvider {
+        var requestMessages: [DesktopMessage] = []
+        var taskTitle: String?
+
         func userMessage(id: UUID, text: String, attachments: [DesktopMessageAttachment]) throws -> DesktopMessage {
             DesktopMessage(id: id, role: .user, text: text)
         }
@@ -15,6 +18,13 @@ final class DesktopTimeTasksNotesTests: XCTestCase {
             gen.yield(.snapshot(text: "本周巡检已完成，发现 2 项需要关注的变更。", reasoning: ""))
             gen.yield(.complete)
             return gen
+        }
+
+        func start(configuration: DesktopProviderConfiguration, apiKey: String,
+                   messages: [DesktopMessage], responseID: UUID, context: DesktopRunContext) throws -> DesktopGeneration {
+            requestMessages = messages
+            taskTitle = context.taskTitle
+            return try start(configuration: configuration, apiKey: apiKey, messages: messages, responseID: responseID)
         }
     }
 
@@ -139,6 +149,16 @@ final class DesktopTimeTasksNotesTests: XCTestCase {
         XCTAssertEqual(obj["utc_offset"] as? String, "+08:00")
     }
 
+    func testSendKeepsTransientTimeOutOfTaskTitleAndHistory() throws {
+        let (workspace, _, _) = makeWorkspace()
+        let provider = try XCTUnwrap(workspace.provider as? StubProvider)
+        workspace.draft = "请核对发布清单"
+        workspace.send()
+        XCTAssertEqual(provider.taskTitle, "请核对发布清单")
+        XCTAssertTrue(provider.requestMessages.last(where: { $0.role == .user })?.text.hasPrefix("<current_time>") == true)
+        XCTAssertEqual(workspace.selectedConversation?.messages.first(where: { $0.role == .user })?.text, "请核对发布清单")
+    }
+
     // MARK: - 2. Personal Todo Store, Tools & Action Inbox Projection
 
     func testPersonalTodoStoreAtomicPersistenceAndMutations() throws {
@@ -179,6 +199,39 @@ final class DesktopTimeTasksNotesTests: XCTestCase {
         XCTAssertEqual(cleared, 3) // t1 + t3 + local:ext-2
         XCTAssertEqual(reloaded.list().map(\.id), [t2.id])
         XCTAssertTrue(reloaded.state.dismissedExternalIds.contains("local:ext-2"))
+    }
+
+    func testConcurrentTodoWritesSurviveReload() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("personal_todos.json")
+        let store = DesktopPersonalTodoStore(storageFile: file)
+        let titles = (1...24).map { "待办 \($0)" }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for title in titles {
+                group.addTask { @MainActor in _ = try store.add(title: title) }
+            }
+            try await group.waitForAll()
+        }
+        XCTAssertEqual(Set(DesktopPersonalTodoStore(storageFile: file).list().map(\.title)), Set(titles))
+    }
+
+    func testUnreadableStoresKeepOriginalBytes() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let todoFile = dir.appendingPathComponent("personal_todos.json")
+        let notesFile = dir.appendingPathComponent("agent_notes.json")
+        let damaged = Data(#"{"version":1,"unsaved"#.utf8)
+        try damaged.write(to: todoFile)
+        try damaged.write(to: notesFile)
+
+        let todos = DesktopPersonalTodoStore(storageFile: todoFile)
+        let notes = DesktopAgentNotesStore(storageFile: notesFile)
+        XCTAssertThrowsError(try todos.add(title: "新的待办"))
+        XCTAssertThrowsError(try notes.add(title: "新的便签", body: "正文", authorName: "Amber"))
+        XCTAssertEqual(try Data(contentsOf: todoFile), damaged)
+        XCTAssertEqual(try Data(contentsOf: notesFile), damaged)
     }
 
     func testPersonalTodoToolsAndInboxProjection() throws {
@@ -255,10 +308,14 @@ final class DesktopTimeTasksNotesTests: XCTestCase {
 
         // Delegate suggestion moves it to active todo and populates main chat draft.
         let suggestion = try XCTUnwrap(afterProjection.suggestedItems.first?.todoItem)
-        workspace.delegateSuggestedTodo(suggestion)
+        workspace.setPreferredMainHost(.cloud)
+        XCTAssertTrue(try workspace.delegateSuggestedTodo(suggestion))
         XCTAssertEqual(workspace.activeSurface, .chat)
+        XCTAssertFalse(workspace.cloudDialoguePresented)
+        XCTAssertEqual(workspace.preferredMainHost, .cloud)
         XCTAssertTrue(workspace.draft.contains("确认测试机证书过期时间"))
         XCTAssertEqual(workspace.taskInboxProjection().badgeCount, 1)
+        XCTAssertFalse(try workspace.delegateSuggestedTodo(suggestion))
     }
 
     // MARK: - 3. Agent Notes Store, `leave_note` Tool & Notes Wall Projection
@@ -376,6 +433,52 @@ final class DesktopTimeTasksNotesTests: XCTestCase {
         XCTAssertEqual(cronNotes.count, 1)
         XCTAssertEqual(cronNotes.first?.title, "每周技术雷达")
         XCTAssertTrue(cronNotes.first?.body.contains("本周巡检已完成") == true)
+    }
+
+    func testArchivedNoteAndCloudCardStayArchivedAfterRetentionAndReload() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("agent_notes.json")
+        let archived = DesktopAgentNoteItem(
+            id: "schedule:run-1", authorName: "Amber", title: "旧便签", body: "正文", archived: true, sourceKind: .cron
+        )
+        let newNotes = (1..<DesktopAgentNotesStore.maxStoredNotes).map {
+            DesktopAgentNoteItem(id: "note-\($0)", authorName: "Amber", title: "便签", body: "正文")
+        }
+        struct Fixture: Encodable {
+            var version = 1
+            var notes: [DesktopAgentNoteItem]
+            var pinnedCloudSignalIds: [String] = []
+            var readCloudSignalIds: [String] = []
+            var archivedCloudSignalIds = (1...500).map { "cloud-\($0)" }
+        }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try JSONEncoder().encode(Fixture(notes: newNotes + [archived])).write(to: file)
+        let store = DesktopAgentNotesStore(storageFile: file)
+        _ = try store.add(title: "新便签", body: "正文", authorName: "Amber")
+        XCTAssertNil(store.findById(archived.id))
+        XCTAssertTrue(try store.archiveCloudCard(signalId: "aaa-cloud-new"))
+
+        let reloaded = DesktopAgentNotesStore(storageFile: file)
+        let retry = try reloaded.add(title: "重试", body: "正文", authorName: "Amber", id: archived.id)
+        XCTAssertTrue(retry.archived)
+        XCTAssertNil(reloaded.findById(archived.id))
+        XCTAssertTrue(reloaded.state.archivedCloudSignalIds.contains("aaa-cloud-new"))
+        XCTAssertEqual(reloaded.state.archivedCloudSignalIds.count, 501)
+    }
+
+    func testNoteProjectionPreservesMarkdownBodyAndCleansDerivedTitle() throws {
+        let store = DesktopAgentNotesStore()
+        let body = """
+        ### **摘要**: 本周进展
+        - 父项
+          - 子项 [发布说明](https://example.com/a03fc9b3-12a0-4cb0-98b1-1b77dcf55143)
+        """
+        let note = try store.add(title: "", body: body, authorName: "Amber")
+        let entry = try XCTUnwrap(DesktopNotesWallBuilder.build(notesState: store.state).focusNote)
+        XCTAssertEqual(note.title, "摘要: 本周进展")
+        XCTAssertEqual(entry.title, "摘要: 本周进展")
+        XCTAssertEqual(entry.body, body)
     }
 
     // MARK: - 4. Markdown Preview Cleaning & Inline Styling

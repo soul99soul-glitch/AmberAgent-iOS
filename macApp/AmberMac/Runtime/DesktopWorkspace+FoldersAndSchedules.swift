@@ -565,6 +565,7 @@ extension DesktopWorkspace {
                 context: DesktopRunContext(conversationID: conversationID, toolsEnabled: task.toolsEnabled,
                     subagentsEnabled: task.subagentsEnabled, approvalPolicy: task.approval.policy,
                     isSpecialistBot: specialistBots.find(conversationID: conversationID) != nil,
+                    taskTitle: task.name,
                     persistTurns: { [weak self] turns in
                         await self?.persistScheduledTurns(turns, owner: conversationID, prefixIDs: prefixIDs) ?? false
                     }, historySnapshot: { [weak self] in
