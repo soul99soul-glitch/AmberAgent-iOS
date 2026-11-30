@@ -109,7 +109,7 @@ final class AVAudioStreamingPlaybackBackend: NSObject, StreamingAudioPlaybackBac
         Task { @MainActor [weak self] in
             guard let self,
                   let current = self.activePlayer,
-                  ObjectIdentifier(current) == finishedID else { return }
+                  ObjectIdentifier(current) == finishedID, current.delegate === self else { return }
             self.stopMeterTimer()
             self.activePlayer = nil
             self.onOutputLevelChanged?(0)
@@ -122,7 +122,7 @@ final class AVAudioStreamingPlaybackBackend: NSObject, StreamingAudioPlaybackBac
         Task { @MainActor [weak self] in
             guard let self,
                   let current = self.activePlayer,
-                  ObjectIdentifier(current) == failedID else { return }
+                  ObjectIdentifier(current) == failedID, current.delegate === self else { return }
             self.stopMeterTimer()
             self.activePlayer = nil
             self.onOutputLevelChanged?(0)
@@ -190,7 +190,9 @@ final class StreamingAudioPlayer {
     }
 
     func startSession(config: SynthesisConfig) {
-        stop(fadeOutMs: 0)
+        if isActiveSession {
+            stop(fadeOutMs: 0)
+        }
         sessionGeneration &+= 1
         self.config = config
         self.streamFinished = false
@@ -260,9 +262,8 @@ final class StreamingAudioPlayer {
                     await MainActor.run {
                         self?.completeSynthesis(generation: gen, sequence: seq, outcome: .audio(chunk.data))
                     }
-                } catch is CancellationError {
-                    return
                 } catch {
+                    guard !Task.isCancelled else { return }
                     let reason = error.localizedDescription
                     await MainActor.run {
                         self?.completeSynthesis(

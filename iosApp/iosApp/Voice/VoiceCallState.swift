@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 /// Unified full-duplex voice call state machine with fine-grained speech, tool,
 /// interruption, and inline error states.
@@ -219,11 +220,14 @@ enum VoiceCallPromptPolicy {
 /// Lightweight registry tracking which conversations currently have an active voice call
 /// so `ChatRuntimeContextBuilder` injects `VoiceCallPromptPolicy.spokenStylePrompt` only while connected.
 @MainActor
+@Observable
 final class VoiceCallRuntimeRegistry {
     static let shared = VoiceCallRuntimeRegistry()
 
     private var activeConversationIds: Set<String> = []
     private var anonymousCallCount = 0
+
+    var hasActiveCall: Bool { !activeConversationIds.isEmpty || anonymousCallCount > 0 }
 
     func activate(conversationId: String?) {
         if let normalized = Self.normalizedId(conversationId) {

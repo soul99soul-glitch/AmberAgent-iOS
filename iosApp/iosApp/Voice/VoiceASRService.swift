@@ -68,6 +68,8 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
     private var endpointTimer: Task<Void, Never>?
     private var latestPartialText = ""
     private var isListening = false
+    private var isSpeechActive = false
+    private var didRequestCommit = false
     private var sessionToken = 0
 
     func startListening(languageCode: String) {
@@ -80,6 +82,7 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
         let locale = Locale(identifier: languageCode)
         let speechRecognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer()
         guard let speechRecognizer, speechRecognizer.isAvailable else {
+            stopListening()
             onError?("当前设备暂不可用系统语音识别，请在设置中检查语音识别或切换云端转写。")
             return
         }
@@ -102,10 +105,16 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
                     if !transcript.isEmpty && transcript != self.latestPartialText {
                         self.latestPartialText = transcript
                         self.onPartialTranscript?(transcript)
-                        self.scheduleEndpointTimer(for: transcript, token: currentToken)
+                        if !self.isSpeechActive && !self.didRequestCommit {
+                            self.scheduleEndpointTimer(for: transcript, token: currentToken)
+                        }
                     }
-                    if result.isFinal && !transcript.isEmpty {
-                        self.finalizeTranscript(transcript)
+                    if result.isFinal {
+                        if !transcript.isEmpty {
+                            self.finalizeTranscript(transcript)
+                        } else {
+                            self.handleNoSpeech(languageCode: languageCode)
+                        }
                         return
                     }
                 }
@@ -116,10 +125,11 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
                         return
                     }
                     let nsError = error as NSError
-                    // Ignore benign cancellation/no-speech codes when resetting turns.
-                    if nsError.domain == "kAFAssistantErrorDomain" && (nsError.code == 216 || nsError.code == 1110) {
+                    if nsError.domain == "kAFAssistantErrorDomain" && nsError.code == 1110 {
+                        self.handleNoSpeech(languageCode: languageCode)
                         return
                     }
+                    self.stopListening()
                     self.onError?("语音识别中断：\(error.localizedDescription)")
                 }
             }
@@ -127,12 +137,13 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
     }
 
     func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {
-        guard isListening else { return }
+        guard isListening, !didRequestCommit else { return }
         recognitionRequest?.append(buffer)
     }
 
     func notifySpeechActivity(_ isSpeaking: Bool) {
-        // Apple streaming recognizer updates partials directly; speech onset resets timer if needed.
+        guard isListening, !didRequestCommit else { return }
+        isSpeechActive = isSpeaking
         if isSpeaking {
             endpointTimer?.cancel()
             endpointTimer = nil
@@ -142,14 +153,21 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
     }
 
     func commitNow() {
+        guard isListening else { return }
         let pending = latestPartialText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !pending.isEmpty else { return }
-        finalizeTranscript(pending)
+        if pending.isEmpty {
+            didRequestCommit = true
+            recognitionRequest?.endAudio()
+        } else {
+            finalizeTranscript(pending)
+        }
     }
 
     func stopListening() {
         sessionToken &+= 1
         isListening = false
+        isSpeechActive = false
+        didRequestCommit = false
         endpointTimer?.cancel()
         endpointTimer = nil
         recognitionRequest?.endAudio()
@@ -157,6 +175,20 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
         recognitionTask?.cancel()
         recognitionTask = nil
         latestPartialText = ""
+    }
+
+    private func handleNoSpeech(languageCode: String) {
+        let waitingForCommit = didRequestCommit
+        stopListening()
+        if waitingForCommit {
+            onError?("未识别到清晰语音，请再说一次。")
+            return
+        }
+        endpointTimer = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard let self, !Task.isCancelled else { return }
+            self.startListening(languageCode: languageCode)
+        }
     }
 
     private func scheduleEndpointTimer(for transcript: String, token: Int) {
@@ -191,6 +223,8 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
     private var isListening = false
     private var hasDetectedSpeech = false
     private var pcmSamples16k: [Int16] = []
+    private var nextSourceFrame = 0.0
+    private var sourceSampleRate = 0.0
     private var languageCode = "zh"
     private var silenceTimer: Task<Void, Never>?
     private var uploadTask: Task<Void, Never>?
@@ -215,18 +249,25 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
 
     func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {
         guard isListening, let floats = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
-        // Cap recording segment at ~30s of 16kHz audio to keep uploads bounded.
-        guard pcmSamples16k.count < 16_000 * 30 else { return }
-
         let srcRate = buffer.format.sampleRate
-        let targetRate = 16_000.0
+        guard srcRate > 0 else { return }
+        if sourceSampleRate != srcRate {
+            sourceSampleRate = srcRate
+            nextSourceFrame = 0
+        }
         let count = Int(buffer.frameLength)
-        let ratio = max(1.0, srcRate / targetRate)
-        var index = 0.0
-        while Int(index) < count {
-            let sample = max(-1.0, min(1.0, floats[Int(index)]))
+        let ratio = srcRate / 16_000
+        let maxSamples = 16_000 * 30
+        while nextSourceFrame < Double(count), pcmSamples16k.count < maxSamples {
+            let sample = max(-1.0, min(1.0, floats[Int(nextSourceFrame)]))
             pcmSamples16k.append(Int16(sample * 32767.0))
-            index += ratio
+            nextSourceFrame += ratio
+        }
+        nextSourceFrame -= Double(count)
+        if !hasDetectedSpeech && pcmSamples16k.count > 8_000 {
+            pcmSamples16k.removeFirst(pcmSamples16k.count - 8_000)
+        } else if pcmSamples16k.count == maxSamples {
+            commitNow()
         }
     }
 
@@ -254,6 +295,7 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
         guard pcmSamples16k.count >= 4_000 else {
             pcmSamples16k.removeAll(keepingCapacity: true)
             hasDetectedSpeech = false
+            onError?("未识别到清晰语音，请再说一次。")
             return
         }
         let samples = pcmSamples16k
@@ -265,6 +307,8 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
         silenceTimer = nil
         pcmSamples16k.removeAll(keepingCapacity: true)
         hasDetectedSpeech = false
+        sourceSampleRate = 0
+        nextSourceFrame = 0
         onPartialTranscript?("正在云端转写…")
 
         let wavData = WAVAudioEncoder.encodeMono16BitPCM(samples: samples, sampleRate: 16_000)
@@ -311,13 +355,7 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
     }
 
     nonisolated static func buildTranscriptionEndpoint(baseUrl: String) -> URL? {
-        let trimmed = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let normalized = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
-        if normalized.hasSuffix("/audio/transcriptions") {
-            return URL(string: normalized)
-        }
-        return URL(string: "\(normalized)/audio/transcriptions")
+        CloudTTSClient.httpEndpoint(baseUrl: baseUrl, appending: "/audio/transcriptions")
     }
 
     private nonisolated static func transcribe(
@@ -364,13 +402,16 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
             throw CloudTTSError.invalidResponse("非 HTTP 响应")
         }
         guard (200...299).contains(http.statusCode) else {
-            let msg = String(data: data.prefix(200), encoding: .utf8) ?? ""
+            let msg = String(decoding: data.prefix(200), as: UTF8.self).replacingOccurrences(of: key, with: "••••")
             throw CloudTTSError.httpError(statusCode: http.statusCode, message: msg)
         }
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let text = json["text"] as? String {
             return text
         }
-        return String(decoding: data, as: UTF8.self)
+        if http.mimeType == "text/plain" {
+            return String(decoding: data, as: UTF8.self)
+        }
+        throw CloudTTSError.invalidResponse("缺少转写文本")
     }
 }

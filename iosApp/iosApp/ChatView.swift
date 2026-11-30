@@ -642,6 +642,7 @@ struct ChatView: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .onDisappear {
+            voiceCallSession.endCall()
             personalContextPicker.cancelActiveRequest()
             SpecialistBotStore.shared.clearActiveViewedConversation(currentConversationIdString)
         }
@@ -747,7 +748,10 @@ struct ChatView: View {
             refreshChatListSummary()
             syncIslandPresentation()
         }
-        .onChange(of: scenePhase) { _, _ in
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                voiceCallSession.endCall()
+            }
             updateSpecialistBotReadState()
             syncIslandPresentation()
         }
@@ -833,6 +837,7 @@ struct ChatView: View {
     }
 
     func handleConversationSwitch() {
+        voiceCallSession.endCall()
         composerState.localPendingReplyTo = nil
         composerState.scopedCloudReply = nil
         _ = composerState.takeUnifiedMacTarget()

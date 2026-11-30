@@ -962,7 +962,7 @@ private struct MessageBubbleStatefulContent: View {
         } label: {
             Label("复制", systemImage: "doc.on.doc")
         }
-        if !(isGenerating && isLastMessage && !isUser) {
+        if !VoiceCallRuntimeRegistry.shared.hasActiveCall && !(isGenerating && isLastMessage && !isUser) {
             let currentMessageId = ChatMessageProjector.messageId(for: message)
             let isSpeakingThis = IOSTTSPlayer.shared.isSpeaking && IOSTTSPlayer.shared.speakingMessageId == currentMessageId
             Button {

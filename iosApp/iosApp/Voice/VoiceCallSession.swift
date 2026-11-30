@@ -79,6 +79,7 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
     private var lastObservedStatusLine: String?
     private var lastObservedActing = false
     private var isTurnActive = false
+    private var localRunId: String?
 
     init(
         viewModel: ChatViewModel,
@@ -95,7 +96,7 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
     }
 
     func submitUserUtterance(_ text: String) async throws {
-        guard let viewModel else { return }
+        guard let viewModel, !Task.isCancelled else { return }
         cancelCurrentTurn()
         isTurnActive = true
         deliveredAssistantCharCount = 0
@@ -115,11 +116,15 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
             callbacks?.onAssistantTurnFailed(msg)
             return
         }
+        localRunId = viewModel.currentRun.orderedSlots.last(where: \.isActiveOrQueued)?.runId
+            ?? viewModel.currentConversationRunId
         observeLocalTimeline(viewModel: viewModel)
     }
 
     func cancelCurrentTurn() {
+        let runToCancel = isTurnActive ? localRunId : nil
         isTurnActive = false
+        localRunId = nil
         timelineCancellable?.cancel()
         timelineCancellable = nil
         statusPollTask?.cancel()
@@ -128,8 +133,8 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
         remotePollTask = nil
         trackedAssistantMessageId = nil
         deliveredAssistantCharCount = 0
-        if !isCloudMainDialogueActive && executionTarget.endpointRole == nil {
-            viewModel?.cancelGeneration()
+        if let runToCancel {
+            _ = viewModel?.cancelGeneration(runId: runToCancel)
         }
     }
 
@@ -199,6 +204,7 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
         case .generationCancelled:
             isTurnActive = false
             cleanupObservers()
+            callbacks?.onAssistantTurnFailed("回复已停止。")
         default:
             if !viewModel.isGenerationActive && !viewModel.isLoading && trackedAssistantMessageId != nil {
                 finishLocalTurn()
@@ -252,72 +258,79 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
     // MARK: - Mac / Cloud Target Support
 
     private func submitRemoteUtterance(_ text: String, viewModel: ChatViewModel) async throws {
-        let store = MacGatewayStore.shared
+        let gateway = MacGatewayStore.shared
+        let role = isCloudMainDialogueActive ? nil : executionTarget.endpointRole
+        let store = role.map { gateway.slot(for: $0) } ?? gateway
         let spokenPrompt = "（语音通话）\(text)"
         let baselineSeq = store.cloudDialogueEvents.map(\.seq).max() ?? 0
-        let requestId = UUID().uuidString
+        let requestId = UUID().uuidString.lowercased()
+        let result: Result<MacGatewayCloudDialogueReceipt, Error>
 
         callbacks?.onStatusChanged("正在转交 \(executionTarget.shortTitle) 处理…", true)
 
-        if let role = executionTarget.endpointRole, !isCloudMainDialogueActive {
+        if let role {
             guard let convId = viewModel.currentConversationId?.toHexDashString() else {
                 isTurnActive = false
                 callbacks?.onAssistantTurnFailed("当前会话未就绪，无法委派到 \(role.displayName)。")
                 return
             }
-            let result = await store.delegateInUnifiedTimeline(
+            result = await gateway.delegateInUnifiedTimeline(
                 to: role,
                 text: spokenPrompt,
                 conversationId: convId,
                 requestId: requestId,
                 targetWorkItemId: nil
             )
-            if case .failure(let error) = result {
-                isTurnActive = false
-                callbacks?.onAssistantTurnFailed(error.localizedDescription)
-                return
-            }
         } else {
-            let result = await store.sendCloudDialogueMessage(
+            result = await store.sendCloudDialogueMessage(
                 text: spokenPrompt,
                 requestId: requestId,
                 conversationId: store.cloudMainConversationScope,
                 replyTo: nil
             )
-            if case .failure(let error) = result {
-                isTurnActive = false
-                callbacks?.onAssistantTurnFailed(error.localizedDescription)
-                return
-            }
         }
+        guard !Task.isCancelled, isTurnActive else { return }
+        let receipt = try result.get()
 
         remotePollTask = Task { @MainActor [weak self] in
-            var seenEventIds = Set<String>()
             let deadline = Date().addingTimeInterval(90)
             while !Task.isCancelled && Date() < deadline {
                 guard let self, self.isTurnActive else { return }
                 _ = await store.pollCloudDialogueEvents()
-                let newEvents = store.cloudDialogueEvents.filter { $0.seq > baselineSeq && !seenEventIds.contains($0.id) }
-                for event in newEvents {
-                    seenEventIds.insert(event.id)
-                    let cleaned = stripAssistantBubbleSplitMarkers(text: event.text)
+                guard !Task.isCancelled, self.isTurnActive else { return }
+                if let event = store.cloudDialogueEvents.first(where: {
+                    $0.seq > baselineSeq && Self.isReply($0, to: receipt)
+                }) {
+                    self.isTurnActive = false
+                    self.callbacks?.onStatusChanged(nil, false)
+                    let text = stripAssistantBubbleSplitMarkers(text: event.text)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if event.role == "assistant" && !cleaned.isEmpty {
-                        self.callbacks?.onAssistantTextDelta(cleaned)
-                        self.isTurnActive = false
-                        self.callbacks?.onStatusChanged(nil, false)
+                    if let outcome = event.outcome, outcome != .completed {
+                        self.callbacks?.onAssistantTurnFailed(text.isEmpty ? outcome.displayTitle : text)
+                    } else {
+                        self.callbacks?.onAssistantTextDelta(text)
                         self.callbacks?.onAssistantTurnCompleted()
-                        return
                     }
+                    return
                 }
                 try? await Task.sleep(for: .milliseconds(900))
             }
-            if let self, self.isTurnActive {
+            if let self, !Task.isCancelled, self.isTurnActive {
                 self.isTurnActive = false
                 self.callbacks?.onStatusChanged(nil, false)
                 self.callbacks?.onAssistantTurnFailed("远端回复超时，完整结果稍后会同步到聊天记录。")
             }
         }
+    }
+
+    static func isReply(_ event: MacGatewayCloudDialogueEvent, to receipt: MacGatewayCloudDialogueReceipt) -> Bool {
+        guard event.role == "assistant", event.outcomeUnknown != true,
+              event.kind == .assistantReply || event.kind == .taskResult else { return false }
+        guard event.isSuccessfulReplyCompletion || event.outcome == .failed ||
+                event.outcome == .blocked || event.outcome == .cancelled else { return false }
+        if let requestId = event.causedByRequestId { return requestId == receipt.requestId }
+        if let inputId = event.causedByInputId { return inputId == receipt.eventId }
+        return event.workItemId.map(receipt.workItemIds.contains) ?? false
     }
 }
 
@@ -364,16 +377,21 @@ final class VoiceCallSession {
     @ObservationIgnored private var lastExecutionTarget: AmberComposerExecutionTarget = .local
     @ObservationIgnored private var lastIsCloudMainDialogueActive = false
     @ObservationIgnored private var activeConversationId: String?
+    @ObservationIgnored private var callGeneration = 0
     @ObservationIgnored private var keepAliveOwner: String?
     @ObservationIgnored private var durationTimerTask: Task<Void, Never>?
     @ObservationIgnored private var thinkingCueTask: Task<Void, Never>?
     @ObservationIgnored private var interruptedSettleTask: Task<Void, Never>?
+    @ObservationIgnored private var asrRestartTask: Task<Void, Never>?
+    @ObservationIgnored private var submitTurnTask: Task<Void, Never>?
     @ObservationIgnored private var customASRFactory: ((IOSVoiceASRMode) -> any VoiceASRServiceProtocol)?
     @ObservationIgnored private var customTransportFactory: (() -> any VoiceCallTransport)?
     @ObservationIgnored private var hasReceivedTextInCurrentTurn = false
     @ObservationIgnored private var didAgentFinishStreamingText = false
     @ObservationIgnored private var isTTSStillPlaying = false
     @ObservationIgnored private var speechLanguageCode = "zh-CN"
+    @ObservationIgnored private var detectedBargeIn = false
+    @ObservationIgnored private var isSpeakingASRActive = false
 
     var isActive: Bool { phase.isActive }
     var keepsCallSurfaceVisible: Bool { phase.keepsCallSurfaceVisible }
@@ -434,9 +452,12 @@ final class VoiceCallSession {
         turnCount = 0
         isMuted = false
         presentationMode = .inlineTalkBar
+        callGeneration &+= 1
+        let generation = callGeneration
         phase = .connecting
 
         let perm = await permissionChecker.ensurePermissions(requireSpeechRecognition: asrMode == .onDevicePreferred)
+        guard callGeneration == generation, phase == .connecting else { return }
         guard perm.granted else {
             failInline(
                 message: perm.message ?? "缺少语音通话所需权限",
@@ -444,8 +465,13 @@ final class VoiceCallSession {
             )
             return
         }
+        guard !Task.isCancelled else {
+            endCall()
+            return
+        }
 
         // Coordinate with BackgroundAudioKeepAlive so lock-screen/background audio stays clean.
+        ttsPlayer.stop()
         let owner = "voice-call-\(UUID().uuidString)"
         keepAliveOwner = owner
         BackgroundAudioKeepAlive.shared.suspend(for: owner)
@@ -480,9 +506,16 @@ final class VoiceCallSession {
         wireASRCallbacks()
 
         do {
+            audioPipeline.setMuted(isMuted)
             try await audioPipeline.start()
+            guard callGeneration == generation, phase == .connecting else { return }
+            guard !Task.isCancelled else {
+                endCall()
+                return
+            }
             audioRoute = audioPipeline.currentRoute
         } catch {
+            guard callGeneration == generation, phase == .connecting else { return }
             cleanupRuntimeState(appendTimelineSummary: false)
             failInline(message: "音频引擎启动失败：\(error.localizedDescription)", requiresSettings: false)
             return
@@ -517,6 +550,11 @@ final class VoiceCallSession {
     }
 
     func endCall() {
+        guard keepsCallSurfaceVisible else { return }
+        if phase == .failed {
+            dismissFailedState()
+            return
+        }
         let shouldAppendSummary = turnCount > 0 && isActive
         let finalDuration = elapsedSeconds
         let finalTurns = turnCount
@@ -534,12 +572,16 @@ final class VoiceCallSession {
         isMuted.toggle()
         audioPipeline.setMuted(isMuted)
         if isMuted {
+            asrRestartTask?.cancel()
+            isSpeakingASRActive = false
             asrService?.stopListening()
             if phase == .hearing {
                 phase = .listening
             }
+        } else if phase == .speaking {
+            updateSpeakingASR()
         } else if phase.acceptsUserSpeech && interruptMode != .pushToTalk {
-            asrService?.startListening(languageCode: speechLanguageCode)
+            startASR()
         }
     }
 
@@ -559,9 +601,11 @@ final class VoiceCallSession {
             store.voiceSettings = updated
         }
         updatePipelineSpeakingGate()
+        updateSpeakingASR()
         if phase.acceptsUserSpeech && mode != .pushToTalk && !isMuted {
-            asrService?.startListening(languageCode: speechLanguageCode)
+            startASR()
         } else if phase.acceptsUserSpeech && mode == .pushToTalk && !isPushToTalkActive {
+            asrRestartTask?.cancel()
             asrService?.stopListening()
         }
     }
@@ -576,7 +620,7 @@ final class VoiceCallSession {
     }
 
     func beginPushToTalk() {
-        guard isActive else { return }
+        guard isActive, phase != .connecting else { return }
         if phase == .speaking || phase == .thinking || phase == .acting {
             interruptAndListen(startASRNatively: false)
         }
@@ -585,7 +629,7 @@ final class VoiceCallSession {
         audioPipeline.setMuted(false)
         liveUserTranscript = ""
         phase = .hearing
-        asrService?.startListening(languageCode: speechLanguageCode)
+        startASR()
     }
 
     func endPushToTalk() {
@@ -607,14 +651,16 @@ final class VoiceCallSession {
         interruptedHapticToken &+= 1
         isTTSStillPlaying = false
         ttsPlayer.interrupt(fadeOutMs: VoiceBargeInPolicy.interruptFadeOutMs)
+        submitTurnTask?.cancel()
         transport?.cancelCurrentTurn()
         activeStatusLine = nil
         liveAgentCaption = ""
         liveUserTranscript = ""
         updatePipelineSpeakingGate()
+        isSpeakingASRActive = false
 
         if startASRNatively && !isMuted && interruptMode != .pushToTalk {
-            asrService?.startListening(languageCode: speechLanguageCode)
+            startASR()
         }
 
         // Briefly display `.interrupted` (~1.4s) before settling to `.listening` if user hasn't started talking yet.
@@ -642,6 +688,7 @@ final class VoiceCallSession {
             interruptedSettleTask?.cancel()
             interruptedSettleTask = nil
             ttsPlayer.interrupt(fadeOutMs: VoiceBargeInPolicy.interruptFadeOutMs)
+            submitTurnTask?.cancel()
             transport?.cancelCurrentTurn()
             liveUserTranscript = trimmed
             liveAgentCaption = ""
@@ -658,11 +705,20 @@ final class VoiceCallSession {
                 liveUserTranscript = ""
                 if phase == .interrupted {
                     enterListeningState()
+                } else if phase == .speaking && isSpeakingASRActive {
+                    startASR()
                 }
                 return
             }
         }
 
+        if phase == .speaking {
+            guard detectedBargeIn else {
+                if isSpeakingASRActive { startASR() }
+                return
+            }
+            interruptAndListen(startASRNatively: false)
+        }
         interruptedSettleTask?.cancel()
         interruptedSettleTask = nil
         liveUserTranscript = trimmed
@@ -670,6 +726,7 @@ final class VoiceCallSession {
         errorMessage = nil
         fallbackNotice = nil
         turnCount += 1
+        asrRestartTask?.cancel()
         asrService?.stopListening()
         phase = .thinking
         hasReceivedTextInCurrentTurn = false
@@ -709,11 +766,12 @@ final class VoiceCallSession {
             }
         }
 
-        Task { @MainActor [weak self] in
-            guard let self else { return }
+        submitTurnTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
             do {
                 try await self.transport?.submitUserUtterance(trimmed)
             } catch {
+                guard !Task.isCancelled else { return }
                 self.handleAssistantTurnFailed(error.localizedDescription)
             }
         }
@@ -733,10 +791,30 @@ final class VoiceCallSession {
         interruptedSettleTask?.cancel()
         interruptedSettleTask = nil
         phase = .listening
+        isPushToTalkActive = false
+        isSpeakingASRActive = false
         liveUserTranscript = ""
         updatePipelineSpeakingGate()
         if autoStartASR && !isMuted && interruptMode != .pushToTalk {
-            asrService?.startListening(languageCode: speechLanguageCode)
+            startASR()
+        }
+    }
+
+    private func startASR() {
+        asrRestartTask?.cancel()
+        detectedBargeIn = false
+        asrService?.startListening(languageCode: speechLanguageCode)
+    }
+
+    private func updateSpeakingASR() {
+        guard phase == .speaking else { return }
+        let shouldListen = !isMuted && allowsAutomaticBargeIn
+        guard shouldListen != isSpeakingASRActive else { return }
+        isSpeakingASRActive = shouldListen
+        if shouldListen {
+            startASR()
+        } else {
+            asrService?.stopListening()
         }
     }
 
@@ -759,6 +837,7 @@ final class VoiceCallSession {
             phase = .speaking
             isTTSStillPlaying = true
             updatePipelineSpeakingGate()
+            updateSpeakingASR()
         }
         let cleaned = SpeechTextNormalizer.normalizeForSpeech(delta)
         if !cleaned.isEmpty {
@@ -776,7 +855,7 @@ final class VoiceCallSession {
         thinkingCueTask = nil
         didAgentFinishStreamingText = true
         ttsPlayer.finishStreamingSession()
-        if !hasReceivedTextInCurrentTurn || !ttsPlayer.isSpeaking {
+        if !ttsPlayer.isSpeaking && (phase == .thinking || phase == .acting || phase == .speaking) {
             handleTTSPlaybackFinishedAll()
         }
     }
@@ -795,13 +874,17 @@ final class VoiceCallSession {
     private func handleTTSPlaybackFinishedAll() {
         isTTSStillPlaying = false
         guard isActive, didAgentFinishStreamingText else { return }
-        enterListeningState()
+        fallbackNotice = ttsPlayer.fallbackNotice
+        enterListeningState(autoStartASR: !isSpeakingASRActive)
     }
 
     private func updatePipelineSpeakingGate() {
-        let speaking = (phase == .speaking)
-        let autoBargeIn = VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(mode: interruptMode, route: audioRoute)
-        audioPipeline.setAgentSpeaking(speaking, allowAutoBargeIn: autoBargeIn)
+        audioPipeline.setAgentSpeaking(phase == .speaking, allowAutoBargeIn: allowsAutomaticBargeIn)
+    }
+
+    private var allowsAutomaticBargeIn: Bool {
+        audioPipeline.supportsAutomaticBargeIn &&
+            VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(mode: interruptMode, route: audioRoute)
     }
 
     private func makeASRService(mode: IOSVoiceASRMode, sharedSettings: IOSSharedSettingsStore) -> any VoiceASRServiceProtocol {
@@ -820,14 +903,16 @@ final class VoiceCallSession {
 
     private func wireAudioPipelineCallbacks() {
         audioPipeline.onAudioBuffer = { [weak self] buffer in
-            guard let self, self.phase.acceptsUserSpeech else { return }
+            guard let self, self.phase.acceptsUserSpeech || self.isSpeakingASRActive else { return }
             self.asrService?.appendAudioBuffer(buffer)
         }
         audioPipeline.onInputLevelChanged = { [weak self] level in
             self?.levelMeter.inputLevel = level
         }
         audioPipeline.onSpeechActivityChanged = { [weak self] isSpeaking in
-            guard let self, self.phase.acceptsUserSpeech else { return }
+            guard let self, !self.isMuted,
+                  self.phase.acceptsUserSpeech || self.isSpeakingASRActive,
+                  self.interruptMode != .pushToTalk || self.isPushToTalkActive else { return }
             if isSpeaking {
                 self.interruptedSettleTask?.cancel()
                 self.interruptedSettleTask = nil
@@ -840,24 +925,20 @@ final class VoiceCallSession {
             self.asrService?.notifySpeechActivity(isSpeaking)
         }
         audioPipeline.onBargeInDetected = { [weak self] in
-            guard let self, self.phase == .speaking else { return }
-            self.interruptAndListen()
+            guard let self, self.isSpeakingASRActive else { return }
+            self.detectedBargeIn = true
         }
         audioPipeline.onRouteChanged = { [weak self] route in
             guard let self else { return }
             self.audioRoute = route
             self.updatePipelineSpeakingGate()
+            self.updateSpeakingASR()
         }
         audioPipeline.onSessionInterrupted = { [weak self] began in
-            guard let self, self.isActive else { return }
-            if began {
-                self.ttsPlayer.interrupt(fadeOutMs: 0)
-                self.asrService?.stopListening()
-                self.activeStatusLine = "通话已被系统音频中断"
-            } else {
-                self.activeStatusLine = nil
-                self.enterListeningState()
-            }
+            guard let self, self.isActive, began else { return }
+            self.endCall()
+            self.presentationMode = .inlineTalkBar
+            self.failInline(message: "通话已被系统音频中断，请重试。", requiresSettings: false)
         }
     }
 
@@ -878,11 +959,16 @@ final class VoiceCallSession {
             guard let self, self.isActive else { return }
             self.errorMessage = message
             self.errorHapticToken &+= 1
-            if self.phase.acceptsUserSpeech && !self.isMuted && self.interruptMode != .pushToTalk {
-                Task { @MainActor [weak self] in
+            if self.interruptMode == .pushToTalk {
+                self.enterListeningState(autoStartASR: false)
+            } else if (self.phase.acceptsUserSpeech || self.isSpeakingASRActive) && !self.isMuted {
+                self.asrRestartTask?.cancel()
+                self.asrRestartTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(600))
-                    guard let self, self.phase.acceptsUserSpeech, !self.isMuted else { return }
-                    self.asrService?.startListening(languageCode: self.speechLanguageCode)
+                    guard let self, !Task.isCancelled,
+                          self.phase.acceptsUserSpeech || self.isSpeakingASRActive,
+                          !self.isMuted, self.interruptMode != .pushToTalk else { return }
+                    self.startASR()
                 }
             }
         }
@@ -904,6 +990,12 @@ final class VoiceCallSession {
         durationSeconds: Int = 0,
         turns: Int = 0
     ) {
+        callGeneration &+= 1
+        asrRestartTask?.cancel()
+        asrRestartTask = nil
+        submitTurnTask?.cancel()
+        submitTurnTask = nil
+        isSpeakingASRActive = false
         durationTimerTask?.cancel()
         durationTimerTask = nil
         thinkingCueTask?.cancel()
@@ -914,32 +1006,36 @@ final class VoiceCallSession {
         callStartedAt = nil
         asrService?.stopListening()
         asrService = nil
-        ttsPlayer.interrupt(fadeOutMs: VoiceBargeInPolicy.interruptFadeOutMs)
         transport?.stop()
         transport = nil
-        audioPipeline.stop()
+        if keepAliveOwner != nil {
+            ttsPlayer.interrupt(fadeOutMs: VoiceBargeInPolicy.interruptFadeOutMs)
+            audioPipeline.stop()
+        }
         levelMeter.inputLevel = 0
         levelMeter.outputLevel = 0
 
-        VoiceCallRuntimeRegistry.shared.deactivate(conversationId: activeConversationId)
-        activeConversationId = nil
-
         if let owner = keepAliveOwner {
+            VoiceCallRuntimeRegistry.shared.deactivate(conversationId: activeConversationId)
             keepAliveOwner = nil
             BackgroundAudioKeepAlive.shared.resume(for: owner)
         }
 
-        if appendTimelineSummary, let viewModel = boundViewModel {
+        if appendTimelineSummary, let viewModel = boundViewModel,
+           viewModel.currentConversationId?.toHexDashString() == activeConversationId {
             viewModel.appendVoiceCallSummaryMarker(
                 durationSeconds: durationSeconds,
                 turnCount: turns
             )
         }
+        activeConversationId = nil
     }
 
     deinit {
         if let owner = keepAliveOwner {
+            let conversationId = activeConversationId
             Task { @MainActor in
+                VoiceCallRuntimeRegistry.shared.deactivate(conversationId: conversationId)
                 BackgroundAudioKeepAlive.shared.resume(for: owner)
             }
         }

@@ -117,6 +117,7 @@ struct VoiceActivityDetector: Sendable {
 @MainActor
 protocol VoiceAudioPipelineControlling: AnyObject {
     var currentRoute: VoiceAudioRoute { get }
+    var supportsAutomaticBargeIn: Bool { get }
     var isMuted: Bool { get }
     var onAudioBuffer: ((AVAudioPCMBuffer) -> Void)? { get set }
     var onInputLevelChanged: ((Float) -> Void)? { get set }
@@ -144,7 +145,9 @@ protocol VoiceAudioPipelineControlling: AnyObject {
 /// - Real-time lightweight energy + ZCR VAD for 220ms barge-in detection
 @MainActor
 final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
-    private static let audioQueue = DispatchQueue(label: "app.amber.ios.voiceAudioPipeline", qos: .userInitiated)
+    static func enqueueAudioWork(_ work: @escaping @Sendable () -> Void) {
+        BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner(work, {})
+    }
 
     var onAudioBuffer: ((AVAudioPCMBuffer) -> Void)?
     var onInputLevelChanged: ((Float) -> Void)?
@@ -155,10 +158,18 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
 
     private(set) var currentRoute: VoiceAudioRoute = .speaker
     private(set) var isMuted = false
+    var supportsAutomaticBargeIn: Bool {
+        currentRoute.isHeadworn || tapState.lock.withLock { tapState.hasVoiceProcessing }
+    }
 
-    private var engine: AVAudioEngine?
-    private var cuePlayer: AVAudioPlayer?
+    // Owned by the shared audio work queue, including while start is suspended.
+    private final class EngineState: @unchecked Sendable {
+        var engine: AVAudioEngine?
+        var cuePlayer: AVAudioPlayer?
+    }
+    private let engineState = EngineState()
     private var isRunning = false
+    private var generation = 0
     private var preferSpeaker = true
     private var observerTokens: [NSObjectProtocol] = []
 
@@ -168,6 +179,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         var isMuted = false
         var isAgentSpeaking = false
         var allowAutoBargeIn = true
+        var hasVoiceProcessing = false
         var vad = VoiceActivityDetector()
         var lastLevelDispatchUptime: TimeInterval = 0
         var lastSpeechState = false
@@ -175,9 +187,16 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
 
     private let tapState = TapSharedState()
 
+    /// The tap creates an independent buffer and hands it over without retaining or mutating it.
+    private struct PCMBufferTransfer: @unchecked Sendable {
+        let buffer: AVAudioPCMBuffer
+    }
+
     func start() async throws {
         guard !isRunning else { return }
-        installObserversIfNeeded()
+        generation &+= 1
+        let startGeneration = generation
+        installObserversIfNeeded(generation: startGeneration)
         tapState.lock.withLock {
             tapState.isMuted = isMuted
             tapState.isAgentSpeaking = false
@@ -186,59 +205,64 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         }
 
         let preferSpeakerSnapshot = preferSpeaker
-        let startedEngine: AVAudioEngine = try await withCheckedThrowingContinuation { continuation in
-            Self.audioQueue.async {
+        let engineState = engineState
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            Self.enqueueAudioWork { [self] in
                 do {
                     let session = AVAudioSession.sharedInstance()
-                    try session.setCategory(
-                        .playAndRecord,
-                        mode: .voiceChat,
-                        options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker]
-                    )
+                    try Self.configureSession(session, preferSpeaker: preferSpeakerSnapshot)
                     // Prevent iOS from swallowing ready tones and sensory feedback while recording.
                     try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
                     try session.setPreferredIOBufferDuration(0.02)
                     try session.setActive(true)
                     BackgroundAudioKeepAlive.recordMediaSessionActivation()
-                    if preferSpeakerSnapshot {
-                        try? session.overrideOutputAudioPort(.speaker)
-                    }
-
                     let audioEngine = AVAudioEngine()
                     let inputNode = audioEngine.inputNode
                     // Hardware AEC + noise suppression via Apple Voice Processing IO.
                     try? inputNode.setVoiceProcessingEnabled(true)
                     // Accessing mainMixerNode ensures voice processing output reference is wired.
                     _ = audioEngine.mainMixerNode
+                    let format = inputNode.outputFormat(forBus: 0)
+                    guard format.sampleRate > 0, format.channelCount > 0 else {
+                        throw CocoaError(.featureUnsupported)
+                    }
                     audioEngine.prepare()
                     try audioEngine.start()
-                    continuation.resume(returning: audioEngine)
+                    installInputTap(on: inputNode, format: format, generation: startGeneration)
+                    tapState.lock.withLock {
+                        tapState.hasVoiceProcessing = inputNode.isVoiceProcessingEnabled
+                    }
+                    engineState.engine = audioEngine
+                    continuation.resume()
                 } catch {
                     continuation.resume(throwing: error)
                 }
             }
         }
 
-        self.engine = startedEngine
+        guard generation == startGeneration, !Task.isCancelled else {
+            if generation == startGeneration { stop() }
+            throw CancellationError()
+        }
         self.isRunning = true
-        installInputTap(on: startedEngine)
         refreshCurrentRoute()
     }
 
     func stop() {
+        generation &+= 1
         isRunning = false
         removeObservers()
-        cuePlayer?.stop()
-        cuePlayer = nil
-        let existingEngine = engine
-        engine = nil
+        let engineState = engineState
         onInputLevelChanged?(0)
 
-        Self.audioQueue.async {
-            if let existingEngine {
+        Self.enqueueAudioWork {
+            engineState.cuePlayer?.stop()
+            engineState.cuePlayer = nil
+            if let existingEngine = engineState.engine {
                 existingEngine.inputNode.removeTap(onBus: 0)
                 existingEngine.stop()
                 try? existingEngine.inputNode.setVoiceProcessingEnabled(false)
+                engineState.engine = nil
             }
             try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(false)
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -271,60 +295,62 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     }
 
     func toggleSpeakerOverride() {
-        guard !currentRoute.isHeadworn else { return }
+        guard isRunning, !currentRoute.isHeadworn else { return }
         preferSpeaker.toggle()
         let wantsSpeaker = preferSpeaker
-        Self.audioQueue.async { [weak self] in
+        Self.enqueueAudioWork { [weak self] in
             let session = AVAudioSession.sharedInstance()
-            try? session.overrideOutputAudioPort(wantsSpeaker ? .speaker : .none)
+            try? Self.configureSession(session, preferSpeaker: wantsSpeaker)
             Task { @MainActor [weak self] in
                 self?.refreshCurrentRoute()
             }
         }
     }
 
+    private nonisolated static func configureSession(_ session: AVAudioSession, preferSpeaker: Bool) throws {
+        var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP]
+        if preferSpeaker { options.insert(.defaultToSpeaker) }
+        try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+    }
+
     func playReadyCue() {
-        guard isRunning else { return }
-        let session = AVAudioSession.sharedInstance()
-        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
-        // If output volume is silenced, gracefully fall back to a light haptic tap.
-        guard session.outputVolume > 0.02 else {
-            AmberHaptics.trigger(.lightImpact)
-            return
-        }
-        let wavData = Self.makeReadyCueWAV()
-        if let player = try? AVAudioPlayer(data: wavData) {
-            player.volume = 0.28
-            player.prepareToPlay()
-            player.play()
-            cuePlayer = player
-        } else {
-            AmberHaptics.trigger(.lightImpact)
-        }
+        playCue(Self.readyCueWAV, volume: 0.28, hapticFallback: true)
     }
 
     func playSubtleThinkingCue() {
+        playCue(Self.makeSoftThinkingChimeWAV(), volume: 0.20, hapticFallback: false)
+    }
+
+    private nonisolated static let readyCueWAV = makeReadyCueWAV()
+
+    private func playCue(_ wavData: Data, volume: Float, hapticFallback: Bool) {
         guard isRunning else { return }
-        guard AVAudioSession.sharedInstance().outputVolume > 0.02 else { return }
-        let wavData = Self.makeSoftThinkingChimeWAV()
-        if let player = try? AVAudioPlayer(data: wavData) {
-            player.volume = 0.20
-            player.prepareToPlay()
-            player.play()
-            cuePlayer = player
+        let cueGeneration = generation
+        let engineState = engineState
+        Self.enqueueAudioWork { [weak self] in
+            if AVAudioSession.sharedInstance().outputVolume > 0.02,
+               let player = try? AVAudioPlayer(data: wavData) {
+                player.volume = volume
+                player.prepareToPlay()
+                if player.play() {
+                    engineState.cuePlayer = player
+                    return
+                }
+            }
+            if hapticFallback {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isRunning, self.generation == cueGeneration else { return }
+                    AmberHaptics.trigger(.lightImpact)
+                }
+            }
         }
     }
 
     // MARK: - Input Tap
 
-    private func installInputTap(on audioEngine: AVAudioEngine) {
-        let inputNode = audioEngine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { return }
-
+    private nonisolated func installInputTap(on inputNode: AVAudioInputNode, format: AVAudioFormat, generation: Int) {
         let sharedState = tapState
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { @Sendable [weak self] buffer, _ in
             guard let floatData = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
             let samples = UnsafeBufferPointer(start: floatData, count: Int(buffer.frameLength))
             let sampleRate = buffer.format.sampleRate
@@ -358,9 +384,9 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
             let copiedBuffer = Self.copyPCMBuffer(buffer)
 
             Task { @MainActor [weak self] in
-                guard let self, self.isRunning else { return }
+                guard let self, self.isRunning, self.generation == generation else { return }
                 if let copiedBuffer {
-                    self.onAudioBuffer?(copiedBuffer)
+                    self.onAudioBuffer?(copiedBuffer.buffer)
                 }
                 if shouldEmitLevel, let eval {
                     self.onInputLevelChanged?(eval.normalizedLevel)
@@ -375,7 +401,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         }
     }
 
-    private nonisolated static func copyPCMBuffer(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+    private nonisolated static func copyPCMBuffer(_ source: AVAudioPCMBuffer) -> PCMBufferTransfer? {
         guard let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength) else {
             return nil
         }
@@ -387,18 +413,19 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                 memcpy(dstFloat[ch], srcFloat[ch], bytes)
             }
         }
-        return copy
+        return PCMBufferTransfer(buffer: copy)
     }
 
     // MARK: - Route & Interruption Observers
 
-    private func installObserversIfNeeded() {
+    private func installObserversIfNeeded(generation: Int) {
         guard observerTokens.isEmpty else { return }
         let center = NotificationCenter.default
         observerTokens.append(
             center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.refreshCurrentRoute()
+                    guard let self, self.generation == generation else { return }
+                    self.refreshCurrentRoute()
                 }
             }
         )
@@ -406,7 +433,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
             center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
                 let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
                 Task { @MainActor [weak self] in
-                    guard let self, let rawType,
+                    guard let self, self.generation == generation, let rawType,
                           let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
                     self.onSessionInterrupted?(type == .began)
                 }

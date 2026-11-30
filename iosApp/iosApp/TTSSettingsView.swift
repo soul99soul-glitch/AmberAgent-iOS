@@ -11,6 +11,7 @@ struct TTSSettingsView: View {
 
     @State private var editingProfile: TtsEngineProfile?
     @State private var isCreatingProfile = false
+    @State private var profileDeletionFailed = false
 
     private var selectedLanguage: IOSAppLanguage {
         IOSAppLanguage(storedValue: appLanguage)
@@ -72,7 +73,7 @@ struct TTSSettingsView: View {
                 sharedSettings: sharedSettings,
                 initialProfile: nil
             ) { saved, apiKey in
-                sharedSettings.upsertTtsProfile(saved, apiKey: apiKey, activate: true)
+                sharedSettings.upsertTtsProfile(saved, apiKey: apiKey, activate: true) != nil
             }
         }
         .sheet(item: $editingProfile) { profile in
@@ -80,8 +81,11 @@ struct TTSSettingsView: View {
                 sharedSettings: sharedSettings,
                 initialProfile: profile
             ) { saved, apiKey in
-                sharedSettings.upsertTtsProfile(saved, apiKey: apiKey, activate: false)
+                sharedSettings.upsertTtsProfile(saved, apiKey: apiKey, activate: false) != nil
             }
+        }
+        .alert("暂时无法删除语音引擎，请重试。", isPresented: $profileDeletionFailed) {
+            Button("好", role: .cancel) {}
         }
     }
 
@@ -279,7 +283,7 @@ struct TTSSettingsView: View {
                             .accessibilityLabel("编辑 \(profile.name)")
 
                             Button {
-                                sharedSettings.deleteTtsProfile(id: profile.id)
+                                profileDeletionFailed = !sharedSettings.deleteTtsProfile(id: profile.id)
                             } label: {
                                 Image(systemName: "minus.circle.fill")
                                     .font(.system(size: 18))
@@ -426,7 +430,7 @@ struct TTSSettingsView: View {
 private struct TTSEngineEditorSheet: View {
     let sharedSettings: IOSSharedSettingsStore
     let initialProfile: TtsEngineProfile?
-    let onSave: (TtsEngineProfile, String?) -> Void
+    let onSave: (TtsEngineProfile, String?) -> Bool
 
     @Environment(\.dismiss) private var dismiss
 
@@ -448,7 +452,7 @@ private struct TTSEngineEditorSheet: View {
     init(
         sharedSettings: IOSSharedSettingsStore,
         initialProfile: TtsEngineProfile?,
-        onSave: @escaping (TtsEngineProfile, String?) -> Void
+        onSave: @escaping (TtsEngineProfile, String?) -> Bool
     ) {
         self.sharedSettings = sharedSettings
         self.initialProfile = initialProfile
@@ -488,14 +492,14 @@ private struct TTSEngineEditorSheet: View {
                         }
                     }
                     .onChange(of: provider) { _, newValue in
+                        if newValue != .openaiCompatible {
+                            linkedChatProviderId = nil
+                        }
                         if initialProfile == nil {
                             name = newValue.displayName
                             baseUrl = newValue.defaultBaseUrl
                             model = newValue.defaultModel
                             voiceId = newValue.defaultVoiceId
-                            if newValue != .openaiCompatible {
-                                linkedChatProviderId = nil
-                            }
                         }
                     }
 
@@ -530,20 +534,20 @@ private struct TTSEngineEditorSheet: View {
                 }
 
                 Section("连接与凭据（Key 仅存入本机钥匙串）") {
-                    TextField("Base URL", text: $baseUrl)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
                     if linkedChatProviderId == nil {
-                        TextField(
+                        TextField("Base URL", text: $baseUrl)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField(
                             hasExistingStoredKey ? "已保存 Key（留空保持不变，可粘贴新 Key）" : "粘贴 API Key",
                             text: $apiKeyInput
                         )
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     } else {
-                        Text("将直接复用所选聊天服务商的钥匙串 API Key。")
+                        LabeledContent("Base URL", value: openAIChatProviders.first { $0.id == linkedChatProviderId }?.baseUrl ?? baseUrl)
+                        Text("将复用所选聊天服务商的地址和钥匙串 API Key。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -632,7 +636,7 @@ private struct TTSEngineEditorSheet: View {
             validationMessage = "请先填写引擎名称。"
             return
         }
-        guard !trimmedUrl.isEmpty, URL(string: trimmedUrl) != nil else {
+        guard linkedChatProviderId != nil || CloudTTSClient.httpEndpoint(baseUrl: trimmedUrl, appending: "") != nil else {
             validationMessage = "请填写有效的 Base URL（例如 \(provider.defaultBaseUrl)）。"
             return
         }
@@ -655,7 +659,10 @@ private struct TTSEngineEditorSheet: View {
             instructions: instructions.trimmingCharacters(in: .whitespacesAndNewlines),
             streaming: true
         )
-        onSave(profile, trimmedKey.isEmpty ? nil : trimmedKey)
+        guard onSave(profile, trimmedKey.isEmpty ? nil : trimmedKey) else {
+            validationMessage = "暂时无法保存语音引擎，请检查所选服务商或稍后重试。"
+            return
+        }
         dismiss()
     }
 }

@@ -1,5 +1,6 @@
 import AVFoundation
 import Observation
+import os
 
 /// Unified iOS TTS player powering chat message read-aloud, settings previews,
 /// and low-latency streaming playback for full-duplex voice calls.
@@ -28,7 +29,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     @ObservationIgnored private var onFinishedAllCallback: (@MainActor () -> Void)?
     @ObservationIgnored private weak var attachedSettingsStore: IOSSharedSettingsStore?
     @ObservationIgnored private var isSystemStreamFinished = true
-    @ObservationIgnored private var playbackSessionToken = 0
+    @ObservationIgnored private var playbackActivationCancellation: OSAllocatedUnfairLock<Bool>?
 
     var isSpeaking = false
     var speakingMessageId: String?
@@ -143,7 +144,6 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
         stop()
-        playbackSessionToken &+= 1
         acquireAudioKeepAliveIfNeeded(manage: true)
         isSpeaking = true
         lastError = nil
@@ -189,6 +189,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         text: String,
         sharedSettings: IOSSharedSettingsStore? = nil
     ) {
+        guard !VoiceCallRuntimeRegistry.shared.hasActiveCall else { return }
         if isSpeaking && speakingMessageId == messageId {
             stop()
             return
@@ -218,8 +219,9 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         manageAudioKeepAlive: Bool = true,
         onFinishedAll: (@MainActor () -> Void)? = nil
     ) {
-        stop()
-        playbackSessionToken &+= 1
+        if activeStreamingConfig != nil || currentUtterance != nil {
+            stop()
+        }
         streamChunker.reset()
         onFinishedAllCallback = onFinishedAll
         speakingMessageId = messageId
@@ -283,7 +285,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
 
     /// Interrupts playback smoothly (50ms fade-out for cloud audio, immediate stop for system TTS).
     func interrupt(fadeOutMs: Int = 50) {
-        playbackSessionToken &+= 1
+        cancelPlaybackActivation()
         activeStreamingConfig = nil
         streamChunker.reset()
         onFinishedAllCallback = nil
@@ -361,6 +363,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         let callback = onFinishedAllCallback
         onFinishedAllCallback = nil
         activeStreamingConfig = nil
+        cancelPlaybackActivation()
         levelMeter.outputLevel = 0
         releaseAudioKeepAlive()
         isSpeaking = false
@@ -369,14 +372,20 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func preparePlaybackAudioSessionIfNeeded() {
-        // Off-main best-effort playback activation so chat read-aloud works even when silent switch is on.
-        DispatchQueue.global(qos: .userInitiated).async {
+        guard !VoiceCallRuntimeRegistry.shared.hasActiveCall else { return }
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        playbackActivationCancellation = cancelled
+        VoiceAudioPipeline.enqueueAudioWork {
+            guard !cancelled.withLock({ $0 }) else { return }
             let session = AVAudioSession.sharedInstance()
-            if session.category != .playAndRecord {
-                try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-                try? session.setActive(true)
-            }
+            try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+            if (try? session.setActive(true)) != nil { BackgroundAudioKeepAlive.recordMediaSessionActivation() }
         }
+    }
+
+    private func cancelPlaybackActivation() {
+        playbackActivationCancellation?.withLock { $0 = true }
+        playbackActivationCancellation = nil
     }
 
     private func acquireAudioKeepAliveIfNeeded(manage: Bool) {
@@ -424,12 +433,9 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         Task { @MainActor in
             guard let currentUtterance = self.currentUtterance,
                   ObjectIdentifier(currentUtterance) == utteranceID else { return }
-            self.currentUtterance = nil
-            self.levelMeter.outputLevel = 0
-            self.activeSystemUtteranceCompletion = nil
-            self.releaseAudioKeepAlive()
-            self.isSpeaking = false
-            self.speakingMessageId = nil
+            let finished = self.onFinishedAllCallback
+            self.interrupt(fadeOutMs: 0)
+            finished?()
         }
     }
 

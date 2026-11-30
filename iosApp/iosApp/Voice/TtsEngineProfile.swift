@@ -52,7 +52,7 @@ enum TtsProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
         case .system: ["system"]
         case .openaiCompatible: ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"]
         case .minimax: ["speech-2.6-turbo", "speech-2.8-hd", "speech-2.6-hd"]
-        case .cosyvoice: ["FunAudioLLM/CosyVoice2-0.5B", "cosyvoice-v2", "cosyvoice-v1"]
+        case .cosyvoice: ["FunAudioLLM/CosyVoice2-0.5B", "cosyvoice-v2", "cosyvoice-v3-flash"]
         }
     }
 
@@ -83,9 +83,8 @@ enum TtsProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
                 ("FunAudioLLM/CosyVoice2-0.5B:alex", "Alex（硅基流动）"),
                 ("FunAudioLLM/CosyVoice2-0.5B:anna", "Anna（硅基流动）"),
                 ("FunAudioLLM/CosyVoice2-0.5B:bella", "Bella（硅基流动）"),
-                ("longxiaochun", "龙小淳（DashScope）"),
-                ("longwan", "龙婉（DashScope）"),
-                ("longcheng", "龙橙（DashScope）")
+                ("longxiaochun_v2", "龙小淳（DashScope v2）"),
+                ("longanyang", "龙安洋（DashScope v3）")
             ]
         }
     }
@@ -252,18 +251,14 @@ extension IOSSharedSettingsStore {
     /// Saves or updates a cloud TTS profile. Any non-empty `apiKey` is persisted solely
     /// in the Keychain side-table (`IOSCredentialSideTable`), never in UserDefaults.
     @discardableResult
-    func upsertTtsProfile(_ profile: TtsEngineProfile, apiKey: String?, activate: Bool = false) -> TtsEngineProfile {
+    func upsertTtsProfile(_ profile: TtsEngineProfile, apiKey: String?, activate: Bool = false) -> TtsEngineProfile? {
         var updated = profile
         let keyRef = IOSCredentialSideTable.ttsApiKey(profileId: updated.id)
-        if let rawKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !rawKey.isEmpty {
-            if storeVoiceCredential(key: keyRef, value: rawKey) {
-                updated.apiKeyRef = keyRef
-            }
-        } else if updated.linkedChatProviderId != nil {
-            // Reusing a linked chat provider: clear any obsolete standalone TTS key if none was set.
-            if updated.apiKeyRef == nil {
-                _ = deleteVoiceCredential(key: keyRef)
-            }
+        if updated.linkedChatProviderId != nil {
+            guard updated.provider == .openaiCompatible, resolvedTtsApiKey(for: updated) != nil else { return nil }
+        } else if let rawKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !rawKey.isEmpty {
+            guard storeVoiceCredential(key: keyRef, value: rawKey) else { return nil }
+            updated.apiKeyRef = keyRef
         } else if updated.apiKeyRef == nil, loadVoiceCredential(key: keyRef) != nil {
             updated.apiKeyRef = keyRef
         }
@@ -281,16 +276,21 @@ extension IOSSharedSettingsStore {
         return updated
     }
 
-    func deleteTtsProfile(id: String) {
+    @discardableResult
+    func deleteTtsProfile(id: String) -> Bool {
         var settings = voiceSettings
-        guard let idx = settings.profiles.firstIndex(where: { $0.id == id }) else { return }
-        let removed = settings.profiles.remove(at: idx)
+        guard let idx = settings.profiles.firstIndex(where: { $0.id == id }) else { return true }
+        let removed = settings.profiles[idx]
         let keyRef = removed.apiKeyRef ?? IOSCredentialSideTable.ttsApiKey(profileId: removed.id)
-        _ = deleteVoiceCredential(key: keyRef)
+        if removed.apiKeyRef != nil || loadVoiceCredential(key: keyRef) != nil {
+            guard deleteVoiceCredential(key: keyRef) else { return false }
+        }
+        settings.profiles.remove(at: idx)
         if settings.activeTtsProfileId == id {
             settings.activeTtsProfileId = TtsEngineProfile.systemProfileId
         }
         voiceSettings = settings
+        return true
     }
 
     func hasStoredTtsApiKey(for profile: TtsEngineProfile) -> Bool {
@@ -299,12 +299,12 @@ extension IOSSharedSettingsStore {
     }
 
     func resolvedTtsApiKey(for profile: TtsEngineProfile) -> String? {
-        if let linkedId = profile.linkedChatProviderId, !linkedId.isEmpty,
-           let openAI = openAICompatibleProvider(byId: linkedId) {
+        if let linkedId = profile.linkedChatProviderId {
+            guard profile.provider == .openaiCompatible,
+                  let openAI = openAICompatibleProvider(byId: linkedId),
+                  CloudTTSClient.httpEndpoint(baseUrl: openAI.baseUrl, appending: "/audio/speech") != nil else { return nil }
             let trimmed = openAI.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && trimmed != IOSCredentialRedactor.mask {
-                return trimmed
-            }
+            return trimmed.isEmpty || trimmed == IOSCredentialRedactor.mask ? nil : trimmed
         }
         let keyRef = profile.apiKeyRef ?? IOSCredentialSideTable.ttsApiKey(profileId: profile.id)
         let loaded = loadVoiceCredential(key: keyRef)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -315,16 +315,13 @@ extension IOSSharedSettingsStore {
     }
 
     func resolvedTtsBaseUrl(for profile: TtsEngineProfile) -> String {
+        if let linkedId = profile.linkedChatProviderId, profile.provider == .openaiCompatible,
+           let openAI = openAICompatibleProvider(byId: linkedId) {
+            return openAI.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let explicit = profile.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         if !explicit.isEmpty {
             return explicit
-        }
-        if let linkedId = profile.linkedChatProviderId, !linkedId.isEmpty,
-           let openAI = openAICompatibleProvider(byId: linkedId) {
-            let linkedUrl = openAI.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !linkedUrl.isEmpty {
-                return linkedUrl
-            }
         }
         return profile.provider.defaultBaseUrl
     }
@@ -350,12 +347,10 @@ extension IOSSharedSettingsStore {
             : settings.cloudAsrModel.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // 1. Explicit linked chat provider
-        if let linkedId = settings.cloudAsrLinkedProviderId, !linkedId.isEmpty,
-           let openAI = openAICompatibleProvider(byId: linkedId) {
-            let url = settings.cloudAsrBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedUrl = url.isEmpty ? openAI.baseUrl : url
+        if let linkedId = settings.cloudAsrLinkedProviderId, !linkedId.isEmpty {
+            guard let openAI = openAICompatibleProvider(byId: linkedId) else { return ("", nil, model) }
             let key = openAI.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (resolvedUrl, key.isEmpty ? nil : key, model)
+            return (openAI.baseUrl, key.isEmpty || key == IOSCredentialRedactor.mask ? nil : key, model)
         }
 
         // 2. Standalone cloud ASR Keychain key
@@ -367,12 +362,11 @@ extension IOSSharedSettingsStore {
         }
 
         // 3. Opportunistically reuse the first enabled OpenAI-compatible provider with a key
-        if let fallback = firstOpenAICompatibleProviderWithKey() {
-            let url = settings.cloudAsrBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (url.isEmpty ? fallback.baseUrl : url, fallback.apiKey, model)
+        let url = settings.cloudAsrBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if url.isEmpty, let fallback = firstOpenAICompatibleProviderWithKey() {
+            return (fallback.baseUrl, fallback.apiKey, model)
         }
 
-        let url = settings.cloudAsrBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         return (url.isEmpty ? "https://api.openai.com/v1" : url, nil, model)
     }
 

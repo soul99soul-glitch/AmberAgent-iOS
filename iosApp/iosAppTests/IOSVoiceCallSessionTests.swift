@@ -166,6 +166,44 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertFalse(session.keepsCallSurfaceVisible)
     }
 
+    func testHangupWhilePermissionPromptIsPendingDoesNotConnectLate() async {
+        let settings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let permission = DeferredVoiceCallPermissionChecker()
+        let pipeline = StubVoiceAudioPipeline()
+        let session = VoiceCallSession(permissionChecker: permission, audioPipeline: pipeline, ttsPlayer: IOSTTSPlayer())
+
+        let start = Task { await session.startCall(viewModel: vm, sharedSettings: settings) }
+        await fulfillment(of: [permission.requested], timeout: 2)
+        XCTAssertEqual(session.phase, .connecting)
+        session.endCall()
+        permission.continuation?.resume(returning: (true, nil, false))
+        await start.value
+
+        XCTAssertFalse(session.isActive)
+        XCTAssertFalse(pipeline.started)
+        XCTAssertEqual(pipeline.readyCueCount, 0)
+        XCTAssertFalse(VoiceCallRuntimeRegistry.shared.isActive(forConversationId: vm.currentConversationId?.toHexDashString()))
+    }
+
+    func testRemoteVoiceReplyRequiresMatchingReceiptAndIgnoresOtherReplies() {
+        let receipt = MacGatewayCloudDialogueReceipt(
+            eventId: "input", requestId: "request", topicId: "topic", workItemIds: ["work"],
+            state: .received, replayed: false, soulRevision: nil
+        )
+        var result = MacGatewayCloudDialogueEvent(
+            seq: 2, id: "event", kind: .taskResult, role: "assistant", text: "完成回复",
+            topicId: "topic", workItemId: "other", outcome: .completed, causedByRequestId: "other-request"
+        )
+        XCTAssertFalse(CascadedVoiceCallTransport.isReply(result, to: receipt))
+        result.workItemId = "work"
+        XCTAssertFalse(CascadedVoiceCallTransport.isReply(result, to: receipt))
+        result.causedByRequestId = "request"
+        XCTAssertTrue(CascadedVoiceCallTransport.isReply(result, to: receipt))
+        result.kind = .processEvent
+        XCTAssertFalse(CascadedVoiceCallTransport.isReply(result, to: receipt))
+    }
+
     func testSessionDefaultsToInlineTalkBarCoversFineGrainedStatesReadyCueBackchannelsAndTimelineSummary() async {
         let sharedSettings = makeIsolatedSettingsStore()
         let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
@@ -243,13 +281,19 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertEqual(session.phase, .speaking)
         XCTAssertTrue(pipeline.lastIsAgentSpeaking)
 
-        // 6. Barge-in triggers 50ms fade-out, cancels generation, briefly shows .interrupted + fires medium impact haptic
+        // Automatic voice detection must keep the current turn until speech is classified.
         pipeline.onBargeInDetected?()
+        asr.onFinalTranscript?("嗯。")
+        XCTAssertEqual(session.phase, .speaking)
+        XCTAssertEqual(transport.cancelCount, 0)
+
+        // Manual interruption still fades audio immediately.
+        session.interruptAndListen()
         XCTAssertEqual(session.phase, .interrupted)
         XCTAssertEqual(session.interruptedHapticToken, 1)
         XCTAssertEqual(transport.cancelCount, 1)
         XCTAssertEqual(audioBackend.lastInterruptFadeOutMs, 50)
-        XCTAssertEqual(asr.startCount, 2)
+        XCTAssertEqual(asr.startCount, 4)
 
         // Lightweight backchannel right after interruption settles back to listening without spawning a redundant turn
         asr.onFinalTranscript?("好的")
@@ -314,8 +358,24 @@ private struct StubPermissionChecker: VoiceCallPermissionChecking {
 }
 
 @MainActor
+private final class DeferredVoiceCallPermissionChecker: VoiceCallPermissionChecking {
+    let requested = XCTestExpectation(description: "Microphone permission requested")
+    var continuation: CheckedContinuation<(granted: Bool, message: String?, needsSettings: Bool), Never>?
+
+    func ensurePermissions(requireSpeechRecognition: Bool) async -> (granted: Bool, message: String?, needsSettings: Bool) {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            requested.fulfill()
+        }
+    }
+
+    func openAppSettings() {}
+}
+
+@MainActor
 private final class StubVoiceAudioPipeline: VoiceAudioPipelineControlling {
     var currentRoute: VoiceAudioRoute = .speaker
+    var supportsAutomaticBargeIn = true
     var isMuted = false
     var onAudioBuffer: ((AVAudioPCMBuffer) -> Void)?
     var onInputLevelChanged: ((Float) -> Void)?

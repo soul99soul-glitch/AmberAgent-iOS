@@ -126,7 +126,7 @@ final class IOSVoiceTTSTests: XCTestCase {
             streaming: true
         )
 
-        let saved = store.upsertTtsProfile(profile, apiKey: secretKey, activate: true)
+        let saved = try XCTUnwrap(store.upsertTtsProfile(profile, apiKey: secretKey, activate: true))
         XCTAssertEqual(store.activeTtsProfile().id, saved.id)
         XCTAssertEqual(store.resolvedTtsApiKey(for: saved), secretKey)
 
@@ -169,7 +169,7 @@ final class IOSVoiceTTSTests: XCTestCase {
             id: "openai-linked",
             name: "复用 OpenAI TTS",
             provider: .openaiCompatible,
-            baseUrl: "",
+            baseUrl: "https://unrelated.example.com/v1",
             apiKeyRef: nil,
             linkedChatProviderId: providerId,
             groupId: nil,
@@ -179,9 +179,54 @@ final class IOSVoiceTTSTests: XCTestCase {
             instructions: "温暖自然",
             streaming: true
         )
-        let saved = store.upsertTtsProfile(linkedProfile, apiKey: nil, activate: true)
+        let saved = try XCTUnwrap(store.upsertTtsProfile(linkedProfile, apiKey: nil, activate: true))
         XCTAssertEqual(store.resolvedTtsApiKey(for: saved), "sk-reused-chat-key")
         XCTAssertEqual(store.resolvedTtsBaseUrl(for: saved), "https://proxy.example.com/v1")
+
+        var settings = store.voiceSettings
+        settings.cloudAsrBaseUrl = linkedProfile.baseUrl
+        store.voiceSettings = settings
+        XCTAssertNil(store.resolvedCloudAsrConfiguration().apiKey)
+        settings.cloudAsrLinkedProviderId = providerId
+        store.voiceSettings = settings
+        XCTAssertEqual(store.resolvedCloudAsrConfiguration().baseUrl, "https://proxy.example.com/v1")
+        XCTAssertEqual(store.resolvedCloudAsrConfiguration().apiKey, "sk-reused-chat-key")
+    }
+
+    func testVoiceAPIEndpointsPreserveQueryAndUseOfficialRoot() {
+        XCTAssertEqual(
+            CloudTTSClient.buildOpenAISpeechEndpoint(baseUrl: "https://api.openai.com/?region=cn")?.absoluteString,
+            "https://api.openai.com/v1/audio/speech?region=cn"
+        )
+        XCTAssertEqual(
+            CloudWhisperASRService.buildTranscriptionEndpoint(baseUrl: "https://proxy.example.com/api/audio/transcriptions?version=2")?.absoluteString,
+            "https://proxy.example.com/api/audio/transcriptions?version=2"
+        )
+        XCTAssertNil(CloudTTSClient.buildOpenAISpeechEndpoint(baseUrl: "proxy.example.com/v1"))
+        XCTAssertEqual(
+            CloudTTSClient.buildDashScopeSpeechEndpoint(baseUrl: "https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")?.path,
+            "/api/v1/services/audio/tts/SpeechSynthesizer"
+        )
+        XCTAssertNil(CloudTTSClient.buildDashScopeSpeechEndpoint(baseUrl: "https://api.siliconflow.cn/v1"))
+    }
+
+    func testProviderCancellationErrorDrainsActiveQueueThroughFallback() async {
+        let player = StreamingAudioPlayer(synthesizer: CancellingCloudTTSSynthesizer(), backend: MockStreamingAudioBackend())
+        let done = XCTestExpectation(description: "Playback queue drained")
+        var fallbackText: [String] = []
+        player.onFallbackToSystem = { text, _, finished in
+            fallbackText.append(text)
+            finished()
+        }
+        player.onDidFinishAll = { done.fulfill() }
+        let profile = TtsEngineProfile.systemDefault(speed: 1)
+        player.startSession(config: .init(profile: profile, apiKey: "test", baseUrl: ""))
+        player.enqueue(sentence: "第一句")
+        player.enqueue(sentence: "第二句")
+        player.markStreamFinished()
+        await fulfillment(of: [done], timeout: 2)
+        XCTAssertEqual(fallbackText, ["第一句", "第二句"])
+        XCTAssertFalse(player.isPlayingOrPending)
     }
 
     // MARK: - Cloud TTS Protocol & Fallback to System TTS
@@ -293,6 +338,12 @@ final class IOSVoiceTTSTests: XCTestCase {
 }
 
 // MARK: - Test Doubles
+
+private struct CancellingCloudTTSSynthesizer: CloudTTSSynthesizing {
+    func synthesize(text: String, profile: TtsEngineProfile, apiKey: String?, resolvedBaseUrl: String) async throws -> CloudTTSAudioChunk {
+        throw CancellationError()
+    }
+}
 
 private final class MockCloudTTSSynthesizer: CloudTTSSynthesizing, @unchecked Sendable {
     let delayNanoseconds: UInt64
