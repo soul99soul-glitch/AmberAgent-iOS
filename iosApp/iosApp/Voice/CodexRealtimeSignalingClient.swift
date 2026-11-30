@@ -55,10 +55,12 @@ enum CodexRealtimeError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Constants matching `openai/codex@6aaac694` (`realtime_call.rs`, `methods.rs`, `methods_frameless_bidi.rs`).
+/// Constants matching `openai/codex/main` (`realtime_conversation.rs`, `requests/headers.rs`, `methods_frameless_bidi.rs`).
 enum CodexRealtimeConstants {
     static let defaultCodexBaseURL = URL(string: "https://chatgpt.com/backend-api/codex")!
-    static let defaultModel = "gpt-live-1-codex"
+    static let defaultModel = "gpt-live-1.1-codex"
+    static let alphaHeaderName = "OpenAI-Alpha"
+    static let alphaHeaderValue = "quicksilver=v2"
     static let sidebandBaseURL = "wss://api.openai.com/v1/live"
     static let sideband404RetryDelaysMs: [Int] = [100, 300, 800]
     static let maxContextChunkBytes = 500
@@ -196,14 +198,10 @@ enum CodexRealtimeWireProtocol {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/sdp, text/plain, */*", forHTTPHeaderField: "Accept")
 
+        let _ = voice
         var sessionPayload: [String: Any] = [
             "model": model,
             "instructions": instructions,
-            "audio": [
-                "output": [
-                    "voice": voice.rawValue
-                ]
-            ],
             "delegation": [
                 "type": "client",
                 "ack_filler": true
@@ -329,7 +327,13 @@ enum CodexRealtimeWireProtocol {
            !accountId.isEmpty {
             request.setValue(accountId, forHTTPHeaderField: "ChatGPT-Account-Id")
         }
+        request.setValue(
+            CodexRealtimeConstants.alphaHeaderValue,
+            forHTTPHeaderField: CodexRealtimeConstants.alphaHeaderName
+        )
+        request.setValue(IOSCodexOAuthConstants.originator, forHTTPHeaderField: "originator")
         request.setValue(sessionId, forHTTPHeaderField: "x-session-id")
+        request.setValue(sessionId, forHTTPHeaderField: "session-id")
     }
 
     // MARK: - Frameless Bidi Event Parsing (7 Event Types)

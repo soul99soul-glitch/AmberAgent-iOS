@@ -212,12 +212,12 @@ enum IOSVoiceCallEngineMode: String, Codable, CaseIterable, Identifiable, Sendab
         case .cascaded:
             "兼容任意已配置聊天模型与云端流式 TTS，直接沿用当前对话与本地/Mac/云端完整能力"
         case .codexRealtime:
-            "WebRTC 直连 ChatGPT 语音通道（gpt-live-1-codex），超低延迟全双工真人语音，遇工具自动委派给 Amber 主脑"
+            "WebRTC 直连 ChatGPT 语音通道（gpt-live-1.1-codex），超低延迟全双工真人语音，遇工具自动委派给 Amber 主脑"
         }
     }
 }
 
-/// Official ChatGPT / Codex Realtime v3 voices (`gpt-live-1-codex`).
+/// Official ChatGPT / Codex Realtime v3 voices (`gpt-live-1.1-codex`).
 enum CodexRealtimeVoice: String, Codable, CaseIterable, Identifiable, Sendable {
     case cove
     case juniper

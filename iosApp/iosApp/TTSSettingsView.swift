@@ -88,7 +88,7 @@ struct TTSSettingsView: View {
                 providerId: IOSCodexVoiceAuthSlot.providerId,
                 navigationTitle: "ChatGPT 语音通道",
                 headerTitle: "登录 ChatGPT 语音通道 (Codex)",
-                headerSubtitle: "独立授权极速实时语音通道（WebRTC · gpt-live-1-codex），不影响你现有的官方 SIWC 或其他聊天服务商配置。",
+                headerSubtitle: "独立授权极速实时语音通道（WebRTC · gpt-live-1.1-codex），不影响你现有的官方 SIWC 或其他聊天服务商配置。",
                 showsModelRefresh: false,
                 onAuthModeChange: { _ in
                     refreshVoiceAuthState()
@@ -185,8 +185,8 @@ struct TTSSettingsView: View {
                 TTSSelectableEngineRow(
                     title: IOSVoiceCallEngineMode.codexRealtime.title,
                     subtitle: codexAccount.map {
-                        "已连接（\($0.displayLabel)）· WebRTC 直连 gpt-live-1-codex，低延迟全双工，遇工具自动委派 Amber 主脑"
-                    } ?? "WebRTC 直连 gpt-live-1-codex，低延迟全双工；在下方授权 ChatGPT 语音通道即可使用",
+                        "已连接（\($0.displayLabel)）· WebRTC 直连 gpt-live-1.1-codex，低延迟全双工，遇工具自动委派 Amber 主脑"
+                    } ?? "WebRTC 直连 gpt-live-1.1-codex，低延迟全双工；在下方授权 ChatGPT 语音通道即可使用",
                     badge: isCodexSelected ? "使用中" : (codexAccount != nil ? "已就绪" : "未登录"),
                     isSelected: isCodexSelected
                 ) {

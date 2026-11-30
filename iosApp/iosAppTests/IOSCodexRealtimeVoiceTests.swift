@@ -49,7 +49,10 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
 
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer secret-access-token-do-not-log")
         XCTAssertEqual(request.value(forHTTPHeaderField: "ChatGPT-Account-Id"), "acct_123456")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "OpenAI-Alpha"), "quicksilver=v2")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "originator"), IOSCodexOAuthConstants.originator)
         XCTAssertEqual(request.value(forHTTPHeaderField: "x-session-id"), sessionId)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "session-id"), sessionId)
         XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
 
         let bodyData = try XCTUnwrap(request.httpBody)
@@ -57,11 +60,9 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         XCTAssertEqual(body["sdp"] as? String, offerSDP)
 
         let session = try XCTUnwrap(body["session"] as? [String: Any])
-        XCTAssertEqual(session["model"] as? String, "gpt-live-1-codex")
+        XCTAssertEqual(session["model"] as? String, "gpt-live-1.1-codex")
         XCTAssertEqual(session["instructions"] as? String, "你是 Amber，用自然口语聊天。")
-        let audio = try XCTUnwrap(session["audio"] as? [String: Any])
-        let output = try XCTUnwrap(audio["output"] as? [String: Any])
-        XCTAssertEqual(output["voice"] as? String, "juniper")
+        XCTAssertNil(session["audio"], "Frameless Bidi (quicksilver=v2) session payload must omit audio")
         let delegation = try XCTUnwrap(session["delegation"] as? [String: Any])
         XCTAssertEqual(delegation["type"] as? String, "client")
         XCTAssertEqual(delegation["ack_filler"] as? Bool, true)
@@ -176,7 +177,10 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         XCTAssertEqual(capturedRequests.first?.url?.absoluteString, "wss://api.openai.com/v1/live/rtc_test_001")
         XCTAssertEqual(capturedRequests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer tok_live")
         XCTAssertEqual(capturedRequests.first?.value(forHTTPHeaderField: "ChatGPT-Account-Id"), "acct_1")
+        XCTAssertEqual(capturedRequests.first?.value(forHTTPHeaderField: "OpenAI-Alpha"), "quicksilver=v2")
+        XCTAssertEqual(capturedRequests.first?.value(forHTTPHeaderField: "originator"), IOSCodexOAuthConstants.originator)
         XCTAssertEqual(capturedRequests.first?.value(forHTTPHeaderField: "x-session-id"), "sess-1")
+        XCTAssertEqual(capturedRequests.first?.value(forHTTPHeaderField: "session-id"), "sess-1")
 
         await client.closeGracefully()
     }
@@ -655,7 +659,7 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         XCTAssertEqual(IOSVoiceCallEngineMode.codexRealtime.title, "ChatGPT 极速语音")
         XCTAssertFalse(IOSVoiceCallEngineMode.codexRealtime.title.contains("WebRTC"))
         XCTAssertTrue(IOSVoiceCallEngineMode.codexRealtime.detail.contains("WebRTC"))
-        XCTAssertTrue(IOSVoiceCallEngineMode.codexRealtime.detail.contains("gpt-live-1-codex"))
+        XCTAssertTrue(IOSVoiceCallEngineMode.codexRealtime.detail.contains("gpt-live-1.1-codex"))
 
         let errorText = CodexRealtimeError.notSignedIn.errorDescription ?? ""
         XCTAssertTrue(errorText.contains("设置 → 语音与朗读"))
