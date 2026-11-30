@@ -148,6 +148,9 @@ final class ChatRunTerminalCommit {
                 inputDigest, conversationHex, nil
             )
             guard didRecordRun else {
+                ChatBotCollaborationRunner.shared.notifyRunTerminated(
+                    runId: runId, conversationId: conversationHex, succeeded: false, messages: [], baselineMessageIds: []
+                )
                 return .recordRejected
             }
             if succeeded {
@@ -171,6 +174,13 @@ final class ChatRunTerminalCommit {
             await dependencies.liveActivityController.end(
                 runId: runId,
                 presentation: succeeded ? .completed() : .failed()
+            )
+            ChatBotCollaborationRunner.shared.notifyRunTerminated(
+                runId: runId,
+                conversationId: conversationHex,
+                succeeded: false,
+                messages: bindings.getMessages(),
+                baselineMessageIds: Set(run.displayBaseline.map(ChatMessageProjector.messageId(for:)))
             )
             return .recorded(
                 event: succeeded ? .generationCompleted : .generationFailed,
@@ -267,6 +277,14 @@ final class ChatRunTerminalCommit {
         if didPersist, !miniAppFailed, let conversationId {
             bindings.scheduleMemoryExtraction(conversationId, run.displayBaseline, finalSnapshot)
         }
+        let baselineIds = Set(run.displayBaseline.map(ChatMessageProjector.messageId(for:)))
+        ChatBotCollaborationRunner.shared.notifyRunTerminated(
+            runId: runId,
+            conversationId: conversationHex,
+            succeeded: didPersist && !miniAppFailed,
+            messages: finalSnapshot,
+            baselineMessageIds: baselineIds
+        )
         return .recorded(
             event: didPersist && !miniAppFailed ? .generationCompleted : .generationFailed,
             status: terminalStatus, succeeded: didPersist && !miniAppFailed, cancelled: false
@@ -377,6 +395,13 @@ final class ChatRunTerminalCommit {
         if !didPersist {
             print("[AmberChat] Failed to persist kernel failure terminal run=\(runId)")
         }
+        ChatBotCollaborationRunner.shared.notifyRunTerminated(
+            runId: runId,
+            conversationId: conversationHex,
+            succeeded: false,
+            messages: updated,
+            baselineMessageIds: Set(run.displayBaseline.map(ChatMessageProjector.messageId(for:)))
+        )
         return .recorded(event: .generationFailed, status: terminalStatus, succeeded: false, cancelled: false)
     }
 
@@ -462,6 +487,13 @@ final class ChatRunTerminalCommit {
             conversationId: conversationHex,
             presentation: terminalPresentation,
             summary: terminalSummary
+        )
+        ChatBotCollaborationRunner.shared.notifyRunTerminated(
+            runId: runId,
+            conversationId: conversationHex,
+            succeeded: false,
+            messages: messages,
+            baselineMessageIds: Set(run.displayBaseline.map(ChatMessageProjector.messageId(for:)))
         )
         await dependencies.liveActivityController.end(
             runId: runId,

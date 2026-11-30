@@ -452,6 +452,10 @@ struct ChatToolStepModel: Identifiable {
         "soul_import": "更新核心指令",
         "agent_soul_get": "查看角色设定",
         "agent_soul_update": "更新角色设定",
+        BotCollaborationToolCatalog.createToolName: "创建专职 Bot",
+        BotCollaborationToolCatalog.listToolName: "查看专职 Bot",
+        BotCollaborationToolCatalog.sendMessageToolName: "Bot 协作传话",
+        IOSMessageReactionToolCatalog.toolName: "贴表情回应",
         "skill_enable": "启用技能",
         "skill_disable": "禁用技能",
         "mcp_list": "列出 MCP",
@@ -544,6 +548,14 @@ struct ChatToolStepModel: Identifiable {
             return Self.localized("正在查看角色设定")
         case "agent_soul_update":
             return Self.localized("正在更新角色设定")
+        case BotCollaborationToolCatalog.createToolName:
+            return Self.localized("正在创建专职 Bot")
+        case BotCollaborationToolCatalog.listToolName:
+            return Self.localized("正在查看专职 Bot")
+        case BotCollaborationToolCatalog.sendMessageToolName:
+            return Self.localized("正在向专职 Bot 传话")
+        case IOSMessageReactionToolCatalog.toolName:
+            return Self.localized("正在贴表情回应")
         case "search_web":
             raw = searchQuery(from: input)
             verb = "正在查找"

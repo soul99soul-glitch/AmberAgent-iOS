@@ -1185,7 +1185,9 @@ struct CloudDialogueMessageRow: View {
                         reactions: reactions,
                         animatedKeys: animatedReactionKeys,
                         canToggleUserReaction: canReact,
-                        onToggleUserReaction: onToggleReaction
+                        onToggleUserReaction: onToggleReaction,
+                        overlappingBubble: true,
+                        isUserBubble: true
                     )
                 }
             }
@@ -1210,7 +1212,9 @@ struct CloudDialogueMessageRow: View {
                         reactions: reactions,
                         animatedKeys: animatedReactionKeys,
                         canToggleUserReaction: canReact,
-                        onToggleUserReaction: onToggleReaction
+                        onToggleUserReaction: onToggleReaction,
+                        overlappingBubble: true,
+                        isUserBubble: false
                     )
                 }
                 if !event.displaySourceAnnotations.isEmpty {

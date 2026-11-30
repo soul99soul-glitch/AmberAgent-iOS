@@ -53,6 +53,8 @@ struct ChatView: View {
     @State var isPresentingPersonaStudio = false
     @State var isPresentingEmbodimentHome = false
     @State var isPresentingCloudGatewaySettings = false
+    @State var editingSpecialistBot: SpecialistBot? = nil
+    @State var isPresentingCreateSpecialistBot = false
     @State var multiDeviceSettingsInitialTab: AmberMultiDeviceTab? = nil
     @State var duetSelectedToolTarget: ToolDetailTarget?
     @State var activeMacApprovalCard: MacGatewayApprovalCardItem?
@@ -91,8 +93,34 @@ struct ChatView: View {
         self._composerState = State(initialValue: initialComposerState)
     }
 
+    var activeSpecialistBot: SpecialistBot? {
+        SpecialistBotStore.shared.findByConversationId(currentConversationIdString)
+    }
+
+    private var specialistBotSlotCount: Int {
+        1 + SpecialistBotStore.shared.bots.count
+    }
+
+    private var activeSpecialistBotSlotIndex: Int {
+        guard let active = activeSpecialistBot,
+              let idx = SpecialistBotStore.shared.bots.firstIndex(where: { $0.id == active.id }) else {
+            return 0
+        }
+        return idx + 1
+    }
+
+    private var runningConversationIdSet: Set<String> {
+        var ids = Set<String>()
+        for run in viewModel.runRegistry.allRuns where run.hasActiveOrQueuedTask || run.state.isLoading {
+            if let hex = run.state.conversationId?.toHexDashString().lowercased() {
+                ids.insert(hex)
+            }
+        }
+        return ids
+    }
+
     private var isCloudHostActive: Bool {
-        MacGatewayStore.shared.connection != nil && MacGatewayStore.shared.isCloudMainDialogueSelected
+        activeSpecialistBot == nil && MacGatewayStore.shared.connection != nil && MacGatewayStore.shared.isCloudMainDialogueSelected
     }
 
     private var topBarContentClearance: CGFloat {
@@ -403,6 +431,9 @@ struct ChatView: View {
             AmberDuetWorkspaceDrawerSheet(
                 conversationStore: conversationStore,
                 gateway: MacGatewayStore.shared,
+                sharedSettings: sharedSettings,
+                specialistBotStore: SpecialistBotStore.shared,
+                runningConversationIds: runningConversationIdSet,
                 onSelectConversation: { id in
                     Task { _ = await openSubAgentSourceConversation(id.toHexDashString()) }
                 },
@@ -410,15 +441,52 @@ struct ChatView: View {
                     startNewChatTopic()
                 },
                 onOpenAllHistory: {
-                    // 旧首页已从「根」降为「会话管理」页：从抽屉里显式 push，
-                    // 不再依赖「back 到根就是首页」这种隐含关系。
                     router.navigate(to: .home)
                 },
                 onNavigate: { destination in
                     router.navigate(to: destination)
+                },
+                onSelectMain: {
+                    Task { await selectMainPersonaConversation() }
+                },
+                onSelectSpecialistBot: { bot in
+                    Task { await selectSpecialistBotConversation(bot) }
+                },
+                onCreateSpecialistBot: {
+                    isPresentingCreateSpecialistBot = true
+                },
+                onOpenEmbodimentHome: {
+                    isPresentingEmbodimentHome = true
                 }
             )
             .amberFloatingSheet(detents: AmberDuetWorkspaceDrawerSheet.preferredPresentationDetents)
+        }
+        .sheet(isPresented: $isPresentingCreateSpecialistBot) {
+            SpecialistBotEditorSheet(
+                bot: nil,
+                store: SpecialistBotStore.shared,
+                onSaved: { created in
+                    Task { await selectSpecialistBotConversation(created) }
+                }
+            )
+            .amberFloatingSheet(detents: [.large])
+        }
+        .sheet(item: $editingSpecialistBot) { bot in
+            SpecialistBotEditorSheet(
+                bot: bot,
+                store: SpecialistBotStore.shared,
+                onSaved: { _ in
+                    syncIslandPresentation()
+                },
+                onDeleted: { removed in
+                    let isViewingRemoved = currentConversationIdString?
+                        .caseInsensitiveCompare(removed.conversationId) == .orderedSame
+                    if isViewingRemoved {
+                        Task { await selectMainPersonaConversation() }
+                    }
+                }
+            )
+            .amberFloatingSheet(detents: [.large])
         }
         .sheet(isPresented: $isPresentingEmbodimentHome) {
             // 顶部形象点击 → 形象人设（人设/记忆/灵感）；「更换形象」二级进原有配置页。
@@ -707,6 +775,7 @@ struct ChatView: View {
         viewModel.conversationStore = conversationStore
         viewportState = ChatViewportState()
         viewModel.reloadFromStore(reason: .initialLoad)
+        SpecialistBotStore.shared.setActiveViewedConversation(currentConversationIdString)
         refreshChatListSummary(resetTitleSeed: true)
         repairCurrentChatModelIfNeeded()
         if let handoff = IOSWebMountContentHandoffStore.shared.consumeChatHandoff() {
@@ -724,7 +793,76 @@ struct ChatView: View {
         islandHoldToken &+= 1
         islandPresentation = nil
         viewModel.reloadFromStore(reason: .conversationSwitch)
+        SpecialistBotStore.shared.setActiveViewedConversation(currentConversationIdString)
         refreshChatListSummary(resetTitleSeed: true)
+    }
+
+    @MainActor
+    func selectSpecialistBotConversation(_ bot: SpecialistBot) async {
+        // Remember current non-bot main conversation before switching into a Specialist Bot.
+        SpecialistBotStore.shared.rememberMainConversationIfApplicable(currentConversationIdString)
+        guard let targetUuid = IOSOrchestrationLaunchPolicy.parseKotlinUuid(bot.conversationId) else {
+            return
+        }
+        guard conversationStore.currentConversation?.id != targetUuid else {
+            SpecialistBotStore.shared.setActiveViewedConversation(bot.conversationId)
+            return
+        }
+        guard viewModel.prepareForConversationChange(to: targetUuid) else { return }
+        _ = await conversationStore.ensureAndSelectConversation(id: targetUuid, title: bot.name)
+        SpecialistBotStore.shared.setActiveViewedConversation(bot.conversationId)
+    }
+
+    @MainActor
+    func selectMainPersonaConversation() async {
+        let store = SpecialistBotStore.shared
+        // 1. Prefer remembered non-bot main conversation ID if still available.
+        if let remembered = store.mainConversationId,
+           !store.isSpecialistBotConversation(remembered),
+           let uuid = IOSOrchestrationLaunchPolicy.parseKotlinUuid(remembered) {
+            if conversationStore.currentConversation?.id == uuid {
+                store.setActiveViewedConversation(remembered)
+                return
+            }
+            if viewModel.prepareForConversationChange(to: uuid),
+               await conversationStore.selectConversationIfAvailable(id: uuid) {
+                store.setActiveViewedConversation(remembered)
+                return
+            }
+        }
+        // 2. Fall back to the latest non-bot, non-dedicated conversation summary (preserving all history).
+        if let fallback = conversationStore.summaries.first(where: { summary in
+            let hex = summary.id.toHexDashString()
+            return !store.isSpecialistBotConversation(hex)
+                && !IOSPhoneAutomationLines.shared.isDedicated(conversationID: hex)
+        }) {
+            if viewModel.prepareForConversationChange(to: fallback.id),
+               await conversationStore.selectConversationIfAvailable(id: fallback.id) {
+                store.setActiveViewedConversation(fallback.id.toHexDashString())
+                return
+            }
+        }
+        // 3. Otherwise create a fresh main conversation cleanly.
+        await viewModel.startNewConversation()
+        store.setActiveViewedConversation(currentConversationIdString)
+    }
+
+    @MainActor
+    func swipeSpecialistBotSlot(delta: Int) async {
+        let bots = SpecialistBotStore.shared.bots
+        let slotCount = 1 + bots.count
+        guard slotCount > 1 else { return }
+        let currentIndex = activeSpecialistBotSlotIndex
+        let nextIndex = (currentIndex + delta + slotCount) % slotCount
+        guard nextIndex != currentIndex else { return }
+        if nextIndex == 0 {
+            await selectMainPersonaConversation()
+        } else {
+            let botIndex = nextIndex - 1
+            if bots.indices.contains(botIndex) {
+                await selectSpecialistBotConversation(bots[botIndex])
+            }
+        }
     }
 
     private func handleBackgroundJobTerminated(_ event: IOSChatBackgroundJobTerminalEvent) {
@@ -1067,8 +1205,19 @@ struct ChatView: View {
             onRecapNextStep: fillRecapNextStep,
             backgroundRunningCount: viewModel.activeTaskRunIdsForCurrentConversation.count,
             isModalSheetPresented: isAnyModalSheetPresented,
+            hasUnreadOtherBots: SpecialistBotStore.shared.hasUnreadExcluding(currentConversationId: currentConversationIdString),
+            activeSpecialistBot: activeSpecialistBot,
+            botSlotCount: specialistBotSlotCount,
+            activeBotSlotIndex: activeSpecialistBotSlotIndex,
+            onSwipeBot: { delta in
+                Task { await swipeSpecialistBotSlot(delta: delta) }
+            },
             onAvatarTap: {
-                isPresentingEmbodimentHome = true
+                if let bot = activeSpecialistBot {
+                    editingSpecialistBot = bot
+                } else {
+                    isPresentingEmbodimentHome = true
+                }
             },
             dialogue: AnyView(dialogue)
         )
@@ -1133,6 +1282,8 @@ struct ChatView: View {
                 topContentClearance: topBarContentClearance
             )
             .environment(\.chatMessageInteractionStore, conversationStore.interactionStore)
+            .environment(\.chatAgentDisplayNameOverride, activeSpecialistBot?.name)
+            .environment(\.chatAgentReactionBotEmoji, activeSpecialistBot?.avatarEmoji)
             .environment(\.intelligentUIHost, viewModel.intelligentUIHost)
             .environment(\.intelligentUIConversationID, currentConversationIdString)
             .environment(\.intelligentUIBusy, viewModel.isGenerationActive || viewModel.isLoading || viewModel.isIntelligentUISubmissionInFlight)

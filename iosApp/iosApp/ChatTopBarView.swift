@@ -59,6 +59,11 @@ struct ChatTopBarView: View {
     var onRecapNextStep: (String) -> Bool = { _ in false }
     var backgroundRunningCount: Int = 0
     var isModalSheetPresented: Bool = false
+    var hasUnreadOtherBots: Bool = false
+    var activeSpecialistBot: SpecialistBot? = nil
+    var botSlotCount: Int = 1
+    var activeBotSlotIndex: Int = 0
+    var onSwipeBot: ((Int) -> Void)? = nil
     var onAvatarTap: (() -> Void)? = nil
     var onAvatarFrameChange: ((CGRect) -> Void)? = nil
 
@@ -80,6 +85,8 @@ struct ChatTopBarView: View {
     @State private var locatedArtifactTitle = "产物架"
     @State private var noticeHeaderHeight: CGFloat = 0
     @State private var noticeRowsHeight: CGFloat?
+    @State private var avatarDragExceededSlop = false
+    @State private var isAvatarPressed = false
 
     private var arrivalInput: ChatTopBarArrivalState.Input {
         .init(conversationID: conversationID,
@@ -235,11 +242,25 @@ struct ChatTopBarView: View {
     private var toolbarButtons: some View {
         HStack {
             if showsBackButton {
-                ChatToolbarIconButton(
-                    systemImage: backSystemImage, accessibilityLabel: backAccessibilityLabel,
-                    size: ChatTopBarLayout.toolbarButtonDiameter, symbolSize: 18, action: onBack
-                )
-                .accessibilityIdentifier("topbar-back")
+                ZStack(alignment: .topTrailing) {
+                    ChatToolbarIconButton(
+                        systemImage: backSystemImage, accessibilityLabel: backAccessibilityLabel,
+                        size: ChatTopBarLayout.toolbarButtonDiameter, symbolSize: 18, action: onBack
+                    )
+                    .accessibilityIdentifier("topbar-back")
+
+                    if hasUnreadOtherBots {
+                        Circle()
+                            .fill(AmberTheme.accentRed)
+                            .frame(width: 9, height: 9)
+                            .overlay {
+                                Circle().stroke(AmberTheme.background, lineWidth: 1.5)
+                            }
+                            .offset(x: -1, y: 1)
+                            .allowsHitTesting(false)
+                            .accessibilityIdentifier("topbar-unread-dot")
+                    }
+                }
             }
             Spacer()
             ChatTopBarTrailingDock(
@@ -361,13 +382,26 @@ struct ChatTopBarView: View {
         }
     }
 
+    static func shouldTriggerHorizontalBotSwipe(dx: CGFloat, dy: CGFloat, threshold: CGFloat = 32) -> Int? {
+        guard abs(dx) >= threshold, abs(dx) > abs(dy) else { return nil }
+        return dx < 0 ? 1 : -1
+    }
+
     private func island(maxWidth: CGFloat) -> some View {
-        ChatActivityIslandView(presentation: arrivalState.islandPresentation(presentation), maxWidth: maxWidth,
-                               conversationKey: conversationID, announcement: announcement,
-                               backgroundRunningCount: backgroundRunningCount,
-                               capsuleScale: reduceMotion ? 1 : islandScale,
-                               onAvatarTap: onAvatarTap,
-                               onAvatarFrameChange: onAvatarFrameChange)
+        let supportsBotSwipe = botSlotCount > 1 && onSwipeBot != nil
+        return ChatActivityIslandView(
+            presentation: arrivalState.islandPresentation(presentation),
+            maxWidth: maxWidth,
+            conversationKey: conversationID,
+            announcement: announcement,
+            backgroundRunningCount: backgroundRunningCount,
+            capsuleScale: reduceMotion ? 1 : islandScale,
+            activeSpecialistBot: activeSpecialistBot,
+            botSlotCount: botSlotCount,
+            activeBotSlotIndex: activeBotSlotIndex,
+            onAvatarTap: onAvatarTap,
+            onAvatarFrameChange: onAvatarFrameChange
+        )
             .frame(width: maxWidth, height: ChatTopBarLayout.islandHeight, alignment: .top)
             .onTapGesture {
                 let held = pressedPresentation
@@ -391,17 +425,67 @@ struct ChatTopBarView: View {
             })
             .overlay(alignment: .top) {
                 if let onAvatarTap {
-                    Button(action: onAvatarTap) {
-                        Color.clear
-                            .frame(width: ChatTopBarLayout.avatarDiameter, height: ChatTopBarLayout.avatarDiameter)
-                            .contentShape(Circle())
+                    let avatarTarget = Circle()
+                        .fill(AmberTheme.foreground.opacity(isAvatarPressed ? 0.08 : 0))
+                        .frame(width: ChatTopBarLayout.avatarDiameter, height: ChatTopBarLayout.avatarDiameter)
+                        .contentShape(Circle())
+                        .scaleEffect(isAvatarPressed ? 0.94 : 1.0)
+                        .animation(.easeOut(duration: 0.12), value: isAvatarPressed)
+
+                    Group {
+                        if supportsBotSwipe {
+                            avatarTarget
+                                .gesture(
+                                    DragGesture(minimumDistance: 0)
+                                        .onChanged { value in
+                                            let dist = hypot(value.translation.width, value.translation.height)
+                                            if dist > 10 {
+                                                avatarDragExceededSlop = true
+                                                if isAvatarPressed { isAvatarPressed = false }
+                                            } else if !avatarDragExceededSlop && !isAvatarPressed {
+                                                isAvatarPressed = true
+                                            }
+                                        }
+                                        .onEnded { value in
+                                            let exceeded = avatarDragExceededSlop
+                                            avatarDragExceededSlop = false
+                                            isAvatarPressed = false
+                                            if let delta = Self.shouldTriggerHorizontalBotSwipe(
+                                                dx: value.translation.width,
+                                                dy: value.translation.height
+                                            ) {
+                                                AmberHaptics.trigger(.selection)
+                                                onSwipeBot?(delta)
+                                            } else if !exceeded {
+                                                // Only trigger tap when user did NOT drag horizontally or vertically past touch slop.
+                                                AmberHaptics.trigger(.selection)
+                                                onAvatarTap()
+                                            }
+                                        }
+                                )
+                        } else {
+                            Button {
+                                AmberHaptics.trigger(.selection)
+                                onAvatarTap()
+                            } label: {
+                                Color.clear
+                                    .frame(width: ChatTopBarLayout.avatarDiameter, height: ChatTopBarLayout.avatarDiameter)
+                                    .clipShape(Circle())
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(AmberCircularAvatarPressStyle())
+                        }
                     }
-                    .buttonStyle(.plain)
                     .frame(width: maxWidth, height: ChatTopBarLayout.avatarDiameter, alignment: .top)
                     .transaction { $0.animation = nil }
+                    .accessibilityAddTraits(.isButton)
                     .accessibilityIdentifier("chat.topBar.personaAvatarButton")
-                    .accessibilityLabel("形象人设")
-                    .accessibilityHint("轻点查看或编辑形象人设、记忆与灵感")
+                    .accessibilityLabel(activeSpecialistBot != nil ? "编辑专职 Bot" : "形象人设")
+                    .accessibilityHint(
+                        activeSpecialistBot != nil
+                            ? "轻点编辑专职 Bot，左右滑动可切换主化身与其他 Bot"
+                            : "轻点查看或编辑形象人设、记忆与灵感"
+                    )
                 }
             }
             .accessibilityAddTraits(.isButton)

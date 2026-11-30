@@ -68,6 +68,7 @@ struct SettingsHomeView: View {
 
     private var dataEntries: [SettingsHomeEntry] {
         [
+            .init(title: "历史会话存档", subtitle: "查看与搜索全部历史话题", systemImage: "clock.arrow.circlepath", route: .home),
             .init(title: "Amber Pro", subtitle: "订阅与恢复购买", systemImage: "checkmark.seal", route: .subscription),
             .init(title: "Workspace", systemImage: "folder.badge.gearshape", route: .workspace),
             .init(title: "同步备份", systemImage: "icloud", route: .syncBackup),

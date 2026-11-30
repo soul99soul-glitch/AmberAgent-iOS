@@ -275,6 +275,8 @@ struct CloudProactiveCenterView: View {
     @State private var isSubmittingGitHubMonitor = false
     @State private var customHeartbeatMinutesText = ""
     @State private var pendingWatchRevocation: CloudProactiveMailWatchSummary?
+    @State private var isPresentingAdvancedSettings = false
+    @State private var isRecentRunsExpanded = false
 
     init(
         store: CloudProactiveStore? = nil,
@@ -355,6 +357,9 @@ struct CloudProactiveCenterView: View {
         .sheet(isPresented: $isPresentingGitHubTemplate) {
             githubReleaseTemplateSheet
         }
+        .sheet(isPresented: $isPresentingAdvancedSettings) {
+            proactiveAdvancedSettingsSheet
+        }
     }
 
     private var header: some View {
@@ -395,8 +400,6 @@ struct CloudProactiveCenterView: View {
     private var scrollBody: some View {
         ScrollView {
             VStack(spacing: 0) {
-                conversationalCreationBanner
-
                 if !gatewayStore.anyDeviceContextSharingEnabled {
                     deviceContextGentleNotice
                 }
@@ -407,12 +410,24 @@ struct CloudProactiveCenterView: View {
                         anyDeviceContextSharingEnabled: gatewayStore.anyDeviceContextSharingEnabled
                     )
                     let pendingWakeups = CloudProactiveCenterPresentation.pendingWakeups(from: summary)
-                    pendingWakeupsSection(pendingWakeups)
-                    restraintSection(summary.restraint, snapshot: snapshot)
-                    monitorsSection(summary.monitors)
-                    webhooksSection(summary.webhooks)
-                    mutedTopicsSection(summary.restraint.mutedTopics)
-                    recentRunsSection(summary.recentRuns)
+
+                    if !pendingWakeups.isEmpty {
+                        pendingWakeupsSection(pendingWakeups)
+                    }
+
+                    if !summary.monitors.isEmpty {
+                        monitorsSection(summary.monitors)
+                    }
+
+                    if !summary.mailWatches.isEmpty {
+                        activeMailWatchesSection(summary.mailWatches)
+                    }
+
+                    if pendingWakeups.isEmpty && summary.monitors.isEmpty && summary.mailWatches.isEmpty {
+                        proactiveHomeQuietEmptyCard
+                    }
+
+                    proactiveAdvancedEntryCard(summary: summary, snapshot: snapshot)
                 } else if store.isLoading {
                     VStack(spacing: 10) {
                         ProgressView()
@@ -431,6 +446,197 @@ struct CloudProactiveCenterView: View {
         .scrollIndicators(.hidden)
         .refreshable {
             await store.refreshSummary()
+        }
+    }
+
+    private var proactiveHomeQuietEmptyCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                MacGatewayIconPlate(icon: "sparkles")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: macGatewayL("目前没有进行中的主动提醒"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(AmberTheme.foreground)
+                    Text(verbatim: macGatewayL("在对话里直接让 Amber 帮你记下待办、盯梢网页或定时提醒，待触发的事项会显示在这里。"))
+                        .font(.caption)
+                        .foregroundStyle(AmberTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Button {
+                githubRepoSlug = ""
+                githubDeliveryMode = "digest"
+                isPresentingGitHubTemplate = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.caption.weight(.semibold))
+                    Text(verbatim: macGatewayL("订阅 GitHub Release"))
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(AmberTheme.accent)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(AmberTheme.accent.opacity(0.12), in: Capsule(style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous)
+                .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.75)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
+    }
+
+    private func activeMailWatchesSection(_ watches: [CloudProactiveMailWatchSummary]) -> some View {
+        VStack(spacing: 0) {
+            AmberSectionLabel(text: "邮件跟进")
+            AmberFormGroup {
+                ForEach(Array(watches.enumerated()), id: \.element.id) { index, watch in
+                    if index > 0 {
+                        MacGatewayRowDivider()
+                    }
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: watch.filterSummary.isEmpty ? watch.accountBinding : watch.filterSummary)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(AmberTheme.foreground)
+                                .lineLimit(2)
+                            Text(verbatim: watchStatus(watch))
+                                .font(.caption)
+                                .foregroundStyle(watch.gapDetected ? MacDelegationSemanticInk.danger : AmberTheme.muted)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        MacGatewayCapsuleButton(title: macGatewayL("停止跟进")) {
+                            pendingWatchRevocation = watch
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+            }
+        }
+    }
+
+    private func proactiveAdvancedSummaryText(
+        summary: CloudProactiveSummary,
+        snapshot: CloudProactiveCenterPresentation.SectionSnapshot
+    ) -> String {
+        var parts: [String] = []
+        if summary.restraint.quietHoursEnabled {
+            parts.append("静默 \(summary.restraint.quietHoursStart)–\(summary.restraint.quietHoursEnd)")
+        }
+        parts.append("每日上限 \(snapshot.clampedDailyMaxPushes)")
+        if !summary.webhooks.isEmpty {
+            parts.append("\(summary.webhooks.count) 个 Webhook")
+        }
+        if !summary.restraint.mutedTopics.isEmpty {
+            parts.append("\(summary.restraint.mutedTopics.count) 个已静音")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func proactiveAdvancedEntryCard(
+        summary: CloudProactiveSummary,
+        snapshot: CloudProactiveCenterPresentation.SectionSnapshot
+    ) -> some View {
+        VStack(spacing: 0) {
+            AmberSectionLabel(text: "偏好与高级管理")
+            AmberFormGroup {
+                Button {
+                    isPresentingAdvancedSettings = true
+                } label: {
+                    HStack(spacing: 12) {
+                        MacGatewayIconPlate(icon: "slider.horizontal.3")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: macGatewayL("节制、心跳与高级设置"))
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(AmberTheme.foreground)
+                            Text(verbatim: proactiveAdvancedSummaryText(summary: summary, snapshot: snapshot))
+                                .font(.caption)
+                                .foregroundStyle(AmberTheme.muted)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(AmberTheme.muted2)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("proactive.center.openAdvancedSettings")
+            }
+        }
+    }
+
+    private var proactiveAdvancedSettingsSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 0) {
+                    if let summary = store.summary {
+                        let snapshot = CloudProactiveCenterPresentation.makeSnapshot(
+                            summary: summary,
+                            anyDeviceContextSharingEnabled: gatewayStore.anyDeviceContextSharingEnabled
+                        )
+                        restraintSection(summary.restraint, snapshot: snapshot)
+                        monitorsSection(summary.monitors)
+                        webhooksSection(summary.webhooks)
+                        if !summary.restraint.mutedTopics.isEmpty {
+                            mutedTopicsSection(summary.restraint.mutedTopics)
+                        }
+                        if !summary.recentRuns.isEmpty {
+                            recentRunsDisclosureSection(summary.recentRuns)
+                        }
+                    }
+                }
+                .padding(.bottom, 32)
+            }
+            .background(AmberTheme.background.ignoresSafeArea())
+            .navigationTitle(Text(verbatim: macGatewayL("高级设置与记录")))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(macGatewayL("完成")) {
+                        isPresentingAdvancedSettings = false
+                    }
+                    .foregroundStyle(AmberTheme.accent)
+                }
+            }
+        }
+        .presentationDetents([.large])
+    }
+
+    private func recentRunsDisclosureSection(_ runs: [CloudProactiveRunHistoryEntry]) -> some View {
+        let previewRuns = Array(runs.prefix(8))
+        return VStack(spacing: 0) {
+            AmberSectionLabel(text: "运行记录")
+            AmberFormGroup {
+                DisclosureGroup(isExpanded: $isRecentRunsExpanded) {
+                    ForEach(Array(previewRuns.enumerated()), id: \.element.id) { index, run in
+                        if index > 0 {
+                            MacGatewayRowDivider()
+                        }
+                        recentRunRow(run)
+                    }
+                } label: {
+                    Text(verbatim: macGatewayL("最近运行记录（\(runs.count)）"))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AmberTheme.foreground)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
         }
     }
 

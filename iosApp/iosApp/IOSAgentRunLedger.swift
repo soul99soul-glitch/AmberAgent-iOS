@@ -925,10 +925,15 @@ enum IOSToolEffectClassMapping {
         if toolName == "provider_config_status" {
             return .pure
         }
-        if toolName == "theme_pack_status" || toolName == AgentSoulToolCatalog.getToolName {
+        if toolName == "theme_pack_status"
+            || toolName == AgentSoulToolCatalog.getToolName
+            || toolName == BotCollaborationToolCatalog.listToolName {
             return .pure
         }
-        if toolName == AgentSoulToolCatalog.updateToolName {
+        if toolName == AgentSoulToolCatalog.updateToolName
+            || toolName == BotCollaborationToolCatalog.createToolName
+            || toolName == BotCollaborationToolCatalog.sendMessageToolName
+            || toolName == IOSMessageReactionToolCatalog.toolName {
             return .sideEffect
         }
         // SSH profile：list 是本地只读快照；三个写工具改本机配置 + 钥匙串凭证，

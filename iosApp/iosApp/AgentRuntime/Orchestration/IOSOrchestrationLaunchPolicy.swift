@@ -103,7 +103,11 @@ final class IOSOrchestrationLaunchPolicy {
         let availableToolNames = Set(
             (toolExposureBridge?.fullToolDeclarations() ?? params.tools)
                 .map(\.name)
-                .filter { !IOSPhoneControlToolCatalog.isPhoneTool(name: $0) }
+                .filter {
+                    !IOSPhoneControlToolCatalog.isPhoneTool(name: $0)
+                        && !BotCollaborationToolCatalog.toolNames.contains($0)
+                        && $0 != IOSMessageReactionToolCatalog.toolName
+                }
         )
         let explicitPrompt = systemPromptPresent
             ? Self.optionalTrimmedString(arguments["system_prompt"])

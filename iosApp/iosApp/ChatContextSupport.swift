@@ -353,6 +353,7 @@ struct ChatRuntimeContextBuilder {
     var skillFileStore = IOSSkillFileStore()
     var workspaceStore: IOSWorkspaceStore? = nil
     var soulStore: AgentSoulStore? = nil
+    var specialistBotStore: SpecialistBotStore? = nil
     var ruleStore: IOSProceduralRuleStore? = nil
     var conversationId: String? = nil
     var projectId: String? = nil
@@ -443,28 +444,51 @@ struct ChatRuntimeContextBuilder {
         return prepared
     }
 
-    static func soulSystemMessage(markdown: String) -> UIMessage? {
+    static func soulSystemMessage(
+        markdown: String,
+        includeMainSoulGuidance: Bool = true,
+        includeBotCollaborationGuidance: Bool = false
+    ) -> UIMessage? {
         let soul = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !soul.isEmpty else { return nil }
-        return PromptTranscript.shared.sectionMessage(name: "soul", text: """
-        **Amber Soul / agents.md**
-        The following app-level behavior guide is injected into every conversation:
-        <agents_md>
-        \(soul)
-        </agents_md>
-
-        \(AgentSoulStore.toolGuidanceSection)
-        """)
+        var sections: [String] = [
+            """
+            **Amber Soul / agents.md**
+            The following app-level behavior guide is injected into every conversation:
+            <agents_md>
+            \(soul)
+            </agents_md>
+            """
+        ]
+        if includeMainSoulGuidance {
+            sections.append(AgentSoulStore.toolGuidanceSection)
+        }
+        if includeBotCollaborationGuidance {
+            sections.append(BotCollaborationToolCatalog.mainPersonaGuidancePrompt)
+        }
+        return PromptTranscript.shared.sectionMessage(name: "soul", text: sections.joined(separator: "\n\n"))
     }
 
     @MainActor
     static func resolvedSoulMarkdown(
         sharedSettings: IOSSharedSettingsStore,
-        soulStore: AgentSoulStore?
+        soulStore: AgentSoulStore?,
+        specialistBot: SpecialistBot? = nil
     ) -> String {
-        let embodiment = (soulStore?.systemPromptSection ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
         let legacy = sharedSettings.agentRuntime.agentSoulMarkdown
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let specialistBot {
+            // Isolate Specialist Bot from main persona's `<agent_soul_persona>` while preserving
+            // underlying `<agents_md>` execution discipline.
+            let mainName = (soulStore?.displayName ?? AgentSoulStore.defaultDisplayName)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let botPrompt = SpecialistBotStore.buildSpecialistBotSystemPrompt(
+                bot: specialistBot,
+                mainPersonaName: mainName.isEmpty ? AgentSoulStore.defaultDisplayName : mainName
+            )
+            return legacy.isEmpty ? botPrompt : "\(legacy)\n\n\(botPrompt)"
+        }
+        let embodiment = (soulStore?.systemPromptSection ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !embodiment.isEmpty else { return legacy }
         let storePrompt = (soulStore?.soulPrompt ?? "")
@@ -486,8 +510,17 @@ struct ChatRuntimeContextBuilder {
 
     @MainActor
     private func messagesByInjectingSoul(_ messages: [UIMessage]) -> [UIMessage] {
-        let markdown = Self.resolvedSoulMarkdown(sharedSettings: sharedSettings, soulStore: soulStore)
-        guard let soul = Self.soulSystemMessage(markdown: markdown) else {
+        let activeBot = (specialistBotStore ?? .shared).findByConversationId(conversationId)
+        let markdown = Self.resolvedSoulMarkdown(
+            sharedSettings: sharedSettings,
+            soulStore: soulStore,
+            specialistBot: activeBot
+        )
+        guard let soul = Self.soulSystemMessage(
+            markdown: markdown,
+            includeMainSoulGuidance: activeBot == nil && !isOrchestratedChild,
+            includeBotCollaborationGuidance: activeBot == nil && !isOrchestratedChild
+        ) else {
             return messages
         }
         return [soul] + messages

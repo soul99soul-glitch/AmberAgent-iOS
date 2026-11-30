@@ -615,6 +615,55 @@ final class IOSConversationStore {
         return false
     }
 
+    /// Loads an existing conversation with the given UUID or creates & persists a fresh one
+    /// with that exact UUID (used for on-device Specialist Bots so each bot owns a stable conversation).
+    func ensureConversation(id: KotlinUuid, title: String = "") async -> Conversation? {
+        let operationImportEpoch = importEpoch
+        guard acceptsImportEpoch(operationImportEpoch), !isDeletedConversation(id) else {
+            return nil
+        }
+        if let current = currentConversation, current.id == id {
+            return current
+        }
+        if let existing = try? await storage.loadConversation(id: id) {
+            return existing
+        }
+        var created = Conversation.companion.ofId(
+            id: id,
+            assistantId: AssistantKt.DEFAULT_ASSISTANT_ID,
+            messages: [],
+            newConversation: true
+        )
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedTitle.isEmpty {
+            created = retitledCopy(of: created, title: trimmedTitle)
+        }
+        guard let persisted = await persist(
+            created,
+            expectedImportEpoch: operationImportEpoch
+        ) else {
+            return nil
+        }
+        await refreshSummaries()
+        return persisted
+    }
+
+    @discardableResult
+    func ensureAndSelectConversation(
+        id: KotlinUuid,
+        title: String = "",
+        commitIf: () -> Bool = { true }
+    ) async -> Bool {
+        guard let conversation = await ensureConversation(id: id, title: title),
+              commitIf() else {
+            return false
+        }
+        if currentConversation?.id != conversation.id {
+            setCurrentAsSwitch(conversation)
+        }
+        return true
+    }
+
     /// 把当前内存里的 [messages] 回填进 currentConversation（节点合并），落盘，刷新 index。
     /// 流式结束后调用一次（不在每个 chunk 调，避免写盘抖动）。
     func saveCurrent(messages: [UIMessage]) async {

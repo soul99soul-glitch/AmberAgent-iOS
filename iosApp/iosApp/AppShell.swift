@@ -289,6 +289,10 @@ struct AppShell: View {
         // while SwiftUI preserves the existing @State object.
         AgentActivityControlCenter.shared.attach(chatViewModel: chatViewModel)
         IOSWakeScheduler.shared.attach(chatViewModel: chatViewModel)
+        ChatBotCollaborationRunner.shared.attach(
+            chatViewModel: chatViewModel,
+            conversationStore: conversationStore
+        )
         WatchTaskCoordinator.shared.attach(
             chatViewModel: chatViewModel,
             sharedSettings: sharedSettings,
@@ -1213,6 +1217,8 @@ private extension View {
                 SearchProviderView(sharedSettings: sharedSettings)
             case .cloudConfig:
                 CloudConfigSettingsView(sharedSettings: sharedSettings)
+            case .cloudProactiveCenter:
+                CloudProactiveCenterView()
             case .proceduralRules:
                 ProceduralRulesSettingsView(sharedSettings: sharedSettings)
             case .ttsSettings:
