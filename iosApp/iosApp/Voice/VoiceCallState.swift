@@ -273,18 +273,48 @@ struct VoiceCallTransportCallbacks {
     var onAssistantTurnFailed: (String) -> Void
     /// Reports `(statusLine, isToolOrActionActive)` so the session cleanly separates `.thinking` vs `.acting`.
     var onStatusChanged: (String?, Bool) -> Void
+    /// Optional realtime full-duplex user transcript delta (e.g. `input_transcript.added`).
+    var onUserTranscriptDelta: ((String) -> Void)? = nil
+    /// Optional completed user turn transcript (e.g. `turn.done` with `role == "user"`).
+    var onUserTurnCompleted: ((String) -> Void)? = nil
+    /// Optional completed assistant turn transcript (e.g. `turn.done` with `role == "assistant"`).
+    var onAssistantTranscriptCompleted: ((String) -> Void)? = nil
+    /// Optional direct phase signal for full-duplex realtime transports (e.g. `.listening` / `.hearing` / `.speaking` / `.acting`).
+    var onRealtimePhaseChanged: ((VoiceCallPhase) -> Void)? = nil
+    /// Optional live audio levels `(inputLevel, outputLevel)` in `0...1` for WebRTC calls.
+    var onAudioLevelsChanged: ((Float, Float) -> Void)? = nil
+    /// Optional audio output route update for transports that own `RTCAudioSession`.
+    var onAudioRouteChanged: ((VoiceAudioRoute) -> Void)? = nil
+    /// Optional unexpected transport disconnection notice.
+    var onConnectionClosed: ((String) -> Void)? = nil
 }
 
 /// Minimal extensible transport seam for voice calls.
 /// Phase 2 implements `CascadedVoiceCallTransport` (full Amber agent pipeline).
-/// Future phases can plug in `OpenAIRealtimeCompatibleTransport` / Gemini Live without changing the call shell.
+/// Scheme B plugs in `CodexRealtimeVoiceTransport` (ChatGPT subscription Realtime v3 + WebRTC)
+/// without altering the existing cascaded pipeline or call shell.
 @MainActor
 protocol VoiceCallTransport: AnyObject {
     var transportName: String { get }
+    /// True when the transport directly owns full-duplex audio I/O (such as WebRTC),
+    /// instructing `VoiceCallSession` to skip local `VoiceAudioPipeline`, ASR, and TTS playback.
+    var handlesFullDuplexAudio: Bool { get }
     func attach(callbacks: VoiceCallTransportCallbacks)
+    func start() async throws
     func submitUserUtterance(_ text: String) async throws
+    func setInputMuted(_ muted: Bool)
+    func setRemoteVolume(_ value: Double)
+    func toggleSpeakerRoute()
     func cancelCurrentTurn()
     func stop()
+}
+
+extension VoiceCallTransport {
+    var handlesFullDuplexAudio: Bool { false }
+    func start() async throws {}
+    func setInputMuted(_ muted: Bool) {}
+    func setRemoteVolume(_ value: Double) {}
+    func toggleSpeakerRoute() {}
 }
 
 /// Formatting helper for call duration and lightweight timeline call-end summary.

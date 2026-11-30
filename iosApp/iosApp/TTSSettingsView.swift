@@ -27,6 +27,11 @@ struct TTSSettingsView: View {
         return sharedSettings.activeTtsProfile()
     }
 
+    private var signedInCodexAccount: IOSCodexVoiceAccountSummary? {
+        let _ = sharedSettings.revision
+        return sharedSettings.signedInCodexVoiceAccount()
+    }
+
     private var previewLanguage: String {
         IOSTTSPlayer.resolvedAppLanguageCode(selectedLanguage: selectedLanguage)
     }
@@ -49,6 +54,7 @@ struct TTSSettingsView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         intro
+                        voiceCallModeSection
                         activeEngineSection
                         previewSection
                         cloudEnginesSection
@@ -131,6 +137,92 @@ struct TTSSettingsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.top, 2)
+    }
+
+    private var voiceCallModeSection: some View {
+        let codexAccount = signedInCodexAccount
+        let isCodexSelected = voiceSettings.callEngineMode == .codexRealtime
+
+        return VStack(spacing: 0) {
+            AmberSectionLabel(text: "通话模式")
+
+            AmberFormGroup {
+                TTSSelectableEngineRow(
+                    title: IOSVoiceCallEngineMode.cascaded.title,
+                    subtitle: "兼容任意已配置模型与下方流式 TTS，直接沿用当前对话与完整工具链",
+                    badge: !isCodexSelected ? "使用中" : nil,
+                    isSelected: !isCodexSelected
+                ) {
+                    var updated = voiceSettings
+                    updated.callEngineMode = .cascaded
+                    sharedSettings.voiceSettings = updated
+                }
+
+                TTSSettingsDivider()
+
+                TTSSelectableEngineRow(
+                    title: IOSVoiceCallEngineMode.codexRealtime.title,
+                    subtitle: codexAccount.map {
+                        "复用已登录账号（\($0.displayLabel)）直连 gpt-live-1-codex，低延迟全双工，遇工具自动委派 Amber 主脑"
+                    } ?? "需先在「服务商」中登录 ChatGPT / Codex 订阅账号，无需二次登录",
+                    badge: isCodexSelected ? "使用中" : (codexAccount != nil ? "已就绪" : "未登录"),
+                    isSelected: isCodexSelected
+                ) {
+                    var updated = voiceSettings
+                    updated.callEngineMode = .codexRealtime
+                    sharedSettings.voiceSettings = updated
+                }
+
+                if isCodexSelected || codexAccount != nil {
+                    TTSSettingsDivider()
+
+                    TTSMenuRow(
+                        title: "ChatGPT 极速音色",
+                        value: voiceSettings.codexRealtimeVoice.displayName
+                    ) {
+                        ForEach(CodexRealtimeVoice.allCases) { voice in
+                            Button(voice.displayName) {
+                                var updated = voiceSettings
+                                updated.codexRealtimeVoice = voice
+                                sharedSettings.voiceSettings = updated
+                            }
+                        }
+                    }
+                }
+
+                if codexAccount == nil {
+                    TTSSettingsDivider()
+
+                    NavigationLink(value: Route.providers) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "person.badge.key.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(AmberTheme.accent)
+                            Text("前往服务商登录 ChatGPT / Codex")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(AmberTheme.accent)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(AmberTheme.muted2)
+                        }
+                        .frame(minHeight: 46)
+                        .padding(.horizontal, 14)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if isCodexSelected && codexAccount == nil {
+                TTSSettingsNote(
+                    "当前尚未登录 ChatGPT / Codex 订阅账号；点击通话时将提示登录，或随时切回全能模式。",
+                    tint: AmberTheme.accentRed
+                )
+            } else {
+                TTSSettingsNote(voiceSettings.callEngineMode.detail + "。")
+            }
+        }
     }
 
     private var activeEngineSection: some View {

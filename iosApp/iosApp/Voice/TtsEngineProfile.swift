@@ -186,11 +186,94 @@ enum IOSVoiceASRMode: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Selectable voice call transport mode.
+enum IOSVoiceCallEngineMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case cascaded = "cascaded"
+    case codexRealtime = "codex_realtime"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .cascaded: "全能模式（任意模型 + 流式 TTS）"
+        case .codexRealtime: "ChatGPT 订阅极速语音（WebRTC）"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .cascaded: "全能"
+        case .codexRealtime: "极速"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .cascaded:
+            "兼容任意已配置聊天模型与云端流式 TTS，直接沿用当前对话与本地/Mac/云端完整能力"
+        case .codexRealtime:
+            "直连已登录的 ChatGPT / Codex 订阅（gpt-live-1-codex），超低延迟全双工真人语音，遇工具自动委派给 Amber 主脑"
+        }
+    }
+}
+
+/// Official ChatGPT / Codex Realtime v3 voices (`gpt-live-1-codex`).
+enum CodexRealtimeVoice: String, Codable, CaseIterable, Identifiable, Sendable {
+    case cove
+    case juniper
+    case maple
+    case spruce
+    case ember
+    case vale
+    case breeze
+    case arbor
+    case sol
+
+    static let defaultVoice: CodexRealtimeVoice = .cove
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .cove: "Cove（沉稳自然）"
+        case .juniper: "Juniper（清亮开朗）"
+        case .maple: "Maple（温暖亲切）"
+        case .spruce: "Spruce（温和低沉）"
+        case .ember: "Ember（明亮热情）"
+        case .vale: "Vale（柔和细腻）"
+        case .breeze: "Breeze（轻快灵动）"
+        case .arbor: "Arbor（从容稳重）"
+        case .sol: "Sol（阳光清晰）"
+        }
+    }
+}
+
+/// Summary of an already signed-in Codex / ChatGPT subscription provider for voice calls.
+struct IOSCodexVoiceAccountSummary: Equatable, Sendable {
+    let providerId: String
+    let providerName: String
+    let email: String?
+    let planType: String?
+    let accountId: String?
+
+    var displayLabel: String {
+        if let email, !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let planType, !planType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "\(email) · \(planType)"
+            }
+            return email
+        }
+        return providerName
+    }
+}
+
 /// Versioned iOS voice & TTS preferences (contains zero plaintext secrets).
 struct IOSVoiceSettings: Codable, Equatable, Sendable {
     var activeTtsProfileId: String = TtsEngineProfile.systemProfileId
     var systemSpeechSpeed: Double = 1.0
     var profiles: [TtsEngineProfile] = []
+    var callEngineMode: IOSVoiceCallEngineMode = .cascaded
+    var codexRealtimeVoice: CodexRealtimeVoice = .cove
     var callInterruptMode: IOSVoiceCallInterruptMode = .auto
     var asrMode: IOSVoiceASRMode = .onDevicePreferred
     var cloudAsrBaseUrl: String = ""
@@ -198,6 +281,65 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
     var cloudAsrLinkedProviderId: String? = nil
     var cloudAsrApiKeyRef: String? = nil
     var showLiveTranscriptInCall: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case activeTtsProfileId
+        case systemSpeechSpeed
+        case profiles
+        case callEngineMode
+        case codexRealtimeVoice
+        case callInterruptMode
+        case asrMode
+        case cloudAsrBaseUrl
+        case cloudAsrModel
+        case cloudAsrLinkedProviderId
+        case cloudAsrApiKeyRef
+        case showLiveTranscriptInCall
+    }
+
+    init(
+        activeTtsProfileId: String = TtsEngineProfile.systemProfileId,
+        systemSpeechSpeed: Double = 1.0,
+        profiles: [TtsEngineProfile] = [],
+        callEngineMode: IOSVoiceCallEngineMode = .cascaded,
+        codexRealtimeVoice: CodexRealtimeVoice = .cove,
+        callInterruptMode: IOSVoiceCallInterruptMode = .auto,
+        asrMode: IOSVoiceASRMode = .onDevicePreferred,
+        cloudAsrBaseUrl: String = "",
+        cloudAsrModel: String = "whisper-1",
+        cloudAsrLinkedProviderId: String? = nil,
+        cloudAsrApiKeyRef: String? = nil,
+        showLiveTranscriptInCall: Bool = true
+    ) {
+        self.activeTtsProfileId = activeTtsProfileId
+        self.systemSpeechSpeed = systemSpeechSpeed
+        self.profiles = profiles
+        self.callEngineMode = callEngineMode
+        self.codexRealtimeVoice = codexRealtimeVoice
+        self.callInterruptMode = callInterruptMode
+        self.asrMode = asrMode
+        self.cloudAsrBaseUrl = cloudAsrBaseUrl
+        self.cloudAsrModel = cloudAsrModel
+        self.cloudAsrLinkedProviderId = cloudAsrLinkedProviderId
+        self.cloudAsrApiKeyRef = cloudAsrApiKeyRef
+        self.showLiveTranscriptInCall = showLiveTranscriptInCall
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        activeTtsProfileId = try container.decodeIfPresent(String.self, forKey: .activeTtsProfileId) ?? TtsEngineProfile.systemProfileId
+        systemSpeechSpeed = try container.decodeIfPresent(Double.self, forKey: .systemSpeechSpeed) ?? 1.0
+        profiles = try container.decodeIfPresent([TtsEngineProfile].self, forKey: .profiles) ?? []
+        callEngineMode = try container.decodeIfPresent(IOSVoiceCallEngineMode.self, forKey: .callEngineMode) ?? .cascaded
+        codexRealtimeVoice = try container.decodeIfPresent(CodexRealtimeVoice.self, forKey: .codexRealtimeVoice) ?? .cove
+        callInterruptMode = try container.decodeIfPresent(IOSVoiceCallInterruptMode.self, forKey: .callInterruptMode) ?? .auto
+        asrMode = try container.decodeIfPresent(IOSVoiceASRMode.self, forKey: .asrMode) ?? .onDevicePreferred
+        cloudAsrBaseUrl = try container.decodeIfPresent(String.self, forKey: .cloudAsrBaseUrl) ?? ""
+        cloudAsrModel = try container.decodeIfPresent(String.self, forKey: .cloudAsrModel) ?? "whisper-1"
+        cloudAsrLinkedProviderId = try container.decodeIfPresent(String.self, forKey: .cloudAsrLinkedProviderId)
+        cloudAsrApiKeyRef = try container.decodeIfPresent(String.self, forKey: .cloudAsrApiKeyRef)
+        showLiveTranscriptInCall = try container.decodeIfPresent(Bool.self, forKey: .showLiveTranscriptInCall) ?? true
+    }
 }
 
 struct IOSOpenAICompatibleProviderSummary: Identifiable, Equatable, Sendable {
@@ -368,6 +510,31 @@ extension IOSSharedSettingsStore {
         }
 
         return (url.isEmpty ? "https://api.openai.com/v1" : url, nil, model)
+    }
+
+    func signedInCodexVoiceAccount() -> IOSCodexVoiceAccountSummary? {
+        let codexProviders = snapshot.providers.compactMap { provider -> ProviderSetting.OpenAI? in
+            guard let openAI = provider as? ProviderSetting.OpenAI,
+                  IOSCodexProviderResolver.isCodexProvider(openAI) else { return nil }
+            return openAI
+        }
+        let ordered = codexProviders.sorted { lhs, rhs in
+            lhs.enabled && !rhs.enabled
+        }
+        for openAI in ordered {
+            let key = IOSCodexProviderResolver.providerKey(openAI)
+            if let tokens = IOSCodexAuthStore.load(providerId: key) {
+                let name = openAI.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                return IOSCodexVoiceAccountSummary(
+                    providerId: key,
+                    providerName: name.isEmpty ? "ChatGPT / Codex" : name,
+                    email: tokens.email,
+                    planType: tokens.planType,
+                    accountId: tokens.accountId
+                )
+            }
+        }
+        return nil
     }
 
     func availableOpenAICompatibleChatProviders() -> [IOSOpenAICompatibleProviderSummary] {

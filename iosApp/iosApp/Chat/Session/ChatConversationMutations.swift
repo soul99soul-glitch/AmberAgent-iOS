@@ -126,6 +126,45 @@ extension ChatViewModel {
         return true
     }
 
+    /// Appends a completed realtime voice-call transcript turn (user or assistant)
+    /// directly into the active conversation timeline without starting a new text generation.
+    func appendRealtimeVoiceTranscriptMessage(role: MessageRole, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !rejectMessageMutationIfNeeded(),
+              conversationStore?.isImportingConversationDocuments != true else {
+            return
+        }
+        // Avoid duplicating an identical trailing turn (e.g. if a delegation already inserted the same text).
+        if let last = messages.last, last.role == role {
+            let lastText = last.parts
+                .compactMap { ($0 as? UIMessagePart.Text)?.text }
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if lastText == trimmed {
+                return
+            }
+        }
+        let now = chatNowLocalDateTime()
+        let message = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: role,
+            parts: [UIMessagePart.Text(text: trimmed, metadata: nil)],
+            annotations: [],
+            createdAt: now,
+            finishedAt: now,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        messages.append(message)
+        bumpMessageRevision(reason: role == .user ? .userAppend : .assistantStreamClosed)
+        let runConversationId = currentConversationId
+        Task { @MainActor [weak self] in
+            _ = await self?.persistMessages(conversationId: runConversationId)
+        }
+    }
+
     /// Appends a lightweight call-end summary marker (`📞 语音通话 · 03:18`) into the
     /// current conversation timeline so voice and text stay seamlessly unified.
     func appendVoiceCallSummaryMarker(durationSeconds: Int, turnCount: Int) {

@@ -53,6 +53,9 @@ packages:
   ish-arm64-pkg:
     url: https://github.com/Lolendor/ish-arm64-pkg
     exactVersion: 0.3.3
+  WebRTC:
+    url: https://github.com/stasel/WebRTC.git
+    exactVersion: 155.0.0
 
 targets:
   iosApp:
@@ -248,6 +251,7 @@ targets:
         product: SwiftStreamingMarkdown
       - package: ChatLayout
         product: ChatLayout
+      - package: WebRTC
       - target: AmberAgentActivityWidget
       - target: AmberPhoneControlTunnel
         embed: true
@@ -665,6 +669,7 @@ targets:
         product: ChatLayout
       - package: ish-arm64-pkg
         product: IshEmbed
+      - package: WebRTC
       - target: AmberAgentActivityWidgetExperimentalGPL
       - target: AmberPhoneControlTunnelExperimentalGPL
         embed: true

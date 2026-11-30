@@ -346,6 +346,7 @@ final class VoiceCallSession {
     var audioRoute: VoiceAudioRoute = .speaker
     var interruptMode: IOSVoiceCallInterruptMode = .auto
     var asrMode: IOSVoiceASRMode = .onDevicePreferred
+    var callEngineMode: IOSVoiceCallEngineMode = .cascaded
     var showLiveTranscript = true
     var liveUserTranscript = ""
     var liveAgentCaption = ""
@@ -359,6 +360,10 @@ final class VoiceCallSession {
     var isPushToTalkActive = false
     var agentDisplayName = AgentSoulStore.defaultDisplayName
     var executionTargetLabel = "本机"
+
+    var isRealtimeFullDuplex: Bool {
+        transport?.handlesFullDuplexAudio == true
+    }
 
     /// Monotonic sensory feedback tokens consumed by SwiftUI `.sensoryFeedback`.
     var readyHapticToken = 0
@@ -392,6 +397,7 @@ final class VoiceCallSession {
     @ObservationIgnored private var speechLanguageCode = "zh-CN"
     @ObservationIgnored private var detectedBargeIn = false
     @ObservationIgnored private var isSpeakingASRActive = false
+    @ObservationIgnored private var didStartCascadedAudioPipeline = false
 
     var isActive: Bool { phase.isActive }
     var keepsCallSurfaceVisible: Bool { phase.keepsCallSurfaceVisible }
@@ -437,6 +443,7 @@ final class VoiceCallSession {
         self.executionTargetLabel = isCloudMainDialogueActive ? "云端" : executionTarget.shortTitle
 
         let voicePrefs = sharedSettings.voiceSettings
+        callEngineMode = voicePrefs.callEngineMode
         interruptMode = voicePrefs.callInterruptMode
         asrMode = voicePrefs.asrMode
         showLiveTranscript = voicePrefs.showLiveTranscriptInCall
@@ -456,7 +463,45 @@ final class VoiceCallSession {
         let generation = callGeneration
         phase = .connecting
 
-        let perm = await permissionChecker.ensurePermissions(requireSpeechRecognition: asrMode == .onDevicePreferred)
+        // Setup transport first so permission checks know whether Speech Recognition is needed.
+        let resolvedTransport: any VoiceCallTransport
+        if let customTransportFactory {
+            resolvedTransport = customTransportFactory()
+        } else if voicePrefs.callEngineMode == .codexRealtime {
+            let credentialProvider = IOSCodexRealtimeCredentialProvider(settingsStore: sharedSettings)
+            let signalingClient = CodexRealtimeSignalingClient(credentialProvider: credentialProvider)
+            let delegationExecutor = AmberMainBrainDelegationExecutor(
+                viewModel: viewModel,
+                executionTarget: executionTarget,
+                isCloudMainDialogueActive: isCloudMainDialogueActive
+            )
+            let instructions = CodexRealtimePromptBuilder.buildInstructions(
+                agentName: self.agentDisplayName,
+                soulMarkdown: AgentSoulStore.shared.soulPrompt
+            )
+            let initialItems = CodexRealtimePromptBuilder.buildInitialItems(from: viewModel.messages)
+            resolvedTransport = CodexRealtimeVoiceTransport(
+                signalingClient: signalingClient,
+                delegationExecutor: delegationExecutor,
+                voice: voicePrefs.codexRealtimeVoice,
+                instructions: instructions,
+                initialItems: initialItems
+            )
+        } else {
+            resolvedTransport = CascadedVoiceCallTransport(
+                viewModel: viewModel,
+                executionTarget: executionTarget,
+                isCloudMainDialogueActive: isCloudMainDialogueActive
+            )
+        }
+
+        if resolvedTransport.handlesFullDuplexAudio {
+            let targetSuffix = isCloudMainDialogueActive ? "云端" : executionTarget.shortTitle
+            self.executionTargetLabel = "极速 · \(targetSuffix)"
+        }
+
+        let requiresSpeechPermission = !resolvedTransport.handlesFullDuplexAudio && asrMode == .onDevicePreferred
+        let perm = await permissionChecker.ensurePermissions(requireSpeechRecognition: requiresSpeechPermission)
         guard callGeneration == generation, phase == .connecting else { return }
         guard perm.granted else {
             failInline(
@@ -479,12 +524,6 @@ final class VoiceCallSession {
         // Inject spoken telephone style prompt ONLY while this call is active.
         VoiceCallRuntimeRegistry.shared.activate(conversationId: activeConversationId)
 
-        // Setup transport.
-        let resolvedTransport = customTransportFactory?() ?? CascadedVoiceCallTransport(
-            viewModel: viewModel,
-            executionTarget: executionTarget,
-            isCloudMainDialogueActive: isCloudMainDialogueActive
-        )
         transport = resolvedTransport
         resolvedTransport.attach(callbacks: VoiceCallTransportCallbacks(
             onAssistantTextDelta: { [weak self] delta in
@@ -498,15 +537,64 @@ final class VoiceCallSession {
             },
             onStatusChanged: { [weak self] line, isActing in
                 self?.handleTransportStatusChanged(line: line, isActing: isActing)
+            },
+            onUserTranscriptDelta: { [weak self] delta in
+                self?.handleRealtimeUserTranscriptDelta(delta)
+            },
+            onUserTurnCompleted: { [weak self] transcript in
+                self?.handleRealtimeUserTurnCompleted(transcript)
+            },
+            onAssistantTranscriptCompleted: { [weak self] transcript in
+                self?.handleRealtimeAssistantTranscriptCompleted(transcript)
+            },
+            onRealtimePhaseChanged: { [weak self] nextPhase in
+                self?.handleRealtimePhaseChanged(nextPhase)
+            },
+            onAudioLevelsChanged: { [weak self] inputLevel, outputLevel in
+                self?.levelMeter.inputLevel = inputLevel
+                self?.levelMeter.outputLevel = outputLevel
+            },
+            onAudioRouteChanged: { [weak self] route in
+                self?.audioRoute = route
+            },
+            onConnectionClosed: { [weak self] reason in
+                self?.handleRealtimeConnectionClosed(reason)
             }
         ))
 
-        // Setup ASR track.
+        if resolvedTransport.handlesFullDuplexAudio {
+            do {
+                resolvedTransport.setInputMuted(isMuted)
+                try await resolvedTransport.start()
+                guard callGeneration == generation, phase == .connecting else {
+                    resolvedTransport.stop()
+                    return
+                }
+                guard !Task.isCancelled else {
+                    endCall()
+                    return
+                }
+            } catch {
+                guard callGeneration == generation, phase == .connecting else { return }
+                cleanupRuntimeState(appendTimelineSummary: false)
+                failInline(message: error.localizedDescription, requiresSettings: false)
+                return
+            }
+
+            callStartedAt = Date()
+            startDurationTimer()
+            phase = .listening
+            readyHapticToken &+= 1
+            return
+        }
+
+        // Setup ASR track for cascaded mode.
         asrService = makeASRService(mode: asrMode, sharedSettings: sharedSettings)
         wireASRCallbacks()
 
         do {
             audioPipeline.setMuted(isMuted)
+            didStartCascadedAudioPipeline = true
             try await audioPipeline.start()
             guard callGeneration == generation, phase == .connecting else { return }
             guard !Task.isCancelled else {
@@ -570,6 +658,13 @@ final class VoiceCallSession {
 
     func toggleMute() {
         isMuted.toggle()
+        if isRealtimeFullDuplex {
+            transport?.setInputMuted(isMuted)
+            if isMuted && phase == .hearing {
+                phase = .listening
+            }
+            return
+        }
         audioPipeline.setMuted(isMuted)
         if isMuted {
             asrRestartTask?.cancel()
@@ -585,7 +680,15 @@ final class VoiceCallSession {
         }
     }
 
+    func setRemoteVolume(_ value: Double) {
+        transport?.setRemoteVolume(value)
+    }
+
     func toggleSpeakerRoute() {
+        if isRealtimeFullDuplex {
+            transport?.toggleSpeakerRoute()
+            return
+        }
         audioPipeline.toggleSpeakerOverride()
     }
 
@@ -646,6 +749,23 @@ final class VoiceCallSession {
         thinkingCueTask = nil
         interruptedSettleTask?.cancel()
         interruptedSettleTask = nil
+
+        if isRealtimeFullDuplex {
+            phase = .interrupted
+            interruptedHapticToken &+= 1
+            submitTurnTask?.cancel()
+            transport?.cancelCurrentTurn()
+            activeStatusLine = nil
+            liveAgentCaption = ""
+            liveUserTranscript = ""
+            let bannerMs = Int(VoiceBargeInPolicy.interruptedBannerDuration * 1000)
+            interruptedSettleTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(bannerMs))
+                guard let self, !Task.isCancelled, self.phase == .interrupted else { return }
+                self.phase = .listening
+            }
+            return
+        }
 
         phase = .interrupted
         interruptedHapticToken &+= 1
@@ -820,7 +940,16 @@ final class VoiceCallSession {
 
     private func handleTransportStatusChanged(line: String?, isActing: Bool) {
         activeStatusLine = line
-        guard isActive, !hasReceivedTextInCurrentTurn else { return }
+        guard isActive else { return }
+        if isRealtimeFullDuplex {
+            if isActing {
+                phase = .acting
+            } else if phase == .acting {
+                phase = .listening
+            }
+            return
+        }
+        guard !hasReceivedTextInCurrentTurn else { return }
         if isActing && phase == .thinking {
             phase = .acting
         } else if !isActing && phase == .acting {
@@ -828,8 +957,76 @@ final class VoiceCallSession {
         }
     }
 
+    private func handleRealtimeUserTranscriptDelta(_ delta: String) {
+        guard isActive, !delta.isEmpty else { return }
+        interruptedSettleTask?.cancel()
+        interruptedSettleTask = nil
+        if phase == .listening || phase == .interrupted || phase == .speaking {
+            phase = .hearing
+        }
+        liveUserTranscript = String((liveUserTranscript + delta).suffix(120))
+    }
+
+    private func handleRealtimeUserTurnCompleted(_ transcript: String) {
+        guard isActive else { return }
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        turnCount += 1
+        liveUserTranscript = String(trimmed.suffix(120))
+        if phase == .hearing || phase == .listening || phase == .interrupted {
+            phase = .thinking
+        }
+        if let viewModel = boundViewModel,
+           viewModel.currentConversationId?.toHexDashString() == activeConversationId {
+            viewModel.appendRealtimeVoiceTranscriptMessage(role: .user, text: trimmed)
+        }
+    }
+
+    private func handleRealtimeAssistantTranscriptCompleted(_ transcript: String) {
+        guard isActive else { return }
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        turnCount = max(turnCount, 1)
+        if let viewModel = boundViewModel,
+           viewModel.currentConversationId?.toHexDashString() == activeConversationId {
+            viewModel.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: trimmed)
+        }
+    }
+
+    private func handleRealtimePhaseChanged(_ nextPhase: VoiceCallPhase) {
+        guard isActive else { return }
+        phase = nextPhase
+        if nextPhase == .listening {
+            liveUserTranscript = ""
+            liveAgentCaption = ""
+        }
+    }
+
+    private func handleRealtimeConnectionClosed(_ reason: String) {
+        guard isActive || phase == .connecting else { return }
+        let shouldAppendSummary = turnCount > 0 && isActive
+        cleanupRuntimeState(
+            appendTimelineSummary: shouldAppendSummary,
+            durationSeconds: elapsedSeconds,
+            turns: turnCount
+        )
+        presentationMode = .inlineTalkBar
+        failInline(message: reason, requiresSettings: false)
+    }
+
     private func handleAssistantTextDelta(_ delta: String) {
         guard isActive, !delta.isEmpty else { return }
+        if isRealtimeFullDuplex {
+            if phase != .speaking {
+                phase = .speaking
+                liveUserTranscript = ""
+            }
+            let cleaned = SpeechTextNormalizer.normalizeForSpeech(delta)
+            if !cleaned.isEmpty {
+                liveAgentCaption = String((liveAgentCaption + cleaned).suffix(120))
+            }
+            return
+        }
         if !hasReceivedTextInCurrentTurn {
             hasReceivedTextInCurrentTurn = true
             thinkingCueTask?.cancel()
@@ -851,6 +1048,13 @@ final class VoiceCallSession {
 
     private func handleAssistantTurnCompleted() {
         guard isActive else { return }
+        if isRealtimeFullDuplex {
+            liveAgentCaption = ""
+            if phase != .acting {
+                phase = .listening
+            }
+            return
+        }
         thinkingCueTask?.cancel()
         thinkingCueTask = nil
         didAgentFinishStreamingText = true
@@ -862,6 +1066,15 @@ final class VoiceCallSession {
 
     private func handleAssistantTurnFailed(_ message: String) {
         guard isActive else { return }
+        if isRealtimeFullDuplex {
+            errorMessage = message
+            activeStatusLine = nil
+            errorHapticToken &+= 1
+            if phase != .acting {
+                phase = .listening
+            }
+            return
+        }
         thinkingCueTask?.cancel()
         thinkingCueTask = nil
         ttsPlayer.interrupt(fadeOutMs: 0)
@@ -1008,7 +1221,8 @@ final class VoiceCallSession {
         asrService = nil
         transport?.stop()
         transport = nil
-        if keepAliveOwner != nil {
+        if didStartCascadedAudioPipeline {
+            didStartCascadedAudioPipeline = false
             ttsPlayer.interrupt(fadeOutMs: VoiceBargeInPolicy.interruptFadeOutMs)
             audioPipeline.stop()
         }

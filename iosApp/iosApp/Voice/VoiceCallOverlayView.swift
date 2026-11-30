@@ -124,8 +124,8 @@ struct VoiceCallTalkBarView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            // Push-to-talk trigger when in PTT mode
-            if session.interruptMode == .pushToTalk {
+            // Push-to-talk trigger when in cascaded PTT mode
+            if !session.isRealtimeFullDuplex && session.interruptMode == .pushToTalk {
                 Button {
                     if session.isPushToTalkActive {
                         session.endPushToTalk()
@@ -361,7 +361,7 @@ private struct VoiceTalkBarFiveBars: View {
         switch phase {
         case .listening: return max(0.18, CGFloat(inputMeter.inputLevel))
         case .hearing: return max(0.42, CGFloat(inputMeter.inputLevel) * 1.15)
-        case .speaking: return max(0.38, CGFloat(outputMeter.outputLevel))
+        case .speaking: return max(0.38, max(CGFloat(inputMeter.outputLevel), CGFloat(outputMeter.outputLevel)))
         case .thinking, .acting: return 0.34
         case .interrupted: return 0.24
         case .connecting, .failed, .idle, .ended: return 0.12
@@ -434,7 +434,7 @@ struct VoiceCallImmersiveOverlayView: View {
 
                 Spacer(minLength: 24)
 
-                if session.interruptMode == .pushToTalk {
+                if !session.isRealtimeFullDuplex && session.interruptMode == .pushToTalk {
                     pushToTalkButton
                         .padding(.bottom, 18)
                 }
@@ -736,7 +736,7 @@ private struct AmberVoiceOrbView: View {
         case .hearing:
             return max(0.32, CGFloat(inputMeter.inputLevel) * 1.15)
         case .speaking:
-            return CGFloat(max(outputMeter.outputLevel, 0.22))
+            return CGFloat(max(max(inputMeter.outputLevel, outputMeter.outputLevel), 0.22))
         case .thinking, .acting:
             return 0.18
         case .connecting, .interrupted, .failed, .idle, .ended:
