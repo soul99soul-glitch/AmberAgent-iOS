@@ -509,4 +509,29 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         XCTAssertTrue(settingsHomeSource.contains("主动任务与定时"))
         XCTAssertTrue(settingsHomeSource.contains(".proactiveAutomationSettings"))
     }
+
+    func testTasksAndNotesDirectionalSlideTransitionPolicyAndComposerWiring() throws {
+        XCTAssertEqual(AmberDuetPanelTransitionPolicy.direction(from: .tasks, to: .hubs), .forward)
+        XCTAssertEqual(AmberDuetPanelTransitionPolicy.direction(from: .hubs, to: .tasks), .backward)
+        XCTAssertEqual(AmberDuetPanelTransitionPolicy.direction(from: .chat, to: .tasks), .none)
+        XCTAssertEqual(AmberDuetPanelTransitionPolicy.direction(from: .chat, to: .hubs), .none)
+        XCTAssertEqual(AmberDuetPanelTransitionPolicy.direction(from: .tasks, to: .tasks), .none)
+
+        // Intrinsic edges guarantee tasks->hubs enters from trailing & exits to leading,
+        // and hubs->tasks enters from leading & exits to trailing (even across rapid reversals).
+        XCTAssertEqual(AmberDuetPanelTransitionPolicy.slideEdge(for: .tasks), .leading)
+        XCTAssertEqual(AmberDuetPanelTransitionPolicy.slideEdge(for: .hubs), .trailing)
+
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let composerSource = try String(
+            contentsOf: root.appendingPathComponent("iosApp/Chat/Composer/ChatViewComposer.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(composerSource.contains("ZStack(alignment: .topLeading)"))
+        XCTAssertTrue(composerSource.contains("AmberDuetPanelTransitionPolicy.transition("))
+        XCTAssertTrue(composerSource.contains(".clipped()"))
+        XCTAssertTrue(composerSource.contains("AmberDuetPanelTransitionPolicy.animation(reduceMotion: reduceMotion)"))
+    }
 }

@@ -25,6 +25,57 @@ enum AmberDuetModeTab: String, CaseIterable, Identifiable {
     }
 }
 
+/// Directional horizontal slide transition contract between the inline "任务" and "动态" panels.
+/// Because `.tasks` sits to the left of `.hubs` ("动态") in the bottom switcher, using intrinsic
+/// edges (`.leading` for `.tasks`, `.trailing` for `.hubs`) yields:
+/// - `tasks -> hubs`: new "动态" slides in from `.trailing`, old "任务" slides out to `.leading`.
+/// - `hubs -> tasks`: new "任务" slides in from `.leading`, old "动态" slides out to `.trailing`.
+/// Stateless intrinsic edges also reverse cleanly mid-flight under rapid repeated taps.
+enum AmberDuetPanelTransitionPolicy {
+    enum Direction: Equatable, Sendable {
+        case forward
+        case backward
+        case none
+    }
+
+    static func direction(from previous: AmberDuetModeTab, to next: AmberDuetModeTab) -> Direction {
+        switch (previous, next) {
+        case (.tasks, .hubs):
+            return .forward
+        case (.hubs, .tasks):
+            return .backward
+        default:
+            return .none
+        }
+    }
+
+    static func slideEdge(for tab: AmberDuetModeTab) -> Edge {
+        switch tab {
+        case .tasks:
+            return .leading
+        case .hubs:
+            return .trailing
+        case .chat:
+            return .bottom
+        }
+    }
+
+    static func transition(for tab: AmberDuetModeTab, reduceMotion: Bool) -> AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        let edge = slideEdge(for: tab)
+        return .asymmetric(
+            insertion: .move(edge: edge).combined(with: .opacity),
+            removal: .move(edge: edge).combined(with: .opacity)
+        )
+    }
+
+    static func animation(reduceMotion: Bool) -> Animation {
+        reduceMotion
+            ? .easeOut(duration: 0.16)
+            : .spring(duration: 0.26, bounce: 0.04)
+    }
+}
+
 enum AmberHandoffExecutionTarget: String, CaseIterable, Identifiable {
     case cloud
     case cloudMainDialogue
