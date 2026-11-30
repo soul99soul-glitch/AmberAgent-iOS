@@ -717,6 +717,59 @@ final class IOSMessageInteractionStore {
         setMetadata(meta, for: messageId, in: conversationId)
     }
 
+    @discardableResult
+    func applyLocalAgentReaction(
+        emoji: String?,
+        for messageId: String,
+        in conversationId: String
+    ) -> IOSLocalAgentReactionResult {
+        let normalizedEmoji = emoji?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        if let normalizedEmoji, !MacGatewayMessageReactionConstants.proactiveWhitelist.contains(normalizedEmoji) {
+            return IOSLocalAgentReactionResult(
+                applied: false,
+                changed: false,
+                emoji: normalizedEmoji,
+                messageId: messageId,
+                error: "unsupported_emoji"
+            )
+        }
+        var meta = metadata(for: messageId, in: conversationId)
+        let convKey = conversationId.lowercased()
+        let msgKey = messageId.lowercased()
+        let localLedger = "local:\(convKey)"
+        let current = meta.reactions[MacGatewayMessageReactionConstants.actorAgent]
+        if current?.emoji == normalizedEmoji {
+            return IOSLocalAgentReactionResult(
+                applied: true,
+                changed: false,
+                emoji: normalizedEmoji,
+                messageId: messageId
+            )
+        }
+        if meta.originRef == nil {
+            meta.originRef = MacGatewayMessageOriginRef(conversationId: convKey, originLedgerId: localLedger, eventId: msgKey)
+        }
+        if let normalizedEmoji {
+            let nextSeq = (current?.seq ?? 0) + 1
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+            meta.reactions[MacGatewayMessageReactionConstants.actorAgent] = MacGatewayMessageReactionState(
+                emoji: normalizedEmoji,
+                seq: nextSeq,
+                updatedAtMs: nowMs,
+                sourceLedgerId: localLedger
+            )
+        } else {
+            meta.reactions.removeValue(forKey: MacGatewayMessageReactionConstants.actorAgent)
+        }
+        setMetadata(meta, for: messageId, in: conversationId)
+        return IOSLocalAgentReactionResult(
+            applied: true,
+            changed: true,
+            emoji: normalizedEmoji,
+            messageId: messageId
+        )
+    }
+
     func removeMessages(_ messageIds: Set<String>, in conversationId: String) {
         let key = conversationId.lowercased()
         guard var records = byConversation[key], !messageIds.isEmpty else { return }
@@ -910,7 +963,13 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
     }
 
     var timelineDate: Date? {
-        (createdAtMs ?? updatedAtMs).map { Date(timeIntervalSince1970: Double($0) / 1_000) }
+        if let ms = createdAtMs, ms > 0 {
+            return Date(timeIntervalSince1970: Double(ms) / 1_000)
+        }
+        if let ms = updatedAtMs, ms > 0 {
+            return Date(timeIntervalSince1970: Double(ms) / 1_000)
+        }
+        return nil
     }
 
     var requiresConversationScope: Bool {
@@ -5118,7 +5177,7 @@ extension MacGatewayStore {
     private func delegatedTurnDate(submission: MacGatewayCloudDialoguePersistedSubmission?,
                                    event: MacGatewayCloudDialogueEvent?, taskDate: Date? = nil) -> Date? {
         if let created = submission?.createdAt { return created }
-        if let ms = event?.createdAtMs { return Date(timeIntervalSince1970: Double(ms) / 1_000) }
+        if let ms = event?.createdAtMs, ms > 0 { return Date(timeIntervalSince1970: Double(ms) / 1_000) }
         let observed = event.flatMap { event -> Date? in
             guard let through = cloudDialogueInitialHistoryThroughSeq, event.seq > through else { return nil }
             return cloudDialogueFirstSeenAtByEventId[event.id]

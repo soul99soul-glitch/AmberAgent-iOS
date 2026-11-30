@@ -164,6 +164,9 @@ extension ChatView {
     }
 
     var conversationTitleForIsland: String {
+        if let activeBot = activeSpecialistBot {
+            return activeBot.name
+        }
         let soulName = AgentSoulStore.shared.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedSoulName = soulName.isEmpty ? "Amber" : soulName
         if MacGatewayStore.shared.connection != nil && MacGatewayStore.shared.isCloudMainDialogueSelected {

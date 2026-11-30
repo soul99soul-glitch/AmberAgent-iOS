@@ -568,6 +568,9 @@ extension ChatView {
                                     },
                                     selectedExecutionTarget: effectiveExecutionTarget,
                                     onSelectExecutionTarget: { target in
+                                        // Local Specialist Bots always execute locally without overwriting
+                                        // the main persona's persisted Cloud/Mac host choice.
+                                        guard activeSpecialistBot == nil else { return }
                                         withAnimation(.snappy(duration: 0.2)) {
                                             if MacGatewayStore.shared.isCloudMainDialogueSelected {
                                                 MacGatewayStore.shared.setCloudMainDialogueSelected(false)
@@ -758,7 +761,7 @@ extension ChatView {
     }
 
     var isCloudMainDialogueActive: Bool {
-        MacGatewayStore.shared.connection != nil && MacGatewayStore.shared.isCloudMainDialogueSelected
+        activeSpecialistBot == nil && MacGatewayStore.shared.connection != nil && MacGatewayStore.shared.isCloudMainDialogueSelected
     }
 
     var effectiveCloudDialogueTarget: ChatComposerLocalState.CloudDialogueComposerTarget? {
@@ -788,7 +791,19 @@ extension ChatView {
     }
 
     var effectiveExecutionTarget: AmberComposerExecutionTarget {
-        MacGatewayStore.shared.effectiveComposerTarget
+        if activeSpecialistBot != nil {
+            return .local
+        }
+        return MacGatewayStore.shared.effectiveComposerTarget
+    }
+
+    /// Pure routing helper tested directly: local Specialist Bots always route locally even
+    /// while the main persona is bound to Cloud or Mac, leaving the main host selection intact.
+    static func resolvedEffectiveExecutionTarget(
+        isSpecialistBotActive: Bool,
+        mainHostTarget: AmberComposerExecutionTarget
+    ) -> AmberComposerExecutionTarget {
+        isSpecialistBotActive ? .local : mainHostTarget
     }
 
     var activeUnifiedDelegationRole: MacGatewayEndpointRole? {

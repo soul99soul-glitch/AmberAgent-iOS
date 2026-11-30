@@ -1,16 +1,22 @@
 import Shared
 import SwiftUI
 
-// MARK: - Secondary Workspace & Session History Drawer Sheet (Top-Left Menu Entry)
+// MARK: - Secondary Workspace & Specialist Bots Drawer Sheet (Top-Left Menu Entry)
 
 struct AmberDuetWorkspaceDrawerSheet: View {
     let conversationStore: IOSConversationStore
     let gateway: MacGatewayStore
     var sharedSettings: IOSSharedSettingsStore? = nil
+    var specialistBotStore: SpecialistBotStore = .shared
+    var runningConversationIds: Set<String> = []
     let onSelectConversation: (KotlinUuid) -> Void
     let onNewConversation: () -> Void
     let onOpenAllHistory: () -> Void
     let onNavigate: (Route) -> Void
+    var onSelectMain: (() -> Void)? = nil
+    var onSelectSpecialistBot: ((SpecialistBot) -> Void)? = nil
+    var onCreateSpecialistBot: (() -> Void)? = nil
+    var onOpenEmbodimentHome: (() -> Void)? = nil
 
     static var topBarTrailingSettingsTitle: String {
         IOSAppLocalization.string("设置", defaultValue: "设置")
@@ -24,14 +30,21 @@ struct AmberDuetWorkspaceDrawerSheet: View {
     @State private var showingPersonaStudio = false
     @State private var showingMoreSpacesAndThemes = false
 
-    private var currentId: KotlinUuid? {
-        conversationStore.currentConversation?.id
+    private var currentIdString: String? {
+        conversationStore.currentConversation?.id.toHexDashString().lowercased()
     }
 
-    private var recentSummaries: [ConversationSummary] {
-        Array(conversationStore.summaries.filter {
-            !IOSPhoneAutomationLines.shared.isDedicated(conversationID: $0.id.toHexDashString())
-        }.prefix(5))
+    private var activeSpecialistBot: SpecialistBot? {
+        specialistBotStore.findByConversationId(currentIdString)
+    }
+
+    private var isMainSelected: Bool {
+        activeSpecialistBot == nil
+    }
+
+    private var mainDisplayName: String {
+        let trimmed = AgentSoulStore.shared.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? AgentSoulStore.defaultDisplayName : trimmed
     }
 
     func handleTopBarSettingsTap(performNavigateImmediately: Bool = false) {
@@ -48,10 +61,10 @@ struct AmberDuetWorkspaceDrawerSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 22) {
                     agentPrimaryCard
+                    specialistBotsSection
                     primarySpacesListSection
-                    recentHistorySection
                     moreSpacesDisclosureSection
                 }
                 .padding(.horizontal, 20)
@@ -59,7 +72,7 @@ struct AmberDuetWorkspaceDrawerSheet: View {
                 .amberSmoothSheetScrollDismiss()
             }
             .background(AmberTheme.background.ignoresSafeArea())
-            .navigationTitle(IOSAppLocalization.string("导航与历史", defaultValue: "导航与历史"))
+            .navigationTitle(IOSAppLocalization.string("工作台", defaultValue: "工作台"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -99,17 +112,28 @@ struct AmberDuetWorkspaceDrawerSheet: View {
         }
     }
 
+    private func openEmbodimentEntry() {
+        if let onOpenEmbodimentHome {
+            dismiss()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                onOpenEmbodimentHome()
+            }
+        } else {
+            showingPersonaStudio = true
+        }
+    }
+
     private var agentPrimaryCard: some View {
         HStack(spacing: 12) {
             Button {
-                showingPersonaStudio = true
+                openEmbodimentEntry()
             } label: {
                 ZStack(alignment: .bottomTrailing) {
-                    AmberAgentPersonaMedallionView(mood: .idle, diameter: 48)
+                    AmberAgentPersonaMedallionView(mood: .idle, diameter: 46)
                     Image(systemName: "sparkles")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 8.5, weight: .bold))
                         .foregroundStyle(.white)
-                        .frame(width: 17, height: 17)
+                        .frame(width: 16, height: 16)
                         .background(AmberTheme.accent, in: Circle())
                         .overlay { Circle().stroke(AmberTheme.surface, lineWidth: 1.5) }
                 }
@@ -118,51 +142,225 @@ struct AmberDuetWorkspaceDrawerSheet: View {
             .accessibilityIdentifier("chat.duet.openPersonaStudio")
 
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text("Amber 主对话")
-                        .font(.headline)
-                        .foregroundStyle(AmberTheme.foreground)
-                    Button {
-                        showingPersonaStudio = true
-                    } label: {
-                        Text("定制形象")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(AmberTheme.accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(AmberTheme.accent.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                Text(gateway.hasAnyPairedEndpoint ? "已连接 \(gateway.multiDeviceSummaryText) · 支持多终端后台任务" : "点按头像可生成/上传形象与 Agent 参考图")
-                    .font(.caption)
-                    .foregroundStyle(AmberTheme.muted)
-            }
+                Text("\(mainDisplayName) · 主对话")
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(AmberTheme.foreground)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-            Spacer()
+                Text(
+                    gateway.hasAnyPairedEndpoint
+                        ? "已连接 \(gateway.multiDeviceSummaryText)"
+                        : "点按管理形象、人设与核心记忆"
+                )
+                .font(.caption)
+                .foregroundStyle(AmberTheme.muted)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
-                dismiss()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                    onNewConversation()
-                }
+                openEmbodimentEntry()
             } label: {
-                Label(IOSAppLocalization.string("新话题", defaultValue: "新话题"), systemImage: "plus")
+                Text(IOSAppLocalization.string("形象人设", defaultValue: "形象人设"))
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(AmberTheme.accentInk)
+                    .foregroundStyle(AmberTheme.accent)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .background(AmberTheme.accent, in: Capsule(style: .continuous))
+                    .padding(.vertical, 6)
+                    .background(AmberTheme.accent.opacity(0.12), in: Capsule(style: .continuous))
             }
             .buttonStyle(.plain)
-            .accessibilityIdentifier("chat.duet.newTopicButton")
+            .accessibilityIdentifier("chat.duet.embodimentButton")
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
         .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(AmberTheme.borderSoft, lineWidth: 0.8)
+                .stroke(
+                    isMainSelected ? AmberTheme.accent.opacity(0.45) : AmberTheme.borderSoft,
+                    lineWidth: isMainSelected ? 1.0 : 0.75
+                )
         }
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onTapGesture {
+            dismiss()
+            if !isMainSelected {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    onSelectMain?()
+                }
+            }
+        }
+        .accessibilityIdentifier("chat.duet.primaryCard")
+    }
+
+    // MARK: - Compact Specialist Bots Section (Single-line rows, zero preview/instructions clutter)
+
+    private var specialistBotsSection: some View {
+        let bots = specialistBotStore.bots
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(IOSAppLocalization.string("专职 Bot", defaultValue: "专职 Bot"))
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(AmberTheme.muted)
+                Spacer()
+                if let onCreateSpecialistBot {
+                    Button {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                            onCreateSpecialistBot()
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(IOSAppLocalization.string("新建 Bot", defaultValue: "新建 Bot"))
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(AmberTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("chat.duet.createSpecialistBot")
+                }
+            }
+            .padding(.horizontal, 4)
+
+            if bots.isEmpty {
+                Button {
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                        onCreateSpecialistBot?()
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Text("🤖")
+                            .font(.system(size: 16))
+                            .frame(width: 32, height: 32)
+                            .background(AmberTheme.background, in: Circle())
+                            .overlay { Circle().stroke(AmberTheme.borderSoft, lineWidth: 0.75) }
+                        Text(IOSAppLocalization.string("添加专职 Bot，独立对话与异步协作", defaultValue: "添加专职 Bot，独立对话与异步协作"))
+                            .font(.subheadline)
+                            .foregroundStyle(AmberTheme.muted)
+                            .lineLimit(1)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(AmberTheme.muted2)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 44)
+                    .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(AmberTheme.borderSoft, lineWidth: 0.7)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("chat.duet.emptySpecialistBotCard")
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(bots.enumerated()), id: \.element.id) { index, bot in
+                        compactSpecialistBotRow(bot)
+                        if index < bots.count - 1 {
+                            Divider()
+                                .padding(.leading, 56)
+                        }
+                    }
+                }
+                .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(AmberTheme.borderSoft, lineWidth: 0.7)
+                }
+            }
+        }
+    }
+
+    private func compactSpecialistBotRow(_ bot: SpecialistBot) -> some View {
+        let botConvKey = bot.conversationId.lowercased()
+        let isCurrent = currentIdString == botConvKey
+        let isRunning = runningConversationIds.contains(botConvKey)
+            || BotCollaborationCoordinator.shared.isConversationRunning(botConvKey)
+
+        return Button {
+            dismiss()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                onSelectSpecialistBot?(bot)
+            }
+        } label: {
+            HStack(spacing: 10) {
+                ZStack(alignment: .bottomTrailing) {
+                    Text(bot.avatarEmoji)
+                        .font(.system(size: 16))
+                        .frame(width: 32, height: 32)
+                        .background(AmberTheme.background, in: Circle())
+                        .overlay {
+                            Circle()
+                                .stroke(
+                                    isCurrent ? AmberTheme.accent.opacity(0.6) : AmberTheme.borderSoft,
+                                    lineWidth: isCurrent ? 1.2 : 0.75
+                                )
+                        }
+
+                    if isRunning {
+                        Circle()
+                            .fill(AmberTheme.accentGreen)
+                            .frame(width: 9, height: 9)
+                            .overlay {
+                                Circle().stroke(AmberTheme.surface, lineWidth: 1.5)
+                            }
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Text(bot.name)
+                        .font(.system(size: 14.5, weight: isCurrent ? .semibold : .medium))
+                        .foregroundStyle(AmberTheme.foreground)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if isCurrent {
+                        Text(IOSAppLocalization.string("当前", defaultValue: "当前"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(AmberTheme.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(AmberTheme.accent.opacity(0.12), in: Capsule(style: .continuous))
+                            .fixedSize()
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if bot.unreadCount > 0 && !isCurrent {
+                    Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
+                        .font(.system(size: 11, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .frame(minWidth: 18, minHeight: 18)
+                        .background(AmberTheme.accentRed, in: Capsule(style: .continuous))
+                } else if isRunning {
+                    Text(IOSAppLocalization.string("运行中", defaultValue: "运行中"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(AmberTheme.accentGreen)
+                        .fixedSize()
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(AmberTheme.muted2)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("chat.duet.specialistBot.\(bot.id)")
     }
 
     private var primarySpacesListSection: some View {
@@ -177,7 +375,9 @@ struct AmberDuetWorkspaceDrawerSheet: View {
                 Divider().padding(.leading, 48)
                 spaceListRow(title: "任务看板", subtitle: "后台与云端任务", icon: "checklist", destination: .macTasks)
                 Divider().padding(.leading, 48)
-                spaceListRow(title: "设置", subtitle: "连接、模型与偏好", icon: "gearshape", destination: .settings)
+                spaceListRow(title: "主动任务", subtitle: "云端提醒与监控", icon: "bell.badge", destination: .cloudProactiveCenter)
+                Divider().padding(.leading, 48)
+                spaceListRow(title: "设置", subtitle: "连接、模型与历史存档", icon: "gearshape", destination: .settings)
             }
             .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
@@ -299,90 +499,5 @@ struct AmberDuetWorkspaceDrawerSheet: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("chat.duet.capability.\(title)")
-    }
-
-    private var recentHistorySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(IOSAppLocalization.string("历史话题（次级存档）", defaultValue: "历史话题（次级存档）"))
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(AmberTheme.muted)
-                Spacer()
-                Button {
-                    dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                        onOpenAllHistory()
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(IOSAppLocalization.string("管理全部历史", defaultValue: "管理全部历史"))
-                        Image(systemName: "chevron.right")
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(AmberTheme.accent)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("chat.duet.openAllHistory")
-            }
-            .padding(.horizontal, 4)
-
-            if recentSummaries.isEmpty {
-                Text(IOSAppLocalization.string("暂无历史话题记录", defaultValue: "暂无历史话题记录"))
-                    .font(.caption)
-                    .foregroundStyle(AmberTheme.muted)
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(recentSummaries.enumerated()), id: \.offset) { index, summary in
-                        let isCurrent = summary.id == currentId
-                        Button {
-                            dismiss()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                onSelectConversation(summary.id)
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: summary.isPinned ? "pin.fill" : (isCurrent ? "bubble.left.fill" : "clock"))
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(isCurrent ? AmberTheme.accent : AmberTheme.muted)
-                                    .frame(width: 18)
-
-                                Text(summary.title.isEmpty ? "新对话" : summary.title)
-                                    .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                                    .foregroundStyle(AmberTheme.foreground)
-                                    .lineLimit(1)
-
-                                Spacer()
-
-                                if isCurrent {
-                                    Text("当前")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(AmberTheme.accent)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(AmberTheme.accent.opacity(0.12), in: Capsule())
-                                }
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 11)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        if index < recentSummaries.count - 1 {
-                            Divider()
-                                .padding(.leading, 42)
-                        }
-                    }
-                }
-                .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(AmberTheme.borderSoft, lineWidth: 0.7)
-                }
-            }
-        }
     }
 }

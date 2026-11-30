@@ -58,11 +58,23 @@ struct CloudProactiveCardPresentation: Equatable, Sendable {
     let isSilent: Bool
     let actions: [CloudProactiveCardAction]
     let hasMetadata: Bool
+    let createdAtMs: Int64?
+    let formattedTimestamp: String?
 
-    init(event: MacGatewayCloudDialogueEvent) {
+    init(event: MacGatewayCloudDialogueEvent, timeZone: TimeZone = .current) {
         let meta = event.proactive
         self.hasMetadata = meta != nil
         self.signalId = event.proactiveSignalId
+        let effectiveTimestampMs: Int64? = {
+            if let created = event.createdAtMs, created > 0 { return created }
+            if let updated = event.updatedAtMs, updated > 0 { return updated }
+            return nil
+        }()
+        self.createdAtMs = effectiveTimestampMs
+        self.formattedTimestamp = effectiveTimestampMs.flatMap { ms in
+            let text = CloudProactiveCenterPresentation.formatTimestamp(ms, timeZone: timeZone)
+            return text.isEmpty ? nil : text
+        }
 
         let rawSource = meta?.sourceLabel.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !rawSource.isEmpty {
@@ -196,61 +208,126 @@ struct CloudReplyToReferenceCard: View {
     }
 }
 
+struct CloudReactionBadgeGroup: Equatable, Identifiable {
+    let emoji: String
+    let hasUser: Bool
+    let hasAgent: Bool
+    let count: Int
+    let animationKeys: [String]
+    var id: String { emoji }
+}
+
 struct CloudMessageReactionPillsView: View {
     let targetCanonicalKey: String
     let reactions: [String: MacGatewayMessageReactionState]
     var animatedKeys: Set<String> = []
     var canToggleUserReaction: Bool = true
     var onToggleUserReaction: ((String) -> Void)? = nil
+    var overlappingBubble: Bool = false
+    var isUserBubble: Bool = false
+    var specialistBotEmoji: String? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
-    private var orderedEntries: [(actor: String, state: MacGatewayMessageReactionState)] {
-        [MacGatewayMessageReactionConstants.actorAgent, MacGatewayMessageReactionConstants.actorUser].compactMap { actor in
-            guard let state = reactions[actor], !state.emoji.isEmpty else { return nil }
-            return (actor, state)
+    static func groupedReactions(
+        _ reactions: [String: MacGatewayMessageReactionState],
+        targetCanonicalKey: String
+    ) -> [CloudReactionBadgeGroup] {
+        var order: [String] = []
+        var byEmoji: [String: [(actor: String, state: MacGatewayMessageReactionState)]] = [:]
+        for actor in [MacGatewayMessageReactionConstants.actorAgent, MacGatewayMessageReactionConstants.actorUser] {
+            guard let state = reactions[actor] else { continue }
+            let clean = state.emoji.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { continue }
+            if byEmoji[clean] == nil { order.append(clean) }
+            byEmoji[clean, default: []].append((actor, state))
+        }
+        return order.compactMap { emoji in
+            guard let items = byEmoji[emoji], !items.isEmpty else { return nil }
+            let hasUser = items.contains { $0.actor == MacGatewayMessageReactionConstants.actorUser }
+            let hasAgent = items.contains { $0.actor == MacGatewayMessageReactionConstants.actorAgent }
+            let animKeys = items.map { "\(targetCanonicalKey)|\($0.actor)|\($0.state.seq)|\($0.state.emoji)" }
+            return CloudReactionBadgeGroup(
+                emoji: emoji,
+                hasUser: hasUser,
+                hasAgent: hasAgent,
+                count: items.count,
+                animationKeys: animKeys
+            )
         }
     }
 
+    private var groupedEntries: [CloudReactionBadgeGroup] {
+        Self.groupedReactions(reactions, targetCanonicalKey: targetCanonicalKey)
+    }
+
     var body: some View {
-        if !orderedEntries.isEmpty {
+        if !groupedEntries.isEmpty {
             HStack(spacing: 6) {
-                ForEach(orderedEntries, id: \.actor) { entry in
-                    let isOwn = entry.actor == MacGatewayMessageReactionConstants.actorUser
-                    let animKey = "\(targetCanonicalKey)|\(entry.actor)|\(entry.state.seq)|\(entry.state.emoji)"
-                    let shouldAnimate = animatedKeys.contains(animKey)
+                ForEach(groupedEntries) { group in
+                    let shouldAnimate = group.animationKeys.contains { animatedKeys.contains($0) }
+                    let canTap = group.hasUser && canToggleUserReaction && onToggleUserReaction != nil
                     Button {
-                        if isOwn && canToggleUserReaction {
-                            onToggleUserReaction?(entry.state.emoji)
+                        if canTap {
+                            onToggleUserReaction?(group.emoji)
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Text(verbatim: entry.state.emoji)
-                                .font(.caption)
-                            Text(verbatim: isOwn ? macGatewayL("你") : "Amber")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(isOwn ? AmberTheme.accent : AmberTheme.muted)
+                            Text(verbatim: group.emoji)
+                                .font(.system(size: 13))
+                            if group.hasAgent {
+                                AgentReactionMiniAvatarView(
+                                    size: 16,
+                                    specialistBotEmoji: specialistBotEmoji
+                                )
+                            }
+                            if group.count > 1 {
+                                Text(verbatim: "\(group.count)")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(group.hasUser ? AmberTheme.accent : AmberTheme.muted)
+                            }
                         }
-                        .padding(.horizontal, 8)
+                        .padding(.leading, 7)
+                        .padding(.trailing, (group.hasAgent && group.count <= 1) ? 5 : 7)
                         .padding(.vertical, 3)
                         .background(
-                            isOwn ? AmberTheme.accentTint : AmberTheme.surface2,
+                            group.hasUser ? AmberTheme.accentTint : AmberTheme.surface,
                             in: Capsule(style: .continuous)
                         )
                         .overlay {
                             Capsule(style: .continuous)
                                 .strokeBorder(
-                                    isOwn ? AmberTheme.accent.opacity(0.4) : AmberTheme.borderSoft,
-                                    lineWidth: 0.7
+                                    group.hasUser ? AmberTheme.accent.opacity(0.45) : AmberTheme.borderSoft,
+                                    lineWidth: 0.75
                                 )
                         }
+                        .padding(overlappingBubble ? 1.5 : 0)
+                        .background {
+                            if overlappingBubble {
+                                Capsule(style: .continuous)
+                                    .fill(AmberTheme.background)
+                            }
+                        }
+                        .shadow(
+                            color: overlappingBubble && colorScheme != .dark ? .black.opacity(0.06) : .clear,
+                            radius: 2,
+                            x: 0,
+                            y: 1
+                        )
                     }
                     .buttonStyle(.plain)
-                    .allowsHitTesting(isOwn && canToggleUserReaction && onToggleUserReaction != nil)
+                    .allowsHitTesting(canTap)
                     .accessibilityLabel(
-                        Text(verbatim: isOwn
-                            ? "你对这条消息回应了 \(entry.state.emoji)"
-                            : "Amber 对这条消息回应了 \(entry.state.emoji)")
+                        Text(verbatim: {
+                            if group.hasUser && group.hasAgent {
+                                return "你和 Amber 都对这条消息回应了 \(group.emoji)"
+                            } else if group.hasUser {
+                                return "你对这条消息回应了 \(group.emoji)"
+                            } else {
+                                return "Amber 对这条消息回应了 \(group.emoji)"
+                            }
+                        }())
                     )
                     .transition(
                         shouldAnimate
@@ -259,12 +336,53 @@ struct CloudMessageReactionPillsView: View {
                     )
                 }
             }
+            .padding(.trailing, overlappingBubble && isUserBubble ? 10 : 0)
+            .padding(.leading, overlappingBubble && !isUserBubble ? 10 : 0)
+            .padding(.top, overlappingBubble ? -12 : 0)
+            .zIndex(overlappingBubble ? 2 : 0)
             .animation(
                 reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.26, dampingFraction: 0.74),
                 value: reactions
             )
             .accessibilityIdentifier("chat.messageReactions.\(targetCanonicalKey)")
         }
+    }
+}
+
+private struct AgentReactionMiniAvatarView: View {
+    let size: CGFloat
+    var specialistBotEmoji: String? = nil
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(AmberTheme.accentTint)
+            if let emoji = specialistBotEmoji?.trimmingCharacters(in: .whitespacesAndNewlines), !emoji.isEmpty {
+                Text(verbatim: emoji)
+                    .font(.system(size: max(9, size * 0.62)))
+                    .lineLimit(1)
+            } else if AmberPersonaStore.shared.preset == .customPortrait,
+                      let uiImage = AmberPersonaStore.shared.customAvatarImage {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(Circle())
+            } else {
+                let rawName = AgentSoulStore.shared.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let initial = String((rawName.isEmpty ? "A" : rawName).prefix(1))
+                Text(verbatim: initial)
+                    .font(.system(size: max(8.5, size * 0.56), weight: .semibold))
+                    .foregroundStyle(AmberTheme.accent)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .overlay {
+            Circle()
+                .strokeBorder(AmberTheme.borderSoft.opacity(0.8), lineWidth: 0.5)
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -457,6 +575,13 @@ struct CloudProactiveCardView: View {
                 }
 
                 Spacer(minLength: 0)
+
+                if let timestamp = model.formattedTimestamp {
+                    Text(verbatim: timestamp)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(AmberTheme.muted)
+                        .lineLimit(1)
+                }
             }
 
             Text(verbatim: model.title)

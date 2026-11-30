@@ -176,6 +176,10 @@ enum IOSSubAgentToolPolicy {
         "ssh_profile_create", "ssh_profile_update", "ssh_profile_delete",
         "ssh_key_generate", "ssh_key_import", "ssh_key_delete",
         "terminal_execute", "terminal_job_start", "terminal_job_stop",
+        BotCollaborationToolCatalog.createToolName,
+        BotCollaborationToolCatalog.listToolName,
+        BotCollaborationToolCatalog.sendMessageToolName,
+        IOSMessageReactionToolCatalog.toolName,
     ]
 
     /// WebMount names exposed only to an explicitly selected browser-capable

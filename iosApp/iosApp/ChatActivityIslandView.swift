@@ -305,6 +305,9 @@ struct ChatActivityIslandView: View {
     var announcement: ConversationActivityNotice? = nil
     var backgroundRunningCount: Int = 0
     var capsuleScale: CGFloat = 1
+    var activeSpecialistBot: SpecialistBot? = nil
+    var botSlotCount: Int = 1
+    var activeBotSlotIndex: Int = 0
     var onAvatarTap: (() -> Void)? = nil
     var onAvatarFrameChange: ((CGRect) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -313,6 +316,7 @@ struct ChatActivityIslandView: View {
     init(presentation: ChatIslandPresentation, maxWidth: CGFloat = ChatTopBarLayout.islandMaxWidth,
          conversationKey: String? = nil, announcement: ConversationActivityNotice? = nil,
          backgroundRunningCount: Int = 0, capsuleScale: CGFloat = 1,
+         activeSpecialistBot: SpecialistBot? = nil, botSlotCount: Int = 1, activeBotSlotIndex: Int = 0,
          onAvatarTap: (() -> Void)? = nil, onAvatarFrameChange: ((CGRect) -> Void)? = nil) {
         self.presentation = presentation
         self.maxWidth = maxWidth
@@ -320,6 +324,9 @@ struct ChatActivityIslandView: View {
         self.announcement = announcement
         self.backgroundRunningCount = backgroundRunningCount
         self.capsuleScale = capsuleScale
+        self.activeSpecialistBot = activeSpecialistBot
+        self.botSlotCount = botSlotCount
+        self.activeBotSlotIndex = activeBotSlotIndex
         self.onAvatarTap = onAvatarTap
         self.onAvatarFrameChange = onAvatarFrameChange
     }
@@ -412,6 +419,23 @@ struct ChatActivityIslandView: View {
                     transaction.animation = nil
                 }
                 .zIndex(1)
+
+            // Pagination dots shown strictly when >=1 Specialist Bot exists (zero UI change at 0 bots).
+            if botSlotCount > 1 {
+                HStack(spacing: 5) {
+                    ForEach(0..<botSlotCount, id: \.self) { index in
+                        let isActive = index == activeBotSlotIndex
+                        Circle()
+                            .fill(AmberTheme.foreground.opacity(isActive ? 0.55 : 0.18))
+                            .frame(width: isActive ? 5 : 4, height: isActive ? 5 : 4)
+                    }
+                }
+                .padding(.top, ChatTopBarLayout.islandCapsuleTopOffset + ChatTopBarLayout.islandCapsuleHeight + 2)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .accessibilityIdentifier("chat.topBar.botPaginationDots")
+                .zIndex(2)
+            }
         }
         .frame(width: maxWidth, height: ChatTopBarLayout.islandHeight, alignment: .top)
         .accessibilityElement(children: .ignore)
@@ -419,17 +443,37 @@ struct ChatActivityIslandView: View {
     }
 
     @ViewBuilder
+    private var medallionContent: some View {
+        if let activeSpecialistBot {
+            SpecialistBotTopMedallionView(
+                emoji: activeSpecialistBot.avatarEmoji,
+                diameter: ChatTopBarLayout.avatarDiameter,
+                isRunning: state.isActive || backgroundRunningCount > 0
+            )
+        } else {
+            AmberAgentPersonaMedallionView(mood: personaMood, diameter: ChatTopBarLayout.avatarDiameter)
+        }
+    }
+
+    @ViewBuilder
     private var avatarMedallionView: some View {
         if let onAvatarTap {
             Button(action: onAvatarTap) {
-                AmberAgentPersonaMedallionView(mood: personaMood, diameter: ChatTopBarLayout.avatarDiameter)
+                medallionContent
+                    .clipShape(Circle())
                     .contentShape(Circle())
             }
-            .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.96, haptic: .selection))
+            .buttonStyle(AmberCircularAvatarPressStyle())
             .accessibilityIdentifier("chat.topBar.personaAvatarButton")
-            .accessibilityLabel(Text(IOSAppLocalization.string("形象人设", defaultValue: "形象人设")))
+            .accessibilityLabel(
+                Text(
+                    activeSpecialistBot != nil
+                        ? IOSAppLocalization.string("编辑专职 Bot", defaultValue: "编辑专职 Bot")
+                        : IOSAppLocalization.string("形象人设", defaultValue: "形象人设")
+                )
+            )
         } else {
-            AmberAgentPersonaMedallionView(mood: personaMood, diameter: ChatTopBarLayout.avatarDiameter)
+            medallionContent
                 .allowsHitTesting(false)
         }
     }
@@ -604,5 +648,55 @@ private struct IslandTitleGlint: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+/// Circular press feedback with zero rectangular highlight box.
+struct AmberCircularAvatarPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .overlay {
+                Circle()
+                    .fill(AmberTheme.foreground.opacity(configuration.isPressed ? 0.08 : 0))
+                    .allowsHitTesting(false)
+            }
+            .clipShape(Circle())
+            .contentShape(Circle())
+            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// Circular emoji medallion rendered in the top bar when a local Specialist Bot is active.
+struct SpecialistBotTopMedallionView: View {
+    let emoji: String
+    var diameter: CGFloat = ChatTopBarLayout.avatarDiameter
+    var isRunning: Bool = false
+
+    var body: some View {
+        let resolvedEmoji: String = {
+            let trimmed = emoji.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? SpecialistBotStore.defaultAvatarEmoji : trimmed
+        }()
+        ZStack {
+            Circle()
+                .fill(.ultraThinMaterial)
+                .overlay {
+                    Circle().fill(AmberTheme.glass.opacity(0.22))
+                }
+            Text(verbatim: resolvedEmoji)
+                .font(.system(size: diameter * 0.44))
+                .lineLimit(1)
+        }
+        .frame(width: diameter, height: diameter)
+        .clipShape(Circle())
+        .overlay {
+            Circle()
+                .strokeBorder(
+                    isRunning ? AmberTheme.accent.opacity(0.75) : AmberTheme.border.opacity(0.36),
+                    lineWidth: isRunning ? 1.8 : 0.75
+                )
+        }
+        .accessibilityHidden(true)
     }
 }

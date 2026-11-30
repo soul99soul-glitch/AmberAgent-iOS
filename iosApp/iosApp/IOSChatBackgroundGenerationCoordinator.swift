@@ -952,7 +952,11 @@ final class IOSChatBackgroundGenerationCoordinator {
         if !fullToolNames.isEmpty {
             var rebuilt = ToolKt.iosToolDeclarations(names: fullToolNames)
             // Restore declarations outside KMP iosToolDeclarations without widening the frozen catalog.
-            let extra = IOSWakeToolCatalog.declarations + IOSShortcutAuthoringToolCatalog.declarations + AgentSoulToolDeclarationsKt.createAgentSoulToolDeclarations()
+            let extra = IOSWakeToolCatalog.declarations
+                + IOSShortcutAuthoringToolCatalog.declarations
+                + AgentSoulToolDeclarationsKt.createAgentSoulToolDeclarations()
+                + BotCollaborationToolCatalog.declarations
+                + [IOSMessageReactionToolCatalog.declaration]
             rebuilt += extra.filter { fullToolNames.contains($0.name) }
             let rebuiltNames = Set(rebuilt.map(\.name))
             // P0-b: dynamic `mcp__*` declarations cannot be rebuilt from a

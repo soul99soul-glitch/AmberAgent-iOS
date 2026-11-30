@@ -300,6 +300,20 @@ extension ChatToolRuntime {
                 conversationId: conversationId?.toHexDashString()
             )
             .execute(toolName: name, arguments: toolCall.input)
+        case let name where BotCollaborationToolCatalog.toolNames.contains(name):
+            return await BotCollaborationCoordinator.shared.execute(
+                toolName: name,
+                arguments: toolCall.input,
+                conversationId: conversationId?.toHexDashString(),
+                messages: baseMessages
+            )
+        case IOSMessageReactionToolCatalog.toolName:
+            return IOSMessageReactionToolService.execute(
+                arguments: toolCall.input,
+                conversationId: conversationId?.toHexDashString(),
+                messages: baseMessages,
+                interactionStore: conversationStoreProvider?()?.interactionStore
+            )
         case let name where IOSSkillToolCatalog.toolNames.contains(name)
             || IOSMcpManagementToolCatalog.toolNames.contains(name):
             return await skillMcpToolService.execute(

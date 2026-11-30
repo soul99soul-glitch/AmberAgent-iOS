@@ -55,6 +55,9 @@ struct AgentSoulToolService {
     }
 
     private func update(_ args: [String: Any]) -> String {
+        if SpecialistBotStore.shared.isSpecialistBotConversation(conversationId) {
+            return Self.errorJSON("specialist_bot_isolated", "专职 Bot 会话无法修改主化身的全局形象人设。")
+        }
         guard !isOrchestratedChild, hubStore.allowsGlobalMemory(conversationId: conversationId) else {
             return Self.errorJSON("isolated_scope", "当前会话处于独立记忆沙箱或子代理上下文，不允许修改全局形象人设。")
         }
@@ -241,7 +244,9 @@ enum AgentSoulCloudBridge {
         hubStore: AmberHubStore = .shared,
         store: AgentSoulStore = .shared
     ) -> Bool {
-        guard !isOrchestratedChild, hubStore.allowsGlobalMemory(conversationId: conversationId) else {
+        guard !isOrchestratedChild,
+              !SpecialistBotStore.shared.isSpecialistBotConversation(conversationId),
+              hubStore.allowsGlobalMemory(conversationId: conversationId) else {
             return false
         }
         // 1. 优先识别显式结构化指令块 `<amber_soul_update>{...}</amber_soul_update>`

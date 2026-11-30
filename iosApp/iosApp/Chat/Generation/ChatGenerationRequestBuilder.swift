@@ -552,6 +552,8 @@ extension ChatViewModel {
         ))
         if !state.isOrchestratedChild {
             toolDeclarations.append(ChatEpisodeRecallTool.declaration)
+            toolDeclarations.append(contentsOf: BotCollaborationToolCatalog.declarations)
+            toolDeclarations.append(IOSMessageReactionToolCatalog.declaration)
         }
         // Agent 自配置 provider/model：非常驻 deferred；写密钥仅前台 + 审批。
         toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
@@ -611,9 +613,24 @@ extension ChatViewModel {
         // bridge instance is handed to the run coordinator, which owns it for
         // the whole run so hits become callable on the NEXT round.
         let exposureBridge = IosToolExposureBridge(tools: toolDeclarations, recipeSearchInfo: recipeSearchInfo)
-        exposureBridge.exposeToolNames(names: Array(AgentSoulToolCatalog.toolNames).sorted())
+        let isSpecialistBot = SpecialistBotStore.shared.isSpecialistBotConversation(
+            state.conversationId?.toHexDashString()
+        )
+        if !isSpecialistBot {
+            exposureBridge.exposeToolNames(names: Array(AgentSoulToolCatalog.toolNames).sorted())
+        }
         if !state.isOrchestratedChild {
-            exposureBridge.exposeToolNames(names: [ChatEpisodeRecallTool.name, "spawn_agent"])
+            var residentTools = [
+                ChatEpisodeRecallTool.name,
+                "spawn_agent",
+                BotCollaborationToolCatalog.listToolName,
+                BotCollaborationToolCatalog.sendMessageToolName,
+                IOSMessageReactionToolCatalog.toolName,
+            ]
+            if !isSpecialistBot {
+                residentTools.append(BotCollaborationToolCatalog.createToolName)
+            }
+            exposureBridge.exposeToolNames(names: residentTools)
         }
         if includesPhoneTools {
             exposureBridge.exposeToolNames(names: Array(IOSPhoneControlToolCatalog.toolNames).sorted())

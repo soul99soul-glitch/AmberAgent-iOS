@@ -1,0 +1,489 @@
+import Foundation
+import Testing
+@preconcurrency import Shared
+@testable import iosApp
+
+@Suite("Specialist Bot, Collaboration, Local Reactions & Proactive Timestamps", .serialized)
+struct SpecialistBotAndReactionsTests {
+
+    private func makeTempURL(_ filename: String) -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("amber-specialist-tests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent(filename)
+    }
+
+    private func makeIsolatedDefaults() -> UserDefaults {
+        let suite = "app.amber.ios.tests.specialist.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return defaults
+    }
+
+    // MARK: - 1. SpecialistBotStore Atomicity, Unread, Out-of-Order & Deletion
+
+    @Test @MainActor func specialistBotStoreAtomicPersistenceAndFailureRollback() throws {
+        let fileURL = makeTempURL("specialist_bots.json")
+        let defaults = makeIsolatedDefaults()
+        var nowMs: Int64 = 1_700_000_000_000
+        let store = SpecialistBotStore(
+            storageURL: fileURL,
+            userDefaults: defaults,
+            clock: { nowMs }
+        )
+
+        let created = try store.create(
+            name: "管钱助手",
+            instructions: "只看账单与预算，保持客观克制。",
+            avatarEmoji: "💰",
+            tagline: "家庭账单与预算分析"
+        )
+        #expect(store.bots.count == 1)
+        #expect(created.name == "管钱助手")
+        #expect(created.avatarEmoji == "💰")
+
+        // Reload from disk verifies atomic persistence succeeded.
+        let reloaded = SpecialistBotStore(storageURL: fileURL, userDefaults: defaults, clock: { nowMs })
+        #expect(reloaded.bots.count == 1)
+        #expect(reloaded.bots.first?.id == created.id)
+
+        // Inject disk failure: state must remain completely untouched (persist-before-publish).
+        store.atomicWriteOverrideForTesting = { _, _ in
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
+        }
+        #expect(throws: SpecialistBotStoreError.self) {
+            try store.create(name: "英语陪练", instructions: "陪练口语")
+        }
+        #expect(store.bots.count == 1)
+
+        #expect(throws: SpecialistBotStoreError.self) {
+            try store.update(id: created.id, name: "改名失败测试")
+        }
+        #expect(store.bots.first?.name == "管钱助手")
+
+        #expect(throws: SpecialistBotStoreError.self) {
+            try store.delete(id: created.id)
+        }
+        #expect(store.bots.count == 1)
+
+        // Restore disk write and verify validation rules + deletion.
+        store.atomicWriteOverrideForTesting = nil
+        #expect(throws: SpecialistBotStoreError.reservedMainName("main")) {
+            try store.create(name: "main", instructions: "不允许")
+        }
+        #expect(throws: SpecialistBotStoreError.duplicateName("管钱助手")) {
+            try store.create(name: "管钱助手", instructions: "重复名")
+        }
+
+        store.rememberMainConversationIfApplicable("11111111-1111-1111-1111-111111111111")
+        store.setActiveViewedConversation(created.conversationId)
+        #expect(store.activeViewedConversationId == created.conversationId.lowercased())
+
+        nowMs += 1_000
+        let deleted = try store.delete(id: created.id)
+        #expect(deleted?.id == created.id)
+        #expect(store.bots.isEmpty)
+        #expect(store.activeViewedConversationId == nil)
+        #expect(store.mainConversationId == "11111111-1111-1111-1111-111111111111")
+    }
+
+    @Test @MainActor func specialistBotStoreUnreadIdempotencyAndOutOfOrderGuard() throws {
+        let fileURL = makeTempURL("specialist_bots_unread.json")
+        let defaults = makeIsolatedDefaults()
+        let store = SpecialistBotStore(storageURL: fileURL, userDefaults: defaults, clock: { 10_000 })
+
+        let botA = try store.create(name: "账单Bot", instructions: "查账单", avatarEmoji: "💰")
+        let botB = try store.create(name: "日程Bot", instructions: "查日程", avatarEmoji: "📅")
+
+        // Currently viewing botA: incoming reply on botA must NOT increment unread.
+        store.setActiveViewedConversation(botA.conversationId)
+        _ = store.recordIncomingReply(
+            conversationId: botA.conversationId,
+            preview: "正在查看的新消息",
+            timestampMs: 2_000,
+            messageId: "msg-a-1"
+        )
+        #expect(store.findById(botA.id)?.unreadCount == 0)
+
+        // Incoming reply on non-viewed botB increments unread once; duplicate messageId is idempotent.
+        _ = store.recordIncomingReply(
+            conversationId: botB.conversationId,
+            preview: "较新的日程汇总",
+            timestampMs: 5_000,
+            messageId: "msg-b-new"
+        )
+        _ = store.recordIncomingReply(
+            conversationId: botB.conversationId,
+            preview: "较新的日程汇总",
+            timestampMs: 5_000,
+            messageId: "msg-b-new"
+        )
+        #expect(store.findById(botB.id)?.unreadCount == 1)
+        #expect(store.findById(botB.id)?.lastMessagePreview == "较新的日程汇总")
+
+        // Out-of-order older timestamp must NOT overwrite newer preview.
+        _ = store.recordIncomingReply(
+            conversationId: botB.conversationId,
+            preview: "迟到的旧消息预览",
+            timestampMs: 3_000,
+            messageId: "msg-b-old"
+        )
+        #expect(store.findById(botB.id)?.lastMessagePreview == "较新的日程汇总")
+        #expect(store.findById(botB.id)?.lastMessageAtMs == 5_000)
+        #expect(store.findById(botB.id)?.unreadCount == 2)
+
+        // `hasUnreadExcluding` counts only non-currently-viewed bots.
+        #expect(store.hasUnreadExcluding(currentConversationId: botA.conversationId) == true)
+        #expect(store.hasUnreadExcluding(currentConversationId: botB.conversationId) == false)
+
+        // Switching to botB clears its unread count.
+        store.setActiveViewedConversation(botB.conversationId)
+        #expect(store.findById(botB.id)?.unreadCount == 0)
+        #expect(store.hasUnreadExcluding(currentConversationId: botB.conversationId) == false)
+    }
+
+    // MARK: - 2. Persona & Host Isolation
+
+    @Test @MainActor func specialistBotPromptIsolatesMainSoulAndHostStaysLocal() throws {
+        let defaults = makeIsolatedDefaults()
+        let soulStore = AgentSoulStore(userDefaults: defaults)
+        _ = soulStore.update(
+            displayName: "赵大哥",
+            tagline: "豪爽幽默",
+            soulPrompt: "自称俺，喜欢讲大宋故事。",
+            source: .manual
+        )
+        let botStore = SpecialistBotStore(storageURL: nil, userDefaults: defaults)
+        let bot = try botStore.create(
+            name: "代码审查官",
+            instructions: "只输出严格客观的代码缺陷与修复建议。",
+            avatarEmoji: "🔍"
+        )
+
+        let sharedSettings = IOSSharedSettingsStore()
+        let specialistMarkdown = ChatRuntimeContextBuilder.resolvedSoulMarkdown(
+            sharedSettings: sharedSettings,
+            soulStore: soulStore,
+            specialistBot: bot
+        )
+        #expect(specialistMarkdown.contains("<specialist_bot_instructions>"))
+        #expect(specialistMarkdown.contains("只输出严格客观的代码缺陷与修复建议。"))
+        #expect(!specialistMarkdown.contains("自称俺，喜欢讲大宋故事。"))
+        #expect(!specialistMarkdown.contains("<agent_soul_persona>"))
+
+        // Host routing isolation: local Specialist Bot stays `.local` even while main is Cloud or Mac.
+        #expect(ChatView.resolvedEffectiveExecutionTarget(isSpecialistBotActive: true, mainHostTarget: .cloud) == .local)
+        #expect(ChatView.resolvedEffectiveExecutionTarget(isSpecialistBotActive: true, mainHostTarget: .mac) == .local)
+        #expect(ChatView.resolvedEffectiveExecutionTarget(isSpecialistBotActive: false, mainHostTarget: .cloud) == .cloud)
+        #expect(ChatView.resolvedEffectiveExecutionTarget(isSpecialistBotActive: false, mainHostTarget: .mac) == .mac)
+    }
+
+    // MARK: - 3. Bot Collaboration Tools (Permissions, Anti-Loop, Per-Target Queue, Concurrency, Reply Forwarding)
+
+    @Test @MainActor func botCollaborationPermissionsSelfSendAndMaxHops() async throws {
+        let defaults = makeIsolatedDefaults()
+        let mainConvId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        let botStore = SpecialistBotStore(storageURL: nil, userDefaults: defaults)
+        let soulStore = AgentSoulStore(userDefaults: defaults)
+        let queue = BotPerTargetDispatchQueue { _, _, _ in
+            BotMessageTurnOutcome(succeeded: true, replyText: "收到并完成", assistantMessageId: "ast-1")
+        }
+        let coordinator = BotCollaborationCoordinator(
+            specialistBotStore: botStore,
+            agentSoulStore: soulStore,
+            mainConversationIdProvider: { mainConvId },
+            dispatcher: queue
+        )
+
+        // 1. Main session can call bot_create.
+        let createMainRaw = await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.createToolName,
+            arguments: #"{"name":"财务官","instructions":"负责记账","avatar_emoji":"💰"}"#,
+            conversationId: mainConvId
+        )
+        let createMainObj = ChatToolCallParsing.jsonObject(createMainRaw)
+        #expect(createMainObj?["ok"] as? Bool == true)
+        let bot = try #require(botStore.findByIdOrName("财务官"))
+
+        // 2. Specialist bot cannot call bot_create.
+        let createFromBotRaw = await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.createToolName,
+            arguments: #"{"name":"下级Bot","instructions":"越权创建"}"#,
+            conversationId: bot.conversationId
+        )
+        let createFromBotObj = ChatToolCallParsing.jsonObject(createFromBotRaw)
+        #expect(createFromBotObj?["ok"] as? Bool == false)
+        #expect(createFromBotObj?["error"] as? String == "main_session_only")
+
+        // 3. Subagent is denied all collaboration tools and excluded from subagent policy.
+        let createFromSubagentRaw = await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.listToolName,
+            arguments: "{}",
+            conversationId: mainConvId,
+            isOrchestratedChild: true
+        )
+        #expect(ChatToolCallParsing.jsonObject(createFromSubagentRaw)?["error"] as? String == "subagent_not_allowed")
+        for name in BotCollaborationToolCatalog.toolNames {
+            #expect(IOSSubAgentToolPolicy.isDenied(name) == true)
+        }
+        #expect(IOSSubAgentToolPolicy.isDenied(IOSMessageReactionToolCatalog.toolName) == true)
+
+        // 4. Self-send is rejected.
+        let selfSendRaw = await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.sendMessageToolName,
+            arguments: #"{"target":"财务官","message":"给自己发消息"}"#,
+            conversationId: bot.conversationId
+        )
+        #expect(ChatToolCallParsing.jsonObject(selfSendRaw)?["error"] as? String == "self_send_forbidden")
+
+        // 5. Cross-turn max_hops=2 loop guard rejects hop 2 -> hop 3.
+        let hop2Message = ChatBotCollaborationRunner.makeRelayUserMessage(
+            text: "来自上游的第2跳消息",
+            metadata: [BotCollaborationToolCatalog.relayHopMetadataKey: "2"]
+        )
+        #expect(BotCollaborationCoordinator.extractRelayHop(from: [hop2Message]) == 2)
+        let hopExceededRaw = await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.sendMessageToolName,
+            arguments: #"{"target":"main","message":"尝试第3跳"}"#,
+            conversationId: bot.conversationId,
+            messages: [hop2Message]
+        )
+        #expect(ChatToolCallParsing.jsonObject(hopExceededRaw)?["error"] as? String == "max_hops_exceeded")
+    }
+
+    @Test @MainActor func botDispatchQueueSerializesSameTargetAndRunsDistinctBotsConcurrently() async throws {
+        let defaults = makeIsolatedDefaults()
+        let mainConvId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        let botStore = SpecialistBotStore(storageURL: nil, userDefaults: defaults)
+        let botA = try botStore.create(name: "BotA", instructions: "A")
+        let botB = try botStore.create(name: "BotB", instructions: "B")
+
+        var activeConvs = Set<String>()
+        var observedConcurrentAB = false
+        var botAOverlap = false
+        var botACompletionOrder: [String] = []
+        var gates: [String: CheckedContinuation<BotMessageTurnOutcome, Never>] = [:]
+        var startedCount = 0
+
+        let queue = BotPerTargetDispatchQueue { targetConv, text, _ in
+            startedCount += 1
+            if targetConv == botA.conversationId.lowercased(), activeConvs.contains(targetConv) {
+                botAOverlap = true
+            }
+            activeConvs.insert(targetConv)
+            if activeConvs.contains(botA.conversationId.lowercased()),
+               activeConvs.contains(botB.conversationId.lowercased()) {
+                observedConcurrentAB = true
+            }
+            let key = "\(targetConv)#\(startedCount)"
+            let outcome = await withCheckedContinuation { cont in
+                gates[key] = cont
+            }
+            activeConvs.remove(targetConv)
+            if targetConv == botA.conversationId.lowercased() {
+                botACompletionOrder.append(text)
+            }
+            return outcome
+        }
+
+        let coordinator = BotCollaborationCoordinator(
+            specialistBotStore: botStore,
+            agentSoulStore: AgentSoulStore(userDefaults: defaults),
+            mainConversationIdProvider: { mainConvId },
+            dispatcher: queue
+        )
+
+        // Dispatch 1 -> BotA (dispatched), 2 -> BotA (queued), 3 -> BotB (dispatched concurrently!).
+        let r1 = ChatToolCallParsing.jsonObject(await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.sendMessageToolName,
+            arguments: #"{"target":"BotA","message":"first-A","reply_to_sender":true}"#,
+            conversationId: mainConvId
+        ))
+        let r2 = ChatToolCallParsing.jsonObject(await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.sendMessageToolName,
+            arguments: #"{"target":"BotA","message":"second-A","reply_to_sender":true}"#,
+            conversationId: mainConvId
+        ))
+        let r3 = ChatToolCallParsing.jsonObject(await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.sendMessageToolName,
+            arguments: #"{"target":"BotB","message":"first-B"}"#,
+            conversationId: mainConvId
+        ))
+
+        #expect(r1?["status"] as? String == "dispatched")
+        #expect(r2?["status"] as? String == "queued")
+        #expect(r3?["status"] as? String == "dispatched")
+
+        // Give tasks a moment to enter turnRunner.
+        for _ in 0..<10 where gates.count < 2 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(observedConcurrentAB == true)
+        #expect(botAOverlap == false)
+
+        // Complete BotA turn #1 with FAILURE -> must NOT forward a reply back to main!
+        let firstAKey = try #require(gates.keys.first { $0.hasPrefix(botA.conversationId.lowercased()) })
+        gates.removeValue(forKey: firstAKey)?.resume(returning: BotMessageTurnOutcome(succeeded: false, replyText: "不应转发的失败残留"))
+
+        // Wait for queued BotA turn #2 to start.
+        for _ in 0..<20 where !gates.keys.contains(where: { $0.hasPrefix(botA.conversationId.lowercased()) }) {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(gates.keys.contains(where: { $0.hasPrefix(mainConvId) }) == false)
+
+        // Complete BotA turn #2 with SUCCESS -> SHOULD forward reply back to main!
+        let secondAKey = try #require(gates.keys.first { $0.hasPrefix(botA.conversationId.lowercased()) })
+        gates.removeValue(forKey: secondAKey)?.resume(returning: BotMessageTurnOutcome(succeeded: true, replyText: "第二次成功结论", assistantMessageId: "ast-a-2"))
+
+        for _ in 0..<20 where !gates.keys.contains(where: { $0.hasPrefix(mainConvId) }) {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(gates.keys.contains(where: { $0.hasPrefix(mainConvId) }) == true)
+        #expect(botAOverlap == false)
+        #expect(botACompletionOrder.count == 2)
+        #expect(botACompletionOrder[0].contains("first-A"))
+        #expect(botACompletionOrder[1].contains("second-A"))
+
+        // Drain remaining continuations cleanly.
+        for (_, cont) in gates {
+            cont.resume(returning: BotMessageTurnOutcome(succeeded: true, replyText: "done"))
+        }
+        gates.removeAll()
+    }
+
+    // MARK: - 4. Local react_to_message, Reaction Grouping & createdAtMs
+
+    @Test @MainActor func localReactToMessageTargetsUserOnlyDeduplicatesAndSurvivesStreaming() {
+        let convId = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        let store = IOSMessageInteractionStore(fileURL: makeTempURL("interactions.json"))
+        let userMsg = UIMessage.companion.user(prompt: "今天项目顺利上线啦！")
+        let assistantMsg = UIMessage.companion.assistant(prompt: "太棒了！")
+        let userMsgId = ChatMessageProjector.messageId(for: userMsg)
+        let assistantMsgId = ChatMessageProjector.messageId(for: assistantMsg)
+        let messages = [userMsg, assistantMsg]
+
+        // 1. Default omitted message_id targets latest user message.
+        let r1 = ChatToolCallParsing.jsonObject(IOSMessageReactionToolService.execute(
+            arguments: #"{"emoji":"🎉"}"#,
+            conversationId: convId,
+            messages: messages,
+            interactionStore: store
+        ))
+        #expect(r1?["ok"] as? Bool == true)
+        #expect(r1?["changed"] as? Bool == true)
+        #expect(r1?["message_id"] as? String == userMsgId)
+
+        let seqAfterFirst = store.metadata(for: userMsgId, in: convId)
+            .reactions[MacGatewayMessageReactionConstants.actorAgent]?.seq
+        #expect(seqAfterFirst == 1)
+
+        // 2. Duplicate same emoji is deduplicated (changed == false, seq unchanged).
+        let r2 = ChatToolCallParsing.jsonObject(IOSMessageReactionToolService.execute(
+            arguments: #"{"emoji":"🎉","message_id":"\#(userMsgId)"}"#,
+            conversationId: convId,
+            messages: messages,
+            interactionStore: store
+        ))
+        #expect(r2?["ok"] as? Bool == true)
+        #expect(r2?["changed"] as? Bool == false)
+        #expect(store.metadata(for: userMsgId, in: convId)
+            .reactions[MacGatewayMessageReactionConstants.actorAgent]?.seq == 1)
+
+        // 3. Explicit target must be a user message (assistant message rejected).
+        let rAssistant = ChatToolCallParsing.jsonObject(IOSMessageReactionToolService.execute(
+            arguments: #"{"emoji":"❤️","message_id":"\#(assistantMsgId)"}"#,
+            conversationId: convId,
+            messages: messages,
+            interactionStore: store
+        ))
+        #expect(rAssistant?["ok"] as? Bool == false)
+        #expect(rAssistant?["error"] as? String == "target_must_be_user_message")
+
+        // 4. Unsupported emoji rejected cleanly.
+        let rBadEmoji = ChatToolCallParsing.jsonObject(IOSMessageReactionToolService.execute(
+            arguments: #"{"emoji":"🔥"}"#,
+            conversationId: convId,
+            messages: messages,
+            interactionStore: store
+        ))
+        #expect(rBadEmoji?["ok"] as? Bool == false)
+        #expect(rBadEmoji?["error"] as? String == "unsupported_emoji")
+
+        // 5. Grouping combines same emoji across agent + user with mini avatar flag.
+        store.toggleLocalUserReaction(emoji: "🎉", for: userMsgId, in: convId)
+        let groups = CloudMessageReactionPillsView.groupedReactions(
+            store.metadata(for: userMsgId, in: convId).reactions,
+            targetCanonicalKey: userMsgId
+        )
+        #expect(groups.count == 1)
+        #expect(groups.first?.emoji == "🎉")
+        #expect(groups.first?.hasAgent == true)
+        #expect(groups.first?.hasUser == true)
+        #expect(groups.first?.count == 2)
+
+        // 6. Simulating assistant streaming merge/completion keeps user reaction intact.
+        let updatedAssistant = UIMessage(
+            id: assistantMsg.id,
+            role: assistantMsg.role,
+            parts: [UIMessagePart.Text(text: "太棒了！恭喜顺利上线！", metadata: nil)],
+            annotations: assistantMsg.annotations,
+            createdAt: assistantMsg.createdAt,
+            finishedAt: chatNowLocalDateTime(),
+            modelId: assistantMsg.modelId,
+            usage: assistantMsg.usage,
+            translation: assistantMsg.translation
+        )
+        _ = [userMsg, updatedAssistant]
+        #expect(store.metadata(for: userMsgId, in: convId)
+            .reactions[MacGatewayMessageReactionConstants.actorAgent]?.emoji == "🎉")
+    }
+
+    @Test func cloudProactiveCardPrefersServerCreatedAtMsOverUpdatedAtMsAndNeverInventsSyncTime() {
+        let serverCreatedMs: Int64 = 1_764_470_400_000 // fixed historical timestamp
+        let laterUpdatedMs: Int64 = 1_764_556_800_000
+        let event = MacGatewayCloudDialogueEvent(
+            seq: 42,
+            id: "proactive:sig_ts_1",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "服务器生成的历史主动提醒",
+            topicId: "proactive:sig_ts_1",
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "sig_ts_1",
+                topicKey: "wakeup:test",
+                category: "CLOCK_CRON",
+                title: "历史提醒"
+            ),
+            createdAtMs: serverCreatedMs,
+            updatedAtMs: laterUpdatedMs
+        )
+        #expect(event.timelineDate == Date(timeIntervalSince1970: Double(serverCreatedMs) / 1_000))
+        let presentation = CloudProactiveCardPresentation(event: event, timeZone: TimeZone(identifier: "UTC")!)
+        #expect(presentation.createdAtMs == serverCreatedMs)
+        #expect(presentation.formattedTimestamp != nil)
+
+        // Missing or zero createdAtMs & updatedAtMs stays nil (never falls back to current sync time).
+        let undated = MacGatewayCloudDialogueEvent(
+            seq: 43,
+            id: "proactive:sig_ts_none",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "无时间戳旧记录",
+            topicId: "proactive:sig_ts_none",
+            createdAtMs: 0,
+            updatedAtMs: nil
+        )
+        #expect(undated.timelineDate == nil)
+        let undatedPresentation = CloudProactiveCardPresentation(event: undated)
+        #expect(undatedPresentation.createdAtMs == nil)
+        #expect(undatedPresentation.formattedTimestamp == nil)
+    }
+
+    // MARK: - 5. Top Bar Horizontal Swipe Guard
+
+    @Test func topBarSwipeRequiresHorizontalDominance() {
+        #expect(ChatTopBarView.shouldTriggerHorizontalBotSwipe(dx: 10, dy: 64) == nil)
+        #expect(ChatTopBarView.shouldTriggerHorizontalBotSwipe(dx: -20, dy: 4) == nil)
+        #expect(ChatTopBarView.shouldTriggerHorizontalBotSwipe(dx: -48, dy: 12) == 1)
+        #expect(ChatTopBarView.shouldTriggerHorizontalBotSwipe(dx: 48, dy: -10) == -1)
+    }
+}

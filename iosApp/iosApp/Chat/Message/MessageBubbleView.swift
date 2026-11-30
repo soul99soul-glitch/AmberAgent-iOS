@@ -9,6 +9,8 @@ private struct IOSWorkspaceStoreEnvironmentKey: EnvironmentKey {
 extension EnvironmentValues {
     @Entry var chatMessageInteractionStore: IOSMessageInteractionStore? = nil
     @Entry var chatLocalReplyNavigation: ChatTimelineChunkCallbacks? = nil
+    @Entry var chatAgentDisplayNameOverride: String? = nil
+    @Entry var chatAgentReactionBotEmoji: String? = nil
 
     @MainActor
     var workspaceStore: IOSWorkspaceStore {
@@ -27,19 +29,29 @@ extension View {
 private struct LocalMessageInteractions: View {
     let messageID: String
     let showsQuote: Bool
+    var isUserBubble: Bool = false
     let onToggle: ((String) -> Void)?
     @Environment(\.chatMessageInteractionStore) private var store
     @Environment(\.intelligentUIConversationID) private var conversationID
     @Environment(\.chatLocalReplyNavigation) private var navigation
+    @Environment(\.chatAgentReactionBotEmoji) private var specialistBotEmoji
 
     var body: some View {
+        let _ = store?.revision
         if let conversationID, let metadata = store?.metadata(for: messageID, in: conversationID) {
             if showsQuote {
                 if let reply = metadata.replyTo {
                     CloudReplyToReferenceCard(replyTo: reply) { navigation?.openLoadedReply(reply) ?? false }
                 }
             } else if !metadata.reactions.isEmpty {
-                CloudMessageReactionPillsView(targetCanonicalKey: messageID, reactions: metadata.reactions, onToggleUserReaction: onToggle)
+                CloudMessageReactionPillsView(
+                    targetCanonicalKey: messageID,
+                    reactions: metadata.reactions,
+                    onToggleUserReaction: onToggle,
+                    overlappingBubble: true,
+                    isUserBubble: isUserBubble,
+                    specialistBotEmoji: specialistBotEmoji
+                )
             }
         }
     }
@@ -700,7 +712,7 @@ private struct MessageBubbleStatefulContent: View {
                         isLiveStream: isLiveStream,
                         miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices
                     )
-                    LocalMessageInteractions(messageID: messageHexID, showsQuote: false, onToggle: onToggleLocalReaction)
+                    LocalMessageInteractions(messageID: messageHexID, showsQuote: false, isUserBubble: true, onToggle: onToggleLocalReaction)
                 }
                 .chatUserSendEntrance(key: mailboxSender == nil ? "local-user:\(messageHexID)" : nil)
             } else {
@@ -731,7 +743,7 @@ private struct MessageBubbleStatefulContent: View {
                         miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices
                     )
                     if !awaitingSegmentedFirstBlock {
-                        LocalMessageInteractions(messageID: messageHexID, showsQuote: false, onToggle: onToggleLocalReaction)
+                        LocalMessageInteractions(messageID: messageHexID, showsQuote: false, isUserBubble: false, onToggle: onToggleLocalReaction)
                         annotationsBlock
                     }
                 }
