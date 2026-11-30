@@ -1,0 +1,390 @@
+import AVFoundation
+import XCTest
+@preconcurrency import Shared
+@testable import iosApp
+
+@MainActor
+final class IOSVoiceCallSessionTests: XCTestCase {
+
+    override func tearDown() {
+        VoiceCallRuntimeRegistry.shared.resetForTesting()
+        super.tearDown()
+    }
+
+    // MARK: - Semantic Endpointing, Backchannel Guard & Barge-in Policies
+
+    func testSemanticEndpointingDistinguishesCompleteVsIncompleteClauses() {
+        XCTAssertEqual(
+            VoiceSemanticEndpointingPolicy.recommendedSilenceDuration(forPartialTranscript: "帮我查一下明天的天气"),
+            VoiceSemanticEndpointingPolicy.regularSilenceSeconds,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            VoiceSemanticEndpointingPolicy.recommendedSilenceDuration(forPartialTranscript: "我想问一下，"),
+            VoiceSemanticEndpointingPolicy.incompleteClauseSilenceSeconds,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            VoiceSemanticEndpointingPolicy.recommendedSilenceDuration(forPartialTranscript: "然后呢"),
+            VoiceSemanticEndpointingPolicy.incompleteClauseSilenceSeconds,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            VoiceSemanticEndpointingPolicy.recommendedSilenceDuration(forPartialTranscript: "I wanted to ask and"),
+            VoiceSemanticEndpointingPolicy.incompleteClauseSilenceSeconds,
+            accuracy: 0.001
+        )
+    }
+
+    func testBargeInPolicyMatchesModeRouteBackchannelsAndExplicitStopCommands() {
+        XCTAssertTrue(VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(mode: .auto, route: .speaker))
+        XCTAssertTrue(VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(mode: .auto, route: .bluetooth))
+
+        XCTAssertFalse(VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(mode: .headphonesOnly, route: .speaker))
+        XCTAssertFalse(VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(mode: .headphonesOnly, route: .receiver))
+        XCTAssertTrue(VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(mode: .headphonesOnly, route: .bluetooth))
+        XCTAssertTrue(VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(mode: .headphonesOnly, route: .headphones))
+        XCTAssertFalse(VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(mode: .pushToTalk, route: .bluetooth))
+
+        // Lightweight backchannels vs real utterances
+        XCTAssertTrue(VoiceBargeInPolicy.isLightweightBackchannel("嗯"))
+        XCTAssertTrue(VoiceBargeInPolicy.isLightweightBackchannel("好的。"))
+        XCTAssertTrue(VoiceBargeInPolicy.isLightweightBackchannel("ok"))
+        XCTAssertFalse(VoiceBargeInPolicy.isLightweightBackchannel("好的，那帮我改一下明天的日程"))
+
+        // Explicit stop commands
+        XCTAssertTrue(VoiceBargeInPolicy.isExplicitStopCommand("停"))
+        XCTAssertTrue(VoiceBargeInPolicy.isExplicitStopCommand("先别发了"))
+        XCTAssertTrue(VoiceBargeInPolicy.isExplicitStopCommand("stop"))
+        XCTAssertFalse(VoiceBargeInPolicy.isExplicitStopCommand("帮我查一下停车场"))
+    }
+
+    func testVoiceActivityDetectorRequiresSustained220msSpeechForBargeIn() {
+        var vad = VoiceActivityDetector()
+        let sampleRate = 16_000.0
+        // 50ms voice-like 440Hz sine wave frame (800 samples)
+        let frameSamples: [Float] = (0..<800).map { i in
+            Float(sin(2.0 * Double.pi * 440.0 * Double(i) / sampleRate)) * 0.12
+        }
+
+        // 4 frames = 200ms -> not yet >= 220ms
+        for _ in 0..<4 {
+            let eval = vad.process(samples: frameSamples, sampleRate: sampleRate, isAgentSpeaking: true)
+            XCTAssertTrue(eval.isSpeechFrame)
+            XCTAssertFalse(eval.triggeredBargeIn)
+        }
+        // 5th frame = 250ms -> triggers barge-in once
+        let fifth = vad.process(samples: frameSamples, sampleRate: sampleRate, isAgentSpeaking: true)
+        XCTAssertTrue(fifth.triggeredBargeIn)
+        // Subsequent continuous frame does not double-fire
+        let sixth = vad.process(samples: frameSamples, sampleRate: sampleRate, isAgentSpeaking: true)
+        XCTAssertFalse(sixth.triggeredBargeIn)
+    }
+
+    func testWAVEncoderAnd180msReadyCueProduceValidRiffWave() {
+        let samples: [Int16] = [0, 1000, -1000, 500]
+        let wav = WAVAudioEncoder.encodeMono16BitPCM(samples: samples, sampleRate: 16_000)
+        XCTAssertEqual(wav.count, 44 + samples.count * 2)
+        XCTAssertEqual(String(decoding: wav.prefix(4), as: UTF8.self), "RIFF")
+        XCTAssertEqual(String(decoding: wav[8..<12], as: UTF8.self), "WAVE")
+        XCTAssertEqual(String(decoding: wav[36..<40], as: UTF8.self), "data")
+
+        let readyCue = VoiceAudioPipeline.makeReadyCueWAV()
+        // 180ms @ 16kHz 16-bit mono = 2880 samples * 2 bytes + 44 header = 5804 bytes
+        XCTAssertEqual(readyCue.count, 44 + 2880 * 2)
+        XCTAssertEqual(String(decoding: readyCue.prefix(4), as: UTF8.self), "RIFF")
+    }
+
+    // MARK: - Dynamic Spoken Prompt Injection & Revocation
+
+    func testVoiceCallPromptIsInjectedOnlyWhileActiveAndRevokedOnEnd() {
+        let sharedSettings = makeIsolatedSettingsStore()
+        let convId = UUID().uuidString.lowercased()
+        let userMsg = UIMessage.companion.user(prompt: "今天天气怎么样")
+
+        let builder = ChatRuntimeContextBuilder(
+            sharedSettings: sharedSettings,
+            mcpTools: [],
+            miniAppRepository: IOSMiniAppRepository(),
+            miniAppRuntimeEnabled: false,
+            conversationId: convId
+        )
+
+        // Before call: no voice call prompt
+        let before = builder.injectingRuntimeContext(into: [userMsg], coalesceSystemMessages: false)
+        XCTAssertFalse(containsVoicePrompt(in: before))
+
+        // During call: spoken style prompt (with stop vs backchannel rules) is injected for this conversation only
+        VoiceCallRuntimeRegistry.shared.activate(conversationId: convId)
+        let during = builder.injectingRuntimeContext(into: [userMsg], coalesceSystemMessages: false)
+        XCTAssertTrue(containsVoicePrompt(in: during))
+        XCTAssertTrue(VoiceCallPromptPolicy.spokenStylePrompt.contains("先别发了"))
+        XCTAssertTrue(VoiceCallPromptPolicy.spokenStylePrompt.contains("附和"))
+
+        // Different conversation must NOT receive the voice call prompt
+        let otherBuilder = ChatRuntimeContextBuilder(
+            sharedSettings: sharedSettings,
+            mcpTools: [],
+            miniAppRepository: IOSMiniAppRepository(),
+            miniAppRuntimeEnabled: false,
+            conversationId: UUID().uuidString.lowercased()
+        )
+        let other = otherBuilder.injectingRuntimeContext(into: [userMsg], coalesceSystemMessages: false)
+        XCTAssertFalse(containsVoicePrompt(in: other))
+
+        // After hang-up: immediately revoked
+        VoiceCallRuntimeRegistry.shared.deactivate(conversationId: convId)
+        let after = builder.injectingRuntimeContext(into: [userMsg], coalesceSystemMessages: false)
+        XCTAssertFalse(containsVoicePrompt(in: after))
+    }
+
+    // MARK: - VoiceCallSession Inline Failure, Fine-Grained Phases, Ready Cue, Haptics & Backchannel Guard
+
+    func testPermissionDenialEntersInlineFailedStateWithErrorHapticAndDismiss() async {
+        let sharedSettings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+        let deniedChecker = StubPermissionChecker(granted: false, message: "麦克风权限已关闭", needsSettings: true)
+        let pipeline = StubVoiceAudioPipeline()
+        let session = VoiceCallSession(
+            permissionChecker: deniedChecker,
+            audioPipeline: pipeline,
+            ttsPlayer: IOSTTSPlayer()
+        )
+
+        await session.startCall(viewModel: vm, sharedSettings: sharedSettings)
+
+        XCTAssertEqual(session.phase, .failed)
+        XCTAssertFalse(session.isActive)
+        XCTAssertTrue(session.keepsCallSurfaceVisible)
+        XCTAssertEqual(session.errorMessage, "麦克风权限已关闭")
+        XCTAssertTrue(session.requiresSettingsRedirect)
+        XCTAssertEqual(session.errorHapticToken, 1)
+        XCTAssertFalse(pipeline.started)
+
+        session.dismissFailedState()
+        XCTAssertEqual(session.phase, .idle)
+        XCTAssertFalse(session.keepsCallSurfaceVisible)
+    }
+
+    func testSessionDefaultsToInlineTalkBarCoversFineGrainedStatesReadyCueBackchannelsAndTimelineSummary() async {
+        let sharedSettings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+        let permissionChecker = StubPermissionChecker(granted: true, message: nil, needsSettings: false)
+        let pipeline = StubVoiceAudioPipeline()
+        let asr = StubVoiceASRService()
+        let transport = StubVoiceCallTransport()
+        let audioBackend = StubCallAudioBackend()
+        let ttsPlayer = IOSTTSPlayer(cloudSynthesizer: StubCallCloudTTS(), playbackBackend: audioBackend)
+
+        let cloudProfile = TtsEngineProfile(
+            id: "call-cloud",
+            name: "Call Cloud",
+            provider: .openaiCompatible,
+            baseUrl: "https://api.openai.com/v1",
+            apiKeyRef: nil,
+            linkedChatProviderId: nil,
+            groupId: nil,
+            model: "gpt-4o-mini-tts",
+            voiceId: "coral",
+            speed: 1.0,
+            instructions: "",
+            streaming: true
+        )
+        sharedSettings.upsertTtsProfile(cloudProfile, apiKey: "sk-call-test", activate: true)
+
+        let session = VoiceCallSession(
+            permissionChecker: permissionChecker,
+            audioPipeline: pipeline,
+            ttsPlayer: ttsPlayer,
+            asrFactory: { _ in asr },
+            transportFactory: { transport }
+        )
+
+        // 1. Start call -> defaults to in-place TalkBar, enters listening, plays 180ms ready cue & fires .start haptic
+        await session.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        XCTAssertEqual(session.presentationMode, .inlineTalkBar)
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertNotNil(session.callStartedAt)
+        XCTAssertEqual(pipeline.readyCueCount, 1)
+        XCTAssertEqual(session.readyHapticToken, 1)
+        XCTAssertTrue(VoiceCallRuntimeRegistry.shared.isActive(forConversationId: vm.currentConversationId?.toHexDashString()))
+
+        // 2. Toggle optional Immersive Orb <-> Inline TalkBar
+        session.togglePresentationMode()
+        XCTAssertEqual(session.presentationMode, .immersiveOrb)
+        session.togglePresentationMode()
+        XCTAssertEqual(session.presentationMode, .inlineTalkBar)
+
+        // 3. User starts speaking -> listening transitions to .hearing
+        pipeline.onSpeechActivityChanged?(true)
+        XCTAssertEqual(session.phase, .hearing)
+
+        // 4. User finishes speaking -> thinking -> tool execution transitions to .acting
+        asr.onFinalTranscript?("帮我总结今天的待办事项")
+        XCTAssertEqual(session.phase, .thinking)
+        XCTAssertEqual(session.turnCount, 1)
+        for _ in 0..<20 where transport.submittedUtterances.isEmpty {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(transport.submittedUtterances, ["帮我总结今天的待办事项"])
+
+        transport.callbacks?.onStatusChanged("正在查看待办清单…", true)
+        XCTAssertEqual(session.phase, .acting)
+        XCTAssertEqual(session.activeStatusLine, "正在查看待办清单…")
+
+        // Lightweight backchannel ("嗯") while acting does NOT cancel the active tool or spawn a new turn
+        session.handleCommittedUserTranscript("嗯")
+        XCTAssertEqual(session.phase, .acting)
+        XCTAssertEqual(transport.cancelCount, 0)
+        XCTAssertEqual(session.turnCount, 1)
+
+        // 5. Assistant streams text -> speaking
+        transport.callbacks?.onAssistantTextDelta("今天一共有两件重点事情，第一件是下午三点开会。")
+        XCTAssertEqual(session.phase, .speaking)
+        XCTAssertTrue(pipeline.lastIsAgentSpeaking)
+
+        // 6. Barge-in triggers 50ms fade-out, cancels generation, briefly shows .interrupted + fires medium impact haptic
+        pipeline.onBargeInDetected?()
+        XCTAssertEqual(session.phase, .interrupted)
+        XCTAssertEqual(session.interruptedHapticToken, 1)
+        XCTAssertEqual(transport.cancelCount, 1)
+        XCTAssertEqual(audioBackend.lastInterruptFadeOutMs, 50)
+        XCTAssertEqual(asr.startCount, 2)
+
+        // Lightweight backchannel right after interruption settles back to listening without spawning a redundant turn
+        asr.onFinalTranscript?("好的")
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertEqual(session.turnCount, 1)
+
+        // Explicit stop command cancels without spawning a new LLM turn
+        asr.onFinalTranscript?("先别发了")
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertEqual(session.turnCount, 1)
+        XCTAssertEqual(transport.cancelCount, 2)
+
+        // 7. Hang up -> revokes prompt, stops pipeline, appends lightweight call summary to main timeline
+        session.elapsedSeconds = 198 // 03:18
+        let messagesBeforeEnd = vm.messages.count
+        session.endCall()
+
+        XCTAssertEqual(session.phase, .ended)
+        XCTAssertFalse(pipeline.started)
+        XCTAssertFalse(VoiceCallRuntimeRegistry.shared.isActive(forConversationId: vm.currentConversationId?.toHexDashString()))
+        XCTAssertEqual(vm.messages.count, messagesBeforeEnd + 1)
+        let summaryText = (vm.messages.last?.parts.first as? UIMessagePart.Text)?.text
+        XCTAssertEqual(summaryText, "📞 语音通话 · 03:18")
+    }
+
+    // MARK: - Helpers
+
+    private func makeIsolatedSettingsStore() -> IOSSharedSettingsStore {
+        let suite = "VoiceCallTest-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        var memory: [String: String] = [:]
+        return IOSSharedSettingsStore(
+            userDefaults: defaults,
+            loadCredential: { memory[$0] },
+            storeCredential: { k, v in memory[k] = v; return true },
+            deleteCredential: { k in memory.removeValue(forKey: k); return true }
+        )
+    }
+
+    private func containsVoicePrompt(in messages: [UIMessage]) -> Bool {
+        messages.contains { msg in
+            msg.role == .system && msg.parts.contains { part in
+                (part as? UIMessagePart.Text)?.text.contains("语音通话模式") == true
+            }
+        }
+    }
+}
+
+// MARK: - Test Doubles
+
+@MainActor
+private struct StubPermissionChecker: VoiceCallPermissionChecking {
+    let granted: Bool
+    let message: String?
+    let needsSettings: Bool
+
+    func ensurePermissions(requireSpeechRecognition: Bool) async -> (granted: Bool, message: String?, needsSettings: Bool) {
+        (granted, message, needsSettings)
+    }
+
+    func openAppSettings() {}
+}
+
+@MainActor
+private final class StubVoiceAudioPipeline: VoiceAudioPipelineControlling {
+    var currentRoute: VoiceAudioRoute = .speaker
+    var isMuted = false
+    var onAudioBuffer: ((AVAudioPCMBuffer) -> Void)?
+    var onInputLevelChanged: ((Float) -> Void)?
+    var onSpeechActivityChanged: ((Bool) -> Void)?
+    var onBargeInDetected: (() -> Void)?
+    var onRouteChanged: ((VoiceAudioRoute) -> Void)?
+    var onSessionInterrupted: ((Bool) -> Void)?
+
+    var started = false
+    var lastIsAgentSpeaking = false
+    var lastAllowAutoBargeIn = false
+    var readyCueCount = 0
+
+    func start() async throws { started = true }
+    func stop() { started = false }
+    func setMuted(_ muted: Bool) { isMuted = muted }
+    func setAgentSpeaking(_ speaking: Bool, allowAutoBargeIn: Bool) {
+        lastIsAgentSpeaking = speaking
+        lastAllowAutoBargeIn = allowAutoBargeIn
+    }
+    func toggleSpeakerOverride() {
+        currentRoute = currentRoute == .speaker ? .receiver : .speaker
+        onRouteChanged?(currentRoute)
+    }
+    func playReadyCue() { readyCueCount += 1 }
+    func playSubtleThinkingCue() {}
+}
+
+@MainActor
+private final class StubVoiceASRService: VoiceASRServiceProtocol {
+    var onPartialTranscript: ((String) -> Void)?
+    var onFinalTranscript: ((String) -> Void)?
+    var onError: ((String) -> Void)?
+    var startCount = 0
+    var stopCount = 0
+
+    func startListening(languageCode: String) { startCount += 1 }
+    func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {}
+    func notifySpeechActivity(_ isSpeaking: Bool) {}
+    func commitNow() {}
+    func stopListening() { stopCount += 1 }
+}
+
+@MainActor
+private final class StubVoiceCallTransport: VoiceCallTransport {
+    let transportName = "stub"
+    var callbacks: VoiceCallTransportCallbacks?
+    var submittedUtterances: [String] = []
+    var cancelCount = 0
+
+    func attach(callbacks: VoiceCallTransportCallbacks) { self.callbacks = callbacks }
+    func submitUserUtterance(_ text: String) async throws { submittedUtterances.append(text) }
+    func cancelCurrentTurn() { cancelCount += 1 }
+    func stop() {}
+}
+
+private final class StubCallCloudTTS: CloudTTSSynthesizing, @unchecked Sendable {
+    func synthesize(text: String, profile: TtsEngineProfile, apiKey: String?, resolvedBaseUrl: String) async throws -> CloudTTSAudioChunk {
+        CloudTTSAudioChunk(data: Data("audio:\(text)".utf8), formatHint: "mp3")
+    }
+}
+
+@MainActor
+private final class StubCallAudioBackend: StreamingAudioPlaybackBackend {
+    var onFinishedChunk: (() -> Void)?
+    var onOutputLevelChanged: ((Float) -> Void)?
+    var lastInterruptFadeOutMs: Int?
+
+    func play(audioData: Data) throws {}
+    func interrupt(fadeOutMs: Int) { lastInterruptFadeOutMs = fadeOutMs }
+    func stopImmediately() { lastInterruptFadeOutMs = 0 }
+}

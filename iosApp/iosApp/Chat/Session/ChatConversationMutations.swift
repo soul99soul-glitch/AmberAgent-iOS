@@ -95,6 +95,62 @@ extension ChatViewModel {
         return true
     }
 
+    /// Sends a committed voice-call utterance directly through the active conversation's
+    /// real Agent pipeline without touching or clearing any text composer draft.
+    @discardableResult
+    func sendVoiceCallMessage(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !rejectMessageMutationIfNeeded(),
+              conversationStore?.isImportingConversationDocuments != true else {
+            return false
+        }
+        startDeferredGenerationNow()
+        if let blockReason = composerSendBlockReason(for: trimmed) {
+            if case .configuration(let issue) = blockReason {
+                configurationError = issue.message
+            }
+            return false
+        }
+        if isGenerationActive {
+            cancelGeneration()
+        }
+        configurationError = nil
+        sendUserMessage(
+            text: trimmed,
+            images: [],
+            metadata: nil,
+            startsGenerationAfterInsertion: false,
+            consumesComposer: false
+        )
+        return true
+    }
+
+    /// Appends a lightweight call-end summary marker (`📞 语音通话 · 03:18`) into the
+    /// current conversation timeline so voice and text stay seamlessly unified.
+    func appendVoiceCallSummaryMarker(durationSeconds: Int, turnCount: Int) {
+        guard turnCount > 0 else { return }
+        let summaryText = VoiceCallSummaryFormatter.timelineSummaryText(durationSeconds: durationSeconds)
+        let now = chatNowLocalDateTime()
+        let summaryMessage = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Text(text: summaryText, metadata: nil)],
+            annotations: [],
+            createdAt: now,
+            finishedAt: now,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        messages.append(summaryMessage)
+        bumpMessageRevision(reason: .assistantStreamClosed)
+        let runConversationId = currentConversationId
+        Task { @MainActor [weak self] in
+            _ = await self?.persistMessages(conversationId: runConversationId)
+        }
+    }
+
     /// Only an exact, explicit reference attaches the user's latest card draft to ordinary chat.
     private func intelligentUIContinuation(for text: String) throws -> IOSIntelligentUISubmission? {
         let intent = text.trimmingCharacters(in: CharacterSet(charactersIn: "。.!！?？"))

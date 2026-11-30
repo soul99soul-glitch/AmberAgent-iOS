@@ -477,42 +477,74 @@ extension ChatView {
                             }
 
                             // Apple Music dock：左侧输入胶囊 + 右侧发送键；
+                            // 通话激活且处于默认内联态时，输入栏原位平滑变身为 TalkBar（参考 Poki PR #250），
+                            // 让用户边通话边直接浏览上方时间线、卡片与工具产物。
                             // 打开「任务」或「中心」面板时折叠高度为 0，但保持 UITextView 挂载以完整保留草稿。
-                            // 独立成叶子 View，把高频变化的 inputText 与 composerInputHeight 观察范围锁死在行内，
-                            // 避免每敲一个字或换行都触发整页 ChatView（顶栏、时间轴、底栏）重算 body。
-                            ChatComposerInputDockRow(
-                                viewModel: viewModel,
-                                sharedSettings: sharedSettings,
-                                composerInputController: composerInputController,
-                                isAttachExpanded: composerState.isAttachExpanded,
-                                hasPendingComposerGate: hasPendingComposerGate,
-                                isRunActive: isCurrentConversationRunActive,
-                                isCloudMainDialogueActive: isCloudMainDialogueActive || isUnifiedMacDelegationTargeted,
-                                isSubmittingCloudDialogue: composerState.isSubmittingCloudDialogue,
-                                cloudStopTargetWorkItemId: isCloudMainDialogueActive ? effectiveCloudDialogueTargetWorkItemId : nil,
-                                collapsesComposerForDuetPanel: collapsesComposerForDuetPanel,
-                                inputPlaceholder: inputPlaceholder,
-                                isInputFocused: inputFocusBinding,
-                                onToggleAttach: {
-                                    withAnimation(.bouncy(duration: 0.42, extraBounce: 0.14)) {
-                                        composerState.isAttachExpanded.toggle()
-                                    }
-                                },
-                                onSendMessage: sendComposerMessage,
-                                onStopGeneration: {
-                                    if isCloudMainDialogueActive {
-                                        stopActiveCloudWorkItemFromComposer()
-                                    } else if viewModel.isRecognizingImages {
-                                        viewModel.cancelVisionRecognition()
-                                    } else {
-                                        viewModel.cancelGeneration()
-                                    }
+                            Group {
+                                if voiceCallSession.keepsCallSurfaceVisible
+                                    && voiceCallSession.presentationMode == .inlineTalkBar
+                                    && !collapsesComposerForDuetPanel {
+                                    VoiceCallTalkBarView(
+                                        session: voiceCallSession,
+                                        ttsLevelMeter: IOSTTSPlayer.shared.levelMeter
+                                    )
+                                    .transition(.asymmetric(
+                                        insertion: .opacity.combined(with: .scale(scale: 0.96)),
+                                        removal: .opacity.combined(with: .scale(scale: 0.96))
+                                    ))
+                                } else {
+                                    ChatComposerInputDockRow(
+                                        viewModel: viewModel,
+                                        sharedSettings: sharedSettings,
+                                        composerInputController: composerInputController,
+                                        isAttachExpanded: composerState.isAttachExpanded,
+                                        hasPendingComposerGate: hasPendingComposerGate,
+                                        isRunActive: isCurrentConversationRunActive,
+                                        isCloudMainDialogueActive: isCloudMainDialogueActive || isUnifiedMacDelegationTargeted,
+                                        isSubmittingCloudDialogue: composerState.isSubmittingCloudDialogue,
+                                        cloudStopTargetWorkItemId: isCloudMainDialogueActive ? effectiveCloudDialogueTargetWorkItemId : nil,
+                                        collapsesComposerForDuetPanel: collapsesComposerForDuetPanel,
+                                        inputPlaceholder: inputPlaceholder,
+                                        isInputFocused: inputFocusBinding,
+                                        onToggleAttach: {
+                                            withAnimation(.bouncy(duration: 0.42, extraBounce: 0.14)) {
+                                                composerState.isAttachExpanded.toggle()
+                                            }
+                                        },
+                                        isVoiceCallActive: voiceCallSession.isActive,
+                                        onStartVoiceCall: {
+                                            dismissKeyboard()
+                                            Task { @MainActor in
+                                                let agentName = activeSpecialistBot?.name
+                                                    ?? AgentSoulStore.shared.displayName
+                                                await voiceCallSession.startCall(
+                                                    viewModel: viewModel,
+                                                    sharedSettings: sharedSettings,
+                                                    executionTarget: effectiveExecutionTarget,
+                                                    isCloudMainDialogueActive: isCloudMainDialogueActive,
+                                                    agentDisplayName: agentName
+                                                )
+                                            }
+                                        },
+                                        onSendMessage: sendComposerMessage,
+                                        onStopGeneration: {
+                                            if isCloudMainDialogueActive {
+                                                stopActiveCloudWorkItemFromComposer()
+                                            } else if viewModel.isRecognizingImages {
+                                                viewModel.cancelVisionRecognition()
+                                            } else {
+                                                viewModel.cancelGeneration()
+                                            }
+                                        }
+                                    )
+                                    .frame(height: collapsesComposerForDuetPanel ? 0 : nil, alignment: .top)
+                                    .opacity(collapsesComposerForDuetPanel ? 0 : 1)
+                                    .allowsHitTesting(!collapsesComposerForDuetPanel)
+                                    .accessibilityHidden(collapsesComposerForDuetPanel)
+                                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
                                 }
-                            )
-                            .frame(height: collapsesComposerForDuetPanel ? 0 : nil, alignment: .top)
-                            .opacity(collapsesComposerForDuetPanel ? 0 : 1)
-                            .allowsHitTesting(!collapsesComposerForDuetPanel)
-                            .accessibilityHidden(collapsesComposerForDuetPanel)
+                            }
+                            .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: voiceCallSession.keepsCallSurfaceVisible)
 
                             ZStack(alignment: .center) {
                                 if !collapsesComposerForDuetPanel {
@@ -1580,6 +1612,8 @@ private struct ChatComposerInputDockRow: View {
     let inputPlaceholder: String
     @Binding var isInputFocused: Bool
     let onToggleAttach: () -> Void
+    let isVoiceCallActive: Bool
+    let onStartVoiceCall: () -> Void
     let onSendMessage: () -> Void
     let onStopGeneration: () -> Void
 
@@ -1641,9 +1675,22 @@ private struct ChatComposerInputDockRow: View {
                     }
                 }
                 .frame(minHeight: 40)
+
+                if !hasPendingComposerGate && !viewModel.currentConversationIsOrchestratedChild {
+                    Button(action: onStartVoiceCall) {
+                        Image(systemName: isVoiceCallActive ? "waveform.circle.fill" : "waveform")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(isVoiceCallActive ? AmberTheme.accent : AmberTheme.muted)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.92, haptic: .lightImpact))
+                    .accessibilityLabel(isVoiceCallActive ? "返回语音通话" : "给 Agent 打电话")
+                    .accessibilityIdentifier("chat.composer.voiceCallButton")
+                }
             }
             .padding(.leading, 8)
-            .padding(.trailing, 18)
+            .padding(.trailing, 10)
             .padding(.vertical, 5)
             .composerDockGlass(cornerRadius: 27)
 

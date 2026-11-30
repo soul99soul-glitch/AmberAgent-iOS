@@ -58,6 +58,7 @@ struct ChatView: View {
     @State var multiDeviceSettingsInitialTab: AmberMultiDeviceTab? = nil
     @State var duetSelectedToolTarget: ToolDetailTarget?
     @State var activeMacApprovalCard: MacGatewayApprovalCardItem?
+    @State var voiceCallSession = VoiceCallSession()
     @Environment(IOSConversationStore.self)  var conversationStore
     @Environment(ConversationActivityCenter.self) var conversationActivityCenter
     @Environment(\.accessibilityReduceMotion)  var reduceMotion
@@ -159,6 +160,20 @@ struct ChatView: View {
                     .padding(.top, topBarContentClearance)
                     .zIndex(10)
                     .accessibilityHidden(true)
+            }
+
+            if voiceCallSession.keepsCallSurfaceVisible && voiceCallSession.presentationMode == .inlineTalkBar {
+                VStack {
+                    Spacer()
+                    VoiceCallTimelineBottomGlow(
+                        phase: voiceCallSession.phase,
+                        isMuted: voiceCallSession.isMuted
+                    )
+                }
+                .ignoresSafeArea(edges: .bottom)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+                .zIndex(8)
             }
 
             if let record = compactWebMountSession {
@@ -549,6 +564,21 @@ struct ChatView: View {
                 }
             )
             .amberFloatingSheet(detents: [.medium, .large])
+        }
+        .overlay {
+            if voiceCallSession.isActive && voiceCallSession.presentationMode == .immersiveOrb {
+                VoiceCallImmersiveOverlayView(
+                    session: voiceCallSession,
+                    ttsLevelMeter: IOSTTSPlayer.shared.levelMeter
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                .zIndex(40)
+            }
+        }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: voiceCallSession.presentationMode)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: voiceCallSession.isActive)
+        .onAppear {
+            IOSTTSPlayer.shared.attachSettingsStore(sharedSettings)
         }
         .sheet(item: $activeMacApprovalCard) { approval in
             MacReadOnlyDiffApprovalSheet(

@@ -1,0 +1,376 @@
+import AVFoundation
+import Foundation
+import Speech
+
+/// Pure RIFF/WAVE encoder for uploading VAD-segmented speech to `/v1/audio/transcriptions`.
+enum WAVAudioEncoder {
+    static func encodeMono16BitPCM(samples: [Int16], sampleRate: Int = 16_000) -> Data {
+        let numChannels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let byteRate = UInt32(sampleRate) * UInt32(numChannels) * UInt32(bitsPerSample / 8)
+        let blockAlign = numChannels * (bitsPerSample / 8)
+        let dataSize = UInt32(samples.count * MemoryLayout<Int16>.size)
+        let chunkSize = 36 + dataSize
+
+        var data = Data()
+        data.reserveCapacity(44 + Int(dataSize))
+        data.append(contentsOf: "RIFF".utf8)
+        appendLittleEndian(chunkSize, to: &data)
+        data.append(contentsOf: "WAVE".utf8)
+        data.append(contentsOf: "fmt ".utf8)
+        appendLittleEndian(UInt32(16), to: &data)
+        appendLittleEndian(UInt16(1), to: &data) // PCM
+        appendLittleEndian(numChannels, to: &data)
+        appendLittleEndian(UInt32(sampleRate), to: &data)
+        appendLittleEndian(byteRate, to: &data)
+        appendLittleEndian(blockAlign, to: &data)
+        appendLittleEndian(bitsPerSample, to: &data)
+        data.append(contentsOf: "data".utf8)
+        appendLittleEndian(dataSize, to: &data)
+        for sample in samples {
+            appendLittleEndian(sample, to: &data)
+        }
+        return data
+    }
+
+    private static func appendLittleEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+}
+
+/// Unified ASR interface supporting both Track 1 (Apple `SFSpeechRecognizer` streaming)
+/// and Track 2 (Cloud OpenAI-compatible `/v1/audio/transcriptions`).
+@MainActor
+protocol VoiceASRServiceProtocol: AnyObject {
+    var onPartialTranscript: ((String) -> Void)? { get set }
+    var onFinalTranscript: ((String) -> Void)? { get set }
+    var onError: ((String) -> Void)? { get set }
+
+    func startListening(languageCode: String)
+    func appendAudioBuffer(_ buffer: AVAudioPCMBuffer)
+    func notifySpeechActivity(_ isSpeaking: Bool)
+    func commitNow()
+    func stopListening()
+}
+
+// MARK: - Track 1: Apple Native Streaming ASR (On-Device Preferred)
+
+@MainActor
+final class AppleStreamingASRService: VoiceASRServiceProtocol {
+    var onPartialTranscript: ((String) -> Void)?
+    var onFinalTranscript: ((String) -> Void)?
+    var onError: ((String) -> Void)?
+
+    private var recognizer: SFSpeechRecognizer?
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var endpointTimer: Task<Void, Never>?
+    private var latestPartialText = ""
+    private var isListening = false
+    private var sessionToken = 0
+
+    func startListening(languageCode: String) {
+        stopListening()
+        sessionToken &+= 1
+        let currentToken = sessionToken
+        isListening = true
+        latestPartialText = ""
+
+        let locale = Locale(identifier: languageCode)
+        let speechRecognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer()
+        guard let speechRecognizer, speechRecognizer.isAvailable else {
+            onError?("当前设备暂不可用系统语音识别，请在设置中检查语音识别或切换云端转写。")
+            return
+        }
+        self.recognizer = speechRecognizer
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        if speechRecognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
+        self.recognitionRequest = request
+
+        self.recognitionTask = speechRecognizer.recognitionTask(with: request) { [weak self] result, error in
+            Task { @MainActor [weak self] in
+                guard let self, self.isListening, self.sessionToken == currentToken else { return }
+                if let result {
+                    let transcript = result.bestTranscription.formattedString
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !transcript.isEmpty && transcript != self.latestPartialText {
+                        self.latestPartialText = transcript
+                        self.onPartialTranscript?(transcript)
+                        self.scheduleEndpointTimer(for: transcript, token: currentToken)
+                    }
+                    if result.isFinal && !transcript.isEmpty {
+                        self.finalizeTranscript(transcript)
+                        return
+                    }
+                }
+                if let error {
+                    // If we already captured partial speech before Apple ended the task, commit it gracefully.
+                    if !self.latestPartialText.isEmpty {
+                        self.finalizeTranscript(self.latestPartialText)
+                        return
+                    }
+                    let nsError = error as NSError
+                    // Ignore benign cancellation/no-speech codes when resetting turns.
+                    if nsError.domain == "kAFAssistantErrorDomain" && (nsError.code == 216 || nsError.code == 1110) {
+                        return
+                    }
+                    self.onError?("语音识别中断：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {
+        guard isListening else { return }
+        recognitionRequest?.append(buffer)
+    }
+
+    func notifySpeechActivity(_ isSpeaking: Bool) {
+        // Apple streaming recognizer updates partials directly; speech onset resets timer if needed.
+        if isSpeaking {
+            endpointTimer?.cancel()
+            endpointTimer = nil
+        } else if !latestPartialText.isEmpty {
+            scheduleEndpointTimer(for: latestPartialText, token: sessionToken)
+        }
+    }
+
+    func commitNow() {
+        let pending = latestPartialText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pending.isEmpty else { return }
+        finalizeTranscript(pending)
+    }
+
+    func stopListening() {
+        sessionToken &+= 1
+        isListening = false
+        endpointTimer?.cancel()
+        endpointTimer = nil
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
+        recognitionTask?.cancel()
+        recognitionTask = nil
+        latestPartialText = ""
+    }
+
+    private func scheduleEndpointTimer(for transcript: String, token: Int) {
+        endpointTimer?.cancel()
+        let silenceSeconds = VoiceSemanticEndpointingPolicy.recommendedSilenceDuration(forPartialTranscript: transcript)
+        endpointTimer = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(silenceSeconds * 1000)))
+            guard let self, !Task.isCancelled, self.isListening, self.sessionToken == token else { return }
+            let final = self.latestPartialText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !final.isEmpty else { return }
+            self.finalizeTranscript(final)
+        }
+    }
+
+    private func finalizeTranscript(_ text: String) {
+        stopListening()
+        onFinalTranscript?(text)
+    }
+}
+
+// MARK: - Track 2: Cloud OpenAI-Compatible Whisper ASR (/v1/audio/transcriptions)
+
+@MainActor
+final class CloudWhisperASRService: VoiceASRServiceProtocol {
+    var onPartialTranscript: ((String) -> Void)?
+    var onFinalTranscript: ((String) -> Void)?
+    var onError: ((String) -> Void)?
+
+    private let configProvider: @MainActor () -> (baseUrl: String, apiKey: String?, model: String)
+    private let urlSession: URLSession
+
+    private var isListening = false
+    private var hasDetectedSpeech = false
+    private var pcmSamples16k: [Int16] = []
+    private var languageCode = "zh"
+    private var silenceTimer: Task<Void, Never>?
+    private var uploadTask: Task<Void, Never>?
+    private var sessionToken = 0
+
+    init(
+        configProvider: @escaping @MainActor () -> (baseUrl: String, apiKey: String?, model: String),
+        urlSession: URLSession = .shared
+    ) {
+        self.configProvider = configProvider
+        self.urlSession = urlSession
+    }
+
+    func startListening(languageCode: String) {
+        stopListening()
+        sessionToken &+= 1
+        isListening = true
+        hasDetectedSpeech = false
+        pcmSamples16k.removeAll(keepingCapacity: true)
+        self.languageCode = String(languageCode.prefix(2))
+    }
+
+    func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {
+        guard isListening, let floats = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
+        // Cap recording segment at ~30s of 16kHz audio to keep uploads bounded.
+        guard pcmSamples16k.count < 16_000 * 30 else { return }
+
+        let srcRate = buffer.format.sampleRate
+        let targetRate = 16_000.0
+        let count = Int(buffer.frameLength)
+        let ratio = max(1.0, srcRate / targetRate)
+        var index = 0.0
+        while Int(index) < count {
+            let sample = max(-1.0, min(1.0, floats[Int(index)]))
+            pcmSamples16k.append(Int16(sample * 32767.0))
+            index += ratio
+        }
+    }
+
+    func notifySpeechActivity(_ isSpeaking: Bool) {
+        guard isListening else { return }
+        if isSpeaking {
+            hasDetectedSpeech = true
+            silenceTimer?.cancel()
+            silenceTimer = nil
+            onPartialTranscript?("正在聆听…")
+        } else if hasDetectedSpeech {
+            let token = sessionToken
+            silenceTimer?.cancel()
+            silenceTimer = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(Int(VoiceSemanticEndpointingPolicy.regularSilenceSeconds * 1000)))
+                guard let self, !Task.isCancelled, self.isListening, self.sessionToken == token else { return }
+                self.commitNow()
+            }
+        }
+    }
+
+    func commitNow() {
+        guard isListening else { return }
+        // Require at least ~0.25s of audio before uploading.
+        guard pcmSamples16k.count >= 4_000 else {
+            pcmSamples16k.removeAll(keepingCapacity: true)
+            hasDetectedSpeech = false
+            return
+        }
+        let samples = pcmSamples16k
+        let lang = languageCode
+        let config = configProvider()
+        let token = sessionToken
+        isListening = false
+        silenceTimer?.cancel()
+        silenceTimer = nil
+        pcmSamples16k.removeAll(keepingCapacity: true)
+        hasDetectedSpeech = false
+        onPartialTranscript?("正在云端转写…")
+
+        let wavData = WAVAudioEncoder.encodeMono16BitPCM(samples: samples, sampleRate: 16_000)
+        uploadTask = Task { [weak self] in
+            do {
+                let text = try await Self.transcribe(
+                    wavData: wavData,
+                    baseUrl: config.baseUrl,
+                    apiKey: config.apiKey,
+                    model: config.model,
+                    language: lang,
+                    session: self?.urlSession ?? .shared
+                )
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, self.sessionToken == token else { return }
+                    let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if cleaned.isEmpty {
+                        self.onError?("未识别到清晰语音，请再说一次。")
+                    } else {
+                        self.onFinalTranscript?(cleaned)
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                await MainActor.run {
+                    guard let self, self.sessionToken == token else { return }
+                    self.onError?("云端转写失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func stopListening() {
+        sessionToken &+= 1
+        isListening = false
+        hasDetectedSpeech = false
+        silenceTimer?.cancel()
+        silenceTimer = nil
+        uploadTask?.cancel()
+        uploadTask = nil
+        pcmSamples16k.removeAll(keepingCapacity: false)
+    }
+
+    nonisolated static func buildTranscriptionEndpoint(baseUrl: String) -> URL? {
+        let trimmed = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+        if normalized.hasSuffix("/audio/transcriptions") {
+            return URL(string: normalized)
+        }
+        return URL(string: "\(normalized)/audio/transcriptions")
+    }
+
+    private nonisolated static func transcribe(
+        wavData: Data,
+        baseUrl: String,
+        apiKey: String?,
+        model: String,
+        language: String,
+        session: URLSession
+    ) async throws -> String {
+        let key = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !key.isEmpty else {
+            throw CloudTTSError.missingApiKey(providerName: "云端语音转写")
+        }
+        guard let url = buildTranscriptionEndpoint(baseUrl: baseUrl) else {
+            throw CloudTTSError.invalidURL(baseUrl)
+        }
+
+        let boundary = "AmberVoiceASR-\(UUID().uuidString)"
+        var body = Data()
+        func appendField(name: String, value: String) {
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+            body.append(Data("\(value)\r\n".utf8))
+        }
+        appendField(name: "model", value: model)
+        if !language.isEmpty {
+            appendField(name: "language", value: language)
+        }
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n".utf8))
+        body.append(Data("Content-Type: audio/wav\r\n\r\n".utf8))
+        body.append(wavData)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw CloudTTSError.invalidResponse("非 HTTP 响应")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let msg = String(data: data.prefix(200), encoding: .utf8) ?? ""
+            throw CloudTTSError.httpError(statusCode: http.statusCode, message: msg)
+        }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let text = json["text"] as? String {
+            return text
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+}

@@ -382,8 +382,20 @@ struct ChatRuntimeContextBuilder {
         prepared = messagesByInjectingRecentEpisodesContext(prepared)
         prepared = messagesByInjectingSkillContext(prepared)
         prepared = messagesByInjectingWorkspaceToolPolicy(prepared)
+        prepared = messagesByInjectingVoiceCallPrompt(prepared)
         prepared = messagesByInjectingSystemPrompt(prepared)
         return coalesceSystemMessages ? Self.coalescingSystemMessages(prepared) : prepared
+    }
+
+    @MainActor
+    private func messagesByInjectingVoiceCallPrompt(_ messages: [UIMessage]) -> [UIMessage] {
+        guard VoiceCallRuntimeRegistry.shared.isActive(forConversationId: conversationId) else {
+            return messages
+        }
+        return [PromptTranscript.shared.sectionMessage(
+            name: VoiceCallPromptPolicy.sectionName,
+            text: VoiceCallPromptPolicy.spokenStylePrompt
+        )] + messages
     }
 
     private func messagesByInjectingStaticRiskTable(_ messages: [UIMessage]) -> [UIMessage] {

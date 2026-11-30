@@ -1,0 +1,298 @@
+import Foundation
+
+/// Unified full-duplex voice call state machine with fine-grained speech, tool,
+/// interruption, and inline error states.
+enum VoiceCallPhase: String, Equatable, Sendable {
+    case idle
+    case connecting
+    /// Ready and waiting for the user to start speaking.
+    case listening
+    /// User speech actively detected (VAD / live partial transcript).
+    case hearing
+    /// Model reasoning / waiting for first response tokens.
+    case thinking
+    /// Running tools or remote Mac/Cloud tasks during the call.
+    case acting
+    /// Agent actively speaking streamed TTS audio.
+    case speaking
+    /// Brief (~1.4s) interruption banner before settling back into listening.
+    case interrupted
+    /// Inline failure state keeping clear human-readable reason + retry/close controls.
+    case failed
+    case ended
+
+    var isActive: Bool {
+        switch self {
+        case .connecting, .listening, .hearing, .thinking, .acting, .speaking, .interrupted:
+            return true
+        case .idle, .failed, .ended:
+            return false
+        }
+    }
+
+    /// Whether the TalkBar / voice surface should remain visible in the chat dock.
+    var keepsCallSurfaceVisible: Bool {
+        isActive || self == .failed
+    }
+
+    /// Whether microphone capture is open for user speech input.
+    var acceptsUserSpeech: Bool {
+        self == .listening || self == .hearing || self == .interrupted
+    }
+
+    var title: String {
+        switch self {
+        case .idle: "未通话"
+        case .connecting: "正在接通…"
+        case .listening: "正在聆听"
+        case .hearing: "听见你在说…"
+        case .thinking: "正在思考"
+        case .acting: "正在处理任务"
+        case .speaking: "正在说话"
+        case .interrupted: "已打断，请说"
+        case .failed: "通话中断"
+        case .ended: "通话已结束"
+        }
+    }
+}
+
+/// Unified Inline Voice presentation modes:
+/// - `inlineTalkBar` (default, Poki PR #250 style): composer morphs in-place into TalkBar
+///   while the live chat timeline stays visible above with a subtle reactive bottom glow.
+/// - `immersiveOrb` (optional): full Amber breathing orb view, toggleable with one tap.
+enum VoiceCallPresentationMode: String, Equatable, Sendable {
+    case inlineTalkBar
+    case immersiveOrb
+}
+
+/// Active audio output route during a call.
+enum VoiceAudioRoute: String, Equatable, Sendable {
+    case speaker
+    case receiver
+    case bluetooth
+    case headphones
+
+    var isHeadworn: Bool {
+        self == .bluetooth || self == .headphones
+    }
+
+    var title: String {
+        switch self {
+        case .speaker: "扬声器"
+        case .receiver: "听筒"
+        case .bluetooth: "蓝牙耳机"
+        case .headphones: "耳机"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .speaker: "speaker.wave.2.fill"
+        case .receiver: "phone.fill"
+        case .bluetooth: "airpodspro"
+        case .headphones: "headphones"
+        }
+    }
+}
+
+/// Semantic Endpointing policy:
+/// - Regular complete clauses commit after ~800ms of silence.
+/// - Incomplete clauses (trailing comma, ellipsis, or unfinished connector words) wait ~1400ms
+///   so the agent does not cut the user off mid-thought.
+enum VoiceSemanticEndpointingPolicy {
+    static let regularSilenceSeconds: TimeInterval = 0.80
+    static let incompleteClauseSilenceSeconds: TimeInterval = 1.40
+
+    private static let incompleteTrailingPunctuation: [String] = [
+        "，", ",", "、", "：", ":", "…", "...", "—", "-", "；", ";"
+    ]
+
+    private static let incompleteTrailingConnectors: [String] = [
+        "然后呢", "然后", "但是", "不过", "因为", "所以", "如果", "就是",
+        "那个", "嗯", "啊", "还有", "另外", "我想问一下", "我想问",
+        "请问一下", "帮我看一下", "麻烦帮我", "顺便", "其实",
+        "and", "but", "so", "because", "if", "well", "um", "uh", "like"
+    ]
+
+    static func recommendedSilenceDuration(forPartialTranscript text: String) -> TimeInterval {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return regularSilenceSeconds }
+
+        for suffix in incompleteTrailingPunctuation {
+            if trimmed.hasSuffix(suffix) {
+                return incompleteClauseSilenceSeconds
+            }
+        }
+
+        let lowered = trimmed.lowercased()
+        for connector in incompleteTrailingConnectors {
+            if connector.allSatisfy(\.isASCII) {
+                if lowered == connector || lowered.hasSuffix(" \(connector)") {
+                    return incompleteClauseSilenceSeconds
+                }
+            } else if lowered.hasSuffix(connector) {
+                return incompleteClauseSilenceSeconds
+            }
+        }
+
+        return regularSilenceSeconds
+    }
+}
+
+/// Barge-in & backchannel guard policy governing automatic TTS interruption,
+/// explicit stop commands, and lightweight acknowledgement filtering.
+enum VoiceBargeInPolicy {
+    /// Sustained human speech duration required to trigger automatic barge-in (220ms).
+    static let sustainedSpeechDuration: TimeInterval = 0.22
+    /// Smooth audio fade-out duration on interruption (50ms).
+    static let interruptFadeOutMs: Int = 50
+    /// Duration the brief `.interrupted` visual pill stays visible before settling to `.listening`.
+    static let interruptedBannerDuration: TimeInterval = 1.4
+
+    private static let backchannelTokens: Set<String> = [
+        "嗯", "嗯嗯", "哦", "噢", "啊", "好", "好的", "好嘞", "好哒", "行", "行吧",
+        "对", "对对", "对的", "是的", "明白", "收到", "了解", "知道了", "继续", "可以",
+        "ok", "okay", "yeah", "yep", "yes", "uh-huh", "uh huh", "mm", "mhm", "mm-hmm", "got it", "right"
+    ]
+
+    private static let explicitStopPhrases: Set<String> = [
+        "停", "停一下", "先停一下", "别说了", "先别说了", "先别发了", "别发了",
+        "停止", "暂停", "取消", "算了", "不用了", "打住",
+        "stop", "stop it", "cancel", "hold on", "wait stop", "never mind"
+    ]
+
+    static func shouldTriggerAutomaticBargeIn(
+        mode: IOSVoiceCallInterruptMode,
+        route: VoiceAudioRoute
+    ) -> Bool {
+        switch mode {
+        case .auto:
+            return true
+        case .headphonesOnly:
+            return route.isHeadworn
+        case .pushToTalk:
+            return false
+        }
+    }
+
+    /// True when the utterance is a very short conversational acknowledgement ("嗯", "好的", "ok")
+    /// that should NOT falsely kill an active useful response or trigger a redundant turn.
+    static func isLightweightBackchannel(_ text: String) -> Bool {
+        let normalized = normalizeDirectiveText(text)
+        guard !normalized.isEmpty, normalized.count <= 8 else { return false }
+        return backchannelTokens.contains(normalized)
+    }
+
+    /// True when the user gives an explicit stop/abort command ("停", "先别发了", "stop").
+    static func isExplicitStopCommand(_ text: String) -> Bool {
+        let normalized = normalizeDirectiveText(text)
+        guard !normalized.isEmpty, normalized.count <= 14 else { return false }
+        if explicitStopPhrases.contains(normalized) {
+            return true
+        }
+        return normalized.hasPrefix("先别发") || normalized.hasPrefix("先停") || normalized.hasPrefix("别说了")
+    }
+
+    private static func normalizeDirectiveText(_ raw: String) -> String {
+        let punctuation = CharacterSet.punctuationCharacters
+            .union(.whitespacesAndNewlines)
+            .union(.symbols)
+        return raw.trimmingCharacters(in: punctuation).lowercased()
+    }
+}
+
+/// Spoken-style system prompt dynamically injected ONLY while a voice call is active
+/// for the current conversation, and immediately revoked upon hang-up.
+enum VoiceCallPromptPolicy {
+    static let sectionName = "voiceCall"
+
+    static let spokenStylePrompt = """
+    【语音通话模式（仅本通电话生效）】
+    你正在与用户进行实时语音通话。请遵守以下口语交流规则：
+    1. 像真人打电话一样自然简洁地说话，禁止念出或输出 Markdown 排版符号（如 #、**、列表编号、代码块标记、长链接）。
+    2. 每次先直接给核心结论，控制在 2–4 句短话内，留出对方接话和追问的呼吸感，不要一口气输出长篇大论。
+    3. 如果需要给出代码、链接、长清单或详细工具结果，口头提炼 1–2 句核心重点，并自然说明“完整内容我放到文字记录里了”。
+    4. 区分停顿指令与轻附和：若用户明确说“停”“先别发了”“先取消”，立即中止当前回复或任务并简短确认；若仅是极短附和（如“嗯”“好的”），保持自然节奏，不要把它当成打断或新需求反复追问。
+    """
+}
+
+/// Lightweight registry tracking which conversations currently have an active voice call
+/// so `ChatRuntimeContextBuilder` injects `VoiceCallPromptPolicy.spokenStylePrompt` only while connected.
+@MainActor
+final class VoiceCallRuntimeRegistry {
+    static let shared = VoiceCallRuntimeRegistry()
+
+    private var activeConversationIds: Set<String> = []
+    private var anonymousCallCount = 0
+
+    func activate(conversationId: String?) {
+        if let normalized = Self.normalizedId(conversationId) {
+            activeConversationIds.insert(normalized)
+        } else {
+            anonymousCallCount += 1
+        }
+    }
+
+    func deactivate(conversationId: String?) {
+        if let normalized = Self.normalizedId(conversationId) {
+            activeConversationIds.remove(normalized)
+        } else {
+            anonymousCallCount = max(0, anonymousCallCount - 1)
+        }
+    }
+
+    func isActive(forConversationId conversationId: String?) -> Bool {
+        if let normalized = Self.normalizedId(conversationId) {
+            return activeConversationIds.contains(normalized)
+        }
+        return anonymousCallCount > 0
+    }
+
+    func resetForTesting() {
+        activeConversationIds.removeAll()
+        anonymousCallCount = 0
+    }
+
+    private static func normalizedId(_ id: String?) -> String? {
+        guard let trimmed = id?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed.lowercased()
+    }
+}
+
+/// Callbacks from a `VoiceCallTransport` back to `VoiceCallSession`.
+@MainActor
+struct VoiceCallTransportCallbacks {
+    var onAssistantTextDelta: (String) -> Void
+    var onAssistantTurnCompleted: () -> Void
+    var onAssistantTurnFailed: (String) -> Void
+    /// Reports `(statusLine, isToolOrActionActive)` so the session cleanly separates `.thinking` vs `.acting`.
+    var onStatusChanged: (String?, Bool) -> Void
+}
+
+/// Minimal extensible transport seam for voice calls.
+/// Phase 2 implements `CascadedVoiceCallTransport` (full Amber agent pipeline).
+/// Future phases can plug in `OpenAIRealtimeCompatibleTransport` / Gemini Live without changing the call shell.
+@MainActor
+protocol VoiceCallTransport: AnyObject {
+    var transportName: String { get }
+    func attach(callbacks: VoiceCallTransportCallbacks)
+    func submitUserUtterance(_ text: String) async throws
+    func cancelCurrentTurn()
+    func stop()
+}
+
+/// Formatting helper for call duration and lightweight timeline call-end summary.
+enum VoiceCallSummaryFormatter {
+    static func formatDuration(seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        let mins = clamped / 60
+        let secs = clamped % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    static func timelineSummaryText(durationSeconds: Int) -> String {
+        "📞 语音通话 · \(formatDuration(seconds: durationSeconds))"
+    }
+}
