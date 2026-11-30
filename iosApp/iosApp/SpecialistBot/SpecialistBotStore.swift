@@ -586,7 +586,7 @@ final class SpecialistBotStore {
     }
 
     nonisolated static func sanitizePreview(_ raw: String) -> String {
-        let collapsed = raw
+        let collapsed = stripAssistantBubbleSplitMarkers(text: raw)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
         if collapsed.count > maxPreviewLength {
@@ -623,6 +623,7 @@ final class SpecialistBotStore {
         lines.append("</specialist_bot_instructions>")
         lines.append("- 你默认共享全局核心记忆、当前模型和完整工具能力；底层诚实执行守则始终生效，不虚构未执行的工具结果。")
         lines.append("- 如需与其他专职 Bot 配合，可调用 `bot_list` 查看成员并用 `bot_send_message` 协作；如需向主化身「\(safeMainName)」汇报，可调用 `bot_send_message(target=\"main\", ...)`。你无权创建新的专职 Bot，也无法修改主化身的全局形象人设。")
+        lines.append(ASSISTANT_BUBBLE_SPLIT_PROMPT)
         return lines.joined(separator: "\n")
     }
 }

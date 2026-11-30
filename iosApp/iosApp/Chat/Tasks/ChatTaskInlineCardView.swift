@@ -17,7 +17,37 @@ struct ChatStatusHeadlineSlot: View {
     let reduceMotion: Bool
     var animationTimeOverride: TimeInterval? = nil
 
+    @State private var statusPacer: IOSInlineStatusPacer
+
+    init(
+        headline: String,
+        isLive: Bool,
+        foregroundColor: Color,
+        shimmerAccentColor: Color,
+        reduceMotion: Bool,
+        animationTimeOverride: TimeInterval? = nil,
+        minUpdateIntervalMs: Int64 = IOS_INLINE_STATUS_MIN_UPDATE_INTERVAL_MS
+    ) {
+        self.headline = headline
+        self.isLive = isLive
+        self.foregroundColor = foregroundColor
+        self.shimmerAccentColor = shimmerAccentColor
+        self.reduceMotion = reduceMotion
+        self.animationTimeOverride = animationTimeOverride
+        _statusPacer = State(initialValue: IOSInlineStatusPacer(
+            initialActive: isLive,
+            initialRawStatus: isLive ? headline : nil,
+            minIntervalMs: minUpdateIntervalMs
+        ))
+    }
+
+    private var displayedHeadline: String {
+        guard isLive else { return headline }
+        return statusPacer.displayedText ?? headline
+    }
+
     var body: some View {
+        let shown = displayedHeadline
         ZStack(alignment: Alignment(horizontal: .leading, vertical: .firstTextBaseline)) {
             Text(verbatim: "正Ag0")
                 .font(.system(size: 14, weight: .medium))
@@ -28,7 +58,7 @@ struct ChatStatusHeadlineSlot: View {
                 .hidden()
                 .accessibilityHidden(true)
 
-            Text(verbatim: headline)
+            Text(verbatim: shown)
                 .font(.system(size: 14, weight: isLive ? .medium : .regular))
                 .monospacedDigit()
                 .foregroundStyle(foregroundColor)
@@ -41,7 +71,7 @@ struct ChatStatusHeadlineSlot: View {
                         timeOverride: animationTimeOverride
                     )
                 )
-                .id(headline)
+                .id(shown)
                 .transition(
                     reduceMotion
                         ? .identity
@@ -55,8 +85,20 @@ struct ChatStatusHeadlineSlot: View {
         .clipped()
         .animation(
             reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88),
-            value: headline
+            value: shown
         )
+        .onAppear {
+            statusPacer.update(active: isLive, rawStatus: isLive ? headline : nil)
+        }
+        .onChange(of: headline) { _, newValue in
+            statusPacer.update(active: isLive, rawStatus: isLive ? newValue : nil)
+        }
+        .onChange(of: isLive) { _, active in
+            statusPacer.update(active: active, rawStatus: active ? headline : nil)
+        }
+        .onDisappear {
+            statusPacer.reset()
+        }
     }
 }
 

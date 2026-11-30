@@ -328,7 +328,10 @@ enum ConversationRecapLogic {
     private static func messageText(_ message: UIMessage) -> String {
         let body = message.parts.compactMap { part -> String? in
             if let text = part as? UIMessagePart.Text {
-                return text.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let raw = message.role == MessageRole.assistant
+                    ? stripAssistantBubbleSplitMarkers(text: text.text)
+                    : text.text
+                return raw.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             if let tool = part as? UIMessagePart.Tool {
                 let input = String(

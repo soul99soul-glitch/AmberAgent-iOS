@@ -79,7 +79,7 @@ final class ChatBotCollaborationRunner {
         }
         let replyText = newAssistant.flatMap { message -> String? in
             guard !ChatViewModel.isLocalGenerationError(message) else { return nil }
-            return message.toText().trimmingCharacters(in: .whitespacesAndNewlines)
+            return message.plainDisplayText().trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let assistantId = newAssistant.map(ChatMessageProjector.messageId(for:))
 

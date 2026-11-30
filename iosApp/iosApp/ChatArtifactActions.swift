@@ -22,7 +22,7 @@ enum ChatArtifactActions {
         case .file(let path):
             .text("/workspace/\(path)")
         case .snippet(let snippet):
-            .text(quote(snippet.text))
+            .text(quote(snippet.kind == .message ? stripAssistantBubbleSplitMarkers(text: snippet.text) : snippet.text))
         case .webPage(let page):
             .text(link(page))
         case .htmlPage(let page):
@@ -121,7 +121,7 @@ enum ChatArtifactActions {
             sections.append("## 收藏片段\n\n" + selectedSnippets.map { snippet in
                 let body = snippet.kind == .code
                     ? fencedCode(snippet.text, language: snippet.codeLanguage)
-                    : quote(snippet.text)
+                    : quote(stripAssistantBubbleSplitMarkers(text: snippet.text))
                 return "### 第 \(snippet.turn) 轮\n\n\(body)"
             }.joined(separator: "\n\n"))
         }

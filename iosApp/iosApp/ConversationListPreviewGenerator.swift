@@ -94,7 +94,7 @@ enum ConversationListPreviewGenerator {
     }
 
     static func sanitize(_ raw: String) -> String {
-        var line = raw
+        var line = stripAssistantBubbleSplitMarkers(text: raw)
             .split(separator: "\n").first.map(String.init)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         line = line.trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”『』「」《》·•-–— "))
@@ -112,7 +112,7 @@ enum ConversationListPreviewGenerator {
 
     private static func conversationText(_ messages: [UIMessage], maxMessages: Int) -> String {
         messages.suffix(maxMessages).compactMap { message -> String? in
-            let text = message.toText().trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = message.plainDisplayText().trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return nil }
             switch message.role {
             case MessageRole.user: return "User: \(text)"

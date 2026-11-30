@@ -59,9 +59,11 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         language: String? = nil,
         rate: Float = AVSpeechUtteranceDefaultSpeechRate
     ) {
-        guard !text.isEmpty else { return }
+        let cleaned = stripAssistantBubbleSplitMarkers(text: text)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
         stop()
-        let utterance = AVSpeechUtterance(string: text)
+        let utterance = AVSpeechUtterance(string: cleaned)
         let speechLanguage = language ?? Self.resolvedAppLanguageCode()
         if let voice = AVSpeechSynthesisVoice(language: speechLanguage) {
             utterance.voice = voice

@@ -451,7 +451,7 @@ extension ChatViewModel {
                     let now = ProcessInfo.processInfo.systemUptime
                     var summary: String?
                     if let reasoning, !reasoning.isEmpty {
-                        guard now - taskSlot.reasoningSummaryUpdatedUptime >= 1.8 else { return }
+                        guard now - taskSlot.reasoningSummaryUpdatedUptime >= IOS_INLINE_STATUS_MIN_UPDATE_INTERVAL_SECONDS else { return }
                         let tail = String(reasoning.suffix(256))
                         let sentence = tail.components(separatedBy: CharacterSet(charactersIn: "。！？!?\n，、：:;；"))
                             .reversed().first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }?

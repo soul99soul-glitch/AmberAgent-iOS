@@ -155,7 +155,10 @@ enum ChatArtifactShelfExporter {
         }
 
         for snippet in snippets where selectedIDs.contains(ChatArtifactActions.selectionID(for: snippet)) {
-            writeFile(Data(snippet.text.utf8), name: "片段-第\(snippet.turn)轮.md")
+            let exportText = snippet.kind == .message
+                ? stripAssistantBubbleSplitMarkers(text: snippet.text)
+                : snippet.text
+            writeFile(Data(exportText.utf8), name: "片段-第\(snippet.turn)轮.md")
         }
 
         let markdown = ChatArtifactActions.reportMarkdown(

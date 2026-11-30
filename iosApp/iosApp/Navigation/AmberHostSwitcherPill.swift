@@ -1254,15 +1254,36 @@ private struct CloudReplyCompletionText: View {
     @State private var completionAnimation = ChatReplyCompletionAnimation()
 
     var body: some View {
-        ChatAssistantText {
-            ChatAssistantMarkdownView(markdown: text, renderCacheNamespace: "cloud:\(event.timelineOrigin.canonicalKey)")
-        }
-            .opacity(completionAnimation.opacity)
-            .onAppear {
-                feedback?.didDrain(runID: event.completionFeedbackID, messageID: event.id,
-                    partIndex: 0, text: event.text,
-                    onCompletion: { completionAnimation.play(reduceMotion: reduceMotion) })
+        let bubbles = splitExplicitAssistantBubbles(text: text)
+        Group {
+            if bubbles.count > 1 {
+                VStack(alignment: .leading, spacing: ChatLayout.assistantPartSpacing) {
+                    ForEach(Array(bubbles.enumerated()), id: \.offset) { index, bubbleText in
+                        ChatAssistantText {
+                            ChatAssistantMarkdownView(
+                                markdown: bubbleText,
+                                renderCacheNamespace: index == 0
+                                    ? "cloud:\(event.timelineOrigin.canonicalKey)"
+                                    : "cloud:\(event.timelineOrigin.canonicalKey):bubble:\(index)"
+                            )
+                        }
+                    }
+                }
+            } else {
+                ChatAssistantText {
+                    ChatAssistantMarkdownView(
+                        markdown: bubbles.first ?? stripAssistantBubbleSplitMarkers(text: text),
+                        renderCacheNamespace: "cloud:\(event.timelineOrigin.canonicalKey)"
+                    )
+                }
             }
+        }
+        .opacity(completionAnimation.opacity)
+        .onAppear {
+            feedback?.didDrain(runID: event.completionFeedbackID, messageID: event.id,
+                partIndex: 0, text: stripAssistantBubbleSplitMarkers(text: event.text),
+                onCompletion: { completionAnimation.play(reduceMotion: reduceMotion) })
+        }
     }
 }
 

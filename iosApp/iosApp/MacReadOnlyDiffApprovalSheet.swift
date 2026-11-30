@@ -760,11 +760,29 @@ private struct UnifiedDelegatedTimelineTurnView: View {
                     let effectiveOpacity = (shouldAnimateResultEntrance && !reduceMotion && !resultRevealed)
                         ? 0.0
                         : completionAnimation.opacity
-                    ChatAssistantText {
-                        ChatAssistantMarkdownView(
-                            markdown: resultText,
-                            renderCacheNamespace: "unified-remote:\(run.id)"
-                        )
+                    let bubbles = splitExplicitAssistantBubbles(text: resultText)
+                    Group {
+                        if bubbles.count > 1 {
+                            VStack(alignment: .leading, spacing: ChatLayout.assistantPartSpacing) {
+                                ForEach(Array(bubbles.enumerated()), id: \.offset) { index, bubbleText in
+                                    ChatAssistantText {
+                                        ChatAssistantMarkdownView(
+                                            markdown: bubbleText,
+                                            renderCacheNamespace: index == 0
+                                                ? "unified-remote:\(run.id)"
+                                                : "unified-remote:\(run.id):bubble:\(index)"
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            ChatAssistantText {
+                                ChatAssistantMarkdownView(
+                                    markdown: bubbles.first ?? stripAssistantBubbleSplitMarkers(text: resultText),
+                                    renderCacheNamespace: "unified-remote:\(run.id)"
+                                )
+                            }
+                        }
                     }
                     .opacity(effectiveOpacity)
                     .onAppear {
@@ -783,7 +801,7 @@ private struct UnifiedDelegatedTimelineTurnView: View {
                             runID: run.workItemId ?? run.requestId ?? run.id,
                             messageID: run.id,
                             partIndex: 0,
-                            text: resultText,
+                            text: stripAssistantBubbleSplitMarkers(text: resultText),
                             onCompletion: { completionAnimation.play(reduceMotion: reduceMotion) }
                         )
                     }

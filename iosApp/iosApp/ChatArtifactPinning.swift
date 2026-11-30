@@ -14,12 +14,13 @@ enum ChatArtifactPinning {
         for message in messages where ChatMessageProjector.isConversationMessage(message) {
             if message.role == MessageRole.user { turn += 1 }
             guard ChatMessageProjector.messageId(for: message) == messageID else { continue }
+            let cleanedText = kind == .message ? stripAssistantBubbleSplitMarkers(text: text) : text
             let suffix = kind == .code
-                ? ":code:" + SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+                ? ":code:" + SHA256.hash(data: Data(cleanedText.utf8)).map { String(format: "%02x", $0) }.joined()
                 : ""
             return IOSPinnedSnippet(
                 id: messageID + suffix, messageID: messageID, turn: max(1, turn),
-                text: text, kind: kind, codeLanguage: codeLanguage?.nilIfBlank
+                text: cleanedText, kind: kind, codeLanguage: codeLanguage?.nilIfBlank
             )
         }
         return nil

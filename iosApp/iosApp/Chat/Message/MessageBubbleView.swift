@@ -252,6 +252,7 @@ struct MessageBubbleView: View {
         parts.contains { part in
             if let text = part as? UIMessagePart.Text {
                 return text.text.contains { !$0.isWhitespace }
+                    && stripAssistantBubbleSplitMarkers(text: text.text).contains { !$0.isWhitespace }
             }
             if let reasoning = part as? UIMessagePart.Reasoning {
                 return shouldRenderReasoningCard(reasoning)
@@ -689,10 +690,12 @@ private struct MessageBubbleStatefulContent: View {
             if isSubAgentResult {
                 ChatSubAgentResultCard(
                     sender: IosMailboxMessageBridge.shared.sender(message: message) ?? "subagent",
-                    displayText: message.parts.enumerated().compactMap { index, part in
-                        guard let text = part as? UIMessagePart.Text else { return nil }
-                        return displayText(for: text, at: index)
-                    }.joined(separator: "\n\n"),
+                    displayText: stripAssistantBubbleSplitMarkers(
+                        text: message.parts.enumerated().compactMap { index, part in
+                            guard let text = part as? UIMessagePart.Text else { return nil }
+                            return displayText(for: text, at: index)
+                        }.joined(separator: "\n\n")
+                    ),
                     displaySetting: displaySetting
                 )
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -948,7 +951,7 @@ private struct MessageBubbleStatefulContent: View {
         }
         if let artifactPinAction {
             Button {
-                artifactPinAction(ChatMessageProjector.messageId(for: message), message.toText(), .message, nil)
+                artifactPinAction(ChatMessageProjector.messageId(for: message), MessageBubbleView.copyText(for: message), .message, nil)
             } label: {
                 Label("收进产物架", systemImage: "pin")
             }
@@ -1050,6 +1053,108 @@ private struct MessageBubbleStatefulContent: View {
     }
 
     @ViewBuilder
+    private func assistantTextBubblesView(
+        sanitizedText: String,
+        partIndex: Int,
+        messageHexID: String,
+        isSourceComplete: Bool
+    ) -> some View {
+        ChatStreamingGraphBoundary(
+            isStreaming: isGenerating && isLastMessage,
+            messageID: messageHexID,
+            contentSignature: streamingBoundarySignature(
+                text: sanitizedText,
+                partIndex: partIndex,
+                nonEmptyTextPartCount: nonEmptyTextPartCount,
+                isSourceMessageComplete: isSourceComplete
+            )
+        ) {
+            ChatStreamingRevealPacer(
+                text: sanitizedText,
+                isStreaming: isGenerating && isLastMessage,
+                reduceMotion: reduceMotion,
+                liveRenderingEnabled: liveMarkdownRenderingEnabled,
+                completionFeedback: completionFeedback,
+                messageID: messageHexID,
+                textPartIndex: partIndex
+            ) { revealedText, isPacingReveal in
+                let isActivelyStreaming = (isGenerating && isLastMessage) || isPacingReveal
+                let bubbles = splitExplicitAssistantBubbles(
+                    text: revealedText,
+                    stripIncompleteStreamingTail: isActivelyStreaming
+                )
+                if bubbles.count > 1 {
+                    VStack(alignment: .leading, spacing: ChatLayout.assistantPartSpacing) {
+                        ForEach(Array(bubbles.enumerated()), id: \.offset) { bubbleIndex, bubbleText in
+                            let isTailBubble = bubbleIndex == bubbles.count - 1
+                            ChatAssistantText {
+                                ChatAssistantMarkdownView(
+                                    markdown: bubbleText,
+                                    renderCacheNamespace: bubbleIndex == 0
+                                        ? "\(message.id):text:\(partIndex)"
+                                        : "\(message.id):text:\(partIndex):bubble:\(bubbleIndex)",
+                                    displaySetting: displaySetting,
+                                    generativeUiSetting: generativeUiSetting,
+                                    isStreaming: isActivelyStreaming && isTailBubble,
+                                    hasEverStreamed: hasEverStreamed,
+                                    liveRenderingEnabled: liveMarkdownRenderingEnabled,
+                                    frozenMarkdownSnapshot: nil,
+                                    onGenerativeWidgetAction: onGenerativeWidgetAction,
+                                    isSourceMessageComplete: isSourceComplete || !isTailBubble,
+                                    sourceMessageID: messageHexID,
+                                    sourceTextPartIndex: partIndex
+                                )
+                            }
+                            .environment(\.chatStreamingTailCoordinator, nil)
+                        }
+                    }
+                } else if let singleBubble = bubbles.first {
+                    ChatAssistantText {
+                        ChatAssistantMarkdownView(
+                            markdown: singleBubble,
+                            renderCacheNamespace: "\(message.id):text:\(partIndex)",
+                            displaySetting: displaySetting,
+                            generativeUiSetting: generativeUiSetting,
+                            isStreaming: isActivelyStreaming,
+                            hasEverStreamed: hasEverStreamed,
+                            liveRenderingEnabled: liveMarkdownRenderingEnabled,
+                            frozenMarkdownSnapshot: nonEmptyTextPartCount == 1 ? frozenMarkdownSnapshot : nil,
+                            onGenerativeWidgetAction: onGenerativeWidgetAction,
+                            isSourceMessageComplete: isSourceComplete,
+                            sourceMessageID: messageHexID,
+                            sourceTextPartIndex: partIndex
+                        )
+                    }
+                } else if isActivelyStreaming {
+                    ChatAssistantText {
+                        ChatAssistantMarkdownView(
+                            markdown: "",
+                            renderCacheNamespace: "\(message.id):text:\(partIndex)",
+                            displaySetting: displaySetting,
+                            generativeUiSetting: generativeUiSetting,
+                            isStreaming: true,
+                            hasEverStreamed: hasEverStreamed,
+                            liveRenderingEnabled: liveMarkdownRenderingEnabled,
+                            frozenMarkdownSnapshot: nonEmptyTextPartCount == 1 ? frozenMarkdownSnapshot : nil,
+                            onGenerativeWidgetAction: onGenerativeWidgetAction,
+                            isSourceMessageComplete: isSourceComplete,
+                            sourceMessageID: messageHexID,
+                            sourceTextPartIndex: partIndex
+                        )
+                    }
+                }
+            }
+        }
+        // 流式正文不做整块透明度淡入：上游 delta 是成块到达的，逐块淡入会
+        // 让气泡先撑高、文字以暗灰鬼影过半秒才浮现（黑框先跳、字后亮）。
+        // 只有「该消息首段正文」保留一次入场，其余一律实色立即可读。
+        .chatLiveEntrance(
+            key: "\(message.id):text:\(partIndex)",
+            isLive: isLiveTail && nonEmptyTextPartCount == 1 && !IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
+        )
+    }
+
+    @ViewBuilder
     private func assistantTaskGroupedRows(
         isLiveStream: Bool,
         miniAppStreamingTextPartIndices: Set<Int>
@@ -1083,49 +1188,11 @@ private struct MessageBubbleStatefulContent: View {
                     let messageHexID = message.id.toHexDashString()
                     let isSourceComplete = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: IOSIntelligentUITerminal.completedKey) == "completed"
                     let sanitizedText = displayText(for: textPart, at: partIndex)
-                    ChatStreamingGraphBoundary(
-                        isStreaming: isGenerating && isLastMessage,
-                        messageID: messageHexID,
-                        contentSignature: streamingBoundarySignature(
-                            text: sanitizedText,
-                            partIndex: partIndex,
-                            nonEmptyTextPartCount: nonEmptyTextPartCount,
-                            isSourceMessageComplete: isSourceComplete
-                        )
-                    ) {
-                        ChatStreamingRevealPacer(
-                            text: sanitizedText,
-                            isStreaming: isGenerating && isLastMessage,
-                            reduceMotion: reduceMotion,
-                            liveRenderingEnabled: liveMarkdownRenderingEnabled,
-                            completionFeedback: completionFeedback,
-                            messageID: messageHexID,
-                            textPartIndex: partIndex
-                        ) { revealedText, isPacingReveal in
-                            ChatAssistantText {
-                                ChatAssistantMarkdownView(
-                                    markdown: revealedText,
-                                    renderCacheNamespace: "\(message.id):text:\(partIndex)",
-                                    displaySetting: displaySetting,
-                                    generativeUiSetting: generativeUiSetting,
-                                    isStreaming: (isGenerating && isLastMessage) || isPacingReveal,
-                                    hasEverStreamed: hasEverStreamed,
-                                    liveRenderingEnabled: liveMarkdownRenderingEnabled,
-                                    frozenMarkdownSnapshot: nonEmptyTextPartCount == 1 ? frozenMarkdownSnapshot : nil,
-                                    onGenerativeWidgetAction: onGenerativeWidgetAction,
-                                    isSourceMessageComplete: isSourceComplete,
-                                    sourceMessageID: messageHexID,
-                                    sourceTextPartIndex: partIndex
-                                )
-                            }
-                        }
-                    }
-                    // 流式正文不做整块透明度淡入：上游 delta 是成块到达的，逐块淡入会
-                    // 让气泡先撑高、文字以暗灰鬼影过半秒才浮现（黑框先跳、字后亮）。
-                    // 只有「该消息首段正文」保留一次入场，其余一律实色立即可读。
-                    .chatLiveEntrance(
-                        key: "\(message.id):text:\(partIndex)",
-                        isLive: isLiveTail && nonEmptyTextPartCount == 1 && !IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
+                    assistantTextBubblesView(
+                        sanitizedText: sanitizedText,
+                        partIndex: partIndex,
+                        messageHexID: messageHexID,
+                        isSourceComplete: isSourceComplete
                     )
                 }
             case .taskGroup(let taskSegment):
@@ -1314,49 +1381,11 @@ private struct MessageBubbleStatefulContent: View {
                     let messageHexID = message.id.toHexDashString()
                     let isSourceComplete = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: IOSIntelligentUITerminal.completedKey) == "completed"
                     let sanitizedText = displayText(for: textPart, at: partIndex)
-                    ChatStreamingGraphBoundary(
-                        isStreaming: isGenerating && isLastMessage,
-                        messageID: messageHexID,
-                        contentSignature: streamingBoundarySignature(
-                            text: sanitizedText,
-                            partIndex: partIndex,
-                            nonEmptyTextPartCount: nonEmptyTextPartCount,
-                            isSourceMessageComplete: isSourceComplete
-                        )
-                    ) {
-                        ChatStreamingRevealPacer(
-                            text: sanitizedText,
-                            isStreaming: isGenerating && isLastMessage,
-                            reduceMotion: reduceMotion,
-                            liveRenderingEnabled: liveMarkdownRenderingEnabled,
-                            completionFeedback: completionFeedback,
-                            messageID: messageHexID,
-                            textPartIndex: partIndex
-                        ) { revealedText, isPacingReveal in
-                            ChatAssistantText {
-                                ChatAssistantMarkdownView(
-                                    markdown: revealedText,
-                                    renderCacheNamespace: "\(message.id):text:\(partIndex)",
-                                    displaySetting: displaySetting,
-                                    generativeUiSetting: generativeUiSetting,
-                                    isStreaming: (isGenerating && isLastMessage) || isPacingReveal,
-                                    hasEverStreamed: hasEverStreamed,
-                                    liveRenderingEnabled: liveMarkdownRenderingEnabled,
-                                    frozenMarkdownSnapshot: nonEmptyTextPartCount == 1 ? frozenMarkdownSnapshot : nil,
-                                    onGenerativeWidgetAction: onGenerativeWidgetAction,
-                                    isSourceMessageComplete: isSourceComplete,
-                                    sourceMessageID: messageHexID,
-                                    sourceTextPartIndex: partIndex
-                                )
-                            }
-                        }
-                    }
-                    // 流式正文不做整块透明度淡入：上游 delta 是成块到达的，逐块淡入会
-                    // 让气泡先撑高、文字以暗灰鬼影过半秒才浮现（黑框先跳、字后亮）。
-                    // 只有「该消息首段正文」保留一次入场，其余一律实色立即可读。
-                    .chatLiveEntrance(
-                        key: "\(message.id):text:\(partIndex)",
-                        isLive: isLiveTail && nonEmptyTextPartCount == 1 && !IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
+                    assistantTextBubblesView(
+                        sanitizedText: sanitizedText,
+                        partIndex: partIndex,
+                        messageHexID: messageHexID,
+                        isSourceComplete: isSourceComplete
                     )
                 }
             } else if part is UIMessagePart.Reasoning {
@@ -1531,6 +1560,7 @@ private struct MessageBubbleStatefulContent: View {
         parts.contains { part in
             if let text = part as? UIMessagePart.Text {
                 return text.text.contains { !$0.isWhitespace }
+                    && stripAssistantBubbleSplitMarkers(text: text.text).contains { !$0.isWhitespace }
             }
             if let reasoning = part as? UIMessagePart.Reasoning {
                 return shouldRenderReasoningCard(reasoning)
@@ -1593,8 +1623,9 @@ private struct MessageBubbleStatefulContent: View {
         guard !isUser else { return nil }
         let text = message.parts.compactMap { part -> String? in
             guard let textPart = part as? UIMessagePart.Text else { return nil }
-            let trimmed = textPart.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : textPart.text
+            let cleaned = stripAssistantBubbleSplitMarkers(text: textPart.text)
+            let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : cleaned
         }
         .joined(separator: "\n\n")
         .trimmingCharacters(in: .whitespacesAndNewlines)

@@ -312,7 +312,7 @@ final class ConversationActivityCenter {
                 !$0.isExecuted && $0.toolName == "ask_user" && (toolCallId == nil || $0.toolCallId == toolCallId)
             })
             .flatMap { ChatToolApprovalRequestBuilder.askUser(for: $0)?.question } : nil
-        let line = (question ?? assistant.toText()).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let line = (question ?? assistant.plainDisplayText()).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return line.isEmpty ? nil : String(line.prefix(160))
     }
 }

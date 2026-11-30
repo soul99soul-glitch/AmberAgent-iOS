@@ -438,7 +438,7 @@ final class IOSWatchCompanionService {
                     guard message.role == MessageRole.user || message.role == MessageRole.assistant else {
                         return nil
                     }
-                    let text = message.toText().trimmingCharacters(in: .whitespacesAndNewlines)
+                    let text = message.plainDisplayText().trimmingCharacters(in: .whitespacesAndNewlines)
                     return text.isEmpty ? nil : WatchTaskText.singleLine(text, maxLength: 120)
                 }.first ?? ""
             } else {

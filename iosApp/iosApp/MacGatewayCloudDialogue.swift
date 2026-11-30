@@ -408,7 +408,8 @@ struct MacGatewayCloudDialogueReplyTo: Codable, Equatable, Sendable {
     }
 
     static func sanitizedPreview(from raw: String, maxCharacters: Int = 80) -> String {
-        let collapsed = IOSContextCompactionFidelity.redactCredentials(raw)
+        let stripped = stripAssistantBubbleSplitMarkers(text: raw)
+        let collapsed = IOSContextCompactionFidelity.redactCredentials(stripped)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !collapsed.isEmpty else { return "" }

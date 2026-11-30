@@ -69,7 +69,7 @@ extension IOSConversationStore {
             let messages = Self.searchableMessages(in: conversation)
             for (messageIndex, message) in messages.enumerated() {
                 guard !Task.isCancelled else { return [] }
-                let text = message.toText().trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = message.plainDisplayText().trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty, text.localizedCaseInsensitiveContains(query) else { continue }
                 results.append(IOSConversationSearchResult(
                     id: "\(summary.id)-message-\(messageIndex)",

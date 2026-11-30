@@ -936,6 +936,15 @@ enum ChatSegmentedMarkdownCommitPolicy {
                 continue
             }
 
+            if isStandaloneAssistantBubbleSplitLine(String(trimmed)) {
+                if hasUncommittedBlockContent {
+                    committedIndex = lastNonBlankContentEnd
+                    hasUncommittedBlockContent = false
+                }
+                lineStart = lineEnd
+                continue
+            }
+
             if trimmed.isEmpty {
                 if hasUncommittedBlockContent {
                     committedIndex = lastNonBlankContentEnd

@@ -286,8 +286,11 @@ enum IOSConversationExporter {
     static func shareText(for message: UIMessage) -> String {
         if message.role == MessageRole.assistant {
             let displayTexts = IOSSubAgentOutputProjection.displayTexts(in: message)
-            // Preserve toText's separators/empty non-text parts for ordinary assistant messages.
-            return message.parts.indices.map { displayTexts[$0] ?? "" }.joined(separator: "\n")
+            // Preserve toText's separators/empty non-text parts for ordinary assistant messages,
+            // while stripping explicit `<amber-split/>` markers so copy/share/export never leak them.
+            return message.parts.indices
+                .map { stripAssistantBubbleSplitMarkers(text: displayTexts[$0] ?? "") }
+                .joined(separator: "\n")
         }
         guard message.role == MessageRole.user else { return message.toText() }
         return message.parts.compactMap { part -> String? in

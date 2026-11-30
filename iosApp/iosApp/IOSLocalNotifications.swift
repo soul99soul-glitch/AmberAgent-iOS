@@ -79,8 +79,8 @@ final class IOSUserNotificationCenterAdapter: IOSLocalNotificationCenter {
 
     func add(_ request: IOSLocalNotificationRequest) async throws {
         let content = UNMutableNotificationContent()
-        content.title = request.title
-        content.body = request.body
+        content.title = stripAssistantBubbleSplitMarkers(text: request.title)
+        content.body = stripAssistantBubbleSplitMarkers(text: request.body)
         let isCompletion = IOSTaskCompletionNotificationFeedback.isTaskCompletion(
             identifier: request.identifier, userInfo: request.userInfo
         )

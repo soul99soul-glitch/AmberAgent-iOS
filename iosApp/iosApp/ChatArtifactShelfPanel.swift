@@ -395,7 +395,10 @@ struct ChatArtifactShelfPanel: View {
                     onToggleSelection: { toggleSelection(ChatArtifactActions.selectionID(for: snippet)) },
                     onLocate: { onLocateSnippet(snippet) },
                     onCopy: {
-                        UIPasteboard.general.string = snippet.text
+                        let copyValue = snippet.kind == .message
+                            ? stripAssistantBubbleSplitMarkers(text: snippet.text)
+                            : snippet.text
+                        UIPasteboard.general.string = copyValue
                         UINotificationFeedbackGenerator().notificationOccurred(.success)
                     },
                     onUnpin: { onUnpinSnippet(snippet.id) },
@@ -1264,7 +1267,10 @@ private struct ChatArtifactPinnedSnippetRow: View {
     let onContinue: () -> Void
 
     private var firstLines: String {
-        snippet.text
+        let displayText = snippet.kind == .message
+            ? stripAssistantBubbleSplitMarkers(text: snippet.text)
+            : snippet.text
+        return displayText
             .components(separatedBy: .newlines)
             .prefix(4)
             .joined(separator: "\n")

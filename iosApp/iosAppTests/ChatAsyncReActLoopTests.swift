@@ -482,8 +482,8 @@ final class ChatAsyncReActLoopTests: XCTestCase {
         XCTAssertEqual(slot.plannedActivityStages, ["正在梳理二人的交往", "正在分析共同经历", "正在整理友谊细节"])
         let planStart = try XCTUnwrap(slot.stagePlanStartedUptime)
         XCTAssertEqual(ChatTimelineActivity.thoughtTitle(stages: slot.plannedActivityStages, start: planStart, summary: nil, at: planStart), "正在思考")
-        XCTAssertEqual(ChatTimelineActivity.thoughtTitle(stages: slot.plannedActivityStages, start: planStart, summary: nil, at: planStart + 1.81), "正在思考 · 梳理二人的交往")
-        XCTAssertEqual(ChatTimelineActivity.thoughtTitle(stages: slot.plannedActivityStages, start: planStart, summary: nil, at: planStart + 3.61), "正在思考 · 分析共同经历")
+        XCTAssertEqual(ChatTimelineActivity.thoughtTitle(stages: slot.plannedActivityStages, start: planStart, summary: nil, at: planStart + 3.01), "正在思考 · 梳理二人的交往")
+        XCTAssertEqual(ChatTimelineActivity.thoughtTitle(stages: slot.plannedActivityStages, start: planStart, summary: nil, at: planStart + 6.01), "正在思考 · 分析共同经历")
         XCTAssertEqual(ChatTimelineActivity.thoughtTitle(stages: slot.plannedActivityStages, start: planStart, summary: nil, at: planStart + 30), "正在思考 · 整理友谊细节")
         provider.send(IOSChatForegroundFixtures.assistantText("他们多年相互支持。"))
         let detailVisible = await waitForCondition {

@@ -87,7 +87,7 @@ struct CloudProactiveCardPresentation: Equatable, Sendable {
         let rawTitle = meta?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.title = rawTitle.isEmpty ? macGatewayL("主动提醒") : rawTitle
 
-        let trimmedBody = event.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBody = stripAssistantBubbleSplitMarkers(text: event.text).trimmingCharacters(in: .whitespacesAndNewlines)
         self.bodyText = trimmedBody.isEmpty ? macGatewayL("暂无详细内容") : trimmedBody
 
         let normalizedUrgency = meta?.urgency.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "normal"

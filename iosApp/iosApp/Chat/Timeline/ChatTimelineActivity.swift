@@ -23,7 +23,7 @@ struct ChatTimelineActivity: Equatable {
 
     static func thoughtTitle(stages: [String], start: TimeInterval?, summary: String?, at uptime: TimeInterval) -> String {
         if !stages.isEmpty, let start {
-            let index = Int(max(0, uptime - start) / 1.8)
+            let index = Int(max(0, uptime - start) / IOS_INLINE_STATUS_MIN_UPDATE_INTERVAL_SECONDS)
             guard index > 0 else { return "正在思考" }
             let stage = stages[min(index - 1, stages.count - 1)]
             let direction = stage.hasPrefix("正在") ? String(stage.dropFirst(2)) : stage
@@ -87,7 +87,7 @@ struct ChatTimelineActivityRowView: View {
             guard activity.tracksTaskLiveness else { return }
             now = ProcessInfo.processInfo.systemUptime
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1.8))
+                try? await Task.sleep(for: .seconds(IOS_INLINE_STATUS_MIN_UPDATE_INTERVAL_SECONDS))
                 guard !Task.isCancelled else { return }
                 now = ProcessInfo.processInfo.systemUptime
             }
