@@ -17,7 +17,7 @@ enum CodexRealtimeError: LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         switch self {
         case .notSignedIn:
-            return "尚未登录 ChatGPT / Codex 订阅账号，请前往「设置 → 服务商」使用 ChatGPT 账号登录，或切回全能模式。"
+            return "尚未登录 ChatGPT 语音通道（Codex），请在「设置 → 语音与朗读」中登录 ChatGPT 语音通道（Codex），或切回全能模式。"
         case .invalidURL(let detail):
             return "实时语音地址无效：\(detail)"
         case .invalidLocationHeader:
@@ -26,7 +26,7 @@ enum CodexRealtimeError: LocalizedError, Equatable, Sendable {
             return "实时语音建连未返回有效的媒体协商内容（SDP），请稍后重试。"
         case .httpFailure(let statusCode, let message):
             if statusCode == 401 || statusCode == 403 {
-                return "ChatGPT / Codex 登录已失效或当前账号暂不支持极速语音（HTTP \(statusCode)），请重新登录服务商或切回全能模式。"
+                return "ChatGPT / Codex 登录已失效或当前账号暂不支持极速语音（HTTP \(statusCode)），请在「设置 → 语音与朗读」重新登录或切回全能模式。"
             }
             return message.isEmpty ? "实时语音建连失败（HTTP \(statusCode)）。" : "实时语音建连失败（HTTP \(statusCode)）：\(message)"
         case .sidebandConnectFailed(let statusCode, let message):

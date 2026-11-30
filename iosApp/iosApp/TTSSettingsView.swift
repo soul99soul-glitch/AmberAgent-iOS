@@ -12,6 +12,9 @@ struct TTSSettingsView: View {
     @State private var editingProfile: TtsEngineProfile?
     @State private var isCreatingProfile = false
     @State private var profileDeletionFailed = false
+    @State private var showCodexVoiceLoginSheet = false
+    @State private var signedInCodexAccount: IOSCodexVoiceAccountSummary?
+    @State private var signedInSiwcEmail: String?
 
     private var selectedLanguage: IOSAppLanguage {
         IOSAppLanguage(storedValue: appLanguage)
@@ -27,9 +30,9 @@ struct TTSSettingsView: View {
         return sharedSettings.activeTtsProfile()
     }
 
-    private var signedInCodexAccount: IOSCodexVoiceAccountSummary? {
-        let _ = sharedSettings.revision
-        return sharedSettings.signedInCodexVoiceAccount()
+    private func refreshVoiceAuthState() {
+        signedInCodexAccount = sharedSettings.signedInCodexVoiceAccount()
+        signedInSiwcEmail = sharedSettings.signedInChatGptSiwcEmail()
     }
 
     private var previewLanguage: String {
@@ -70,9 +73,28 @@ struct TTSSettingsView: View {
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
             IOSTTSPlayer.shared.attachSettingsStore(sharedSettings)
+            refreshVoiceAuthState()
+        }
+        .onChange(of: sharedSettings.revision) { _, _ in
+            refreshVoiceAuthState()
         }
         .onDisappear {
             ttsPlayer.stop()
+        }
+        .sheet(isPresented: $showCodexVoiceLoginSheet, onDismiss: {
+            refreshVoiceAuthState()
+        }) {
+            CodexLoginView(
+                providerId: IOSCodexVoiceAuthSlot.providerId,
+                navigationTitle: "ChatGPT 语音通道",
+                headerTitle: "登录 ChatGPT 语音通道 (Codex)",
+                headerSubtitle: "独立授权极速实时语音通道（WebRTC · gpt-live-1-codex），不影响你现有的官方 SIWC 或其他聊天服务商配置。",
+                showsModelRefresh: false,
+                onAuthModeChange: { _ in
+                    refreshVoiceAuthState()
+                },
+                onModelsFetched: { _ in }
+            )
         }
         .sheet(isPresented: $isCreatingProfile) {
             TTSEngineEditorSheet(
@@ -163,8 +185,8 @@ struct TTSSettingsView: View {
                 TTSSelectableEngineRow(
                     title: IOSVoiceCallEngineMode.codexRealtime.title,
                     subtitle: codexAccount.map {
-                        "复用已登录账号（\($0.displayLabel)）直连 gpt-live-1-codex，低延迟全双工，遇工具自动委派 Amber 主脑"
-                    } ?? "需先在「服务商」中登录 ChatGPT / Codex 订阅账号，无需二次登录",
+                        "已连接（\($0.displayLabel)）· WebRTC 直连 gpt-live-1-codex，低延迟全双工，遇工具自动委派 Amber 主脑"
+                    } ?? "WebRTC 直连 gpt-live-1-codex，低延迟全双工；在下方授权 ChatGPT 语音通道即可使用",
                     badge: isCodexSelected ? "使用中" : (codexAccount != nil ? "已就绪" : "未登录"),
                     isSelected: isCodexSelected
                 ) {
@@ -193,15 +215,45 @@ struct TTSSettingsView: View {
                 if codexAccount == nil {
                     TTSSettingsDivider()
 
-                    NavigationLink(value: Route.providers) {
+                    Button {
+                        showCodexVoiceLoginSheet = true
+                    } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "person.badge.key.fill")
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(AmberTheme.accent)
-                            Text("前往服务商登录 ChatGPT / Codex")
+                            Text("登录 ChatGPT 语音通道 (Codex)")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(AmberTheme.accent)
                             Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(AmberTheme.muted2)
+                        }
+                        .frame(minHeight: 46)
+                        .padding(.horizontal, 14)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else if let codexAccount, codexAccount.providerId == IOSCodexVoiceAuthSlot.providerId {
+                    TTSSettingsDivider()
+
+                    Button {
+                        showCodexVoiceLoginSheet = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "person.crop.circle.badge.checkmark")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(AmberTheme.accent)
+                            Text("管理语音账号")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(AmberTheme.foreground)
+                            Spacer()
+                            Text(codexAccount.displayLabel)
+                                .font(.footnote)
+                                .foregroundStyle(AmberTheme.muted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(AmberTheme.muted2)
@@ -215,10 +267,17 @@ struct TTSSettingsView: View {
             }
 
             if isCodexSelected && codexAccount == nil {
-                TTSSettingsNote(
-                    "当前尚未登录 ChatGPT / Codex 订阅账号；点击通话时将提示登录，或随时切回全能模式。",
-                    tint: AmberTheme.accentRed
-                )
+                if let siwcEmail = signedInSiwcEmail {
+                    TTSSettingsNote(
+                        "已检测到官方 SIWC 聊天登录（\(siwcEmail)），极速语音走 Codex 实时通道，点上方按钮单独授权即可（不影响现有 SIWC 聊天）。",
+                        tint: AmberTheme.accentAmber
+                    )
+                } else {
+                    TTSSettingsNote(
+                        "尚未授权 Codex 语音通道；点上方按钮登录或随时切回全能模式。",
+                        tint: AmberTheme.accentRed
+                    )
+                }
             } else {
                 TTSSettingsNote(voiceSettings.callEngineMode.detail + "。")
             }

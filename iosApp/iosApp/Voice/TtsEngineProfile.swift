@@ -196,7 +196,7 @@ enum IOSVoiceCallEngineMode: String, Codable, CaseIterable, Identifiable, Sendab
     var title: String {
         switch self {
         case .cascaded: "全能模式（任意模型 + 流式 TTS）"
-        case .codexRealtime: "ChatGPT 订阅极速语音（WebRTC）"
+        case .codexRealtime: "ChatGPT 极速语音"
         }
     }
 
@@ -212,7 +212,7 @@ enum IOSVoiceCallEngineMode: String, Codable, CaseIterable, Identifiable, Sendab
         case .cascaded:
             "兼容任意已配置聊天模型与云端流式 TTS，直接沿用当前对话与本地/Mac/云端完整能力"
         case .codexRealtime:
-            "直连已登录的 ChatGPT / Codex 订阅（gpt-live-1-codex），超低延迟全双工真人语音，遇工具自动委派给 Amber 主脑"
+            "WebRTC 直连 ChatGPT 语音通道（gpt-live-1-codex），超低延迟全双工真人语音，遇工具自动委派给 Amber 主脑"
         }
     }
 }
@@ -246,6 +246,11 @@ enum CodexRealtimeVoice: String, Codable, CaseIterable, Identifiable, Sendable {
         case .sol: "Sol（阳光清晰）"
         }
     }
+}
+
+/// Dedicated Keychain slot for Codex realtime voice authorization, isolated from chat providers.
+enum IOSCodexVoiceAuthSlot {
+    static let providerId = "__amber_codex_voice__"
 }
 
 /// Summary of an already signed-in Codex / ChatGPT subscription provider for voice calls.
@@ -533,6 +538,37 @@ extension IOSSharedSettingsStore {
                     accountId: tokens.accountId
                 )
             }
+        }
+        if let tokens = IOSCodexAuthStore.load(providerId: IOSCodexVoiceAuthSlot.providerId) {
+            return IOSCodexVoiceAccountSummary(
+                providerId: IOSCodexVoiceAuthSlot.providerId,
+                providerName: "ChatGPT 语音通道",
+                email: tokens.email,
+                planType: tokens.planType,
+                accountId: tokens.accountId
+            )
+        }
+        return nil
+    }
+
+    func signedInChatGptSiwcEmail() -> String? {
+        let siwcProviders = snapshot.providers.compactMap { provider -> ProviderSetting.OpenAI? in
+            guard let openAI = provider as? ProviderSetting.OpenAI,
+                  openAI.authMode == OpenAIAuthMode.chatgptSiwc else { return nil }
+            return openAI
+        }
+        let ordered = siwcProviders.sorted { lhs, rhs in
+            lhs.enabled && !rhs.enabled
+        }
+        for openAI in ordered {
+            let key = IOSCodexProviderResolver.providerKey(openAI)
+            guard let credentials = IOSChatGptSiwcAuthStore.load(providerId: key) else { continue }
+            for candidate in [credentials.email, credentials.name, openAI.name] {
+                if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+            return "ChatGPT"
         }
         return nil
     }

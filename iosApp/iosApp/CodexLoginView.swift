@@ -19,6 +19,7 @@ final class CodexLoginModel: ObservableObject {
 
     let providerId: String
     private let client: IOSCodexOAuthClient
+    private let autoRefreshModels: Bool
     private let onModelsFetched: ([(modelId: String, displayName: String)]) -> Void
     private var loginTask: Task<Void, Never>?
     private var modelRefreshTask: Task<Void, Never>?
@@ -26,9 +27,11 @@ final class CodexLoginModel: ObservableObject {
 
     init(
         providerId: String,
+        autoRefreshModels: Bool = true,
         onModelsFetched: @escaping ([(modelId: String, displayName: String)]) -> Void
     ) {
         self.providerId = providerId
+        self.autoRefreshModels = autoRefreshModels
         self.onModelsFetched = onModelsFetched
         self.client = IOSCodexOAuthClient(providerId: providerId)
         if let tokens = IOSCodexAuthStore.load(providerId: providerId) {
@@ -58,7 +61,9 @@ final class CodexLoginModel: ObservableObject {
                 try Task.checkCancellation()
                 self.phase = .signedIn(email: tokens.email, plan: tokens.planType)
                 onSignedIn()
-                await self.applyModels(generation: self.modelRequestGeneration)
+                if self.autoRefreshModels {
+                    await self.applyModels(generation: self.modelRequestGeneration)
+                }
             } catch is CancellationError {
                 self.restorePersistedPhase()
             } catch {
@@ -138,6 +143,10 @@ final class CodexLoginModel: ObservableObject {
 /// mode change back so the provider routes through the codex backend.
 struct CodexLoginView: View {
     let providerId: String
+    let navigationTitle: String
+    let headerTitle: String
+    let headerSubtitle: String
+    let showsModelRefresh: Bool
     /// Called with `.codexOauth` after a successful sign-in and `.apiKey` after
     /// logout, so the caller can persist the provider's auth mode.
     let onAuthModeChange: (OpenAIAuthMode) -> Void
@@ -148,12 +157,26 @@ struct CodexLoginView: View {
 
     init(
         providerId: String,
+        navigationTitle: String = "Codex 登录",
+        headerTitle: String = "用 ChatGPT 账号登录",
+        headerSubtitle: String = "使用 ChatGPT Plus / Pro / Team 订阅,无需 API Key 即可在聊天里调用 Codex 模型。",
+        showsModelRefresh: Bool = true,
         onAuthModeChange: @escaping (OpenAIAuthMode) -> Void,
         onModelsFetched: @escaping ([(modelId: String, displayName: String)]) -> Void
     ) {
         self.providerId = providerId
+        self.navigationTitle = navigationTitle
+        self.headerTitle = headerTitle
+        self.headerSubtitle = headerSubtitle
+        self.showsModelRefresh = showsModelRefresh
         self.onAuthModeChange = onAuthModeChange
-        _model = StateObject(wrappedValue: CodexLoginModel(providerId: providerId, onModelsFetched: onModelsFetched))
+        _model = StateObject(
+            wrappedValue: CodexLoginModel(
+                providerId: providerId,
+                autoRefreshModels: showsModelRefresh,
+                onModelsFetched: onModelsFetched
+            )
+        )
     }
 
     var body: some View {
@@ -166,7 +189,7 @@ struct CodexLoginView: View {
                 .padding(20)
             }
             .background(AmberTheme.background.ignoresSafeArea())
-            .navigationTitle("Codex 登录")
+            .navigationTitle(navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -184,9 +207,9 @@ struct CodexLoginView: View {
             Image(systemName: "person.crop.circle.badge.checkmark")
                 .font(.system(size: 40))
                 .foregroundStyle(AmberTheme.accent)
-            Text("用 ChatGPT 账号登录")
+            Text(headerTitle)
                 .font(.headline)
-            Text("使用 ChatGPT Plus / Pro / Team 订阅,无需 API Key 即可在聊天里调用 Codex 模型。")
+            Text(headerSubtitle)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -278,16 +301,18 @@ struct CodexLoginView: View {
             .padding(.vertical, 16)
             .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-            Button {
-                model.refreshModels()
-            } label: {
-                Text(model.isRefreshingModels ? "正在刷新模型…" : "刷新模型列表")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .disabled(model.isRefreshingModels)
-            if let message = model.modelRefreshMessage {
-                Text(message).font(.footnote).foregroundStyle(.secondary)
+            if showsModelRefresh {
+                Button {
+                    model.refreshModels()
+                } label: {
+                    Text(model.isRefreshingModels ? "正在刷新模型…" : "刷新模型列表")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.isRefreshingModels)
+                if let message = model.modelRefreshMessage {
+                    Text(message).font(.footnote).foregroundStyle(.secondary)
+                }
             }
 
             Button(role: .destructive) {

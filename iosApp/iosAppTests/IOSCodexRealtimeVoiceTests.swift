@@ -8,6 +8,7 @@ import XCTest
 final class IOSCodexRealtimeVoiceTests: XCTestCase {
 
     override func tearDown() {
+        IOSCodexAuthStore.clear(providerId: IOSCodexVoiceAuthSlot.providerId)
         VoiceCallRuntimeRegistry.shared.resetForTesting()
         super.tearDown()
     }
@@ -419,6 +420,7 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
     // MARK: - Honest Error When ChatGPT / Codex Subscription Is Not Signed In
 
     func testUnauthenticatedCodexRealtimeModeFailsHonestlyWithoutLeakingSecrets() async {
+        IOSCodexAuthStore.clear(providerId: IOSCodexVoiceAuthSlot.providerId)
         let sharedSettings = makeIsolatedSettingsStore()
         var voicePrefs = sharedSettings.voiceSettings
         voicePrefs.callEngineMode = .codexRealtime
@@ -454,11 +456,211 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         XCTAssertTrue(session.keepsCallSurfaceVisible)
         let message = session.errorMessage ?? ""
         XCTAssertTrue(message.contains("ChatGPT"), "Expected honest sign-in guidance, got: \(message)")
-        XCTAssertTrue(message.contains("服务商"), "Expected provider settings guidance, got: \(message)")
+        XCTAssertTrue(message.contains("语音与朗读"), "Expected voice settings guidance, got: \(message)")
         // Must NOT retry direct WebRTC for auth failure.
         XCTAssertEqual(peerEngine.connectDirectFlags, [false])
         XCTAssertTrue(peerEngine.closed)
         XCTAssertFalse(VoiceCallRuntimeRegistry.shared.isActive(forConversationId: vm.currentConversationId?.toHexDashString()))
+    }
+
+    // MARK: - Standalone Codex Voice Slot, Provider Priority, SIWC Detection & Concise Title
+
+    func testStandaloneCodexVoiceSlotResolvesAccountAndSignalingCredentials() async throws {
+        IOSCodexAuthStore.clear(providerId: IOSCodexVoiceAuthSlot.providerId)
+        defer { IOSCodexAuthStore.clear(providerId: IOSCodexVoiceAuthSlot.providerId) }
+
+        let sharedSettings = makeIsolatedSettingsStore()
+        XCTAssertNil(sharedSettings.signedInCodexVoiceAccount())
+
+        let futureMillis = Int64(Date().timeIntervalSince1970 * 1000) + 3_600_000
+        let voiceTokens = IOSCodexAuthTokens(
+            accessToken: "voice-slot-access-token",
+            refreshToken: "voice-slot-refresh-token",
+            expiresAtMillis: futureMillis,
+            accountId: "acct_voice_slot",
+            email: "voice@example.com",
+            planType: "pro",
+            idToken: nil
+        )
+        XCTAssertTrue(IOSCodexAuthStore.save(providerId: IOSCodexVoiceAuthSlot.providerId, tokens: voiceTokens))
+
+        let summary = try XCTUnwrap(sharedSettings.signedInCodexVoiceAccount())
+        XCTAssertEqual(summary.providerId, IOSCodexVoiceAuthSlot.providerId)
+        XCTAssertEqual(summary.providerName, "ChatGPT 语音通道")
+        XCTAssertEqual(summary.email, "voice@example.com")
+        XCTAssertEqual(summary.planType, "pro")
+        XCTAssertEqual(summary.accountId, "acct_voice_slot")
+        XCTAssertEqual(summary.displayLabel, "voice@example.com · pro")
+
+        let credentialProvider = IOSCodexRealtimeCredentialProvider(settingsStore: sharedSettings)
+        let resolved = try await credentialProvider.resolveCredentials(forceRefresh: false)
+        XCTAssertEqual(resolved.providerId, IOSCodexVoiceAuthSlot.providerId)
+        XCTAssertEqual(resolved.accessToken, "voice-slot-access-token")
+        XCTAssertEqual(resolved.accountId, "acct_voice_slot")
+    }
+
+    func testExistingCodexProviderTakesPrecedenceOverStandaloneVoiceSlotAndEnabledFirst() throws {
+        IOSCodexAuthStore.clear(providerId: IOSCodexVoiceAuthSlot.providerId)
+        defer { IOSCodexAuthStore.clear(providerId: IOSCodexVoiceAuthSlot.providerId) }
+
+        let sharedSettings = makeIsolatedSettingsStore()
+        let futureMillis = Int64(Date().timeIntervalSince1970 * 1000) + 3_600_000
+
+        XCTAssertTrue(IOSCodexAuthStore.save(
+            providerId: IOSCodexVoiceAuthSlot.providerId,
+            tokens: IOSCodexAuthTokens(
+                accessToken: "slot-tok",
+                refreshToken: "slot-ref",
+                expiresAtMillis: futureMillis,
+                accountId: "acct_slot",
+                email: "slot@example.com",
+                planType: "plus",
+                idToken: nil
+            )
+        ))
+
+        let disabledCodex = sharedSettings.addProvider(
+            IosSettingsMutations.shared.buildOpenAIProvider(
+                name: "Disabled Codex",
+                apiKey: "",
+                baseUrl: IOSCodexOAuthConstants.codexBackendBaseUrl,
+                modelName: "GPT",
+                modelId: "gpt-5.4"
+            )
+        )
+        let disabledId = disabledCodex.id.description()
+        defer { IOSCodexAuthStore.clear(providerId: disabledId) }
+        _ = sharedSettings.setOpenAIAuthMode(providerId: disabledId, authMode: .codexOauth)
+        _ = sharedSettings.updateProviderBasics(providerId: disabledId, name: "Disabled Codex", enabled: false)
+        XCTAssertTrue(IOSCodexAuthStore.save(
+            providerId: disabledId,
+            tokens: IOSCodexAuthTokens(
+                accessToken: "disabled-tok",
+                refreshToken: "disabled-ref",
+                expiresAtMillis: futureMillis,
+                accountId: "acct_disabled",
+                email: "disabled@example.com",
+                planType: "plus",
+                idToken: nil
+            )
+        ))
+
+        // Disabled Codex provider still takes priority over standalone slot when no enabled Codex exists.
+        let afterDisabled = try XCTUnwrap(sharedSettings.signedInCodexVoiceAccount())
+        XCTAssertEqual(afterDisabled.providerId, disabledId)
+        XCTAssertEqual(afterDisabled.providerName, "Disabled Codex")
+
+        let enabledCodex = sharedSettings.addProvider(
+            IosSettingsMutations.shared.buildOpenAIProvider(
+                name: "Enabled Codex",
+                apiKey: "",
+                baseUrl: IOSCodexOAuthConstants.codexBackendBaseUrl,
+                modelName: "GPT",
+                modelId: "gpt-5.4"
+            )
+        )
+        let enabledId = enabledCodex.id.description()
+        defer { IOSCodexAuthStore.clear(providerId: enabledId) }
+        _ = sharedSettings.setOpenAIAuthMode(providerId: enabledId, authMode: .codexOauth)
+        XCTAssertTrue(IOSCodexAuthStore.save(
+            providerId: enabledId,
+            tokens: IOSCodexAuthTokens(
+                accessToken: "enabled-tok",
+                refreshToken: "enabled-ref",
+                expiresAtMillis: futureMillis,
+                accountId: "acct_enabled",
+                email: "enabled@example.com",
+                planType: "pro",
+                idToken: nil
+            )
+        ))
+
+        // Enabled Codex provider wins over disabled Codex provider and standalone slot.
+        let afterEnabled = try XCTUnwrap(sharedSettings.signedInCodexVoiceAccount())
+        XCTAssertEqual(afterEnabled.providerId, enabledId)
+        XCTAssertEqual(afterEnabled.providerName, "Enabled Codex")
+        XCTAssertEqual(afterEnabled.email, "enabled@example.com")
+    }
+
+    func testSignedInChatGptSiwcEmailDetectionAndIsolationFromCodexVoiceSlot() throws {
+        IOSCodexAuthStore.clear(providerId: IOSCodexVoiceAuthSlot.providerId)
+        let sharedSettings = makeIsolatedSettingsStore()
+        XCTAssertNil(sharedSettings.signedInChatGptSiwcEmail())
+
+        let siwcProvider = sharedSettings.addProvider(
+            IosSettingsMutations.shared.buildOpenAIProvider(
+                name: "Official ChatGPT",
+                apiKey: "",
+                baseUrl: IOSChatGptSiwcConstants.apiBaseUrl,
+                modelName: "GPT",
+                modelId: "gpt-5.4"
+            )
+        )
+        let siwcId = siwcProvider.id.description()
+        defer { IOSChatGptSiwcAuthStore.clearAll(providerId: siwcId) }
+        _ = sharedSettings.setOpenAIAuthMode(providerId: siwcId, authMode: .chatgptSiwc)
+
+        // Mode is SIWC but no Keychain credentials yet.
+        XCTAssertNil(sharedSettings.signedInChatGptSiwcEmail())
+
+        let futureMillis = Int64(Date().timeIntervalSince1970 * 1000) + 3_600_000
+        let credsWithEmail = IOSChatGptSiwcCredentials(
+            clientId: "client_123",
+            accessToken: "siwc_access",
+            refreshToken: "siwc_refresh",
+            expiresAtMillis: futureMillis,
+            scope: IOSChatGptSiwcConstants.scope,
+            idToken: "id_tok",
+            subject: "sub_1",
+            email: "soul99soul@gmail.com",
+            name: "Soul"
+        )
+        XCTAssertTrue(IOSChatGptSiwcAuthStore.save(providerId: siwcId, credentials: credsWithEmail))
+        XCTAssertEqual(sharedSettings.signedInChatGptSiwcEmail(), "soul99soul@gmail.com")
+        // SIWC login alone must NOT be misclassified as a signed-in Codex voice account.
+        XCTAssertNil(sharedSettings.signedInCodexVoiceAccount())
+
+        // Fallback to name when email is absent.
+        let credsNameOnly = IOSChatGptSiwcCredentials(
+            clientId: "client_123",
+            accessToken: "siwc_access",
+            refreshToken: "siwc_refresh",
+            expiresAtMillis: futureMillis,
+            scope: IOSChatGptSiwcConstants.scope,
+            idToken: "id_tok",
+            subject: "sub_1",
+            email: nil,
+            name: "Display Name"
+        )
+        XCTAssertTrue(IOSChatGptSiwcAuthStore.save(providerId: siwcId, credentials: credsNameOnly))
+        XCTAssertEqual(sharedSettings.signedInChatGptSiwcEmail(), "Display Name")
+
+        // Fallback to provider name when both email and name are absent.
+        let credsProviderNameFallback = IOSChatGptSiwcCredentials(
+            clientId: "client_123",
+            accessToken: "siwc_access",
+            refreshToken: "siwc_refresh",
+            expiresAtMillis: futureMillis,
+            scope: IOSChatGptSiwcConstants.scope,
+            idToken: "id_tok",
+            subject: "sub_1",
+            email: "   ",
+            name: nil
+        )
+        XCTAssertTrue(IOSChatGptSiwcAuthStore.save(providerId: siwcId, credentials: credsProviderNameFallback))
+        XCTAssertEqual(sharedSettings.signedInChatGptSiwcEmail(), "Official ChatGPT")
+    }
+
+    func testCodexRealtimeTitleIsConciseAndErrorGuidesToVoiceSettings() {
+        XCTAssertEqual(IOSVoiceCallEngineMode.codexRealtime.title, "ChatGPT 极速语音")
+        XCTAssertFalse(IOSVoiceCallEngineMode.codexRealtime.title.contains("WebRTC"))
+        XCTAssertTrue(IOSVoiceCallEngineMode.codexRealtime.detail.contains("WebRTC"))
+        XCTAssertTrue(IOSVoiceCallEngineMode.codexRealtime.detail.contains("gpt-live-1-codex"))
+
+        let errorText = CodexRealtimeError.notSignedIn.errorDescription ?? ""
+        XCTAssertTrue(errorText.contains("设置 → 语音与朗读"))
+        XCTAssertTrue(errorText.contains("ChatGPT 语音通道"))
+        XCTAssertTrue(errorText.contains("全能模式"))
     }
 
     // MARK: - Helpers
