@@ -165,6 +165,7 @@ enum IOSSubAgentToolPolicy {
     static let readOnlyParentToolNames: Set<String> = [
         "search_web", "scrape_web",
         "file_read_selected", "permissions_status", "runtime_status",
+        IOSCurrentTimeToolCatalog.toolName,
         "workspace_file_read", "workspace_file_list", "workspace_file_search", "workspace_artifact_read",
         "wm_stations", "wm_state", "wm_extract", "wm_get", "wm_find", "wm_wait", "wm_back", "wm_forward"
     ]
@@ -180,6 +181,10 @@ enum IOSSubAgentToolPolicy {
         BotCollaborationToolCatalog.listToolName,
         BotCollaborationToolCatalog.sendMessageToolName,
         IOSMessageReactionToolCatalog.toolName,
+        PersonalTodoToolCatalog.addToolName,
+        PersonalTodoToolCatalog.completeToolName,
+        PersonalTodoToolCatalog.listToolName,
+        LeaveNoteToolCatalog.toolName,
     ]
 
     /// WebMount names exposed only to an explicitly selected browser-capable

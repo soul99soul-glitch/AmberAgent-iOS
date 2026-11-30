@@ -42,6 +42,12 @@ struct SettingsHomeView: View {
     private var agentEntries: [SettingsHomeEntry] {
         [
             .init(title: "灵魂与记忆", systemImage: "cylinder.split.1x2", route: .memory),
+            .init(
+                title: "主动任务与定时",
+                subtitle: "本机定时续跑、云端巡检与防打扰",
+                systemImage: "bell.badge",
+                route: .proactiveAutomationSettings
+            ),
             .init(title: "运行环境", systemImage: "terminal", route: .execution),
             .init(title: "技能", systemImage: "wrench.and.screwdriver", route: .skills),
             .init(title: "权限与批准", systemImage: "shield", route: .toolPermissions)

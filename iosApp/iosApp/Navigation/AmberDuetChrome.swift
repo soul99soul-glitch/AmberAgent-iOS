@@ -9,6 +9,7 @@ enum AmberDuetModeTab: String, CaseIterable, Identifiable {
     case hubs
 
     static var workspace: AmberDuetModeTab { .hubs }
+    static var notes: AmberDuetModeTab { .hubs }
 
     var id: String { rawValue }
 
@@ -19,7 +20,7 @@ enum AmberDuetModeTab: String, CaseIterable, Identifiable {
         case .tasks:
             return IOSAppLocalization.string("任务", defaultValue: "任务")
         case .hubs:
-            return IOSAppLocalization.string("中心", defaultValue: "中心")
+            return IOSAppLocalization.string("动态", defaultValue: "动态")
         }
     }
 }
@@ -59,18 +60,21 @@ struct AmberDuetTaskBadgeView: View, Equatable {
     let needsAttentionCount: Int
     let gateway: MacGatewayStore
     let subAgentStore: IOSSubAgentActivityStore?
+    let todoStore: PersonalTodoStore
 
     @MainActor
     init(
         activeTaskCount: Int = 0,
         needsAttentionCount: Int = 0,
         gateway: MacGatewayStore = .shared,
-        subAgentStore: IOSSubAgentActivityStore? = nil
+        subAgentStore: IOSSubAgentActivityStore? = nil,
+        todoStore: PersonalTodoStore = .shared
     ) {
         self.activeTaskCount = activeTaskCount
         self.needsAttentionCount = needsAttentionCount
         self.gateway = gateway
         self.subAgentStore = subAgentStore
+        self.todoStore = todoStore
     }
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
@@ -78,11 +82,14 @@ struct AmberDuetTaskBadgeView: View, Equatable {
             && lhs.needsAttentionCount == rhs.needsAttentionCount
             && lhs.gateway === rhs.gateway
             && lhs.subAgentStore === rhs.subAgentStore
+            && lhs.todoStore === rhs.todoStore
     }
 
     private var resolvedCounts: AmberUnifiedTaskBuilder.BadgeCounts {
+        _ = todoStore.revision
         if let subAgentStore {
-            return AmberUnifiedTaskBuilder.badgeCounts(
+            return PersonalTasksInboxBuilder.liveBadgeCounts(
+                todoStore: todoStore,
                 gateway: gateway,
                 subAgentStore: subAgentStore
             )
@@ -108,6 +115,38 @@ struct AmberDuetTaskBadgeView: View, Equatable {
                     counts.needsAttention > 0 ? AmberTheme.accentRed : AmberTheme.accent,
                     in: Capsule(style: .continuous)
                 )
+        }
+    }
+}
+
+private struct AmberDuetNotesUnreadDotView: View, Equatable {
+    let notesStore: AgentNotesStore
+    let gateway: MacGatewayStore
+
+    @MainActor
+    init(
+        notesStore: AgentNotesStore = .shared,
+        gateway: MacGatewayStore = .shared
+    ) {
+        self.notesStore = notesStore
+        self.gateway = gateway
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.notesStore === rhs.notesStore && lhs.gateway === rhs.gateway
+    }
+
+    var body: some View {
+        let _ = notesStore.revision
+        let unread = AgentNotesWallBuilder.liveProjection(
+            notesStore: notesStore,
+            gateway: gateway
+        ).unreadCount
+        if unread > 0 {
+            Circle()
+                .fill(AmberTheme.accent)
+                .frame(width: 6, height: 6)
+                .accessibilityIdentifier("chat.duet.notes.unreadDot")
         }
     }
 }
@@ -344,6 +383,9 @@ struct AmberDuetBottomSwitcher: View {
                         subAgentStore: subAgentStore
                     )
                     .equatable()
+                } else if tab == .hubs {
+                    AmberDuetNotesUnreadDotView(gateway: gateway)
+                        .equatable()
                 }
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -540,6 +582,8 @@ private final class AmberDuetTaskCenterActionBox {
     var onOpenFullTaskBoard: () -> Void = {}
     var onOpenTask: ((AmberUnifiedTaskItem) -> Void)? = nil
     var onFollowupTask: ((AmberUnifiedTaskItem) -> Void)? = nil
+    var onOpenConversation: ((String) -> Void)? = nil
+    var onDelegateSuggestion: ((String, String) -> Void)? = nil
     var onDismissPanel: (() -> Void)? = nil
     var onHeaderDragChanged: ((DragGesture.Value) -> Void)? = nil
     var onHeaderDragEnded: ((DragGesture.Value) -> Void)? = nil
@@ -548,6 +592,8 @@ private final class AmberDuetTaskCenterActionBox {
         onOpenFullTaskBoard = card.onOpenFullTaskBoard
         onOpenTask = card.onOpenTask
         onFollowupTask = card.onFollowupTask
+        onOpenConversation = card.onOpenConversation
+        onDelegateSuggestion = card.onDelegateSuggestion
         onDismissPanel = card.onDismissPanel
         onHeaderDragChanged = card.onHeaderDragChanged
         onHeaderDragEnded = card.onHeaderDragEnded
@@ -561,10 +607,13 @@ struct AmberDuetTaskCenterCard: View, Equatable {
     var wakeStore: IOSWakeTaskStore = .shared
     var hubStore: AmberHubStore = .shared
     var intentInboxStore: AmberIntentInboxStore = .shared
+    var todoStore: PersonalTodoStore = .shared
     var isEmbeddedInModalSheet: Bool = false
-    let onOpenFullTaskBoard: () -> Void
+    var onOpenFullTaskBoard: () -> Void = {}
     var onOpenTask: ((AmberUnifiedTaskItem) -> Void)? = nil
     var onFollowupTask: ((AmberUnifiedTaskItem) -> Void)? = nil
+    var onOpenConversation: ((String) -> Void)? = nil
+    var onDelegateSuggestion: ((String, String) -> Void)? = nil
     var onDismissPanel: (() -> Void)? = nil
     var onHeaderDragChanged: ((DragGesture.Value) -> Void)? = nil
     var onHeaderDragEnded: ((DragGesture.Value) -> Void)? = nil
@@ -580,6 +629,7 @@ struct AmberDuetTaskCenterCard: View, Equatable {
             && lhs.wakeStore === rhs.wakeStore
             && lhs.hubStore === rhs.hubStore
             && lhs.intentInboxStore === rhs.intentInboxStore
+            && lhs.todoStore === rhs.todoStore
             && lhs.isEmbeddedInModalSheet == rhs.isEmbeddedInModalSheet
     }
 
@@ -592,6 +642,7 @@ struct AmberDuetTaskCenterCard: View, Equatable {
             wakeStore: wakeStore,
             hubStore: hubStore,
             intentInboxStore: intentInboxStore,
+            todoStore: todoStore,
             isEmbeddedInModalSheetFlag: isEmbeddedInModalSheet ? 1 : 0,
             actions: actionBox
         )
@@ -795,6 +846,7 @@ private struct AmberDuetTaskCenterEquatableBody: View, Equatable {
     let wakeStore: IOSWakeTaskStore
     let hubStore: AmberHubStore
     let intentInboxStore: AmberIntentInboxStore
+    let todoStore: PersonalTodoStore
     // Use an 8-byte Int instead of Bool so the struct stays padding-free between pointer fields;
     // uninitialized alignment padding breaks SwiftUI/AttributeGraph bitwise short-circuiting.
     let isEmbeddedInModalSheetFlag: Int
@@ -807,20 +859,28 @@ private struct AmberDuetTaskCenterEquatableBody: View, Equatable {
             && lhs.wakeStore === rhs.wakeStore
             && lhs.hubStore === rhs.hubStore
             && lhs.intentInboxStore === rhs.intentInboxStore
+            && lhs.todoStore === rhs.todoStore
             && lhs.isEmbeddedInModalSheetFlag == rhs.isEmbeddedInModalSheetFlag
             && lhs.actions === rhs.actions
     }
 
     var body: some View {
-        AmberDuetTaskCenterCardContent(
+        PersonalTasksInboxPanel(
             gateway: gateway,
             subAgentStore: subAgentStore,
             taskStore: taskStore,
             wakeStore: wakeStore,
             hubStore: hubStore,
             intentInboxStore: intentInboxStore,
+            todoStore: todoStore,
             isEmbeddedInModalSheet: isEmbeddedInModalSheetFlag != 0,
-            actions: actions
+            onOpenTask: actions.onOpenTask,
+            onFollowupTask: actions.onFollowupTask,
+            onOpenConversation: actions.onOpenConversation,
+            onDelegateSuggestion: actions.onDelegateSuggestion,
+            onDismissPanel: actions.onDismissPanel,
+            onHeaderDragChanged: actions.onHeaderDragChanged,
+            onHeaderDragEnded: actions.onHeaderDragEnded
         )
     }
 }
@@ -1504,9 +1564,12 @@ struct AmberDuetTaskCenterSheet: View {
     var taskStore: IOSAdvancedTaskStore = .shared
     var wakeStore: IOSWakeTaskStore = .shared
     var hubStore: AmberHubStore = .shared
-    let onOpenFullTaskBoard: () -> Void
+    var todoStore: PersonalTodoStore = .shared
+    var onOpenFullTaskBoard: () -> Void = {}
     var onOpenTask: ((AmberUnifiedTaskItem) -> Void)? = nil
     var onFollowupTask: ((AmberUnifiedTaskItem) -> Void)? = nil
+    var onOpenConversation: ((String) -> Void)? = nil
+    var onDelegateSuggestion: ((String, String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
 
@@ -1519,25 +1582,20 @@ struct AmberDuetTaskCenterSheet: View {
                     taskStore: taskStore,
                     wakeStore: wakeStore,
                     hubStore: hubStore,
+                    todoStore: todoStore,
                     isEmbeddedInModalSheet: true,
                     onOpenFullTaskBoard: onOpenFullTaskBoard,
                     onOpenTask: onOpenTask,
                     onFollowupTask: onFollowupTask,
+                    onOpenConversation: onOpenConversation,
+                    onDelegateSuggestion: onDelegateSuggestion,
                     onDismissPanel: { dismiss() }
                 )
                 .padding(.vertical, 12)
                 .amberSmoothSheetScrollDismiss()
             }
             .background(AmberTheme.background.ignoresSafeArea())
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(IOSAppLocalization.string("完成", defaultValue: "完成")) {
-                        dismiss()
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(AmberTheme.accent)
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
         }
     }
 }

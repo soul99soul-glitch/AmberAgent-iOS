@@ -697,6 +697,7 @@ enum IOSDisplayPreferenceKeys {
     static let streamingBlockMarkdown = "app.amber.ios.display.streamingBlockMarkdown"
     static let coalescedTextBlocks = "app.amber.ios.display.coalescedTextBlocks"
     static let replyDeliveryMode = "app.amber.ios.display.replyDeliveryMode"
+    static let injectCurrentTimePerTurn = "app.amber.ios.chat.injectCurrentTimePerTurn"
 }
 
 enum IOSChatReplyDeliveryMode: String, CaseIterable, Identifiable {

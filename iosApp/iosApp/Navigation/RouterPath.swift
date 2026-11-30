@@ -108,6 +108,8 @@ enum Route: Hashable {
     case cloudConfig
     /// Cloud proactive tasks & reminders center.
     case cloudProactiveCenter
+    /// Consolidated proactive automation & local scheduled wakeups settings ("主动任务与定时").
+    case proactiveAutomationSettings
     /// Procedural rule cards (Stage 3-D): local + paired gateway `/v2/rules`.
     case proceduralRules
     case subscription

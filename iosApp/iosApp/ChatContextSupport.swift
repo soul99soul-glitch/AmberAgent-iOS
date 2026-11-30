@@ -359,6 +359,9 @@ struct ChatRuntimeContextBuilder {
     var projectId: String? = nil
     var isOrchestratedChild: Bool = false
     var recordRuleHits: Bool = true
+    var injectCurrentTimeEnabled: Bool? = nil
+    var currentDateProvider: () -> Date = Date.init
+    var currentTimeZone: TimeZone = .current
 
     @MainActor
     func injectingRuntimeContext(
@@ -383,7 +386,14 @@ struct ChatRuntimeContextBuilder {
         prepared = messagesByInjectingSkillContext(prepared)
         prepared = messagesByInjectingWorkspaceToolPolicy(prepared)
         prepared = messagesByInjectingSystemPrompt(prepared)
-        return coalesceSystemMessages ? Self.coalescingSystemMessages(prepared) : prepared
+        let assembled = coalesceSystemMessages ? Self.coalescingSystemMessages(prepared) : prepared
+        let shouldInjectTime = injectCurrentTimeEnabled ?? IOSCurrentTimeInjectionSettings.isEnabled()
+        return IOSCurrentTimeContextInjector.injectingCurrentTime(
+            into: assembled,
+            enabled: shouldInjectTime,
+            now: currentDateProvider(),
+            timeZone: currentTimeZone
+        )
     }
 
     private func messagesByInjectingStaticRiskTable(_ messages: [UIMessage]) -> [UIMessage] {
@@ -447,7 +457,8 @@ struct ChatRuntimeContextBuilder {
     static func soulSystemMessage(
         markdown: String,
         includeMainSoulGuidance: Bool = true,
-        includeBotCollaborationGuidance: Bool = false
+        includeBotCollaborationGuidance: Bool = false,
+        includePersonalInboxGuidance: Bool = false
     ) -> UIMessage? {
         let soul = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !soul.isEmpty else { return nil }
@@ -465,6 +476,10 @@ struct ChatRuntimeContextBuilder {
         }
         if includeBotCollaborationGuidance {
             sections.append(BotCollaborationToolCatalog.mainPersonaGuidancePrompt)
+        }
+        if includePersonalInboxGuidance {
+            sections.append(PersonalTodoToolCatalog.guidancePrompt)
+            sections.append(LeaveNoteToolCatalog.guidancePrompt)
         }
         return PromptTranscript.shared.sectionMessage(name: "soul", text: sections.joined(separator: "\n\n"))
     }
@@ -521,7 +536,8 @@ struct ChatRuntimeContextBuilder {
         guard let soul = Self.soulSystemMessage(
             markdown: markdown,
             includeMainSoulGuidance: activeBot == nil && !isOrchestratedChild,
-            includeBotCollaborationGuidance: activeBot == nil && !isOrchestratedChild
+            includeBotCollaborationGuidance: activeBot == nil && !isOrchestratedChild,
+            includePersonalInboxGuidance: !isOrchestratedChild
         ) else {
             return messages
         }

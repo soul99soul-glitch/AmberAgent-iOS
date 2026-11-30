@@ -927,13 +927,18 @@ enum IOSToolEffectClassMapping {
         }
         if toolName == "theme_pack_status"
             || toolName == AgentSoulToolCatalog.getToolName
-            || toolName == BotCollaborationToolCatalog.listToolName {
+            || toolName == BotCollaborationToolCatalog.listToolName
+            || IOSCurrentTimeToolCatalog.supportedToolNames.contains(toolName)
+            || toolName == PersonalTodoToolCatalog.listToolName {
             return .pure
         }
         if toolName == AgentSoulToolCatalog.updateToolName
             || toolName == BotCollaborationToolCatalog.createToolName
             || toolName == BotCollaborationToolCatalog.sendMessageToolName
-            || toolName == IOSMessageReactionToolCatalog.toolName {
+            || toolName == IOSMessageReactionToolCatalog.toolName
+            || toolName == PersonalTodoToolCatalog.addToolName
+            || toolName == PersonalTodoToolCatalog.completeToolName
+            || toolName == LeaveNoteToolCatalog.toolName {
             return .sideEffect
         }
         // SSH profile：list 是本地只读快照；三个写工具改本机配置 + 钥匙串凭证，

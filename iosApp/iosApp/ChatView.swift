@@ -422,9 +422,19 @@ struct ChatView: View {
             AmberDuetTaskCenterSheet(
                 gateway: MacGatewayStore.shared,
                 subAgentStore: activityStore,
-                onOpenFullTaskBoard: { router.navigate(to: .macTasks) },
                 onOpenTask: { task in openUnifiedTask(task) },
-                onFollowupTask: { task in followupTaskInChat(task) }
+                onFollowupTask: { task in followupTaskInChat(task) },
+                onOpenConversation: { convId in
+                    if MacGatewayStore.shared.isCloudMainDialogueSelected {
+                        MacGatewayStore.shared.setCloudMainDialogueSelected(false)
+                    }
+                    Task { @MainActor in
+                        _ = await openSubAgentSourceConversation(convId)
+                    }
+                },
+                onDelegateSuggestion: { _, prompt in
+                    delegatePromptToMainChat(prompt)
+                }
             )
             .amberFloatingSheet(detents: [.medium, .large])
         }

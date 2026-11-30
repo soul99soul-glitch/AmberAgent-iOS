@@ -1219,6 +1219,8 @@ private extension View {
                 CloudConfigSettingsView(sharedSettings: sharedSettings)
             case .cloudProactiveCenter:
                 CloudProactiveCenterView()
+            case .proactiveAutomationSettings:
+                ProactiveAutomationSettingsView()
             case .proceduralRules:
                 ProceduralRulesSettingsView(sharedSettings: sharedSettings)
             case .ttsSettings:

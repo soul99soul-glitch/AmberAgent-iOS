@@ -314,6 +314,20 @@ extension ChatToolRuntime {
                 messages: baseMessages,
                 interactionStore: conversationStoreProvider?()?.interactionStore
             )
+        case let name where IOSCurrentTimeToolCatalog.supportedToolNames.contains(name):
+            return IOSCurrentTimeToolService.execute(arguments: toolCall.input)
+        case let name where PersonalTodoToolCatalog.toolNames.contains(name):
+            return PersonalTodoToolService.execute(
+                toolName: name,
+                arguments: toolCall.input,
+                conversationId: conversationId?.toHexDashString()
+            )
+        case LeaveNoteToolCatalog.toolName:
+            return LeaveNoteToolService.execute(
+                arguments: toolCall.input,
+                conversationId: conversationId?.toHexDashString(),
+                agentSoulStore: agentSoulStore ?? AgentSoulStore.shared
+            )
         case let name where IOSSkillToolCatalog.toolNames.contains(name)
             || IOSMcpManagementToolCatalog.toolNames.contains(name):
             return await skillMcpToolService.execute(

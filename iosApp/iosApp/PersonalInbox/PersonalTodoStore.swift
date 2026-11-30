@@ -1,0 +1,545 @@
+import Foundation
+import Observation
+import os
+
+private let personalTodoLogger = Logger(subsystem: "app.amber.ios", category: "PersonalTodoStore")
+
+/// Semantic bucket for an item persisted in `PersonalTodoStore`:
+/// - `todo`: actionable task delegated to or tracked with Amber
+/// - `suggested`: overlooked follow-up or proactive idea surfaced by Amber ("为你发现")
+/// - `done`: completed milestone recorded directly for recap ("最近做过")
+enum PersonalTodoKind: String, Codable, Equatable, CaseIterable, Sendable {
+    case todo = "todo"
+    case suggested = "suggested"
+    case done = "done"
+
+    var wireValue: String { rawValue }
+
+    static func parse(_ raw: String?) -> PersonalTodoKind? {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return nil
+        }
+        switch normalized {
+        case "todo", "task", "active":
+            return .todo
+        case "suggested", "suggestion", "idea", "discovered":
+            return .suggested
+        case "done", "completed", "recap":
+            return .done
+        default:
+            return nil
+        }
+    }
+}
+
+struct PersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var title: String
+    var note: String = ""
+    var kind: PersonalTodoKind = .todo
+    var completed: Bool = false
+    var pinned: Bool = false
+    var resultSummary: String = ""
+    var createdAtMs: Int64 = 0
+    var updatedAtMs: Int64 = 0
+    var completedAtMs: Int64? = nil
+    var conversationId: String? = nil
+    var sourceLabel: String? = nil
+
+    var isDoneBucket: Bool {
+        completed || kind == .done
+    }
+
+    init(
+        id: String,
+        title: String,
+        note: String = "",
+        kind: PersonalTodoKind = .todo,
+        completed: Bool = false,
+        pinned: Bool = false,
+        resultSummary: String = "",
+        createdAtMs: Int64 = 0,
+        updatedAtMs: Int64 = 0,
+        completedAtMs: Int64? = nil,
+        conversationId: String? = nil,
+        sourceLabel: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.note = note
+        self.kind = kind
+        self.completed = completed
+        self.pinned = pinned
+        self.resultSummary = resultSummary
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+        self.completedAtMs = completedAtMs
+        self.conversationId = conversationId
+        self.sourceLabel = sourceLabel
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, note, kind, completed, pinned, resultSummary
+        case createdAtMs, updatedAtMs, completedAtMs, conversationId, sourceLabel
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        note = try container.decodeIfPresent(String.self, forKey: .note) ?? ""
+        kind = try container.decodeIfPresent(PersonalTodoKind.self, forKey: .kind) ?? .todo
+        completed = try container.decodeIfPresent(Bool.self, forKey: .completed) ?? false
+        pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        resultSummary = try container.decodeIfPresent(String.self, forKey: .resultSummary) ?? ""
+        createdAtMs = try container.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
+        updatedAtMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+        completedAtMs = try container.decodeIfPresent(Int64.self, forKey: .completedAtMs)
+        conversationId = try container.decodeIfPresent(String.self, forKey: .conversationId)
+        sourceLabel = try container.decodeIfPresent(String.self, forKey: .sourceLabel)
+    }
+}
+
+struct PersonalTodoState: Equatable, Sendable {
+    var items: [PersonalTodoItem] = []
+    var pinnedExternalIds: [String] = []
+    var completedExternalIds: [String] = []
+    var dismissedExternalIds: [String] = []
+
+    var pinnedExternalSet: Set<String> { Set(pinnedExternalIds) }
+    var completedExternalSet: Set<String> { Set(completedExternalIds) }
+    var dismissedExternalSet: Set<String> { Set(dismissedExternalIds) }
+}
+
+private struct PersistedPersonalTodoEnvelope: Codable {
+    var version: Int = 1
+    var items: [PersonalTodoItem] = []
+    var pinnedExternalIds: [String] = []
+    var completedExternalIds: [String] = []
+    var dismissedExternalIds: [String] = []
+}
+
+enum PersonalTodoStoreError: LocalizedError, Equatable {
+    case emptyTitle
+    case storageWriteFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyTitle:
+            return "待办标题不能为空"
+        case .storageWriteFailed(let detail):
+            return "未能保存待办：\(detail)"
+        }
+    }
+}
+
+/// Atomic JSON file-backed store for user/agent to-dos, proactive suggestions, completed recap items,
+/// and persistent user overrides (pin / complete / dismiss) on aggregated external tasks.
+/// Never stores payloads in `UserDefaults`.
+@MainActor
+@Observable
+final class PersonalTodoStore {
+    static let shared = PersonalTodoStore()
+
+    static let directoryName = "personal_todos"
+    static let fileName = "personal_todos.json"
+    static let maxTitleLength = 140
+    static let maxNoteLength = 600
+    static let maxSummaryLength = 240
+    static let maxSourceLabelLength = 48
+    static let maxStoredItems = 300
+    nonisolated static let maxTrackedExternalIds = 500
+
+    private(set) var state: PersonalTodoState = PersonalTodoState()
+    private(set) var revision: Int = 0
+
+    @ObservationIgnored private let storageFileURL: URL?
+    @ObservationIgnored private let clock: () -> Int64
+    @ObservationIgnored private let idGenerator: () -> String
+
+    init(
+        storageFileURL: URL? = PersonalTodoStore.defaultStorageFileURL(),
+        clock: @escaping () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1_000).rounded()) },
+        idGenerator: @escaping () -> String = { UUID().uuidString.lowercased() }
+    ) {
+        self.storageFileURL = storageFileURL
+        self.clock = clock
+        self.idGenerator = idGenerator
+        self.state = Self.loadFromDisk(fileURL: storageFileURL)
+    }
+
+    static func defaultStorageFileURL() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent("AmberAgent", isDirectory: true)
+            .appendingPathComponent(directoryName, isDirectory: true)
+            .appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    static func cloudExternalId(_ workItemId: String) -> String { "cloud:\(workItemId)" }
+    static func macExternalId(_ workItemId: String) -> String { "mac:\(workItemId)" }
+    static func localExternalId(_ workItemId: String) -> String { "local:\(workItemId)" }
+    static func subAgentExternalId(_ taskId: String, createdAtMs: Int64) -> String { "subagent:\(taskId):\(createdAtMs)" }
+
+    func list() -> [PersonalTodoItem] {
+        state.items
+    }
+
+    func findById(_ id: String?) -> PersonalTodoItem? {
+        guard let clean = id?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else {
+            return nil
+        }
+        return state.items.first { $0.id == clean }
+    }
+
+    @discardableResult
+    func add(
+        title: String,
+        note: String = "",
+        kind: PersonalTodoKind = .todo,
+        resultSummary: String = "",
+        pinned: Bool = false,
+        conversationId: String? = nil,
+        sourceLabel: String? = nil
+    ) throws -> PersonalTodoItem {
+        let cleanTitle = Self.sanitizeSingleLine(title, maxLength: Self.maxTitleLength)
+        guard !cleanTitle.isEmpty else {
+            throw PersonalTodoStoreError.emptyTitle
+        }
+        let cleanNote = Self.sanitizeMultiLine(note, maxLength: Self.maxNoteLength)
+        let cleanSummary = Self.sanitizeSingleLine(resultSummary, maxLength: Self.maxSummaryLength)
+        let cleanConvId = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfBlank
+        let cleanSource = sourceLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfBlank
+            .map { String($0.prefix(Self.maxSourceLabelLength)) }
+        let now = clock()
+        let isDone = kind == .done
+        let item = PersonalTodoItem(
+            id: idGenerator(),
+            title: cleanTitle,
+            note: cleanNote,
+            kind: kind,
+            completed: isDone,
+            pinned: pinned,
+            resultSummary: cleanSummary,
+            createdAtMs: now,
+            updatedAtMs: now,
+            completedAtMs: isDone ? now : nil,
+            conversationId: cleanConvId,
+            sourceLabel: cleanSource
+        )
+        var next = state
+        next.items = Array(([item] + next.items).prefix(Self.maxStoredItems))
+        try commit(next)
+        return item
+    }
+
+    @discardableResult
+    func setCompleted(
+        id: String,
+        completed: Bool,
+        resultSummary: String? = nil
+    ) -> PersonalTodoItem? {
+        guard let index = state.items.firstIndex(where: { $0.id == id }) else {
+            return nil
+        }
+        let existing = state.items[index]
+        let now = clock()
+        let resolvedSummary: String = {
+            if let raw = resultSummary {
+                let clean = Self.sanitizeSingleLine(raw, maxLength: Self.maxSummaryLength)
+                if !clean.isEmpty { return clean }
+            }
+            return existing.resultSummary
+        }()
+        let resolvedKind: PersonalTodoKind = (!completed && existing.kind == .done) ? .todo : existing.kind
+        let updated = PersonalTodoItem(
+            id: existing.id,
+            title: existing.title,
+            note: existing.note,
+            kind: resolvedKind,
+            completed: completed,
+            pinned: existing.pinned,
+            resultSummary: resolvedSummary,
+            createdAtMs: existing.createdAtMs,
+            updatedAtMs: now,
+            completedAtMs: completed ? now : nil,
+            conversationId: existing.conversationId,
+            sourceLabel: existing.sourceLabel
+        )
+        var next = state
+        next.items[index] = updated
+        do {
+            try commit(next)
+            return updated
+        } catch {
+            personalTodoLogger.error("Failed to persist setCompleted: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    @discardableResult
+    func toggleCompleted(id: String) -> PersonalTodoItem? {
+        guard let existing = state.items.first(where: { $0.id == id }) else { return nil }
+        return setCompleted(id: id, completed: !existing.isDoneBucket)
+    }
+
+    @discardableResult
+    func completeByQuery(
+        id: String? = nil,
+        title: String? = nil,
+        completed: Bool = true,
+        resultSummary: String? = nil
+    ) -> PersonalTodoItem? {
+        let items = state.items
+        let cleanId = id?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+        let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+
+        let target: PersonalTodoItem? = {
+            if let targetId = cleanId,
+               let byId = items.first(where: { $0.id == targetId }) {
+                return byId
+            }
+            if let query = cleanTitle {
+                return items.first(where: { $0.title.caseInsensitiveCompare(query) == .orderedSame && $0.isDoneBucket != completed })
+                    ?? items.first(where: { $0.title.caseInsensitiveCompare(query) == .orderedSame })
+                    ?? items.first(where: { $0.title.localizedCaseInsensitiveContains(query) && $0.isDoneBucket != completed })
+                    ?? items.first(where: { $0.title.localizedCaseInsensitiveContains(query) })
+            }
+            return nil
+        }()
+
+        guard let target else { return nil }
+        return setCompleted(id: target.id, completed: completed, resultSummary: resultSummary)
+    }
+
+    @discardableResult
+    func togglePinned(id: String) -> PersonalTodoItem? {
+        guard let index = state.items.firstIndex(where: { $0.id == id }) else { return nil }
+        var updated = state.items[index]
+        updated.pinned.toggle()
+        updated.updatedAtMs = clock()
+        var next = state
+        next.items[index] = updated
+        do {
+            try commit(next)
+            return updated
+        } catch {
+            personalTodoLogger.error("Failed to persist togglePinned: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    @discardableResult
+    func adoptAndAttachConversation(
+        id: String,
+        conversationId: String,
+        sourceLabel: String? = nil
+    ) -> PersonalTodoItem? {
+        guard let index = state.items.firstIndex(where: { $0.id == id }),
+              let cleanConvId = conversationId.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank else {
+            return nil
+        }
+        let cleanSource = sourceLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfBlank
+            .map { String($0.prefix(Self.maxSourceLabelLength)) }
+        var updated = state.items[index]
+        updated.kind = .todo
+        updated.completed = false
+        updated.completedAtMs = nil
+        updated.conversationId = cleanConvId
+        if let cleanSource {
+            updated.sourceLabel = cleanSource
+        }
+        updated.updatedAtMs = clock()
+        var next = state
+        next.items[index] = updated
+        do {
+            try commit(next)
+            return updated
+        } catch {
+            personalTodoLogger.error("Failed to persist adoptAndAttachConversation: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    @discardableResult
+    func delete(id: String) -> PersonalTodoItem? {
+        guard let existing = state.items.first(where: { $0.id == id }) else { return nil }
+        var next = state
+        next.items.removeAll { $0.id == id }
+        do {
+            try commit(next)
+            return existing
+        } catch {
+            personalTodoLogger.error("Failed to persist delete: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    @discardableResult
+    func toggleExternalPinned(_ externalId: String) -> Bool {
+        guard let key = externalId.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank else {
+            return false
+        }
+        var next = state
+        let nowPinned: Bool
+        if let idx = next.pinnedExternalIds.firstIndex(of: key) {
+            next.pinnedExternalIds.remove(at: idx)
+            nowPinned = false
+        } else {
+            next.pinnedExternalIds = Self.capOrderedUnique(next.pinnedExternalIds + [key])
+            nowPinned = true
+        }
+        try? commit(next)
+        return nowPinned
+    }
+
+    @discardableResult
+    func setExternalCompleted(_ externalId: String, completed: Bool) -> Bool {
+        guard let key = externalId.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank else {
+            return false
+        }
+        var next = state
+        let currentlyCompleted = next.completedExternalSet.contains(key)
+        if completed && !currentlyCompleted {
+            next.completedExternalIds = Self.capOrderedUnique(next.completedExternalIds + [key])
+            try? commit(next)
+        } else if !completed && currentlyCompleted {
+            next.completedExternalIds.removeAll { $0 == key }
+            try? commit(next)
+        }
+        return completed
+    }
+
+    @discardableResult
+    func toggleExternalCompleted(_ externalId: String) -> Bool {
+        guard let key = externalId.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank else {
+            return false
+        }
+        let currentlyCompleted = state.completedExternalSet.contains(key)
+        return setExternalCompleted(key, completed: !currentlyCompleted)
+    }
+
+    @discardableResult
+    func dismissExternal(_ externalId: String) -> Bool {
+        guard let key = externalId.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank else {
+            return false
+        }
+        guard !state.dismissedExternalSet.contains(key) else { return false }
+        var next = state
+        next.dismissedExternalIds = Self.capOrderedUnique(next.dismissedExternalIds + [key])
+        next.pinnedExternalIds.removeAll { $0 == key }
+        next.completedExternalIds.removeAll { $0 == key }
+        try? commit(next)
+        return true
+    }
+
+    @discardableResult
+    func clearCompleted(completedExternalIdsToDismiss: Set<String> = []) -> Int {
+        let current = state
+        let remainingItems = current.items.filter { !$0.isDoneBucket }
+        let removedPersonalCount = current.items.count - remainingItems.count
+        let toDismiss = Set(current.completedExternalIds)
+            .union(completedExternalIdsToDismiss)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let newlyDismissed = toDismiss.filter { !current.dismissedExternalSet.contains($0) }
+        if removedPersonalCount == 0 && newlyDismissed.isEmpty && current.completedExternalIds.isEmpty {
+            return 0
+        }
+        var next = current
+        next.items = remainingItems
+        let toDismissSet = Set(toDismiss)
+        next.pinnedExternalIds.removeAll { toDismissSet.contains($0) }
+        next.completedExternalIds = []
+        next.dismissedExternalIds = Self.capOrderedUnique(current.dismissedExternalIds + Array(toDismissSet).sorted())
+        try? commit(next)
+        return removedPersonalCount + newlyDismissed.count
+    }
+
+    // MARK: - Persistence (Atomic File Write)
+
+    private static func loadFromDisk(fileURL: URL?) -> PersonalTodoState {
+        guard let fileURL, FileManager.default.fileExists(atPath: fileURL.path) else {
+            return PersonalTodoState()
+        }
+        do {
+            let data = try Data(contentsOf: fileURL)
+            let envelope = try JSONDecoder().decode(PersistedPersonalTodoEnvelope.self, from: data)
+            var seenIds = Set<String>()
+            let items = envelope.items.filter { item in
+                let cleanId = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !cleanId.isEmpty && !cleanTitle.isEmpty && seenIds.insert(cleanId).inserted
+            }
+            return PersonalTodoState(
+                items: Array(items.prefix(maxStoredItems)),
+                pinnedExternalIds: capOrderedUnique(envelope.pinnedExternalIds),
+                completedExternalIds: capOrderedUnique(envelope.completedExternalIds),
+                dismissedExternalIds: capOrderedUnique(envelope.dismissedExternalIds)
+            )
+        } catch {
+            personalTodoLogger.warning("Could not load persisted personal todos: \(error.localizedDescription, privacy: .public)")
+            return PersonalTodoState()
+        }
+    }
+
+    private func commit(_ next: PersonalTodoState) throws {
+        if let fileURL = storageFileURL {
+            do {
+                let dir = fileURL.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let envelope = PersistedPersonalTodoEnvelope(
+                    version: 1,
+                    items: next.items,
+                    pinnedExternalIds: next.pinnedExternalIds,
+                    completedExternalIds: next.completedExternalIds,
+                    dismissedExternalIds: next.dismissedExternalIds
+                )
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                let data = try encoder.encode(envelope)
+                try data.write(to: fileURL, options: .atomic)
+            } catch {
+                throw PersonalTodoStoreError.storageWriteFailed(error.localizedDescription)
+            }
+        }
+        state = next
+        revision &+= 1
+    }
+
+    // MARK: - Sanitization
+
+    nonisolated static func sanitizeSingleLine(_ raw: String, maxLength: Int) -> String {
+        let collapsed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        guard collapsed.count > maxLength else { return collapsed }
+        return String(collapsed.prefix(max(1, maxLength - 1))).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    nonisolated static func sanitizeMultiLine(_ raw: String, maxLength: Int) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxLength else { return trimmed }
+        return String(trimmed.prefix(max(1, maxLength - 1))).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    private nonisolated static func capOrderedUnique(_ values: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in values {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, seen.insert(clean).inserted else { continue }
+            result.append(clean)
+        }
+        if result.count <= maxTrackedExternalIds {
+            return result
+        }
+        return Array(result.suffix(maxTrackedExternalIds))
+    }
+}

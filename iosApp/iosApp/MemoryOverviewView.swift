@@ -23,6 +23,8 @@ struct MemoryOverviewView: View {
     @State private var showClearAuditConfirmation = false
     @State private var showAllAudit = false
     @State private var showAutomationSettings = false
+    @AppStorage(IOSDisplayPreferenceKeys.injectCurrentTimePerTurn)
+    private var injectCurrentTimePerTurn = true
     /// P2-a: 受外部内容影响（POLLUTED）的会话数；空态时整节不显示。
     @State private var pollutedConversations: [ConversationSummary] = []
     /// 派生的记忆文档列表（index.md + topics/）；随 persistence.revision 刷新。
@@ -237,6 +239,16 @@ struct MemoryOverviewView: View {
                 ) {
                     router.navigate(to: .proceduralRules)
                 }
+            }
+
+            AmberSectionLabel(text: "对话时间")
+            AmberFormGroup {
+                MemoryPresetRow(
+                    title: "每轮注入当前时间",
+                    subtitle: "发消息时悄悄附上日期、星期与时区，问时间不再需要联网；关闭后仍可通过时间工具精准查询。",
+                    isOn: $injectCurrentTimePerTurn
+                )
+                .accessibilityIdentifier("settings.chat.injectCurrentTimePerTurn")
             }
         }
         .sheet(isPresented: $showSoulEditor) {

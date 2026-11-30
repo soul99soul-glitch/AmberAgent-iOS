@@ -107,6 +107,8 @@ final class IOSOrchestrationLaunchPolicy {
                     !IOSPhoneControlToolCatalog.isPhoneTool(name: $0)
                         && !BotCollaborationToolCatalog.toolNames.contains($0)
                         && $0 != IOSMessageReactionToolCatalog.toolName
+                        && !PersonalTodoToolCatalog.toolNames.contains($0)
+                        && $0 != LeaveNoteToolCatalog.toolName
                 }
         )
         let explicitPrompt = systemPromptPresent

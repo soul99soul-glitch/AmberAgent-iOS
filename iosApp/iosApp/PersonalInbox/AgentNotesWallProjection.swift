@@ -1,0 +1,212 @@
+import Foundation
+
+struct NotesWallEntry: Identifiable, Equatable {
+    let id: String
+    let rawId: String
+    let isCloudCard: Bool
+    let authorBotId: String?
+    let authorName: String
+    let authorAvatarEmoji: String?
+    let isMainPersona: Bool
+    let title: String
+    let body: String
+    let createdAtMs: Int64
+    let conversationId: String?
+    let pinned: Bool
+    let read: Bool
+    let sourceKind: AgentNoteSourceKind
+    let cloudEvent: MacGatewayCloudDialogueEvent?
+}
+
+struct NotesWallProjection: Equatable {
+    let focusNote: NotesWallEntry?
+    let gridNotes: [NotesWallEntry]
+    let unreadCount: Int
+
+    var isEmpty: Bool {
+        focusNote == nullCheck && gridNotes.isEmpty
+    }
+
+    private var nullCheck: NotesWallEntry? { nil }
+
+    func findById(_ id: String?) -> NotesWallEntry? {
+        guard let id else { return nil }
+        if focusNote?.id == id { return focusNote }
+        return gridNotes.first { $0.id == id }
+    }
+}
+
+enum AgentNotesWallBuilder {
+    private nonisolated static func validConvId(_ raw: String?) -> String? {
+        guard let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else {
+            return nil
+        }
+        return UUID(uuidString: clean) != nil ? clean.lowercased() : nil
+    }
+
+    /// Projects persisted agent notes (local wake/cron/heartbeat + `leave_note`) and Cloud Proactive
+    /// messages into a unified, warm human-readable Notes wall:
+    /// - Promotes the top pinned or unread note to `focusNote` (full-width editorial postcard)
+    /// - Flows remaining notes in `gridNotes` (2-column staggered sticky-note wall)
+    /// - Strictly excludes archived / dismissed items and strips raw Markdown / UUID noise from titles
+    static func buildProjection(
+        notesState: AgentNotesState,
+        cloudProactiveEvents: [MacGatewayCloudDialogueEvent] = [],
+        cloudProactiveFeedbackBySignalId: [String: CloudProactiveFeedbackAction] = [:],
+        mainConversationId: String = "",
+        mainPersonaName: String = AgentSoulStore.defaultDisplayName,
+        specialistBots: [SpecialistBot] = []
+    ) -> NotesWallProjection {
+        let resolvedMainName = mainPersonaName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+            ?? AgentSoulStore.defaultDisplayName
+        let botsById = Dictionary(uniqueKeysWithValues: specialistBots.map { ($0.id, $0) })
+        let archivedCloudSet = notesState.archivedCloudSignalSet
+        let pinnedCloudSet = notesState.pinnedCloudSignalSet
+        let readCloudSet = notesState.readCloudSignalSet
+        let validMainConvId = validConvId(mainConversationId)
+
+        var allEntries: [NotesWallEntry] = []
+
+        // 1. Persisted on-device notes (wake/cron/heartbeat/leave_note).
+        for note in notesState.notes {
+            guard !note.archived else { continue }
+            let cleanBody = AgentNoteMarkdownFormatter.sanitizeNoteBody(note.body)
+            let strippedTitle = AgentNoteMarkdownFormatter.stripMarkdownSyntax(
+                AgentNoteMarkdownFormatter.sanitizeNoteBody(note.title)
+            )
+            let fallbackTitle = AgentNoteMarkdownFormatter.stripMarkdownSyntax(
+                cleanBody.components(separatedBy: .newlines).first ?? ""
+            )
+            let cleanTitle = strippedTitle.isEmpty ? fallbackTitle : strippedTitle
+            guard !cleanTitle.isEmpty || !cleanBody.isEmpty else { continue }
+
+            let liveBot = note.authorBotId.flatMap { botsById[$0] }
+            let authorName: String = {
+                if let liveBot { return liveBot.name }
+                if note.isMainPersona { return resolvedMainName }
+                return note.authorName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank ?? resolvedMainName
+            }()
+            let authorEmoji: String? = {
+                if let liveBot { return liveBot.avatarEmoji }
+                if !note.isMainPersona {
+                    return note.authorAvatarEmoji?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+                        ?? SpecialistBotStore.defaultAvatarEmoji
+                }
+                return nil
+            }()
+
+            allEntries.append(
+                NotesWallEntry(
+                    id: "note:\(note.id)",
+                    rawId: note.id,
+                    isCloudCard: false,
+                    authorBotId: liveBot?.id ?? note.authorBotId,
+                    authorName: authorName,
+                    authorAvatarEmoji: authorEmoji,
+                    isMainPersona: note.isMainPersona && liveBot == nullBot,
+                    title: cleanTitle,
+                    body: cleanBody,
+                    createdAtMs: note.createdAtMs,
+                    conversationId: validConvId(note.conversationId) ?? liveBot?.conversationId ?? validMainConvId,
+                    pinned: note.pinned,
+                    read: note.read,
+                    sourceKind: note.sourceKind,
+                    cloudEvent: nil
+                )
+            )
+        }
+
+        // 2. Cloud Proactive cards projected directly onto the wall (deduplicated by signalId, latest wins).
+        var latestBySignalId: [String: MacGatewayCloudDialogueEvent] = [:]
+        var orderedSignalIds: [String] = []
+        for event in cloudProactiveEvents where event.kind == .proactiveMessage {
+            let signalId = event.proactiveSignalId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+                ?? event.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !signalId.isEmpty else { continue }
+            if latestBySignalId[signalId] == nil {
+                orderedSignalIds.append(signalId)
+            }
+            latestBySignalId[signalId] = event
+        }
+
+        for signalId in orderedSignalIds {
+            guard let event = latestBySignalId[signalId] else { continue }
+            if archivedCloudSet.contains(signalId) { continue }
+            if let feedback = cloudProactiveFeedbackBySignalId[signalId],
+               feedback == .dismiss || feedback == .muteTopic {
+                continue
+            }
+
+            let cleanBody = AgentNoteMarkdownFormatter.sanitizeNoteBody(event.text)
+            let rawMetaTitle = event.proactive?.title ?? ""
+            let cleanTitle = AgentNoteMarkdownFormatter.stripMarkdownSyntax(
+                AgentNoteMarkdownFormatter.sanitizeNoteBody(rawMetaTitle)
+            ).nilIfBlank ?? "主动发现"
+            guard !cleanTitle.isEmpty || !cleanBody.isEmpty else { continue }
+
+            let isRead = cloudProactiveFeedbackBySignalId[signalId] != nil || readCloudSet.contains(signalId)
+            let isPinned = pinnedCloudSet.contains(signalId)
+            let createdAtMs = event.createdAtMs ?? event.updatedAtMs ?? (event.seq > 0 ? event.seq : 0)
+
+            allEntries.append(
+                NotesWallEntry(
+                    id: "cloud:\(signalId)",
+                    rawId: signalId,
+                    isCloudCard: true,
+                    authorBotId: nil,
+                    authorName: resolvedMainName,
+                    authorAvatarEmoji: nil,
+                    isMainPersona: true,
+                    title: cleanTitle,
+                    body: cleanBody,
+                    createdAtMs: createdAtMs,
+                    conversationId: validConvId(event.conversationId) ?? validMainConvId,
+                    pinned: isPinned,
+                    read: isRead,
+                    sourceKind: .cloudProactive,
+                    cloudEvent: event
+                )
+            )
+        }
+
+        let sorted = allEntries.sorted { lhs, rhs in
+            if lhs.pinned != rhs.pinned { return lhs.pinned && !rhs.pinned }
+            if lhs.createdAtMs != rhs.createdAtMs { return lhs.createdAtMs > rhs.createdAtMs }
+            return lhs.id < rhs.id
+        }
+
+        let focusIndex = sorted.firstIndex { $0.pinned || !$0.read }
+        let focusNote = focusIndex.map { sorted[$0] }
+        let gridNotes: [NotesWallEntry]
+        if let focusIndex {
+            gridNotes = sorted.enumerated().compactMap { $0.offset == focusIndex ? nil : $0.element }
+        } else {
+            gridNotes = sorted
+        }
+
+        return NotesWallProjection(
+            focusNote: focusNote,
+            gridNotes: gridNotes,
+            unreadCount: sorted.filter { !$0.read }.count
+        )
+    }
+
+    private nonisolated static var nullBot: SpecialistBot? { nil }
+
+    @MainActor
+    static func liveProjection(
+        notesStore: AgentNotesStore = .shared,
+        gateway: MacGatewayStore = .shared,
+        agentSoulStore: AgentSoulStore = .shared,
+        specialistBotStore: SpecialistBotStore = .shared
+    ) -> NotesWallProjection {
+        let cloudSlot = gateway.slot(for: .cloud)
+        return buildProjection(
+            notesState: notesStore.state,
+            cloudProactiveEvents: cloudSlot.cloudDialogueEvents,
+            mainConversationId: specialistBotStore.mainConversationId ?? "",
+            mainPersonaName: agentSoulStore.displayName,
+            specialistBots: specialistBotStore.bots
+        )
+    }
+}
