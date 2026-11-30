@@ -26,7 +26,6 @@ struct SettingsHomeView: View {
             .init(title: "显示与字体", systemImage: "slider.horizontal.3", route: .displayFont),
             .init(
                 title: "Amber 多终端",
-                subtitle: "云端 · Mac · Watch",
                 value: multiDeviceSummaryValue,
                 systemImage: "laptopcomputer.and.iphone",
                 route: .macGateway
@@ -42,12 +41,7 @@ struct SettingsHomeView: View {
     private var agentEntries: [SettingsHomeEntry] {
         [
             .init(title: "灵魂与记忆", systemImage: "cylinder.split.1x2", route: .memory),
-            .init(
-                title: "主动任务与定时",
-                subtitle: "本机定时续跑、云端巡检与防打扰",
-                systemImage: "bell.badge",
-                route: .proactiveAutomationSettings
-            ),
+            .init(title: "主动任务与定时", systemImage: "bell.badge", route: .proactiveAutomationSettings),
             .init(title: "运行环境", systemImage: "terminal", route: .execution),
             .init(title: "技能", systemImage: "wrench.and.screwdriver", route: .skills),
             .init(title: "权限与批准", systemImage: "shield", route: .toolPermissions)
@@ -74,8 +68,8 @@ struct SettingsHomeView: View {
 
     private var dataEntries: [SettingsHomeEntry] {
         [
-            .init(title: "历史会话存档", subtitle: "查看与搜索全部历史话题", systemImage: "clock.arrow.circlepath", route: .home),
-            .init(title: "Amber Pro", subtitle: "订阅与恢复购买", systemImage: "checkmark.seal", route: .subscription),
+            .init(title: "历史会话存档", systemImage: "clock.arrow.circlepath", route: .home),
+            .init(title: "Amber Pro", systemImage: "checkmark.seal", route: .subscription),
             .init(title: "Workspace", systemImage: "folder.badge.gearshape", route: .workspace),
             .init(title: "同步备份", systemImage: "icloud", route: .syncBackup),
             .init(title: "对话存储", systemImage: "tray.full", route: .conversationStorage)
