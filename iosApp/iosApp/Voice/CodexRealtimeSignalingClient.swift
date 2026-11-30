@@ -218,6 +218,73 @@ enum CodexRealtimeWireProtocol {
         return request
     }
 
+    /// Decodes and normalizes an Answer SDP returned by `POST realtime/calls`.
+    /// Supports raw SDP text, JSON objects (`{"sdp": "..."}`, `{"answer": {"sdp": "..."}}`,
+    /// `{"data": {"sdp": "..."}}`), and JSON-encoded strings (`"v=0\\r\\n..."`).
+    /// Enforces RFC 4566 CRLF line endings with a trailing `\r\n` and a strict `v=0\r\n` prefix.
+    static func decodeAnswerSDP(from data: Data) throws -> String {
+        guard !data.isEmpty else {
+            throw CodexRealtimeError.invalidAnswerSDP
+        }
+        var raw = String(decoding: data, as: UTF8.self)
+        if raw.hasPrefix("\u{FEFF}") {
+            raw.removeFirst()
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw CodexRealtimeError.invalidAnswerSDP
+        }
+
+        let extracted: String
+        if trimmed.hasPrefix("{") {
+            guard let jsonObject = (try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))) as? [String: Any] else {
+                throw CodexRealtimeError.invalidAnswerSDP
+            }
+            if let directSDP = jsonObject["sdp"] as? String {
+                extracted = directSDP
+            } else if let answerObj = jsonObject["answer"] as? [String: Any],
+                      let nestedSDP = answerObj["sdp"] as? String {
+                extracted = nestedSDP
+            } else if let dataObj = jsonObject["data"] as? [String: Any],
+                      let nestedSDP = dataObj["sdp"] as? String {
+                extracted = nestedSDP
+            } else {
+                throw CodexRealtimeError.invalidAnswerSDP
+            }
+        } else if trimmed.hasPrefix("\"") {
+            guard let decodedString = try? JSONDecoder().decode(String.self, from: Data(trimmed.utf8)) else {
+                throw CodexRealtimeError.invalidAnswerSDP
+            }
+            extracted = decodedString
+        } else {
+            extracted = raw
+        }
+
+        var candidate = extracted
+        if candidate.hasPrefix("\u{FEFF}") {
+            candidate.removeFirst()
+        }
+        let unified = candidate
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var lines = unified.components(separatedBy: "\n")
+        while let first = lines.first, first.trimmingCharacters(in: .whitespaces).isEmpty {
+            lines.removeFirst()
+        }
+        while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
+            lines.removeLast()
+        }
+        guard !lines.isEmpty else {
+            throw CodexRealtimeError.invalidAnswerSDP
+        }
+
+        let normalized = lines.joined(separator: "\r\n") + "\r\n"
+        guard normalized.hasPrefix("v=0\r\n") else {
+            throw CodexRealtimeError.invalidAnswerSDP
+        }
+        return normalized
+    }
+
     /// Extracts and validates `call_id` from the `Location` response header.
     /// Matches the last segment that is either `rtc_*` or a canonical 36-char UUID,
     /// strictly rejecting any `.` / `..` / slash / backslash / percent-encoded path traversal.
@@ -753,11 +820,7 @@ actor CodexRealtimeSignalingClient {
             throw CodexRealtimeError.httpFailure(statusCode: http.statusCode, message: safeSnippet)
         }
 
-        let answerSDP = String(decoding: data, as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !answerSDP.isEmpty, answerSDP.contains("v=0") else {
-            throw CodexRealtimeError.invalidAnswerSDP
-        }
+        let answerSDP = try CodexRealtimeWireProtocol.decodeAnswerSDP(from: data)
 
         let locationHeader = http.value(forHTTPHeaderField: "Location")
         let callId = try CodexRealtimeWireProtocol.extractCallId(fromLocationHeader: locationHeader)

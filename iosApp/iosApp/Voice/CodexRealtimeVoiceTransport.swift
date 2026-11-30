@@ -330,7 +330,8 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
                     if let sdp {
                         cont.resume(returning: sdp.sdp)
                     } else {
-                        cont.resume(throwing: error ?? CodexRealtimeError.webRTCFailure("无法生成本地 SDP Offer"))
+                        let reason = error?.localizedDescription ?? "无法生成本地 SDP Offer"
+                        cont.resume(throwing: CodexRealtimeError.webRTCFailure("本地 SDP Offer 生成失败：\(reason)"))
                     }
                 }
             }
@@ -338,7 +339,11 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
             let offer = RTCSessionDescription(type: .offer, sdp: offerSDP)
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 peer.setLocalDescription(offer) { error in
-                    if let error { cont.resume(throwing: error) } else { cont.resume() }
+                    if let error {
+                        cont.resume(throwing: CodexRealtimeError.webRTCFailure("本地 SDP 应用失败：\(error.localizedDescription)"))
+                    } else {
+                        cont.resume()
+                    }
                 }
             }
 
@@ -346,7 +351,16 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
 
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 peer.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: answerSDP)) { error in
-                    if let error { cont.resume(throwing: error) } else { cont.resume() }
+                    if let error {
+                        let preview = Self.escapedSDPPreview(answerSDP)
+                        cont.resume(
+                            throwing: CodexRealtimeError.webRTCFailure(
+                                "远端 Answer SDP 应用失败：\(error.localizedDescription)（SDP 预览：\(preview)）"
+                            )
+                        )
+                    } else {
+                        cont.resume()
+                    }
                 }
             }
 
@@ -511,6 +525,15 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
             NotificationCenter.default.removeObserver(token)
         }
         observerTokens.removeAll()
+    }
+
+    nonisolated static func escapedSDPPreview(_ sdp: String, maxLength: Int = 60) -> String {
+        let prefix = String(sdp.prefix(max(0, maxLength)))
+        return prefix
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\t", with: "\\t")
     }
 
     private static func describe(_ state: RTCIceConnectionState) -> String {

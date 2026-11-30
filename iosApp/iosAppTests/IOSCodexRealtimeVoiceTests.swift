@@ -97,6 +97,105 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         XCTAssertFalse(decoded.showLiveTranscriptInCall)
     }
 
+    // MARK: - Answer SDP Unwrapping & RFC 4566 CRLF Normalization
+
+    func testDecodeAnswerSDPHandlesRawCRLFMissingTrailingNewlineBareLFJSONObjectAndJSONString() throws {
+        let expected = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+
+        // 1. Raw valid CRLF SDP with trailing CRLF
+        XCTAssertEqual(
+            try CodexRealtimeWireProtocol.decodeAnswerSDP(from: Data(expected.utf8)),
+            expected
+        )
+
+        // 2. Raw SDP missing trailing CRLF and using bare LF + surrounding blank lines
+        let bareLFNoTrailing = "\n  \nv=0\no=- 1 2 IN IP4 127.0.0.1\rs=-\nt=0 0"
+        XCTAssertEqual(
+            try CodexRealtimeWireProtocol.decodeAnswerSDP(from: Data(bareLFNoTrailing.utf8)),
+            expected
+        )
+
+        // 3. JSON object {"sdp": "..."}
+        let jsonDirectObj = #"{"sdp":"v=0\no=- 1 2 IN IP4 127.0.0.1\ns=-\nt=0 0"}"#
+        XCTAssertEqual(
+            try CodexRealtimeWireProtocol.decodeAnswerSDP(from: Data(jsonDirectObj.utf8)),
+            expected
+        )
+
+        // 4. Nested JSON objects {"answer": {"sdp": "..."}} and {"data": {"sdp": "..."}}
+        let jsonAnswerObj = #"{"answer":{"type":"answer","sdp":"v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0"}}"#
+        XCTAssertEqual(
+            try CodexRealtimeWireProtocol.decodeAnswerSDP(from: Data(jsonAnswerObj.utf8)),
+            expected
+        )
+        let jsonDataObj = #"{"data":{"sdp":"v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"}}"#
+        XCTAssertEqual(
+            try CodexRealtimeWireProtocol.decodeAnswerSDP(from: Data(jsonDataObj.utf8)),
+            expected
+        )
+
+        // 5. JSON-encoded string "\"v=0\\r\\n...\""
+        let jsonEncodedString = #""v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0""#
+        XCTAssertEqual(
+            try CodexRealtimeWireProtocol.decodeAnswerSDP(from: Data(jsonEncodedString.utf8)),
+            expected
+        )
+
+        // 6. Invalid payloads must throw .invalidAnswerSDP
+        let invalidPayloads = [
+            "",
+            "   \r\n  ",
+            "hello v=0\r\no=- 1 2",
+            "v=00\r\no=- 1 2\r\n",
+            #"{"other":"v=0\r\n"}"#,
+            #"{"sdp":"not-an-sdp v=0"}"#,
+            #"{"sdp":123}"#,
+            #""not-an-sdp v=0""#,
+            #""unterminated"#,
+            #"{"broken": "#
+        ]
+        for payload in invalidPayloads {
+            XCTAssertThrowsError(
+                try CodexRealtimeWireProtocol.decodeAnswerSDP(from: Data(payload.utf8)),
+                "Expected invalidAnswerSDP for payload: \(payload)"
+            ) { error in
+                XCTAssertEqual(error as? CodexRealtimeError, .invalidAnswerSDP)
+            }
+        }
+    }
+
+    func testCreateCallUnwrapsJSONAnswerSDPAndPreservesTrailingCRLF() async throws {
+        let creds = CodexRealtimeCredentials(accessToken: "tok_sdp", accountId: "acct_sdp", providerId: "codex-1")
+        let jsonBody = #"{"sdp":"v=0\no=- 42 2 IN IP4 127.0.0.1\ns=-\nt=0 0"}"#
+        let okResponse = HTTPURLResponse(
+            url: CodexRealtimeWireProtocol.makeCreateCallURL(),
+            statusCode: 201,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Location": "https://chatgpt.com/backend-api/codex/realtime/calls/rtc_sdp_001"]
+        )!
+        let client = CodexRealtimeSignalingClient(
+            credentialProvider: StubCredentialProvider(result: .success(creds)),
+            httpTransport: StubHTTPTransport(responses: [(Data(jsonBody.utf8), okResponse)])
+        )
+
+        let result = try await client.createCall(
+            offerSDP: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+            instructions: "test"
+        )
+        XCTAssertEqual(result.callId, "rtc_sdp_001")
+        XCTAssertEqual(result.answerSDP, "v=0\r\no=- 42 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n")
+        XCTAssertTrue(result.answerSDP.hasPrefix("v=0\r\n"))
+        XCTAssertTrue(result.answerSDP.hasSuffix("\r\n"))
+    }
+
+    func testEscapedSDPPreviewEscapesControlCharactersAndTruncates() {
+        let sample = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+        let preview = WebRTCPeerConnectionEngine.escapedSDPPreview(sample, maxLength: 20)
+        XCTAssertEqual(preview, #"v=0\r\no=- 1 2 IN IP4 1"#)
+        XCTAssertFalse(preview.contains("\r"))
+        XCTAssertFalse(preview.contains("\n"))
+    }
+
     // MARK: - Location Header call_id Extraction & Path Traversal Defense
 
     func testExtractCallIdSupportsRtcAndUuidAndRejectsPathTraversal() throws {
