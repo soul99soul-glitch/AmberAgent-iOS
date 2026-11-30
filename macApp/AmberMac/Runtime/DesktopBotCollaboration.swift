@@ -51,22 +51,19 @@ struct DesktopBotDispatchResult: Equatable, Sendable {
     private let mainConversationIDProvider: @MainActor () -> UUID?
     private let ensureConversationForBot: (@MainActor (DesktopSpecialistBot) -> Void)?
     private let dispatcher: any DesktopBotMessageDispatcher
-    private let clockMs: () -> Int64
 
     init(
         specialistBotStore: DesktopSpecialistBotStore,
         agentSoul: DesktopAgentSoulStore,
         mainConversationIDProvider: @escaping @MainActor () -> UUID?,
         ensureConversationForBot: (@MainActor (DesktopSpecialistBot) -> Void)? = nil,
-        dispatcher: any DesktopBotMessageDispatcher,
-        clockMs: @escaping () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1_000).rounded()) }
+        dispatcher: any DesktopBotMessageDispatcher
     ) {
         self.specialistBotStore = specialistBotStore
         self.agentSoul = agentSoul
         self.mainConversationIDProvider = mainConversationIDProvider
         self.ensureConversationForBot = ensureConversationForBot
         self.dispatcher = dispatcher
-        self.clockMs = clockMs
     }
 
     static let mainSessionGuidance = """
@@ -75,11 +72,10 @@ struct DesktopBotDispatchResult: Equatable, Sendable {
     - 可随时调用 `bot_list` 查看现有专职 Bot 的运行状态与未读数，并调用 `bot_send_message` 异步派发任务或跨 Bot 协作（最大传递跳数 max_hops=\(DesktopBotCollaborationConstants.maxRelayHops)）。
     """
 
-    /// Extracts the relay hop depth of the current turn from the latest user message.
+    /// Reads the hop from the user message that actually triggered this run.
     /// Ordinary direct human messages have hop = 0.
-    nonisolated static func extractRelayHop(from messages: [DesktopMessage]) -> Int {
-        guard let lastUser = messages.last(where: { $0.role == .user }) else { return 0 }
-        return max(0, lastUser.botRelay?.hop ?? 0)
+    nonisolated static func extractRelayHop(from trigger: DesktopMessage?) -> Int {
+        max(0, trigger?.botRelay?.hop ?? 0)
     }
 
     func executeTool(
@@ -318,7 +314,8 @@ struct DesktopBotDispatchResult: Equatable, Sendable {
             ])
         }
 
-        if resolvedTargetConvID == senderConversationID {
+        if resolvedTargetConvID == senderConversationID
+            || (targetIsMain && specialistBotStore.find(conversationID: senderConversationID) == nil) {
             return Self.encodeJSON([
                 "ok": false,
                 "error": "self_send_forbidden",
@@ -391,21 +388,13 @@ struct DesktopBotDispatchResult: Equatable, Sendable {
             targetConversationID: targetConversationID,
             text: relayText,
             relay: relayMeta
-        ) { [weak self] replyText, assistantMessageID in
+        ) { [weak self] replyText, _ in
             guard let self else { return }
             let cleanReply = replyText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if let targetBot, !cleanReply.isEmpty {
-                self.specialistBotStore.recordIncomingReply(
-                    conversationID: targetBot.conversationID,
-                    preview: cleanReply,
-                    timestampMs: self.clockMs(),
-                    messageID: assistantMessageID?.uuidString.lowercased()
-                )
-            }
             if replyToSender,
                !cleanReply.isEmpty,
                hop < DesktopBotCollaborationConstants.maxRelayHops,
-               (senderBot == nil || self.specialistBotStore.find(id: senderBot!.id) != nil) {
+               (senderBot.map { self.specialistBotStore.find(id: $0.id) != nil } ?? true) {
                 let responderID = targetBot?.id ?? "main"
                 let responderName = targetBot?.name ?? self.mainPersonaDisplayName()
                 let backText = self.formatRelayText(senderName: responderName, message: cleanReply, replyToSender: false)
@@ -414,17 +403,7 @@ struct DesktopBotDispatchResult: Equatable, Sendable {
                     targetConversationID: senderConversationID,
                     text: backText,
                     relay: backRelay
-                ) { [weak self] backReply, backMessageID in
-                    guard let self, let senderBot,
-                          let trimmedBack = backReply?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !trimmedBack.isEmpty else { return }
-                    self.specialistBotStore.recordIncomingReply(
-                        conversationID: senderBot.conversationID,
-                        preview: trimmedBack,
-                        timestampMs: self.clockMs(),
-                        messageID: backMessageID?.uuidString.lowercased()
-                    )
-                }
+                ) { _, _ in }
             }
         }
     }

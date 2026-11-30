@@ -32,7 +32,7 @@ final class DesktopWorkspace {
     var draft = ""
     var pendingReplyDrafts: [UUID: DesktopReplyTo] = [:]
     var reactionLedger = DesktopReactionFoldingLedger()
-    var animatedReactionKeys: Set<String> = []
+    var animatedReactionSequences: [String: [String: Int64]] = [:]
     var pendingReplyTo: DesktopReplyTo? { selectedID.flatMap { pendingReplyDrafts[$0] } }
     /// Composer mode: plain chat, or send the draft to the model council, which reports back into this conversation.
     var composerMode = DesktopComposerMode.chat
@@ -156,7 +156,12 @@ final class DesktopWorkspace {
         return DesktopBoard.build(tasks: scheduler.tasks, live: live, paused: scheduler.isPaused, sessions: sessions, now: now)
     }
     /// Active main column surface: conversation transcript, task board, or an Obsidian-style plugin workspace view.
-    var activeSurface: DesktopWorkspaceSurface = .chat
+    var activeSurface: DesktopWorkspaceSurface = .chat {
+        didSet {
+            guard activeSurface != oldValue else { return }
+            specialistBots.setActiveViewedConversation(activeSurface == .chat ? activeSpecialistBot?.conversationID : nil)
+        }
+    }
     /// The main window shows the task board instead of a conversation (sidebar 「任务」, menu bar, notifications).
     var showsTaskBoard: Bool {
         get { activeSurface == .taskBoard && plugins.isCoreEnabled(.taskBoard) }
@@ -643,13 +648,15 @@ final class DesktopWorkspace {
 
     func createConversation() {
         guard !isLoading else { return }
-        activeSurface = .chat
+        let wasViewingBot = isViewingSpecialistBot
         saveDraft()
         let conversation = DesktopConversation()
         conversations.insert(conversation, at: 0)
         selectedID = conversation.id
         lastMainConversationID = conversation.id
+        activeSurface = .chat
         specialistBots.setActiveViewedConversation(nil)
+        if wasViewingBot { cloudDialoguePresented = preferredMainHost == .cloud }
         reloadFiles()
         draft = ""
         pendingAttachments = []
@@ -659,17 +666,16 @@ final class DesktopWorkspace {
 
     func select(_ id: UUID) {
         guard summaries.contains(where: { $0.id == id }) || conversations.contains(where: { $0.id == id }) else { return }
-        activeSurface = .chat
+        let wasViewingBot = isViewingSpecialistBot
         let isBot = specialistBots.find(conversationID: id) != nil
         if isBot {
-            if !isViewingSpecialistBot, let current = selectedID {
+            if !wasViewingBot, let current = selectedID {
                 lastMainConversationID = current
             }
             if cloudDialoguePresented { cloudDialoguePresented = false }
-            specialistBots.setActiveViewedConversation(id)
         } else {
+            if wasViewingBot { cloudDialoguePresented = preferredMainHost == .cloud }
             lastMainConversationID = id
-            specialistBots.setActiveViewedConversation(nil)
         }
         if selectedID != id {
             saveDraft()
@@ -684,6 +690,11 @@ final class DesktopWorkspace {
                 "conversationId": id.uuidString,
                 "title": title
             ])
+        }
+        if activeSurface == .chat {
+            specialistBots.setActiveViewedConversation(isBot ? id : nil)
+        } else {
+            activeSurface = .chat
         }
         insights.load(id)
         refreshIntelligentUIReceipts(for: id)
@@ -815,9 +826,8 @@ final class DesktopWorkspace {
         if applied {
             conversations[convIndex].messages[msgIndex].originRef = target
             conversations[convIndex].messages[msgIndex].reactions["user"] = reactionLedger.reactions(for: target)["user"]
-            if let nextEmoji {
-                animatedReactionKeys.insert("\(target.canonicalKey)|user|\(nextSeq)|\(nextEmoji)")
-            }
+            animatedReactionSequences[target.canonicalKey, default: [:]][DesktopMessageReactionConstants.actorUser] =
+                nextEmoji == nil ? nil : nextSeq
             persist(conversations[convIndex])
         }
     }
@@ -850,6 +860,7 @@ final class DesktopWorkspace {
                 mutatingBranchConversationIDs.remove(owner)
                 branchGenerationCancelled.remove(owner)
                 branchMutationTasks[owner] = nil
+                drainNextBotDispatch(for: owner)
                 completion?(committed)
             }
             await precedingWrites?.value

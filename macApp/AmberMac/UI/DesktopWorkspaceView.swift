@@ -25,6 +25,7 @@ struct DesktopWorkspaceView: View {
     @State private var commandPalettePresented = false
     @State private var agentSoulPresented = false
     @State private var botEditorMode: DesktopSpecialistBotEditorMode?
+    @State private var botDeletionError: String?
     @State private var deleteBotTarget: DesktopSpecialistBot?
     @State private var knowledgePresented = false
     @State private var backupPresented = false
@@ -178,8 +179,11 @@ struct DesktopWorkspaceView: View {
             set: { workspace.setCloudDialoguePresented($0) }
         )) {
             if let store = workspace.cloudSelf, let session = store.dialogueSession {
-                DesktopCloudDialogueView(store: store, session: session, agentDisplayName: workspace.agentSoul.displayName)
-                    .id(ObjectIdentifier(session))
+                DesktopCloudDialogueView(
+                    store: store, session: session, agentDisplayName: workspace.agentSoul.displayName,
+                    specialistBots: workspace.specialistBots.bots, onSelectBot: workspace.selectSpecialistBot
+                )
+                .id(ObjectIdentifier(session))
             }
         }
         .sheet(item: $botEditorMode) { mode in
@@ -265,7 +269,8 @@ struct DesktopWorkspaceView: View {
         .confirmationDialog("删除专职 Bot？", isPresented: Binding(get: { deleteBotTarget != nil }, set: { if !$0 { deleteBotTarget = nil } }), titleVisibility: .visible) {
             Button("删除 Bot", role: .destructive) {
                 if let bot = deleteBotTarget {
-                    try? workspace.deleteSpecialistBot(id: bot.id)
+                    do { try workspace.deleteSpecialistBot(id: bot.id) }
+                    catch { botDeletionError = error.localizedDescription }
                 }
                 deleteBotTarget = nil
             }
@@ -274,6 +279,14 @@ struct DesktopWorkspaceView: View {
             if let bot = deleteBotTarget {
                 Text("将移除专职 Bot「\(bot.name)」及其独立会话；若当前正在查看该 Bot，会自动回到主对话。")
             }
+        }
+        .alert("无法删除专职 Bot", isPresented: Binding(
+            get: { botDeletionError != nil },
+            set: { if !$0 { botDeletionError = nil } }
+        )) {
+            Button("好", role: .cancel) { botDeletionError = nil }
+        } message: {
+            Text(botDeletionError ?? "")
         }
     }
 
@@ -369,17 +382,7 @@ struct DesktopWorkspaceView: View {
                     .frame(height: 1)
                     .padding(.horizontal, 18)
                     .padding(.top, 4)
-                    .padding(.bottom, 12)
-            }
-
-            if !workspace.specialistBots.bots.isEmpty {
-                specialistBotsSection
-                Rectangle()
-                    .fill(DesktopTheme.hairline)
-                    .frame(height: 1)
-                    .padding(.horizontal, 18)
-                    .padding(.top, 4)
-                    .padding(.bottom, 12)
+                    .padding(.bottom, 14)
             }
 
             if let error = workspace.searchErrorMessage {
@@ -398,6 +401,14 @@ struct DesktopWorkspaceView: View {
             // Conversation Groups ScrollView
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
+                    if !workspace.specialistBots.bots.isEmpty {
+                        VStack(spacing: 4) {
+                            specialistBotsSection
+                            Rectangle()
+                                .fill(DesktopTheme.hairline)
+                                .frame(height: 1)
+                        }
+                    }
                     ForEach(sidebarGroups, id: \.title) { group in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(group.title)
@@ -443,7 +454,7 @@ struct DesktopWorkspaceView: View {
             .onKeyPress(.downArrow) { moveSelection(1) }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
-                if displayedConversations.isEmpty {
+                if displayedConversations.isEmpty && (workspace.specialistBots.bots.isEmpty || !workspace.searchText.isEmpty) {
                     if workspace.isSearching {
                         ProgressView("正在搜索…").controlSize(.small)
                     } else {
@@ -638,8 +649,7 @@ struct DesktopWorkspaceView: View {
                 specialistBotRow(bot)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
+        .padding(.bottom, 4)
     }
 
     private func specialistBotRow(_ bot: DesktopSpecialistBot) -> some View {
@@ -647,7 +657,7 @@ struct DesktopWorkspaceView: View {
         let isRunning = workspace.isConversationGenerating(bot.conversationID)
         return DesktopSelectableRow(selected: isCurrent, action: {
             workspace.selectSpecialistBot(bot.id)
-        }) {
+        }, verticalPadding: 3) {
             HStack(spacing: 8) {
                 ZStack {
                     Circle()
@@ -658,6 +668,8 @@ struct DesktopWorkspaceView: View {
                         .frame(width: 22, height: 22)
                     Text(bot.avatarEmoji)
                         .font(.system(size: 12.5))
+                        .lineLimit(1)
+                        .frame(width: 22)
                 }
                 Text(bot.name)
                     .font(.system(size: 13, weight: isCurrent ? .semibold : .medium))
@@ -700,6 +712,7 @@ struct DesktopWorkspaceView: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(isCurrent ? "\(bot.name)，当前专职 Bot" : bot.name)
+        .accessibilityValue(isRunning ? "正在运行" : bot.unreadCount > 0 ? "\(bot.unreadCount) 条未读" : "")
     }
 
     /// 「任务」: opens the task board in the main area; the badge counts items waiting for the user.

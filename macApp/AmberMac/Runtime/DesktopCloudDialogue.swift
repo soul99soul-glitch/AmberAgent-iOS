@@ -29,10 +29,7 @@ struct DesktopCloudDialogueEvent: Codable, Equatable, Sendable {
 
     /// Prefers server `createdAtMs` when positive; falls back to `receivedAtMs`, `updatedAtMs`, or `fallback`.
     func resolvedTimestampMs(fallback: Int64) -> Int64 {
-        if let createdAtMs, createdAtMs > 0 { return createdAtMs }
-        if let receivedAtMs, receivedAtMs > 0 { return receivedAtMs }
-        if let updatedAtMs, updatedAtMs > 0 { return updatedAtMs }
-        return fallback
+        effectiveTimestampMs ?? fallback
     }
 
     var effectiveTimestampMs: Int64? {
@@ -59,6 +56,8 @@ struct DesktopCloudDialogueProjection: Codable, Sendable {
     var reactions = DesktopReactionFoldingLedger()
     var cursor: Int64 = 0
     var features = DesktopDialogueFeatureSupport()
+    /// Older cached projections discarded server creation times. Re-read that scope once.
+    var timestampVersion: Int? = 1
 
     mutating func apply(
         _ page: DesktopCloudDialoguePage,
@@ -179,7 +178,12 @@ extension DesktopCloudClient {
         draft = ""
         reply = nil
         retry = nil
-        projection = (try? JSONDecoder().decode(DesktopCloudDialogueProjection.self, from: Data(contentsOf: file(id)))) ?? .init()
+        let cached = try? JSONDecoder().decode(DesktopCloudDialogueProjection.self, from: Data(contentsOf: file(id)))
+        if let cached, cached.timestampVersion == 1 {
+            projection = cached
+        } else {
+            projection = .init()
+        }
     }
 
     private func handle(_ failure: Error, duringRefresh: Bool = false) {

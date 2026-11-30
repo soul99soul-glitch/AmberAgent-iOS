@@ -140,6 +140,7 @@ final class DesktopSpecialistBotStore {
     private(set) var activeViewedConversationID: UUID?
 
     @ObservationIgnored private let storageFile: URL?
+    @ObservationIgnored private let loadFailure: DesktopSpecialistBotError?
     @ObservationIgnored private let clockMs: () -> Int64
     @ObservationIgnored private let idGenerator: () -> String
     @ObservationIgnored private var recordedReplyMessageIDs: [String: [String]] = [:]
@@ -152,7 +153,14 @@ final class DesktopSpecialistBotStore {
         self.storageFile = storageFile
         self.clockMs = clockMs
         self.idGenerator = idGenerator
-        self.bots = Self.loadFromDisk(storageFile)
+        let loaded = Result { try Self.loadFromDisk(storageFile) }
+        switch loaded {
+        case .success(let bots):
+            self.bots = bots
+            self.loadFailure = nil
+        case .failure:
+            self.loadFailure = .storageFailure("原有专职 Bot 数据无法读取，原文件已保留。")
+        }
     }
 
     func list() -> [DesktopSpecialistBot] { bots }
@@ -277,6 +285,10 @@ final class DesktopSpecialistBotStore {
         return existing
     }
 
+    func restore(_ bot: DesktopSpecialistBot) throws {
+        try commit(bots + [bot])
+    }
+
     func setActiveViewedConversation(_ conversationID: UUID?) {
         activeViewedConversationID = conversationID
         if let conversationID {
@@ -375,6 +387,7 @@ final class DesktopSpecialistBotStore {
     // MARK: - Persistence (Atomic write before publish)
 
     private func commit(_ next: [DesktopSpecialistBot]) throws {
+        if let loadFailure { throw loadFailure }
         if let file = storageFile {
             let directory = file.deletingLastPathComponent()
             let fm = FileManager.default
@@ -421,12 +434,10 @@ final class DesktopSpecialistBotStore {
         }
     }
 
-    private static func loadFromDisk(_ file: URL?) -> [DesktopSpecialistBot] {
-        guard let file, FileManager.default.fileExists(atPath: file.path),
-              let data = try? Data(contentsOf: file),
-              let envelope = try? JSONDecoder().decode(PersistedSpecialistBotEnvelope.self, from: data) else {
-            return []
-        }
+    private static func loadFromDisk(_ file: URL?) throws -> [DesktopSpecialistBot] {
+        guard let file, FileManager.default.fileExists(atPath: file.path) else { return [] }
+        let data = try Data(contentsOf: file)
+        let envelope = try JSONDecoder().decode(PersistedSpecialistBotEnvelope.self, from: data)
         var seenIDs = Set<String>()
         return envelope.bots.compactMap { bot in
             let trimmedID = bot.id.trimmingCharacters(in: .whitespacesAndNewlines)

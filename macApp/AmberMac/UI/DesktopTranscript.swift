@@ -101,7 +101,9 @@ struct DesktopTranscript: View {
                             isTaskStopping: taskStopping,
                             assistantDisplayName: resolvedAssistantName,
                             specialistEmoji: specialistBot?.avatarEmoji,
-                            animatedReactionKeys: workspace.animatedReactionKeys,
+                            animatedReactionSequences: workspace.animatedReactionSequences[
+                                message.resolvedOrigin(in: conversation.id).canonicalKey
+                            ] ?? [:],
                             onToggleSupplement: { if let taskToken { workspace.toggleSupplementTarget(taskToken) } },
                             onStopTask: { if let taskToken { workspace.stopTask(taskToken) } else { workspace.stop(message.id) } },
                             onReply: { workspace.startReply(to: message, in: conversation.id) },
@@ -428,7 +430,7 @@ private struct DesktopMessageRow: View, Equatable {
     let isTaskStopping: Bool
     let assistantDisplayName: String
     let specialistEmoji: String?
-    let animatedReactionKeys: Set<String>
+    let animatedReactionSequences: [String: Int64]
     let onToggleSupplement: () -> Void
     let onStopTask: () -> Void
     let onReply: () -> Void
@@ -454,7 +456,7 @@ private struct DesktopMessageRow: View, Equatable {
          mutationsDisabled: Bool, highlighted: Bool, followingCount: Int,
          activeTaskToken: UUID? = nil, personaPhrase: String? = nil, isSupplementTarget: Bool = false, isTaskStopping: Bool = false,
          assistantDisplayName: String? = nil, specialistEmoji: String? = nil,
-         animatedReactionKeys: Set<String> = [],
+         animatedReactionSequences: [String: Int64] = [:],
          onToggleSupplement: @escaping () -> Void = {}, onStopTask: @escaping () -> Void = {},
          onReply: @escaping () -> Void = {},
          onToggleReaction: @escaping (String) -> Void = { _ in },
@@ -473,7 +475,7 @@ private struct DesktopMessageRow: View, Equatable {
         self.isTaskStopping = isTaskStopping
         self.assistantDisplayName = assistantDisplayName ?? settings.assistantDisplayName
         self.specialistEmoji = specialistEmoji
-        self.animatedReactionKeys = animatedReactionKeys
+        self.animatedReactionSequences = animatedReactionSequences
         self.onToggleSupplement = onToggleSupplement
         self.onStopTask = onStopTask
         self.onReply = onReply
@@ -496,7 +498,7 @@ private struct DesktopMessageRow: View, Equatable {
                 && lhs.isTaskStopping == rhs.isTaskStopping
                 && lhs.assistantDisplayName == rhs.assistantDisplayName
                 && lhs.specialistEmoji == rhs.specialistEmoji
-                && lhs.animatedReactionKeys == rhs.animatedReactionKeys
+                && lhs.animatedReactionSequences == rhs.animatedReactionSequences
                 && lhs.settings === rhs.settings && lhs.speech === rhs.speech && lhs.shelf === rhs.shelf
                 && lhs.reasoningExpansion === rhs.reasoningExpansion
         }
@@ -690,20 +692,17 @@ private struct DesktopMessageRow: View, Equatable {
                     .modifier(DesktopSoftShimmer(active: true))
             }
             if !message.reactions.isEmpty {
-                let targetKey = (message.originRef ?? DesktopMessageOriginRef(
-                    conversationId: conversationID.uuidString.lowercased(),
-                    originLedgerId: "local:\(conversationID.uuidString.lowercased())",
-                    eventId: message.id.uuidString.lowercased()
-                )).canonicalKey
                 DesktopReactionPillRow(
                     reactions: message.reactions,
                     isUserBubble: message.role == .user,
                     overlappingBubble: message.role == .user && !orderedBlocks.isEmpty,
-                    targetKey: targetKey,
                     agentDisplayName: assistantDisplayName,
-                    animatedReactionKeys: animatedReactionKeys,
+                    agentAvatarEmoji: specialistEmoji,
+                    animatedReactionSequences: animatedReactionSequences,
                     onToggleUserReaction: onToggleReaction
                 )
+                .padding(.top, message.role == .user && !orderedBlocks.isEmpty ? -20 : -4)
+                .zIndex(2)
             }
             if message.unsupportedPartCount > 0 {
                 Label("另有 \(message.unsupportedPartCount) 项内容暂未显示，原始数据已保留。", systemImage: "tray.full")
@@ -1089,9 +1088,9 @@ struct DesktopReactionPillRow: View {
     let reactions: [String: DesktopMessageReactionState]
     let isUserBubble: Bool
     let overlappingBubble: Bool
-    let targetKey: String
     var agentDisplayName: String = DesktopAgentSoulStore.defaultDisplayName
-    var animatedReactionKeys: Set<String> = []
+    var agentAvatarEmoji: String? = nil
+    var animatedReactionSequences: [String: Int64] = [:]
     let onToggleUserReaction: (String) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -1104,8 +1103,7 @@ struct DesktopReactionPillRow: View {
         if !groups.isEmpty {
             HStack(spacing: 6) {
                 ForEach(groups) { group in
-                    let animKey = "\(targetKey)|\(group.latestActor)|\(group.latestSeq)|\(group.emoji)"
-                    let shouldAnimate = animatedReactionKeys.contains(animKey)
+                    let shouldAnimate = animatedReactionSequences[group.latestActor] == group.latestSeq
                     Button {
                         if group.hasUser { onToggleUserReaction(group.emoji) }
                     } label: {
@@ -1113,7 +1111,7 @@ struct DesktopReactionPillRow: View {
                             Text(group.emoji)
                                 .font(.system(size: 12.5))
                             if group.hasAgent {
-                                DesktopAgentReactionMiniAvatar(size: 16, displayName: agentDisplayName)
+                                DesktopAgentReactionMiniAvatar(size: 16, displayName: agentDisplayName, emoji: agentAvatarEmoji)
                             }
                             if group.count > 1 {
                                 Text("\(group.count)")
@@ -1156,8 +1154,6 @@ struct DesktopReactionPillRow: View {
             }
             .padding(.trailing, (isUserBubble && overlappingBubble) ? 10 : 0)
             .padding(.leading, (!isUserBubble && overlappingBubble) ? 8 : 0)
-            .padding(.top, overlappingBubble ? -20 : -4)
-            .zIndex(2)
             .animation(
                 reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.26, dampingFraction: 0.72),
                 value: reactions
@@ -1180,12 +1176,16 @@ struct DesktopReactionPillRow: View {
 struct DesktopAgentReactionMiniAvatar: View {
     let size: CGFloat
     var displayName: String = DesktopAgentSoulStore.defaultDisplayName
+    var emoji: String? = nil
 
     var body: some View {
         ZStack {
             Circle()
                 .fill(DesktopTheme.honeySoft)
-            if let nsImage = NSImage(named: "AmberMark") {
+            if let emoji {
+                Text(String(emoji.prefix(1)))
+                    .font(.system(size: size * 0.65))
+            } else if let nsImage = NSImage(named: "AmberMark") {
                 Image(nsImage: nsImage)
                     .resizable()
                     .scaledToFill()

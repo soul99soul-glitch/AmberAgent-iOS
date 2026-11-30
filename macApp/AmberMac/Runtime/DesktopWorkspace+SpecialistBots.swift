@@ -171,54 +171,40 @@ extension DesktopWorkspace {
 
     func selectSpecialistBot(_ botID: String) {
         guard let bot = specialistBots.find(id: botID) else { return }
-        if !isViewingSpecialistBot, let current = selectedID {
-            lastMainConversationID = current
-        }
-        // Specialist bots never inherit the cloud host overlay.
-        if cloudDialoguePresented {
-            cloudDialoguePresented = false
-        }
-        let convID = ensureSpecialistBotConversation(bot)
-        activeSurface = .chat
-        select(convID)
-        specialistBots.setActiveViewedConversation(convID)
+        select(ensureSpecialistBotConversation(bot))
     }
 
     func selectMainConversation() {
-        specialistBots.setActiveViewedConversation(nil)
-        activeSurface = .chat
-        if let mainID = resolvedMainConversationID {
-            select(mainID)
+        showMainConversation(resolvedMainConversationID)
+    }
+
+    private func showMainConversation(_ id: UUID?) {
+        if let id {
+            select(id)
         } else {
             createConversation()
         }
+        cloudDialoguePresented = preferredMainHost == .cloud
     }
 
     func deleteSpecialistBot(id: String) throws {
         guard let existing = specialistBots.find(id: id) else { return }
         let convID = existing.conversationID
-        let wasViewing = selectedID == convID
-
-        // Cancel any active generation and queued bot dispatches on this bot's conversation.
-        botDispatchQueues[convID] = nil
-        if generatingConversationIDs.contains(convID) {
-            stop(convID)
-            clearGeneration(for: convID)
+        guard !isLoading, !mutatingBranchConversationIDs.contains(convID), !hasBackgroundWriter(convID) else {
+            throw DesktopRuntimeError.message("这条对话仍在运行或保存，请稍后再删除专职 Bot。")
         }
-        botCompletionCallbacks = botCompletionCallbacks.filter { activeTasks[$0.key]?.conversationID != convID }
-
+        let wasViewing = selectedID == convID
+        let mainID = wasViewing ? resolvedMainConversationID : nil
         _ = try specialistBots.delete(id: id)
 
         if wasViewing {
-            selectMainConversation()
+            showMainConversation(mainID)
         }
 
-        // Remove the orphaned bot conversation from memory & storage.
         if summaries.contains(where: { $0.id == convID }) {
-            delete(convID)
-        } else {
-            conversations.removeAll { $0.id == convID }
-            refreshSidebar()
+            delete(convID, onStorageFailure: {
+                try self.specialistBots.restore(existing)
+            })
         }
     }
 
@@ -232,10 +218,8 @@ extension DesktopWorkspace {
     ) async -> DesktopBotDispatchResult {
         if let bot = specialistBots.find(conversationID: targetConversationID) {
             ensureSpecialistBotConversation(bot)
-        } else if !conversations.contains(where: { $0.id == targetConversationID }),
-                  summaries.contains(where: { $0.id == targetConversationID }) {
-            await loadConversation(targetConversationID)?.value
         }
+        await loadConversation(targetConversationID)?.value
 
         guard conversations.contains(where: { $0.id == targetConversationID }) else {
             return DesktopBotDispatchResult(dispatched: false, status: "error", error: "目标会话不可用。")
@@ -340,7 +324,15 @@ extension DesktopWorkspace {
             }
         }
 
-        drainNextBotDispatch(for: conversationID)
+        drainReadyBotDispatches(preferredOwner: conversationID)
+    }
+
+    /// A finished run frees a global slot as well as its own conversation.
+    func drainReadyBotDispatches(preferredOwner: UUID) {
+        drainNextBotDispatch(for: preferredOwner)
+        for owner in Array(botDispatchQueues.keys) where owner != preferredOwner {
+            drainNextBotDispatch(for: owner)
+        }
     }
 
     func drainNextBotDispatch(for conversationID: UUID) {
@@ -409,7 +401,7 @@ extension DesktopWorkspace {
         }
 
         let targetMessage = conversations[convIndex].messages[msgIndex]
-        guard targetMessage.role == .user else {
+        guard targetMessage.role == .user, targetMessage.botRelay == nil else {
             return DesktopLocalMessageReactionResult(applied: false, error: "user_message_only")
         }
 
@@ -441,9 +433,7 @@ extension DesktopWorkspace {
 
         conversations[convIndex].messages[msgIndex].originRef = targetRef
         conversations[convIndex].messages[msgIndex].reactions[actor] = reactionLedger.reactions(for: targetRef)[actor]
-        if let emoji {
-            animatedReactionKeys.insert("\(targetRef.canonicalKey)|\(actor)|\(nextSeq)|\(emoji)")
-        }
+        animatedReactionSequences[targetRef.canonicalKey, default: [:]][actor] = emoji == nil ? nil : nextSeq
         persist(conversations[convIndex])
         return DesktopLocalMessageReactionResult(
             applied: true,

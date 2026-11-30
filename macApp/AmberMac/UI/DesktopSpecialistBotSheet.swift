@@ -45,7 +45,7 @@ struct DesktopSpecialistBotEditorSheet: View {
                     Text(editingBot == nil ? "新建专职 Bot" : "编辑专职 Bot")
                         .font(DesktopTheme.serif(size: 20, weight: .semibold))
                         .foregroundStyle(DesktopTheme.ink)
-                    Text("独立会话与职责提示词，不混用主化身人设，共享全局核心记忆与本机工具。")
+                    Text("每个 Bot 有自己的对话和职责，可以使用你的核心记忆和本机工具。")
                         .font(.system(size: 12.5))
                         .foregroundStyle(DesktopTheme.inkTertiary)
                 }
@@ -119,7 +119,7 @@ struct DesktopSpecialistBotEditorSheet: View {
 
             // Role Prompt Editor
             VStack(alignment: .leading, spacing: 6) {
-                Text("职责说明与口吻（rolePrompt）")
+                Text("职责与说话口吻")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(DesktopTheme.inkSecondary)
                 TextEditor(text: $rolePrompt)

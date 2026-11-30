@@ -1,5 +1,9 @@
 import Foundation
 
+enum DesktopConversationDeletionError: Error {
+    case interactionCleanupFailed
+}
+
 @MainActor protocol DesktopConversationStorage {
     func loadAll() async throws -> [DesktopConversation]
     func listSummaries() async throws -> [DesktopConversationSummary]

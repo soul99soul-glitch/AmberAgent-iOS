@@ -87,7 +87,8 @@ import Foundation
 
     func delete(_ id: UUID) async throws {
         try await repository.delete(id: id.uuidString)
-        try interactionSidecar.removeConversation(id)
+        do { try interactionSidecar.removeConversation(id) }
+        catch { throw DesktopConversationDeletionError.interactionCleanupFailed }
     }
 }
 

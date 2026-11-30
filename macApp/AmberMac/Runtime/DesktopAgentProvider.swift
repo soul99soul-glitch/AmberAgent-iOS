@@ -124,7 +124,14 @@ import CryptoKit
             scheduling: scheduling,
             pluginDeclarations: plugins?.activeToolDeclarations ?? [],
             disabledCorePlugins: plugins?.disabledCorePlugins ?? []
-        )
+        ).filter { declaration in
+            if DesktopBotCollaborationConstants.allToolNames.contains(declaration.name) {
+                return context.executeBotTool != nil
+                    && (!context.isSpecialistBot || declaration.name != DesktopBotCollaborationConstants.botCreateToolName)
+            }
+            if declaration.name == DesktopMessageReactionTool.toolName { return context.applyLocalReaction != nil }
+            return !context.isSpecialistBot || declaration.name != "agent_soul_update"
+        }
         let tools = try bridge.declarations(json: Self.schemaJSON(declarations))
         let exposure = IosToolExposureBridge(tools: tools)
         if context.toolsEnabled {

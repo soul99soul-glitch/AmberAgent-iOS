@@ -277,6 +277,7 @@ extension DesktopWorkspace {
                 defer {
                     mutatingBranchConversationIDs.remove(owner)
                     branchMutationTasks[owner] = nil
+                    drainNextBotDispatch(for: owner)
                 }
                 await previous?.value
                 do {
@@ -520,7 +521,10 @@ extension DesktopWorkspace {
         agentTasks.unattendedConversations[conversationID] = task.name
         gatewayReporter?.runStarted(runID: record.id, conversationID: conversationID, taskName: task.name)
         defer {
-            scheduledRunConversationIDs.remove(conversationID); scheduledGenerations[conversationID] = nil
+            if scheduledRunConversationIDs.remove(conversationID) != nil {
+                scheduledGenerations[conversationID] = nil
+                drainNextBotDispatch(for: conversationID)
+            }
             scheduledRunTaskConversations[task.id] = nil
             agentTasks.unattendedConversations[conversationID] = nil
             gatewayReporter?.runFinished(conversationID: conversationID, succeeded: record.status == .completed,
@@ -560,6 +564,7 @@ extension DesktopWorkspace {
             run = try provider.start(configuration: request.0, apiKey: request.1, messages: messages, responseID: reply.id,
                 context: DesktopRunContext(conversationID: conversationID, toolsEnabled: task.toolsEnabled,
                     subagentsEnabled: task.subagentsEnabled, approvalPolicy: task.approval.policy,
+                    isSpecialistBot: specialistBots.find(conversationID: conversationID) != nil,
                     persistTurns: { [weak self] turns in
                         await self?.persistScheduledTurns(turns, owner: conversationID, prefixIDs: prefixIDs) ?? false
                     }, historySnapshot: { [weak self] in
@@ -632,9 +637,10 @@ extension DesktopWorkspace {
             if quiet { record.summary = record.summary ?? "网页无变化" }
         }
         // Failed runs notify anyway; a completed one gets a line and a noteworthy flag (B6 reads it).
-        if record.status == .completed, let boardWriter,
-           let reply = conversations.first(where: { $0.id == conversationID })?.messages.last(where: { $0.role == .assistant })?.text,
-           let result = await boardWriter.summarize(reply) {
+        let completedReply = conversations.first(where: { $0.id == conversationID })?.messages.last(where: { $0.role == .assistant })?.text
+        drainNextBotDispatch(for: conversationID)
+        if record.status == .completed, let boardWriter, let completedReply,
+           let result = await boardWriter.summarize(completedReply) {
             record.summary = result.summary
             // The watcher's own verdict wins: a quiet page must not be turned into noise by the summary model.
             record.noteworthy = record.noteworthy ?? result.noteworthy

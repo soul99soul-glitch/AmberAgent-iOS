@@ -4,6 +4,8 @@ struct DesktopCloudDialogueView: View {
     let store: DesktopCloudSelfStore
     @Bindable var session: DesktopCloudDialogueSession
     var agentDisplayName: String = DesktopAgentSoulStore.defaultDisplayName
+    let specialistBots: [DesktopSpecialistBot]
+    let onSelectBot: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedID = DesktopCloudDialogueProjection.primaryConversationID
@@ -43,6 +45,14 @@ struct DesktopCloudDialogueView: View {
                 } label: { Label("历史会话", systemImage: "clock.arrow.circlepath") }
                 .disabled(session.discovering)
                 Spacer()
+                if !specialistBots.isEmpty {
+                    Menu("专职 Bot") {
+                        ForEach(specialistBots) { bot in
+                            Button("\(bot.avatarEmoji) \(bot.name)") { onSelectBot(bot.id) }
+                        }
+                    }
+                    .fixedSize()
+                }
                 Button("完成") { dismiss() }
             }
             Divider()
@@ -110,12 +120,14 @@ struct DesktopCloudDialogueView: View {
                                                 reactions: folded,
                                                 isUserBubble: event.isUser,
                                                 overlappingBubble: true,
-                                                targetKey: origin.canonicalKey,
                                                 agentDisplayName: agentDisplayName,
                                                 onToggleUserReaction: { emoji in
                                                     Task { await session.react(emoji, to: event) }
                                                 }
                                             )
+                                            .frame(maxWidth: .infinity, alignment: event.isUser ? .trailing : .leading)
+                                            .padding(.top, -14)
+                                            .zIndex(2)
                                         }
                                     }
                                 }

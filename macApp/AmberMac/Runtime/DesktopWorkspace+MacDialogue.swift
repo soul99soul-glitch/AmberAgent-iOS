@@ -144,6 +144,7 @@ extension DesktopWorkspace {
             agentTasks.unattendedConversations[conversationID] = nil
             gatewayReporter?.runFinished(conversationID: conversationID, succeeded: succeeded,
                                          cancelled: coordinator.workItem(workItemId)?.lifecycle == .cancelled)
+            drainNextBotDispatch(for: conversationID)
         }
 
         guard coordinator.markRunStarted(

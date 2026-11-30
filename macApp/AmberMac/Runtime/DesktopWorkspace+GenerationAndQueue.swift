@@ -485,7 +485,7 @@ extension DesktopWorkspace {
         if !generationOrder.contains(conversationID) { generationOrder.append(conversationID) }
         do {
             let isSpecialistBotSession = specialistBots.find(conversationID: conversationID) != nil
-            let relayHop = DesktopBotCollaborationCoordinator.extractRelayHop(from: providerHistory)
+            let relayHop = DesktopBotCollaborationCoordinator.extractRelayHop(from: resolvedUserMessage)
             let run = try provider.start(
                 configuration: configuration,
                 apiKey: apiKey,
@@ -655,10 +655,9 @@ extension DesktopWorkspace {
             persist(conversations[index])
             let writer = persistence
             let completedToken = active.token
-            let finalAssistantID = active.assistantID ?? active.ownedMessageIDs.last
-            let finalReplyText = finalAssistantID.flatMap { id in
-                conversations[index].messages.first(where: { $0.id == id })?.text
-            } ?? conversations[index].messages.last(where: { $0.role == .assistant && ownedSet.contains($0.id) })?.text
+            let finalAssistant = conversations[index].messages.last {
+                $0.role == .assistant && ($0.id == active.assistantID || ownedSet.contains($0.id))
+            }
             let notify = !active.usesTools && (terminal == .complete || terminal == .failed)
             let canonicalIDs = Set(conversations[index].messages.map(\.id))
             for queueIndex in instructionQueue.indices where instructionQueue[queueIndex].conversationID == conversationID
@@ -670,8 +669,8 @@ extension DesktopWorkspace {
                 conversationID: conversationID,
                 token: completedToken,
                 terminal: terminal,
-                assistantMessageID: finalAssistantID,
-                replyText: finalReplyText
+                assistantMessageID: finalAssistant?.id,
+                replyText: finalAssistant?.text
             )
             if notify {
                 Task {
@@ -840,6 +839,7 @@ extension DesktopWorkspace {
     }
 
     func stopAll() {
+        botDispatchQueues.removeAll()
         for owner in Array(queuedRequestTasks.keys) {
             queuedRequestTasks[owner]?.task.cancel()
             queuedRequestTasks[owner] = nil
@@ -864,6 +864,7 @@ extension DesktopWorkspace {
         guard let owner = conversationID ?? generationConversationID else { return }
         let tokens = activeTasks(in: owner).map(\.token)
         for token in tokens {
+            botCompletionCallbacks[token] = nil
             activeTasks[token]?.personaStatus?.clear()
             activeTasks[token]?.task?.cancel()
             activeTasks[token] = nil

@@ -220,6 +220,7 @@ extension TextFieldStyle where Self == DesktopFieldStyle {
 struct DesktopSelectableRow<Content: View>: View {
     let selected: Bool
     let action: () -> Void
+    var verticalPadding: CGFloat = 8
     @ViewBuilder let content: Content
     @State private var hovering = false
     @FocusState private var focused: Bool
@@ -227,7 +228,7 @@ struct DesktopSelectableRow<Content: View>: View {
         Button(action: action) {
             content
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.vertical, verticalPadding)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background {
                     if selected { DesktopTheme.glow(RoundedRectangle(cornerRadius: 8)) }

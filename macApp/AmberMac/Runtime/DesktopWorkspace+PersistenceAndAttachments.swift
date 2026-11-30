@@ -46,7 +46,7 @@ extension DesktopWorkspace {
         }
     }
 
-    func delete(_ id: UUID) {
+    func delete(_ id: UUID, onStorageFailure: (@MainActor () throws -> Void)? = nil) {
         guard !mutatingBranchConversationIDs.contains(id) else {
             recordError("正在保存消息更改，请稍候再删除会话。", owner: id); return
         }
@@ -58,6 +58,7 @@ extension DesktopWorkspace {
         scheduledGenerations[id]?.cancel()
         queuedRequestTasks[id]?.task.cancel()
         queuedRequestTasks[id] = nil
+        botDispatchQueues[id] = nil
         if generatingConversationIDs.contains(id) {
             stop(id)
             clearGeneration(for: id)
@@ -86,9 +87,12 @@ extension DesktopWorkspace {
             errorMessage = nil
             if let next = summaries.first?.id { select(next) }
         }
+        drainReadyBotDispatches(preferredOwner: id)
         enqueue {
             do {
-                try await self.storage.delete(id)
+                var cleanupFailed = false
+                do { try await self.storage.delete(id) }
+                catch DesktopConversationDeletionError.interactionCleanupFailed { cleanupFailed = true }
                 self.unsavedConversationIDs.remove(id)
                 self.unsavedMetadataIDs.remove(id)
                 self.conversationErrors[id] = nil
@@ -97,13 +101,18 @@ extension DesktopWorkspace {
                 self.insights.remove(id)
                 self.boost.forget(id)
                 self.intelligentUIHost.removeConversation(id)
-                var cleanupFailed = !self.artifactShelf.removeConversation(id)
+                if !self.artifactShelf.removeConversation(id) { cleanupFailed = true }
                 do { try await self.files.removeConversation(id) }
                 catch { cleanupFailed = true }
                 if cleanupFailed {
-                    self.recordError("会话已删除，但产物架或工作区文件清理失败，请检查文件夹权限。", owner: nil)
+                    self.recordError("会话已删除，部分相关资料清理失败，请检查文件夹权限。", owner: nil)
                 }
             } catch {
+                do {
+                    try onStorageFailure?()
+                } catch {
+                    self.recordError("无法恢复专职 Bot 设置。请检查磁盘或文件权限。", owner: self.selectedID)
+                }
                 if let recoverable { self.conversations.append(recoverable) }
                 self.summaries = DesktopConversationSummary.ordered(self.summaries + [summary])
                 self.refreshSidebar()

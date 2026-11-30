@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import AmberMac
@@ -15,7 +16,9 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
     private func makeWorkspace(
         dir: URL,
         initialConversations: [DesktopConversation]? = nil,
-        provider: (any DesktopTextProvider)? = nil
+        provider: (any DesktopTextProvider)? = nil,
+        loadFromStorage: Bool = false,
+        storageOverride: (any DesktopConversationStorage)? = nil
     ) throws -> DesktopWorkspace {
         let suite = "amber.bot.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -31,12 +34,12 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
             storageFile: dir.appendingPathComponent("specialist_bots/specialist_bots.json")
         )
         let initial = initialConversations ?? [DesktopConversation(title: "主对话")]
-        let storage = DesktopMemoryConversationStorage(initial)
+        let storage = storageOverride ?? DesktopMemoryConversationStorage(initial)
         return DesktopWorkspace(
             settings: settings,
             storage: storage,
             provider: provider ?? BotTestFakeProvider(),
-            initialConversations: initial,
+            initialConversations: loadFromStorage ? nil : initial,
             knowledge: knowledge,
             agentSoul: soul,
             specialistBots: botStore
@@ -97,6 +100,17 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
         let store = DesktopSpecialistBotStore(storageFile: blockingDir)
         XCTAssertThrowsError(try store.create(name: "测试Bot", rolePrompt: "职责"))
         XCTAssertTrue(store.bots.isEmpty, "Failed atomic persistence must never publish in-memory state")
+    }
+
+    func testUnreadableBotIndexIsPreservedWhenCreatingABot() throws {
+        let file = try makeTempDirectory().appendingPathComponent("specialist_bots.json")
+        let original = Data("truncated bot index".utf8)
+        try original.write(to: file)
+        let store = DesktopSpecialistBotStore(storageFile: file)
+
+        XCTAssertThrowsError(try store.create(name: "新助手", rolePrompt: "记录事项"))
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        XCTAssertTrue(store.bots.isEmpty)
     }
 
     func testSpecialistBotStoreUnreadIdempotencyAndOutOfOrderGuard() throws {
@@ -200,9 +214,10 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
                       "Global Core Memory must be shared with specialist bot")
 
         // Switching back to main preserves preferredMainHost
-        workspace.selectMainConversation()
+        workspace.select(mainConv.id)
         XCTAssertEqual(workspace.selectedID, mainConv.id)
         XCTAssertEqual(workspace.activeHostRoute, .cloud, "Returning to main session must preserve original host selection")
+        XCTAssertTrue(workspace.cloudDialoguePresented)
 
         // Deleting currently viewed bot safely falls back to main conversation
         workspace.selectSpecialistBot(bot.id)
@@ -211,6 +226,46 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
         XCTAssertEqual(workspace.selectedID, mainConv.id)
         XCTAssertNil(workspace.activeSpecialistBot)
         XCTAssertEqual(workspace.activeHostRoute, .cloud)
+        XCTAssertTrue(workspace.cloudDialoguePresented)
+    }
+
+    func testDeletingSelectedBotAfterLastMainConversationCreatesNewMain() throws {
+        let main = DesktopConversation(title: "主对话")
+        let workspace = try makeWorkspace(dir: makeTempDirectory(), initialConversations: [main])
+        let other = try workspace.createSpecialistBot(name: "另一位助手", rolePrompt: "记录事项", selectImmediately: false)
+        let selected = try workspace.createSpecialistBot(name: "当前助手", rolePrompt: "整理事项")
+        workspace.delete(main.id)
+
+        try workspace.deleteSpecialistBot(id: selected.id)
+
+        let fallback = try XCTUnwrap(workspace.selectedConversation)
+        XCTAssertNotEqual(fallback.id, main.id)
+        XCTAssertNotEqual(fallback.id, other.conversationID)
+        XCTAssertNotEqual(fallback.id, selected.conversationID)
+        XCTAssertNil(workspace.activeSpecialistBot)
+    }
+
+    func testConversationDeleteFailureKeepsBotIdentity() async throws {
+        let workspace = try makeWorkspace(dir: makeTempDirectory(), storageOverride: BotTestFailingDeleteStorage())
+        let bot = try workspace.createSpecialistBot(name: "长期助手", rolePrompt: "负责整理")
+        try workspace.deleteSpecialistBot(id: bot.id)
+        _ = await workspace.flush()
+
+        XCTAssertEqual(workspace.specialistBots.find(id: bot.id), bot)
+        XCTAssertFalse(workspace.sidebarResults.contains { $0.conversationID == bot.conversationID })
+        XCTAssertTrue(workspace.conversations.contains { $0.id == bot.conversationID })
+    }
+
+    func testCleanupFailureAfterConversationDeletionDoesNotRestoreDeletedBot() async throws {
+        let storage = BotTestFailingDeleteStorage(error: DesktopConversationDeletionError.interactionCleanupFailed)
+        let workspace = try makeWorkspace(dir: makeTempDirectory(), storageOverride: storage)
+        let bot = try workspace.createSpecialistBot(name: "临时助手", rolePrompt: "负责整理")
+        try workspace.deleteSpecialistBot(id: bot.id)
+        _ = await workspace.flush()
+
+        XCTAssertNil(workspace.specialistBots.find(id: bot.id))
+        XCTAssertFalse(workspace.summaries.contains { $0.id == bot.conversationID })
+        XCTAssertNotNil(workspace.errorMessage)
     }
 
     // MARK: - 3. Bot Collaboration Tools: Permissions, Self-Send Guard, max_hops = 2, Queueing, Subagent Exclusion
@@ -283,6 +338,13 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
         let selfSendJSON = try parseJSON(selfSendRaw)
         XCTAssertEqual(selfSendJSON["ok"] as? Bool, false)
         XCTAssertEqual(selfSendJSON["error"] as? String, "self_send_forbidden")
+
+        workspace.createConversation()
+        let mainSelfSend = try parseJSON(await workspace.botCollaboration.executeTool(
+            name: "bot_send_message", arguments: ["target": "main", "message": "发给主化身"],
+            senderConversationID: mainConv.id
+        ))
+        XCTAssertEqual(mainSelfSend["error"] as? String, "self_send_forbidden")
 
         // max_hops = 2 loop prevention: hop = 2 cannot forward further (nextHop = 3 > 2)
         let maxHopRaw = await coordinator.executeTool(
@@ -360,6 +422,99 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
         XCTAssertEqual(provider.startedGenerations.count, 2, "Queued bot message must drain once target finishes")
         XCTAssertTrue(workspace.botDispatchQueues[bot.conversationID]?.isEmpty ?? true)
         XCTAssertEqual(workspace.specialistBots.find(id: bot.id)?.unreadCount, 1)
+    }
+
+    func testUnopenedBotRelayAndAutomaticReplyResumeWhenOtherConversationFreesSlot() async throws {
+        let dir = try makeTempDirectory()
+        let store = DesktopSpecialistBotStore(storageFile: dir.appendingPathComponent("specialist_bots/specialist_bots.json"))
+        let bot = try store.create(name: "持久助手", rolePrompt: "负责检索")
+        let main = DesktopConversation(title: "主对话")
+        let provider = BotTestControlledProvider()
+        let workspace = try makeWorkspace(dir: dir, initialConversations: [main, DesktopConversation(id: bot.conversationID)],
+            provider: provider, loadFromStorage: true)
+        await workspace.waitUntilLoaded()
+        XCTAssertFalse(workspace.conversations.contains { $0.id == bot.conversationID })
+        workspace.maxConcurrentTasks = 1
+        workspace.maxTotalConcurrentTasks = 1
+        let request = try workspace.requestConfiguration()
+        workspace.startGeneration(conversationID: main.id, configuration: request.0, apiKey: request.1)
+
+        let result = try parseJSON(await workspace.botCollaboration.executeTool(
+            name: "bot_send_message", arguments: ["target": bot.id, "message": "查资料", "reply_to_sender": true],
+            senderConversationID: main.id
+        ))
+        XCTAssertEqual(result["status"] as? String, "queued")
+        XCTAssertEqual(result["reply_to_sender"] as? Bool, true)
+        workspace.apply([.complete], for: main.id)
+        XCTAssertEqual(provider.contexts.last?.conversationID, bot.conversationID)
+        XCTAssertEqual(provider.contexts.last?.relayHop, 1)
+        let reaction = workspace.applyLocalAgentReaction(conversationID: bot.conversationID, emoji: "❤️")
+        XCTAssertEqual(reaction.error, "user_message_only")
+
+        workspace.apply([.snapshot(text: "资料已找到", reasoning: ""), .complete], for: bot.conversationID)
+        let deadline = Date().addingTimeInterval(2)
+        while provider.contexts.count < 3, Date() < deadline { await Task.yield() }
+        XCTAssertEqual(provider.contexts.count, 3)
+        XCTAssertEqual(provider.contexts.last?.conversationID, main.id)
+        XCTAssertEqual(provider.contexts.last?.relayHop, 2)
+        XCTAssertEqual(workspace.specialistBots.find(id: bot.id)?.unreadCount, 1)
+    }
+
+    func testHiddenBotChatGetsUnreadAndClearsItOnReturn() throws {
+        let provider = BotTestControlledProvider()
+        let workspace = try makeWorkspace(dir: makeTempDirectory(), provider: provider)
+        let bot = try workspace.createSpecialistBot(name: "侧栏助手", rolePrompt: "负责事项")
+        let request = try workspace.requestConfiguration()
+        workspace.startGeneration(conversationID: bot.conversationID, configuration: request.0, apiKey: request.1)
+        workspace.activeSurface = .taskBoard
+        workspace.apply([.snapshot(text: "已处理", reasoning: ""), .complete], for: bot.conversationID)
+
+        XCTAssertEqual(workspace.specialistBots.find(id: bot.id)?.unreadCount, 1)
+        workspace.selectSpecialistBot(bot.id)
+        XCTAssertEqual(workspace.specialistBots.find(id: bot.id)?.unreadCount, 0)
+    }
+
+    func testToolOnlyCompletionDoesNotBecomeABotReply() async throws {
+        let provider = BotTestControlledProvider()
+        let workspace = try makeWorkspace(dir: makeTempDirectory(), provider: provider)
+        let bot = try workspace.createSpecialistBot(name: "后台助手", rolePrompt: "负责事项", selectImmediately: false)
+        var completed = false
+        let result = await workspace.dispatchBotRelayMessage(targetConversationID: bot.conversationID, text: "查资料",
+            relay: DesktopBotRelayMetadata(hop: 1, fromID: "main", fromName: "Amber"), onCompleted: { text, id in
+                XCTAssertNil(text)
+                XCTAssertNil(id)
+                completed = true
+            })
+        XCTAssertTrue(result.dispatched)
+        workspace.apply([.transcript([DesktopMessage(role: .tool, text: "内部工具输出")]), .complete], for: bot.conversationID)
+        let deadline = Date().addingTimeInterval(2)
+        while !completed, Date() < deadline { await Task.yield() }
+        XCTAssertTrue(completed)
+        XCTAssertEqual(workspace.specialistBots.find(id: bot.id)?.unreadCount, 0)
+    }
+
+    func testScheduledAppendUsesBotIdentityAndReleasesQueuedRelay() async throws {
+        let provider = BotTestControlledProvider()
+        let workspace = try makeWorkspace(dir: makeTempDirectory(), provider: provider)
+        let bot = try workspace.createSpecialistBot(name: "定时助手", rolePrompt: "负责检查")
+        var task = DesktopScheduledTask(name: "检查", prompt: "看待办", schedule: .daily(hour: 9, minute: 0))
+        task.output = .appendTo(bot.conversationID)
+        let scheduledTask = task
+        let scheduled = Task { await workspace.runScheduled(scheduledTask) }
+        let deadline = Date().addingTimeInterval(2)
+        while provider.contexts.isEmpty, Date() < deadline { await Task.yield() }
+        let run = try XCTUnwrap(provider.startedGenerations.first)
+        XCTAssertEqual(provider.contexts.first?.isSpecialistBot, true)
+
+        let result = await workspace.dispatchBotRelayMessage(targetConversationID: bot.conversationID, text: "协作",
+            relay: DesktopBotRelayMetadata(hop: 2, fromID: "main", fromName: "Amber"), onCompleted: { _, _ in })
+        XCTAssertEqual(result.status, "queued")
+        run.yield(.snapshot(text: "定时完成", reasoning: ""))
+        run.yield(.complete)
+        let record = await scheduled.value
+        XCTAssertEqual(record.status, .completed)
+        XCTAssertEqual(provider.contexts.count, 2)
+        XCTAssertEqual(provider.contexts.last?.relayHop, 2)
     }
 
     // MARK: - 4. Local react_to_message Tool & Reaction Preservation During Merge
@@ -506,6 +661,30 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
         XCTAssertEqual(decoded.messages[0].effectiveTimestampMs, historicalCreatedAt)
     }
 
+    func testCloudDialogueReplaysLegacyCacheWithMissingTimestampVersion() throws {
+        let connection = DesktopCloudConnection(gatewayId: UUID().uuidString, name: "Fixture", addrs: [],
+            port: 0, fingerprint: "", deviceId: "")
+        let client = DesktopCloudClient(addrs: [], port: 0, fingerprint: "", token: nil)
+        let session = DesktopCloudDialogueSession(client: client, connection: connection)
+        defer { session.invalidate() }
+        let id = DesktopCloudDialogueProjection.primaryConversationID
+        let digest = SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+        let file = session.cacheDirectory.appendingPathComponent(digest + ".json")
+        try FileManager.default.createDirectory(at: session.cacheDirectory, withIntermediateDirectories: true)
+        var cached = DesktopCloudDialogueProjection()
+        cached.cursor = 42
+        cached.timestampVersion = nil
+        try JSONEncoder().encode(cached).write(to: file)
+        session.select(id)
+        XCTAssertEqual(session.projection.cursor, 0)
+
+        cached.timestampVersion = 1
+        try JSONEncoder().encode(cached).write(to: file)
+        session.select("another")
+        session.select(id)
+        XCTAssertEqual(session.projection.cursor, 42)
+    }
+
     // MARK: - Helpers
 
     private func parseJSON(_ raw: String) throws -> [String: Any] {
@@ -532,6 +711,7 @@ private final class BotTestFakeProvider: DesktopTextProvider {
 @MainActor
 private final class BotTestControlledProvider: DesktopTextProvider {
     var startedGenerations: [DesktopGeneration] = []
+    var contexts: [DesktopRunContext] = []
 
     func userMessage(id: UUID, text: String, attachments: [DesktopMessageAttachment]) throws -> DesktopMessage {
         DesktopMessage(id: id, role: .user, text: text)
@@ -541,6 +721,23 @@ private final class BotTestControlledProvider: DesktopTextProvider {
         startedGenerations.append(gen)
         return gen
     }
+
+    func start(configuration: DesktopProviderConfiguration, apiKey: String, messages: [DesktopMessage],
+               responseID: UUID, context: DesktopRunContext) throws -> DesktopGeneration {
+        contexts.append(context)
+        return try start(configuration: configuration, apiKey: apiKey, messages: messages, responseID: responseID)
+    }
+}
+
+@MainActor
+private final class BotTestFailingDeleteStorage: DesktopConversationStorage {
+    let error: any Error
+
+    init(error: any Error = DesktopRuntimeError.message("delete failure")) { self.error = error }
+
+    func loadAll() async throws -> [DesktopConversation] { [] }
+    func save(_ conversation: DesktopConversation) async throws -> DesktopConversation { conversation }
+    func delete(_ id: UUID) async throws { throw error }
 }
 
 @MainActor
