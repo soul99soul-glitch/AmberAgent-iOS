@@ -817,6 +817,18 @@ extension IOSChatBackgroundGenerationCoordinator {
         runId: String,
         finalMessages: [UIMessage]
     ) async {
+        let conversationHex = job.conversationId.toHexDashString()
+        let relayRunner = ChatBotCollaborationRunner.shared
+        if relayRunner.isAwaitingTurn(runId: runId) || SpecialistBotStore.shared.isSpecialistBotConversation(conversationHex) {
+            let terminal = try? await runStore.snapshot(runId: runId)
+            relayRunner.notifyRunTerminated(
+                runId: runId,
+                conversationId: conversationHex,
+                succeeded: terminal?.status == .completed,
+                messages: finalMessages,
+                baselineMessageIds: Set(job.runDisplayBaseline.map(ChatMessageProjector.messageId(for:)))
+            )
+        }
         await archiveTerminalOutput(
             runId: runId,
             conversationId: job.conversationId,

@@ -1461,6 +1461,7 @@ final class IOSChatBackgroundGenerationCoordinator {
         }
         UserDefaults.standard.set(map, forKey: taskMapKey)
         for finishedRunId in finishedRunIds {
+            ChatBotCollaborationRunner.shared.failTurn(runId: finishedRunId)
             IOSWebMountController.shared.releaseAgentOwnership(runId: finishedRunId)
             IOSPhoneControlController.shared.revoke(runID: finishedRunId)
         }

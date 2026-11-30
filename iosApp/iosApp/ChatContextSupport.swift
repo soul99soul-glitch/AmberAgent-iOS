@@ -478,15 +478,17 @@ struct ChatRuntimeContextBuilder {
         let legacy = sharedSettings.agentRuntime.agentSoulMarkdown
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let specialistBot {
-            // Isolate Specialist Bot from main persona's `<agent_soul_persona>` while preserving
-            // underlying `<agents_md>` execution discipline.
             let mainName = (soulStore?.displayName ?? AgentSoulStore.defaultDisplayName)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let botPrompt = SpecialistBotStore.buildSpecialistBotSystemPrompt(
                 bot: specialistBot,
                 mainPersonaName: mainName.isEmpty ? AgentSoulStore.defaultDisplayName : mainName
             )
-            return legacy.isEmpty ? botPrompt : "\(legacy)\n\n\(botPrompt)"
+            // The saved legacy field also receives edits from the main persona editor.
+            let executionRules = SettingsKt.DEFAULT_AGENT_SOUL_MARKDOWN
+                .replacingOccurrences(of: "You are Amber, a personal agent on the user's device.\n\n", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return "\(executionRules)\n\n\(botPrompt)"
         }
         let embodiment = (soulStore?.systemPromptSection ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)

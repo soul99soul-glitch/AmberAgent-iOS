@@ -40,6 +40,7 @@ final class ChatBotCollaborationRunner {
         BotCollaborationCoordinator.shared.attach(
             mainConversationIdProvider: { [weak conversationStore] in
                 if let currentId = conversationStore?.currentConversation?.id.toHexDashString().lowercased(),
+                   !IOSPhoneAutomationLines.shared.isDedicated(conversationID: currentId),
                    !SpecialistBotStore.shared.isSpecialistBotConversation(currentId) {
                     return currentId
                 }
@@ -47,6 +48,20 @@ final class ChatBotCollaborationRunner {
             },
             dispatcher: queue
         )
+    }
+
+    func rebindQueuedTurn(from previousRunId: String, to runId: String) {
+        if let continuation = terminalContinuations.removeValue(forKey: previousRunId) {
+            terminalContinuations[runId] = continuation
+        }
+    }
+
+    func failTurn(runId: String) {
+        terminalContinuations.removeValue(forKey: runId)?.resume(returning: BotMessageTurnOutcome(succeeded: false))
+    }
+
+    func isAwaitingTurn(runId: String) -> Bool {
+        terminalContinuations[runId] != nil
     }
 
     /// Called from `ChatRunTerminalCommit` whenever a local chat run reaches a terminal state.
@@ -57,31 +72,34 @@ final class ChatBotCollaborationRunner {
         messages: [UIMessage],
         baselineMessageIds: Set<String>
     ) {
+        guard succeeded else { return failTurn(runId: runId) }
         let newAssistant = messages.last { msg in
             msg.role == MessageRole.assistant
                 && !baselineMessageIds.contains(ChatMessageProjector.messageId(for: msg))
-                && !ChatViewModel.isLocalGenerationError(msg)
         }
-        let replyText = newAssistant?.toText().trimmingCharacters(in: .whitespacesAndNewlines)
+        let replyText = newAssistant.flatMap { message -> String? in
+            guard !ChatViewModel.isLocalGenerationError(message) else { return nil }
+            return message.toText().trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let assistantId = newAssistant.map(ChatMessageProjector.messageId(for:))
 
         // Record unread / preview for any completed turn in a Specialist Bot conversation.
-        if succeeded,
-           let conversationId,
+        if let conversationId,
+           let newAssistant,
            let replyText, !replyText.isEmpty,
            SpecialistBotStore.shared.isSpecialistBotConversation(conversationId) {
             _ = SpecialistBotStore.shared.recordIncomingReply(
                 conversationId: conversationId,
                 preview: replyText,
+                timestampMs: ChatContextSnapshot.epochMillis(from: newAssistant.finishedAt ?? newAssistant.createdAt),
                 messageId: assistantId
             )
         }
 
         if let continuation = terminalContinuations.removeValue(forKey: runId) {
             let outcome = BotMessageTurnOutcome(
-                succeeded: succeeded && !(replyText?.isEmpty ?? true),
-                replyText: succeeded ? replyText : nil,
-                assistantMessageId: succeeded ? assistantId : nil
+                succeeded: !(replyText?.isEmpty ?? true),
+                replyText: replyText
             )
             continuation.resume(returning: outcome)
         }
@@ -98,6 +116,10 @@ final class ChatBotCollaborationRunner {
             return BotMessageTurnOutcome(succeeded: false)
         }
         let targetBot = SpecialistBotStore.shared.findByConversationId(targetConversationId)
+        if let expectedBotId = metadata[BotCollaborationToolCatalog.relayTargetBotIdMetadataKey],
+           targetBot?.id != expectedBotId {
+            return BotMessageTurnOutcome(succeeded: false)
+        }
         guard let ensured = await store.ensureConversation(
             id: targetUuid,
             title: targetBot?.name ?? ""
@@ -114,12 +136,19 @@ final class ChatBotCollaborationRunner {
             try? await Task.sleep(for: .milliseconds(250))
             waitedMs += 250
         }
-        guard !Task.isCancelled else { return BotMessageTurnOutcome(succeeded: false) }
+        guard !Task.isCancelled,
+              !run.hasActiveOrQueuedTask,
+              !state.isLoading,
+              !store.isMessageMutationInProgress(for: targetUuid),
+              targetBot.map({ SpecialistBotStore.shared.findById($0.id) != nil }) ?? true else {
+            return BotMessageTurnOutcome(succeeded: false)
+        }
 
         guard let provider = chatViewModel.makeProviderSetting() else {
             return BotMessageTurnOutcome(succeeded: false)
         }
 
+        let baseline = store.writeBaseline(for: targetUuid)
         let storedMessages: [UIMessage]
         if store.currentConversation?.id == targetUuid {
             storedMessages = state.messages.isEmpty ? ensured.currentMessages : state.messages
@@ -129,7 +158,6 @@ final class ChatBotCollaborationRunner {
 
         let relayMessage = Self.makeRelayUserMessage(text: messageText, metadata: metadata)
         let snapshot = storedMessages + [relayMessage]
-        let baseline = store.writeBaseline(for: targetUuid)
         let didPersist = await chatViewModel.persistMessagesSnapshot(
             snapshot,
             targetConversationId: targetUuid,

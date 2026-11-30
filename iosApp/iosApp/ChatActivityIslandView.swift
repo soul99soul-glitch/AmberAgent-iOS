@@ -460,7 +460,6 @@ struct ChatActivityIslandView: View {
         if let onAvatarTap {
             Button(action: onAvatarTap) {
                 medallionContent
-                    .clipShape(Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(AmberCircularAvatarPressStyle())
@@ -660,7 +659,6 @@ struct AmberCircularAvatarPressStyle: ButtonStyle {
                     .fill(AmberTheme.foreground.opacity(configuration.isPressed ? 0.08 : 0))
                     .allowsHitTesting(false)
             }
-            .clipShape(Circle())
             .contentShape(Circle())
             .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)

@@ -9,7 +9,7 @@ extension ChatToolRuntime {
         runId: String,
         toolExposureBridge: IosToolExposureBridge? = nil,
         conversationId: KotlinUuid? = nil,
-        /// Job-frozen display messages for generate_image pad-image enrich.
+        /// Job-owned display messages for image enrichment and transcript-scoped tools.
         /// Must be the snapshot that owns this tool call — not a live store read.
         messages: [UIMessage] = [],
         executionPolicy: IOSExecutionPolicySnapshot? = nil,
@@ -382,20 +382,13 @@ extension ChatToolRuntime {
             .union([IOSMessageReactionToolCatalog.toolName]) where availableToolNames.contains(name) {
             executors[name] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] toolName, arguments, _ in
                 guard let self else { return .failed("Chat runtime is unavailable.") }
-                let resolvedMessages: [UIMessage] = {
-                    guard let conversationId, let store = self.conversationStoreProvider?() else { return [] }
-                    if store.currentConversation?.id == conversationId {
-                        return store.currentMessages
-                    }
-                    return []
-                }()
                 let result = await self.dispatchAdvancedToolCall(
                     self.toolCall(name: toolName, input: arguments),
                     providerSetting: providerSetting,
                     params: params,
                     runId: runId,
                     conversationId: conversationId,
-                    baseMessages: resolvedMessages
+                    baseMessages: messages
                 )
                 return .filled(result)
             }

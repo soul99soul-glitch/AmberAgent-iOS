@@ -5,6 +5,7 @@ struct SpecialistBotEditorSheet: View {
     let bot: SpecialistBot?
     var store: SpecialistBotStore = .shared
     let onSaved: (SpecialistBot) -> Void
+    var canDelete: () -> Bool
     var onDeleted: ((SpecialistBot) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
@@ -22,11 +23,13 @@ struct SpecialistBotEditorSheet: View {
         bot: SpecialistBot?,
         store: SpecialistBotStore = .shared,
         onSaved: @escaping (SpecialistBot) -> Void,
+        canDelete: @escaping () -> Bool = { true },
         onDeleted: ((SpecialistBot) -> Void)? = nil
     ) {
         self.bot = bot
         self.store = store
         self.onSaved = onSaved
+        self.canDelete = canDelete
         self.onDeleted = onDeleted
         _name = State(initialValue: bot?.name ?? "")
         _avatarEmoji = State(initialValue: bot?.avatarEmoji ?? SpecialistBotStore.defaultAvatarEmoji)
@@ -287,6 +290,13 @@ struct SpecialistBotEditorSheet: View {
 
     private func deleteBot() {
         guard let bot else { return }
+        guard canDelete() else {
+            errorMessage = IOSAppLocalization.string(
+                "请等待当前会话操作完成后再删除。",
+                defaultValue: "请等待当前会话操作完成后再删除。"
+            )
+            return
+        }
         do {
             if let removed = try store.delete(id: bot.id) {
                 dismiss()

@@ -5,6 +5,23 @@ import XCTest
 
 @MainActor
 final class IOSConversationStoreConcurrencyTests: IOSConversationStoreTestCase {
+    func testEnsuringSpecialistConversationPreservesMessagesFromConcurrentCreator() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        let id = KotlinUuid.companion.random()
+        store.beforePersistForTesting = { _ in
+            store.beforePersistForTesting = nil
+            _ = await store.ensureConversation(id: id, title: "首次创建")
+            await store.save(messages: [UIMessage.companion.user(prompt: "已经收到的消息")], to: id)
+        }
+
+        let result = await store.ensureConversation(id: id, title: "迟到的创建")
+        let ensured = try XCTUnwrap(result)
+        XCTAssertEqual(ensured.title, "首次创建")
+        XCTAssertEqual(ensured.currentMessages.map { $0.toText() }, ["已经收到的消息"])
+    }
+
     func testSecondBranchMutationIsRejectedWhileFirstReservedWriteIsSuspended() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

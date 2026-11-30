@@ -791,10 +791,10 @@ extension ChatView {
     }
 
     var effectiveExecutionTarget: AmberComposerExecutionTarget {
-        if activeSpecialistBot != nil {
-            return .local
-        }
-        return MacGatewayStore.shared.effectiveComposerTarget
+        Self.resolvedEffectiveExecutionTarget(
+            isSpecialistBotActive: activeSpecialistBot != nil,
+            mainHostTarget: MacGatewayStore.shared.effectiveComposerTarget
+        )
     }
 
     /// Pure routing helper tested directly: local Specialist Bots always route locally even
@@ -807,7 +807,7 @@ extension ChatView {
     }
 
     var activeUnifiedDelegationRole: MacGatewayEndpointRole? {
-        guard !isCloudMainDialogueActive else { return nil }
+        guard activeSpecialistBot == nil, !isCloudMainDialogueActive else { return nil }
         if composerState.unifiedMacFollowupWorkItemId != nil {
             if let role = composerState.unifiedFollowupTargetRole {
                 return role

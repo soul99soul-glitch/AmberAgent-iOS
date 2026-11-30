@@ -1427,6 +1427,9 @@ final class ChatKernelRunHost {
         case .recordRejected:
             releaseLocalRunAfterTerminalRecordFailure(runId: runId)
         case .recorded(let event, let status, let succeeded, let cancelled):
+            if status == .outcomeUnknown {
+                ChatBotCollaborationRunner.shared.failTurn(runId: runId)
+            }
             if cancelled {
                 finishCancelledRun(runId: runId, terminalStatus: status)
             } else {
@@ -1508,6 +1511,7 @@ final class ChatKernelRunHost {
     /// process-local owner so the composer cannot remain stuck forever.
     func releaseLocalRunAfterTerminalRecordFailure(runId: String) {
         guard currentRunId == runId else { return }
+        ChatBotCollaborationRunner.shared.failTurn(runId: runId)
         ChatPerfTrace.event("RunTerminal")
         IOSJevToolDiscoveryMetricsTracker.discardPending(runId: runId)
         let runConversationId = currentConversationIdForRun

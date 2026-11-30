@@ -548,7 +548,7 @@ struct CloudProactiveCenterView: View {
         snapshot: CloudProactiveCenterPresentation.SectionSnapshot
     ) -> some View {
         VStack(spacing: 0) {
-            AmberSectionLabel(text: "偏好与高级管理")
+            AmberSectionLabel(text: "偏好")
             AmberFormGroup {
                 Button {
                     isPresentingAdvancedSettings = true
@@ -556,7 +556,7 @@ struct CloudProactiveCenterView: View {
                     HStack(spacing: 12) {
                         MacGatewayIconPlate(icon: "slider.horizontal.3")
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(verbatim: macGatewayL("节制、心跳与高级设置"))
+                            Text(verbatim: macGatewayL("提醒设置与运行记录"))
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(AmberTheme.foreground)
                             Text(verbatim: proactiveAdvancedSummaryText(summary: summary, snapshot: snapshot))
@@ -630,7 +630,7 @@ struct CloudProactiveCenterView: View {
                         recentRunRow(run)
                     }
                 } label: {
-                    Text(verbatim: macGatewayL("最近运行记录（\(runs.count)）"))
+                    Text(verbatim: macGatewayL("最近 \(previewRuns.count) 条运行记录"))
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(AmberTheme.foreground)
                 }

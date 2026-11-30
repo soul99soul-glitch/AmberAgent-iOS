@@ -314,6 +314,8 @@ extension ChatViewModel {
         cancelUnconsumedFollowups(for: slot, state: run.state)
         if let host = slot.host, host.isRunning {
             _ = host.cancel(runId: slot.runId)
+        } else {
+            ChatBotCollaborationRunner.shared.failTurn(runId: slot.runId)
         }
         scheduleTerminalHostRelease(for: slot, in: run)
     }
@@ -658,6 +660,7 @@ extension ChatViewModel {
             phoneControlUserInitiated: slot.phoneControlUserInitiated
         )
         if let actualRunId = host.currentRunId, !actualRunId.isEmpty {
+            ChatBotCollaborationRunner.shared.rebindQueuedTurn(from: slot.runId, to: actualRunId)
             run.rebindSlotRunId(slot: slot, newRunId: actualRunId)
             rebindQueuedFollowups(slot: slot, state: run.state)
         }
@@ -778,6 +781,7 @@ extension ChatViewModel {
                             }
                         }
                         slot.isTerminal = true
+                        ChatBotCollaborationRunner.shared.failTurn(runId: runId)
                         scheduleTerminalHostRelease(for: slot, in: run)
                         interruptedRunIds.append(runId)
                     } else if let host = slot.host, host.isRunning {

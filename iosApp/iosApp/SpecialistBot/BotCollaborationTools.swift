@@ -18,6 +18,7 @@ enum BotCollaborationToolCatalog {
     nonisolated static let relayHopMetadataKey = "bot_relay_hop"
     nonisolated static let relayFromIdMetadataKey = "bot_relay_from_id"
     nonisolated static let relayFromNameMetadataKey = "bot_relay_from_name"
+    nonisolated static let relayTargetBotIdMetadataKey = "bot_relay_target_id"
 
     nonisolated static var declarations: [Tool] {
         [
@@ -137,12 +138,10 @@ struct BotMessageDispatchResult: Equatable, Sendable {
 struct BotMessageTurnOutcome: Equatable, Sendable {
     let succeeded: Bool
     let replyText: String?
-    let assistantMessageId: String?
 
-    init(succeeded: Bool, replyText: String? = nil, assistantMessageId: String? = nil) {
+    init(succeeded: Bool, replyText: String? = nil) {
         self.succeeded = succeeded
         self.replyText = replyText
-        self.assistantMessageId = assistantMessageId
     }
 }
 
@@ -257,7 +256,6 @@ final class BotCollaborationCoordinator {
 
     private let specialistBotStore: SpecialistBotStore
     private let agentSoulStore: AgentSoulStore
-    private let clock: () -> Int64
     private var mainConversationIdProvider: @MainActor () -> String?
     private var dispatcher: (any BotMessageDispatching)?
 
@@ -265,8 +263,7 @@ final class BotCollaborationCoordinator {
         specialistBotStore: SpecialistBotStore = .shared,
         agentSoulStore: AgentSoulStore = .shared,
         mainConversationIdProvider: (@MainActor () -> String?)? = nil,
-        dispatcher: (any BotMessageDispatching)? = nil,
-        clock: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000) }
+        dispatcher: (any BotMessageDispatching)? = nil
     ) {
         self.specialistBotStore = specialistBotStore
         self.agentSoulStore = agentSoulStore
@@ -274,7 +271,6 @@ final class BotCollaborationCoordinator {
             specialistBotStore?.mainConversationId
         }
         self.dispatcher = dispatcher
-        self.clock = clock
     }
 
     func attach(
@@ -310,6 +306,15 @@ final class BotCollaborationCoordinator {
             }
         }
         return max(0, maxHop)
+    }
+
+    nonisolated static func isRelayMessage(_ message: UIMessage) -> Bool {
+        message.parts.contains { part in
+            guard let text = part as? UIMessagePart.Text else { return false }
+            return IosToolOutputJsonBridge.shared.metadataString(
+                part: text, key: BotCollaborationToolCatalog.relayFromIdMetadataKey
+            ) != nil
+        }
     }
 
     func execute(
@@ -381,6 +386,7 @@ final class BotCollaborationCoordinator {
     private func buildRelayPayload(
         senderId: String,
         senderName: String,
+        targetBotId: String?,
         message: String,
         hop: Int,
         replyToSender: Bool
@@ -389,11 +395,12 @@ final class BotCollaborationCoordinator {
         if replyToSender {
             body += "\n\n（完成后请直接给出清晰简洁的结论，系统会自动转告「\(senderName)」。）"
         }
-        let metadata: [String: String] = [
+        var metadata: [String: String] = [
             BotCollaborationToolCatalog.relayHopMetadataKey: String(hop),
             BotCollaborationToolCatalog.relayFromIdMetadataKey: senderId,
             BotCollaborationToolCatalog.relayFromNameMetadataKey: senderName,
         ]
+        metadata[BotCollaborationToolCatalog.relayTargetBotIdMetadataKey] = targetBotId
         return (body, metadata)
     }
 
@@ -413,6 +420,7 @@ final class BotCollaborationCoordinator {
         let relay = buildRelayPayload(
             senderId: sender.id,
             senderName: sender.name,
+            targetBotId: targetBot?.id,
             message: message,
             hop: hop,
             replyToSender: replyToSender
@@ -424,16 +432,8 @@ final class BotCollaborationCoordinator {
             onCompleted: { [weak self] outcome in
                 guard let self else { return }
                 let cleanReply = outcome.replyText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                // Only record and relay THIS turn's successful, non-empty reply.
+                // Only relay this turn's successful, non-empty reply.
                 guard outcome.succeeded, !cleanReply.isEmpty else { return }
-                if let targetBot {
-                    _ = self.specialistBotStore.recordIncomingReply(
-                        conversationId: targetBot.conversationId,
-                        preview: cleanReply,
-                        timestampMs: self.clock(),
-                        messageId: outcome.assistantMessageId
-                    )
-                }
                 guard replyToSender,
                       hop < BotCollaborationToolCatalog.maxRelayHops,
                       !senderConversationId.isEmpty else {
@@ -447,6 +447,7 @@ final class BotCollaborationCoordinator {
                 let backRelay = self.buildRelayPayload(
                     senderId: responderId,
                     senderName: responderName,
+                    targetBotId: senderBot?.id,
                     message: cleanReply,
                     hop: hop + 1,
                     replyToSender: false
@@ -457,19 +458,7 @@ final class BotCollaborationCoordinator {
                         targetConversationId: senderConversationId,
                         messageText: backRelay.text,
                         metadata: backRelay.metadata,
-                        onCompleted: { [weak self] backOutcome in
-                            guard let self,
-                                  backOutcome.succeeded,
-                                  let senderBot,
-                                  let backReply = backOutcome.replyText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                                  !backReply.isEmpty else { return }
-                            _ = self.specialistBotStore.recordIncomingReply(
-                                conversationId: senderBot.conversationId,
-                                preview: backReply,
-                                timestampMs: self.clock(),
-                                messageId: backOutcome.assistantMessageId
-                            )
-                        }
+                        onCompleted: { _ in }
                     )
                 }
             }
@@ -481,7 +470,8 @@ final class BotCollaborationCoordinator {
         senderConversationId: String,
         currentHop: Int
     ) async -> String {
-        guard !senderConversationId.isEmpty else {
+        guard !senderConversationId.isEmpty,
+              !IOSPhoneAutomationLines.shared.isDedicated(conversationID: senderConversationId) else {
             return Self.json([
                 "ok": false,
                 "error": "main_session_only",

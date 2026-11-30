@@ -463,6 +463,7 @@ struct ChatTopBarView: View {
                                             }
                                         }
                                 )
+                                .accessibilityAction { onAvatarTap() }
                         } else {
                             Button {
                                 AmberHaptics.trigger(.selection)

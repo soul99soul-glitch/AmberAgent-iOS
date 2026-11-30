@@ -240,6 +240,7 @@ struct ChatView: View {
         .animation(browserTaskVisibilityAnimation, value: compactWebMountSession?.id)
         .onChange(of: composerState.activeDuetTab) { oldTab, newTab in
             ChatPanelSwitchPerfProbe.didSwitch(from: oldTab.rawValue, to: newTab.rawValue)
+            updateSpecialistBotReadState()
         }
         .onChange(of: displayedWebMountSession?.ownerRunId) { _, _ in
             browserState.expandedWebMountSessionId = nil
@@ -478,11 +479,14 @@ struct ChatView: View {
                 onSaved: { _ in
                     syncIslandPresentation()
                 },
+                canDelete: {
+                    viewModel.retryMutationRunId == nil && !conversationStore.isImportingConversationDocuments
+                },
                 onDeleted: { removed in
                     let isViewingRemoved = currentConversationIdString?
                         .caseInsensitiveCompare(removed.conversationId) == .orderedSame
                     if isViewingRemoved {
-                        Task { await selectMainPersonaConversation() }
+                        Task { await selectMainPersonaConversation(excluding: removed.conversationId) }
                     }
                 }
             )
@@ -559,6 +563,8 @@ struct ChatView: View {
             || personalContextPreviewBinding.wrappedValue != nil
             || isPresentingDuetTasks
             || isPresentingDuetWorkspace
+            || isPresentingCreateSpecialistBot
+            || editingSpecialistBot != nil
             || isPresentingEmbodimentHome
             || isPresentingPersonaStudio
             || isPresentingCloudGatewaySettings
@@ -597,6 +603,7 @@ struct ChatView: View {
         .toolbar(.hidden, for: .navigationBar)
         .onDisappear {
             personalContextPicker.cancelActiveRequest()
+            SpecialistBotStore.shared.clearActiveViewedConversation(currentConversationIdString)
         }
         .alert(item: userVisibleErrorBinding) { error in
             Alert(
@@ -701,6 +708,7 @@ struct ChatView: View {
             syncIslandPresentation()
         }
         .onChange(of: scenePhase) { _, _ in
+            updateSpecialistBotReadState()
             syncIslandPresentation()
         }
     }
@@ -775,7 +783,7 @@ struct ChatView: View {
         viewModel.conversationStore = conversationStore
         viewportState = ChatViewportState()
         viewModel.reloadFromStore(reason: .initialLoad)
-        SpecialistBotStore.shared.setActiveViewedConversation(currentConversationIdString)
+        updateSpecialistBotReadState()
         refreshChatListSummary(resetTitleSeed: true)
         repairCurrentChatModelIfNeeded()
         if let handoff = IOSWebMountContentHandoffStore.shared.consumeChatHandoff() {
@@ -793,58 +801,73 @@ struct ChatView: View {
         islandHoldToken &+= 1
         islandPresentation = nil
         viewModel.reloadFromStore(reason: .conversationSwitch)
-        SpecialistBotStore.shared.setActiveViewedConversation(currentConversationIdString)
+        updateSpecialistBotReadState()
         refreshChatListSummary(resetTitleSeed: true)
+    }
+
+    private func updateSpecialistBotReadState() {
+        let store = SpecialistBotStore.shared
+        store.rememberMainConversationIfApplicable(currentConversationIdString)
+        let isViewingChat = scenePhase == .active && composerState.activeDuetTab == .chat
+        store.setActiveViewedConversation(isViewingChat ? currentConversationIdString : nil)
     }
 
     @MainActor
     func selectSpecialistBotConversation(_ bot: SpecialistBot) async {
-        // Remember current non-bot main conversation before switching into a Specialist Bot.
         SpecialistBotStore.shared.rememberMainConversationIfApplicable(currentConversationIdString)
         guard let targetUuid = IOSOrchestrationLaunchPolicy.parseKotlinUuid(bot.conversationId) else {
             return
         }
         guard conversationStore.currentConversation?.id != targetUuid else {
-            SpecialistBotStore.shared.setActiveViewedConversation(bot.conversationId)
+            updateSpecialistBotReadState()
             return
         }
         guard viewModel.prepareForConversationChange(to: targetUuid) else { return }
-        _ = await conversationStore.ensureAndSelectConversation(id: targetUuid, title: bot.name)
-        SpecialistBotStore.shared.setActiveViewedConversation(bot.conversationId)
+        let revision = conversationStore.conversationSwitchedRevision
+        _ = await conversationStore.ensureAndSelectConversation(id: targetUuid, title: bot.name) {
+            !Task.isCancelled
+                && conversationStore.conversationSwitchedRevision == revision
+                && SpecialistBotStore.shared.findById(bot.id) != nil
+        }
     }
 
     @MainActor
-    func selectMainPersonaConversation() async {
+    func selectMainPersonaConversation(excluding excludedId: String? = nil) async {
         let store = SpecialistBotStore.shared
+        let revision = conversationStore.conversationSwitchedRevision
+        func canSelect() -> Bool {
+            !Task.isCancelled && conversationStore.conversationSwitchedRevision == revision
+        }
+        func isMainCandidate(_ id: String) -> Bool {
+            id.caseInsensitiveCompare(excludedId ?? "") != .orderedSame
+                && !store.isSpecialistBotConversation(id)
+                && !IOSPhoneAutomationLines.shared.isDedicated(conversationID: id)
+        }
         // 1. Prefer remembered non-bot main conversation ID if still available.
         if let remembered = store.mainConversationId,
-           !store.isSpecialistBotConversation(remembered),
+           isMainCandidate(remembered),
            let uuid = IOSOrchestrationLaunchPolicy.parseKotlinUuid(remembered) {
             if conversationStore.currentConversation?.id == uuid {
-                store.setActiveViewedConversation(remembered)
                 return
             }
-            if viewModel.prepareForConversationChange(to: uuid),
-               await conversationStore.selectConversationIfAvailable(id: uuid) {
-                store.setActiveViewedConversation(remembered)
+            guard viewModel.prepareForConversationChange(to: uuid) else { return }
+            if await conversationStore.selectConversationIfAvailable(id: uuid, commitIf: canSelect) {
                 return
             }
         }
         // 2. Fall back to the latest non-bot, non-dedicated conversation summary (preserving all history).
+        guard canSelect() else { return }
         if let fallback = conversationStore.summaries.first(where: { summary in
-            let hex = summary.id.toHexDashString()
-            return !store.isSpecialistBotConversation(hex)
-                && !IOSPhoneAutomationLines.shared.isDedicated(conversationID: hex)
+            isMainCandidate(summary.id.toHexDashString())
         }) {
-            if viewModel.prepareForConversationChange(to: fallback.id),
-               await conversationStore.selectConversationIfAvailable(id: fallback.id) {
-                store.setActiveViewedConversation(fallback.id.toHexDashString())
+            guard viewModel.prepareForConversationChange(to: fallback.id) else { return }
+            if await conversationStore.selectConversationIfAvailable(id: fallback.id, commitIf: canSelect) {
                 return
             }
         }
-        // 3. Otherwise create a fresh main conversation cleanly.
-        await viewModel.startNewConversation()
-        store.setActiveViewedConversation(currentConversationIdString)
+        // Do not reuse an empty conversation owned by a bot.
+        guard canSelect(), viewModel.prepareForConversationChange(to: nil) else { return }
+        await conversationStore.newConversation(commitIf: canSelect)
     }
 
     @MainActor

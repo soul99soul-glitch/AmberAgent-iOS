@@ -141,24 +141,11 @@ struct AmberDuetWorkspaceDrawerSheet: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("chat.duet.openPersonaStudio")
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text("\(mainDisplayName) · 主对话")
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(AmberTheme.foreground)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Text(
-                    gateway.hasAnyPairedEndpoint
-                        ? "已连接 \(gateway.multiDeviceSummaryText)"
-                        : "点按管理形象、人设与核心记忆"
-                )
-                .font(.caption)
-                .foregroundStyle(AmberTheme.muted)
+            Text("\(mainDisplayName) · 主对话")
+                .font(.system(size: 15.5, weight: .semibold))
+                .foregroundStyle(AmberTheme.foreground)
                 .lineLimit(1)
-                .truncationMode(.tail)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
                 openEmbodimentEntry()

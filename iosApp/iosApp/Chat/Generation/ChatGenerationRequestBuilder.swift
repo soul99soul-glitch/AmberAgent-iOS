@@ -112,7 +112,8 @@ extension ChatViewModel {
             if let latestUserIndex = uploadableMessages.lastIndex(where: { $0.role == MessageRole.user }) {
                 let latestUserMessage = uploadableMessages[latestUserIndex]
                 let rawUserText = latestUserMessage.toText().trimmingCharacters(in: .whitespacesAndNewlines)
-                if !rawUserText.isEmpty, !rawUserText.hasPrefix("[mailbox ") {
+                if !rawUserText.isEmpty, !rawUserText.hasPrefix("[mailbox "),
+                   !BotCollaborationCoordinator.isRelayMessage(latestUserMessage) {
                     let currentTurnToolNames = Set(
                         uploadableMessages[(latestUserIndex + 1)...]
                             .filter { $0.role == MessageRole.assistant }
@@ -369,6 +370,9 @@ extension ChatViewModel {
         state: ChatConversationRunState? = nil
     ) -> TextGenerationParams {
         let state = state ?? currentRun.state
+        let isSpecialistBot = SpecialistBotStore.shared.isSpecialistBotConversation(
+            state.conversationId?.toHexDashString()
+        )
         let messages = state.messages
         let includesPhoneTools = includePhoneControlTools
             && phoneControl.enabled
@@ -552,7 +556,9 @@ extension ChatViewModel {
         ))
         if !state.isOrchestratedChild {
             toolDeclarations.append(ChatEpisodeRecallTool.declaration)
-            toolDeclarations.append(contentsOf: BotCollaborationToolCatalog.declarations)
+            toolDeclarations.append(contentsOf: BotCollaborationToolCatalog.declarations.filter {
+                !isSpecialistBot || $0.name != BotCollaborationToolCatalog.createToolName
+            })
             toolDeclarations.append(IOSMessageReactionToolCatalog.declaration)
         }
         // Agent 自配置 provider/model：非常驻 deferred；写密钥仅前台 + 审批。
@@ -613,9 +619,6 @@ extension ChatViewModel {
         // bridge instance is handed to the run coordinator, which owns it for
         // the whole run so hits become callable on the NEXT round.
         let exposureBridge = IosToolExposureBridge(tools: toolDeclarations, recipeSearchInfo: recipeSearchInfo)
-        let isSpecialistBot = SpecialistBotStore.shared.isSpecialistBotConversation(
-            state.conversationId?.toHexDashString()
-        )
         if !isSpecialistBot {
             exposureBridge.exposeToolNames(names: Array(AgentSoulToolCatalog.toolNames).sorted())
         }

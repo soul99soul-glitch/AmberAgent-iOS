@@ -625,8 +625,16 @@ final class IOSConversationStore {
         if let current = currentConversation, current.id == id {
             return current
         }
-        if let existing = try? await storage.loadConversation(id: id) {
-            return existing
+        let baseline = writeBaseline(for: id)
+        do {
+            let existing = try await storage.loadConversation(id: id)
+            guard acceptsImportEpoch(operationImportEpoch), !isDeletedConversation(id) else {
+                return nil
+            }
+            if let existing { return existing }
+        } catch {
+            publishIOError(operation: "加载会话", detail: "\(id): \(error)")
+            return nil
         }
         var created = Conversation.companion.ofId(
             id: id,
@@ -640,12 +648,28 @@ final class IOSConversationStore {
         }
         guard let persisted = await persist(
             created,
+            ifUnchangedSince: baseline,
             expectedImportEpoch: operationImportEpoch
         ) else {
+            // A concurrent creator may have won after this call read a missing document.
+            if acceptsImportEpoch(operationImportEpoch), !isDeletedConversation(id),
+               writeBaseline(for: id).sequence != baseline.sequence {
+                return await loadEnsuredConversation(id: id, importEpoch: operationImportEpoch)
+            }
             return nil
         }
         await refreshSummaries()
+        guard acceptsImportEpoch(operationImportEpoch), !isDeletedConversation(id) else { return nil }
+        if writeBaseline(for: id).sequence != baseline.sequence &+ 1 {
+            return await loadEnsuredConversation(id: id, importEpoch: operationImportEpoch)
+        }
         return persisted
+    }
+
+    private func loadEnsuredConversation(id: KotlinUuid, importEpoch: UInt64) async -> Conversation? {
+        let loaded = try? await storage.loadConversation(id: id)
+        guard acceptsImportEpoch(importEpoch), !isDeletedConversation(id) else { return nil }
+        return loaded
     }
 
     @discardableResult
@@ -654,7 +678,9 @@ final class IOSConversationStore {
         title: String = "",
         commitIf: () -> Bool = { true }
     ) async -> Bool {
+        let operationImportEpoch = importEpoch
         guard let conversation = await ensureConversation(id: id, title: title),
+              acceptsImportEpoch(operationImportEpoch), !isDeletedConversation(id),
               commitIf() else {
             return false
         }

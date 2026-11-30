@@ -637,6 +637,7 @@ extension ChatViewModel {
                     }
                 }
                 slot.isTerminal = true
+                ChatBotCollaborationRunner.shared.failTurn(runId: slot.runId)
                 scheduleTerminalHostRelease(for: slot, in: run)
                 refreshLiveTaskMessageIds(in: run)
                 if isCurrentConversation(run.state.conversationId) {

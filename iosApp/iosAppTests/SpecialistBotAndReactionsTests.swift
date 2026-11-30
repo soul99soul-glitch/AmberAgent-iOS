@@ -131,6 +131,13 @@ struct SpecialistBotAndReactionsTests {
         #expect(store.findById(botB.id)?.lastMessageAtMs == 5_000)
         #expect(store.findById(botB.id)?.unreadCount == 2)
 
+        let reloaded = SpecialistBotStore(storageURL: fileURL, userDefaults: defaults)
+        _ = reloaded.recordIncomingReply(
+            conversationId: botB.conversationId, preview: "重复投递", timestampMs: 6_000, messageId: "MSG-B-NEW"
+        )
+        #expect(reloaded.findById(botB.id)?.unreadCount == 2)
+        #expect(reloaded.findById(botB.id)?.lastMessagePreview == "较新的日程汇总")
+
         // `hasUnreadExcluding` counts only non-currently-viewed bots.
         #expect(store.hasUnreadExcluding(currentConversationId: botA.conversationId) == true)
         #expect(store.hasUnreadExcluding(currentConversationId: botB.conversationId) == false)
@@ -145,7 +152,8 @@ struct SpecialistBotAndReactionsTests {
 
     @Test @MainActor func specialistBotPromptIsolatesMainSoulAndHostStaysLocal() throws {
         let defaults = makeIsolatedDefaults()
-        let soulStore = AgentSoulStore(userDefaults: defaults)
+        let sharedSettings = IOSSharedSettingsStore(userDefaults: defaults)
+        let soulStore = AgentSoulStore(userDefaults: defaults, settingsStore: sharedSettings)
         _ = soulStore.update(
             displayName: "赵大哥",
             tagline: "豪爽幽默",
@@ -159,7 +167,7 @@ struct SpecialistBotAndReactionsTests {
             avatarEmoji: "🔍"
         )
 
-        let sharedSettings = IOSSharedSettingsStore()
+        #expect(sharedSettings.agentRuntime.agentSoulMarkdown == "自称俺，喜欢讲大宋故事。")
         let specialistMarkdown = ChatRuntimeContextBuilder.resolvedSoulMarkdown(
             sharedSettings: sharedSettings,
             soulStore: soulStore,
@@ -168,6 +176,8 @@ struct SpecialistBotAndReactionsTests {
         #expect(specialistMarkdown.contains("<specialist_bot_instructions>"))
         #expect(specialistMarkdown.contains("只输出严格客观的代码缺陷与修复建议。"))
         #expect(!specialistMarkdown.contains("自称俺，喜欢讲大宋故事。"))
+        #expect(specialistMarkdown.contains("Read before writing."))
+        #expect(!specialistMarkdown.contains("You are Amber"))
         #expect(!specialistMarkdown.contains("<agent_soul_persona>"))
 
         // Host routing isolation: local Specialist Bot stays `.local` even while main is Cloud or Mac.
@@ -185,7 +195,7 @@ struct SpecialistBotAndReactionsTests {
         let botStore = SpecialistBotStore(storageURL: nil, userDefaults: defaults)
         let soulStore = AgentSoulStore(userDefaults: defaults)
         let queue = BotPerTargetDispatchQueue { _, _, _ in
-            BotMessageTurnOutcome(succeeded: true, replyText: "收到并完成", assistantMessageId: "ast-1")
+            BotMessageTurnOutcome(succeeded: true, replyText: "收到并完成")
         }
         let coordinator = BotCollaborationCoordinator(
             specialistBotStore: botStore,
@@ -332,7 +342,7 @@ struct SpecialistBotAndReactionsTests {
 
         // Complete BotA turn #2 with SUCCESS -> SHOULD forward reply back to main!
         let secondAKey = try #require(gates.keys.first { $0.hasPrefix(botA.conversationId.lowercased()) })
-        gates.removeValue(forKey: secondAKey)?.resume(returning: BotMessageTurnOutcome(succeeded: true, replyText: "第二次成功结论", assistantMessageId: "ast-a-2"))
+        gates.removeValue(forKey: secondAKey)?.resume(returning: BotMessageTurnOutcome(succeeded: true, replyText: "第二次成功结论"))
 
         for _ in 0..<20 where !gates.keys.contains(where: { $0.hasPrefix(mainConvId) }) {
             try? await Task.sleep(for: .milliseconds(10))
@@ -351,6 +361,28 @@ struct SpecialistBotAndReactionsTests {
     }
 
     // MARK: - 4. Local react_to_message, Reaction Grouping & createdAtMs
+
+    @Test @MainActor func localReactionSkipsBotRelayMessages() {
+        let store = IOSMessageInteractionStore(fileURL: makeTempURL("reactions.json"))
+        let userMessage = UIMessage.companion.user(prompt: "真人消息")
+        let relayMessage = ChatBotCollaborationRunner.makeRelayUserMessage(
+            text: "内部协作消息",
+            metadata: [BotCollaborationToolCatalog.relayFromIdMetadataKey: "sender"]
+        )
+        let userID = ChatMessageProjector.messageId(for: userMessage)
+        let relayID = ChatMessageProjector.messageId(for: relayMessage)
+        let messages = [userMessage, relayMessage]
+        let denied = IOSMessageReactionToolService.execute(
+            arguments: #"{"message_id":"\#(relayID)","emoji":"👍"}"#,
+            conversationId: "chat", messages: messages, interactionStore: store
+        )
+        #expect(ChatToolCallParsing.jsonObject(denied)?["error"] as? String == "target_must_be_user_message")
+        let applied = IOSMessageReactionToolService.execute(
+            arguments: #"{"emoji":"👍"}"#, conversationId: "chat", messages: messages, interactionStore: store
+        )
+        #expect(ChatToolCallParsing.jsonObject(applied)?["message_id"] as? String == userID)
+        #expect(store.metadata(for: relayID, in: "chat").reactions.isEmpty)
+    }
 
     @Test @MainActor func localReactToMessageTargetsUserOnlyDeduplicatesAndSurvivesStreaming() {
         let convId = "cccccccc-cccc-cccc-cccc-cccccccccccc"

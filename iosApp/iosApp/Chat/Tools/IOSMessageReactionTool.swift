@@ -119,7 +119,7 @@ enum IOSMessageReactionToolService {
                     "message_id": targetId,
                 ])
             }
-            guard matched.role == MessageRole.user else {
+            guard matched.role == MessageRole.user, !BotCollaborationCoordinator.isRelayMessage(matched) else {
                 return json([
                     "ok": false,
                     "error": "target_must_be_user_message",
@@ -129,7 +129,9 @@ enum IOSMessageReactionToolService {
             }
             resolvedTarget = matched
         } else {
-            resolvedTarget = messages.last(where: { $0.role == MessageRole.user })
+            resolvedTarget = messages.last {
+                $0.role == MessageRole.user && !BotCollaborationCoordinator.isRelayMessage($0)
+            }
         }
 
         guard let targetMessage = resolvedTarget else {

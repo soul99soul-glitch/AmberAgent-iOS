@@ -21,6 +21,7 @@ struct SpecialistBot: Codable, Identifiable, Equatable, Hashable, Sendable {
     var unreadCount: Int
     var lastMessagePreview: String
     var lastMessageAtMs: Int64
+    fileprivate var recentReplyMessageIds: [String] = []
 
     init(
         id: String,
@@ -50,7 +51,7 @@ struct SpecialistBot: Codable, Identifiable, Equatable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, avatarEmoji, tagline, instructions, conversationId
-        case createdAtMs, updatedAtMs, unreadCount, lastMessagePreview, lastMessageAtMs
+        case createdAtMs, updatedAtMs, unreadCount, lastMessagePreview, lastMessageAtMs, recentReplyMessageIds
     }
 
     init(from decoder: Decoder) throws {
@@ -66,6 +67,7 @@ struct SpecialistBot: Codable, Identifiable, Equatable, Hashable, Sendable {
         unreadCount = max(0, try c.decodeIfPresent(Int.self, forKey: .unreadCount) ?? 0)
         lastMessagePreview = try c.decodeIfPresent(String.self, forKey: .lastMessagePreview) ?? ""
         lastMessageAtMs = try c.decodeIfPresent(Int64.self, forKey: .lastMessageAtMs) ?? 0
+        recentReplyMessageIds = try c.decodeIfPresent([String].self, forKey: .recentReplyMessageIds) ?? []
     }
 }
 
@@ -129,7 +131,6 @@ final class SpecialistBotStore {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let clock: () -> Int64
     @ObservationIgnored private let idGenerator: () -> String
-    @ObservationIgnored private var recordedReplyMessageIds: [String: [String]] = [:]
 
     /// Optional testing hook to simulate atomic write failures without mutating real disk permissions.
     @ObservationIgnored var atomicWriteOverrideForTesting: ((Data, URL) throws -> Void)?
@@ -180,6 +181,7 @@ final class SpecialistBotStore {
     func rememberMainConversationIfApplicable(_ conversationId: String?) {
         guard let clean = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !clean.isEmpty,
+              !IOSPhoneAutomationLines.shared.isDedicated(conversationID: clean),
               findByConversationId(clean) == nil else {
             return
         }
@@ -346,7 +348,6 @@ final class SpecialistBotStore {
         }
         let nextList = bots.filter { $0.id != id }
         try commit(nextList)
-        recordedReplyMessageIds.removeValue(forKey: id)
         if let active = activeViewedConversationId,
            active.caseInsensitiveCompare(existing.conversationId) == .orderedSame {
             activeViewedConversationId = nil
@@ -420,10 +421,10 @@ final class SpecialistBotStore {
             return nil
         }
         let existing = bots[index]
-        let rawMessageId = messageId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawMessageId = messageId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let normalizedMessageId = (rawMessageId?.isEmpty == false) ? rawMessageId : nil
         if let normalizedMessageId,
-           recordedReplyMessageIds[existing.id]?.contains(normalizedMessageId) == true {
+           existing.recentReplyMessageIds.contains(normalizedMessageId) {
             return existing
         }
 
@@ -443,8 +444,12 @@ final class SpecialistBotStore {
                 updated.lastMessagePreview = cleaned
             }
             updated.lastMessageAtMs = effectiveTs
-        } else {
-            updated.lastMessageAtMs = max(existing.lastMessageAtMs, effectiveTs)
+        }
+        if let normalizedMessageId {
+            updated.recentReplyMessageIds.append(normalizedMessageId)
+            if updated.recentReplyMessageIds.count > Self.maxDedupMessageIds {
+                updated.recentReplyMessageIds.removeFirst(updated.recentReplyMessageIds.count - Self.maxDedupMessageIds)
+            }
         }
 
         if updated != existing {
@@ -455,14 +460,6 @@ final class SpecialistBotStore {
             }
         }
 
-        if let normalizedMessageId {
-            var recent = recordedReplyMessageIds[existing.id] ?? []
-            recent.append(normalizedMessageId)
-            if recent.count > Self.maxDedupMessageIds {
-                recent.removeFirst(recent.count - Self.maxDedupMessageIds)
-            }
-            recordedReplyMessageIds[existing.id] = recent
-        }
         return updated
     }
 
