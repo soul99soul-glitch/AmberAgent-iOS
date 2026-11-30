@@ -887,4 +887,89 @@ extension DesktopWorkspace {
         }
         syncConversationGenerationFlags(owner)
     }
+
+    // MARK: - Voice Call Integration
+
+    /// Submits a spoken user utterance into the active conversation and starts generation,
+    /// returning the run token and initial assistant message ID for live delta streaming.
+    func sendVoiceCallMessage(_ rawText: String) -> (conversationID: UUID, runToken: UUID, assistantID: UUID)? {
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        guard !isLoading, !isSelectedConversationMutatingBranch,
+              !isManagingBackup, !selectedConversationUnavailable else { return nil }
+        if let selectedID, hasBackgroundWriter(selectedID) {
+            errorMessage = "后台任务正在这条会话中运行，请等它结束后再发起语音消息。"
+            return nil
+        }
+        do {
+            let request = try requestConfiguration()
+            if selectedID == nil { createConversation() }
+            guard let id = selectedID, let index = conversations.firstIndex(where: { $0.id == id }) else { return nil }
+
+            var message = try provider.userMessage(id: UUID(), text: text, attachments: [])
+            let convString = id.uuidString.lowercased()
+            message.originRef = DesktopMessageOriginRef(
+                conversationId: convString,
+                originLedgerId: "local:\(convString)",
+                eventId: message.id.uuidString.lowercased()
+            )
+            conversations[index].messages.append(message)
+            if conversations[index].messages.count == 1 {
+                conversations[index].title = String(text.prefix(60))
+                persistMetadata(conversations[index])
+            }
+
+            let previousTokens = Set(activeTaskOrder)
+            let taskTitle = Self.shortTaskTitle(from: text)
+            startGeneration(
+                conversationID: id,
+                configuration: request.0,
+                apiKey: request.1,
+                triggerUserMessageID: message.id,
+                taskTitle: taskTitle,
+                statusInput: text
+            )
+
+            guard let newToken = activeTaskOrder.last(where: { !previousTokens.contains($0) }),
+                  let active = activeTasks[newToken] else {
+                return nil
+            }
+            return (id, newToken, active.initialAssistantID)
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Appends a completed real-time voice turn (user or assistant) directly into the main timeline.
+    func appendRealtimeVoiceTranscriptMessage(role: DesktopMessageRole, text: String, in conversationID: UUID) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        var message = DesktopMessage(role: role, text: trimmed, state: .complete)
+        let convString = conversationID.uuidString.lowercased()
+        message.originRef = DesktopMessageOriginRef(
+            conversationId: convString,
+            originLedgerId: "local:\(convString)",
+            eventId: message.id.uuidString.lowercased()
+        )
+        conversations[index].messages.append(message)
+        if conversations[index].messages.count == 1, role == .user {
+            conversations[index].title = String(trimmed.prefix(60))
+            persistMetadata(conversations[index])
+        }
+        conversations[index].updatedAt = Date()
+        persist(conversations[index])
+    }
+
+    /// Appends a lightweight call-end summary line to the conversation timeline.
+    func appendVoiceCallSummaryMarker(durationSeconds: Int, turnCount: Int, in conversationID: UUID) {
+        guard turnCount > 0,
+              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        let summary = VoiceCallSummaryFormatter.timelineSummaryText(durationSeconds: durationSeconds)
+        let message = DesktopMessage(role: .assistant, text: summary, state: .complete)
+        conversations[index].messages.append(message)
+        conversations[index].updatedAt = Date()
+        persist(conversations[index])
+    }
 }

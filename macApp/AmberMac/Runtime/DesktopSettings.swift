@@ -156,11 +156,19 @@ final class DesktopSettings {
             persist()
         }
     }
+    var voiceSettings: DesktopVoiceSettings {
+        didSet {
+            if !isInitializing { persistVoiceSettings() }
+        }
+    }
     private(set) var auxiliaryModelIDs: [String: UUID]
     private(set) var settingsRecoveryMessage: String?
     private(set) var hasSettingsRecoveryCopy: Bool
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let credentials: any DesktopCredentialStore
+    @ObservationIgnored let voiceSecrets: any DesktopVoiceSecretStore
+    @ObservationIgnored let loadCodexTokens: (String) -> IOSCodexAuthTokens?
+    @ObservationIgnored let loadSIWCCredentials: (String) -> DesktopSIWCCredentials?
     @ObservationIgnored private var isInitializing = true
 
     private struct Record: Codable {
@@ -187,9 +195,18 @@ final class DesktopSettings {
         var agentRunMinutes: Int?
     }
 
-    init(defaults: UserDefaults = .standard, credentials: any DesktopCredentialStore = DesktopKeychain()) {
+    init(
+        defaults: UserDefaults = .standard,
+        credentials: any DesktopCredentialStore = DesktopKeychain(),
+        voiceSecrets: any DesktopVoiceSecretStore = DesktopKeychainVoiceSecretStore(),
+        loadCodexTokens: @escaping (String) -> IOSCodexAuthTokens? = { IOSCodexAuthStore.load(providerId: $0) },
+        loadSIWCCredentials: @escaping (String) -> DesktopSIWCCredentials? = { DesktopSIWCAuthStore.load(providerId: $0) }
+    ) {
         self.defaults = defaults
         self.credentials = credentials
+        self.voiceSecrets = voiceSecrets
+        self.loadCodexTokens = loadCodexTokens
+        self.loadSIWCCredentials = loadSIWCCredentials
         let persistedData = defaults.data(forKey: Self.persistedSettingsKey)
         hasSettingsRecoveryCopy = defaults.data(forKey: Self.recoverySettingsKey) != nil
         let record = persistedData.flatMap { try? JSONDecoder().decode(Record.self, from: $0) }
@@ -223,6 +240,12 @@ final class DesktopSettings {
         notificationsEnabled = record?.notificationsEnabled ?? false
         speechVoiceIdentifier = record?.speechVoiceIdentifier ?? ""
         storedSpeechRate = min(0.6, max(0.2, record?.speechRate ?? 0.5))
+        if let voiceData = defaults.data(forKey: Self.voiceSettingsDefaultsKey),
+           let decodedVoice = try? JSONDecoder().decode(DesktopVoiceSettings.self, from: voiceData) {
+            voiceSettings = decodedVoice
+        } else {
+            voiceSettings = DesktopVoiceSettings()
+        }
         auxiliaryModelIDs = record?.auxiliaryModelIDs ?? [:]
         repairSelection()
         isInitializing = false
@@ -411,6 +434,12 @@ final class DesktopSettings {
 
     private static func isLoopback(_ host: String) -> Bool {
         host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1"
+    }
+
+    private func persistVoiceSettings() {
+        if let data = try? JSONEncoder().encode(voiceSettings) {
+            defaults.set(data, forKey: Self.voiceSettingsDefaultsKey)
+        }
     }
 
     private func persist() {

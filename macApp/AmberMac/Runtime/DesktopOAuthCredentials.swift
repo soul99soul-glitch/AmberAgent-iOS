@@ -37,4 +37,12 @@ enum IOSCredentialSideTable {
         let status = SecItemDelete(query(key) as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
     }
+
+    static func ttsApiKey(profileId: String) -> String {
+        "voice.tts.\(profileId).apiKey"
+    }
+
+    static func voiceAsrApiKey() -> String {
+        "voice.asr.apiKey"
+    }
 }

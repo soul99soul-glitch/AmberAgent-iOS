@@ -15,6 +15,13 @@ struct DesktopComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if workspace.voiceCall.keepsCallSurfaceVisible {
+                DesktopVoiceCallTalkBar(
+                    session: workspace.voiceCall,
+                    ttsLevelMeter: workspace.speech.levelMeter
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else {
             VStack(alignment: .leading, spacing: 10) {
                 if !workspace.selectedConversationActiveTasks.isEmpty {
                     activeTasksBar
@@ -174,6 +181,21 @@ struct DesktopComposer: View {
                             .accessibilityLabel("停止生成")
                             .keyboardShortcut(".", modifiers: .command)
                         }
+                        Button {
+                            Task { await workspace.voiceCall.startCall(workspace: workspace) }
+                        } label: {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(DesktopTheme.accentInk)
+                                .frame(width: 32, height: 32)
+                                .background(DesktopTheme.honeySoft, in: Circle())
+                        }
+                        .buttonStyle(DesktopPressButtonStyle())
+                        .disabled(workspace.isLoading || workspace.isLoadingSelectedConversation || workspace.selectedConversationUnavailable || workspace.isManagingBackup)
+                        .help("发起语音通话（\(workspace.settings.voiceSettings.callEngineMode.title)）")
+                        .accessibilityLabel("发起语音通话")
+                        .accessibilityIdentifier("start-voice-call")
+
                         Button { submit() } label: {
                             DesktopSendGlyph(enabled: !sendDisabled, glint: workspace.draft.trimmingCharacters(in: .whitespacesAndNewlines) == "琥珀")
                         }
@@ -195,6 +217,7 @@ struct DesktopComposer: View {
             .dropDestination(for: URL.self) { urls, _ in
                 workspace.dropFiles(urls)
             } isTargeted: { fileDropTargeted = $0 }
+            }
             HStack(spacing: 8) {
                 Text("/ 斜杠指令 · ⌘K 命令面板")
                     .font(.system(size: 11.5))

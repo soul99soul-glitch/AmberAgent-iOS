@@ -1,0 +1,881 @@
+import AVFoundation
+import Foundation
+import XCTest
+@testable import AmberMac
+
+@MainActor
+final class DesktopVoiceAndRealtimeTests: XCTestCase {
+
+    override func tearDown() {
+        VoiceCallRuntimeRegistry.shared.resetForTesting()
+        super.tearDown()
+    }
+
+    // MARK: - Helpers & Stubs
+
+    private func makeSettings(
+        defaults: UserDefaults? = nil,
+        credentials: DesktopMemoryCredentials = DesktopMemoryCredentials(),
+        voiceSecrets: DesktopMemoryVoiceSecretStore = DesktopMemoryVoiceSecretStore(),
+        codexTokens: [String: IOSCodexAuthTokens] = [:],
+        siwcCreds: [String: DesktopSIWCCredentials] = [:]
+    ) -> DesktopSettings {
+        DesktopSettings(
+            defaults: defaults ?? UserDefaults(suiteName: "amber.mac.voice.tests.\(UUID().uuidString)")!,
+            credentials: credentials,
+            voiceSecrets: voiceSecrets,
+            loadCodexTokens: { codexTokens[$0] },
+            loadSIWCCredentials: { siwcCreds[$0] }
+        )
+    }
+
+    private struct StubCredentialProvider: CodexRealtimeCredentialProviding {
+        let handler: @Sendable (Bool) async throws -> CodexRealtimeCredentials
+
+        init(result: Result<CodexRealtimeCredentials, Error>) {
+            self.handler = { _ in try result.get() }
+        }
+
+        init(handler: @escaping @Sendable (Bool) async throws -> CodexRealtimeCredentials) {
+            self.handler = handler
+        }
+
+        func resolveCredentials(forceRefresh: Bool) async throws -> CodexRealtimeCredentials {
+            try await handler(forceRefresh)
+        }
+    }
+
+    private actor StubHTTPTransport: CodexRealtimeHTTPTransport {
+        private var responses: [(Data, HTTPURLResponse)]
+        private(set) var requests: [URLRequest] = []
+
+        init(responses: [(Data, HTTPURLResponse)]) {
+            self.responses = responses
+        }
+
+        func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            requests.append(request)
+            guard !responses.isEmpty else {
+                throw CodexRealtimeError.httpFailure(statusCode: 500, message: "No stubbed response")
+            }
+            return responses.removeFirst()
+        }
+
+        func recordedRequests() -> [URLRequest] { requests }
+    }
+
+    private actor SleepRecorder {
+        private var delays: [Int] = []
+        func record(_ ms: Int) { delays.append(ms) }
+        func recorded() -> [Int] { delays }
+    }
+
+    private final class FakeWebSocketConnection: CodexRealtimeWebSocketConnection, @unchecked Sendable {
+        private let lock = NSLock()
+        private var incoming: [String] = []
+        private var waitingContinuation: CheckedContinuation<String, Error>?
+        private var closed = false
+        private var sentMessages: [String] = []
+
+        func pushIncoming(_ text: String) {
+            let cont: CheckedContinuation<String, Error>? = lock.withLock {
+                if let waiting = waitingContinuation {
+                    waitingContinuation = nil
+                    return waiting
+                }
+                incoming.append(text)
+                return nil
+            }
+            cont?.resume(returning: text)
+        }
+
+        func recordedSent() -> [String] {
+            lock.withLock { sentMessages }
+        }
+
+        func sendText(_ text: String) async throws {
+            let isClosed = lock.withLock { () -> Bool in
+                if closed { return true }
+                sentMessages.append(text)
+                return false
+            }
+            if isClosed {
+                throw CodexRealtimeError.sidebandNotConnected
+            }
+        }
+
+        func receiveText() async throws -> String {
+            try await withCheckedThrowingContinuation { cont in
+                let immediate: Result<String, Error>? = lock.withLock {
+                    if !incoming.isEmpty {
+                        return .success(incoming.removeFirst())
+                    }
+                    if closed {
+                        return .failure(CancellationError())
+                    }
+                    waitingContinuation = cont
+                    return nil
+                }
+                if let immediate {
+                    cont.resume(with: immediate)
+                }
+            }
+        }
+
+        func close(code: URLSessionWebSocketTask.CloseCode) {
+            let cont: CheckedContinuation<String, Error>? = lock.withLock {
+                closed = true
+                let waiting = waitingContinuation
+                waitingContinuation = nil
+                return waiting
+            }
+            cont?.resume(throwing: CancellationError())
+        }
+    }
+
+    private actor ScriptedWebSocketConnector: CodexRealtimeWebSocketConnector {
+        private var outcomes: [Result<any CodexRealtimeWebSocketConnection, Error>]
+        private var requests: [URLRequest] = []
+
+        init(outcomes: [Result<any CodexRealtimeWebSocketConnection, Error>]) {
+            self.outcomes = outcomes
+        }
+
+        func connect(request: URLRequest) async throws -> any CodexRealtimeWebSocketConnection {
+            requests.append(request)
+            guard !outcomes.isEmpty else {
+                throw CodexRealtimeWebSocketConnectError.transport("No scripted outcome")
+            }
+            return try outcomes.removeFirst().get()
+        }
+
+        func capturedRequests() -> [URLRequest] { requests }
+    }
+
+    @MainActor
+    private final class StubPeerEngine: CodexRealtimePeerConnectionEngine {
+        var onConnectionLost: ((String) -> Void)?
+        var onRouteChanged: ((VoiceAudioRoute) -> Void)?
+        var connectCalls: [Bool] = []
+        var failFirstNonDirect = false
+        var offerSDPToEmit = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+        var receivedAnswerSDPs: [String] = []
+        var closeCount = 0
+
+        func connect(direct: Bool, exchangeOffer: @escaping (String) async throws -> String) async throws {
+            connectCalls.append(direct)
+            if !direct && failFirstNonDirect {
+                throw CodexRealtimeError.webRTCFailure("simulated VPN ICE failure")
+            }
+            let answer = try await exchangeOffer(offerSDPToEmit)
+            receivedAnswerSDPs.append(answer)
+        }
+
+        func setInputMuted(_ muted: Bool) {}
+        func setRemoteVolume(_ value: Double) {}
+        func toggleSpeakerRoute() {}
+        func currentAudioRoute() -> VoiceAudioRoute { .speaker }
+        func pollAudioLevels() async -> CodexRealtimeAudioLevels { CodexRealtimeAudioLevels(inputLevel: 0.1, outputLevel: 0.2) }
+        func close() { closeCount += 1 }
+    }
+
+    @MainActor
+    private final class StubDelegationExecutor: CodexRealtimeDelegationExecuting {
+        var receivedPrompts: [String] = []
+        var resultText: String = "主脑已完成查询"
+        var cancelCount = 0
+
+        func executeDelegation(prompt: String, onStatus: @escaping @MainActor (String?) -> Void) async throws -> String {
+            receivedPrompts.append(prompt)
+            onStatus("正在调用检索工具…")
+            return resultText
+        }
+
+        func cancelActiveDelegation() {
+            cancelCount += 1
+        }
+    }
+
+    private final class StubSpeechBackend: DesktopSpeechBackend {
+        var requests: [DesktopSpeechRequest] = []
+        var stopCount = 0
+
+        func voices() async -> [DesktopSpeechVoice] {
+            [DesktopSpeechVoice(id: "com.apple.voice.zh", name: "Tingting", language: "zh-CN")]
+        }
+
+        func speak(
+            _ request: DesktopSpeechRequest,
+            completion: @escaping @MainActor @Sendable (UUID, DesktopSpeechCompletion) -> Void
+        ) throws {
+            requests.append(request)
+            Task { @MainActor in
+                completion(request.id, .finished)
+            }
+        }
+
+        func stop() { stopCount += 1 }
+    }
+
+    private final class StubCloudTTSSynthesizer: CloudTTSSynthesizing, @unchecked Sendable {
+        private let lock = NSLock()
+        private var shouldFail: Bool
+        private var seenTexts: [String] = []
+
+        init(shouldFail: Bool = false) {
+            self.shouldFail = shouldFail
+        }
+
+        func recordedTexts() -> [String] { lock.withLock { seenTexts } }
+
+        func synthesize(
+            text: String,
+            profile: TtsEngineProfile,
+            apiKey: String?,
+            resolvedBaseUrl: String
+        ) async throws -> CloudTTSAudioChunk {
+            let fail = lock.withLock { () -> Bool in
+                seenTexts.append(text)
+                return shouldFail
+            }
+            if fail {
+                throw CloudTTSError.httpError(statusCode: 503, message: "Service Unavailable")
+            }
+            return CloudTTSAudioChunk(data: Data([0x49, 0x44, 0x33, 0x03]), formatHint: "mp3")
+        }
+    }
+
+    @MainActor
+    private final class StubPlaybackBackend: StreamingAudioPlaybackBackend {
+        var onFinishedChunk: (() -> Void)?
+        var onOutputLevelChanged: ((Float) -> Void)?
+        var playedChunks: [Data] = []
+        var interruptFadeMs: [Int] = []
+
+        func play(audioData: Data) throws {
+            playedChunks.append(audioData)
+            Task { @MainActor in
+                self.onFinishedChunk?()
+            }
+        }
+
+        func interrupt(fadeOutMs: Int) { interruptFadeMs.append(fadeOutMs) }
+        func stopImmediately() { interrupt(fadeOutMs: 0) }
+    }
+
+    @MainActor
+    private struct StubPermissionChecker: DesktopVoiceCallPermissionChecking {
+        let granted: Bool
+        let message: String?
+        let needsSettings: Bool
+
+        func ensurePermissions(requireSpeechRecognition: Bool) async -> (granted: Bool, message: String?, needsSettings: Bool) {
+            (granted, message, needsSettings)
+        }
+
+        func openSystemSettings() {}
+    }
+
+    @MainActor
+    private final class StubAudioPipeline: DesktopVoiceAudioPipelineControlling {
+        var currentRoute: VoiceAudioRoute = .headphones
+        var supportsAutomaticBargeIn: Bool = true
+        var isMuted: Bool = false
+        var onAudioBuffer: ((AVAudioPCMBuffer) -> Void)?
+        var onInputLevelChanged: ((Float) -> Void)?
+        var onSpeechActivityChanged: ((Bool) -> Void)?
+        var onBargeInDetected: (() -> Void)?
+        var onRouteChanged: ((VoiceAudioRoute) -> Void)?
+        var started = false
+
+        func start() async throws { started = true }
+        func stop() { started = false }
+        func setMuted(_ muted: Bool) { isMuted = muted }
+        func setAgentSpeaking(_ speaking: Bool, allowAutoBargeIn: Bool) {}
+        func playReadyCue() {}
+        func playSubtleThinkingCue() {}
+    }
+
+    @MainActor
+    private final class StubASRService: VoiceASRServiceProtocol {
+        var onPartialTranscript: ((String) -> Void)?
+        var onFinalTranscript: ((String) -> Void)?
+        var onError: ((String) -> Void)?
+        var isListening = false
+
+        func startListening(languageCode: String) { isListening = true }
+        func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {}
+        func notifySpeechActivity(_ isSpeaking: Bool) {}
+        func commitNow() {}
+        func stopListening() { isListening = false }
+    }
+
+    @MainActor
+    private final class StubCascadedTransport: VoiceCallTransport {
+        let transportName = "stub-cascaded"
+        var callbacks: VoiceCallTransportCallbacks?
+        var submittedTexts: [String] = []
+        var cancelCount = 0
+
+        func attach(callbacks: VoiceCallTransportCallbacks) { self.callbacks = callbacks }
+        func submitUserUtterance(_ text: String) async throws { submittedTexts.append(text) }
+        func cancelCurrentTurn() { cancelCount += 1 }
+        func stop() { callbacks = nil }
+    }
+
+    // MARK: - 1. Step 1 Wire Protocol: URL, Headers, Body, Empty Account ID Rejection
+
+    func testCreateCallRequestMatchesExactCodexRealtimeV3WireProtocol() throws {
+        let creds = CodexRealtimeCredentials(
+            accessToken: "secret-oauth-token",
+            accountId: "acct_macos_987",
+            providerId: DesktopCodexVoiceAuthSlot.providerId
+        )
+        let sessionId = "11111111-2222-3333-4444-555555555555"
+        let offerSDP = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+        let initialItems = [
+            CodexRealtimeInitialItem(role: .user, text: "帮我看一下日程"),
+            CodexRealtimeInitialItem(role: .assistant, text: "好的，我来看看。")
+        ]
+
+        let request = try CodexRealtimeWireProtocol.makeCreateCallRequest(
+            offerSDP: offerSDP,
+            voice: .juniper,
+            instructions: "你是 Amber。",
+            initialItems: initialItems,
+            credentials: creds,
+            sessionId: sessionId
+        )
+
+        XCTAssertEqual(request.httpMethod, "POST")
+        let comps = try XCTUnwrap(URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false))
+        XCTAssertEqual(comps.scheme, "https")
+        XCTAssertEqual(comps.host, "chatgpt.com")
+        XCTAssertEqual(comps.path, "/backend-api/codex/realtime/calls")
+        let query = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(query["intent"], "quicksilver")
+        XCTAssertEqual(query["architecture"], "avas")
+
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer secret-oauth-token")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "ChatGPT-Account-Id"), "acct_macos_987")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "OpenAI-Alpha"), "quicksilver=v2")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "originator"), "codex_cli_rs")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "x-session-id"), sessionId)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "session-id"), sessionId)
+
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(request.httpBody)) as? [String: Any])
+        XCTAssertEqual(body["sdp"] as? String, offerSDP)
+        let session = try XCTUnwrap(body["session"] as? [String: Any])
+        XCTAssertEqual(session["model"] as? String, "gpt-live-1.1-codex")
+        XCTAssertEqual(session["instructions"] as? String, "你是 Amber。")
+        XCTAssertNil(session["audio"], "Must omit session.audio for quicksilver=v2")
+        let delegation = try XCTUnwrap(session["delegation"] as? [String: Any])
+        XCTAssertEqual(delegation["type"] as? String, "client")
+        XCTAssertEqual(delegation["ack_filler"] as? Bool, true)
+        let items = try XCTUnwrap(session["initial_items"] as? [[String: Any]])
+        XCTAssertEqual(items.count, 2)
+
+        // When initialItems is empty, initial_items key must be omitted.
+        let emptyItemsReq = try CodexRealtimeWireProtocol.makeCreateCallRequest(
+            offerSDP: offerSDP,
+            instructions: "你是 Amber。",
+            initialItems: [],
+            credentials: creds,
+            sessionId: sessionId
+        )
+        let emptyBody = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(emptyItemsReq.httpBody)) as? [String: Any])
+        let emptySession = try XCTUnwrap(emptyBody["session"] as? [String: Any])
+        XCTAssertNil(emptySession["initial_items"])
+
+        // Empty ChatGPT-Account-Id must be rejected strictly.
+        let badCreds = CodexRealtimeCredentials(accessToken: "tok", accountId: "   ", providerId: "p")
+        XCTAssertThrowsError(
+            try CodexRealtimeWireProtocol.makeCreateCallRequest(
+                offerSDP: offerSDP,
+                instructions: "test",
+                credentials: badCreds,
+                sessionId: sessionId
+            )
+        ) { error in
+            XCTAssertEqual(error as? CodexRealtimeError, .missingAccountId)
+        }
+    }
+
+    // MARK: - 2. Answer SDP Unwrapping & RFC 4566 CRLF Normalization
+
+    func testDecodeAnswerSDPUnwrapsRawJSONAndNormalizesCRLF() throws {
+        let expected = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+
+        XCTAssertEqual(try CodexRealtimeWireProtocol.decodeAnswerSDP(from: Data(expected.utf8)), expected)
+        XCTAssertEqual(
+            try CodexRealtimeWireProtocol.decodeAnswerSDP(from: Data("\n  \nv=0\no=- 1 2 IN IP4 127.0.0.1\rs=-\nt=0 0".utf8)),
+            expected
+        )
+        XCTAssertEqual(
+            try CodexRealtimeWireProtocol.decodeAnswerSDP(from: Data(#"{"sdp":"v=0\no=- 1 2 IN IP4 127.0.0.1\ns=-\nt=0 0"}"#.utf8)),
+            expected
+        )
+        XCTAssertEqual(
+            try CodexRealtimeWireProtocol.decodeAnswerSDP(from: Data(#"{"answer":{"sdp":"v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0"}}"#.utf8)),
+            expected
+        )
+        XCTAssertEqual(
+            try CodexRealtimeWireProtocol.decodeAnswerSDP(from: Data(#"{"data":{"sdp":"v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"}}"#.utf8)),
+            expected
+        )
+        XCTAssertEqual(
+            try CodexRealtimeWireProtocol.decodeAnswerSDP(from: Data(#""v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0""#.utf8)),
+            expected
+        )
+
+        for invalid in ["", "  \r\n ", "v=00\r\n", #"{"sdp":"bad"}"#, #""bad""#, #"{"broken":"#] {
+            XCTAssertThrowsError(try CodexRealtimeWireProtocol.decodeAnswerSDP(from: Data(invalid.utf8))) { err in
+                XCTAssertEqual(err as? CodexRealtimeError, .invalidAnswerSDP)
+            }
+        }
+    }
+
+    // MARK: - 3. Location Header Extraction & Path Traversal Defense
+
+    func testExtractCallIdValidatesRtcAndUuidAndBlocksPathTraversal() throws {
+        XCTAssertEqual(
+            try CodexRealtimeWireProtocol.extractCallId(fromLocationHeader: "https://chatgpt.com/backend-api/codex/realtime/calls/rtc_mac_001"),
+            "rtc_mac_001"
+        )
+        XCTAssertEqual(
+            try CodexRealtimeWireProtocol.extractCallId(fromLocationHeader: "/v1/realtime/calls/550e8400-e29b-41d4-a716-446655440000?a=1"),
+            "550e8400-e29b-41d4-a716-446655440000"
+        )
+
+        for bad in [nil, "", "../rtc_123", "/calls/rtc_123/..", "/calls/%2e%2e/rtc_123", "/calls/rtc_123%2fadmin", "/calls/rtc_"] as [String?] {
+            XCTAssertThrowsError(try CodexRealtimeWireProtocol.extractCallId(fromLocationHeader: bad))
+        }
+    }
+
+    // MARK: - 4. Step 2 Sideband 404 Backoff [100, 300, 800] & Headers
+
+    func testSideband404BackoffRetriesAndCarriesRequiredHeaders() async throws {
+        let sleepRecorder = SleepRecorder()
+        let ws = FakeWebSocketConnection()
+        let connector = ScriptedWebSocketConnector(outcomes: [
+            .failure(CodexRealtimeWebSocketConnectError.httpStatus(404, "Not Found")),
+            .failure(CodexRealtimeWebSocketConnectError.httpStatus(404, "Not Found")),
+            .success(ws)
+        ])
+        let creds = CodexRealtimeCredentials(accessToken: "tok_ws", accountId: "acct_ws", providerId: DesktopCodexVoiceAuthSlot.providerId)
+        let client = CodexRealtimeSignalingClient(
+            credentialProvider: StubCredentialProvider(result: .success(creds)),
+            httpTransport: StubHTTPTransport(responses: []),
+            webSocketConnector: connector,
+            retryDelaysMs: [100, 300, 800],
+            sleepFn: { ms in await sleepRecorder.record(ms) }
+        )
+
+        try await client.attachSideband(
+            callId: "rtc_ws_001",
+            sessionId: "sess-mac-1",
+            credentials: creds,
+            onEvent: { _ in },
+            onDisconnect: { _ in }
+        )
+
+        let sleeps = await sleepRecorder.recorded()
+        XCTAssertEqual(sleeps, [100, 300])
+        let reqs = await connector.capturedRequests()
+        XCTAssertEqual(reqs.count, 3)
+        XCTAssertEqual(reqs.first?.url?.absoluteString, "wss://api.openai.com/v1/live/rtc_ws_001")
+        XCTAssertEqual(reqs.first?.value(forHTTPHeaderField: "Authorization"), "Bearer tok_ws")
+        XCTAssertEqual(reqs.first?.value(forHTTPHeaderField: "ChatGPT-Account-Id"), "acct_ws")
+        XCTAssertEqual(reqs.first?.value(forHTTPHeaderField: "OpenAI-Alpha"), "quicksilver=v2")
+        XCTAssertEqual(reqs.first?.value(forHTTPHeaderField: "originator"), "codex_cli_rs")
+        XCTAssertEqual(reqs.first?.value(forHTTPHeaderField: "x-session-id"), "sess-mac-1")
+        XCTAssertEqual(reqs.first?.value(forHTTPHeaderField: "session-id"), "sess-mac-1")
+
+        await client.closeGracefully()
+        XCTAssertEqual(ws.recordedSent().last, #"{"type":"session.close"}"#)
+    }
+
+    // MARK: - 5. Step 3 Frameless Bidi 7 Events & 500-Byte UTF-8 Character-Boundary Chunking
+
+    func testParseAllSevenFramelessBidiEventsAndChunkUTF8SafelyAt500Bytes() {
+        XCTAssertEqual(
+            CodexRealtimeWireProtocol.parseServerEvent(from: #"{"type":"session.started","session":{"id":"s1"}}"#),
+            .sessionStarted(sessionId: "s1")
+        )
+        XCTAssertEqual(
+            CodexRealtimeWireProtocol.parseServerEvent(from: #"{"type":"session.updated","session":{"id":"s1"}}"#),
+            .sessionUpdated(sessionId: "s1")
+        )
+        XCTAssertEqual(
+            CodexRealtimeWireProtocol.parseServerEvent(from: #"{"type":"input_transcript.added","item":{"id":"u1","text":"查一下明天天气"}}"#),
+            .inputTranscriptAdded(itemId: "u1", text: "查一下明天天气")
+        )
+        XCTAssertEqual(
+            CodexRealtimeWireProtocol.parseServerEvent(from: #"{"type":"output_transcript.added","item":{"id":"a1","text":"好的，正在查"}}"#),
+            .outputTranscriptAdded(itemId: "a1", text: "好的，正在查")
+        )
+        XCTAssertEqual(
+            CodexRealtimeWireProtocol.parseServerEvent(from: #"{"type":"turn.done","turn":{"id":"t1","role":"user","transcript":"查天气"}}"#),
+            .turnDone(role: .user, transcript: "查天气", itemId: "t1")
+        )
+        XCTAssertEqual(
+            CodexRealtimeWireProtocol.parseServerEvent(from: #"{"type":"delegation.created","item":{"id":"del_1","type":"delegation","target":"client","content":[{"type":"text","text":"查北京天气"}]}}"#),
+            .delegationCreated(itemId: "del_1", target: "client", prompt: "查北京天气")
+        )
+        XCTAssertEqual(
+            CodexRealtimeWireProtocol.parseServerEvent(from: #"{"type":"error","error":{"code":"rate_limit","message":"请求过多"}}"#),
+            .error(code: "rate_limit", message: "请求过多")
+        )
+
+        // 500-byte UTF-8 safe chunking with 3-byte Chinese chars and 4-byte emoji (👨‍👩‍👧‍👦).
+        let longText = String(repeating: "北京天气晴朗👨‍👩‍👧‍👦，温度二十二度。", count: 40)
+        let chunks = CodexRealtimeTextChunker.chunkUTF8(longText, maxBytes: 500)
+        XCTAssertGreaterThan(chunks.count, 1)
+        for chunk in chunks {
+            XCTAssertLessThanOrEqual(chunk.utf8.count, 500)
+            XCTAssertFalse(chunk.isEmpty)
+        }
+        XCTAssertEqual(chunks.joined(), longText)
+    }
+
+    // MARK: - 6. Direct WebRTC Retry (VPN Bypass) & Delegation Loop
+
+    func testRealtimeTransportRetriesDirectWebRTCAndExecutesDelegationLoop() async throws {
+        let creds = CodexRealtimeCredentials(accessToken: "tok_rt", accountId: "acct_rt", providerId: DesktopCodexVoiceAuthSlot.providerId)
+        let okResponse = HTTPURLResponse(
+            url: CodexRealtimeWireProtocol.makeCreateCallURL(),
+            statusCode: 201,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Location": "https://chatgpt.com/backend-api/codex/realtime/calls/rtc_loop_01"]
+        )!
+        let answerBody = #"{"sdp":"v=0\no=- 10 2 IN IP4 127.0.0.1\ns=-\nt=0 0"}"#
+        let ws = FakeWebSocketConnection()
+        let client = CodexRealtimeSignalingClient(
+            credentialProvider: StubCredentialProvider(result: .success(creds)),
+            httpTransport: StubHTTPTransport(responses: [(Data(answerBody.utf8), okResponse)]),
+            webSocketConnector: ScriptedWebSocketConnector(outcomes: [.success(ws)]),
+            retryDelaysMs: [10]
+        )
+
+        let peer = StubPeerEngine()
+        peer.failFirstNonDirect = true
+        let delegation = StubDelegationExecutor()
+        delegation.resultText = String(repeating: "已完成本地日程查询并整理结果。", count: 30)
+
+        let transport = DesktopCodexRealtimeVoiceTransport(
+            signalingClient: client,
+            peerEngine: peer,
+            delegationExecutor: delegation,
+            instructions: "测试"
+        )
+        var statusUpdates: [(String?, Bool)] = []
+        transport.attach(callbacks: VoiceCallTransportCallbacks(
+            onAssistantTextDelta: { _ in },
+            onAssistantTurnCompleted: {},
+            onAssistantTurnFailed: { _ in },
+            onStatusChanged: { line, acting in statusUpdates.append((line, acting)) }
+        ))
+
+        try await transport.start()
+        XCTAssertEqual(peer.connectCalls, [false, true], "Should retry once with direct=true after WebRTC failure")
+
+        // Push delegation.created from server and wait deterministically for chunked delegation.context_append frames.
+        ws.pushIncoming(#"{"type":"delegation.created","item":{"id":"del_99","type":"delegation","target":"client","content":[{"type":"text","text":"查一下我明天的日程"}]}}"#)
+        for _ in 0..<50 {
+            if ws.recordedSent().count >= 2 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertEqual(delegation.receivedPrompts, ["查一下我明天的日程"])
+        let sent = ws.recordedSent()
+        XCTAssertGreaterThan(sent.count, 1, "Long Chinese delegation output must be split into multiple 500B chunks")
+        var reassembled = ""
+        for payload in sent {
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
+            XCTAssertEqual(obj["type"] as? String, "delegation.context_append")
+            XCTAssertEqual(obj["delegation_item_id"] as? String, "del_99")
+            let chunkText = try XCTUnwrap(obj["text"] as? String)
+            XCTAssertLessThanOrEqual(chunkText.utf8.count, 500)
+            reassembled += chunkText
+        }
+        XCTAssertEqual(reassembled, delegation.resultText)
+
+        transport.stop()
+    }
+
+    // MARK: - 7. Standalone Voice Auth Slot Isolation & SIWC Distinction
+
+    func testStandaloneCodexVoiceSlotIsolatedFromSIWCChatProvider() throws {
+        XCTAssertEqual(DesktopVoiceCallEngineMode.codexRealtime.title, "ChatGPT 极速语音")
+        XCTAssertEqual(DesktopCodexVoiceAuthSlot.providerId, "__amber_codex_voice__")
+
+        let siwcID = UUID()
+        let siwcProvider = DesktopProviderConfiguration(
+            id: siwcID,
+            name: "OpenAI SIWC",
+            kind: .responses,
+            baseURL: DesktopChatGPTSIWCConstants.apiBaseURL,
+            models: [DesktopModelConfiguration(modelID: "gpt-5")],
+            authMode: .chatgptSiwc
+        )
+        let siwcCreds = DesktopSIWCCredentials(
+            accessToken: "siwc_tok",
+            refreshToken: "siwc_ref",
+            idToken: nil,
+            clientId: "client_1",
+            extAgentHostId: "urn:uuid:11111111-1111-1111-1111-111111111111",
+            expiresAtMillis: 9_999_999_999_999,
+            earliestRefreshAtMillis: 0,
+            scopes: DesktopChatGPTSIWCConstants.scopes,
+            subject: "sub-1",
+            email: "siwc-user@example.com",
+            name: "SIWC User",
+            planType: "plus",
+            pendingVerificationAtMillis: nil
+        )
+
+        // Case A: SIWC signed in, no Codex voice slot -> SIWC email detected, Codex voice nil.
+        let settingsNoCodex = makeSettings(
+            siwcCreds: [siwcID.uuidString.lowercased(): siwcCreds]
+        )
+        try settingsNoCodex.saveProvider(siwcProvider, apiKey: "")
+        XCTAssertNil(settingsNoCodex.signedInCodexVoiceAccount())
+        XCTAssertEqual(settingsNoCodex.signedInChatGptSiwcEmail(), "siwc-user@example.com")
+
+        // Case B: Standalone __amber_codex_voice__ slot signed in alongside SIWC -> both coexist cleanly.
+        let voiceTokens = IOSCodexAuthTokens(
+            accessToken: "codex_voice_tok",
+            refreshToken: "codex_voice_ref",
+            expiresAtMillis: 9_999_999_999_999,
+            accountId: "acct_voice_only",
+            email: "voice@example.com",
+            planType: "pro",
+            idToken: nil
+        )
+        let settingsWithVoiceSlot = makeSettings(
+            codexTokens: [DesktopCodexVoiceAuthSlot.providerId: voiceTokens],
+            siwcCreds: [siwcID.uuidString.lowercased(): siwcCreds]
+        )
+        try settingsWithVoiceSlot.saveProvider(siwcProvider, apiKey: "")
+        let voiceAccount = try XCTUnwrap(settingsWithVoiceSlot.signedInCodexVoiceAccount())
+        XCTAssertEqual(voiceAccount.providerId, DesktopCodexVoiceAuthSlot.providerId)
+        XCTAssertEqual(voiceAccount.accountId, "acct_voice_only")
+        XCTAssertEqual(voiceAccount.displayLabel, "voice@example.com · pro")
+        XCTAssertEqual(settingsWithVoiceSlot.signedInChatGptSiwcEmail(), "siwc-user@example.com")
+    }
+
+    // MARK: - 8. Phase 1 Unified Streaming TTS + Keychain Isolation + Automatic Fallback
+
+    func testCloudTTSProfileUsesKeychainOnlyAndFallsBackToSystemOnCloudError() async throws {
+        let suiteName = "amber.mac.voice.tts.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let voiceSecrets = DesktopMemoryVoiceSecretStore()
+        let settings = makeSettings(defaults: defaults, voiceSecrets: voiceSecrets)
+
+        let profile = TtsEngineProfile(
+            id: "cloud-openai-tts",
+            name: "OpenAI 语音",
+            provider: .openaiCompatible,
+            baseUrl: "https://api.openai.com/v1",
+            apiKeyRef: nil,
+            linkedChatProviderId: nil,
+            groupId: nil,
+            model: "gpt-4o-mini-tts",
+            voiceId: "coral",
+            speed: 1.0,
+            instructions: "",
+            streaming: true
+        )
+        let saved = settings.upsertTtsProfile(profile, apiKey: "sk-super-secret-tts-key", activate: true)
+        XCTAssertNotNil(saved)
+        XCTAssertEqual(settings.activeTtsProfile().id, "cloud-openai-tts")
+        XCTAssertEqual(settings.resolvedTtsApiKey(for: try XCTUnwrap(saved)), "sk-super-secret-tts-key")
+
+        // Verify raw API key NEVER leaks into UserDefaults.
+        let storedBlob = defaults.data(forKey: DesktopSettings.voiceSettingsDefaultsKey)
+        let blobString = storedBlob.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        XCTAssertFalse(blobString.contains("sk-super-secret-tts-key"))
+
+        // Verify cloud failure falls back transparently to system speech backend.
+        let systemBackend = StubSpeechBackend()
+        let failingSynth = StubCloudTTSSynthesizer(shouldFail: true)
+        let playbackBackend = StubPlaybackBackend()
+        let cloudPlayer = StreamingAudioPlayer(synthesizer: failingSynth, backend: playbackBackend, maxPrefetch: 2)
+        let player = DesktopSpeechPlayer(settings: settings, backend: systemBackend, cloudPlayer: cloudPlayer)
+
+        XCTAssertTrue(player.speak(text: "你好世界。这是第二句测试。", messageID: UUID()))
+        for _ in 0..<50 {
+            if !systemBackend.requests.isEmpty && player.fallbackNotice != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertFalse(failingSynth.recordedTexts().isEmpty)
+        XCTAssertFalse(systemBackend.requests.isEmpty, "Cloud TTS error must fall back to system speech backend")
+        XCTAssertNotNil(player.fallbackNotice)
+    }
+
+    @MainActor
+    private final class StubTextProvider: DesktopTextProvider {
+        func start(
+            configuration: DesktopProviderConfiguration,
+            apiKey: String,
+            messages: [DesktopMessage],
+            responseID: UUID
+        ) throws -> DesktopGeneration {
+            let gen = DesktopGeneration()
+            gen.yield(.complete)
+            return gen
+        }
+    }
+
+    // MARK: - 9. Phase 2 Voice Call State Machine, Stop vs Backchannel, Spoken Prompt Injection
+
+    func testVoiceCallStateMachineDistinguishesStopVsBackchannelAndScopesSpokenPrompt() async throws {
+        let settings = makeSettings()
+        let conversation = DesktopConversation(title: "语音测试")
+        let workspace = DesktopWorkspace(
+            settings: settings,
+            storage: DesktopMemoryConversationStorage([conversation]),
+            provider: StubTextProvider(),
+            initialConversations: [conversation]
+        )
+        let convID = try XCTUnwrap(workspace.selectedID)
+
+        let systemBackend = StubSpeechBackend()
+        let speech = DesktopSpeechPlayer(settings: settings, backend: systemBackend)
+        let pipeline = StubAudioPipeline()
+        let asr = StubASRService()
+        let transport = StubCascadedTransport()
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: pipeline,
+            speechPlayer: speech,
+            asrFactory: { _ in asr },
+            transportFactory: { transport }
+        )
+
+        // Before call starts: spoken prompt must NOT be injected.
+        let beforeMessages = try workspace.requestMessages(
+            [DesktopMessage(role: .user, text: "你好")],
+            conversationID: convID,
+            configuration: try XCTUnwrap(settings.selectedProvider)
+        )
+        XCTAssertFalse(beforeMessages.first?.text.contains(VoiceCallPromptPolicy.spokenStylePrompt) ?? false)
+
+        await session.startCall(workspace: workspace)
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertTrue(pipeline.started)
+
+        // During active call: spoken prompt IS injected for this conversation.
+        let duringMessages = try workspace.requestMessages(
+            [DesktopMessage(role: .user, text: "你好")],
+            conversationID: convID,
+            configuration: try XCTUnwrap(settings.selectedProvider)
+        )
+        XCTAssertTrue(duringMessages.first?.text.contains(VoiceCallPromptPolicy.spokenStylePrompt) ?? false)
+
+        // User speaks -> thinking -> acting -> speaking.
+        session.handleCommittedUserTranscript("帮我查一下今天日程")
+        XCTAssertEqual(session.phase, .thinking)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(transport.submittedTexts, ["帮我查一下今天日程"])
+
+        transport.callbacks?.onStatusChanged("正在调用 calendar_list…", true)
+        XCTAssertEqual(session.phase, .acting)
+
+        transport.callbacks?.onAssistantTextDelta("今天下午三点有一个产品评审会。")
+        XCTAssertEqual(session.phase, .speaking)
+
+        // Lightweight backchannel ("嗯" / "好的") during speaking must NOT cancel turn or submit new turn.
+        session.handleCommittedUserTranscript("嗯")
+        XCTAssertEqual(transport.cancelCount, 0)
+        XCTAssertEqual(transport.submittedTexts.count, 1)
+        XCTAssertEqual(session.phase, .speaking)
+
+        // Explicit stop command ("停" / "别说了") immediately aborts without submitting a new turn.
+        session.handleCommittedUserTranscript("别说了")
+        XCTAssertEqual(transport.cancelCount, 1)
+        XCTAssertEqual(transport.submittedTexts.count, 1)
+        XCTAssertEqual(session.phase, .listening)
+
+        // Hang up -> revokes spoken prompt and stops pipeline.
+        session.endCall()
+        XCTAssertFalse(pipeline.started)
+        let afterMessages = try workspace.requestMessages(
+            [DesktopMessage(role: .user, text: "你好")],
+            conversationID: convID,
+            configuration: try XCTUnwrap(settings.selectedProvider)
+        )
+        XCTAssertFalse(afterMessages.first?.text.contains(VoiceCallPromptPolicy.spokenStylePrompt) ?? false)
+    }
+
+    func testVoiceCallPermissionDeniedEntersInlineFailedState() async {
+        let settings = makeSettings()
+        let workspace = DesktopWorkspace(
+            settings: settings,
+            storage: DesktopMemoryConversationStorage(),
+            provider: StubTextProvider()
+        )
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: false, message: "需要麦克风权限", needsSettings: true),
+            audioPipeline: StubAudioPipeline(),
+            speechPlayer: DesktopSpeechPlayer(settings: settings, backend: StubSpeechBackend()),
+            asrFactory: { _ in StubASRService() },
+            transportFactory: { StubCascadedTransport() }
+        )
+
+        await session.startCall(workspace: workspace)
+        XCTAssertEqual(session.phase, .failed)
+        XCTAssertTrue(session.requiresSettingsRedirect)
+        XCTAssertEqual(session.errorMessage, "需要麦克风权限")
+        XCTAssertTrue(session.keepsCallSurfaceVisible)
+
+        session.dismissFailedState()
+        XCTAssertEqual(session.phase, .idle)
+    }
+
+    func testCreateCallRetries401WithForceRefreshAndExtractsJWTAccountId() async throws {
+        // Build unsigned test JWT containing https://api.openai.com/auth.chatgpt_account_id
+        let header = Data(#"{"alg":"RS256","typ":"JWT"}"#.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let payload = Data(#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_from_jwt_42"}}"#.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let fakeJWT = "\(header).\(payload).sig"
+        XCTAssertEqual(DesktopCodexRealtimeCredentialProvider.extractAccountIdFromJWT(fakeJWT), "acct_from_jwt_42")
+
+        let unauthorized = HTTPURLResponse(
+            url: CodexRealtimeWireProtocol.makeCreateCallURL(),
+            statusCode: 401,
+            httpVersion: "HTTP/1.1",
+            headerFields: nil
+        )!
+        let ok = HTTPURLResponse(
+            url: CodexRealtimeWireProtocol.makeCreateCallURL(),
+            statusCode: 201,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Location": "https://chatgpt.com/backend-api/codex/realtime/calls/rtc_retry_401"]
+        )!
+        let http = StubHTTPTransport(responses: [
+            (Data(#"{"error":{"message":"expired"}}"#.utf8), unauthorized),
+            (Data("v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n".utf8), ok)
+        ])
+        let credProvider = StubCredentialProvider { forceRefresh in
+            CodexRealtimeCredentials(
+                accessToken: forceRefresh ? "fresh_tok" : "stale_tok",
+                accountId: "acct_from_jwt_42",
+                providerId: DesktopCodexVoiceAuthSlot.providerId
+            )
+        }
+        let client = CodexRealtimeSignalingClient(credentialProvider: credProvider, httpTransport: http)
+        let result = try await client.createCall(
+            offerSDP: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+            instructions: "test"
+        )
+        XCTAssertEqual(result.callId, "rtc_retry_401")
+        XCTAssertEqual(result.credentials.accessToken, "fresh_tok")
+        let reqs = await http.recordedRequests()
+        XCTAssertEqual(reqs.count, 2)
+        XCTAssertEqual(reqs[0].value(forHTTPHeaderField: "Authorization"), "Bearer stale_tok")
+        XCTAssertEqual(reqs[1].value(forHTTPHeaderField: "Authorization"), "Bearer fresh_tok")
+    }
+}

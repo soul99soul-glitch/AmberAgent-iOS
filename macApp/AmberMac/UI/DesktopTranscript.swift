@@ -608,7 +608,9 @@ private struct DesktopMessageRow: View, Equatable {
                             .foregroundStyle(DesktopTheme.inkSecondary)
                         }
                     }
-                    actionButtons.opacity(hovering || menuOpen ? 1 : 0).allowsHitTesting(hovering || menuOpen)
+                    let isReadingThisMessage = speech.isSpeaking && speech.currentMessageID == message.id
+                    actionButtons.opacity(hovering || menuOpen || isReadingThisMessage ? 1 : 0)
+                        .allowsHitTesting(hovering || menuOpen || isReadingThisMessage)
                 }
                 .frame(height: 24)
             }
@@ -657,7 +659,9 @@ private struct DesktopMessageRow: View, Equatable {
                 if !orderedBlocks.isEmpty {
                     HStack(alignment: .bottom, spacing: 8) {
                         Spacer(minLength: 40)
-                        actionButtons.opacity(hovering || menuOpen ? 1 : 0).allowsHitTesting(hovering || menuOpen)
+                        let isReadingThisMessage = speech.isSpeaking && speech.currentMessageID == message.id
+                    actionButtons.opacity(hovering || menuOpen || isReadingThisMessage ? 1 : 0)
+                        .allowsHitTesting(hovering || menuOpen || isReadingThisMessage)
                         VStack(alignment: .trailing, spacing: 10) {
                             ForEach(Array(orderedBlocks.enumerated()), id: \.offset) { _, block in
                                 userBlockView(block)
@@ -877,6 +881,24 @@ private struct DesktopMessageRow: View, Equatable {
     private var actionButtons: some View {
         HStack(spacing: 2) {
             let copyText = message.plainDisplayText
+            if message.role == .assistant, !copyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let isReadingThis = speech.isSpeaking && speech.currentMessageID == message.id
+                Button {
+                    if isReadingThis {
+                        speech.stop()
+                    } else if !speech.speak(text: copyText, messageID: message.id) {
+                        speechError = speech.error ?? "无法开始朗读，请检查语音设置。"
+                    }
+                } label: {
+                    Image(systemName: isReadingThis ? "speaker.slash.fill" : "speaker.wave.2")
+                        .font(.system(size: 12))
+                        .frame(width: 24, height: 24)
+                        .foregroundStyle(isReadingThis ? DesktopTheme.accent : DesktopTheme.inkTertiary)
+                }
+                .buttonStyle(DesktopQuietButtonStyle())
+                .help(isReadingThis ? "停止朗读" : "朗读回复")
+                .accessibilityLabel(isReadingThis ? "停止朗读" : "朗读回复")
+            }
             if !copyText.isEmpty || !message.images.isEmpty {
                 Button {
                     if !copyText.isEmpty {

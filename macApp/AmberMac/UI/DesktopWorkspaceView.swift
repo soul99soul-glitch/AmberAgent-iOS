@@ -120,9 +120,17 @@ struct DesktopWorkspaceView: View {
                                 Button("重新读取") { workspace.reloadSelectedConversation() }
                             }
                         } else if workspace.selectedConversationHasMessages {
-                            DesktopSelectedTranscript(workspace: workspace, focusRequest: transcriptFocus, findRequest: findRequest)
-                                .id(workspace.selectedID)
-                                .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: 10)), removal: .opacity))
+                            ZStack(alignment: .bottom) {
+                                DesktopSelectedTranscript(workspace: workspace, focusRequest: transcriptFocus, findRequest: findRequest)
+                                    .id(workspace.selectedID)
+                                if workspace.voiceCall.isActive {
+                                    DesktopVoiceCallBottomGlow(
+                                        phase: workspace.voiceCall.phase,
+                                        isMuted: workspace.voiceCall.isMuted
+                                    )
+                                }
+                            }
+                            .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: 10)), removal: .opacity))
                         } else {
                             welcome
                                 .transition(.opacity.combined(with: .scale(scale: 0.985)))

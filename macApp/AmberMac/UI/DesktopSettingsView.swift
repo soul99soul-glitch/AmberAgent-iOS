@@ -187,7 +187,7 @@ struct DesktopSettingsView: View {
     }
 
     private var tabOptions: [(value: Int, title: String)] {
-        var options: [(value: Int, title: String)] = [(0, "服务商"), (1, "通用")]
+        var options: [(value: Int, title: String)] = [(0, "服务商"), (1, "通用"), (7, "语音与朗读")]
         if mcp != nil { options.append((2, "MCP")) }
         if plugins != nil { options.append((5, "插件")) }
         if syncWorkspace != nil { options.append((3, "同步")) }
@@ -239,6 +239,7 @@ struct DesktopSettingsView: View {
                 case 4: if let gateway { DesktopGatewaySettingsView(gateway: gateway).modifier(DesktopTabTransition(forward: tab > previousTab)) }
                 case 5: if let plugins { DesktopPluginsSettingsView(plugins: plugins, workspace: syncWorkspace).modifier(DesktopTabTransition(forward: tab > previousTab)) }
                 case 6: if let cloudSelf { DesktopCloudSelfSettingsView(store: cloudSelf).modifier(DesktopTabTransition(forward: tab > previousTab)) }
+                case 7: DesktopVoiceSettingsView(settings: settings, speech: speech).modifier(DesktopTabTransition(forward: tab > previousTab))
                 default: providers.modifier(DesktopTabTransition(forward: tab > previousTab))
                 }
             }

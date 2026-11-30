@@ -109,6 +109,7 @@ final class DesktopWorkspace {
     let storageUsageSources: [DesktopStorageUsage.Source]
     let imageGeneration: DesktopImageGeneration
     let speech: DesktopSpeechPlayer
+    let voiceCall: DesktopVoiceCallSession
     let searchSettings: DesktopSearchSettings
     let plugins: DesktopPluginStore
     /// DeepSeek 专属 `/boost` 的会话级开关。
@@ -438,6 +439,7 @@ final class DesktopWorkspace {
          webDAV: DesktopWebDAVManager? = nil, notifications: DesktopNotifications? = nil,
          storageUsageSources: [DesktopStorageUsage.Source]? = nil,
          imageGeneration: DesktopImageGeneration? = nil, speech: DesktopSpeechPlayer? = nil,
+         voiceCall: DesktopVoiceCallSession? = nil,
          searchSettings: DesktopSearchSettings? = nil, artifactShelf: DesktopArtifactShelf? = nil,
          plugins: DesktopPluginStore? = nil, boost: DesktopDeepSeekBoostStore? = nil,
          intelligentUIStateStore: IOSIntelligentUIStateStore? = nil,
@@ -486,7 +488,9 @@ final class DesktopWorkspace {
             credentials: DesktopMemoryCredentials())
         self.notifications = notifications ?? DesktopNotifications(settings: settings)
         self.imageGeneration = imageGeneration ?? DesktopImageGeneration(settings: settings, files: files)
-        self.speech = speech ?? DesktopSpeechPlayer(settings: settings)
+        let resolvedSpeech = speech ?? DesktopSpeechPlayer(settings: settings)
+        self.speech = resolvedSpeech
+        self.voiceCall = voiceCall ?? DesktopVoiceCallSession(speechPlayer: resolvedSpeech)
         self.searchSettings = searchSettings ?? DesktopSearchSettings(
             defaults: UserDefaults(suiteName: "amber.preview.search." + UUID().uuidString)!, credentials: DesktopMemoryCredentials())
         self.storageUsageSources = storageUsageSources ?? [
@@ -1131,10 +1135,14 @@ final class DesktopWorkspace {
         let memoryContext = knowledgeEnabled
             ? try knowledge.requestMemoryContext(query: history.last(where: { $0.role == .user })?.text ?? "")
             : ""
+        let voiceCallPrompt = VoiceCallRuntimeRegistry.shared.isActive(
+            forConversationId: conversationID.uuidString.lowercased()
+        ) ? VoiceCallPromptPolicy.spokenStylePrompt : ""
         let stableSystem = [settings.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines), stableContext,
                             workspaceContext(conversationID) ?? "",
                             DesktopIntelligentUIRequestPolicy.systemPrompt(enabled: settings.intelligentUIEnabled),
                             ASSISTANT_BUBBLE_SPLIT_PROMPT,
+                            voiceCallPrompt,
                             DesktopDeepSeekBoost.systemSuffix(enabled: boost.isEnabled(conversationID), configuration: configuration)]
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
         // The budget has to measure the whole request, but trimming may only touch turns: fit the history first

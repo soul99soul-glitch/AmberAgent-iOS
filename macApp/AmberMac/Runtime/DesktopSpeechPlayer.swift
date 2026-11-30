@@ -78,19 +78,45 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
     }
 }
 
+/// Unified macOS TTS player supporting:
+/// - System `AVSpeechSynthesizer` (zero-latency offline default & automatic fallback)
+/// - Cloud streaming TTS (`OpenAI-compatible`, `MiniMax`, `CosyVoice`) via `StreamingAudioPlayer` (`prefetch = 2`)
+/// - Streaming sentence chunking for Phase 2 full-duplex voice calls
 @MainActor @Observable final class DesktopSpeechPlayer {
     private(set) var currentMessageID: UUID?
     private(set) var availableVoices: [DesktopSpeechVoice] = []
     private(set) var isLoadingVoices = false
     private(set) var error: String?
-    var isSpeaking: Bool { requestID != nil }
+    private(set) var fallbackNotice: String?
+    private(set) var isStreamingActive = false
+
+    /// Dedicated high-frequency audio level meter isolated from coarse `isSpeaking` observers.
+    @ObservationIgnored let levelMeter = VoiceAudioLevelMeter()
+
+    var isSpeaking: Bool { requestID != nil || isStreamingActive }
+
     @ObservationIgnored private let settings: DesktopSettings
     @ObservationIgnored private let backend: any DesktopSpeechBackend
+    @ObservationIgnored private let cloudPlayer: StreamingAudioPlayer
     private var requestID: UUID?
+    @ObservationIgnored private var streamGeneration = 0
+    @ObservationIgnored private var sentenceChunker = StreamingSentenceChunker()
+    @ObservationIgnored private var streamingUsesCloud = false
+    @ObservationIgnored private var streamingSystemQueue: [String] = []
+    @ObservationIgnored private var streamingSystemSpeaking = false
+    @ObservationIgnored private var streamingStreamFinished = false
+    @ObservationIgnored private var streamingCompletion: (() -> Void)?
+    @ObservationIgnored private var activeStreamingProfile: TtsEngineProfile?
 
-    init(settings: DesktopSettings, backend: (any DesktopSpeechBackend)? = nil) {
+    init(
+        settings: DesktopSettings,
+        backend: (any DesktopSpeechBackend)? = nil,
+        cloudPlayer: StreamingAudioPlayer? = nil
+    ) {
         self.settings = settings
         self.backend = backend ?? DesktopSystemSpeechBackend()
+        self.cloudPlayer = cloudPlayer ?? StreamingAudioPlayer()
+        wireCloudPlayer()
     }
 
     func loadVoices() async {
@@ -102,29 +128,282 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
         if availableVoices != voices { availableVoices = voices }
     }
 
-    @discardableResult func speak(text: String, messageID: UUID) -> Bool {
-        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { error = "这条消息没有可朗读的文字。"; return false }
+    /// Reads a single chat message or preview text using the currently active TTS profile.
+    /// System profile routes directly through `DesktopSpeechBackend` (`AVSpeechSynthesizer`);
+    /// Cloud profiles use sentence-chunked `StreamingAudioPlayer` (`prefetch = 2`) with seamless
+    /// automatic fallback to system speech on network/API errors.
+    @discardableResult
+    func speak(text: String, messageID: UUID) -> Bool {
+        let normalized = SpeechTextNormalizer.normalizeForSpeech(text)
+        let value = normalized.isEmpty ? text.trimmingCharacters(in: .whitespacesAndNewlines) : normalized
+        guard !value.isEmpty else {
+            error = "这条消息没有可朗读的文字。"
+            return false
+        }
+
+        let profile = settings.activeTtsProfile()
+        if profile.provider == .system {
+            return speakSystemOnly(text: value, messageID: messageID, speedMultiplier: nil)
+        }
+
+        let apiKey = settings.resolvedTtsApiKey(for: profile)
+        let baseUrl = settings.resolvedTtsBaseUrl(for: profile)
+        guard let apiKey, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let notice = "\(profile.name) 未配置 API Key，已自动切回系统语音。"
+            let started = speakSystemOnly(text: value, messageID: messageID, speedMultiplier: profile.clampedSpeed)
+            if started { fallbackNotice = notice }
+            return started
+        }
+
         stop()
         let id = UUID()
-        requestID = id; currentMessageID = messageID; error = nil
-        let voice = settings.speechVoiceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        do {
-            try backend.speak(DesktopSpeechRequest(id: id, text: value,
-                voiceIdentifier: voice.isEmpty ? nil : voice, rate: settings.speechRate)) { [weak self] completedID, _ in
-                    guard let self, self.requestID == completedID else { return }
-                    self.requestID = nil; self.currentMessageID = nil
+        requestID = id
+        currentMessageID = messageID
+        error = nil
+        fallbackNotice = nil
+        beginStreamingSession(
+            profile: profile,
+            apiKey: apiKey,
+            baseUrl: baseUrl,
+            ownerMessageID: messageID
+        ) { [weak self] in
+            guard let self, self.requestID == id else { return }
+            self.requestID = nil
+            self.currentMessageID = nil
+        }
+        feedStreamingDelta(value)
+        finishStreamingSession()
+        return true
+    }
+
+    /// Starts a live streaming TTS session for Phase 2 voice calls (consumes LLM deltas as they arrive).
+    func beginStreamingSession(
+        profile: TtsEngineProfile,
+        apiKey: String?,
+        baseUrl: String,
+        ownerMessageID: UUID? = nil,
+        onDidFinishAll: (() -> Void)? = nil
+    ) {
+        stopStreamingOnly(fadeOutMs: 0)
+        if ownerMessageID == nil {
+            requestID = nil
+            currentMessageID = nil
+            backend.stop()
+        }
+
+        streamGeneration &+= 1
+        sentenceChunker.reset()
+        streamingSystemQueue.removeAll()
+        streamingSystemSpeaking = false
+        streamingStreamFinished = false
+        streamingCompletion = onDidFinishAll
+        activeStreamingProfile = profile
+        error = nil
+        fallbackNotice = nil
+
+        let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if profile.provider != .system, !trimmedKey.isEmpty {
+            streamingUsesCloud = true
+            isStreamingActive = true
+            cloudPlayer.startSession(config: StreamingAudioPlayer.SynthesisConfig(
+                profile: profile,
+                apiKey: trimmedKey,
+                baseUrl: baseUrl
+            ))
+        } else {
+            if profile.provider != .system {
+                fallbackNotice = "\(profile.name) 未配置 API Key，已自动降级为系统语音。"
+            }
+            streamingUsesCloud = false
+            isStreamingActive = true
+        }
+    }
+
+    func feedStreamingDelta(_ delta: String) {
+        guard isStreamingActive, !delta.isEmpty else { return }
+        let readySentences = sentenceChunker.append(delta)
+        for sentence in readySentences {
+            enqueueStreamingSentence(sentence)
+        }
+    }
+
+    func finishStreamingSession() {
+        guard isStreamingActive else { return }
+        let tailSentences = sentenceChunker.finish()
+        for sentence in tailSentences {
+            enqueueStreamingSentence(sentence)
+        }
+        streamingStreamFinished = true
+        if streamingUsesCloud {
+            cloudPlayer.markStreamFinished()
+        } else {
+            checkSystemStreamingCompletion()
+        }
+    }
+
+    func interrupt(fadeOutMs: Int = 50) {
+        requestID = nil
+        currentMessageID = nil
+        stopStreamingOnly(fadeOutMs: fadeOutMs)
+        backend.stop()
+    }
+
+    func stop() {
+        interrupt(fadeOutMs: 0)
+    }
+
+    // MARK: - Internal Helpers
+
+    private func wireCloudPlayer() {
+        cloudPlayer.onOutputLevelChanged = { [weak self] level in
+            self?.levelMeter.outputLevel = level
+        }
+        cloudPlayer.onFallbackToSystem = { [weak self] sentence, reason, done in
+            guard let self else {
+                done()
+                return
+            }
+            self.fallbackNotice = "云端语音暂不可用（\(reason)），已自动降级为系统语音。"
+            let fallbackId = UUID()
+            let voice = self.settings.speechVoiceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rate = self.effectiveSystemRate(multiplier: self.activeStreamingProfile?.clampedSpeed)
+            do {
+                try self.backend.speak(
+                    DesktopSpeechRequest(
+                        id: fallbackId,
+                        text: sentence,
+                        voiceIdentifier: voice.isEmpty ? nil : voice,
+                        rate: rate
+                    )
+                ) { _, _ in
+                    done()
                 }
+            } catch {
+                done()
+            }
+        }
+        cloudPlayer.onDidFinishAll = { [weak self] in
+            guard let self else { return }
+            self.isStreamingActive = false
+            self.streamingUsesCloud = false
+            self.levelMeter.outputLevel = 0
+            let cb = self.streamingCompletion
+            self.streamingCompletion = nil
+            cb?()
+        }
+    }
+
+    @discardableResult
+    private func speakSystemOnly(text: String, messageID: UUID, speedMultiplier: Double?) -> Bool {
+        stop()
+        let id = UUID()
+        requestID = id
+        currentMessageID = messageID
+        error = nil
+        fallbackNotice = nil
+        let voice = settings.speechVoiceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rate = speedMultiplier.map { effectiveSystemRate(multiplier: $0) } ?? settings.speechRate
+        do {
+            try backend.speak(DesktopSpeechRequest(
+                id: id,
+                text: text,
+                voiceIdentifier: voice.isEmpty ? nil : voice,
+                rate: rate
+            )) { [weak self] completedID, _ in
+                guard let self, self.requestID == completedID else { return }
+                self.requestID = nil
+                self.currentMessageID = nil
+            }
             return true
         } catch {
-            if requestID == id { requestID = nil; currentMessageID = nil }
+            if requestID == id {
+                requestID = nil
+                currentMessageID = nil
+            }
             self.error = "无法开始朗读，请检查所选系统声音后重试。"
             return false
         }
     }
 
-    func stop() {
-        requestID = nil; currentMessageID = nil
-        backend.stop()
+    private func enqueueStreamingSentence(_ sentence: String) {
+        let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if streamingUsesCloud {
+            cloudPlayer.enqueue(sentence: trimmed)
+        } else {
+            streamingSystemQueue.append(trimmed)
+            pumpSystemStreamingQueue()
+        }
+    }
+
+    private func pumpSystemStreamingQueue() {
+        guard isStreamingActive, !streamingUsesCloud, !streamingSystemSpeaking else { return }
+        guard !streamingSystemQueue.isEmpty else {
+            checkSystemStreamingCompletion()
+            return
+        }
+        let sentence = streamingSystemQueue.removeFirst()
+        let gen = streamGeneration
+        let id = UUID()
+        streamingSystemSpeaking = true
+        let voice = settings.speechVoiceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rate = effectiveSystemRate(multiplier: activeStreamingProfile?.clampedSpeed)
+        do {
+            try backend.speak(
+                DesktopSpeechRequest(
+                    id: id,
+                    text: sentence,
+                    voiceIdentifier: voice.isEmpty ? nil : voice,
+                    rate: rate
+                )
+            ) { [weak self] _, _ in
+                guard let self, self.streamGeneration == gen else { return }
+                self.streamingSystemSpeaking = false
+                self.pumpSystemStreamingQueue()
+            }
+        } catch {
+            streamingSystemSpeaking = false
+            self.error = "系统语音朗读失败，请检查声音设置。"
+            pumpSystemStreamingQueue()
+        }
+    }
+
+    private func checkSystemStreamingCompletion() {
+        guard isStreamingActive, !streamingUsesCloud, streamingStreamFinished,
+              !streamingSystemSpeaking, streamingSystemQueue.isEmpty else { return }
+        isStreamingActive = false
+        levelMeter.outputLevel = 0
+        let cb = streamingCompletion
+        streamingCompletion = nil
+        cb?()
+    }
+
+    private func stopStreamingOnly(fadeOutMs: Int) {
+        streamGeneration &+= 1
+        sentenceChunker.reset()
+        streamingSystemQueue.removeAll()
+        streamingSystemSpeaking = false
+        streamingStreamFinished = false
+        streamingUsesCloud = false
+        isStreamingActive = false
+        streamingCompletion = nil
+        activeStreamingProfile = nil
+        cloudPlayer.stop(fadeOutMs: fadeOutMs)
+        levelMeter.outputLevel = 0
+    }
+
+    private func effectiveSystemRate(multiplier: Double?) -> Double {
+        guard let multiplier else { return settings.speechRate }
+        // Map 0.5x...2.0x multiplier onto macOS AVSpeechUtterance rate around 0.50 default.
+        let scaled = Double(AVSpeechUtteranceDefaultSpeechRate) * (0.5 + 0.5 * min(max(multiplier, 0.5), 2.0))
+        return min(0.65, max(0.25, scaled))
+    }
+
+    static func resolvedAppLanguageCode() -> String {
+        let preferred = Locale.preferredLanguages.first ?? Locale.current.identifier
+        if preferred.lowercased().hasPrefix("zh") {
+            return "zh-CN"
+        }
+        return preferred
     }
 }

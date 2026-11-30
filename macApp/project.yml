@@ -25,6 +25,9 @@ packages:
   iosMath:
     url: https://github.com/maitbayev/iosMath
     revision: 066ba2f8353782a644889efe9ceb884ea844180b
+  WebRTC:
+    url: https://github.com/stasel/WebRTC.git
+    exactVersion: 155.0.0
 targets:
   AmberMac:
     type: application
@@ -80,6 +83,11 @@ targets:
       - path: ../iosApp/iosApp/IOSIntelligentUIStreamingPreviewView.swift
       - path: ../iosApp/iosApp/IOSCredentialRedactor.swift
       - path: ../iosApp/iosApp/IOSSecretArgumentRedaction.swift
+      - path: ../iosApp/iosApp/Voice/SpeechTextNormalizer.swift
+      - path: ../iosApp/iosApp/Voice/CloudTTSProviders.swift
+      - path: ../iosApp/iosApp/Voice/StreamingAudioPlayer.swift
+      - path: ../iosApp/iosApp/Voice/VoiceCallState.swift
+      - path: ../iosApp/iosApp/Voice/VoiceASRService.swift
     settings:
       base:
         PRODUCT_NAME: Amber
@@ -121,6 +129,8 @@ targets:
         product: iosMath
       - package: AmberGateway
         product: GatewayKit
+      - package: WebRTC
+        product: WebRTC
       - target: amber-gateway
         embed: true
         codeSign: true
@@ -154,6 +164,8 @@ targets:
         product: iosMath
       - package: AmberGateway
         product: GatewayKit
+      - package: WebRTC
+        product: WebRTC
     sources:
       - path: AmberMac
         excludes:
@@ -190,6 +202,11 @@ targets:
       - path: ../iosApp/iosApp/IOSIntelligentUIComponentView.swift
       - path: ../iosApp/iosApp/IOSIntelligentUIStudyView.swift
       - path: ../iosApp/iosApp/IOSIntelligentUIStreamingPreviewView.swift
+      - path: ../iosApp/iosApp/Voice/SpeechTextNormalizer.swift
+      - path: ../iosApp/iosApp/Voice/CloudTTSProviders.swift
+      - path: ../iosApp/iosApp/Voice/StreamingAudioPlayer.swift
+      - path: ../iosApp/iosApp/Voice/VoiceCallState.swift
+      - path: ../iosApp/iosApp/Voice/VoiceASRService.swift
     settings:
       base:
         PRODUCT_NAME: AmberPreview
