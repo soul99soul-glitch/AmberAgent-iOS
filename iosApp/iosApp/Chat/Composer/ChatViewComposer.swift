@@ -210,10 +210,6 @@ extension ChatView {
                                             gateway: MacGatewayStore.shared,
                                             subAgentStore: activityStore,
                                             hubStore: AmberHubStore.shared,
-                                            onOpenFullTaskBoard: {
-                                                composerState.activeDuetTab = .chat
-                                                router.navigate(to: .macTasks)
-                                            },
                                             onOpenTask: { task in
                                                 composerState.activeDuetTab = .chat
                                                 openUnifiedTask(task)
@@ -221,6 +217,20 @@ extension ChatView {
                                             onFollowupTask: { task in
                                                 withAnimation(.snappy(duration: 0.22)) {
                                                     followupTaskInChat(task)
+                                                }
+                                            },
+                                            onOpenConversation: { convId in
+                                                composerState.activeDuetTab = .chat
+                                                if MacGatewayStore.shared.isCloudMainDialogueSelected {
+                                                    MacGatewayStore.shared.setCloudMainDialogueSelected(false)
+                                                }
+                                                Task { @MainActor in
+                                                    _ = await openSubAgentSourceConversation(convId)
+                                                }
+                                            },
+                                            onDelegateSuggestion: { _, prompt in
+                                                withAnimation(.snappy(duration: 0.22)) {
+                                                    delegatePromptToMainChat(prompt)
                                                 }
                                             },
                                             onDismissPanel: {
@@ -233,13 +243,19 @@ extension ChatView {
                                         )
                                         .equatable()
                                     } else if composerState.activeDuetTab == .hubs {
-                                        AmberDuetHubsCard(
-                                            hubStore: AmberHubStore.shared,
-                                            conversationStore: conversationStore,
+                                        PersonalNotesWallPanel(
+                                            notesStore: AgentNotesStore.shared,
                                             gateway: MacGatewayStore.shared,
-                                            subAgentStore: activityStore,
-                                            onSelectHub: { _ in
-                                                syncIslandPresentation()
+                                            agentSoulStore: AgentSoulStore.shared,
+                                            specialistBotStore: SpecialistBotStore.shared,
+                                            onContinueInChat: { entry in
+                                                withAnimation(.snappy(duration: 0.22)) {
+                                                    continueNoteInChat(entry)
+                                                }
+                                            },
+                                            onOpenProactiveSettings: {
+                                                composerState.activeDuetTab = .chat
+                                                router.navigate(to: .proactiveAutomationSettings)
                                             },
                                             onDismissPanel: {
                                                 withAnimation(.snappy(duration: 0.22)) {
@@ -1450,6 +1466,43 @@ extension ChatView {
             } else {
                 viewModel.inputText = "跟进任务「\(followupTask.title)」："
             }
+        }
+        composerState.isInputFocused = true
+    }
+
+    func delegatePromptToMainChat(_ prompt: String) {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        composerState.exitBackgroundHandoffModePreservingDraft()
+        composerState.activeDuetTab = .chat
+        if MacGatewayStore.shared.isCloudMainDialogueSelected {
+            MacGatewayStore.shared.setCloudMainDialogueSelected(false)
+        }
+        viewModel.inputText = trimmed
+        if !viewModel.sendMessage() {
+            composerState.isInputFocused = true
+        }
+    }
+
+    func continueNoteInChat(_ entry: NotesWallEntry) {
+        if let committed = composerInputController.committedText(), committed != viewModel.inputText {
+            viewModel.inputText = committed
+        }
+        composerState.exitBackgroundHandoffModePreservingDraft()
+        composerState.activeDuetTab = .chat
+        if MacGatewayStore.shared.isCloudMainDialogueSelected && !entry.isCloudCard {
+            MacGatewayStore.shared.setCloudMainDialogueSelected(false)
+        }
+        if let convId = entry.conversationId, !entry.isCloudCard {
+            Task { @MainActor in
+                _ = await openSubAgentSourceConversation(convId)
+            }
+        }
+        if viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let cleanTitle = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            viewModel.inputText = cleanTitle.isEmpty
+                ? "接着聊聊刚才这条动态："
+                : "关于「\(cleanTitle)」，我想接着聊聊："
         }
         composerState.isInputFocused = true
     }

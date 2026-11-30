@@ -554,12 +554,16 @@ extension ChatViewModel {
         toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
             names: ["history_search", "history_fetch"]
         ))
+        // 常驻免审批当前时间工具：无论是否开启每轮时间注入，主对话、专职 Bot 与子代理均可直接精准查时间。
+        toolDeclarations.append(IOSCurrentTimeToolCatalog.declaration)
         if !state.isOrchestratedChild {
             toolDeclarations.append(ChatEpisodeRecallTool.declaration)
             toolDeclarations.append(contentsOf: BotCollaborationToolCatalog.declarations.filter {
                 !isSpecialistBot || $0.name != BotCollaborationToolCatalog.createToolName
             })
             toolDeclarations.append(IOSMessageReactionToolCatalog.declaration)
+            toolDeclarations.append(contentsOf: PersonalTodoToolCatalog.declarations)
+            toolDeclarations.append(LeaveNoteToolCatalog.declaration)
         }
         // Agent 自配置 provider/model：非常驻 deferred；写密钥仅前台 + 审批。
         toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
@@ -619,6 +623,7 @@ extension ChatViewModel {
         // bridge instance is handed to the run coordinator, which owns it for
         // the whole run so hits become callable on the NEXT round.
         let exposureBridge = IosToolExposureBridge(tools: toolDeclarations, recipeSearchInfo: recipeSearchInfo)
+        exposureBridge.exposeToolNames(names: [IOSCurrentTimeToolCatalog.toolName])
         if !isSpecialistBot {
             exposureBridge.exposeToolNames(names: Array(AgentSoulToolCatalog.toolNames).sorted())
         }
@@ -629,6 +634,10 @@ extension ChatViewModel {
                 BotCollaborationToolCatalog.listToolName,
                 BotCollaborationToolCatalog.sendMessageToolName,
                 IOSMessageReactionToolCatalog.toolName,
+                PersonalTodoToolCatalog.addToolName,
+                PersonalTodoToolCatalog.completeToolName,
+                PersonalTodoToolCatalog.listToolName,
+                LeaveNoteToolCatalog.toolName,
             ]
             if !isSpecialistBot {
                 residentTools.append(BotCollaborationToolCatalog.createToolName)

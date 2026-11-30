@@ -379,7 +379,10 @@ extension ChatToolRuntime {
 
         for name in AgentSoulToolCatalog.toolNames
             .union(BotCollaborationToolCatalog.toolNames)
-            .union([IOSMessageReactionToolCatalog.toolName]) where availableToolNames.contains(name) {
+            .union([IOSMessageReactionToolCatalog.toolName])
+            .union(IOSCurrentTimeToolCatalog.supportedToolNames)
+            .union(PersonalTodoToolCatalog.toolNames)
+            .union([LeaveNoteToolCatalog.toolName]) where availableToolNames.contains(name) {
             executors[name] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] toolName, arguments, _ in
                 guard let self else { return .failed("Chat runtime is unavailable.") }
                 let result = await self.dispatchAdvancedToolCall(
@@ -686,6 +689,9 @@ extension ChatToolRuntime {
         .union(AgentSoulToolCatalog.toolNames)
         .union(BotCollaborationToolCatalog.toolNames)
         .union([IOSMessageReactionToolCatalog.toolName])
+        .union(IOSCurrentTimeToolCatalog.supportedToolNames)
+        .union(PersonalTodoToolCatalog.toolNames)
+        .union([LeaveNoteToolCatalog.toolName])
         .union(IOSWakeToolCatalog.toolNames)
         .union(IOSShortcutAuthoringToolCatalog.toolNames)
         .union(IOSSkillToolCatalog.toolNames)

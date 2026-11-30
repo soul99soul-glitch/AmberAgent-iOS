@@ -836,6 +836,9 @@ final class ChatToolRuntime {
         .union(AgentSoulToolCatalog.toolNames)
         .union(BotCollaborationToolCatalog.toolNames)
         .union([IOSMessageReactionToolCatalog.toolName])
+        .union(IOSCurrentTimeToolCatalog.supportedToolNames)
+        .union(PersonalTodoToolCatalog.toolNames)
+        .union([LeaveNoteToolCatalog.toolName])
         .union(IOSWakeToolCatalog.toolNames)
         .union(IOSShortcutAuthoringToolCatalog.toolNames)
         .union(IOSSkillToolCatalog.toolNames)
@@ -1080,6 +1083,12 @@ final class ChatToolRuntime {
         case let name where BotCollaborationToolCatalog.toolNames.contains(name):
             true
         case IOSMessageReactionToolCatalog.toolName:
+            true
+        case let name where IOSCurrentTimeToolCatalog.supportedToolNames.contains(name):
+            true
+        case let name where PersonalTodoToolCatalog.toolNames.contains(name):
+            true
+        case LeaveNoteToolCatalog.toolName:
             true
         case "skills_list", "use_skill", "skill_validate", "skill_import", "skill_enable", "skill_disable":
             true

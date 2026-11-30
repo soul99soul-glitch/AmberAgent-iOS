@@ -1030,7 +1030,9 @@ enum AmberUnifiedTaskBuilder {
         gateway: MacGatewayStore,
         subAgentStore: IOSSubAgentActivityStore,
         taskStore: IOSAdvancedTaskStore = .shared,
-        wakeStore: IOSWakeTaskStore = .shared
+        wakeStore: IOSWakeTaskStore = .shared,
+        excludingExternalIds: Set<String> = [],
+        includeScheduled: Bool = true
     ) -> BadgeCounts {
         ChatRenderProbe.record("task-badge-counts")
         return ChatRenderProbe.measureUs("us:task-badge-counts") {
@@ -1038,7 +1040,9 @@ enum AmberUnifiedTaskBuilder {
                 gateway: gateway,
                 subAgentStore: subAgentStore,
                 taskStore: taskStore,
-                wakeStore: wakeStore
+                wakeStore: wakeStore,
+                excludingExternalIds: excludingExternalIds,
+                includeScheduled: includeScheduled
             )
         }
     }
@@ -1073,7 +1077,9 @@ enum AmberUnifiedTaskBuilder {
         gateway: MacGatewayStore,
         subAgentStore: IOSSubAgentActivityStore,
         taskStore: IOSAdvancedTaskStore,
-        wakeStore: IOSWakeTaskStore
+        wakeStore: IOSWakeTaskStore,
+        excludingExternalIds: Set<String> = [],
+        includeScheduled: Bool = true
     ) -> BadgeCounts {
         var counts = BadgeCounts()
         enumerateTaskPhases(
@@ -1081,8 +1087,10 @@ enum AmberUnifiedTaskBuilder {
             subAgentStore: subAgentStore,
             taskStore: taskStore,
             wakeStore: wakeStore,
-            hubStore: nil
+            hubStore: nil,
+            excludingExternalIds: excludingExternalIds
         ) { phase, _, _ in
+            if !includeScheduled && phase == .scheduled { return }
             counts.record(phase)
         }
         return counts
@@ -1095,12 +1103,15 @@ enum AmberUnifiedTaskBuilder {
         taskStore: IOSAdvancedTaskStore,
         wakeStore: IOSWakeTaskStore,
         hubStore: AmberHubStore?,
+        excludingExternalIds: Set<String> = [],
         visit: (_ phase: AmberUnifiedTaskPhase, _ isCloud: Bool, _ resolveHubId: () -> String?) -> Void
     ) {
         var seenIdentities = Set<String>()
 
         // 1. Cloud work items (/v2/work-items).
         for record in gateway.cloudTasks {
+            let itemId = "cloud:\(record.requestId)"
+            guard !excludingExternalIds.contains(itemId) else { continue }
             let identity = record.workItemId.map { "cloud-work:\(record.gatewayId):\($0)" }
                 ?? "cloud-request:\(record.gatewayId):\(record.deviceId):\(record.requestId)"
             guard seenIdentities.insert(identity).inserted else { continue }
@@ -1147,6 +1158,7 @@ enum AmberUnifiedTaskBuilder {
             for (key, progress) in slot.cloudDialogueProgressByWorkItem {
                 let workItemId = progress.workItemId.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !key.hasPrefix("topic:"), !workItemId.isEmpty, !workItemId.hasPrefix("topic:") else { continue }
+                guard !excludingExternalIds.contains("\(idPrefix):\(workItemId)") else { continue }
                 guard seenIdentities.insert("\(slot.endpointRole.rawValue)-work:\(gatewayScope):\(workItemId)").inserted else { continue }
                 let phase = Self.cloudDialoguePhase(
                     outcome: progress.outcome,
@@ -1167,6 +1179,7 @@ enum AmberUnifiedTaskBuilder {
 
         // 2. Local background orchestration runs.
         for item in subAgentStore.items {
+            guard !excludingExternalIds.contains("subagent:\(item.id)") else { continue }
             guard seenIdentities.insert("subagent:\(item.id)").inserted else { continue }
             let backingRecord = subAgentStore.taskRecord(for: item)
             let phase = Self.subAgentPhase(
@@ -1201,6 +1214,7 @@ enum AmberUnifiedTaskBuilder {
         // 3. Other durable background executions owned by IOSAdvancedTaskStore.
         for record in taskStore.tasks
         where record.kind != .subAgent && record.kind != .toolApproval {
+            guard !excludingExternalIds.contains("exec:\(record.id)") else { continue }
             guard seenIdentities.insert("exec:\(record.id)").inserted else { continue }
             let isRetryableInTaskBoard = record.retryable && record.kind != .modelCouncil
             let phase = Self.advancedTaskPhase(
@@ -1230,6 +1244,7 @@ enum AmberUnifiedTaskBuilder {
 
         // 4. iOS-local scheduled and event-driven monitoring work.
         for task in wakeStore.tasks {
+            guard !excludingExternalIds.contains("wake:\(task.id)") else { continue }
             guard seenIdentities.insert("wake:\(task.id)").inserted else { continue }
             let phase = Self.wakeTaskPhase(task: task) {
                 Self.textNeedsDecision(task.resultText ?? task.lastMessage)
@@ -1250,6 +1265,7 @@ enum AmberUnifiedTaskBuilder {
 
             for schedule in slot.schedules ?? [] {
                 let scheduleItemId = "\(schedulePrefix):\(schedule.id)"
+                guard !excludingExternalIds.contains(scheduleItemId) else { continue }
                 guard seenIdentities.insert(scheduleItemId).inserted else { continue }
                 let phase = Self.schedulePhase(running: schedule.running, enabled: schedule.enabled)
                 visit(phase, !isMacSlot && schedule.enabled) {
@@ -1265,6 +1281,7 @@ enum AmberUnifiedTaskBuilder {
                     if let scheduleId, knownScheduleIds.contains(scheduleId) { continue }
                 }
                 let boardItemId = "\(boardPrefix):\(boardItem.id)"
+                guard !excludingExternalIds.contains(boardItemId) else { continue }
                 guard seenIdentities.insert(boardItemId).inserted else { continue }
                 let phase = Self.boardItemPhase(item: boardItem) {
                     Self.textNeedsDecision(boardItem.detail)

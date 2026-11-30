@@ -271,6 +271,23 @@ final class IOSWakeScheduler {
                         message: nil,
                         explicitTriggered: conditionTriggered
                     ).conditionTriggered
+                if state == .completed,
+                   !silentRecurringRenewal,
+                   let rawResult = result?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !rawResult.isEmpty {
+                    let author = LeaveNoteToolService.resolveAuthor(conversationId: task.conversationID)
+                    _ = try? AgentNotesStore.shared.add(
+                        title: task.title,
+                        body: rawResult,
+                        authorName: author.name,
+                        authorBotId: author.botId,
+                        authorAvatarEmoji: author.avatarEmoji,
+                        isMainPersona: author.isMainPersona,
+                        conversationId: task.conversationID,
+                        sourceKind: task.isRecurringWatch ? .heartbeat : .cron,
+                        id: "wake:\(task.id):\(runID)"
+                    )
+                }
                 if systemSchedulingEnabled && !isForeground() && !silentRecurringRenewal {
                     _ = try await IOSLocalNotificationService.shared.scheduleTaskCompletion(conversationID: task.conversationID)
                 }

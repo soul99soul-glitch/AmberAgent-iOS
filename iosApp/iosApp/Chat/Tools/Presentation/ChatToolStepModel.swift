@@ -456,6 +456,12 @@ struct ChatToolStepModel: Identifiable {
         BotCollaborationToolCatalog.listToolName: "查看专职 Bot",
         BotCollaborationToolCatalog.sendMessageToolName: "Bot 协作传话",
         IOSMessageReactionToolCatalog.toolName: "贴表情回应",
+        IOSCurrentTimeToolCatalog.toolName: "获取当前时间",
+        IOSCurrentTimeToolCatalog.aliasToolName: "获取当前时间",
+        PersonalTodoToolCatalog.addToolName: "记录待办",
+        PersonalTodoToolCatalog.completeToolName: "更新待办状态",
+        PersonalTodoToolCatalog.listToolName: "查看待办列表",
+        LeaveNoteToolCatalog.toolName: "留一条便签",
         "skill_enable": "启用技能",
         "skill_disable": "禁用技能",
         "mcp_list": "列出 MCP",
@@ -556,6 +562,16 @@ struct ChatToolStepModel: Identifiable {
             return Self.localized("正在向专职 Bot 传话")
         case IOSMessageReactionToolCatalog.toolName:
             return Self.localized("正在贴表情回应")
+        case IOSCurrentTimeToolCatalog.toolName, IOSCurrentTimeToolCatalog.aliasToolName:
+            return Self.localized("正在获取当前时间")
+        case PersonalTodoToolCatalog.addToolName:
+            return Self.localized("正在记录待办")
+        case PersonalTodoToolCatalog.completeToolName:
+            return Self.localized("正在更新待办状态")
+        case PersonalTodoToolCatalog.listToolName:
+            return Self.localized("正在查看待办列表")
+        case LeaveNoteToolCatalog.toolName:
+            return Self.localized("正在写便签")
         case "search_web":
             raw = searchQuery(from: input)
             verb = "正在查找"
