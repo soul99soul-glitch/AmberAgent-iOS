@@ -86,6 +86,18 @@ struct DesktopToolActivity: Equatable {
             action = ("正在搜索历史对话", "已搜索历史对话"); detail = string("query")
         case "history_fetch":
             action = ("正在读取历史对话", "已读取历史对话"); detail = string("conversation_id", "title")
+        case "agent_soul_get":
+            action = ("正在读取形象人设", "已读取形象人设")
+        case "agent_soul_update":
+            action = ("正在更新形象人设", "已更新形象人设"); detail = string("display_name", "displayName")
+        case "react_to_message":
+            action = ("正在回应消息表情", "已回应消息表情"); detail = string("emoji")
+        case "bot_create":
+            action = ("正在创建专职 Bot", "已创建专职 Bot"); detail = string("name")
+        case "bot_list":
+            action = ("正在查看专职 Bot 列表", "已查看专职 Bot 列表")
+        case "bot_send_message":
+            action = ("正在向专职 Bot 转发消息", "已向专职 Bot 转发消息"); detail = string("target")
         case "plugin__apple_schedule__calendar_events":
             action = ("正在查询日历事项", "已查询日历事项"); detail = string("date", "query")
         case "plugin__apple_schedule__reminders":
@@ -355,6 +367,19 @@ enum DesktopTranscriptTurnGrouping {
             resolvedState = last.state
         }
 
+        var mergedReactions: [String: DesktopMessageReactionState] = [:]
+        for message in messages {
+            for (actor, reaction) in message.reactions {
+                if let existing = mergedReactions[actor] {
+                    if reaction.seq > existing.seq || (reaction.seq == existing.seq && reaction.updatedAtMs >= existing.updatedAtMs) {
+                        mergedReactions[actor] = reaction
+                    }
+                } else {
+                    mergedReactions[actor] = reaction
+                }
+            }
+        }
+
         return DesktopMessage(
             id: first.id,
             role: .assistant,
@@ -371,7 +396,11 @@ enum DesktopTranscriptTurnGrouping {
             videos: mergedVideos,
             audios: mergedAudios,
             tools: hidesToolCalls ? [] : mergedTools,
-            parts: mergedParts
+            parts: mergedParts,
+            originRef: first.originRef ?? last.originRef,
+            replyTo: first.replyTo ?? last.replyTo,
+            reactions: mergedReactions,
+            botRelay: first.botRelay ?? last.botRelay
         )
     }
 }

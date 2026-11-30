@@ -89,6 +89,14 @@ final class DesktopWorkspace {
     let agentTasks: DesktopAgentTasks
     let knowledge: DesktopKnowledgeStore
     let agentSoul: DesktopAgentSoulStore
+    let specialistBots: DesktopSpecialistBotStore
+    private(set) var botCollaboration: DesktopBotCollaborationCoordinator!
+    var preferredMainHost: DesktopChatHostRoute = .local
+    var cloudDialoguePresented = false
+    @ObservationIgnored var lastMainConversationID: UUID?
+    @ObservationIgnored var botDispatchQueues: [UUID: [DesktopPendingBotDispatch]] = [:]
+    @ObservationIgnored var botCompletionCallbacks: [UUID: @MainActor (String?, UUID?) async -> Void] = [:]
+    @ObservationIgnored private var botDispatcher: DesktopWorkspaceBotDispatcher!
     let mcp: DesktopMCPManager
     let collaborations: DesktopCollaborations
     let recipes: DesktopRecipeRuns
@@ -289,6 +297,7 @@ final class DesktopWorkspace {
          insights: DesktopConversationInsights? = nil, files: DesktopWorkspaceFiles = DesktopWorkspaceFiles(),
          agentTasks: DesktopAgentTasks? = nil, knowledge: DesktopKnowledgeStore? = nil,
          agentSoul: DesktopAgentSoulStore? = nil,
+         specialistBots: DesktopSpecialistBotStore? = nil,
          mcp: DesktopMCPManager? = nil, collaborations: DesktopCollaborations? = nil, recipes: DesktopRecipeRuns? = nil,
          webDAV: DesktopWebDAVManager? = nil, notifications: DesktopNotifications? = nil,
          storageUsageSources: [DesktopStorageUsage.Source]? = nil,
@@ -307,6 +316,7 @@ final class DesktopWorkspace {
         self.knowledge = knowledge ?? DesktopKnowledgeStore(directory: FileManager.default.temporaryDirectory
             .appendingPathComponent("amber-preview-knowledge-" + UUID().uuidString, isDirectory: true))
         self.agentSoul = agentSoul ?? DesktopAgentSoulStore(knowledge: self.knowledge)
+        self.specialistBots = specialistBots ?? DesktopSpecialistBotStore(storageFile: nil)
         self.mcp = mcp ?? DesktopMCPManager(store: DesktopMCPStore(
             defaults: UserDefaults(suiteName: "amber.preview.mcp." + UUID().uuidString)!, credentials: DesktopMemoryCredentials()))
         self.collaborations = collaborations ?? DesktopCollaborations(settings: settings, provider: provider)
@@ -351,6 +361,16 @@ final class DesktopWorkspace {
         ]
         self.storage = storage
         self.provider = provider
+        let dispatcher = DesktopWorkspaceBotDispatcher()
+        self.botDispatcher = dispatcher
+        self.botCollaboration = DesktopBotCollaborationCoordinator(
+            specialistBotStore: self.specialistBots,
+            agentSoul: self.agentSoul,
+            mainConversationIDProvider: { [weak self] in self?.resolvedMainConversationID },
+            ensureConversationForBot: { [weak self] bot in _ = self?.ensureSpecialistBotConversation(bot) },
+            dispatcher: dispatcher
+        )
+        dispatcher.workspace = self
         self.intelligentUIHost = DesktopIntelligentUIHost(
             stateStore: self.intelligentUIStateStore,
             receiptsFileURL: intelligentUIReceiptsFileURL,
@@ -414,7 +434,15 @@ final class DesktopWorkspace {
             conversations = initialConversations
             summaries = DesktopConversationSummary.ordered(initialConversations.map(DesktopConversationSummary.init))
             refreshSidebar()
-            selectedID = initialConversations.first?.id
+            let botIDs = specialistBotConversationIDs
+            selectedID = initialConversations.first(where: { !botIDs.contains($0.id) })?.id ?? initialConversations.first?.id
+            if let selectedID {
+                if botIDs.contains(selectedID) {
+                    self.specialistBots.setActiveViewedConversation(selectedID)
+                } else {
+                    lastMainConversationID = selectedID
+                }
+            }
             isLoading = false
             if let selectedID {
                 self.insights.load(selectedID)
@@ -438,7 +466,8 @@ final class DesktopWorkspace {
     var hasSelectedConversation: Bool { selectedID.map(loadedConversationIDs.contains) ?? false }
     var selectedConversationHasMessages: Bool { selectedID.map(nonEmptyConversationIDs.contains) ?? false }
     var selectedConversationTitle: String {
-        selectedConversation?.title ?? summaries.first { $0.id == selectedID }?.title ?? "Amber"
+        if let bot = activeSpecialistBot { return bot.name }
+        return selectedConversation?.title ?? summaries.first { $0.id == selectedID }?.title ?? "Amber"
     }
     /// DeepSeek 专属 `/boost` 只在当前会话选中 DeepSeek 模型时可用。
     var isBoostAvailable: Bool { selectedID != nil && DesktopDeepSeekBoost.isDeepSeek(settings.selectedProvider) }
@@ -480,7 +509,15 @@ final class DesktopWorkspace {
         do {
             summaries = DesktopConversationSummary.ordered(try await storage.listSummaries())
             refreshSidebar()
-            selectedID = summaries.first?.id
+            let botIDs = specialistBotConversationIDs
+            selectedID = summaries.first(where: { !botIDs.contains($0.id) })?.id ?? summaries.first?.id
+            if let selectedID {
+                if botIDs.contains(selectedID) {
+                    specialistBots.setActiveViewedConversation(selectedID)
+                } else {
+                    lastMainConversationID = selectedID
+                }
+            }
             reloadFiles()
             if let selectedID { await loadConversation(selectedID)?.value }
             await persistence?.value
@@ -570,15 +607,19 @@ final class DesktopWorkspace {
     func waitUntilSearchComplete() async { await searchTask?.value }
 
     func refreshSidebar() {
+        let botIDs = specialistBotConversationIDs
+        let regularSummaries = summaries.filter { !botIDs.contains($0.id) }
         let query = normalizedSearch
-        if query.isEmpty { sidebarResults = summaries.map(\.presentation); return }
-        let loadedIDs = Set(conversations.map(\.id))
-        let metadata = Dictionary(uniqueKeysWithValues: summaries.map { ($0.id, $0) })
-        let titleMatches = summaries.compactMap { $0.titleMatch(query) }
+        if query.isEmpty { sidebarResults = regularSummaries.map(\.presentation); return }
+        let regularConversations = conversations.filter { !botIDs.contains($0.id) }
+        let loadedIDs = Set(regularConversations.map(\.id))
+        let metadata = Dictionary(uniqueKeysWithValues: regularSummaries.map { ($0.id, $0) })
+        let titleMatches = regularSummaries.compactMap { $0.titleMatch(query) }
         let titleIDs = Set(titleMatches.map(\.conversationID))
-        let current = DesktopConversationPresentation.search(conversations, query: query).filter { !titleIDs.contains($0.conversationID) }
+        let current = DesktopConversationPresentation.search(regularConversations, query: query).filter { !titleIDs.contains($0.conversationID) }
         let stored = storedSearchResults.compactMap { result -> DesktopConversationSearchResult? in
-            guard !loadedIDs.contains(result.conversationID), !titleIDs.contains(result.conversationID),
+            guard !botIDs.contains(result.conversationID),
+                  !loadedIDs.contains(result.conversationID), !titleIDs.contains(result.conversationID),
                   result.kind == .message, let summary = metadata[result.conversationID] else { return nil }
             return DesktopConversationSearchResult(conversationID: summary.id, title: summary.title,
                 messageID: result.messageID, snippet: result.snippet, matchRange: result.matchRange,
@@ -607,6 +648,8 @@ final class DesktopWorkspace {
         let conversation = DesktopConversation()
         conversations.insert(conversation, at: 0)
         selectedID = conversation.id
+        lastMainConversationID = conversation.id
+        specialistBots.setActiveViewedConversation(nil)
         reloadFiles()
         draft = ""
         pendingAttachments = []
@@ -615,8 +658,19 @@ final class DesktopWorkspace {
     }
 
     func select(_ id: UUID) {
-        guard summaries.contains(where: { $0.id == id }) else { return }
+        guard summaries.contains(where: { $0.id == id }) || conversations.contains(where: { $0.id == id }) else { return }
         activeSurface = .chat
+        let isBot = specialistBots.find(conversationID: id) != nil
+        if isBot {
+            if !isViewingSpecialistBot, let current = selectedID {
+                lastMainConversationID = current
+            }
+            if cloudDialoguePresented { cloudDialoguePresented = false }
+            specialistBots.setActiveViewedConversation(id)
+        } else {
+            lastMainConversationID = id
+            specialistBots.setActiveViewedConversation(nil)
+        }
         if selectedID != id {
             saveDraft()
             selectedID = id
@@ -624,7 +678,8 @@ final class DesktopWorkspace {
             pendingAttachments = attachments[id] ?? []
             errorMessage = conversationErrors[id]
             reloadFiles()
-            let title = summaries.first(where: { $0.id == id })?.title ?? "对话"
+            let title = specialistBots.find(conversationID: id)?.name
+                ?? summaries.first(where: { $0.id == id })?.title ?? "对话"
             plugins.broadcastHostEvent("conversation:changed", payload: [
                 "conversationId": id.uuidString,
                 "title": title
@@ -911,7 +966,19 @@ final class DesktopWorkspace {
                                  configuration: DesktopProviderConfiguration) throws -> [DesktopMessage] {
         let model = configuration.selectedModel
         let knowledgeEnabled = plugins.isCoreEnabled(.knowledge)
-        let stableContext = knowledgeEnabled ? try knowledge.stableContext() : agentSoul.systemPromptContext()
+        let stableContext: String
+        if let specialistBot = specialistBots.find(conversationID: conversationID) {
+            let botPrompt = DesktopSpecialistBotStore.buildSystemPrompt(
+                for: specialistBot,
+                mainPersonaName: agentSoul.displayName
+            )
+            let skillsCatalog = knowledgeEnabled ? try knowledge.enabledSkillsContext() : ""
+            stableContext = [botPrompt, skillsCatalog].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        } else {
+            let mainStable = knowledgeEnabled ? try knowledge.stableContext() : agentSoul.systemPromptContext()
+            let botGuidance = agentTasks.toolsEnabled ? DesktopBotCollaborationCoordinator.mainSessionGuidance : ""
+            stableContext = [mainStable, botGuidance].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        }
         let memoryContext = knowledgeEnabled
             ? try knowledge.requestMemoryContext(query: history.last(where: { $0.role == .user })?.text ?? "")
             : ""

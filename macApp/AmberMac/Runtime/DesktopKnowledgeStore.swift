@@ -677,11 +677,23 @@ final class DesktopKnowledgeStore {
         } else if !soulMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             sections.append("<soul>\n\(soulMarkdown)\n</soul>")
         }
-        let enabled = skills.filter(\.enabled)
-        if !enabled.isEmpty {
-            sections.append("Enabled local skills (call use_skill for their instructions; allowed-tools never grants permission):\n" + enabled.map { "- \($0.name): \($0.description)" }.joined(separator: "\n"))
+        let skillCatalog = enabledSkillsCatalog()
+        if !skillCatalog.isEmpty {
+            sections.append(skillCatalog)
         }
         return sections.joined(separator: "\n\n")
+    }
+
+    /// Enabled local skills catalog without the main persona `<agent-soul>` block (used by Specialist Bots).
+    func enabledSkillsContext() throws -> String {
+        try ready()
+        return enabledSkillsCatalog()
+    }
+
+    private func enabledSkillsCatalog() -> String {
+        let enabled = skills.filter(\.enabled)
+        guard !enabled.isEmpty else { return "" }
+        return "Enabled local skills (call use_skill for their instructions; allowed-tools never grants permission):\n" + enabled.map { "- \($0.name): \($0.description)" }.joined(separator: "\n")
     }
 
     /// Memories recalled for one query. They change with the user's wording, so they are not part of

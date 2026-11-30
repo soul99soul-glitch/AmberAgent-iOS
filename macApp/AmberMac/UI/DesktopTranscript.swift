@@ -87,6 +87,9 @@ struct DesktopTranscript: View {
                         let taskStopping = taskToken.map(workspace.isTaskStopping) ?? false
                         let status = message.state == .streaming
                             ? matchedTask?.personaStatus ?? workspace.dialoguePersonaStatus[conversation.id] : nil
+                        let specialistBot = workspace.specialistBots.find(conversationID: conversation.id)
+                        let resolvedAssistantName = specialistBot?.name
+                            ?? (workspace.agentSoul.isDefault ? workspace.settings.assistantDisplayName : workspace.agentSoul.displayName)
                         DesktopMessageRow(message: message, conversationID: conversation.id, settings: workspace.settings,
                             speech: workspace.speech, shelf: workspace.artifactShelf, reasoningExpansion: reasoningExpansion,
                             layoutWidth: CGFloat(max(240, layoutWidth)),
@@ -96,6 +99,8 @@ struct DesktopTranscript: View {
                                 ? "正在使用工具…" : status?.phrase,
                             isSupplementTarget: isSupplementSelected,
                             isTaskStopping: taskStopping,
+                            assistantDisplayName: resolvedAssistantName,
+                            specialistEmoji: specialistBot?.avatarEmoji,
                             animatedReactionKeys: workspace.animatedReactionKeys,
                             onToggleSupplement: { if let taskToken { workspace.toggleSupplementTarget(taskToken) } },
                             onStopTask: { if let taskToken { workspace.stopTask(taskToken) } else { workspace.stop(message.id) } },
@@ -421,6 +426,8 @@ private struct DesktopMessageRow: View, Equatable {
     let personaPhrase: String?
     let isSupplementTarget: Bool
     let isTaskStopping: Bool
+    let assistantDisplayName: String
+    let specialistEmoji: String?
     let animatedReactionKeys: Set<String>
     let onToggleSupplement: () -> Void
     let onStopTask: () -> Void
@@ -446,6 +453,7 @@ private struct DesktopMessageRow: View, Equatable {
          layoutWidth: CGFloat = 680,
          mutationsDisabled: Bool, highlighted: Bool, followingCount: Int,
          activeTaskToken: UUID? = nil, personaPhrase: String? = nil, isSupplementTarget: Bool = false, isTaskStopping: Bool = false,
+         assistantDisplayName: String? = nil, specialistEmoji: String? = nil,
          animatedReactionKeys: Set<String> = [],
          onToggleSupplement: @escaping () -> Void = {}, onStopTask: @escaping () -> Void = {},
          onReply: @escaping () -> Void = {},
@@ -463,6 +471,8 @@ private struct DesktopMessageRow: View, Equatable {
         self.activeTaskToken = activeTaskToken
         self.isSupplementTarget = isSupplementTarget
         self.isTaskStopping = isTaskStopping
+        self.assistantDisplayName = assistantDisplayName ?? settings.assistantDisplayName
+        self.specialistEmoji = specialistEmoji
         self.animatedReactionKeys = animatedReactionKeys
         self.onToggleSupplement = onToggleSupplement
         self.onStopTask = onStopTask
@@ -484,6 +494,8 @@ private struct DesktopMessageRow: View, Equatable {
                 && lhs.activeTaskToken == rhs.activeTaskToken
                 && lhs.isSupplementTarget == rhs.isSupplementTarget
                 && lhs.isTaskStopping == rhs.isTaskStopping
+                && lhs.assistantDisplayName == rhs.assistantDisplayName
+                && lhs.specialistEmoji == rhs.specialistEmoji
                 && lhs.animatedReactionKeys == rhs.animatedReactionKeys
                 && lhs.settings === rhs.settings && lhs.speech === rhs.speech && lhs.shelf === rhs.shelf
                 && lhs.reasoningExpansion === rhs.reasoningExpansion
@@ -493,7 +505,7 @@ private struct DesktopMessageRow: View, Equatable {
     private var roleTitle: String {
         switch message.role {
         case .user: settings.userDisplayName
-        case .assistant: settings.assistantDisplayName
+        case .assistant: assistantDisplayName
         case .system: "系统"
         case .tool: "工具"
         }
@@ -678,61 +690,20 @@ private struct DesktopMessageRow: View, Equatable {
                     .modifier(DesktopSoftShimmer(active: true))
             }
             if !message.reactions.isEmpty {
-                let orderedActors = [DesktopMessageReactionConstants.actorAgent, DesktopMessageReactionConstants.actorUser]
-                    .compactMap { actor -> (String, DesktopMessageReactionState)? in
-                        guard let state = message.reactions[actor], !state.emoji.isEmpty else { return nil }
-                        return (actor, state)
-                    }
-                if !orderedActors.isEmpty {
-                    let targetKey = (message.originRef ?? DesktopMessageOriginRef(
-                        conversationId: conversationID.uuidString.lowercased(),
-                        originLedgerId: "local:\(conversationID.uuidString.lowercased())",
-                        eventId: message.id.uuidString.lowercased()
-                    )).canonicalKey
-                    HStack(spacing: 6) {
-                        ForEach(orderedActors, id: \.0) { actor, state in
-                            let isOwn = actor == DesktopMessageReactionConstants.actorUser
-                            let animKey = "\(targetKey)|\(actor)|\(state.seq)|\(state.emoji)"
-                            let shouldAnimate = animatedReactionKeys.contains(animKey)
-                            Button {
-                                if isOwn { onToggleReaction(state.emoji) }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(state.emoji)
-                                        .font(.system(size: 12))
-                                    Text(isOwn ? "你" : "Amber")
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(isOwn ? DesktopTheme.accent : DesktopTheme.inkSecondary)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(
-                                    isOwn ? DesktopTheme.honeySoft : DesktopTheme.paperDeep,
-                                    in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule().strokeBorder(
-                                        isOwn ? DesktopTheme.accent.opacity(0.45) : DesktopTheme.hairline,
-                                        lineWidth: 0.75
-                                    )
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .allowsHitTesting(isOwn)
-                            .help(isOwn ? "点击撤回你的表情回应" : "Amber 的回应")
-                            .accessibilityLabel(isOwn ? "你对这条消息回应了 \(state.emoji)" : "Amber 对这条消息回应了 \(state.emoji)")
-                            .transition(
-                                shouldAnimate
-                                    ? (reduceMotion ? .opacity : .scale(scale: 0.72).combined(with: .opacity))
-                                    : .identity
-                            )
-                        }
-                    }
-                    .animation(
-                        reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.26, dampingFraction: 0.72),
-                        value: message.reactions
-                    )
-                }
+                let targetKey = (message.originRef ?? DesktopMessageOriginRef(
+                    conversationId: conversationID.uuidString.lowercased(),
+                    originLedgerId: "local:\(conversationID.uuidString.lowercased())",
+                    eventId: message.id.uuidString.lowercased()
+                )).canonicalKey
+                DesktopReactionPillRow(
+                    reactions: message.reactions,
+                    isUserBubble: message.role == .user,
+                    overlappingBubble: message.role == .user && !orderedBlocks.isEmpty,
+                    targetKey: targetKey,
+                    agentDisplayName: assistantDisplayName,
+                    animatedReactionKeys: animatedReactionKeys,
+                    onToggleUserReaction: onToggleReaction
+                )
             }
             if message.unsupportedPartCount > 0 {
                 Label("另有 \(message.unsupportedPartCount) 项内容暂未显示，原始数据已保留。", systemImage: "tray.full")
@@ -1056,5 +1027,181 @@ struct DesktopLiveRows: Equatable {
     func covers(_ visible: CGRect) -> Bool {
         let slack = visible.height * 0.5
         return visible.minY - slack >= window.lowerBound && visible.maxY + slack <= window.upperBound
+    }
+}
+
+// MARK: - Overlapping Reaction Capsules & Mini Circular Main Avatar
+
+struct DesktopReactionPillGroup: Identifiable, Equatable {
+    let emoji: String
+    let hasUser: Bool
+    let hasAgent: Bool
+    let count: Int
+    let latestSeq: Int64
+    let latestActor: String
+
+    var id: String { emoji }
+
+    static func grouped(from reactions: [String: DesktopMessageReactionState]) -> [DesktopReactionPillGroup] {
+        var order: [String] = []
+        var byEmoji: [String: (hasUser: Bool, hasAgent: Bool, count: Int, latestSeq: Int64, latestActor: String)] = [:]
+        for actor in [DesktopMessageReactionConstants.actorAgent, DesktopMessageReactionConstants.actorUser] {
+            guard let state = reactions[actor] else { continue }
+            let emoji = state.emoji.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !emoji.isEmpty else { continue }
+            if var existing = byEmoji[emoji] {
+                existing.hasUser = existing.hasUser || (actor == DesktopMessageReactionConstants.actorUser)
+                existing.hasAgent = existing.hasAgent || (actor == DesktopMessageReactionConstants.actorAgent)
+                existing.count += 1
+                if state.seq >= existing.latestSeq {
+                    existing.latestSeq = state.seq
+                    existing.latestActor = actor
+                }
+                byEmoji[emoji] = existing
+            } else {
+                order.append(emoji)
+                byEmoji[emoji] = (
+                    hasUser: actor == DesktopMessageReactionConstants.actorUser,
+                    hasAgent: actor == DesktopMessageReactionConstants.actorAgent,
+                    count: 1,
+                    latestSeq: state.seq,
+                    latestActor: actor
+                )
+            }
+        }
+        return order.compactMap { emoji in
+            guard let item = byEmoji[emoji] else { return nil }
+            return DesktopReactionPillGroup(
+                emoji: emoji,
+                hasUser: item.hasUser,
+                hasAgent: item.hasAgent,
+                count: item.count,
+                latestSeq: item.latestSeq,
+                latestActor: item.latestActor
+            )
+        }
+    }
+}
+
+/// Reaction capsules that overlap the bottom edge of the message bubble and attach a mini circular main avatar
+/// beside Agent emoji reactions.
+struct DesktopReactionPillRow: View {
+    let reactions: [String: DesktopMessageReactionState]
+    let isUserBubble: Bool
+    let overlappingBubble: Bool
+    let targetKey: String
+    var agentDisplayName: String = DesktopAgentSoulStore.defaultDisplayName
+    var animatedReactionKeys: Set<String> = []
+    let onToggleUserReaction: (String) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var groups: [DesktopReactionPillGroup] {
+        DesktopReactionPillGroup.grouped(from: reactions)
+    }
+
+    var body: some View {
+        if !groups.isEmpty {
+            HStack(spacing: 6) {
+                ForEach(groups) { group in
+                    let animKey = "\(targetKey)|\(group.latestActor)|\(group.latestSeq)|\(group.emoji)"
+                    let shouldAnimate = animatedReactionKeys.contains(animKey)
+                    Button {
+                        if group.hasUser { onToggleUserReaction(group.emoji) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(group.emoji)
+                                .font(.system(size: 12.5))
+                            if group.hasAgent {
+                                DesktopAgentReactionMiniAvatar(size: 16, displayName: agentDisplayName)
+                            }
+                            if group.count > 1 {
+                                Text("\(group.count)")
+                                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(group.hasUser ? DesktopTheme.accent : DesktopTheme.inkSecondary)
+                            }
+                        }
+                        .padding(.leading, 7)
+                        .padding(.trailing, (group.hasAgent && group.count <= 1) ? 5 : 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            group.hasUser ? DesktopTheme.honeySoft : DesktopTheme.card,
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(
+                                group.hasUser ? DesktopTheme.accent.opacity(0.48) : DesktopTheme.hairlineStrong,
+                                lineWidth: 0.75
+                            )
+                        )
+                        .overlay(
+                            Capsule().stroke(DesktopTheme.paper, lineWidth: overlappingBubble ? 1.5 : 0)
+                        )
+                        .shadow(
+                            color: overlappingBubble && colorScheme == .light ? Color.black.opacity(0.08) : .clear,
+                            radius: 3,
+                            y: 1
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .allowsHitTesting(group.hasUser)
+                    .help(group.hasUser ? "点击撤回你的表情回应" : "\(agentDisplayName) 的回应")
+                    .accessibilityLabel(accessibilityText(for: group))
+                    .transition(
+                        shouldAnimate
+                            ? (reduceMotion ? .opacity : .scale(scale: 0.72).combined(with: .opacity))
+                            : .identity
+                    )
+                }
+            }
+            .padding(.trailing, (isUserBubble && overlappingBubble) ? 10 : 0)
+            .padding(.leading, (!isUserBubble && overlappingBubble) ? 8 : 0)
+            .padding(.top, overlappingBubble ? -20 : -4)
+            .zIndex(2)
+            .animation(
+                reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.26, dampingFraction: 0.72),
+                value: reactions
+            )
+        }
+    }
+
+    private func accessibilityText(for group: DesktopReactionPillGroup) -> String {
+        if group.hasUser && group.hasAgent {
+            return "你和 \(agentDisplayName) 都对这条消息回应了 \(group.emoji)"
+        }
+        if group.hasUser {
+            return "你对这条消息回应了 \(group.emoji)"
+        }
+        return "\(agentDisplayName) 对这条消息回应了 \(group.emoji)"
+    }
+}
+
+/// Circular mini main persona avatar shown inside Agent reaction capsules.
+struct DesktopAgentReactionMiniAvatar: View {
+    let size: CGFloat
+    var displayName: String = DesktopAgentSoulStore.defaultDisplayName
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(DesktopTheme.honeySoft)
+            if let nsImage = NSImage(named: "AmberMark") {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(Circle())
+            } else {
+                Text(String(displayName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased().isEmpty ? "A" : String(displayName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)))
+                    .font(.system(size: max(8, size * 0.56), weight: .semibold))
+                    .foregroundStyle(DesktopTheme.accent)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .overlay(
+            Circle().strokeBorder(DesktopTheme.hairlineStrong.opacity(0.75), lineWidth: 0.5)
+        )
+        .accessibilityHidden(true)
     }
 }

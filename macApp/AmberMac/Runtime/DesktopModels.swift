@@ -614,8 +614,9 @@ struct DesktopMessageInteractionMetadata: Codable, Equatable, Sendable {
     var originRef: DesktopMessageOriginRef? = nil
     var replyTo: DesktopReplyTo? = nil
     var reactions: [String: DesktopMessageReactionState] = [:]
+    var botRelay: DesktopBotRelayMetadata? = nil
 
-    var isEmpty: Bool { originRef == nil && replyTo == nil && reactions.isEmpty }
+    var isEmpty: Bool { originRef == nil && replyTo == nil && reactions.isEmpty && botRelay == nil }
 }
 
 /// Atomic sidecar persisting `originRef`, `replyTo`, and `reactions` per `(conversationID, messageID)`
@@ -641,7 +642,8 @@ final class DesktopMessageInteractionSidecarStore: @unchecked Sendable {
             let meta = DesktopMessageInteractionMetadata(
                 originRef: message.originRef,
                 replyTo: message.replyTo,
-                reactions: message.reactions
+                reactions: message.reactions,
+                botRelay: message.botRelay
             )
             byMessage[message.id.uuidString.lowercased()] = meta.isEmpty ? nil : meta
         }
@@ -667,6 +669,7 @@ final class DesktopMessageInteractionSidecarStore: @unchecked Sendable {
             if copy.messages[idx].originRef == nil { copy.messages[idx].originRef = meta.originRef }
             if copy.messages[idx].replyTo == nil { copy.messages[idx].replyTo = meta.replyTo }
             if copy.messages[idx].reactions.isEmpty { copy.messages[idx].reactions = meta.reactions }
+            if copy.messages[idx].botRelay == nil { copy.messages[idx].botRelay = meta.botRelay }
         }
         return copy
     }
@@ -727,6 +730,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     var originRef: DesktopMessageOriginRef? = nil
     var replyTo: DesktopReplyTo? = nil
     var reactions: [String: DesktopMessageReactionState] = [:]
+    var botRelay: DesktopBotRelayMetadata? = nil
 
     var variantIndex: Int { variantIDs.firstIndex(of: id) ?? 0 }
     var variantCount: Int { max(1, variantIDs.count) }
@@ -741,7 +745,8 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
          parts: [DesktopMessageContentPart] = [],
          originRef: DesktopMessageOriginRef? = nil,
          replyTo: DesktopReplyTo? = nil,
-         reactions: [String: DesktopMessageReactionState] = [:]) {
+         reactions: [String: DesktopMessageReactionState] = [:],
+         botRelay: DesktopBotRelayMetadata? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -761,12 +766,13 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         self.originRef = originRef
         self.replyTo = replyTo
         self.reactions = reactions
+        self.botRelay = botRelay
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, reasoning, state, canonicalJSON, unsupportedPartCount
         case variantIDs, editableTextPartIndex, editableText, estimatedTokens
-        case images, videos, audios, tools, parts, originRef, replyTo, reactions
+        case images, videos, audios, tools, parts, originRef, replyTo, reactions, botRelay
     }
 
     init(from decoder: any Decoder) throws {
@@ -790,6 +796,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         originRef = try container.decodeIfPresent(DesktopMessageOriginRef.self, forKey: .originRef)
         replyTo = try container.decodeIfPresent(DesktopReplyTo.self, forKey: .replyTo)
         reactions = try container.decodeIfPresent([String: DesktopMessageReactionState].self, forKey: .reactions) ?? [:]
+        botRelay = try container.decodeIfPresent(DesktopBotRelayMetadata.self, forKey: .botRelay)
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -813,6 +820,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         try container.encodeIfPresent(originRef, forKey: .originRef)
         try container.encodeIfPresent(replyTo, forKey: .replyTo)
         if !reactions.isEmpty { try container.encode(reactions, forKey: .reactions) }
+        try container.encodeIfPresent(botRelay, forKey: .botRelay)
     }
 
     /// Ordered content parts preserving the exact sequence of text, images, media, and tools across

@@ -8,7 +8,8 @@ struct DesktopSkillToolScope: Sendable {
         allowed = allowed.map { $0.intersection(incoming) } ?? incoming
     }
     func permits(_ name: String) -> Bool {
-        if ["tool_search", "tools_list", "use_skill", "agent_soul_get", "agent_soul_update"].contains(name) { return true }
+        if ["tool_search", "tools_list", "use_skill", "agent_soul_get", "agent_soul_update",
+            "react_to_message", "bot_create", "bot_list", "bot_send_message"].contains(name) { return true }
         return allowed?.contains(name) ?? true
     }
 }
@@ -68,7 +69,39 @@ enum DesktopToolRegistry {
             properties: ["path": "string", "overwrite": "boolean"], required: ["path"], approval: true),
         agentSoulGetDeclaration,
         agentSoulUpdateDeclaration,
+        reactToMessageDeclaration,
+        botCreateDeclaration,
+        botListDeclaration,
+        botSendMessageDeclaration,
     ]
+
+    static let reactToMessageDeclaration = DesktopToolDeclaration(
+        name: "react_to_message",
+        description: "给当前会话中用户的消息气泡贴上或撤回轻量表情反应（仅针对用户消息；允许的表情：👍、🫶、🎉、❤️；emoji 留空表示撤回，message_id 留空默认回应用户最新消息）。请克制自然使用，免审批。",
+        parametersJSON: #"{"type":"object","properties":{"emoji":{"type":"string","description":"要贴上的表情（👍、🫶、🎉、❤️），留空表示撤回当前表情反应"},"message_id":{"type":"string","description":"可选目标用户消息 ID，留空则默认回应用户最新一条消息"},"messageId":{"type":"string","description":"message_id 的兼容别名"}},"additionalProperties":false}"#,
+        needsApproval: false
+    )
+
+    static let botCreateDeclaration = DesktopToolDeclaration(
+        name: "bot_create",
+        description: "创建一个持久化本机专职小 Bot，拥有独立会话与专属职责提示词（仅主化身会话可调用；专职 Bot 与子代理不可调用）。可选附带 initial_message 让其立即在后台并行开工，免审批。",
+        parametersJSON: #"{"type":"object","properties":{"name":{"type":"string","description":"专职 Bot 简短清晰的名称（如 管钱助手、英语陪练、日程助理）"},"instructions":{"type":"string","description":"专职 Bot 的完整职责说明、工作方式、边界与口吻提示词（rolePrompt）"},"role_prompt":{"type":"string","description":"instructions 的兼容别名"},"avatar_emoji":{"type":"string","description":"可选单个 Emoji 头像（默认 🤖）"},"avatarEmoji":{"type":"string","description":"avatar_emoji 的兼容别名"},"tagline":{"type":"string","description":"可选一句话职责定位"},"initial_message":{"type":"string","description":"可选首条交办任务，创建后立即异步派发给新 Bot"},"initialMessage":{"type":"string","description":"initial_message 的兼容别名"}},"required":["name","instructions"],"additionalProperties":false}"#,
+        needsApproval: false
+    )
+
+    static let botListDeclaration = DesktopToolDeclaration(
+        name: "bot_list",
+        description: "列出主化身与全部本机专职 Bot（含 id、名称、头像、运行态、未读数与会话 ID）；只读，免审批。",
+        parametersJSON: #"{"type":"object","properties":{},"additionalProperties":false}"#,
+        needsApproval: false
+    )
+
+    static let botSendMessageDeclaration = DesktopToolDeclaration(
+        name: "bot_send_message",
+        description: "向另一专职 Bot（按 id 或名称）或主化身（target=\"main\"）发送异步协作消息。在目标独立会话中并发/排队运行，禁止发给自身，受 max_hops=2 防环保护，免审批。",
+        parametersJSON: #"{"type":"object","properties":{"target":{"type":"string","description":"目标专职 Bot 的 id 或名称，或 \"main\" 表示发给主化身"},"message":{"type":"string","description":"要发送的清晰指令、协作内容或汇报结论"},"reply_to_sender":{"type":"boolean","description":"可选：为 true 时目标完成后自动把结论回传给发送方（受 max_hops=2 限制），默认 false"},"replyToSender":{"type":"boolean","description":"reply_to_sender 的兼容别名"}},"required":["target","message"],"additionalProperties":false}"#,
+        needsApproval: false
+    )
 
     static let agentSoulGetDeclaration = DesktopToolDeclaration(
         name: "agent_soul_get",
@@ -143,6 +176,9 @@ enum DesktopToolRegistry {
         "workspace_file_write",
         "workspace_file_edit",
         "agent_soul_update",
+        "react_to_message",
+        "bot_create",
+        "bot_send_message",
         "memory_tool",
         "memory_write",
     ]
@@ -251,8 +287,8 @@ enum DesktopToolRegistry {
         switch name {
         case "tool_search", "tools_list", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
              "mcp_list", "mcp_describe_tool", "list_agents", "schedule_list", "history_search", "history_fetch",
-             "plugin_list", "agent_soul_get": return .pure
-        case "agent_soul_update": return .idempotent
+             "plugin_list", "agent_soul_get", "bot_list": return .pure
+        case "agent_soul_update", "react_to_message", "bot_create", "bot_send_message": return .idempotent
         case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar": return .networkRead
         case "memory_tool": return memoryEffect(arguments)
         default: return .sideEffect

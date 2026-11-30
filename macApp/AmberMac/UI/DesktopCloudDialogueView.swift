@@ -3,6 +3,7 @@ import SwiftUI
 struct DesktopCloudDialogueView: View {
     let store: DesktopCloudSelfStore
     @Bindable var session: DesktopCloudDialogueSession
+    var agentDisplayName: String = DesktopAgentSoulStore.defaultDisplayName
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedID = DesktopCloudDialogueProjection.primaryConversationID
@@ -55,37 +56,69 @@ struct DesktopCloudDialogueView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 12) {
                             ForEach(session.projection.messages, id: \.origin) { event in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(event.isUser ? "你" : "Amber").font(.caption.bold()).foregroundStyle(.secondary)
-                                    if let ref = event.replyTo, session.projection.features.replyRef {
-                                        Button {
-                                            if session.projection.messages.contains(where: { $0.origin == ref.originRef }) {
-                                                highlighted = ref.originRef
-                                                withAnimation(reduceMotion ? nil : .easeOut) { proxy.scrollTo(Optional(ref.originRef), anchor: .center) }
-                                            } else { expanded = expanded == event.origin ? nil : event.origin }
-                                        } label: {
-                                            Text(ref.unavailable || ref.preview.isEmpty ? "原消息不可用" : "↩ " + ref.preview)
-                                                .lineLimit(expanded == event.origin ? nil : 1)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            Text(event.isUser ? "你" : agentDisplayName)
+                                                .font(.caption.bold())
                                                 .foregroundStyle(.secondary)
-                                        }.buttonStyle(.plain)
+                                            if event.kind == "proactive_message" {
+                                                Text("主动跟进")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(DesktopTheme.accentInk)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1)
+                                                    .background(DesktopTheme.honeySoft, in: Capsule())
+                                            }
+                                            Spacer(minLength: 0)
+                                            if let date = event.displayDate {
+                                                Text(Self.eventTimestamp(date))
+                                                    .font(.system(size: 11).monospacedDigit())
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                        }
+                                        if let ref = event.replyTo, session.projection.features.replyRef {
+                                            Button {
+                                                if session.projection.messages.contains(where: { $0.origin == ref.originRef }) {
+                                                    highlighted = ref.originRef
+                                                    withAnimation(reduceMotion ? nil : .easeOut) { proxy.scrollTo(Optional(ref.originRef), anchor: .center) }
+                                                } else { expanded = expanded == event.origin ? nil : event.origin }
+                                            } label: {
+                                                Text(ref.unavailable || ref.preview.isEmpty ? "原消息不可用" : "↩ " + ref.preview)
+                                                    .lineLimit(expanded == event.origin ? nil : 1)
+                                                    .foregroundStyle(.secondary)
+                                            }.buttonStyle(.plain)
+                                        }
+                                        Text(event.text).textSelection(.enabled)
                                     }
-                                    Text(event.text).textSelection(.enabled)
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        highlighted == event.origin
+                                            ? Color.accentColor.opacity(0.14)
+                                            : DesktopTheme.card.opacity(0.65),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(DesktopTheme.hairline, lineWidth: 0.75)
+                                    )
                                     if let origin = event.origin, session.projection.features.reaction {
                                         let folded = session.projection.reactions.reactions(for: origin)
-                                        HStack(spacing: 8) {
-                                            if let emoji = folded["agent"]?.emoji {
-                                                Text("Amber \(emoji)").accessibilityLabel("Amber 对这条消息回应了 \(emoji)")
-                                            }
-                                            if let emoji = folded["user"]?.emoji {
-                                                Button("你 \(emoji)") { Task { await session.react(emoji, to: event) } }
-                                                    .help("撤回表情").buttonStyle(.borderless)
-                                            }
-                                        }.font(.caption)
+                                        if !folded.isEmpty {
+                                            DesktopReactionPillRow(
+                                                reactions: folded,
+                                                isUserBubble: event.isUser,
+                                                overlappingBubble: true,
+                                                targetKey: origin.canonicalKey,
+                                                agentDisplayName: agentDisplayName,
+                                                onToggleUserReaction: { emoji in
+                                                    Task { await session.react(emoji, to: event) }
+                                                }
+                                            )
+                                        }
                                     }
                                 }
-                                .padding(8)
-                                .background(highlighted == event.origin ? Color.accentColor.opacity(0.14) : .clear,
-                                            in: RoundedRectangle(cornerRadius: 7))
                                 .contextMenu { messageActions(event) }
                                 .id(event.origin)
                             }
@@ -145,5 +178,12 @@ struct DesktopCloudDialogueView: View {
         if let anchor = DesktopCloudMailWatchAnchor(event: event, connection: store.connection) {
             Button("跟进 Gmail 邮件…") { watchAnchor = anchor }
         }
+    }
+
+    private static func eventTimestamp(_ date: Date) -> String {
+        if Calendar.current.isDateInToday(date) {
+            return date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+        }
+        return date.formatted(.dateTime.month(.defaultDigits).day().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
     }
 }

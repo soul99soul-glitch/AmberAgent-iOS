@@ -7,6 +7,7 @@ struct DesktopCommandPaletteView: View {
     var onDismiss: () -> Void
     var onFocusComposer: () -> Void = {}
     var onOpenAgentSoul: () -> Void = {}
+    var onCreateSpecialistBot: () -> Void = {}
 
     struct PaletteItem: Identifiable {
         let id: String
@@ -95,6 +96,33 @@ struct DesktopCommandPaletteView: View {
             onDismiss()
             onOpenAgentSoul()
         })
+
+        all.append(PaletteItem(
+            id: "act.create_specialist_bot",
+            category: "智能体设定",
+            title: "新建专职 Bot",
+            subtitle: "创建带独立会话与职责提示词的本机专职小 Bot",
+            badge: nil,
+            symbol: "sparkles.rectangle.stack"
+        ) {
+            onDismiss()
+            onCreateSpecialistBot()
+        })
+
+        for bot in workspace.specialistBots.bots {
+            all.append(PaletteItem(
+                id: "bot.\(bot.id)",
+                category: "专职 Bot",
+                title: "\(bot.avatarEmoji) \(bot.name)",
+                subtitle: "切换到专职 Bot 独立会话",
+                badge: bot.unreadCount > 0 ? "\(bot.unreadCount) 未读" : nil,
+                symbol: "bubble.left.and.text.bubble.right"
+            ) {
+                workspace.selectSpecialistBot(bot.id)
+                onDismiss()
+                onFocusComposer()
+            })
+        }
 
         all.append(PaletteItem(
             id: "act.new_chat",

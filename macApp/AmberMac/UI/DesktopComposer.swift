@@ -329,11 +329,13 @@ struct DesktopComposer: View {
         if let supplement = workspace.selectedSupplementTask {
             return "向任务「\(supplement.title)」补充说明（下次推理边界消费）…"
         }
+        let targetName = workspace.activeSpecialistBot?.name
+            ?? (workspace.agentSoul.isDefault ? "Amber" : workspace.agentSoul.displayName)
         switch workspace.composerMode {
         case .chat:
             return workspace.isSelectedConversationAtConcurrencyLimit
-                ? "向 Amber 发送新问题（超出并发上限时自动排队）…"
-                : "向 Amber 发送消息…"
+                ? "向 \(targetName) 发送新问题（超出并发上限时自动排队）…"
+                : "向 \(targetName) 发送消息…"
         case .council:
             return "写下要议会讨论的问题，主持人会安排席位…"
         }

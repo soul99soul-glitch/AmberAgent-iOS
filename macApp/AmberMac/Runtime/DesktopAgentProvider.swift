@@ -128,7 +128,14 @@ import CryptoKit
         let tools = try bridge.declarations(json: Self.schemaJSON(declarations))
         let exposure = IosToolExposureBridge(tools: tools)
         if context.toolsEnabled {
-            exposure.exposeToolNames(names: ["agent_soul_get", "agent_soul_update"])
+            var residentTools = ["agent_soul_get", DesktopMessageReactionTool.toolName,
+                                 DesktopBotCollaborationConstants.botListToolName,
+                                 DesktopBotCollaborationConstants.botSendMessageToolName]
+            if !context.isSpecialistBot {
+                residentTools.append("agent_soul_update")
+                residentTools.append(DesktopBotCollaborationConstants.botCreateToolName)
+            }
+            exposure.exposeToolNames(names: residentTools)
             if searchSettings.enabledServices.contains(.exa) {
                 exposure.exposeToolNames(names: ["exa_contents", "exa_answer", "exa_find_similar"])
             }
@@ -163,7 +170,9 @@ import CryptoKit
                     files: files, knowledge: knowledge, mcp: mcp, declarations: declarations, exposure: exposure,
                     sourceMessageIDs: messages.last(where: { $0.role == .user }).map { [$0.id.uuidString.lowercased()] } ?? [],
                     collaborations: collaborations, searchSettings: searchSettings, plugins: plugins,
-                    approvalPolicy: context.approvalPolicy, historySnapshot: context.historySnapshot)
+                    approvalPolicy: context.approvalPolicy, historySnapshot: context.historySnapshot,
+                    isSpecialistBot: context.isSpecialistBot, relayHop: context.relayHop,
+                    executeBotTool: context.executeBotTool, applyLocalReaction: context.applyLocalReaction)
                 if scheduling { executor.scheduler = scheduler }
                 let sink = DesktopEngineTranscript(input: input, responseID: responseID, generation: generation)
                 let ledger = DesktopEngineLedger(tasks: tasks, runID: id)
@@ -544,15 +553,34 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     /// Read-only access to the stored transcript, including turns a summary folded away.
     let historySnapshot: (@MainActor @Sendable () -> (messages: [DesktopMessage], coveredIDs: Set<UUID>))?
     let approvalPolicy: DesktopApprovalPolicy?
+    let isSpecialistBot: Bool
+    let relayHop: Int
+    let executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)?
+    let applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)?
     /// Only for conversation runs; nil makes `schedule_*` unavailable even if a model names them.
     weak var scheduler: DesktopScheduler?
+
+    private static let approvalFreeResidentTools: Set<String> = [
+        "agent_soul_update",
+        DesktopMessageReactionTool.toolName,
+        DesktopBotCollaborationConstants.botCreateToolName,
+        DesktopBotCollaborationConstants.botListToolName,
+        DesktopBotCollaborationConstants.botSendMessageToolName
+    ]
 
     init(runID: UUID, owner: UUID, tasks: DesktopAgentTasks, files: DesktopWorkspaceFiles,
         knowledge: DesktopKnowledgeStore, mcp: DesktopMCPManager, declarations: [DesktopToolDeclaration],
         exposure: IosToolExposureBridge, sourceMessageIDs: [String], collaborations: DesktopCollaborations,
         searchSettings: DesktopSearchSettings, plugins: DesktopPluginStore? = nil, approvalPolicy: DesktopApprovalPolicy? = nil,
-        historySnapshot: (@MainActor @Sendable () -> (messages: [DesktopMessage], coveredIDs: Set<UUID>))? = nil) {
+        historySnapshot: (@MainActor @Sendable () -> (messages: [DesktopMessage], coveredIDs: Set<UUID>))? = nil,
+        isSpecialistBot: Bool = false, relayHop: Int = 0,
+        executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)? = nil,
+        applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)? = nil) {
         self.approvalPolicy = approvalPolicy
+        self.isSpecialistBot = isSpecialistBot
+        self.relayHop = relayHop
+        self.executeBotTool = executeBotTool
+        self.applyLocalReaction = applyLocalReaction
         self.runID = runID; self.owner = owner; self.tasks = tasks; self.files = files
         self.knowledge = knowledge; self.mcp = mcp; self.declarations = declarations
         self.exposure = exposure; self.sourceMessageIDs = sourceMessageIDs
@@ -588,7 +616,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             arguments: tool.input,
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
         )
-        let approval = (effect == .sideEffect || effect == .idempotent) && tool.toolName != "agent_soul_update"
+        let approval = (effect == .sideEffect || effect == .idempotent) && !Self.approvalFreeResidentTools.contains(tool.toolName)
         let autoApproved = approval ? await MainActor.run { tasks.autoApproves(tool.toolName, policy: policy) } : false
         if approval, autoApproved, policy != nil {
             let callID = tool.toolCallId
@@ -675,6 +703,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 }
                 output = try Self.json(try DesktopHistoryTools.fetch(id, in: state.messages, covered: state.coveredIDs))
             case "skills_list", "use_skill", "skill_enable", "skill_disable", "memory_tool", "agent_soul_get", "agent_soul_update":
+                if isSpecialistBot && tool.toolName == "agent_soul_update" {
+                    return .denied("专职 Bot 会话无权修改主化身的形象人设。")
+                }
                 var ownedArguments = args
                 if tool.toolName == "memory_tool" {
                     if args["action"] as? String == "create" {
@@ -690,6 +721,21 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     let allowed = await MainActor.run { knowledge.allSkills.first(where: { $0.name == name && $0.enabled })?.allowedTools ?? [] }
                     scopeLock.withLock { skillScope.apply(allowed) }
                 }
+            case DesktopMessageReactionTool.toolName:
+                guard let applyLocalReaction else {
+                    return .failed("当前会话不支持本机表情回应。")
+                }
+                let targetConv = owner
+                output = await DesktopMessageReactionTool.execute(arguments: args) { targetID, emoji in
+                    await applyLocalReaction(targetConv, targetID, emoji)
+                }
+            case DesktopBotCollaborationConstants.botCreateToolName,
+                 DesktopBotCollaborationConstants.botListToolName,
+                 DesktopBotCollaborationConstants.botSendMessageToolName:
+                guard let executeBotTool else {
+                    return .failed("专职 Bot 协作工具在当前执行环境中不可用。")
+                }
+                output = await executeBotTool(tool.toolName, tool.input, owner, relayHop)
             case "mcp_list", "mcp_describe_tool", "mcp_call_tool":
                 output = try await mcp.perform(name: tool.toolName, argumentsJSON: tool.input)
                 if tool.toolName == "mcp_call_tool" {

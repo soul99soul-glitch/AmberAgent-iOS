@@ -484,6 +484,8 @@ extension DesktopWorkspace {
         stoppingConversationIDs.remove(conversationID)
         if !generationOrder.contains(conversationID) { generationOrder.append(conversationID) }
         do {
+            let isSpecialistBotSession = specialistBots.find(conversationID: conversationID) != nil
+            let relayHop = DesktopBotCollaborationCoordinator.extractRelayHop(from: providerHistory)
             let run = try provider.start(
                 configuration: configuration,
                 apiKey: apiKey,
@@ -495,6 +497,8 @@ extension DesktopWorkspace {
                     subagentsEnabled: agentTasks.subagentsEnabled,
                     toolRounds: settings.agentToolRoundLimit,
                     runMinutes: settings.agentRunMinutes,
+                    isSpecialistBot: isSpecialistBotSession,
+                    relayHop: relayHop,
                     persistTurns: { [weak self] turns in
                         guard let self else { return false }
                         return await self.persistAgentTurns(turns, owner: conversationID, token: token)
@@ -508,6 +512,29 @@ extension DesktopWorkspace {
                         }
                         let covered = self.insights.checkpoint(for: conversation)?.coveredMessageIDs ?? []
                         return (conversation.messages, Set(covered))
+                    },
+                    executeBotTool: { [weak self] toolName, argsJSON, senderConvID, hop in
+                        guard let self else {
+                            return #"{"ok":false,"error":"workspace_released"}"#
+                        }
+                        let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
+                        return await self.botCollaboration.executeTool(
+                            name: toolName,
+                            arguments: args,
+                            senderConversationID: senderConvID,
+                            currentHop: hop,
+                            isSubagent: false
+                        )
+                    },
+                    applyLocalReaction: { [weak self] targetConvID, targetMessageID, emoji in
+                        guard let self else {
+                            return DesktopLocalMessageReactionResult(applied: false, error: "workspace_released")
+                        }
+                        return self.applyLocalAgentReaction(
+                            conversationID: targetConvID,
+                            targetMessageID: targetMessageID,
+                            emoji: emoji
+                        )
                     }
                 )
             )
@@ -525,11 +552,13 @@ extension DesktopWorkspace {
                 task: nil,
                 lastCheckpoint: Date()
             )
-            state.personaStatus = makePersonaStatus(configuration: configuration, apiKey: apiKey)
-            if let latest = resolvedUserMessage {
-                let history = messages.filter { $0.id != latest.id && !otherOwnedIDs.contains($0.id) }
-                state.personaStatus?.refresh(soul: agentSoul, systemPrompt: settings.systemPrompt, history: history,
-                                            latest: statusInput ?? latest.textForEditing, isAddition: false)
+            if !isSpecialistBotSession {
+                state.personaStatus = makePersonaStatus(configuration: configuration, apiKey: apiKey)
+                if let latest = resolvedUserMessage {
+                    let history = messages.filter { $0.id != latest.id && !otherOwnedIDs.contains($0.id) }
+                    state.personaStatus?.refresh(soul: agentSoul, systemPrompt: settings.systemPrompt, history: history,
+                                                latest: statusInput ?? latest.textForEditing, isAddition: false)
+                }
             }
             state.task = Task { [weak self] in
                 for await _ in run.signals {
@@ -626,6 +655,10 @@ extension DesktopWorkspace {
             persist(conversations[index])
             let writer = persistence
             let completedToken = active.token
+            let finalAssistantID = active.assistantID ?? active.ownedMessageIDs.last
+            let finalReplyText = finalAssistantID.flatMap { id in
+                conversations[index].messages.first(where: { $0.id == id })?.text
+            } ?? conversations[index].messages.last(where: { $0.role == .assistant && ownedSet.contains($0.id) })?.text
             let notify = !active.usesTools && (terminal == .complete || terminal == .failed)
             let canonicalIDs = Set(conversations[index].messages.map(\.id))
             for queueIndex in instructionQueue.indices where instructionQueue[queueIndex].conversationID == conversationID
@@ -633,6 +666,13 @@ extension DesktopWorkspace {
                 instructionQueue[queueIndex].status = .pending
             }
             clearTask(token: completedToken, conversationID: conversationID)
+            handleBotTurnFinished(
+                conversationID: conversationID,
+                token: completedToken,
+                terminal: terminal,
+                assistantMessageID: finalAssistantID,
+                replyText: finalReplyText
+            )
             if notify {
                 Task {
                     await writer?.value
@@ -683,16 +723,40 @@ extension DesktopWorkspace {
         for active: inout ActiveGeneration,
         in messages: inout [DesktopMessage]
     ) {
+        func mergePreservedInteractionMetadata(_ incoming: inout [DesktopMessage], from previous: ArraySlice<DesktopMessage>) {
+            var previousByID: [UUID: DesktopMessage] = [:]
+            for item in previous { previousByID[item.id] = item }
+            if let first = previous.first(where: { $0.role == .assistant }), !first.variantIDs.isEmpty,
+               let reply = incoming.firstIndex(where: { $0.role == .assistant }), incoming[reply].variantIDs.isEmpty {
+                incoming[reply].variantIDs = first.variantIDs.map { $0 == first.id ? incoming[reply].id : $0 }
+            }
+            for idx in incoming.indices {
+                if let prior = previousByID[incoming[idx].id] {
+                    if incoming[idx].originRef == nil { incoming[idx].originRef = prior.originRef }
+                    if incoming[idx].replyTo == nil { incoming[idx].replyTo = prior.replyTo }
+                    if incoming[idx].botRelay == nil { incoming[idx].botRelay = prior.botRelay }
+                    if !prior.reactions.isEmpty {
+                        for (actor, reaction) in prior.reactions {
+                            if let current = incoming[idx].reactions[actor] {
+                                if reaction.seq > current.seq || (reaction.seq == current.seq && reaction.updatedAtMs > current.updatedAtMs) {
+                                    incoming[idx].reactions[actor] = reaction
+                                }
+                            } else {
+                                incoming[idx].reactions[actor] = reaction
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let ownedSet = Set(active.ownedMessageIDs)
         if let firstOwned = messages.firstIndex(where: { ownedSet.contains($0.id) }),
            let lastOwned = messages.lastIndex(where: { ownedSet.contains($0.id) }),
            firstOwned <= lastOwned {
             let previous = messages[firstOwned...lastOwned]
             var incoming = turns
-            if let first = previous.first(where: { $0.role == .assistant }), !first.variantIDs.isEmpty,
-               let reply = incoming.firstIndex(where: { $0.role == .assistant }), incoming[reply].variantIDs.isEmpty {
-                incoming[reply].variantIDs = first.variantIDs.map { $0 == first.id ? incoming[reply].id : $0 }
-            }
+            mergePreservedInteractionMetadata(&incoming, from: previous)
             messages.replaceSubrange(firstOwned...lastOwned, with: incoming)
             active.ownedMessageIDs = incoming.map(\.id)
             active.assistantID = incoming.last?.role == .assistant ? incoming.last?.id : nil
@@ -702,10 +766,7 @@ extension DesktopWorkspace {
         guard prefix.map(\.id) == active.prefixIDs else { return }
         let previous = messages.dropFirst(prefix.count)
         var incoming = turns
-        if let first = previous.first(where: { $0.role == .assistant }), !first.variantIDs.isEmpty,
-           let reply = incoming.firstIndex(where: { $0.role == .assistant }), incoming[reply].variantIDs.isEmpty {
-            incoming[reply].variantIDs = first.variantIDs.map { $0 == first.id ? incoming[reply].id : $0 }
-        }
+        mergePreservedInteractionMetadata(&incoming, from: previous)
         messages = prefix + incoming
         active.ownedMessageIDs = incoming.map(\.id)
         active.assistantID = incoming.last?.role == .assistant ? incoming.last?.id : nil

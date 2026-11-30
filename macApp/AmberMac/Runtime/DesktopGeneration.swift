@@ -114,21 +114,30 @@ struct DesktopRunContext: Sendable {
     let toolRounds: Int?
     /// 单次任务的实际运行时长上限（分钟）；nil 用默认值。
     let runMinutes: Int?
+    let isSpecialistBot: Bool
+    let relayHop: Int
     let persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)?
     let drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])?
     /// Stored transcript plus the ids the active summary covers, for the read-only history tools.
     let historySnapshot: (@MainActor @Sendable () -> (messages: [DesktopMessage], coveredIDs: Set<UUID>))?
+    let executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)?
+    let applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)?
 
     init(conversationID: UUID, toolsEnabled: Bool, subagentsEnabled: Bool = false, approvalPolicy: DesktopApprovalPolicy? = nil,
         toolRounds: Int? = nil, runMinutes: Int? = nil,
+        isSpecialistBot: Bool = false, relayHop: Int = 0,
         persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)? = nil,
         drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])? = nil,
-        historySnapshot: (@MainActor @Sendable () -> (messages: [DesktopMessage], coveredIDs: Set<UUID>))? = nil) {
+        historySnapshot: (@MainActor @Sendable () -> (messages: [DesktopMessage], coveredIDs: Set<UUID>))? = nil,
+        executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)? = nil,
+        applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)? = nil) {
         self.conversationID = conversationID; self.toolsEnabled = toolsEnabled
         self.subagentsEnabled = subagentsEnabled; self.approvalPolicy = approvalPolicy
         self.toolRounds = toolRounds; self.runMinutes = runMinutes
+        self.isSpecialistBot = isSpecialistBot; self.relayHop = relayHop
         self.persistTurns = persistTurns
         self.drainSteer = drainSteer; self.historySnapshot = historySnapshot
+        self.executeBotTool = executeBotTool; self.applyLocalReaction = applyLocalReaction
     }
 }
 

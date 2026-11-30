@@ -13,7 +13,10 @@ struct DesktopCloudDialogueEvent: Codable, Equatable, Sendable {
     var target: DesktopMessageOriginRef?
     var actor: String?
     var emoji: String?
-    var updatedAtMs: Int64?
+    var createdAtMs: Int64? = nil
+    var updatedAtMs: Int64? = nil
+    /// Local projection timestamp resolved during `apply`: prefers `createdAtMs` (> 0) over arrival time.
+    var receivedAtMs: Int64? = nil
     var workItemId: String?
     struct Proactive: Codable, Equatable, Sendable { let signalId: String }
     var proactive: Proactive?
@@ -23,6 +26,25 @@ struct DesktopCloudDialogueEvent: Codable, Equatable, Sendable {
         return DesktopMessageOriginRef(conversationId: conversationId, originLedgerId: originLedgerId ?? ledgerId ?? "cloud-main", eventId: id)
     }
     var isUser: Bool { kind == "user_message" || kind == "followup" }
+
+    /// Prefers server `createdAtMs` when positive; falls back to `receivedAtMs`, `updatedAtMs`, or `fallback`.
+    func resolvedTimestampMs(fallback: Int64) -> Int64 {
+        if let createdAtMs, createdAtMs > 0 { return createdAtMs }
+        if let receivedAtMs, receivedAtMs > 0 { return receivedAtMs }
+        if let updatedAtMs, updatedAtMs > 0 { return updatedAtMs }
+        return fallback
+    }
+
+    var effectiveTimestampMs: Int64? {
+        if let createdAtMs, createdAtMs > 0 { return createdAtMs }
+        if let receivedAtMs, receivedAtMs > 0 { return receivedAtMs }
+        if let updatedAtMs, updatedAtMs > 0 { return updatedAtMs }
+        return nil
+    }
+
+    var displayDate: Date? {
+        effectiveTimestampMs.map { Date(timeIntervalSince1970: Double($0) / 1_000) }
+    }
 }
 
 struct DesktopCloudDialoguePage: Codable, Sendable {
@@ -38,7 +60,11 @@ struct DesktopCloudDialogueProjection: Codable, Sendable {
     var cursor: Int64 = 0
     var features = DesktopDialogueFeatureSupport()
 
-    mutating func apply(_ page: DesktopCloudDialoguePage, conversationID: String) {
+    mutating func apply(
+        _ page: DesktopCloudDialoguePage,
+        conversationID: String,
+        nowMs: Int64 = Int64((Date().timeIntervalSince1970 * 1_000).rounded())
+    ) {
         for var event in page.items {
             // Native events recorded before conversation scoping belong to the primary chat.
             event.conversationId = event.conversationId ?? Self.primaryConversationID
@@ -52,6 +78,7 @@ struct DesktopCloudDialogueProjection: Codable, Sendable {
             } else if ["user_message", "followup", "assistant_reply", "task_result", "proactive_message"].contains(event.kind),
                       !event.text.isEmpty, let origin = event.origin, origin.isValid,
                       !messages.contains(where: { $0.origin == origin }) {
+                event.receivedAtMs = event.resolvedTimestampMs(fallback: nowMs)
                 messages.append(event)
             }
         }

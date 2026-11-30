@@ -16,6 +16,9 @@ import Foundation
             knowledge: knowledge,
             gatewayRevisionFile: GatewayPaths.resolve().soulRevision
         )
+        let specialistBots = DesktopSpecialistBotStore(
+            storageFile: directory.appendingPathComponent("specialist_bots/specialist_bots.json")
+        )
         let mcp = DesktopMCPManager(store: DesktopMCPStore())
         let webDAV = DesktopWebDAVManager()
         let searchSettings = DesktopSearchSettings()
@@ -37,7 +40,7 @@ import Foundation
         }
         self.init(settings: settings, storage: DesktopKMPConversationStorage(directory: directory.appendingPathComponent("conversations", isDirectory: true)),
             provider: provider, insights: DesktopConversationInsights(directory: directory.appendingPathComponent("conversation-insights", isDirectory: true)),
-            files: files, agentTasks: tasks, knowledge: knowledge, agentSoul: agentSoul, mcp: mcp, collaborations: collaborations, recipes: recipes, webDAV: webDAV,
+            files: files, agentTasks: tasks, knowledge: knowledge, agentSoul: agentSoul, specialistBots: specialistBots, mcp: mcp, collaborations: collaborations, recipes: recipes, webDAV: webDAV,
             notifications: notifications, storageUsageSources: DesktopStorageUsage.sources(
                 amberRoot: directory, knowledgeDirectory: knowledge.directory),
             imageGeneration: imageGeneration, searchSettings: searchSettings,

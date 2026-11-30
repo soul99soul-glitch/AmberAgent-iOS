@@ -17,7 +17,6 @@ struct DesktopWorkspaceView: View {
     @State private var columnVisibility = NavigationSplitViewVisibility.all
     @State private var toolbarCapsuleProgress: CGFloat = 0.0
     @State private var transcriptFocus: DesktopTranscriptFocus?
-    @State private var cloudDialoguePresented = false
     @State private var insightsPresented = false
     @State private var shelfPresented = false
     @State private var filesPresented = false
@@ -25,6 +24,8 @@ struct DesktopWorkspaceView: View {
     @State private var pluginInspectorPresented = false
     @State private var commandPalettePresented = false
     @State private var agentSoulPresented = false
+    @State private var botEditorMode: DesktopSpecialistBotEditorMode?
+    @State private var deleteBotTarget: DesktopSpecialistBot?
     @State private var knowledgePresented = false
     @State private var backupPresented = false
     @State private var collaborationsPresented = false
@@ -172,10 +173,17 @@ struct DesktopWorkspaceView: View {
         .toolbar { toolbar }
         .toolbarBackground(DesktopTheme.paper, for: .windowToolbar)
         .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
-        .sheet(isPresented: $cloudDialoguePresented) {
+        .sheet(isPresented: Binding(
+            get: { workspace.cloudDialoguePresented },
+            set: { workspace.setCloudDialoguePresented($0) }
+        )) {
             if let store = workspace.cloudSelf, let session = store.dialogueSession {
-                DesktopCloudDialogueView(store: store, session: session).id(ObjectIdentifier(session))
+                DesktopCloudDialogueView(store: store, session: session, agentDisplayName: workspace.agentSoul.displayName)
+                    .id(ObjectIdentifier(session))
             }
+        }
+        .sheet(item: $botEditorMode) { mode in
+            DesktopSpecialistBotEditorSheet(workspace: workspace, mode: mode)
         }
         .sheet(isPresented: $filesPresented) { DesktopWorkspaceFilesView(workspace: workspace) }
         .sheet(isPresented: $tasksPresented) { DesktopAgentTasksView(workspace: workspace) }
@@ -212,7 +220,8 @@ struct DesktopWorkspaceView: View {
                 workspace: workspace,
                 onDismiss: { commandPalettePresented = false },
                 onFocusComposer: { composerFocusRequest += 1 },
-                onOpenAgentSoul: { agentSoulPresented = true }
+                onOpenAgentSoul: { agentSoulPresented = true },
+                onCreateSpecialistBot: { botEditorMode = .create }
             )
         }
         .sheet(item: Binding(
@@ -253,6 +262,19 @@ struct DesktopWorkspaceView: View {
         } message: {
             Text("会话及消息将从这台 Mac 移除。")
         }
+        .confirmationDialog("删除专职 Bot？", isPresented: Binding(get: { deleteBotTarget != nil }, set: { if !$0 { deleteBotTarget = nil } }), titleVisibility: .visible) {
+            Button("删除 Bot", role: .destructive) {
+                if let bot = deleteBotTarget {
+                    try? workspace.deleteSpecialistBot(id: bot.id)
+                }
+                deleteBotTarget = nil
+            }
+            Button("取消", role: .cancel) { deleteBotTarget = nil }
+        } message: {
+            if let bot = deleteBotTarget {
+                Text("将移除专职 Bot「\(bot.name)」及其独立会话；若当前正在查看该 Bot，会自动回到主对话。")
+            }
+        }
     }
 
     private var sidebar: some View {
@@ -273,7 +295,7 @@ struct DesktopWorkspaceView: View {
                 .accessibilityLabel("形象人设")
                 Spacer()
                 if workspace.cloudSelf?.dialogueSession != nil {
-                    Button { cloudDialoguePresented = true } label: {
+                    Button { workspace.setCloudDialoguePresented(true) } label: {
                         Image(systemName: "cloud").accessibilityLabel("云端对话")
                     }
                     .buttonStyle(.borderless)
@@ -347,7 +369,17 @@ struct DesktopWorkspaceView: View {
                     .frame(height: 1)
                     .padding(.horizontal, 18)
                     .padding(.top, 4)
-                    .padding(.bottom, 14)
+                    .padding(.bottom, 12)
+            }
+
+            if !workspace.specialistBots.bots.isEmpty {
+                specialistBotsSection
+                Rectangle()
+                    .fill(DesktopTheme.hairline)
+                    .frame(height: 1)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 4)
+                    .padding(.bottom, 12)
             }
 
             if let error = workspace.searchErrorMessage {
@@ -445,6 +477,7 @@ struct DesktopWorkspaceView: View {
                     Button("命令面板…", systemImage: "command") { commandPalettePresented = true }
                     Divider()
                     Button("形象人设", systemImage: "person.crop.circle.badge.sparkles") { agentSoulPresented = true }
+                    Button("新建专职 Bot…", systemImage: "sparkles.rectangle.stack") { botEditorMode = .create }
                     Button("会话文件", systemImage: "folder") { filesPresented = true }
                         .disabled(workspace.selectedID == nil)
                     Button("任务工作台", systemImage: "checklist") { tasksPresented = true }
@@ -574,6 +607,99 @@ struct DesktopWorkspaceView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 10)
+    }
+
+    /// Compact single-line Specialist Bot rows (0 bots = completely hidden).
+    /// Strictly displays circular Emoji avatar + Bot name (with current indicator) + unread/running badge;
+    /// never renders instructions/rolePrompt or last message preview underneath the name.
+    private var specialistBotsSection: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text("专职 Bot")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                Spacer(minLength: 0)
+                Button {
+                    botEditorMode = .create
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help("新建专职 Bot")
+                .accessibilityLabel("新建专职 Bot")
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 2)
+
+            ForEach(workspace.specialistBots.bots) { bot in
+                specialistBotRow(bot)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    private func specialistBotRow(_ bot: DesktopSpecialistBot) -> some View {
+        let isCurrent = workspace.activeSurface == .chat && workspace.selectedID == bot.conversationID
+        let isRunning = workspace.isConversationGenerating(bot.conversationID)
+        return DesktopSelectableRow(selected: isCurrent, action: {
+            workspace.selectSpecialistBot(bot.id)
+        }) {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(isCurrent ? DesktopTheme.honeySoft : DesktopTheme.paperDeep)
+                        .frame(width: 22, height: 22)
+                    Circle()
+                        .strokeBorder(isCurrent ? DesktopTheme.honeyEdge : DesktopTheme.hairline, lineWidth: 0.75)
+                        .frame(width: 22, height: 22)
+                    Text(bot.avatarEmoji)
+                        .font(.system(size: 12.5))
+                }
+                Text(bot.name)
+                    .font(.system(size: 13, weight: isCurrent ? .semibold : .medium))
+                    .foregroundStyle(isCurrent ? DesktopTheme.ink : DesktopTheme.inkSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if isCurrent {
+                    Text("当前")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.accentInk)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(DesktopTheme.honeySoft, in: Capsule())
+                        .fixedSize()
+                }
+                Spacer(minLength: 0)
+                if isRunning {
+                    DesktopPulse()
+                        .help("正在运行")
+                } else if bot.unreadCount > 0 {
+                    Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(DesktopTheme.paper)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(DesktopTheme.accent, in: Capsule())
+                        .fixedSize()
+                }
+            }
+            .frame(height: 24)
+        }
+        .contextMenu {
+            Button("编辑专职 Bot…", systemImage: "pencil") {
+                botEditorMode = .edit(bot)
+            }
+            Divider()
+            Button("删除专职 Bot…", systemImage: "trash", role: .destructive) {
+                deleteBotTarget = bot
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(isCurrent ? "\(bot.name)，当前专职 Bot" : bot.name)
     }
 
     /// 「任务」: opens the task board in the main area; the badge counts items waiting for the user.
@@ -794,7 +920,59 @@ struct DesktopWorkspaceView: View {
         Button("PDF…") { DesktopFileActions.exportReadableConversation(workspace, format: .pdf) }
     }
 
+    @ViewBuilder
     private var welcome: some View {
+        if let bot = workspace.activeSpecialistBot {
+            VStack(spacing: 0) {
+                Spacer()
+                ZStack {
+                    Circle()
+                        .fill(DesktopTheme.paperDeep)
+                        .frame(width: 58, height: 58)
+                    Circle()
+                        .strokeBorder(DesktopTheme.honeyEdge, lineWidth: 1)
+                        .frame(width: 58, height: 58)
+                    Text(bot.avatarEmoji)
+                        .font(.system(size: 28))
+                }
+                .padding(.bottom, 16)
+                Text(bot.name)
+                    .font(DesktopTheme.serif(size: 28, weight: .medium))
+                    .foregroundStyle(DesktopTheme.ink)
+                    .padding(.bottom, 6)
+                if !bot.tagline.isEmpty {
+                    Text(bot.tagline)
+                        .font(.system(size: 14))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                        .multilineTextAlignment(.center)
+                        .padding(.bottom, 20)
+                } else {
+                    Text("专职 Bot 独立会话 · 共享全局核心记忆与本机工具")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                        .multilineTextAlignment(.center)
+                        .padding(.bottom, 20)
+                }
+                HStack(spacing: 10) {
+                    Button {
+                        botEditorMode = .edit(bot)
+                    } label: {
+                        Label("编辑职责", systemImage: "pencil")
+                    }
+                    .buttonStyle(.desktopActionPill)
+                    Button {
+                        workspace.selectMainConversation()
+                    } label: {
+                        Label("返回主对话", systemImage: "arrow.uturn.backward")
+                    }
+                    .buttonStyle(.desktopActionPill)
+                }
+                Spacer()
+                Spacer()
+            }
+            .padding(.horizontal, 32)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
         VStack(spacing: 0) {
             Spacer()
             DesktopAmberMark(size: 52, taps: $markTaps, breathes: true)
@@ -825,6 +1003,7 @@ struct DesktopWorkspaceView: View {
         }
         .padding(.horizontal, 32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 
     /// Easter egg: the greeting follows the hour (and keeps a night owl company).
