@@ -7,6 +7,8 @@ import Observation
 
 enum DesktopWorkspaceSurface: Equatable, Sendable {
     case chat
+    case personalTasks
+    case notesWall
     case taskBoard
     case pluginView(pluginID: String, viewID: String)
 }
@@ -90,6 +92,8 @@ final class DesktopWorkspace {
     let knowledge: DesktopKnowledgeStore
     let agentSoul: DesktopAgentSoulStore
     let specialistBots: DesktopSpecialistBotStore
+    let personalTodos: DesktopPersonalTodoStore
+    let agentNotes: DesktopAgentNotesStore
     private(set) var botCollaboration: DesktopBotCollaborationCoordinator!
     var preferredMainHost: DesktopChatHostRoute = .local
     var cloudDialoguePresented = false
@@ -179,15 +183,127 @@ final class DesktopWorkspace {
         activeSurface = .chat
     }
 
+    func openPersonalTasksSurface() {
+        activeSurface = .personalTasks
+    }
+
+    func openNotesWallSurface() {
+        activeSurface = .notesWall
+    }
+
     func openPluginView(pluginID: String, viewID: String) {
         guard plugins.activeWorkspaceViews.contains(where: { $0.pluginID == pluginID && $0.viewID == viewID }) else { return }
         activeSurface = .pluginView(pluginID: pluginID, viewID: viewID)
     }
 
+    func taskInboxProjection() -> DesktopTaskInboxProjection {
+        DesktopTaskInboxBuilder.build(
+            todoState: personalTodos.state,
+            agentTasks: agentTasks.records,
+            collaborations: collaborations.runs,
+            mainConversationId: resolvedMainConversationID,
+            specialistBots: specialistBots.bots
+        )
+    }
+
+    func notesWallProjection() -> DesktopNotesWallProjection {
+        DesktopNotesWallBuilder.build(
+            notesState: agentNotes.state,
+            cloudCards: cloudSelf?.dialogueSession?.proactiveCards ?? [],
+            mainConversationId: resolvedMainConversationID,
+            mainPersonaName: agentSoul.displayName,
+            specialistBots: specialistBots.bots
+        )
+    }
+
+    /// Executes resident `todo_*` tools for the given conversation.
+    func executeTodoTool(name: String, argumentsJSON: String, conversationID: UUID) -> String {
+        let args = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any]) ?? [:]
+        let sourceLabel = DesktopTaskInboxBuilder.resolveReadableSource(
+            conversationId: conversationID,
+            mainConversationId: resolvedMainConversationID,
+            specialistBots: specialistBots.bots
+        )
+        return DesktopPersonalTodoTools.execute(
+            name: name,
+            arguments: args,
+            store: personalTodos,
+            conversationID: conversationID,
+            sourceLabel: sourceLabel
+        )
+    }
+
+    /// Executes resident `leave_note` tool, distinguishing main persona vs specialist bot authorship.
+    func executeNoteTool(argumentsJSON: String, conversationID: UUID) -> String {
+        let args = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any]) ?? [:]
+        let author: DesktopNoteAuthorDescriptor
+        if let bot = specialistBots.find(conversationID: conversationID) {
+            author = DesktopNoteAuthorDescriptor(
+                botId: bot.id,
+                name: bot.name,
+                avatarEmoji: bot.avatarEmoji,
+                isMainPersona: false
+            )
+        } else {
+            author = DesktopNoteAuthorDescriptor(
+                botId: nil,
+                name: agentSoul.displayName,
+                avatarEmoji: nil,
+                isMainPersona: true
+            )
+        }
+        return DesktopLeaveNoteTool.execute(
+            arguments: args,
+            store: agentNotes,
+            conversationID: conversationID,
+            author: author
+        )
+    }
+
+    /// Adopts a "为你发现" suggested item into active execution and prepares a follow-up draft in the main conversation.
+    func delegateSuggestedTodo(_ item: DesktopPersonalTodoItem) {
+        selectMainConversation()
+        guard let targetID = resolvedMainConversationID ?? selectedID else { return }
+        _ = try? personalTodos.adoptAndAttachConversation(
+            id: item.id,
+            conversationId: targetID.uuidString.lowercased(),
+            sourceLabel: "主对话"
+        )
+        var prompt = "请帮我处理这项待办：\(item.title)"
+        let cleanNote = item.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanNote.isEmpty {
+            prompt += "\n补充背景：\(cleanNote)"
+        }
+        draft = prompt
+        activeSurface = .chat
+    }
+
+    /// Opens the source conversation (or main conversation) from a sticky note and seeds a natural follow-up draft.
+    func continueNoteInChat(_ entry: DesktopNotesWallEntry) {
+        if let botId = entry.authorBotId, specialistBots.find(id: botId) != nil {
+            selectSpecialistBot(botId)
+        } else if let convID = entry.conversationId,
+                  summaries.contains(where: { $0.id == convID }) || conversations.contains(where: { $0.id == convID }) {
+            select(convID)
+        } else {
+            selectMainConversation()
+        }
+        let cleanExcerpt = DesktopNoteMarkdownPreview.stripSyntax(entry.body)
+        let clippedExcerpt = cleanExcerpt.count > 160 ? String(cleanExcerpt.prefix(159)) + "…" : cleanExcerpt
+        if let checkPrompt = entry.cloudCard?.checkPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !checkPrompt.isEmpty {
+            draft = checkPrompt
+        } else if !clippedExcerpt.isEmpty && clippedExcerpt != entry.title {
+            draft = "关于便签「\(entry.title)」，我们接着聊聊：\n\(clippedExcerpt)"
+        } else {
+            draft = "关于便签「\(entry.title)」，我们接着聊聊。"
+        }
+        activeSurface = .chat
+    }
+
     func reconcilePluginState() {
         recipes.store.registeredTools = plugins.activeRecipeRegisteredTools()
         switch activeSurface {
-        case .chat:
+        case .chat, .personalTasks, .notesWall:
             break
         case .taskBoard:
             if !plugins.isCoreEnabled(.taskBoard) { activeSurface = .chat }
@@ -303,6 +419,8 @@ final class DesktopWorkspace {
          agentTasks: DesktopAgentTasks? = nil, knowledge: DesktopKnowledgeStore? = nil,
          agentSoul: DesktopAgentSoulStore? = nil,
          specialistBots: DesktopSpecialistBotStore? = nil,
+         personalTodos: DesktopPersonalTodoStore? = nil,
+         agentNotes: DesktopAgentNotesStore? = nil,
          mcp: DesktopMCPManager? = nil, collaborations: DesktopCollaborations? = nil, recipes: DesktopRecipeRuns? = nil,
          webDAV: DesktopWebDAVManager? = nil, notifications: DesktopNotifications? = nil,
          storageUsageSources: [DesktopStorageUsage.Source]? = nil,
@@ -322,6 +440,8 @@ final class DesktopWorkspace {
             .appendingPathComponent("amber-preview-knowledge-" + UUID().uuidString, isDirectory: true))
         self.agentSoul = agentSoul ?? DesktopAgentSoulStore(knowledge: self.knowledge)
         self.specialistBots = specialistBots ?? DesktopSpecialistBotStore(storageFile: nil)
+        self.personalTodos = personalTodos ?? DesktopPersonalTodoStore(storageFile: nil)
+        self.agentNotes = agentNotes ?? DesktopAgentNotesStore(storageFile: nil)
         self.mcp = mcp ?? DesktopMCPManager(store: DesktopMCPStore(
             defaults: UserDefaults(suiteName: "amber.preview.mcp." + UUID().uuidString)!, credentials: DesktopMemoryCredentials()))
         self.collaborations = collaborations ?? DesktopCollaborations(settings: settings, provider: provider)
@@ -974,9 +1094,14 @@ final class DesktopWorkspace {
     /// History as the model sees it: compaction applied, a turn-invariant system prefix, memories recalled
     /// for the newest user text right before it, then a deterministic budget fit.
     func requestMessages(_ history: [DesktopMessage], conversationID: UUID,
-                                 configuration: DesktopProviderConfiguration) throws -> [DesktopMessage] {
+                                 configuration: DesktopProviderConfiguration,
+                                 now: Date = Date(),
+                                 timeZone: TimeZone = .current) throws -> [DesktopMessage] {
         let model = configuration.selectedModel
         let knowledgeEnabled = plugins.isCoreEnabled(.knowledge)
+        let residentTodoNotesGuidance = agentTasks.toolsEnabled
+            ? [DesktopPersonalTodoTools.systemGuidance, DesktopLeaveNoteTool.systemGuidance].joined(separator: "\n\n")
+            : ""
         let stableContext: String
         if let specialistBot = specialistBots.find(conversationID: conversationID) {
             let botPrompt = DesktopSpecialistBotStore.buildSystemPrompt(
@@ -984,11 +1109,11 @@ final class DesktopWorkspace {
                 mainPersonaName: agentSoul.displayName
             )
             let skillsCatalog = knowledgeEnabled ? try knowledge.enabledSkillsContext() : ""
-            stableContext = [botPrompt, skillsCatalog].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            stableContext = [botPrompt, skillsCatalog, residentTodoNotesGuidance].filter { !$0.isEmpty }.joined(separator: "\n\n")
         } else {
             let mainStable = knowledgeEnabled ? try knowledge.stableContext() : agentSoul.systemPromptContext()
             let botGuidance = agentTasks.toolsEnabled ? DesktopBotCollaborationCoordinator.mainSessionGuidance : ""
-            stableContext = [mainStable, botGuidance].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            stableContext = [mainStable, botGuidance, residentTodoNotesGuidance].filter { !$0.isEmpty }.joined(separator: "\n\n")
         }
         let memoryContext = knowledgeEnabled
             ? try knowledge.requestMemoryContext(query: history.last(where: { $0.role == .user })?.text ?? "")
@@ -1032,6 +1157,14 @@ final class DesktopWorkspace {
                 messages[lastUser].parts.append(.text(suffix))
             }
         }
+        // Transiently prepend `<current_time>...</current_time>` to the trailing user message when enabled.
+        // Never mutates stored conversation messages or the turn-invariant system prefix.
+        messages = DesktopCurrentTime.inject(
+            into: messages,
+            enabled: settings.injectCurrentTimePerTurn,
+            now: now,
+            timeZone: timeZone
+        )
         contextNotices[conversationID] = fit.trimmed
             ? "本轮已省略最早的 \(fit.droppedCount) 条消息以满足模型窗口；原消息仍完整保留在会话中。"
             : nil

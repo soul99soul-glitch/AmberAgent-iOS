@@ -15,6 +15,7 @@ for source in "$project_dir"/AmberMac/Runtime/*.swift; do
   cp "$source" "$test_dir/Sources/AmberMac/"
 done
 cp "$project_dir/AmberMac/UI/DesktopMarkdownParser.swift" "$test_dir/Sources/AmberMac/"
+cp "$project_dir/../iosApp/iosApp/PersonaStatusOwner.swift" "$test_dir/Sources/AmberMac/"
 cp "$project_dir/../iosApp/iosApp/IOSCodexOAuthClient.swift" "$test_dir/Sources/AmberMac/"
 cp "$project_dir/../iosApp/iosApp/IOSImageGenerationModels.swift" "$test_dir/Sources/AmberMac/"
 cp "$project_dir/../iosApp/iosApp/IOSImageGenerationRepository.swift" "$test_dir/Sources/AmberMac/"
@@ -33,7 +34,7 @@ cp "$project_dir/../iosApp/iosApp/IOSIntelligentUIStreamingPreview.swift" "$test
 for source in "$project_dir"/AmberMacTests/*.swift; do
   case "$(basename "$source")" in
     # Need the KMP Shared framework, the SwiftUI view tree or the full app wiring; they run in the Xcode test target.
-    KMPProviderIntegrationTests.swift|DesktopGrokOAuthTests.swift|LiveGatewayE2ETests.swift|DesktopSearchLiveProbeTests.swift|DesktopIOSBackupTests.swift|DesktopConversationLayoutTests.swift|DesktopAgentProviderPathTests.swift|DesktopAgentRunLimitsTests.swift|DesktopThinkingLevelTests.swift) continue ;;
+    KMPProviderIntegrationTests.swift|DesktopGrokOAuthTests.swift|LiveGatewayE2ETests.swift|DesktopSearchLiveProbeTests.swift|DesktopIOSBackupTests.swift|DesktopConversationLayoutTests.swift|DesktopAgentProviderPathTests.swift|DesktopAgentRunLimitsTests.swift|DesktopThinkingLevelTests.swift|DesktopWorkspaceContextTests.swift|DesktopCloudSelfTests.swift) continue ;;
   esac
   cp "$source" "$test_dir/Tests/AmberMacTests/"
 done
@@ -47,8 +48,17 @@ let package = Package(
     platforms: [.macOS(.v15)],
     dependencies: [.package(path: "$project_dir/../gateway")],
     targets: [
-        .target(name: "AmberMac", dependencies: [.product(name: "GatewayKit", package: "gateway")]),
-        .testTarget(name: "AmberMacTests", dependencies: ["AmberMac"], resources: [.process("Fixtures")])
+        .target(
+            name: "AmberMac",
+            dependencies: [.product(name: "GatewayKit", package: "gateway")],
+            swiftSettings: [.define("AMBER_MAC_PREVIEW")]
+        ),
+        .testTarget(
+            name: "AmberMacTests",
+            dependencies: ["AmberMac"],
+            resources: [.process("Fixtures")],
+            swiftSettings: [.define("AMBER_MAC_PREVIEW")]
+        )
     ]
 )
 SWIFT

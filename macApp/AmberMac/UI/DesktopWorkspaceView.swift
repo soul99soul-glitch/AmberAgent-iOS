@@ -73,7 +73,25 @@ struct DesktopWorkspaceView: View {
                                 )
                         )
                 }
-                if workspace.showsTaskBoard, let scheduler = workspace.scheduler {
+                if workspace.activeSurface == .personalTasks {
+                    DesktopPersonalTasksView(
+                        workspace: workspace,
+                        onOpenConversation: { conversation in
+                            workspace.select(conversation)
+                        },
+                        onFocusComposer: { composerFocusRequest += 1 },
+                        onOpenScheduleBoard: (workspace.scheduler != nil && workspace.plugins.isCoreEnabled(.taskBoard))
+                            ? { workspace.showsTaskBoard = true }
+                            : nil
+                    )
+                    .transition(.opacity)
+                } else if workspace.activeSurface == .notesWall {
+                    DesktopNotesWallView(
+                        workspace: workspace,
+                        onFocusComposer: { composerFocusRequest += 1 }
+                    )
+                    .transition(.opacity)
+                } else if workspace.showsTaskBoard, let scheduler = workspace.scheduler {
                     DesktopBoardView(workspace: workspace, scheduler: scheduler) { conversation in
                         workspace.showsTaskBoard = false
                         workspace.select(conversation)
@@ -366,24 +384,21 @@ struct DesktopWorkspaceView: View {
             .padding(.bottom, 16)
 
             // Workspace Apps Section
-            if (workspace.scheduler != nil && workspace.plugins.isCoreEnabled(.taskBoard)) || !workspace.plugins.activeWorkspaceViews.isEmpty {
-                Text("工作台")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(DesktopTheme.inkTertiary)
-                    .padding(.horizontal, 22)
-                    .padding(.bottom, 6)
-            }
-            if workspace.scheduler != nil && workspace.plugins.isCoreEnabled(.taskBoard) { tasksRow }
+            Text("工作台")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(DesktopTheme.inkTertiary)
+                .padding(.horizontal, 22)
+                .padding(.bottom, 6)
+            personalTasksRow
+            notesWallRow
             if !workspace.plugins.activeWorkspaceViews.isEmpty { pluginWorkspaceRows }
 
-            if (workspace.scheduler != nil && workspace.plugins.isCoreEnabled(.taskBoard)) || !workspace.plugins.activeWorkspaceViews.isEmpty {
-                Rectangle()
-                    .fill(DesktopTheme.hairline)
-                    .frame(height: 1)
-                    .padding(.horizontal, 18)
-                    .padding(.top, 4)
-                    .padding(.bottom, 14)
-            }
+            Rectangle()
+                .fill(DesktopTheme.hairline)
+                .frame(height: 1)
+                .padding(.horizontal, 18)
+                .padding(.top, 4)
+                .padding(.bottom, 14)
 
             if let error = workspace.searchErrorMessage {
                 HStack(alignment: .top, spacing: 7) {
@@ -491,7 +506,9 @@ struct DesktopWorkspaceView: View {
                     Button("新建专职 Bot…", systemImage: "sparkles.rectangle.stack") { botEditorMode = .create }
                     Button("会话文件", systemImage: "folder") { filesPresented = true }
                         .disabled(workspace.selectedID == nil)
-                    Button("任务工作台", systemImage: "checklist") { tasksPresented = true }
+                    Button("任务", systemImage: "checklist") { workspace.openPersonalTasksSurface() }
+                    Button("动态", systemImage: "note.text") { workspace.openNotesWallSurface() }
+                    Button("工具任务记录", systemImage: "terminal") { tasksPresented = true }
                     if workspace.plugins.isCoreEnabled(.knowledge) {
                         Button("知识与偏好", systemImage: "brain") { knowledgePresented = true }
                     }
@@ -579,8 +596,12 @@ struct DesktopWorkspaceView: View {
         switch workspace.activeSurface {
         case .chat:
             workspace.selectedConversationTitle
-        case .taskBoard:
+        case .personalTasks:
             "任务"
+        case .notesWall:
+            "动态"
+        case .taskBoard:
+            "定时看板"
         case .pluginView(let pluginID, let viewID):
             workspace.plugins.activeWorkspaceViews.first(where: { $0.pluginID == pluginID && $0.viewID == viewID })?.title ?? "插件视图"
         }
@@ -715,18 +736,47 @@ struct DesktopWorkspaceView: View {
         .accessibilityValue(isRunning ? "正在运行" : bot.unreadCount > 0 ? "\(bot.unreadCount) 条未读" : "")
     }
 
-    /// 「任务」: opens the task board in the main area; the badge counts items waiting for the user.
-    private var tasksRow: some View {
-        DesktopSelectableRow(selected: workspace.showsTaskBoard, action: { workspace.showsTaskBoard = true }) {
+    /// 「任务」: opens the Action Inbox & Recap view; badge syncs live uncompleted count.
+    private var personalTasksRow: some View {
+        let badgeCount = workspace.taskInboxProjection().badgeCount
+        return DesktopSelectableRow(selected: workspace.activeSurface == .personalTasks || workspace.showsTaskBoard, action: {
+            workspace.openPersonalTasksSurface()
+        }) {
             HStack(spacing: 10) {
-                DesktopCraftIcon(glyph: .clockOrbit, tone: .amber, size: 22)
+                DesktopCraftIcon(glyph: .terminalTask, tone: .amber, size: 22)
                 Text("任务").font(.system(size: 13, weight: .medium)).foregroundStyle(DesktopTheme.ink)
                 Spacer(minLength: 0)
-                if workspace.boardNeedsYouCount > 0 {
-                    Text("\(workspace.boardNeedsYouCount)").font(.system(size: 11, weight: .semibold)).foregroundStyle(DesktopTheme.paper)
+                if badgeCount > 0 {
+                    Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(DesktopTheme.paper)
                         .padding(.horizontal, 6).padding(.vertical, 1)
                         .background(DesktopTheme.accent, in: Capsule())
-                        .accessibilityLabel("\(workspace.boardNeedsYouCount) 项等你处理")
+                        .accessibilityLabel("\(badgeCount) 项未完成任务")
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 3)
+    }
+
+    /// 「动态」: opens the warm-paper Markdown sticky-note wall; badge shows unread note count.
+    private var notesWallRow: some View {
+        let unreadCount = workspace.notesWallProjection().unreadCount
+        return DesktopSelectableRow(selected: workspace.activeSurface == .notesWall, action: {
+            workspace.openNotesWallSurface()
+        }) {
+            HStack(spacing: 10) {
+                DesktopCraftIcon(glyph: .editorialPen, tone: .terracotta, size: 22)
+                Text("动态").font(.system(size: 13, weight: .medium)).foregroundStyle(DesktopTheme.ink)
+                Spacer(minLength: 0)
+                if unreadCount > 0 {
+                    Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(DesktopTheme.paper)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(DesktopTheme.accent, in: Capsule())
+                        .accessibilityLabel("\(unreadCount) 条未读动态")
                 }
             }
         }

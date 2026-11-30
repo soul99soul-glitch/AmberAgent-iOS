@@ -33,6 +33,7 @@ import XCTest
     private func setup(tools: Bool = false) throws -> (DesktopWorkspace, Provider, Storage, UUID, UUID) {
         let defaults = UserDefaults(suiteName: "amber.queue.\(UUID().uuidString)")!
         let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        settings.injectCurrentTimePerTurn = false
         var config = settings.selectedProvider!
         config.modelID = "test-model"
         try settings.saveProvider(config, apiKey: "test-key")

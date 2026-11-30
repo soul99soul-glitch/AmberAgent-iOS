@@ -98,6 +98,21 @@ struct DesktopToolActivity: Equatable {
             action = ("正在查看专职 Bot 列表", "已查看专职 Bot 列表")
         case "bot_send_message":
             action = ("正在向专职 Bot 转发消息", "已向专职 Bot 转发消息"); detail = string("target")
+        case "get_time_info":
+            action = ("正在查询当前时间", "已查询当前时间")
+            englishAction = ("Checking current time", "Checked current time")
+        case "todo_add":
+            action = ("正在记录任务待办", "已记录任务待办"); detail = string("title")
+            englishAction = ("Adding task", "Added task")
+        case "todo_complete":
+            action = ("正在更新任务状态", "已更新任务状态"); detail = string("title", "id")
+            englishAction = ("Updating task", "Updated task")
+        case "todo_list":
+            action = ("正在查看任务清单", "已查看任务清单")
+            englishAction = ("Listing tasks", "Listed tasks")
+        case "leave_note":
+            action = ("正在留下便签", "已留下便签"); detail = string("title")
+            englishAction = ("Leaving a note", "Left a note")
         case "plugin__apple_schedule__calendar_events":
             action = ("正在查询日历事项", "已查询日历事项"); detail = string("date", "query")
         case "plugin__apple_schedule__reminders":

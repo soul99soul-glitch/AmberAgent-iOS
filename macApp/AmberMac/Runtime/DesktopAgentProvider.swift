@@ -129,6 +129,12 @@ import CryptoKit
                 return context.executeBotTool != nil
                     && (!context.isSpecialistBot || declaration.name != DesktopBotCollaborationConstants.botCreateToolName)
             }
+            if DesktopPersonalTodoTools.allToolNames.contains(declaration.name) {
+                return context.executeTodoTool != nil
+            }
+            if declaration.name == DesktopLeaveNoteTool.toolName {
+                return context.executeNoteTool != nil
+            }
             if declaration.name == DesktopMessageReactionTool.toolName { return context.applyLocalReaction != nil }
             return !context.isSpecialistBot || declaration.name != "agent_soul_update"
         }
@@ -136,6 +142,11 @@ import CryptoKit
         let exposure = IosToolExposureBridge(tools: tools)
         if context.toolsEnabled {
             var residentTools = ["agent_soul_get", DesktopMessageReactionTool.toolName,
+                                 DesktopCurrentTime.toolName,
+                                 DesktopPersonalTodoTools.addToolName,
+                                 DesktopPersonalTodoTools.completeToolName,
+                                 DesktopPersonalTodoTools.listToolName,
+                                 DesktopLeaveNoteTool.toolName,
                                  DesktopBotCollaborationConstants.botListToolName,
                                  DesktopBotCollaborationConstants.botSendMessageToolName]
             if !context.isSpecialistBot {
@@ -179,7 +190,8 @@ import CryptoKit
                     collaborations: collaborations, searchSettings: searchSettings, plugins: plugins,
                     approvalPolicy: context.approvalPolicy, historySnapshot: context.historySnapshot,
                     isSpecialistBot: context.isSpecialistBot, relayHop: context.relayHop,
-                    executeBotTool: context.executeBotTool, applyLocalReaction: context.applyLocalReaction)
+                    executeBotTool: context.executeBotTool, applyLocalReaction: context.applyLocalReaction,
+                    executeTodoTool: context.executeTodoTool, executeNoteTool: context.executeNoteTool)
                 if scheduling { executor.scheduler = scheduler }
                 let sink = DesktopEngineTranscript(input: input, responseID: responseID, generation: generation)
                 let ledger = DesktopEngineLedger(tasks: tasks, runID: id)
@@ -564,12 +576,19 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let relayHop: Int
     let executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)?
     let applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)?
+    let executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)?
+    let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
     /// Only for conversation runs; nil makes `schedule_*` unavailable even if a model names them.
     weak var scheduler: DesktopScheduler?
 
     private static let approvalFreeResidentTools: Set<String> = [
         "agent_soul_update",
         DesktopMessageReactionTool.toolName,
+        DesktopCurrentTime.toolName,
+        DesktopPersonalTodoTools.addToolName,
+        DesktopPersonalTodoTools.completeToolName,
+        DesktopPersonalTodoTools.listToolName,
+        DesktopLeaveNoteTool.toolName,
         DesktopBotCollaborationConstants.botCreateToolName,
         DesktopBotCollaborationConstants.botListToolName,
         DesktopBotCollaborationConstants.botSendMessageToolName
@@ -582,12 +601,16 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         historySnapshot: (@MainActor @Sendable () -> (messages: [DesktopMessage], coveredIDs: Set<UUID>))? = nil,
         isSpecialistBot: Bool = false, relayHop: Int = 0,
         executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)? = nil,
-        applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)? = nil) {
+        applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)? = nil,
+        executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)? = nil,
+        executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)? = nil) {
         self.approvalPolicy = approvalPolicy
         self.isSpecialistBot = isSpecialistBot
         self.relayHop = relayHop
         self.executeBotTool = executeBotTool
         self.applyLocalReaction = applyLocalReaction
+        self.executeTodoTool = executeTodoTool
+        self.executeNoteTool = executeNoteTool
         self.runID = runID; self.owner = owner; self.tasks = tasks; self.files = files
         self.knowledge = knowledge; self.mcp = mcp; self.declarations = declarations
         self.exposure = exposure; self.sourceMessageIDs = sourceMessageIDs
@@ -609,7 +632,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         let exposed = await MainActor.run { exposure.visibleTools().contains { $0.name == tool.toolName } }
         guard exposed else { return .failed("此工具尚未暴露，请先通过tool_search发现后再调用。") }
         let policy = approvalPolicy
-        if let policy, !["tool_search", "tools_list"].contains(tool.toolName), policy.denies(tool.toolName) {
+        if let policy, !["tool_search", "tools_list", DesktopCurrentTime.toolName].contains(tool.toolName), policy.denies(tool.toolName) {
             return .denied("此工具不在定时任务允许的工具范围内，未执行。")
         }
         if let disabledCore = await MainActor.run(body: { plugins?.disabledCorePlugin(governing: tool.toolName) }) {
@@ -743,6 +766,20 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     return .failed("专职 Bot 协作工具在当前执行环境中不可用。")
                 }
                 output = await executeBotTool(tool.toolName, tool.input, owner, relayHop)
+            case DesktopCurrentTime.toolName:
+                output = try DesktopCurrentTime.toolOutputJSON()
+            case DesktopPersonalTodoTools.addToolName,
+                 DesktopPersonalTodoTools.completeToolName,
+                 DesktopPersonalTodoTools.listToolName:
+                guard let executeTodoTool else {
+                    return .failed("待办任务工具在当前执行环境中不可用。")
+                }
+                output = await executeTodoTool(tool.toolName, tool.input, owner)
+            case DesktopLeaveNoteTool.toolName:
+                guard let executeNoteTool else {
+                    return .failed("便签墙工具在当前执行环境中不可用。")
+                }
+                output = await executeNoteTool(tool.input, owner)
             case "mcp_list", "mcp_describe_tool", "mcp_call_tool":
                 output = try await mcp.perform(name: tool.toolName, argumentsJSON: tool.input)
                 if tool.toolName == "mcp_call_tool" {

@@ -68,7 +68,9 @@ import XCTest
         XCTAssertTrue(context.toolsEnabled, "task's own tool switch, not the global one")
         XCTAssertTrue(workspace.scheduledRunConversationIDs.contains(context.conversationID))
         XCTAssertFalse(workspace.isGenerating, "the composer's generation slot stays free")
-        XCTAssertEqual(provider.messages[0].last?.text, "汇总新文件")
+        let sentPrompt = try XCTUnwrap(provider.messages[0].last?.text)
+        XCTAssertTrue(sentPrompt.contains("<current_time>"))
+        XCTAssertTrue(sentPrompt.hasSuffix("汇总新文件"))
 
         run.yield(.snapshot(text: "汇总完成", reasoning: ""))
         run.yield(.complete)

@@ -122,6 +122,8 @@ struct DesktopRunContext: Sendable {
     let historySnapshot: (@MainActor @Sendable () -> (messages: [DesktopMessage], coveredIDs: Set<UUID>))?
     let executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)?
     let applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)?
+    let executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)?
+    let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
 
     init(conversationID: UUID, toolsEnabled: Bool, subagentsEnabled: Bool = false, approvalPolicy: DesktopApprovalPolicy? = nil,
         toolRounds: Int? = nil, runMinutes: Int? = nil,
@@ -130,7 +132,9 @@ struct DesktopRunContext: Sendable {
         drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])? = nil,
         historySnapshot: (@MainActor @Sendable () -> (messages: [DesktopMessage], coveredIDs: Set<UUID>))? = nil,
         executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)? = nil,
-        applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)? = nil) {
+        applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)? = nil,
+        executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)? = nil,
+        executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)? = nil) {
         self.conversationID = conversationID; self.toolsEnabled = toolsEnabled
         self.subagentsEnabled = subagentsEnabled; self.approvalPolicy = approvalPolicy
         self.toolRounds = toolRounds; self.runMinutes = runMinutes
@@ -138,6 +142,7 @@ struct DesktopRunContext: Sendable {
         self.persistTurns = persistTurns
         self.drainSteer = drainSteer; self.historySnapshot = historySnapshot
         self.executeBotTool = executeBotTool; self.applyLocalReaction = applyLocalReaction
+        self.executeTodoTool = executeTodoTool; self.executeNoteTool = executeNoteTool
     }
 }
 

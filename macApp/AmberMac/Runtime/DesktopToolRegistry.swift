@@ -9,7 +9,12 @@ struct DesktopSkillToolScope: Sendable {
     }
     func permits(_ name: String) -> Bool {
         if ["tool_search", "tools_list", "use_skill", "agent_soul_get", "agent_soul_update",
-            "react_to_message", "bot_create", "bot_list", "bot_send_message"].contains(name) { return true }
+            "react_to_message", "bot_create", "bot_list", "bot_send_message",
+            DesktopCurrentTime.toolName,
+            DesktopPersonalTodoTools.addToolName,
+            DesktopPersonalTodoTools.completeToolName,
+            DesktopPersonalTodoTools.listToolName,
+            DesktopLeaveNoteTool.toolName].contains(name) { return true }
         return allowed?.contains(name) ?? true
     }
 }
@@ -73,6 +78,11 @@ enum DesktopToolRegistry {
         botCreateDeclaration,
         botListDeclaration,
         botSendMessageDeclaration,
+        DesktopCurrentTime.toolDeclaration,
+        DesktopPersonalTodoTools.addDeclaration,
+        DesktopPersonalTodoTools.completeDeclaration,
+        DesktopPersonalTodoTools.listDeclaration,
+        DesktopLeaveNoteTool.declaration,
     ]
 
     static let reactToMessageDeclaration = DesktopToolDeclaration(
@@ -179,6 +189,9 @@ enum DesktopToolRegistry {
         "react_to_message",
         "bot_create",
         "bot_send_message",
+        "todo_add",
+        "todo_complete",
+        "leave_note",
         "memory_tool",
         "memory_write",
     ]
@@ -287,8 +300,9 @@ enum DesktopToolRegistry {
         switch name {
         case "tool_search", "tools_list", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
              "mcp_list", "mcp_describe_tool", "list_agents", "schedule_list", "history_search", "history_fetch",
-             "plugin_list", "agent_soul_get", "bot_list": return .pure
-        case "agent_soul_update", "react_to_message", "bot_create", "bot_send_message": return .idempotent
+             "plugin_list", "agent_soul_get", "bot_list", "get_time_info", "todo_list": return .pure
+        case "agent_soul_update", "react_to_message", "bot_create", "bot_send_message",
+             "todo_add", "todo_complete", "leave_note": return .idempotent
         case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar": return .networkRead
         case "memory_tool": return memoryEffect(arguments)
         default: return .sideEffect

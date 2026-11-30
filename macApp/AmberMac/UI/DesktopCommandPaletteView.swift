@@ -71,6 +71,32 @@ struct DesktopCommandPaletteView: View {
             })
         }
 
+        let taskBadge = workspace.taskInboxProjection().badgeCount
+        all.append(PaletteItem(
+            id: "nav.personal_tasks",
+            category: "工作区视图",
+            title: "打开任务",
+            subtitle: "待办、建议与回顾",
+            badge: taskBadge > 0 ? "\(taskBadge) 项" : nil,
+            symbol: "checklist"
+        ) {
+            workspace.openPersonalTasksSurface()
+            onDismiss()
+        })
+
+        let notesBadge = workspace.notesWallProjection().unreadCount
+        all.append(PaletteItem(
+            id: "nav.notes_wall",
+            category: "工作区视图",
+            title: "打开动态",
+            subtitle: "便签、定时结果与主动发现",
+            badge: notesBadge > 0 ? "\(notesBadge) 未读" : nil,
+            symbol: "note.text"
+        ) {
+            workspace.openNotesWallSurface()
+            onDismiss()
+        })
+
         if workspace.scheduler != nil && workspace.plugins.isCoreEnabled(.taskBoard) {
             all.append(PaletteItem(
                 id: "nav.task_board",

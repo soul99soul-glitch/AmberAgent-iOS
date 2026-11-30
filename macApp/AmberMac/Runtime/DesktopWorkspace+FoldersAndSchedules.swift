@@ -575,6 +575,12 @@ extension DesktopWorkspace {
                         }
                         let covered = self.insights.checkpoint(for: conversation)?.coveredMessageIDs ?? []
                         return (conversation.messages, Set(covered))
+                    }, executeTodoTool: { [weak self] toolName, argsJSON, ownerConvID in
+                        guard let self else { return #"{"ok":false,"error":"workspace_released"}"# }
+                        return self.executeTodoTool(name: toolName, argumentsJSON: argsJSON, conversationID: ownerConvID)
+                    }, executeNoteTool: { [weak self] argsJSON, ownerConvID in
+                        guard let self else { return #"{"ok":false,"error":"workspace_released"}"# }
+                        return self.executeNoteTool(argumentsJSON: argsJSON, conversationID: ownerConvID)
                     }))
         } catch {
             finishScheduledReply(owner: conversationID, replyID: reply.id, state: .failed)
@@ -644,6 +650,23 @@ extension DesktopWorkspace {
             record.summary = result.summary
             // The watcher's own verdict wins: a quiet page must not be turned into noise by the summary model.
             record.noteworthy = record.noteworthy ?? result.noteworthy
+        }
+        // Project noteworthy completed scheduled runs onto the "动态" sticky-note wall (idempotent by run ID).
+        if record.status == .completed, record.noteworthy != false {
+            let noteBody = (completedReply?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? completedReply!
+                : (record.summary ?? "")
+            if !noteBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                _ = try? agentNotes.add(
+                    title: task.name,
+                    body: noteBody,
+                    authorName: agentSoul.displayName,
+                    isMainPersona: true,
+                    conversationId: conversationID.uuidString.lowercased(),
+                    sourceKind: .cron,
+                    id: "schedule:\(record.id.uuidString.lowercased())"
+                )
+            }
         }
         return record
     }

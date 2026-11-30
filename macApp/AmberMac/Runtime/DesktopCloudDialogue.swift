@@ -18,7 +18,19 @@ struct DesktopCloudDialogueEvent: Codable, Equatable, Sendable {
     /// Local projection timestamp resolved during `apply`: prefers `createdAtMs` (> 0) over arrival time.
     var receivedAtMs: Int64? = nil
     var workItemId: String?
-    struct Proactive: Codable, Equatable, Sendable { let signalId: String }
+    struct Proactive: Codable, Equatable, Sendable {
+        let signalId: String
+        var topicKey: String? = nil
+        var category: String? = nil
+        var title: String? = nil
+        var urgency: String? = nil
+        var silent: Bool? = nil
+        var sourceLabel: String? = nil
+        var actions: [String]? = nil
+        var checkPrompt: String? = nil
+        var wakeupId: String? = nil
+        var originSignalId: String? = nil
+    }
     var proactive: Proactive?
 
     var origin: DesktopMessageOriginRef? {
@@ -143,6 +155,23 @@ extension DesktopCloudClient {
     private(set) var historicalConversations: [String: String] = [:]
     private(set) var discovering = false
     private var discoveryCursor: Int64 = 0
+
+    /// Projected cloud proactive cards from the live or cached primary dialogue stream, for the Notes wall.
+    var proactiveCards: [DesktopProactiveCard] {
+        var events = projection.messages
+        if events.isEmpty || conversationID != DesktopCloudDialogueProjection.primaryConversationID {
+            let primaryFile = file(DesktopCloudDialogueProjection.primaryConversationID)
+            if let cached = try? JSONDecoder().decode(DesktopCloudDialogueProjection.self, from: Data(contentsOf: primaryFile)) {
+                events = cached.messages
+            }
+        }
+        var seen = Set<String>()
+        return events.reversed().compactMap { event -> DesktopProactiveCard? in
+            guard let card = DesktopProactiveCard.fromDialogueEvent(event),
+                  seen.insert(card.signalId).inserted else { return nil }
+            return card
+        }
+    }
 
     init(client: DesktopCloudClient, connection: DesktopCloudConnection) {
         self.client = client

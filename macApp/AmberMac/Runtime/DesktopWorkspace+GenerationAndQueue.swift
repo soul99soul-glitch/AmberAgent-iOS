@@ -535,6 +535,18 @@ extension DesktopWorkspace {
                             targetMessageID: targetMessageID,
                             emoji: emoji
                         )
+                    },
+                    executeTodoTool: { [weak self] toolName, argsJSON, ownerConvID in
+                        guard let self else {
+                            return #"{"ok":false,"error":"workspace_released"}"#
+                        }
+                        return self.executeTodoTool(name: toolName, argumentsJSON: argsJSON, conversationID: ownerConvID)
+                    },
+                    executeNoteTool: { [weak self] argsJSON, ownerConvID in
+                        guard let self else {
+                            return #"{"ok":false,"error":"workspace_released"}"#
+                        }
+                        return self.executeNoteTool(argumentsJSON: argsJSON, conversationID: ownerConvID)
                     }
                 )
             )

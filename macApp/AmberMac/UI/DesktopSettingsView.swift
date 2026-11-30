@@ -750,6 +750,9 @@ struct DesktopSettingsView: View {
                 Toggle("启用原生智能 UI 任务卡", isOn: $settings.intelligentUIEnabled)
                 Text("允许模型在回答中生成可交互的方案选择、表单填写、参数探索与练习卡片（task-ui）。")
                     .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
+                Toggle("每轮注入当前时间", isOn: $settings.injectCurrentTimePerTurn)
+                Text("开启后每轮请求会自动向当前用户消息附带本机日期、时间、星期与时区（不写入历史记录，不影响前缀缓存）。")
+                    .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
                 Picker("发送消息", selection: $settings.sendShortcut) {
                     ForEach(DesktopSendShortcut.allCases) { Text($0.title).tag($0) }
                 }
