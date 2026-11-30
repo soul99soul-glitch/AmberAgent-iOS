@@ -204,7 +204,7 @@ extension ChatView {
                                     )
                                 }
 
-                                VStack(alignment: .leading, spacing: 0) {
+                                ZStack(alignment: .topLeading) {
                                     if composerState.activeDuetTab == .tasks {
                                         AmberDuetTaskCenterCard(
                                             gateway: MacGatewayStore.shared,
@@ -242,6 +242,13 @@ extension ChatView {
                                             onHeaderDragEnded: handleHeaderDragEnded
                                         )
                                         .equatable()
+                                        .transition(
+                                            AmberDuetPanelTransitionPolicy.transition(
+                                                for: .tasks,
+                                                reduceMotion: reduceMotion
+                                            )
+                                        )
+                                        .zIndex(composerState.activeDuetTab == .tasks ? 1 : 0)
                                     } else if composerState.activeDuetTab == .hubs {
                                         PersonalNotesWallPanel(
                                             notesStore: AgentNotesStore.shared,
@@ -266,8 +273,20 @@ extension ChatView {
                                             onHeaderDragEnded: handleHeaderDragEnded
                                         )
                                         .equatable()
+                                        .transition(
+                                            AmberDuetPanelTransitionPolicy.transition(
+                                                for: .hubs,
+                                                reduceMotion: reduceMotion
+                                            )
+                                        )
+                                        .zIndex(composerState.activeDuetTab == .hubs ? 1 : 0)
                                     }
                                 }
+                                .clipped()
+                                .animation(
+                                    AmberDuetPanelTransitionPolicy.animation(reduceMotion: reduceMotion),
+                                    value: composerState.activeDuetTab
+                                )
                                 .padding(.bottom, 64)
                                 .frame(maxWidth: .infinity)
                                 .frame(maxHeight: panelHeight, alignment: .top)
@@ -568,17 +587,17 @@ extension ChatView {
                                     subAgentStore: activityStore,
                                     hubStore: AmberHubStore.shared,
                                     onSelectTab: { tab in
-                                        withAnimation(.snappy(duration: 0.24)) {
+                                        withAnimation(AmberDuetPanelTransitionPolicy.animation(reduceMotion: reduceMotion)) {
                                             selectDuetTab(tab)
                                         }
                                     },
                                     onOpenTasks: {
-                                        withAnimation(.snappy(duration: 0.24)) {
+                                        withAnimation(AmberDuetPanelTransitionPolicy.animation(reduceMotion: reduceMotion)) {
                                             selectDuetTab(.tasks)
                                         }
                                     },
                                     onOpenWorkspace: {
-                                        withAnimation(.snappy(duration: 0.24)) {
+                                        withAnimation(AmberDuetPanelTransitionPolicy.animation(reduceMotion: reduceMotion)) {
                                             selectDuetTab(.hubs)
                                         }
                                     },
