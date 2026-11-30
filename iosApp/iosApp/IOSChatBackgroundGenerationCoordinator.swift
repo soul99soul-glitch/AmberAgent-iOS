@@ -22,7 +22,8 @@ final class IOSChatBackgroundGenerationCoordinator {
     /// so it exercises the same budget used by `handle(_:)`.
     static let backgroundToolLoopConfiguration = IOSAgentToolEngine.Configuration(
         maxSteps: backgroundToolLoopMaxSteps,
-        honorApprovalPause: false
+        honorApprovalPause: false,
+        includesCurrentTimeContext: true
     )
 
     enum RunRecordResult: Equatable {
@@ -957,7 +958,7 @@ final class IOSChatBackgroundGenerationCoordinator {
                 + AgentSoulToolDeclarationsKt.createAgentSoulToolDeclarations()
                 + BotCollaborationToolCatalog.declarations
                 + [IOSMessageReactionToolCatalog.declaration]
-                + [IOSCurrentTimeToolCatalog.declaration]
+                + IOSCurrentTimeToolCatalog.declarations
                 + PersonalTodoToolCatalog.declarations
                 + [LeaveNoteToolCatalog.declaration]
             rebuilt += extra.filter { fullToolNames.contains($0.name) }

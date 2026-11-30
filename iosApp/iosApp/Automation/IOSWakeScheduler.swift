@@ -273,8 +273,7 @@ final class IOSWakeScheduler {
                     ).conditionTriggered
                 if state == .completed,
                    !silentRecurringRenewal,
-                   let rawResult = result?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !rawResult.isEmpty {
+                   let rawResult = result, rawResult.nilIfBlank != nil {
                     let author = LeaveNoteToolService.resolveAuthor(conversationId: task.conversationID)
                     _ = try? AgentNotesStore.shared.add(
                         title: task.title,

@@ -112,6 +112,7 @@ enum IOSCurrentTimeFormatter {
 }
 
 enum IOSCurrentTimeContextInjector {
+    private nonisolated static let metadataKey = "amber_request_current_time"
     /// Transiently prepends `<current_time>...</current_time>\n\n` to the latest user message
     /// at request-building time only:
     /// - Never mutates persisted chat history UI.
@@ -127,13 +128,16 @@ enum IOSCurrentTimeContextInjector {
             return messages
         }
         let target = messages[targetIndex]
-        if let firstText = target.parts.compactMap({ ($0 as? UIMessagePart.Text)?.text }).first,
-           firstText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<current_time>") {
+        if let firstText = target.parts.first as? UIMessagePart.Text,
+           IosToolOutputJsonBridge.shared.metadataString(part: firstText, key: metadataKey) == "1" {
             return messages
         }
-        let timeTagPart = UIMessagePart.Text(
-            text: "\(IOSCurrentTimeFormatter.tagText(date: now, timeZone: timeZone))\n\n",
-            metadata: nil
+        let timeTagPart = IosToolOutputJsonBridge.shared.mergeTextMetadata(
+            part: UIMessagePart.Text(
+                text: "\(IOSCurrentTimeFormatter.tagText(date: now, timeZone: timeZone))\n\n",
+                metadata: nil
+            ),
+            updates: [metadataKey: "1"]
         )
         var updated = messages
         updated[targetIndex] = UIMessage(
@@ -158,7 +162,11 @@ enum IOSCurrentTimeToolCatalog {
     nonisolated static let aliasToolName = "current_time"
     nonisolated static let supportedToolNames: Set<String> = [toolName, aliasToolName]
 
-    nonisolated static var declaration: Tool {
+    nonisolated static var declarations: [Tool] {
+        [toolName, aliasToolName].map(declaration(named:))
+    }
+
+    private nonisolated static func declaration(named name: String) -> Tool {
         let schema = """
         {
           "type": "object",
@@ -172,7 +180,7 @@ enum IOSCurrentTimeToolCatalog {
         }
         """
         let base = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
-            toolId: toolName,
+            toolId: name,
             version: "1",
             description: "Get the accurate current local date, time, weekday, timezone, and UTC offset from the device clock without searching the web. Optionally specify an IANA timezone.",
             inputsJson: schema,

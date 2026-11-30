@@ -299,7 +299,8 @@ final class ChatRunKernelAdapter {
                     fastFirstReasoning: request.fastFirstReasoning,
                     routerReasoningName: request.routerReasoningName,
                     workerReasoningName: request.workerReasoningName,
-                    resumesWorker: !firstEngineRun
+                    resumesWorker: !firstEngineRun,
+                    includesCurrentTimeContext: true
                 ),
                 ledger: ledger,
                 ledgerRunId: request.runId,

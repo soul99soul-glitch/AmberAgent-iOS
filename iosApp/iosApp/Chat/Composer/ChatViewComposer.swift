@@ -204,8 +204,8 @@ extension ChatView {
                                     )
                                 }
 
-                                ZStack(alignment: .topLeading) {
-                                    if composerState.activeDuetTab == .tasks {
+                                AmberDuetSlidingPanels(selection: composerState.activeDuetTab) { tab in
+                                    if tab == .tasks {
                                         AmberDuetTaskCenterCard(
                                             gateway: MacGatewayStore.shared,
                                             subAgentStore: activityStore,
@@ -228,10 +228,8 @@ extension ChatView {
                                                     _ = await openSubAgentSourceConversation(convId)
                                                 }
                                             },
-                                            onDelegateSuggestion: { _, prompt in
-                                                withAnimation(.snappy(duration: 0.22)) {
-                                                    delegatePromptToMainChat(prompt)
-                                                }
+                                            onDelegateSuggestion: { prompt in
+                                                await delegatePromptToMainChat(prompt)
                                             },
                                             onDismissPanel: {
                                                 withAnimation(.snappy(duration: 0.22)) {
@@ -248,8 +246,8 @@ extension ChatView {
                                                 reduceMotion: reduceMotion
                                             )
                                         )
-                                        .zIndex(composerState.activeDuetTab == .tasks ? 1 : 0)
-                                    } else if composerState.activeDuetTab == .hubs {
+                                        .zIndex(0)
+                                    } else if tab == .hubs {
                                         PersonalNotesWallPanel(
                                             notesStore: AgentNotesStore.shared,
                                             gateway: MacGatewayStore.shared,
@@ -279,14 +277,9 @@ extension ChatView {
                                                 reduceMotion: reduceMotion
                                             )
                                         )
-                                        .zIndex(composerState.activeDuetTab == .hubs ? 1 : 0)
+                                        .zIndex(1)
                                     }
                                 }
-                                .clipped()
-                                .animation(
-                                    AmberDuetPanelTransitionPolicy.animation(reduceMotion: reduceMotion),
-                                    value: composerState.activeDuetTab
-                                )
                                 .padding(.bottom, 64)
                                 .frame(maxWidth: .infinity)
                                 .frame(maxHeight: panelHeight, alignment: .top)
@@ -315,7 +308,7 @@ extension ChatView {
                                     )
                                 )
                             }
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                         }
 
                         VStack(spacing: 6) {
@@ -587,19 +580,13 @@ extension ChatView {
                                     subAgentStore: activityStore,
                                     hubStore: AmberHubStore.shared,
                                     onSelectTab: { tab in
-                                        withAnimation(AmberDuetPanelTransitionPolicy.animation(reduceMotion: reduceMotion)) {
-                                            selectDuetTab(tab)
-                                        }
+                                        animateDuetTabSelection(tab)
                                     },
                                     onOpenTasks: {
-                                        withAnimation(AmberDuetPanelTransitionPolicy.animation(reduceMotion: reduceMotion)) {
-                                            selectDuetTab(.tasks)
-                                        }
+                                        animateDuetTabSelection(.tasks)
                                     },
                                     onOpenWorkspace: {
-                                        withAnimation(AmberDuetPanelTransitionPolicy.animation(reduceMotion: reduceMotion)) {
-                                            selectDuetTab(.hubs)
-                                        }
+                                        animateDuetTabSelection(.hubs)
                                     },
                                     selectedExecutionTarget: effectiveExecutionTarget,
                                     onSelectExecutionTarget: { target in
@@ -1434,6 +1421,15 @@ extension ChatView {
 
     // MARK: - Argon 3+1 Mode & Host Switcher Actions
 
+    private func animateDuetTabSelection(_ tab: AmberDuetModeTab) {
+        let current = composerState.activeDuetTab
+        guard current != tab else { return }
+        let opensOrClosesPanel = current == .chat || tab == .chat
+        withAnimation(opensOrClosesPanel && !reduceMotion ? .snappy(duration: 0.24) : nil) {
+            selectDuetTab(tab)
+        }
+    }
+
     func selectDuetTab(_ tab: AmberDuetModeTab) {
         ChatRenderProbe.record("panel-select-tab")
         ChatRenderProbe.measureUs("us:panel-select-tab") {
@@ -1489,18 +1485,29 @@ extension ChatView {
         composerState.isInputFocused = true
     }
 
-    func delegatePromptToMainChat(_ prompt: String) {
+    func delegatePromptToMainChat(_ prompt: String) async -> String? {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return nil }
+        if let committed = composerInputController.committedText(), committed != viewModel.inputText {
+            viewModel.inputText = committed
+        }
+        let sourceId = currentConversationIdString
+        if sourceId == nil || activeSpecialistBot != nil
+            || sourceId.map({ IOSPhoneAutomationLines.shared.isDedicated(conversationID: $0) }) == true {
+            await selectMainPersonaConversation()
+            guard let selected = currentConversationIdString, selected != sourceId,
+                  !SpecialistBotStore.shared.isSpecialistBotConversation(selected),
+                  !IOSPhoneAutomationLines.shared.isDedicated(conversationID: selected) else { return nil }
+            handleConversationSwitch()
+        }
+        guard let destination = currentConversationIdString,
+              viewModel.sendInboxSuggestion(trimmed) else { return nil }
         composerState.exitBackgroundHandoffModePreservingDraft()
-        composerState.activeDuetTab = .chat
         if MacGatewayStore.shared.isCloudMainDialogueSelected {
             MacGatewayStore.shared.setCloudMainDialogueSelected(false)
         }
-        viewModel.inputText = trimmed
-        if !viewModel.sendMessage() {
-            composerState.isInputFocused = true
-        }
+        viewportState.followPaused = false
+        return destination
     }
 
     func continueNoteInChat(_ entry: NotesWallEntry) {
@@ -1509,21 +1516,45 @@ extension ChatView {
         }
         composerState.exitBackgroundHandoffModePreservingDraft()
         composerState.activeDuetTab = .chat
-        if MacGatewayStore.shared.isCloudMainDialogueSelected && !entry.isCloudCard {
-            MacGatewayStore.shared.setCloudMainDialogueSelected(false)
-        }
-        if let convId = entry.conversationId, !entry.isCloudCard {
-            Task { @MainActor in
-                _ = await openSubAgentSourceConversation(convId)
+        Task { @MainActor in
+            let cloud = MacGatewayStore.shared
+            if entry.isCloudCard {
+                guard cloud.connection != nil else {
+                    composerState.cloudDialogueErrorMessage = "云端尚未连接，请连接后再继续这条动态。"
+                    return
+                }
+                if activeSpecialistBot != nil {
+                    await selectMainPersonaConversation()
+                    guard activeSpecialistBot == nil else {
+                        viewModel.configurationError = "暂时无法打开主对话。"
+                        return
+                    }
+                }
+                selectMainDialogueHost(useCloud: true)
+                if let event = entry.cloudEvent, cloud.cloudDialogueFeatureSupport.replyRef,
+                   event.timelineOrigin.conversationId == cloud.cloudMainConversationScope {
+                    cloud.startCloudReply(to: event)
+                }
+            } else {
+                if cloud.isCloudMainDialogueSelected { selectMainDialogueHost(useCloud: false) }
+                if let conversationId = entry.conversationId {
+                    guard await openSubAgentSourceConversation(conversationId) else {
+                        viewModel.configurationError = "暂时无法打开这条动态的原对话。"
+                        return
+                    }
+                    // A child conversation opens its own read-only transcript.
+                    guard currentConversationIdString?.caseInsensitiveCompare(conversationId) == .orderedSame else {
+                        return
+                    }
+                }
             }
+            if viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                viewModel.inputText = entry.title.isEmpty
+                    ? "接着聊聊刚才这条动态："
+                    : "关于「\(entry.title)」，我想接着聊聊："
+            }
+            composerState.isInputFocused = true
         }
-        if viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let cleanTitle = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            viewModel.inputText = cleanTitle.isEmpty
-                ? "接着聊聊刚才这条动态："
-                : "关于「\(cleanTitle)」，我想接着聊聊："
-        }
-        composerState.isInputFocused = true
     }
 }
 

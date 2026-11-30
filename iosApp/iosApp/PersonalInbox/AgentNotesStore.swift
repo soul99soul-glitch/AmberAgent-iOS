@@ -83,6 +83,7 @@ struct AgentNoteItem: Codable, Equatable, Identifiable, Sendable {
 
 struct AgentNotesState: Equatable, Sendable {
     var notes: [AgentNoteItem] = []
+    var archivedNoteIds: Set<String> = []
     var pinnedCloudSignalIds: [String] = []
     var readCloudSignalIds: [String] = []
     var archivedCloudSignalIds: [String] = []
@@ -98,6 +99,7 @@ private struct PersistedAgentNotesEnvelope: Codable {
     var pinnedCloudSignalIds: [String] = []
     var readCloudSignalIds: [String] = []
     var archivedCloudSignalIds: [String] = []
+    var archivedNoteIds: [String]?
 }
 
 enum AgentNotesStoreError: LocalizedError, Equatable {
@@ -135,6 +137,7 @@ final class AgentNotesStore {
     private(set) var revision: Int = 0
 
     @ObservationIgnored private let storageFileURL: URL?
+    @ObservationIgnored private var storageLoadError: String?
     @ObservationIgnored private let clock: () -> Int64
     @ObservationIgnored private let idGenerator: () -> String
 
@@ -146,7 +149,12 @@ final class AgentNotesStore {
         self.storageFileURL = storageFileURL
         self.clock = clock
         self.idGenerator = idGenerator
-        self.state = Self.loadFromDisk(fileURL: storageFileURL)
+        do {
+            self.state = try Self.loadFromDisk(fileURL: storageFileURL)
+        } catch {
+            self.storageLoadError = error.localizedDescription
+            agentNotesLogger.warning("Could not load persisted agent notes: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     static func defaultStorageFileURL() -> URL {
@@ -195,7 +203,7 @@ final class AgentNotesStore {
         let cleanBody = Self.sanitizeMultiLine(body, maxLength: Self.maxBodyLength)
         let rawCleanTitle = Self.sanitizeSingleLine(title, maxLength: Self.maxTitleLength)
         let cleanTitle = rawCleanTitle.isEmpty ? Self.deriveTitleFromBody(cleanBody) : rawCleanTitle
-        guard !cleanTitle.isEmpty && !cleanBody.isEmpty else {
+        guard !cleanTitle.isEmpty, cleanBody.nilIfBlank != nil else {
             throw AgentNotesStoreError.emptyContent
         }
         let cleanAuthor = Self.sanitizeSingleLine(authorName, maxLength: Self.maxAuthorLength).nilIfBlank
@@ -212,6 +220,7 @@ final class AgentNotesStore {
             return existing
         }
 
+        let wasArchived = explicitId.map(state.archivedNoteIds.contains) ?? false
         let item = AgentNoteItem(
             id: explicitId ?? idGenerator(),
             authorBotId: cleanBotId,
@@ -222,11 +231,12 @@ final class AgentNotesStore {
             body: cleanBody,
             createdAtMs: clock(),
             conversationId: cleanConvId,
-            pinned: pinned,
-            read: false,
-            archived: false,
+            pinned: pinned && !wasArchived,
+            read: wasArchived,
+            archived: wasArchived,
             sourceKind: sourceKind
         )
+        if wasArchived { return item }
         var next = state
         next.notes = Array(([item] + next.notes).prefix(Self.maxStoredNotes))
         try commit(next)
@@ -262,8 +272,8 @@ final class AgentNotesStore {
         next.notes[index].archived = true
         next.notes[index].read = true
         next.notes[index].pinned = false
-        try? commit(next)
-        return true
+        next.archivedNoteIds.insert(id)
+        return (try? commit(next)) != nil
     }
 
     @discardableResult
@@ -304,19 +314,16 @@ final class AgentNotesStore {
         }
         guard !state.archivedCloudSignalSet.contains(key) else { return false }
         var next = state
-        next.archivedCloudSignalIds = Self.capOrderedUnique(next.archivedCloudSignalIds + [key])
+        next.archivedCloudSignalIds.append(key)
         next.readCloudSignalIds = Self.capOrderedUnique(next.readCloudSignalIds + [key])
         next.pinnedCloudSignalIds.removeAll { $0 == key }
-        try? commit(next)
-        return true
+        return (try? commit(next)) != nil
     }
 
     // MARK: - Persistence (Atomic File Write)
 
-    private static func loadFromDisk(fileURL: URL?) -> AgentNotesState {
-        guard let fileURL, FileManager.default.fileExists(atPath: fileURL.path) else {
-            return AgentNotesState()
-        }
+    private static func loadFromDisk(fileURL: URL?) throws -> AgentNotesState {
+        guard let fileURL else { return AgentNotesState() }
         do {
             let data = try Data(contentsOf: fileURL)
             let envelope = try JSONDecoder().decode(PersistedAgentNotesEnvelope.self, from: data)
@@ -328,17 +335,20 @@ final class AgentNotesStore {
             }
             return AgentNotesState(
                 notes: Array(notes.prefix(maxStoredNotes)),
+                archivedNoteIds: Set(envelope.archivedNoteIds ?? []).union(notes.lazy.filter(\.archived).map(\.id)),
                 pinnedCloudSignalIds: capOrderedUnique(envelope.pinnedCloudSignalIds),
                 readCloudSignalIds: capOrderedUnique(envelope.readCloudSignalIds),
-                archivedCloudSignalIds: capOrderedUnique(envelope.archivedCloudSignalIds)
+                archivedCloudSignalIds: envelope.archivedCloudSignalIds
             )
-        } catch {
-            agentNotesLogger.warning("Could not load persisted agent notes: \(error.localizedDescription, privacy: .public)")
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return AgentNotesState()
         }
     }
 
     private func commit(_ next: AgentNotesState) throws {
+        if let storageLoadError {
+            throw AgentNotesStoreError.storageWriteFailed(storageLoadError)
+        }
         if let fileURL = storageFileURL {
             do {
                 let dir = fileURL.deletingLastPathComponent()
@@ -348,7 +358,8 @@ final class AgentNotesStore {
                     notes: next.notes,
                     pinnedCloudSignalIds: next.pinnedCloudSignalIds,
                     readCloudSignalIds: next.readCloudSignalIds,
-                    archivedCloudSignalIds: next.archivedCloudSignalIds
+                    archivedCloudSignalIds: next.archivedCloudSignalIds,
+                    archivedNoteIds: next.archivedNoteIds.sorted()
                 )
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.sortedKeys]
@@ -382,9 +393,8 @@ final class AgentNotesStore {
     }
 
     nonisolated static func sanitizeMultiLine(_ raw: String, maxLength: Int) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > maxLength else { return trimmed }
-        return String(trimmed.prefix(max(1, maxLength - 1))).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        guard raw.count > maxLength else { return raw }
+        return String(raw.prefix(max(1, maxLength - 1))) + "…"
     }
 
     private nonisolated static func capOrderedUnique(_ values: [String]) -> [String] {

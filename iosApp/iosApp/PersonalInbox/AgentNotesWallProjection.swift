@@ -105,7 +105,7 @@ enum AgentNotesWallBuilder {
                     authorAvatarEmoji: authorEmoji,
                     isMainPersona: note.isMainPersona && liveBot == nullBot,
                     title: cleanTitle,
-                    body: cleanBody,
+                    body: note.body,
                     createdAtMs: note.createdAtMs,
                     conversationId: validConvId(note.conversationId) ?? liveBot?.conversationId ?? validMainConvId,
                     pinned: note.pinned,
@@ -137,12 +137,10 @@ enum AgentNotesWallBuilder {
                 continue
             }
 
-            let cleanBody = AgentNoteMarkdownFormatter.sanitizeNoteBody(event.text)
             let rawMetaTitle = event.proactive?.title ?? ""
             let cleanTitle = AgentNoteMarkdownFormatter.stripMarkdownSyntax(
                 AgentNoteMarkdownFormatter.sanitizeNoteBody(rawMetaTitle)
             ).nilIfBlank ?? "主动发现"
-            guard !cleanTitle.isEmpty || !cleanBody.isEmpty else { continue }
 
             let isRead = cloudProactiveFeedbackBySignalId[signalId] != nil || readCloudSet.contains(signalId)
             let isPinned = pinnedCloudSet.contains(signalId)
@@ -158,7 +156,7 @@ enum AgentNotesWallBuilder {
                     authorAvatarEmoji: nil,
                     isMainPersona: true,
                     title: cleanTitle,
-                    body: cleanBody,
+                    body: event.text,
                     createdAtMs: createdAtMs,
                     conversationId: validConvId(event.conversationId) ?? validMainConvId,
                     pinned: isPinned,

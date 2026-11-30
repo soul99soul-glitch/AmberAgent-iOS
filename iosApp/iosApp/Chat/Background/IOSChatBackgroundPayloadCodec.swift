@@ -233,7 +233,7 @@ extension IOSChatBackgroundGenerationCoordinator {
             + AgentSoulToolDeclarationsKt.createAgentSoulToolDeclarations().filter { names.contains($0.name) }
             + BotCollaborationToolCatalog.declarations.filter { names.contains($0.name) }
             + ([IOSMessageReactionToolCatalog.declaration].filter { names.contains($0.name) })
-            + ([IOSCurrentTimeToolCatalog.declaration].filter { names.contains($0.name) })
+            + IOSCurrentTimeToolCatalog.declarations.filter { names.contains($0.name) }
             + PersonalTodoToolCatalog.declarations.filter { names.contains($0.name) }
             + ([LeaveNoteToolCatalog.declaration].filter { names.contains($0.name) })
             + additionalDeclarations

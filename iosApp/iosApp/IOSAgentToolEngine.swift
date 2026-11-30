@@ -76,16 +76,18 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         public let routerReasoningName: String?
         public let workerReasoningName: String?
         public let resumesWorker: Bool
+        let includesCurrentTimeContext: Bool
 
         public init(maxSteps: Int = 8, honorApprovalPause: Bool = true, fastFirstReasoning: Bool = false,
                     routerReasoningName: String? = "OFF", workerReasoningName: String? = nil,
-                    resumesWorker: Bool = false) {
+                    resumesWorker: Bool = false, includesCurrentTimeContext: Bool = false) {
             self.maxSteps = maxSteps
             self.honorApprovalPause = honorApprovalPause
             self.fastFirstReasoning = fastFirstReasoning
             self.routerReasoningName = routerReasoningName
             self.workerReasoningName = workerReasoningName
             self.resumesWorker = resumesWorker
+            self.includesCurrentTimeContext = includesCurrentTimeContext
         }
     }
 
@@ -124,6 +126,17 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
     private let ledgerRunId: String?
     private let phoneAutomaticReasoning: Bool
     private let phoneSessionIsActive: (@MainActor @Sendable (String) -> Bool)?
+
+    private func requestMessagesWithCurrentTime(_ messages: [UIMessage]) -> [UIMessage] {
+        #if os(iOS)
+        // Upload preparation has already captured the background checkpoint.
+        // Only the copy being sent to the provider gets the device timestamp.
+        if configuration.includesCurrentTimeContext {
+            return IOSCurrentTimeContextInjector.injectingCurrentTime(into: messages)
+        }
+        #endif
+        return messages
+    }
 
     public init(
         provider: any IOSAgentTextProvider,
@@ -508,6 +521,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 let plannedMessages = working
                 #endif
                 var requestMessages = try await prepareRequestMessages?(plannedMessages) ?? plannedMessages
+                requestMessages = requestMessagesWithCurrentTime(requestMessages)
                 let normalParams = await phoneRequestParams(effectiveParams, providerSetting: providerSetting)
                 let phoneCappedReasoning = normalParams !== effectiveParams
                 let requestParams: TextGenerationParams
@@ -1020,7 +1034,8 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
             let summaryMessages = messages
             #endif
             let preparedMessages = try await prepareRequestMessages?(summaryMessages) ?? summaryMessages
-            var requestMessages = [Self.toolLoopGuardFinalizationInstruction()] + preparedMessages
+            var requestMessages = [Self.toolLoopGuardFinalizationInstruction()]
+                + requestMessagesWithCurrentTime(preparedMessages)
             let preparedRequest = try await providerStep.prepareStepRequest(
                 providerSetting: providerSetting,
                 params: params.replacingTools([])

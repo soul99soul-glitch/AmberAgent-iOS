@@ -359,9 +359,6 @@ struct ChatRuntimeContextBuilder {
     var projectId: String? = nil
     var isOrchestratedChild: Bool = false
     var recordRuleHits: Bool = true
-    var injectCurrentTimeEnabled: Bool? = nil
-    var currentDateProvider: () -> Date = Date.init
-    var currentTimeZone: TimeZone = .current
 
     @MainActor
     func injectingRuntimeContext(
@@ -386,14 +383,7 @@ struct ChatRuntimeContextBuilder {
         prepared = messagesByInjectingSkillContext(prepared)
         prepared = messagesByInjectingWorkspaceToolPolicy(prepared)
         prepared = messagesByInjectingSystemPrompt(prepared)
-        let assembled = coalesceSystemMessages ? Self.coalescingSystemMessages(prepared) : prepared
-        let shouldInjectTime = injectCurrentTimeEnabled ?? IOSCurrentTimeInjectionSettings.isEnabled()
-        return IOSCurrentTimeContextInjector.injectingCurrentTime(
-            into: assembled,
-            enabled: shouldInjectTime,
-            now: currentDateProvider(),
-            timeZone: currentTimeZone
-        )
+        return coalesceSystemMessages ? Self.coalescingSystemMessages(prepared) : prepared
     }
 
     private func messagesByInjectingStaticRiskTable(_ messages: [UIMessage]) -> [UIMessage] {

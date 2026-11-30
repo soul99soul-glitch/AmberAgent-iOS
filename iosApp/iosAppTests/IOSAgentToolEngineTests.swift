@@ -8,6 +8,35 @@ final class IOSAgentToolEngineTests: IOSAgentToolEngineTestCase {
     // MARK: - Tests
 
     @MainActor
+    func testCurrentTimeIsAddedOnlyAfterUploadPreparation() async throws {
+        let defaults = UserDefaults.standard
+        let key = IOSCurrentTimeInjectionSettings.defaultsKey
+        let originalSetting = defaults.object(forKey: key)
+        defer { defaults.set(originalSetting, forKey: key) }
+        let system = UIMessage.companion.system(prompt: "Stable instructions")
+        let user = userMessage("现在几点？")
+
+        for enabled in [true, false] {
+            IOSCurrentTimeInjectionSettings.setEnabled(enabled)
+            let provider = ParamsRecordingProvider([assistantText("回复")])
+            let engine = IOSAgentToolEngine(
+                provider: provider, executors: [:], configuration: .init(includesCurrentTimeContext: true)
+            )
+            let result = await engine.run(
+                providerSetting: makeProviderSetting(), messages: [system, user], params: makeParams(tools: []),
+                prepareRequestMessages: { messages in
+                    XCTAssertFalse(messages.contains { $0.toText().contains("<current_time>") })
+                    return messages
+                }
+            )
+            let request = try XCTUnwrap(provider.recordedMessages.first)
+            XCTAssertEqual(request.filter { $0.role == .system }.map { $0.toText() }, ["Stable instructions"])
+            XCTAssertEqual(request.last(where: { $0.role == .user })?.toText().hasPrefix("<current_time>"), enabled)
+            XCTAssertEqual(result.messages.first(where: { $0.role == .user })?.toText(), "现在几点？")
+        }
+    }
+
+    @MainActor
     func testRouterOffThenWorkerHighPreservesToolContextAndOff() async {
         let provider = ParamsRecordingProvider([
             toolCallMessage(toolCallId: "tier-test", toolName: "echo", input: "{}"), assistantText("done")

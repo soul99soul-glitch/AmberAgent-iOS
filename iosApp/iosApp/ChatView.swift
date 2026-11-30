@@ -432,8 +432,8 @@ struct ChatView: View {
                         _ = await openSubAgentSourceConversation(convId)
                     }
                 },
-                onDelegateSuggestion: { _, prompt in
-                    delegatePromptToMainChat(prompt)
+                onDelegateSuggestion: { prompt in
+                    await delegatePromptToMainChat(prompt)
                 }
             )
             .amberFloatingSheet(detents: [.medium, .large])
@@ -802,7 +802,7 @@ struct ChatView: View {
         }
     }
 
-    private func handleConversationSwitch() {
+    func handleConversationSwitch() {
         composerState.localPendingReplyTo = nil
         composerState.scopedCloudReply = nil
         _ = composerState.takeUnifiedMacTarget()

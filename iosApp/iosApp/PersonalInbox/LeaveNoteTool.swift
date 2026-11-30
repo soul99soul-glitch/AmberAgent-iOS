@@ -90,8 +90,8 @@ enum LeaveNoteToolService {
     ) -> String {
         let args = ChatToolCallParsing.jsonObject(arguments) ?? [:]
         let title = (args["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let body = (args["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty && !body.isEmpty else {
+        let body = args["body"] as? String ?? ""
+        guard !title.isEmpty, body.nilIfBlank != nil else {
             return json([
                 "ok": false,
                 "error": "invalid_arguments",

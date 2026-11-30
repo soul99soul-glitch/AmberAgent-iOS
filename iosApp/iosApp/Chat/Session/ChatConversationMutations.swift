@@ -85,6 +85,16 @@ extension ChatViewModel {
         return true
     }
 
+    /// Sends an explicit Action Inbox suggestion independently of the composer draft.
+    func sendInboxSuggestion(_ text: String) -> Bool {
+        guard !rejectMessageMutationIfNeeded(),
+              conversationStore?.isImportingConversationDocuments != true,
+              !isGenerationActive, !isLoading,
+              composerSendBlockReason(for: text) == nil else { return false }
+        sendUserMessage(text: text, images: [], consumesComposer: false)
+        return true
+    }
+
     /// Only an exact, explicit reference attaches the user's latest card draft to ordinary chat.
     private func intelligentUIContinuation(for text: String) throws -> IOSIntelligentUISubmission? {
         let intent = text.trimmingCharacters(in: CharacterSet(charactersIn: "。.!！?？"))
@@ -394,10 +404,13 @@ extension ChatViewModel {
         text: String,
         images: [PendingChatImage],
         metadata: [String: Kotlinx_serialization_jsonJsonElement]? = nil,
-        startsGenerationAfterInsertion: Bool = false
+        startsGenerationAfterInsertion: Bool = false,
+        consumesComposer: Bool = true
     ) {
         guard startsGenerationAfterInsertion, autoGenerateResponses else {
-            let (digest, conversationId, messageId) = appendUserMessage(text: text, images: images, metadata: metadata)
+            let (digest, conversationId, messageId) = appendUserMessage(
+                text: text, images: images, metadata: metadata, consumesComposer: consumesComposer
+            )
             guard autoGenerateResponses else { return }
             generateResponse(
                 inputDigest: digest,
@@ -409,7 +422,9 @@ extension ChatViewModel {
             return
         }
         let token = UUID()
-        let (digest, conversationId, messageId) = appendUserMessage(text: text, images: images, metadata: metadata)
+        let (digest, conversationId, messageId) = appendUserMessage(
+            text: text, images: images, metadata: metadata, consumesComposer: consumesComposer
+        )
         deferredGenerationStart = DeferredGenerationStart(
             token: token,
             personaMessage: text,

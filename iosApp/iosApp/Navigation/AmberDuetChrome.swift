@@ -62,17 +62,41 @@ enum AmberDuetPanelTransitionPolicy {
 
     static func transition(for tab: AmberDuetModeTab, reduceMotion: Bool) -> AnyTransition {
         guard !reduceMotion else { return .opacity }
-        let edge = slideEdge(for: tab)
-        return .asymmetric(
-            insertion: .move(edge: edge).combined(with: .opacity),
-            removal: .move(edge: edge).combined(with: .opacity)
-        )
+        return .move(edge: slideEdge(for: tab))
     }
 
     static func animation(reduceMotion: Bool) -> Animation {
         reduceMotion
             ? .easeOut(duration: 0.16)
-            : .spring(duration: 0.26, bounce: 0.04)
+            : .easeOut(duration: 0.22)
+    }
+}
+
+/// The dock owns its vertical presentation. A newly mounted dock starts with
+/// the selected panel and only animates later changes between its two tabs.
+struct AmberDuetSlidingPanels<Content: View>: View {
+    let selection: AmberDuetModeTab
+    @ViewBuilder let content: (AmberDuetModeTab) -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var presentedTab: AmberDuetModeTab
+
+    init(selection: AmberDuetModeTab, @ViewBuilder content: @escaping (AmberDuetModeTab) -> Content) {
+        self.selection = selection
+        self.content = content
+        _presentedTab = State(initialValue: selection)
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            content(presentedTab)
+        }
+        .clipped()
+        .onChange(of: selection) { _, next in
+            guard AmberDuetPanelTransitionPolicy.direction(from: presentedTab, to: next) != .none else { return }
+            withAnimation(AmberDuetPanelTransitionPolicy.animation(reduceMotion: reduceMotion)) {
+                presentedTab = next
+            }
+        }
     }
 }
 
@@ -634,7 +658,7 @@ private final class AmberDuetTaskCenterActionBox {
     var onOpenTask: ((AmberUnifiedTaskItem) -> Void)? = nil
     var onFollowupTask: ((AmberUnifiedTaskItem) -> Void)? = nil
     var onOpenConversation: ((String) -> Void)? = nil
-    var onDelegateSuggestion: ((String, String) -> Void)? = nil
+    var onDelegateSuggestion: ((String) async -> String?)? = nil
     var onDismissPanel: (() -> Void)? = nil
     var onHeaderDragChanged: ((DragGesture.Value) -> Void)? = nil
     var onHeaderDragEnded: ((DragGesture.Value) -> Void)? = nil
@@ -664,7 +688,7 @@ struct AmberDuetTaskCenterCard: View, Equatable {
     var onOpenTask: ((AmberUnifiedTaskItem) -> Void)? = nil
     var onFollowupTask: ((AmberUnifiedTaskItem) -> Void)? = nil
     var onOpenConversation: ((String) -> Void)? = nil
-    var onDelegateSuggestion: ((String, String) -> Void)? = nil
+    var onDelegateSuggestion: ((String) async -> String?)? = nil
     var onDismissPanel: (() -> Void)? = nil
     var onHeaderDragChanged: ((DragGesture.Value) -> Void)? = nil
     var onHeaderDragEnded: ((DragGesture.Value) -> Void)? = nil
@@ -1620,7 +1644,7 @@ struct AmberDuetTaskCenterSheet: View {
     var onOpenTask: ((AmberUnifiedTaskItem) -> Void)? = nil
     var onFollowupTask: ((AmberUnifiedTaskItem) -> Void)? = nil
     var onOpenConversation: ((String) -> Void)? = nil
-    var onDelegateSuggestion: ((String, String) -> Void)? = nil
+    var onDelegateSuggestion: ((String) async -> String?)? = nil
 
     @Environment(\.dismiss) private var dismiss
 

@@ -555,7 +555,7 @@ extension ChatViewModel {
             names: ["history_search", "history_fetch"]
         ))
         // 常驻免审批当前时间工具：无论是否开启每轮时间注入，主对话、专职 Bot 与子代理均可直接精准查时间。
-        toolDeclarations.append(IOSCurrentTimeToolCatalog.declaration)
+        toolDeclarations.append(contentsOf: IOSCurrentTimeToolCatalog.declarations)
         if !state.isOrchestratedChild {
             toolDeclarations.append(ChatEpisodeRecallTool.declaration)
             toolDeclarations.append(contentsOf: BotCollaborationToolCatalog.declarations.filter {
@@ -623,7 +623,7 @@ extension ChatViewModel {
         // bridge instance is handed to the run coordinator, which owns it for
         // the whole run so hits become callable on the NEXT round.
         let exposureBridge = IosToolExposureBridge(tools: toolDeclarations, recipeSearchInfo: recipeSearchInfo)
-        exposureBridge.exposeToolNames(names: [IOSCurrentTimeToolCatalog.toolName])
+        exposureBridge.exposeToolNames(names: IOSCurrentTimeToolCatalog.supportedToolNames.sorted())
         if !isSpecialistBot {
             exposureBridge.exposeToolNames(names: Array(AgentSoulToolCatalog.toolNames).sorted())
         }

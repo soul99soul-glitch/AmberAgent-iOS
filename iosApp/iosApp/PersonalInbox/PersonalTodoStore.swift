@@ -155,6 +155,7 @@ final class PersonalTodoStore {
     private(set) var revision: Int = 0
 
     @ObservationIgnored private let storageFileURL: URL?
+    @ObservationIgnored private var storageLoadError: String?
     @ObservationIgnored private let clock: () -> Int64
     @ObservationIgnored private let idGenerator: () -> String
 
@@ -166,7 +167,12 @@ final class PersonalTodoStore {
         self.storageFileURL = storageFileURL
         self.clock = clock
         self.idGenerator = idGenerator
-        self.state = Self.loadFromDisk(fileURL: storageFileURL)
+        do {
+            self.state = try Self.loadFromDisk(fileURL: storageFileURL)
+        } catch {
+            self.storageLoadError = error.localizedDescription
+            personalTodoLogger.warning("Could not load persisted personal todos: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     static func defaultStorageFileURL() -> URL {
@@ -464,10 +470,8 @@ final class PersonalTodoStore {
 
     // MARK: - Persistence (Atomic File Write)
 
-    private static func loadFromDisk(fileURL: URL?) -> PersonalTodoState {
-        guard let fileURL, FileManager.default.fileExists(atPath: fileURL.path) else {
-            return PersonalTodoState()
-        }
+    private static func loadFromDisk(fileURL: URL?) throws -> PersonalTodoState {
+        guard let fileURL else { return PersonalTodoState() }
         do {
             let data = try Data(contentsOf: fileURL)
             let envelope = try JSONDecoder().decode(PersistedPersonalTodoEnvelope.self, from: data)
@@ -483,13 +487,15 @@ final class PersonalTodoStore {
                 completedExternalIds: capOrderedUnique(envelope.completedExternalIds),
                 dismissedExternalIds: capOrderedUnique(envelope.dismissedExternalIds)
             )
-        } catch {
-            personalTodoLogger.warning("Could not load persisted personal todos: \(error.localizedDescription, privacy: .public)")
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return PersonalTodoState()
         }
     }
 
     private func commit(_ next: PersonalTodoState) throws {
+        if let storageLoadError {
+            throw PersonalTodoStoreError.storageWriteFailed(storageLoadError)
+        }
         if let fileURL = storageFileURL {
             do {
                 let dir = fileURL.deletingLastPathComponent()

@@ -100,6 +100,13 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
             timeZone: shanghai
         )
         XCTAssertEqual(twice[3].toText(), injectedUserText)
+
+        let userQuotedTag = UIMessage.companion.user(prompt: "<current_time>用户引用</current_time>")
+        let quotedRequest = IOSCurrentTimeContextInjector.injectingCurrentTime(
+            into: [userQuotedTag], enabled: true, now: fixedDate, timeZone: shanghai
+        )
+        XCTAssertTrue(quotedRequest[0].toText().hasPrefix("<current_time>2026-11-30 12:43"))
+        XCTAssertTrue(quotedRequest[0].toText().hasSuffix(userQuotedTag.toText()))
     }
 
     func testCurrentTimeToolExecutionAndInvalidTimezoneError() throws {
@@ -164,6 +171,7 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         let visibleNames = Set(visibleTools.map(\.name))
 
         XCTAssertTrue(visibleNames.contains(IOSCurrentTimeToolCatalog.toolName))
+        XCTAssertTrue(visibleNames.contains(IOSCurrentTimeToolCatalog.aliasToolName))
         XCTAssertTrue(visibleNames.contains(PersonalTodoToolCatalog.addToolName))
         XCTAssertTrue(visibleNames.contains(PersonalTodoToolCatalog.completeToolName))
         XCTAssertTrue(visibleNames.contains(PersonalTodoToolCatalog.listToolName))
@@ -171,6 +179,7 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
 
         for name in [
             IOSCurrentTimeToolCatalog.toolName,
+            IOSCurrentTimeToolCatalog.aliasToolName,
             PersonalTodoToolCatalog.addToolName,
             PersonalTodoToolCatalog.completeToolName,
             PersonalTodoToolCatalog.listToolName,
@@ -185,9 +194,64 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         XCTAssertEqual(IOSToolEffectClassMapping.forToolName(PersonalTodoToolCatalog.listToolName, input: "{}"), .pure)
         XCTAssertEqual(IOSToolEffectClassMapping.forToolName(PersonalTodoToolCatalog.addToolName, input: "{}"), .sideEffect)
         XCTAssertEqual(IOSToolEffectClassMapping.forToolName(LeaveNoteToolCatalog.toolName, input: "{}"), .sideEffect)
+
+        let backgroundBridge = IOSChatBackgroundGenerationCoordinator.makeBackgroundToolExposureBridge(
+            fullToolNames: visibleTools.map(\.name), handoffVisibleTools: visibleTools
+        )
+        XCTAssertTrue(backgroundBridge.visibleTools().contains { $0.name == IOSCurrentTimeToolCatalog.aliasToolName })
+
+        let botStore = SpecialistBotStore.shared
+        let bot = try botStore.create(name: "时间审查 Bot", instructions: "帮用户安排时间")
+        defer { _ = try? botStore.delete(id: bot.id) }
+        let botId = try XCTUnwrap(IOSOrchestrationLaunchPolicy.parseKotlinUuid(bot.conversationId))
+        let botState = ChatConversationRunState(conversationId: botId)
+        let botTools = viewModel.makeTextGenerationParams(state: botState).tools
+        let residentNames = IOSCurrentTimeToolCatalog.supportedToolNames
+            .union(PersonalTodoToolCatalog.toolNames)
+            .union([LeaveNoteToolCatalog.toolName])
+        XCTAssertEqual(Set(botTools.filter { !$0.needsApproval }.map(\.name)).intersection(residentNames), residentNames)
+
+        let child = ChatConversationRunState(conversationId: KotlinUuid.companion.random())
+        child.isOrchestratedChild = true
+        let childNames = Set(viewModel.makeTextGenerationParams(state: child).tools.map(\.name))
+        XCTAssertTrue(PersonalTodoToolCatalog.toolNames.isDisjoint(with: childNames))
+        XCTAssertFalse(childNames.contains(LeaveNoteToolCatalog.toolName))
     }
 
     // MARK: - 2. PersonalTodoStore, todo_* Tools & Action Inbox Projection
+
+    func testUnreadableInboxFilesSurviveLaterWrites() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let todoURL = directory.appendingPathComponent("todos.json")
+        let noteURL = directory.appendingPathComponent("notes.json")
+        let damaged = Data("{ malformed".utf8)
+        try damaged.write(to: todoURL)
+        try damaged.write(to: noteURL)
+
+        let todos = PersonalTodoStore(storageFileURL: todoURL)
+        let notes = AgentNotesStore(storageFileURL: noteURL)
+        XCTAssertThrowsError(try todos.add(title: "待办"))
+        XCTAssertThrowsError(try notes.add(title: "便签", body: "内容", authorName: "Amber"))
+        XCTAssertFalse(notes.archiveCloudCard("cloud-signal"))
+        XCTAssertEqual(try Data(contentsOf: todoURL), damaged)
+        XCTAssertEqual(try Data(contentsOf: noteURL), damaged)
+        XCTAssertEqual(todos.revision, 0)
+        XCTAssertEqual(notes.revision, 0)
+    }
+
+    func testInboxSuggestionSendsWithoutConsumingComposerDraft() throws {
+        let suite = "InboxSuggestion-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: false)
+        viewModel.inputText = "原来的草稿"
+
+        XCTAssertTrue(viewModel.sendInboxSuggestion("请确认明天的安排"))
+        XCTAssertEqual(viewModel.messages.last?.toText(), "请确认明天的安排")
+        XCTAssertEqual(viewModel.inputText, "原来的草稿")
+    }
 
     func testPersonalTodoStoreAtomicPersistenceAndToolsRoundTrip() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("TodoStoreTest-\(UUID().uuidString)")
@@ -462,6 +526,45 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         XCTAssertEqual(strippedTitle, "摘要: 测试标题")
     }
 
+    func testLocalAndCloudDetailKeepOriginalMarkdownWhileTitlesAreClean() throws {
+        let markdown = """
+            - 清单
+              - **子项**
+
+            ```swift
+              let id = "a143bc82-dd4c-433f-9036-ec25a924022f"
+            ```
+            """
+        let notes = AgentNotesStore(storageFileURL: nil)
+        try notes.add(title: "### **本地便签**", body: markdown, authorName: "Amber", id: "local")
+        let cloud = MacGatewayCloudDialogueEvent(
+            seq: 1, id: "cloud-event", kind: .proactiveMessage, role: "assistant", text: markdown, topicId: "proactive:cloud-event"
+        )
+        let projection = AgentNotesWallBuilder.buildProjection(notesState: notes.state, cloudProactiveEvents: [cloud])
+        XCTAssertEqual(projection.findById("note:local")?.title, "本地便签")
+        XCTAssertEqual(projection.findById("note:local")?.body, markdown)
+        XCTAssertEqual(projection.findById("cloud:cloud-event")?.body, markdown)
+    }
+
+    func testArchivedExplicitNoteDoesNotReturnAfterEvictionAndRestart() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("notes.json")
+        let store = AgentNotesStore(storageFileURL: file)
+        try store.add(title: "原便签", body: "内容", authorName: "Amber", id: "archived")
+        XCTAssertTrue(store.archive("archived"))
+        for index in 0..<AgentNotesStore.maxStoredNotes {
+            try store.add(title: "新便签", body: "内容", authorName: "Amber", id: "note-\(index)")
+        }
+        let reopened = AgentNotesStore(storageFileURL: file)
+        XCTAssertNil(reopened.findById("archived"))
+        let revision = reopened.revision
+        let retry = try reopened.add(title: "重新投递", body: "内容", authorName: "Amber", id: "archived")
+        XCTAssertTrue(retry.archived)
+        XCTAssertEqual(reopened.revision, revision)
+        XCTAssertFalse(reopened.listActive().contains { $0.id == "archived" })
+    }
+
     // MARK: - 4. UI Contracts & Settings Wiring
 
     func testTabLabelsAndIronRulesWiring() throws {
@@ -529,9 +632,7 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
             contentsOf: root.appendingPathComponent("iosApp/Chat/Composer/ChatViewComposer.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(composerSource.contains("ZStack(alignment: .topLeading)"))
+        XCTAssertTrue(composerSource.contains("AmberDuetSlidingPanels(selection: composerState.activeDuetTab)"))
         XCTAssertTrue(composerSource.contains("AmberDuetPanelTransitionPolicy.transition("))
-        XCTAssertTrue(composerSource.contains(".clipped()"))
-        XCTAssertTrue(composerSource.contains("AmberDuetPanelTransitionPolicy.animation(reduceMotion: reduceMotion)"))
     }
 }

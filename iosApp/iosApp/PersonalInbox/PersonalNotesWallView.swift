@@ -320,7 +320,7 @@ private struct PersonalNotesWallContent: View {
         if !entry.read {
             if entry.isCloudCard {
                 _ = notesStore.markCloudCardRead(entry.rawId)
-                sendCloudFeedback(.opened, signalId: entry.rawId)
+                sendCloudFeedback(.opened, for: entry)
             } else {
                 _ = notesStore.markRead(entry.rawId)
             }
@@ -343,19 +343,24 @@ private struct PersonalNotesWallContent: View {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation(.snappy(duration: 0.2)) {
             if entry.isCloudCard {
-                _ = notesStore.archiveCloudCard(entry.rawId)
-                sendCloudFeedback(.dismiss, signalId: entry.rawId)
+                if notesStore.archiveCloudCard(entry.rawId) {
+                    sendCloudFeedback(.dismiss, for: entry)
+                }
             } else {
                 _ = notesStore.archive(entry.rawId)
             }
         }
     }
 
-    private func sendCloudFeedback(_ action: CloudProactiveFeedbackAction, signalId: String) {
+    private func sendCloudFeedback(_ action: CloudProactiveFeedbackAction, for entry: NotesWallEntry) {
         let cloudSlot = gateway.slot(for: .cloud)
-        guard let client = cloudSlot.client else { return }
+        guard let client = cloudSlot.client, let event = entry.cloudEvent else { return }
         Task {
-            _ = try? await client.sendProactiveFeedback(signalId: signalId, action: action)
+            _ = try? await client.sendProactiveFeedback(
+                signalId: entry.rawId,
+                action: action,
+                conversationId: event.requiresConversationScope ? event.conversationId : nil
+            )
         }
     }
 }
@@ -386,9 +391,10 @@ private struct FocusPostcardNoteCard: View {
             nowMs: nowMs
         )
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        let strippedBody = AgentNoteMarkdownFormatter.stripMarkdownSyntax(entry.body)
+        let cleanBody = AgentNoteMarkdownFormatter.sanitizeNoteBody(entry.body)
+        let strippedBody = AgentNoteMarkdownFormatter.stripMarkdownSyntax(cleanBody)
         let previewBody = AgentNoteMarkdownFormatter.previewAttributedString(
-            from: entry.body,
+            from: cleanBody,
             bodyFontSize: 13,
             boldColor: AmberTheme.foreground,
             codeBackground: AmberTheme.foreground.opacity(colorScheme == .dark ? 0.14 : 0.08)
@@ -503,9 +509,10 @@ private struct StickyGridNoteCard: View {
             nowMs: nowMs
         )
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let strippedBody = AgentNoteMarkdownFormatter.stripMarkdownSyntax(entry.body)
+        let cleanBody = AgentNoteMarkdownFormatter.sanitizeNoteBody(entry.body)
+        let strippedBody = AgentNoteMarkdownFormatter.stripMarkdownSyntax(cleanBody)
         let previewBody = AgentNoteMarkdownFormatter.previewAttributedString(
-            from: entry.body,
+            from: cleanBody,
             bodyFontSize: 12.5,
             boldColor: AmberTheme.foreground,
             codeBackground: AmberTheme.foreground.opacity(colorScheme == .dark ? 0.14 : 0.08)
@@ -590,8 +597,6 @@ private struct PersonalNoteDetailSheet: View {
             timestampMs: entry.createdAtMs,
             nowMs: nowMs
         )
-        let strippedBody = AgentNoteMarkdownFormatter.stripMarkdownSyntax(entry.body)
-
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 10) {
                 NoteAuthorAvatarView(
@@ -641,7 +646,7 @@ private struct PersonalNoteDetailSheet: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    if !entry.body.isEmpty && strippedBody != entry.title {
+                    if !entry.body.isEmpty {
                         AmberMarkdownView(markdown: entry.body, style: .standard)
                             .foregroundStyle(AmberTheme.foreground2)
                             .accessibilityIdentifier("note-detail-markdown-body")

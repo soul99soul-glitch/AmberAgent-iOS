@@ -24,13 +24,15 @@ struct PersonalTasksInboxPanel: View {
     var onOpenTask: ((AmberUnifiedTaskItem) -> Void)? = nil
     var onFollowupTask: ((AmberUnifiedTaskItem) -> Void)? = nil
     var onOpenConversation: ((String) -> Void)? = nil
-    var onDelegateSuggestion: ((String, String) -> Void)? = nil
+    var onDelegateSuggestion: ((String) async -> String?)? = nil
     var onDismissPanel: (() -> Void)? = nil
     var onHeaderDragChanged: ((DragGesture.Value) -> Void)? = nil
     var onHeaderDragEnded: ((DragGesture.Value) -> Void)? = nil
 
     @State private var isDoneExpanded = false
     @State private var selectedCloudTaskId: String? = nil
+    @State private var isDelegatingSuggestion = false
+    @State private var showsDelegationError = false
 
     private var projection: TaskInboxProjection {
         _ = todoStore.revision
@@ -93,6 +95,11 @@ struct PersonalTasksInboxPanel: View {
             }
         }
         .accessibilityIdentifier("chat.duet.tasksPanel")
+        .alert("暂时无法交给 Amber", isPresented: $showsDelegationError) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text("建议已保留。请确认主对话可以发送后再试。")
+        }
         .sheet(isPresented: Binding(
             get: { selectedCloudTaskId != nil },
             set: { if !$0 { selectedCloudTaskId = nil } }
@@ -172,7 +179,7 @@ struct PersonalTasksInboxPanel: View {
                     )
                     .accessibilityIdentifier("tasks-section-active")
 
-                    VStack(spacing: 8) {
+                    LazyVStack(spacing: 8) {
                         ForEach(current.activeItems) { entry in
                             SwipeableTaskInboxCard(
                                 entry: entry,
@@ -199,7 +206,7 @@ struct PersonalTasksInboxPanel: View {
                     .padding(.top, current.activeItems.isEmpty ? 0 : 4)
                     .accessibilityIdentifier("tasks-section-suggested")
 
-                    VStack(spacing: 8) {
+                    LazyVStack(spacing: 8) {
                         ForEach(current.suggestedItems) { entry in
                             SwipeableTaskInboxCard(
                                 entry: entry,
@@ -237,7 +244,7 @@ struct PersonalTasksInboxPanel: View {
                     .padding(.top, (current.activeItems.isEmpty && current.suggestedItems.isEmpty) ? 0 : 4)
                     .accessibilityIdentifier("tasks-section-recap")
 
-                    VStack(spacing: 8) {
+                    LazyVStack(spacing: 8) {
                         ForEach(visibleDone) { entry in
                             SwipeableTaskInboxCard(
                                 entry: entry,
@@ -431,15 +438,6 @@ struct PersonalTasksInboxPanel: View {
         switch entry.kind {
         case .personalSuggestion:
             if let todo = entry.todoItem {
-                if let mainId = specialistBotStore.mainConversationId {
-                    _ = todoStore.adoptAndAttachConversation(
-                        id: todo.id,
-                        conversationId: mainId,
-                        sourceLabel: "主对话"
-                    )
-                } else {
-                    _ = todoStore.setCompleted(id: todo.id, completed: false)
-                }
                 let detail = todo.note.trimmingCharacters(in: .whitespacesAndNewlines)
                 prompt = detail.isEmpty
                     ? "请帮我处理这项待办：「\(todo.title)」"
@@ -449,8 +447,7 @@ struct PersonalTasksInboxPanel: View {
             }
         case .intentCandidate:
             if let candidate = entry.intentCandidate {
-                let accepted = intentInboxStore.accept(id: candidate.id)
-                prompt = accepted?.suggestedPrompt ?? candidate.suggestedPrompt
+                prompt = candidate.suggestedPrompt
             } else {
                 prompt = "请帮我处理：「\(title)」"
             }
@@ -459,8 +456,23 @@ struct PersonalTasksInboxPanel: View {
         }
 
         if let onDelegateSuggestion {
-            onDismissPanel?()
-            onDelegateSuggestion(title, prompt)
+            guard !isDelegatingSuggestion else { return }
+            isDelegatingSuggestion = true
+            Task { @MainActor in
+                defer { isDelegatingSuggestion = false }
+                guard let conversationId = await onDelegateSuggestion(prompt) else {
+                    showsDelegationError = true
+                    return
+                }
+                if let todo = entry.todoItem {
+                    _ = todoStore.adoptAndAttachConversation(
+                        id: todo.id, conversationId: conversationId, sourceLabel: "主对话"
+                    )
+                } else if let candidate = entry.intentCandidate {
+                    _ = intentInboxStore.accept(id: candidate.id)
+                }
+                onDismissPanel?()
+            }
         } else if let onFollowupTask {
             let followup = AmberUnifiedTaskItem(
                 id: entry.id,
