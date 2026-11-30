@@ -155,4 +155,14 @@ enum IOSCredentialSideTable {
     static func settingsPath(_ path: String) -> String {
         "settings.\(path)"
     }
+
+    /// Cloud TTS profile API key ref (never stored in UserDefaults).
+    static func ttsApiKey(profileId: String) -> String {
+        "tts.\(profileId).apiKey"
+    }
+
+    /// Cloud Whisper ASR API key ref (never stored in UserDefaults).
+    static func voiceAsrApiKey() -> String {
+        "voice.asr.apiKey"
+    }
 }

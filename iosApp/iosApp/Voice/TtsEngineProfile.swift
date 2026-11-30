@@ -1,0 +1,405 @@
+import Foundation
+@preconcurrency import Shared
+
+/// Supported TTS engine kinds on iOS.
+/// Note: `localNeural` is intentionally reserved for a future on-device neural engine (e.g. Pocket TTS / ONNX).
+enum TtsProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case system = "system"
+    case openaiCompatible = "openai_compatible"
+    case minimax = "minimax"
+    case cosyvoice = "cosyvoice"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .system: "系统语音"
+        case .openaiCompatible: "OpenAI 兼容"
+        case .minimax: "MiniMax Speech"
+        case .cosyvoice: "CosyVoice"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .system: "离线零延迟兜底，无需网络和 Key"
+        case .openaiCompatible: "复用 OpenAI / 中转站 /v1/audio/speech"
+        case .minimax: "中文情感与呼吸韵律顶配（T2A v2）"
+        case .cosyvoice: "阿里云 DashScope / 硅基流动高性价比流式"
+        }
+    }
+
+    var defaultBaseUrl: String {
+        switch self {
+        case .system: ""
+        case .openaiCompatible: "https://api.openai.com/v1"
+        case .minimax: "https://api.minimaxi.com/v1"
+        case .cosyvoice: "https://api.siliconflow.cn/v1"
+        }
+    }
+
+    var defaultModel: String {
+        switch self {
+        case .system: "system"
+        case .openaiCompatible: "gpt-4o-mini-tts"
+        case .minimax: "speech-2.6-turbo"
+        case .cosyvoice: "FunAudioLLM/CosyVoice2-0.5B"
+        }
+    }
+
+    var modelPresets: [String] {
+        switch self {
+        case .system: ["system"]
+        case .openaiCompatible: ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"]
+        case .minimax: ["speech-2.6-turbo", "speech-2.8-hd", "speech-2.6-hd"]
+        case .cosyvoice: ["FunAudioLLM/CosyVoice2-0.5B", "cosyvoice-v2", "cosyvoice-v1"]
+        }
+    }
+
+    var voicePresets: [(id: String, label: String)] {
+        switch self {
+        case .system:
+            return [("system", "跟随系统语言")]
+        case .openaiCompatible:
+            return [
+                ("coral", "Coral（自然温暖）"),
+                ("alloy", "Alloy（中性清晰）"),
+                ("nova", "Nova（轻快女声）"),
+                ("shimmer", "Shimmer（柔和女声）"),
+                ("echo", "Echo（沉稳男声）"),
+                ("sage", "Sage（知性沉静）")
+            ]
+        case .minimax:
+            return [
+                ("female-shaonv", "少女音色"),
+                ("female-yujie", "御姐音色"),
+                ("female-tianmei", "甜美女声"),
+                ("male-qn-qingse", "青涩青年"),
+                ("male-qn-jingying", "精英青年"),
+                ("presenter_female", "播报女声")
+            ]
+        case .cosyvoice:
+            return [
+                ("FunAudioLLM/CosyVoice2-0.5B:alex", "Alex（硅基流动）"),
+                ("FunAudioLLM/CosyVoice2-0.5B:anna", "Anna（硅基流动）"),
+                ("FunAudioLLM/CosyVoice2-0.5B:bella", "Bella（硅基流动）"),
+                ("longxiaochun", "龙小淳（DashScope）"),
+                ("longwan", "龙婉（DashScope）"),
+                ("longcheng", "龙橙（DashScope）")
+            ]
+        }
+    }
+
+    var defaultVoiceId: String {
+        voicePresets.first?.id ?? ""
+    }
+}
+
+/// Unified TTS engine profile persisted in UserDefaults WITHOUT any raw API key.
+/// Real API keys live exclusively in `IOSCredentialSideTable` (Keychain) or are reused
+/// live from an already-configured OpenAI-compatible chat provider.
+struct TtsEngineProfile: Codable, Equatable, Identifiable, Sendable {
+    static let systemProfileId = "system"
+
+    var id: String
+    var name: String
+    var provider: TtsProviderKind
+    var baseUrl: String
+    /// Keychain side-table key reference (never a raw API key).
+    var apiKeyRef: String?
+    /// Optional ID of an existing `ProviderSetting.OpenAI` chat provider to reuse its Base URL and Key.
+    var linkedChatProviderId: String?
+    /// Optional MiniMax GroupId.
+    var groupId: String?
+    var model: String
+    var voiceId: String
+    var speed: Double
+    /// Optional style/emotion prompt (e.g. for `gpt-4o-mini-tts`).
+    var instructions: String
+    var streaming: Bool
+
+    static func systemDefault(speed: Double = 1.0) -> TtsEngineProfile {
+        TtsEngineProfile(
+            id: systemProfileId,
+            name: "系统语音",
+            provider: .system,
+            baseUrl: "",
+            apiKeyRef: nil,
+            linkedChatProviderId: nil,
+            groupId: nil,
+            model: "system",
+            voiceId: "system",
+            speed: speed,
+            instructions: "",
+            streaming: false
+        )
+    }
+
+    var clampedSpeed: Double {
+        min(max(speed, 0.5), 2.0)
+    }
+}
+
+/// Barge-in interruption strategy during full-duplex voice calls.
+enum IOSVoiceCallInterruptMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto = "auto"
+    case headphonesOnly = "headphones_only"
+    case pushToTalk = "push_to_talk"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: "自动打断（推荐）"
+        case .headphonesOnly: "仅耳机自动打断"
+        case .pushToTalk: "点按说话"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .auto: "开口约 0.22 秒即平滑掐断播报，外放依赖硬件回声消除"
+        case .headphonesOnly: "佩戴耳机自动插话打断；外放时点击屏幕即可打断"
+        case .pushToTalk: "嘈杂环境防误触，按住或点击按钮开始说话"
+        }
+    }
+}
+
+/// Speech recognition track during voice calls.
+enum IOSVoiceASRMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case onDevicePreferred = "on_device_preferred"
+    case cloudOpenAI = "cloud_openai"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .onDevicePreferred: "系统实时识别（端侧优先）"
+        case .cloudOpenAI: "云端高精度转写（Whisper）"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .onDevicePreferred: "零费用、零首字延迟，支持实时字幕与离线优先"
+        case .cloudOpenAI: "停顿切段后上传 /v1/audio/transcriptions，中英混读更准"
+        }
+    }
+}
+
+/// Versioned iOS voice & TTS preferences (contains zero plaintext secrets).
+struct IOSVoiceSettings: Codable, Equatable, Sendable {
+    var activeTtsProfileId: String = TtsEngineProfile.systemProfileId
+    var systemSpeechSpeed: Double = 1.0
+    var profiles: [TtsEngineProfile] = []
+    var callInterruptMode: IOSVoiceCallInterruptMode = .auto
+    var asrMode: IOSVoiceASRMode = .onDevicePreferred
+    var cloudAsrBaseUrl: String = ""
+    var cloudAsrModel: String = "whisper-1"
+    var cloudAsrLinkedProviderId: String? = nil
+    var cloudAsrApiKeyRef: String? = nil
+    var showLiveTranscriptInCall: Bool = true
+}
+
+struct IOSOpenAICompatibleProviderSummary: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let baseUrl: String
+    let hasApiKey: Bool
+}
+
+extension IOSSharedSettingsStore {
+    static let voiceSettingsDefaultsKey = "app.amber.ios.voiceSettings.v1"
+
+    var voiceSettings: IOSVoiceSettings {
+        get {
+            guard let data = defaults.data(forKey: Self.voiceSettingsDefaultsKey),
+                  let decoded = try? JSONDecoder().decode(IOSVoiceSettings.self, from: data) else {
+                return IOSVoiceSettings()
+            }
+            return decoded
+        }
+        set {
+            guard let data = try? JSONEncoder().encode(newValue) else { return }
+            defaults.set(data, forKey: Self.voiceSettingsDefaultsKey)
+            notifyVoiceSettingsChanged()
+        }
+    }
+
+    func activeTtsProfile() -> TtsEngineProfile {
+        let settings = voiceSettings
+        if settings.activeTtsProfileId != TtsEngineProfile.systemProfileId,
+           let matched = settings.profiles.first(where: { $0.id == settings.activeTtsProfileId }) {
+            return matched
+        }
+        return TtsEngineProfile.systemDefault(speed: settings.systemSpeechSpeed)
+    }
+
+    func selectActiveTtsProfile(id: String) {
+        var settings = voiceSettings
+        if id == TtsEngineProfile.systemProfileId || settings.profiles.contains(where: { $0.id == id }) {
+            settings.activeTtsProfileId = id
+            voiceSettings = settings
+        }
+    }
+
+    func setSystemSpeechSpeed(_ speed: Double) {
+        var settings = voiceSettings
+        settings.systemSpeechSpeed = min(max(speed, 0.5), 2.0)
+        voiceSettings = settings
+    }
+
+    /// Saves or updates a cloud TTS profile. Any non-empty `apiKey` is persisted solely
+    /// in the Keychain side-table (`IOSCredentialSideTable`), never in UserDefaults.
+    @discardableResult
+    func upsertTtsProfile(_ profile: TtsEngineProfile, apiKey: String?, activate: Bool = false) -> TtsEngineProfile {
+        var updated = profile
+        let keyRef = IOSCredentialSideTable.ttsApiKey(profileId: updated.id)
+        if let rawKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !rawKey.isEmpty {
+            if storeVoiceCredential(key: keyRef, value: rawKey) {
+                updated.apiKeyRef = keyRef
+            }
+        } else if updated.linkedChatProviderId != nil {
+            // Reusing a linked chat provider: clear any obsolete standalone TTS key if none was set.
+            if updated.apiKeyRef == nil {
+                _ = deleteVoiceCredential(key: keyRef)
+            }
+        } else if updated.apiKeyRef == nil, loadVoiceCredential(key: keyRef) != nil {
+            updated.apiKeyRef = keyRef
+        }
+
+        var settings = voiceSettings
+        if let idx = settings.profiles.firstIndex(where: { $0.id == updated.id }) {
+            settings.profiles[idx] = updated
+        } else {
+            settings.profiles.append(updated)
+        }
+        if activate {
+            settings.activeTtsProfileId = updated.id
+        }
+        voiceSettings = settings
+        return updated
+    }
+
+    func deleteTtsProfile(id: String) {
+        var settings = voiceSettings
+        guard let idx = settings.profiles.firstIndex(where: { $0.id == id }) else { return }
+        let removed = settings.profiles.remove(at: idx)
+        let keyRef = removed.apiKeyRef ?? IOSCredentialSideTable.ttsApiKey(profileId: removed.id)
+        _ = deleteVoiceCredential(key: keyRef)
+        if settings.activeTtsProfileId == id {
+            settings.activeTtsProfileId = TtsEngineProfile.systemProfileId
+        }
+        voiceSettings = settings
+    }
+
+    func hasStoredTtsApiKey(for profile: TtsEngineProfile) -> Bool {
+        guard let key = resolvedTtsApiKey(for: profile) else { return false }
+        return !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func resolvedTtsApiKey(for profile: TtsEngineProfile) -> String? {
+        if let linkedId = profile.linkedChatProviderId, !linkedId.isEmpty,
+           let openAI = openAICompatibleProvider(byId: linkedId) {
+            let trimmed = openAI.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed != IOSCredentialRedactor.mask {
+                return trimmed
+            }
+        }
+        let keyRef = profile.apiKeyRef ?? IOSCredentialSideTable.ttsApiKey(profileId: profile.id)
+        let loaded = loadVoiceCredential(key: keyRef)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let loaded, !loaded.isEmpty, loaded != IOSCredentialRedactor.mask {
+            return loaded
+        }
+        return nil
+    }
+
+    func resolvedTtsBaseUrl(for profile: TtsEngineProfile) -> String {
+        let explicit = profile.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty {
+            return explicit
+        }
+        if let linkedId = profile.linkedChatProviderId, !linkedId.isEmpty,
+           let openAI = openAICompatibleProvider(byId: linkedId) {
+            let linkedUrl = openAI.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !linkedUrl.isEmpty {
+                return linkedUrl
+            }
+        }
+        return profile.provider.defaultBaseUrl
+    }
+
+    func setCloudAsrApiKey(_ apiKey: String?) {
+        var settings = voiceSettings
+        let keyRef = IOSCredentialSideTable.voiceAsrApiKey()
+        if let trimmed = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            if storeVoiceCredential(key: keyRef, value: trimmed) {
+                settings.cloudAsrApiKeyRef = keyRef
+            }
+        } else {
+            _ = deleteVoiceCredential(key: keyRef)
+            settings.cloudAsrApiKeyRef = nil
+        }
+        voiceSettings = settings
+    }
+
+    func resolvedCloudAsrConfiguration() -> (baseUrl: String, apiKey: String?, model: String) {
+        let settings = voiceSettings
+        let model = settings.cloudAsrModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "whisper-1"
+            : settings.cloudAsrModel.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. Explicit linked chat provider
+        if let linkedId = settings.cloudAsrLinkedProviderId, !linkedId.isEmpty,
+           let openAI = openAICompatibleProvider(byId: linkedId) {
+            let url = settings.cloudAsrBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedUrl = url.isEmpty ? openAI.baseUrl : url
+            let key = openAI.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (resolvedUrl, key.isEmpty ? nil : key, model)
+        }
+
+        // 2. Standalone cloud ASR Keychain key
+        if let keyRef = settings.cloudAsrApiKeyRef,
+           let key = loadVoiceCredential(key: keyRef)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !key.isEmpty {
+            let url = settings.cloudAsrBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (url.isEmpty ? "https://api.openai.com/v1" : url, key, model)
+        }
+
+        // 3. Opportunistically reuse the first enabled OpenAI-compatible provider with a key
+        if let fallback = firstOpenAICompatibleProviderWithKey() {
+            let url = settings.cloudAsrBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (url.isEmpty ? fallback.baseUrl : url, fallback.apiKey, model)
+        }
+
+        let url = settings.cloudAsrBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (url.isEmpty ? "https://api.openai.com/v1" : url, nil, model)
+    }
+
+    func availableOpenAICompatibleChatProviders() -> [IOSOpenAICompatibleProviderSummary] {
+        snapshot.providers.compactMap { provider in
+            guard let openAI = provider as? ProviderSetting.OpenAI,
+                  openAI.authMode != .chatgptSiwc else { return nil }
+            let id = openAI.id.description()
+            let key = openAI.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            return IOSOpenAICompatibleProviderSummary(
+                id: id,
+                name: openAI.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "OpenAI" : openAI.name,
+                baseUrl: openAI.baseUrl,
+                hasApiKey: !key.isEmpty && key != IOSCredentialRedactor.mask
+            )
+        }
+    }
+
+    private func openAICompatibleProvider(byId id: String) -> ProviderSetting.OpenAI? {
+        snapshot.providers.compactMap { $0 as? ProviderSetting.OpenAI }.first {
+            $0.id.description().caseInsensitiveCompare(id) == .orderedSame
+        }
+    }
+
+    private func firstOpenAICompatibleProviderWithKey() -> ProviderSetting.OpenAI? {
+        snapshot.providers.compactMap { $0 as? ProviderSetting.OpenAI }.first {
+            $0.enabled && $0.authMode != .chatgptSiwc && !$0.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+}

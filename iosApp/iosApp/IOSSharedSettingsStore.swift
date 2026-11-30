@@ -1228,6 +1228,26 @@ final class IOSSharedSettingsStore {
         savedTtsEngines = engines
     }
 
+    // MARK: - Voice & TTS credential helpers
+
+    func loadVoiceCredential(key: String) -> String? {
+        loadCredential(key)
+    }
+
+    @discardableResult
+    func storeVoiceCredential(key: String, value: String) -> Bool {
+        storeCredential(key, value)
+    }
+
+    @discardableResult
+    func deleteVoiceCredential(key: String) -> Bool {
+        deleteCredential(key)
+    }
+
+    func notifyVoiceSettingsChanged() {
+        revision &+= 1
+    }
+
     // MARK: - SubAgent role overrides write-back
 
     let subAgentOverridesKey = "app.amber.ios.subAgentOverrides"

@@ -9,10 +9,21 @@ struct TTSSettingsView: View {
     @AppStorage(IOSAppLanguagePreference.defaultsKey)
     private var appLanguage = IOSAppLanguage.system.rawValue
 
-    @State private var systemSpeechRate: TTSSpeed = .normal
+    @State private var editingProfile: TtsEngineProfile?
+    @State private var isCreatingProfile = false
 
     private var selectedLanguage: IOSAppLanguage {
         IOSAppLanguage(storedValue: appLanguage)
+    }
+
+    private var voiceSettings: IOSVoiceSettings {
+        let _ = sharedSettings.revision
+        return sharedSettings.voiceSettings
+    }
+
+    private var activeProfile: TtsEngineProfile {
+        let _ = sharedSettings.revision
+        return sharedSettings.activeTtsProfile()
     }
 
     private var previewLanguage: String {
@@ -21,8 +32,8 @@ struct TTSSettingsView: View {
 
     private var previewSpeechText: String {
         IOSAppLocalization.string(
-            "你好，这是 AmberAgent 的语音试听。系统 TTS 可用。",
-            defaultValue: "你好，这是 AmberAgent 的语音试听。系统 TTS 可用。",
+            "你好，这是 Amber 的语音试听。现在聊天朗读和语音通话都会使用这套流式引擎。",
+            defaultValue: "你好，这是 Amber 的语音试听。现在聊天朗读和语音通话都会使用这套流式引擎。",
             language: selectedLanguage
         )
     }
@@ -37,9 +48,11 @@ struct TTSSettingsView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         intro
-                        currentEngineSection
+                        activeEngineSection
                         previewSection
-                        cloudSection
+                        cloudEnginesSection
+                        voiceCallPreferencesSection
+                        legacySavedSection
                     }
                     .padding(.bottom, 36)
                 }
@@ -48,8 +61,27 @@ struct TTSSettingsView: View {
         }
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
+        .onAppear {
+            IOSTTSPlayer.shared.attachSettingsStore(sharedSettings)
+        }
         .onDisappear {
             ttsPlayer.stop()
+        }
+        .sheet(isPresented: $isCreatingProfile) {
+            TTSEngineEditorSheet(
+                sharedSettings: sharedSettings,
+                initialProfile: nil
+            ) { saved, apiKey in
+                sharedSettings.upsertTtsProfile(saved, apiKey: apiKey, activate: true)
+            }
+        }
+        .sheet(item: $editingProfile) { profile in
+            TTSEngineEditorSheet(
+                sharedSettings: sharedSettings,
+                initialProfile: profile
+            ) { saved, apiKey in
+                sharedSettings.upsertTtsProfile(saved, apiKey: apiKey, activate: false)
+            }
         }
     }
 
@@ -66,14 +98,20 @@ struct TTSSettingsView: View {
 
             Spacer()
 
-            Text("语音合成")
+            Text("语音与朗读")
                 .font(.title2.weight(.bold))
                 .foregroundStyle(AmberTheme.foreground)
 
             Spacer()
 
-            Color.clear
-                .frame(width: 44, height: 44)
+            AmberGlassCircleButton(
+                systemImage: "plus",
+                accessibilityLabel: IOSAppLocalization.string("新增云端语音引擎", defaultValue: "新增云端语音引擎"),
+                size: 44,
+                symbolSize: 18
+            ) {
+                isCreatingProfile = true
+            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
@@ -81,7 +119,7 @@ struct TTSSettingsView: View {
     }
 
     private var intro: some View {
-        Text("iOS 当前使用系统语音合成。云端 TTS 配置会保留，但暂不参与试听或聊天朗读。")
+        Text("统一管理聊天朗读与「给 Agent 打电话」的语音引擎。云端 TTS 异常或离线时会自动无感降级到系统语音，API Key 仅保存在本机钥匙串。")
             .font(.footnote)
             .foregroundStyle(AmberTheme.muted)
             .lineSpacing(2)
@@ -91,96 +129,538 @@ struct TTSSettingsView: View {
             .padding(.top, 2)
     }
 
-    private var currentEngineSection: some View {
+    private var activeEngineSection: some View {
         VStack(spacing: 0) {
-            AmberSectionLabel(text: "当前引擎")
+            AmberSectionLabel(text: "当前激活引擎")
 
             AmberFormGroup {
-                TTSCurrentEngineRow(
-                    title: IOSAppLocalization.string("系统 TTS", defaultValue: "系统 TTS"),
-                    subtitle: IOSAppLocalization.string(
-                        "使用 iOS AVSpeechSynthesizer，本机可直接试听",
-                        defaultValue: "使用 iOS AVSpeechSynthesizer，本机可直接试听"
-                    ),
-                    status: IOSAppLocalization.string("可用", defaultValue: "可用")
-                )
+                TTSSelectableEngineRow(
+                    title: "系统语音（离线兜底）",
+                    subtitle: "iOS AVSpeechSynthesizer · 零延迟零费用",
+                    badge: activeProfile.provider == .system ? "使用中" : nil,
+                    isSelected: activeProfile.provider == .system
+                ) {
+                    sharedSettings.selectActiveTtsProfile(id: TtsEngineProfile.systemProfileId)
+                }
+
+                TTSSettingsDivider()
+
+                TTSMenuRow(
+                    title: "系统语速",
+                    value: TTSSpeed.nearest(to: voiceSettings.systemSpeechSpeed).title
+                ) {
+                    ForEach(TTSSpeed.allCases) { speed in
+                        Button(speed.title) {
+                            sharedSettings.setSystemSpeechSpeed(speed.multiplier)
+                        }
+                    }
+                }
             }
         }
     }
 
     private var previewSection: some View {
         VStack(spacing: 0) {
-            AmberSectionLabel(text: "试听")
+            AmberSectionLabel(text: "试听当前引擎")
+            AmberFormGroup {
+                Button {
+                    if ttsPlayer.isSpeaking {
+                        ttsPlayer.stop()
+                    } else {
+                        let profile = activeProfile
+                        let key = sharedSettings.resolvedTtsApiKey(for: profile)
+                        let baseUrl = sharedSettings.resolvedTtsBaseUrl(for: profile)
+                        ttsPlayer.speak(
+                            text: previewSpeechText,
+                            profile: profile,
+                            apiKey: key,
+                            baseUrl: baseUrl,
+                            language: previewLanguage,
+                            manageAudioKeepAlive: true
+                        )
+                    }
+                } label: {
+                    TTSPreviewRow(
+                        isSpeaking: ttsPlayer.isSpeaking,
+                        engineLabel: activeProfile.provider == .system
+                            ? "系统语音"
+                            : "\(activeProfile.name) · \(activeProfile.model)"
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(ttsPlayer.isSpeaking ? "停止试听" : "试听当前语音引擎")
+            }
+
+            if let notice = ttsPlayer.fallbackNotice ?? ttsPlayer.lastError, !notice.isEmpty {
+                TTSSettingsNote(notice, tint: AmberTheme.accentRed)
+            }
+        }
+    }
+
+    private var cloudEnginesSection: some View {
+        VStack(spacing: 0) {
+            AmberSectionLabel(text: "云端流式 TTS")
+
+            AmberFormGroup {
+                if voiceSettings.profiles.isEmpty {
+                    Button {
+                        isCreatingProfile = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            TTSIcon(systemName: "waveform.badge.plus", tint: AmberTheme.accent)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("添加云端语音引擎")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(AmberTheme.foreground)
+                                Text("支持 OpenAI 兼容（可一键复用聊天 Key）、MiniMax Speech 与 CosyVoice")
+                                    .font(.caption)
+                                    .foregroundStyle(AmberTheme.muted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(AmberTheme.muted2)
+                        }
+                        .frame(minHeight: 64)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    ForEach(Array(voiceSettings.profiles.enumerated()), id: \.element.id) { index, profile in
+                        let isSelected = voiceSettings.activeTtsProfileId == profile.id
+                        let hasKey = sharedSettings.hasStoredTtsApiKey(for: profile)
+                        HStack(spacing: 10) {
+                            Button {
+                                sharedSettings.selectActiveTtsProfile(id: profile.id)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    TTSIcon(
+                                        systemName: isSelected ? "checkmark.circle.fill" : "waveform",
+                                        tint: isSelected ? AmberTheme.accentGreen : AmberTheme.accent
+                                    )
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text(profile.name)
+                                                .font(.body.weight(.semibold))
+                                                .foregroundStyle(AmberTheme.foreground)
+                                                .lineLimit(1)
+                                            if !hasKey {
+                                                Text("缺少 Key")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(AmberTheme.accentRed)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(AmberTheme.accentRed.opacity(0.12), in: Capsule())
+                                            }
+                                        }
+                                        Text("\(profile.provider.displayName) · \(profile.model) · \(profile.voiceId)")
+                                            .font(.caption)
+                                            .foregroundStyle(AmberTheme.muted)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                editingProfile = profile
+                            } label: {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(AmberTheme.muted)
+                                    .frame(width: 36, height: 36)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("编辑 \(profile.name)")
+
+                            Button {
+                                sharedSettings.deleteTtsProfile(id: profile.id)
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .font(.system(size: 18))
+                                    .foregroundStyle(AmberTheme.accentRed)
+                                    .frame(width: 36, height: 36)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("删除 \(profile.name)")
+                        }
+                        .frame(minHeight: 60)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 4)
+
+                        if index < voiceSettings.profiles.count - 1 {
+                            TTSSettingsDivider()
+                        }
+                    }
+
+                    TTSSettingsDivider()
+
+                    Button {
+                        isCreatingProfile = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 17))
+                                .foregroundStyle(AmberTheme.accent)
+                            Text("新增云端语音引擎")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(AmberTheme.accent)
+                            Spacer()
+                        }
+                        .frame(minHeight: 46)
+                        .padding(.horizontal, 14)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var voiceCallPreferencesSection: some View {
+        VStack(spacing: 0) {
+            AmberSectionLabel(text: "语音通话设置")
+
             AmberFormGroup {
                 TTSMenuRow(
-                    title: IOSAppLocalization.string("语速", defaultValue: "语速"),
-                    value: systemSpeechRate.title
+                    title: "插话打断方式",
+                    value: voiceSettings.callInterruptMode.title
                 ) {
-                    ForEach(TTSSpeed.allCases) { speed in
-                        Button(speed.title) { systemSpeechRate = speed }
+                    ForEach(IOSVoiceCallInterruptMode.allCases) { mode in
+                        Button(mode.title) {
+                            var updated = voiceSettings
+                            updated.callInterruptMode = mode
+                            sharedSettings.voiceSettings = updated
+                        }
                     }
                 }
 
                 TTSSettingsDivider()
 
-                Button {
-                    if ttsPlayer.isSpeaking {
-                        ttsPlayer.stop()
-                    } else {
-                        ttsPlayer.speak(
-                            text: previewSpeechText,
-                            language: previewLanguage,
-                            rate: systemSpeechRate.avSpeechRate
-                        )
+                TTSMenuRow(
+                    title: "语音识别轨道",
+                    value: voiceSettings.asrMode.title
+                ) {
+                    ForEach(IOSVoiceASRMode.allCases) { mode in
+                        Button(mode.title) {
+                            var updated = voiceSettings
+                            updated.asrMode = mode
+                            sharedSettings.voiceSettings = updated
+                        }
                     }
-                } label: {
-                    TTSPreviewRow(isSpeaking: ttsPlayer.isSpeaking)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(IOSAppLocalization.string(
-                    ttsPlayer.isSpeaking ? "停止试听" : "系统 TTS 试听",
-                    defaultValue: ttsPlayer.isSpeaking ? "停止试听" : "系统 TTS 试听"
-                ))
+
+                TTSSettingsDivider()
+
+                Toggle(isOn: Binding(
+                    get: { voiceSettings.showLiveTranscriptInCall },
+                    set: { newValue in
+                        var updated = voiceSettings
+                        updated.showLiveTranscriptInCall = newValue
+                        sharedSettings.voiceSettings = updated
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("通话实时字幕")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(AmberTheme.foreground)
+                        Text("在声波球下方实时显示识别文字与当前播报句")
+                            .font(.caption)
+                            .foregroundStyle(AmberTheme.muted)
+                    }
+                }
+                .tint(AmberTheme.accent)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
+
+            TTSSettingsNote(voiceSettings.callInterruptMode.detail + "；" + voiceSettings.asrMode.detail + "。")
         }
     }
 
-    private var cloudSection: some View {
-        VStack(spacing: 0) {
-            AmberSectionLabel(text: "云端 TTS")
-            AmberFormGroup {
-                TTSUnavailableCloudRow()
-
-                let engines = sharedSettings.savedTtsEngines
-                if !engines.isEmpty {
-                    TTSSettingsDivider()
+    @ViewBuilder
+    private var legacySavedSection: some View {
+        let engines = sharedSettings.savedTtsEngines
+        if !engines.isEmpty {
+            VStack(spacing: 0) {
+                AmberSectionLabel(text: "历史兼容记录")
+                AmberFormGroup {
                     ForEach(Array(engines.enumerated()), id: \.offset) { index, engine in
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(engine["name"] ?? "?").font(.body.weight(.semibold))
                                 Text("\(engine["engineType"] ?? "?") · \(engine["model"] ?? "?")")
-                                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(AmberTheme.muted2)
-                            }.frame(maxWidth: .infinity, alignment: .leading)
-                            Button { sharedSettings.removeTtsEngine(at: index) } label: {
-                                Image(systemName: "minus.circle.fill").font(.system(size: 18)).foregroundStyle(AmberTheme.accentRed)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(AmberTheme.muted2)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            Button {
+                                sharedSettings.removeTtsEngine(at: index)
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .font(.system(size: 18))
+                                    .foregroundStyle(AmberTheme.accentRed)
                             }
                             .buttonStyle(.plain)
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
-                        }.frame(minHeight: 48).padding(.horizontal, 14).padding(.vertical, 4)
+                        }
+                        .frame(minHeight: 48)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 4)
                         if index < engines.count - 1 { TTSSettingsDivider() }
                     }
                 }
             }
+        }
+    }
+}
 
-            TTSSettingsNote(IOSAppLocalization.string(
-                "这里仅保留历史自定义记录；接入播放链路后再启用选择和试听。",
-                defaultValue: "这里仅保留历史自定义记录；接入播放链路后再启用选择和试听。"
-            ))
+// MARK: - Cloud TTS Profile Editor Sheet
+
+private struct TTSEngineEditorSheet: View {
+    let sharedSettings: IOSSharedSettingsStore
+    let initialProfile: TtsEngineProfile?
+    let onSave: (TtsEngineProfile, String?) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name: String
+    @State private var provider: TtsProviderKind
+    @State private var baseUrl: String
+    @State private var apiKeyInput: String = ""
+    @State private var linkedChatProviderId: String?
+    @State private var groupId: String
+    @State private var model: String
+    @State private var voiceId: String
+    @State private var speed: Double
+    @State private var instructions: String
+    @State private var validationMessage: String?
+
+    private let existingId: String
+    private let existingApiKeyRef: String?
+
+    init(
+        sharedSettings: IOSSharedSettingsStore,
+        initialProfile: TtsEngineProfile?,
+        onSave: @escaping (TtsEngineProfile, String?) -> Void
+    ) {
+        self.sharedSettings = sharedSettings
+        self.initialProfile = initialProfile
+        self.onSave = onSave
+        self.existingId = initialProfile?.id ?? UUID().uuidString
+        self.existingApiKeyRef = initialProfile?.apiKeyRef
+        let initialProvider = (initialProfile?.provider == .system ? .openaiCompatible : initialProfile?.provider) ?? .openaiCompatible
+        _name = State(initialValue: initialProfile?.name ?? initialProvider.displayName)
+        _provider = State(initialValue: initialProvider)
+        _baseUrl = State(initialValue: initialProfile?.baseUrl ?? initialProvider.defaultBaseUrl)
+        _linkedChatProviderId = State(initialValue: initialProfile?.linkedChatProviderId)
+        _groupId = State(initialValue: initialProfile?.groupId ?? "")
+        _model = State(initialValue: initialProfile?.model ?? initialProvider.defaultModel)
+        _voiceId = State(initialValue: initialProfile?.voiceId ?? initialProvider.defaultVoiceId)
+        _speed = State(initialValue: initialProfile?.clampedSpeed ?? 1.0)
+        _instructions = State(initialValue: initialProfile?.instructions ?? "")
+    }
+
+    private var openAIChatProviders: [IOSOpenAICompatibleProviderSummary] {
+        sharedSettings.availableOpenAICompatibleChatProviders()
+    }
+
+    private var hasExistingStoredKey: Bool {
+        if let existing = initialProfile {
+            return sharedSettings.hasStoredTtsApiKey(for: existing)
+        }
+        return false
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("引擎类型") {
+                    Picker("服务商", selection: $provider) {
+                        ForEach([TtsProviderKind.openaiCompatible, .minimax, .cosyvoice]) { kind in
+                            Text(kind.displayName).tag(kind)
+                        }
+                    }
+                    .onChange(of: provider) { _, newValue in
+                        if initialProfile == nil {
+                            name = newValue.displayName
+                            baseUrl = newValue.defaultBaseUrl
+                            model = newValue.defaultModel
+                            voiceId = newValue.defaultVoiceId
+                            if newValue != .openaiCompatible {
+                                linkedChatProviderId = nil
+                            }
+                        }
+                    }
+
+                    TextField("显示名称", text: $name)
+                        .autocorrectionDisabled()
+                }
+
+                if provider == .openaiCompatible && !openAIChatProviders.isEmpty {
+                    Section("一键复用现有聊天服务商") {
+                        Picker("复用配置", selection: Binding(
+                            get: { linkedChatProviderId ?? "" },
+                            set: { selected in
+                                if selected.isEmpty {
+                                    linkedChatProviderId = nil
+                                } else {
+                                    linkedChatProviderId = selected
+                                    if let match = openAIChatProviders.first(where: { $0.id == selected }) {
+                                        baseUrl = match.baseUrl
+                                        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name == TtsProviderKind.openaiCompatible.displayName {
+                                            name = "\(match.name) TTS"
+                                        }
+                                    }
+                                }
+                            }
+                        )) {
+                            Text("手动填写 Base URL 与 Key").tag("")
+                            ForEach(openAIChatProviders) { item in
+                                Text("\(item.name)\(item.hasApiKey ? "（已有 Key）" : "")").tag(item.id)
+                            }
+                        }
+                    }
+                }
+
+                Section("连接与凭据（Key 仅存入本机钥匙串）") {
+                    TextField("Base URL", text: $baseUrl)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    if linkedChatProviderId == nil {
+                        TextField(
+                            hasExistingStoredKey ? "已保存 Key（留空保持不变，可粘贴新 Key）" : "粘贴 API Key",
+                            text: $apiKeyInput
+                        )
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    } else {
+                        Text("将直接复用所选聊天服务商的钥匙串 API Key。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if provider == .minimax {
+                        TextField("GroupId（可选）", text: $groupId)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                }
+
+                Section("模型与音色") {
+                    Picker("预设模型", selection: $model) {
+                        ForEach(provider.modelPresets, id: \.self) { preset in
+                            Text(preset).tag(preset)
+                        }
+                        if !provider.modelPresets.contains(model) && !model.isEmpty {
+                            Text(model).tag(model)
+                        }
+                    }
+                    TextField("自定义模型 ID", text: $model)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Picker("预设音色", selection: $voiceId) {
+                        ForEach(provider.voicePresets, id: \.id) { preset in
+                            Text(preset.label).tag(preset.id)
+                        }
+                        if !provider.voicePresets.contains(where: { $0.id == voiceId }) && !voiceId.isEmpty {
+                            Text(voiceId).tag(voiceId)
+                        }
+                    }
+                    TextField("自定义 / 克隆音色 ID", text: $voiceId)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    HStack {
+                        Text("语速")
+                        Spacer()
+                        Text(String(format: "%.2f×", speed))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $speed, in: 0.5...2.0, step: 0.05)
+
+                    if provider == .openaiCompatible || provider == .minimax {
+                        TextField(
+                            provider == .minimax ? "情感标签（可选，如 happy / neutral）" : "语气指令（可选，如 温柔自然像朋友聊天）",
+                            text: $instructions
+                        )
+                    }
+                }
+
+                if let validationMessage {
+                    Section {
+                        Text(validationMessage)
+                            .font(.footnote)
+                            .foregroundStyle(AmberTheme.accentRed)
+                    }
+                }
+            }
+            .navigationTitle(initialProfile == nil ? "新增云端语音" : "编辑云端语音")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        saveProfile()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
         }
     }
 
+    private func saveProfile() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUrl = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKey = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedVoice = voiceId.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !trimmedName.isEmpty else {
+            validationMessage = "请先填写引擎名称。"
+            return
+        }
+        guard !trimmedUrl.isEmpty, URL(string: trimmedUrl) != nil else {
+            validationMessage = "请填写有效的 Base URL（例如 \(provider.defaultBaseUrl)）。"
+            return
+        }
+        if linkedChatProviderId == nil && trimmedKey.isEmpty && !hasExistingStoredKey {
+            validationMessage = "请粘贴 API Key，或选择复用现有 OpenAI 兼容聊天服务商。"
+            return
+        }
+
+        let profile = TtsEngineProfile(
+            id: existingId,
+            name: trimmedName,
+            provider: provider,
+            baseUrl: trimmedUrl,
+            apiKeyRef: existingApiKeyRef,
+            linkedChatProviderId: linkedChatProviderId,
+            groupId: groupId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : groupId.trimmingCharacters(in: .whitespacesAndNewlines),
+            model: trimmedModel.isEmpty ? provider.defaultModel : trimmedModel,
+            voiceId: trimmedVoice.isEmpty ? provider.defaultVoiceId : trimmedVoice,
+            speed: speed,
+            instructions: instructions.trimmingCharacters(in: .whitespacesAndNewlines),
+            streaming: true
+        )
+        onSave(profile, trimmedKey.isEmpty ? nil : trimmedKey)
+        dismiss()
+    }
 }
+
+// MARK: - Supporting Components
 
 private enum TTSSpeed: String, CaseIterable, Identifiable {
     case half
@@ -203,25 +683,64 @@ private enum TTSSpeed: String, CaseIterable, Identifiable {
         }
     }
 
-    var avSpeechRate: Float {
-        let defaultRate = AVSpeechUtteranceDefaultSpeechRate
-        let rate: Float
+    var multiplier: Double {
         switch self {
-        case .half:
-            rate = defaultRate * 0.5
-        case .slow:
-            rate = defaultRate * 0.75
-        case .normal:
-            rate = defaultRate
-        case .quick:
-            rate = defaultRate * 1.25
-        case .fast:
-            rate = defaultRate * 1.5
-        case .double:
-            rate = defaultRate * 2
+        case .half: 0.5
+        case .slow: 0.75
+        case .normal: 1.0
+        case .quick: 1.25
+        case .fast: 1.5
+        case .double: 2.0
         }
+    }
 
-        return min(max(rate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
+    static func nearest(to value: Double) -> TTSSpeed {
+        allCases.min { abs($0.multiplier - value) < abs($1.multiplier - value) } ?? .normal
+    }
+}
+
+private struct TTSSelectableEngineRow: View {
+    let title: String
+    let subtitle: String
+    let badge: String?
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                TTSIcon(
+                    systemName: isSelected ? "checkmark.circle.fill" : "speaker.wave.2.fill",
+                    tint: isSelected ? AmberTheme.accentGreen : AmberTheme.accent
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(AmberTheme.foreground)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(AmberTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let badge {
+                    Text(badge)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(AmberTheme.accentGreen)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(AmberTheme.accentGreen.opacity(0.10), in: Capsule())
+                }
+            }
+            .frame(minHeight: 64)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -264,43 +783,9 @@ private struct TTSSettingsDivider: View {
     }
 }
 
-private struct TTSCurrentEngineRow: View {
-    let title: String
-    let subtitle: String
-    let status: String
-
-    var body: some View {
-        HStack(spacing: 12) {
-            TTSIcon(systemName: "speaker.wave.2.fill", tint: AmberTheme.accent)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(AmberTheme.foreground)
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(AmberTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Text(status)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(AmberTheme.accentGreen)
-                .padding(.horizontal, 8)
-                .frame(height: 24)
-                .background(AmberTheme.accentGreen.opacity(0.10), in: Capsule())
-        }
-        .frame(minHeight: 64)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 5)
-        .accessibilityElement(children: .combine)
-    }
-}
-
 private struct TTSPreviewRow: View {
     let isSpeaking: Bool
+    let engineLabel: String
 
     var body: some View {
         HStack(spacing: 12) {
@@ -313,9 +798,10 @@ private struct TTSPreviewRow: View {
                 Text(isSpeaking ? "停止试听" : "播放试听")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(AmberTheme.foreground)
-                Text(isSpeaking ? "系统语音正在朗读测试文本" : "用当前语速朗读一段中文测试文本")
+                Text(isSpeaking ? "正在使用「\(engineLabel)」播放测试文本" : "使用当前引擎「\(engineLabel)」流式试听")
                     .font(.caption)
                     .foregroundStyle(AmberTheme.muted)
+                    .lineLimit(2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -327,36 +813,6 @@ private struct TTSPreviewRow: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 5)
         .contentShape(Rectangle())
-    }
-}
-
-private struct TTSUnavailableCloudRow: View {
-    var body: some View {
-        HStack(spacing: 12) {
-            TTSIcon(systemName: "cloud.slash.fill", tint: AmberTheme.muted2)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text("云端 TTS 暂未接入")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(AmberTheme.foreground)
-                Text("不会参与当前试听或聊天朗读；历史配置仅用于保留记录。")
-                    .font(.caption)
-                    .foregroundStyle(AmberTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Text("待接入")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(AmberTheme.muted)
-                .padding(.horizontal, 8)
-                .frame(height: 24)
-                .background(AmberTheme.surface2.opacity(0.85), in: Capsule())
-        }
-        .frame(minHeight: 64)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 5)
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -379,15 +835,17 @@ private struct TTSIcon: View {
 
 private struct TTSSettingsNote: View {
     let text: String
+    var tint: Color = AmberTheme.muted
 
-    init(_ text: String) {
+    init(_ text: String, tint: Color = AmberTheme.muted) {
         self.text = text
+        self.tint = tint
     }
 
     var body: some View {
         Text(text)
             .font(.footnote)
-            .foregroundStyle(AmberTheme.muted)
+            .foregroundStyle(tint)
             .lineSpacing(2)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)

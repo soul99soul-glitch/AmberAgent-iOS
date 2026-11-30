@@ -962,6 +962,21 @@ private struct MessageBubbleStatefulContent: View {
         } label: {
             Label("复制", systemImage: "doc.on.doc")
         }
+        if !(isGenerating && isLastMessage && !isUser) {
+            let currentMessageId = ChatMessageProjector.messageId(for: message)
+            let isSpeakingThis = IOSTTSPlayer.shared.isSpeaking && IOSTTSPlayer.shared.speakingMessageId == currentMessageId
+            Button {
+                IOSTTSPlayer.shared.toggleSpeakMessage(
+                    messageId: currentMessageId,
+                    text: MessageBubbleView.copyText(for: message)
+                )
+            } label: {
+                Label(
+                    isSpeakingThis ? "停止朗读" : "朗读",
+                    systemImage: isSpeakingThis ? "stop.circle" : "speaker.wave.2"
+                )
+            }
+        }
         // contextMenu 的内容在每次 body 求值时构建；文本只在点击时取，避免流式期间逐帧拼全文。
         // 正在流式生成的消息不提供分享：内容未完成，也避免每个 chunk 多构建菜单项。
         if !(isGenerating && isLastMessage && !isUser) {

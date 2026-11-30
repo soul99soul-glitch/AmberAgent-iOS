@@ -1,30 +1,109 @@
 import AVFoundation
 import Observation
 
-/// iOS system TTS player using AVSpeechSynthesizer.
+/// Unified iOS TTS player powering chat message read-aloud, settings previews,
+/// and low-latency streaming playback for full-duplex voice calls.
 ///
-/// HONESTY: only system TTS is supported (AVSpeechSynthesizer). Cloud TTS
-/// providers (MiniMax/Gemini/etc.) require network API calls — not implemented.
-/// The speak() method uses the iOS system voice to read text aloud, proving
-/// the TTS playback chain works on iOS.
+/// Supports:
+/// - System `AVSpeechSynthesizer` (offline, zero-cost fallback)
+/// - Cloud streaming TTS (`OpenAI compatible`, `MiniMax Speech`, `CosyVoice`)
+///   with `StreamingSentenceChunker` fast-start chunking and `prefetch = 2` ordered queueing.
 @MainActor
 @Observable
 final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
-    @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
+    static let shared = IOSTTSPlayer()
+
+    /// Separate observable meter for ~20Hz audio RMS so chat rows observing coarse
+    /// `isSpeaking` / `speakingMessageId` are never invalidated while playing.
+    @ObservationIgnored let levelMeter = VoiceAudioLevelMeter()
+
+    @ObservationIgnored private var _synthesizer: AVSpeechSynthesizer?
+    @ObservationIgnored private let cloudPlayer: StreamingAudioPlayer
     @ObservationIgnored private var currentUtterance: AVSpeechUtterance?
+    @ObservationIgnored private var pendingSystemUtterances: [(text: String, language: String, rate: Float, completion: (@MainActor () -> Void)?)] = []
+    @ObservationIgnored private var activeSystemUtteranceCompletion: (@MainActor () -> Void)?
     @ObservationIgnored private var currentAudioKeepAliveOwner: String?
+    @ObservationIgnored private var streamChunker = StreamingSentenceChunker()
+    @ObservationIgnored private var activeStreamingConfig: ActiveStreamingContext?
+    @ObservationIgnored private var onFinishedAllCallback: (@MainActor () -> Void)?
+    @ObservationIgnored private weak var attachedSettingsStore: IOSSharedSettingsStore?
+    @ObservationIgnored private var isSystemStreamFinished = true
+    @ObservationIgnored private var playbackSessionToken = 0
+
     var isSpeaking = false
+    var speakingMessageId: String?
     var lastError: String?
+    var fallbackNotice: String?
+
+    private struct ActiveStreamingContext {
+        let profile: TtsEngineProfile
+        let apiKey: String?
+        let baseUrl: String
+        let language: String
+        let usesCloud: Bool
+        let manageAudioKeepAlive: Bool
+    }
 
     override init() {
+        self.cloudPlayer = StreamingAudioPlayer()
         super.init()
-        synthesizer.delegate = self
+        configureDelegates()
+    }
+
+    init(
+        cloudSynthesizer: any CloudTTSSynthesizing,
+        playbackBackend: any StreamingAudioPlaybackBackend = AVAudioStreamingPlaybackBackend(),
+        maxPrefetch: Int = 2
+    ) {
+        self.cloudPlayer = StreamingAudioPlayer(
+            synthesizer: cloudSynthesizer,
+            backend: playbackBackend,
+            maxPrefetch: maxPrefetch
+        )
+        super.init()
+        configureDelegates()
+    }
+
+    func attachSettingsStore(_ store: IOSSharedSettingsStore) {
+        attachedSettingsStore = store
+    }
+
+    private func ensureSynthesizer() -> AVSpeechSynthesizer {
+        if let existing = _synthesizer {
+            return existing
+        }
+        let created = AVSpeechSynthesizer()
+        created.delegate = self
+        _synthesizer = created
+        return created
+    }
+
+    private func configureDelegates() {
+        cloudPlayer.onOutputLevelChanged = { [weak self] level in
+            self?.levelMeter.outputLevel = level
+        }
+        cloudPlayer.onFallbackToSystem = { [weak self] sentence, reason, completion in
+            guard let self else {
+                completion()
+                return
+            }
+            self.lastError = reason
+            self.fallbackNotice = "云端语音暂时不可用，已切换系统语音朗读（\(reason)）"
+            let lang = self.activeStreamingConfig?.language ?? Self.resolvedAppLanguageCode()
+            let speed = self.activeStreamingConfig?.profile.clampedSpeed ?? 1.0
+            self.enqueueSystemUtterance(
+                text: sentence,
+                language: lang,
+                rate: Self.avSpeechRate(forMultiplier: speed),
+                completion: completion
+            )
+        }
+        cloudPlayer.onDidFinishAll = { [weak self] in
+            self?.handlePlaybackSessionCompleted()
+        }
     }
 
     /// The BCP-47 voice language tag for the app's selected language.
-    ///
-    /// `IOSAppLanguage.system` is resolved against the preferred language list
-    /// before the tag is passed to AVFoundation.
     nonisolated static func resolvedAppLanguageCode(
         selectedLanguage: IOSAppLanguage = IOSAppLanguagePreference.selected(),
         preferredLanguages: [String] = Locale.preferredLanguages
@@ -48,42 +127,263 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    /// Speak text using the iOS system voice.
-    /// - Parameters:
-    ///   - text: The text to speak.
-    ///   - language: An explicit BCP-47 tag (e.g. "zh-CN"). Defaults to the
-    ///     app's selected and resolved language.
-    ///   - rate: Speed multiplier (0...1, where AVSpeechUtteranceDefaultSpeechRate ≈ 0.5).
+    nonisolated static func avSpeechRate(forMultiplier multiplier: Double) -> Float {
+        let clamped = min(max(multiplier, 0.5), 2.0)
+        let rate = AVSpeechUtteranceDefaultSpeechRate * Float(clamped)
+        return min(max(rate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
+    }
+
+    /// Legacy/direct system speech API (backwards compatible with existing callers and tests).
     func speak(
         text: String,
         language: String? = nil,
         rate: Float = AVSpeechUtteranceDefaultSpeechRate
     ) {
-        let cleaned = stripAssistantBubbleSplitMarkers(text: text)
+        let cleaned = SpeechTextNormalizer.normalizeForSpeech(text)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
         stop()
-        let utterance = AVSpeechUtterance(string: cleaned)
+        playbackSessionToken &+= 1
+        acquireAudioKeepAliveIfNeeded(manage: true)
+        isSpeaking = true
+        lastError = nil
+        fallbackNotice = nil
+        isSystemStreamFinished = true
         let speechLanguage = language ?? Self.resolvedAppLanguageCode()
-        if let voice = AVSpeechSynthesisVoice(language: speechLanguage) {
+        enqueueSystemUtterance(text: cleaned, language: speechLanguage, rate: rate, completion: nil)
+    }
+
+    /// Speaks a full text using the specified `TtsEngineProfile` (cloud streaming or system TTS),
+    /// stripping `<amber-split/>`, Markdown syntax, code blocks, and tables automatically.
+    func speak(
+        text: String,
+        profile: TtsEngineProfile,
+        apiKey: String?,
+        baseUrl: String,
+        language: String? = nil,
+        messageId: String? = nil,
+        manageAudioKeepAlive: Bool = true,
+        onFinishedAll: (@MainActor () -> Void)? = nil
+    ) {
+        let normalized = SpeechTextNormalizer.normalizeForSpeech(text)
+        guard !normalized.isEmpty else {
+            onFinishedAll?()
+            return
+        }
+        beginStreamingSession(
+            profile: profile,
+            apiKey: apiKey,
+            baseUrl: baseUrl,
+            language: language,
+            messageId: messageId,
+            manageAudioKeepAlive: manageAudioKeepAlive,
+            onFinishedAll: onFinishedAll
+        )
+        feedStreamingDelta(text)
+        finishStreamingSession()
+    }
+
+    /// Toggles read-aloud for a chat message using the active TTS profile in `IOSSharedSettingsStore`.
+    func toggleSpeakMessage(
+        messageId: String,
+        text: String,
+        sharedSettings: IOSSharedSettingsStore? = nil
+    ) {
+        if isSpeaking && speakingMessageId == messageId {
+            stop()
+            return
+        }
+        let store = sharedSettings ?? attachedSettingsStore ?? IOSSharedSettingsStore()
+        let profile = store.activeTtsProfile()
+        let apiKey = store.resolvedTtsApiKey(for: profile)
+        let baseUrl = store.resolvedTtsBaseUrl(for: profile)
+        speak(
+            text: text,
+            profile: profile,
+            apiKey: apiKey,
+            baseUrl: baseUrl,
+            messageId: messageId,
+            manageAudioKeepAlive: true
+        )
+    }
+
+    /// Starts an incremental streaming TTS session (used by both one-shot cloud read-aloud
+    /// and live full-duplex voice calls).
+    func beginStreamingSession(
+        profile: TtsEngineProfile,
+        apiKey: String?,
+        baseUrl: String,
+        language: String? = nil,
+        messageId: String? = nil,
+        manageAudioKeepAlive: Bool = true,
+        onFinishedAll: (@MainActor () -> Void)? = nil
+    ) {
+        stop()
+        playbackSessionToken &+= 1
+        streamChunker.reset()
+        onFinishedAllCallback = onFinishedAll
+        speakingMessageId = messageId
+        lastError = nil
+        fallbackNotice = nil
+
+        let resolvedLang = language ?? Self.resolvedAppLanguageCode()
+        let wantsCloud = profile.provider != .system
+        let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let canUseCloud = wantsCloud && !trimmedKey.isEmpty
+
+        if wantsCloud && !canUseCloud {
+            fallbackNotice = "\(profile.name) 尚未配置 API Key，已自动使用系统语音朗读"
+        }
+
+        activeStreamingConfig = ActiveStreamingContext(
+            profile: profile,
+            apiKey: canUseCloud ? trimmedKey : nil,
+            baseUrl: baseUrl,
+            language: resolvedLang,
+            usesCloud: canUseCloud,
+            manageAudioKeepAlive: manageAudioKeepAlive
+        )
+        isSystemStreamFinished = false
+
+        acquireAudioKeepAliveIfNeeded(manage: manageAudioKeepAlive)
+        if manageAudioKeepAlive {
+            preparePlaybackAudioSessionIfNeeded()
+        }
+
+        if canUseCloud {
+            cloudPlayer.startSession(
+                config: .init(profile: profile, apiKey: trimmedKey, baseUrl: baseUrl)
+            )
+        }
+    }
+
+    /// Feeds incremental text deltas from a streaming LLM response into `StreamingSentenceChunker`.
+    func feedStreamingDelta(_ delta: String) {
+        guard let ctx = activeStreamingConfig, !delta.isEmpty else { return }
+        let readySentences = streamChunker.append(delta)
+        for sentence in readySentences {
+            enqueueSentence(sentence, context: ctx)
+        }
+    }
+
+    /// Flushes any trailing buffered text and notifies `onFinishedAll` once playback drains.
+    func finishStreamingSession() {
+        guard let ctx = activeStreamingConfig else { return }
+        let remainder = streamChunker.finish()
+        for sentence in remainder {
+            enqueueSentence(sentence, context: ctx)
+        }
+        isSystemStreamFinished = true
+        if ctx.usesCloud {
+            cloudPlayer.markStreamFinished()
+        } else if currentUtterance == nil && pendingSystemUtterances.isEmpty {
+            handlePlaybackSessionCompleted()
+        }
+    }
+
+    /// Interrupts playback smoothly (50ms fade-out for cloud audio, immediate stop for system TTS).
+    func interrupt(fadeOutMs: Int = 50) {
+        playbackSessionToken &+= 1
+        activeStreamingConfig = nil
+        streamChunker.reset()
+        onFinishedAllCallback = nil
+        isSystemStreamFinished = true
+        pendingSystemUtterances.removeAll()
+        activeSystemUtteranceCompletion = nil
+        cloudPlayer.interrupt(fadeOutMs: fadeOutMs)
+        _synthesizer?.stopSpeaking(at: .immediate)
+        currentUtterance = nil
+        levelMeter.outputLevel = 0
+        releaseAudioKeepAlive()
+        isSpeaking = false
+        speakingMessageId = nil
+    }
+
+    /// Stop any current speech immediately.
+    func stop() {
+        interrupt(fadeOutMs: 0)
+    }
+
+    // MARK: - Private Playback Routing
+
+    private func enqueueSentence(_ sentence: String, context: ActiveStreamingContext) {
+        let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isSpeaking = true
+        if context.usesCloud {
+            cloudPlayer.enqueue(sentence: trimmed)
+        } else {
+            enqueueSystemUtterance(
+                text: trimmed,
+                language: context.language,
+                rate: Self.avSpeechRate(forMultiplier: context.profile.clampedSpeed),
+                completion: nil
+            )
+        }
+    }
+
+    private func enqueueSystemUtterance(
+        text: String,
+        language: String,
+        rate: Float,
+        completion: (@MainActor () -> Void)?
+    ) {
+        pendingSystemUtterances.append((text, language, rate, completion))
+        if currentUtterance == nil {
+            startNextSystemUtterance()
+        }
+    }
+
+    private func startNextSystemUtterance() {
+        guard currentUtterance == nil else { return }
+        guard !pendingSystemUtterances.isEmpty else {
+            if activeStreamingConfig?.usesCloud != true && isSystemStreamFinished {
+                handlePlaybackSessionCompleted()
+            }
+            return
+        }
+        let next = pendingSystemUtterances.removeFirst()
+        let utterance = AVSpeechUtterance(string: next.text)
+        if let voice = AVSpeechSynthesisVoice(language: next.language) {
             utterance.voice = voice
         }
-        utterance.rate = rate
+        utterance.rate = next.rate
         currentUtterance = utterance
+        activeSystemUtteranceCompletion = next.completion
+        isSpeaking = true
+        levelMeter.outputLevel = 0.42
+        ensureSynthesizer().speak(utterance)
+    }
+
+    private func handlePlaybackSessionCompleted() {
+        guard activeStreamingConfig?.usesCloud == false || !cloudPlayer.isPlayingOrPending else { return }
+        guard currentUtterance == nil && pendingSystemUtterances.isEmpty else { return }
+        let callback = onFinishedAllCallback
+        onFinishedAllCallback = nil
+        activeStreamingConfig = nil
+        levelMeter.outputLevel = 0
+        releaseAudioKeepAlive()
+        isSpeaking = false
+        speakingMessageId = nil
+        callback?()
+    }
+
+    private func preparePlaybackAudioSessionIfNeeded() {
+        // Off-main best-effort playback activation so chat read-aloud works even when silent switch is on.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let session = AVAudioSession.sharedInstance()
+            if session.category != .playAndRecord {
+                try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+                try? session.setActive(true)
+            }
+        }
+    }
+
+    private func acquireAudioKeepAliveIfNeeded(manage: Bool) {
+        guard manage, currentAudioKeepAliveOwner == nil else { return }
         let owner = "tts-\(UUID().uuidString)"
         currentAudioKeepAliveOwner = owner
         BackgroundAudioKeepAlive.shared.suspend(for: owner)
-        isSpeaking = true
-        lastError = nil
-        synthesizer.speak(utterance)
-    }
-
-    /// Stop any current speech.
-    func stop() {
-        synthesizer.stopSpeaking(at: .immediate)
-        currentUtterance = nil
-        releaseAudioKeepAlive()
-        isSpeaking = false
     }
 
     private func releaseAudioKeepAlive() {
@@ -107,8 +407,15 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
             guard let currentUtterance = self.currentUtterance,
                   ObjectIdentifier(currentUtterance) == utteranceID else { return }
             self.currentUtterance = nil
-            self.releaseAudioKeepAlive()
-            self.isSpeaking = false
+            self.levelMeter.outputLevel = 0
+            let completion = self.activeSystemUtteranceCompletion
+            self.activeSystemUtteranceCompletion = nil
+            completion?()
+            if !self.pendingSystemUtterances.isEmpty {
+                self.startNextSystemUtterance()
+            } else if self.activeStreamingConfig?.usesCloud != true && self.isSystemStreamFinished {
+                self.handlePlaybackSessionCompleted()
+            }
         }
     }
 
@@ -118,12 +425,15 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
             guard let currentUtterance = self.currentUtterance,
                   ObjectIdentifier(currentUtterance) == utteranceID else { return }
             self.currentUtterance = nil
+            self.levelMeter.outputLevel = 0
+            self.activeSystemUtteranceCompletion = nil
             self.releaseAudioKeepAlive()
             self.isSpeaking = false
+            self.speakingMessageId = nil
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
-        // isSpeaking already set in speak()
+        // isSpeaking already set when enqueued
     }
 }
