@@ -5,9 +5,23 @@ import SwiftUI
 final class DesktopRemoteImageCache {
     static let shared = DesktopRemoteImageCache()
     private var memoryCache: [String: NSImage] = [:]
+    // An inline image's original bytes are already in its message.
+    private let inlineImages: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.totalCostLimit = 16 * 1024 * 1024
+        cache.countLimit = 12
+        return cache
+    }()
     private var inFlight: [String: Task<NSImage?, Never>] = [:]
 
     func cachedImage(for raw: String) -> NSImage? {
+        if raw.drop(while: { $0.isWhitespace }).prefix(11).lowercased() == "data:image/" {
+            let key = raw as NSString
+            if let image = inlineImages.object(forKey: key) { return image }
+            guard let image = Self.decodeImmediateImage(from: raw) else { return nil }
+            inlineImages.setObject(image, forKey: key, cost: raw.utf8.count)
+            return image
+        }
         if let hit = memoryCache[raw] { return hit }
         if let decoded = Self.decodeImmediateImage(from: raw) {
             memoryCache[raw] = decoded
@@ -53,7 +67,7 @@ final class DesktopRemoteImageCache {
     static func decodeImmediateImage(from raw: String) -> NSImage? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if trimmed.lowercased().hasPrefix("data:image/"),
+        if trimmed.prefix(11).lowercased() == "data:image/",
            let comma = trimmed.firstIndex(of: ",") {
             let base64 = String(trimmed[trimmed.index(after: comma)...])
             if let data = Data(base64Encoded: base64, options: [.ignoreUnknownCharacters]),
