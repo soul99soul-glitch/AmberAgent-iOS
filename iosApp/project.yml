@@ -184,6 +184,8 @@ targets:
           fi
           source "$build_utils"
           install_python Python.xcframework AmberShellPythonApp
+          # The isolated interpreter uses optimization level zero. Keep sources and its default bytecode.
+          find "$CODESIGNING_FOLDER_PATH/python/lib" -type f -path '*/__pycache__/*.cpython-*.opt-[12].pyc' -delete
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.amber.ios
@@ -598,6 +600,8 @@ targets:
           fi
           source "$build_utils"
           install_python Python.xcframework AmberShellPythonApp
+          # The isolated interpreter uses optimization level zero. Keep sources and its default bytecode.
+          find "$CODESIGNING_FOLDER_PATH/python/lib" -type f -path '*/__pycache__/*.cpython-*.opt-[12].pyc' -delete
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "$(AMBER_EXPERIMENTAL_BUNDLE_IDENTIFIER)"
