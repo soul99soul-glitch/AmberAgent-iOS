@@ -1000,8 +1000,22 @@ struct ChatTaskCommentaryCoalescer {
     /// True only when `raw` consists exclusively of generic waiting/continuation boilerplate
     /// with zero task-specific nouns, numbers, findings, blockers, or questions.
     static func isZeroInformationWaitingText(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 48 else { return false }
+        guard let trimmed = shortWaitingCandidate(raw) else { return false }
+        return containsOnlyWaitingClauses(trimmed)
+    }
+
+    private static func shortWaitingCandidate(_ raw: String) -> String? {
+        let scalars = raw.unicodeScalars
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        guard let first = scalars.firstIndex(where: { !whitespace.contains($0) }),
+              let last = scalars.lastIndex(where: { !whitespace.contains($0) }) else { return nil }
+        let text = raw[first..<scalars.index(after: last)]
+        // The classifier accepts at most 48 characters. Avoid counting an entire long reply.
+        guard text.index(text.startIndex, offsetBy: 49, limitedBy: text.endIndex) == nil else { return nil }
+        return String(text)
+    }
+
+    private static func containsOnlyWaitingClauses(_ trimmed: String) -> Bool {
         if trimmed.unicodeScalars.contains(where: { CharacterSet.decimalDigits.contains($0) }) {
             return false
         }
@@ -1019,8 +1033,8 @@ struct ChatTaskCommentaryCoalescer {
     }
 
     static func isOrdinaryWaitingText(_ text: String) -> Bool {
-        text.trimmingCharacters(in: .whitespacesAndNewlines) == ChatAsyncTaskSlot.keepaliveDefaultText ||
-            isZeroInformationWaitingText(text)
+        guard let trimmed = shortWaitingCandidate(text) else { return false }
+        return trimmed == ChatAsyncTaskSlot.keepaliveDefaultText || containsOnlyWaitingClauses(trimmed)
     }
 
     func coalesce(messages: [UIMessage]) -> [UIMessage] {

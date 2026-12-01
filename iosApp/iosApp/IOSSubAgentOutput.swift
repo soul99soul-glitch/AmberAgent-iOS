@@ -227,6 +227,12 @@ enum IOSSubAgentOutputProjection {
     }
 
     static func isKnownSubAgentResultEnvelope(_ text: String) -> Bool {
+        // Every supported host marker, digest or JSON envelope contains "[" or "{".
+        if text.utf8.withContiguousStorageIfAvailable({ bytes in
+            guard let start = bytes.baseAddress else { return true }
+            return memchr(start, Int32(UInt8(ascii: "[")), bytes.count) == nil
+                && memchr(start, Int32(UInt8(ascii: "{")), bytes.count) == nil
+        }) == true { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         if trimmed.contains(childResultExcerptMarker)
