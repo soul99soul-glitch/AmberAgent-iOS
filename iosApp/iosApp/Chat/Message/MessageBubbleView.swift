@@ -84,6 +84,7 @@ private final class MessageBubbleActionBox {
     var onOpenMiniApp: (String) -> Void = { _ in }
     var onOpenMiniApps: () -> Void = {}
     var onOpenSubagentConversation: ((String) -> Void)? = nil
+    var onOpenVoiceCallTranscript: ((VoiceCallSummaryCardModel) -> Void)? = nil
     var onQuoteReply: ((MacGatewayCloudDialogueReplyTo) -> Void)? = nil
     var onToggleLocalReaction: ((String) -> Void)? = nil
     var artifactPinAction: ChatArtifactPinHandler? = nil
@@ -112,6 +113,7 @@ struct MessageBubbleView: View {
     var onOpenMiniApp: (String) -> Void = { _ in }
     var onOpenMiniApps: () -> Void = {}
     var onOpenSubagentConversation: ((String) -> Void)? = nil
+    var onOpenVoiceCallTranscript: ((VoiceCallSummaryCardModel) -> Void)? = nil
     var onQuoteReply: ((MacGatewayCloudDialogueReplyTo) -> Void)? = nil
     var onToggleLocalReaction: ((String) -> Void)? = nil
     var isGenerating: Bool = false
@@ -167,6 +169,7 @@ struct MessageBubbleView: View {
             actionBox.onOpenMiniApp = onOpenMiniApp
             actionBox.onOpenMiniApps = onOpenMiniApps
             actionBox.onOpenSubagentConversation = onOpenSubagentConversation
+            actionBox.onOpenVoiceCallTranscript = onOpenVoiceCallTranscript
             actionBox.onQuoteReply = onQuoteReply
             actionBox.onToggleLocalReaction = onToggleLocalReaction
             actionBox.artifactPinAction = artifactPinAction
@@ -554,6 +557,7 @@ private struct MessageBubbleStatefulContent: View {
     private var onOpenMiniApp: (String) -> Void { actions.onOpenMiniApp }
     private var onOpenMiniApps: () -> Void { actions.onOpenMiniApps }
     private var onOpenSubagentConversation: ((String) -> Void)? { actions.onOpenSubagentConversation }
+    private var onOpenVoiceCallTranscript: ((VoiceCallSummaryCardModel) -> Void)? { actions.onOpenVoiceCallTranscript }
     private var onQuoteReply: ((MacGatewayCloudDialogueReplyTo) -> Void)? { actions.onQuoteReply }
     private var onToggleLocalReaction: ((String) -> Void)? { actions.onToggleLocalReaction }
     private var artifactPinAction: ChatArtifactPinHandler? { actions.artifactPinAction }
@@ -699,6 +703,13 @@ private struct MessageBubbleStatefulContent: View {
                     displaySetting: displaySetting
                 )
                     .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let voiceCallCard = ChatVoiceCallMetadata.summaryCard(for: message) {
+                VoiceCallSummaryCardView(
+                    card: voiceCallCard,
+                    onTap: { onOpenVoiceCallTranscript?(voiceCallCard) }
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contextMenu { messageActions }
             } else if isUser {
                 let mailboxSender = IosMailboxMessageBridge.shared.sender(message: message)
                 ChatUserMessageRow {

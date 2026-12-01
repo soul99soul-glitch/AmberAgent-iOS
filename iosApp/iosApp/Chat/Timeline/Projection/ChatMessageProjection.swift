@@ -205,6 +205,187 @@ enum ChatVoiceDelegationMetadata {
     }
 }
 
+struct VoiceCallSummaryPreviewLine: Codable, Equatable, Sendable {
+    enum Speaker: String, Codable, Equatable, Sendable {
+        case user
+        case assistant
+    }
+
+    let speaker: Speaker
+    let text: String
+}
+
+struct VoiceCallSummaryCardModel: Equatable, Identifiable, Sendable {
+    let callId: String
+    let durationSeconds: Int
+    let turnCount: Int
+    let previewLines: [VoiceCallSummaryPreviewLine]
+
+    var id: String { callId }
+
+    var formattedDuration: String {
+        VoiceCallSummaryFormatter.formatDuration(seconds: durationSeconds)
+    }
+}
+
+struct VoiceCallTranscriptEntry: Equatable, Identifiable, Sendable {
+    let id: String
+    let isUser: Bool
+    let text: String
+    let timestampLabel: String?
+}
+
+enum ChatVoiceCallMetadata {
+    static let callIdKey = "amber.voice_call_id"
+    static let kindKey = "amber.voice_call_kind"
+    static let durationSecondsKey = "amber.voice_call_duration_seconds"
+    static let turnCountKey = "amber.voice_call_turn_count"
+    static let previewLinesKey = "amber.voice_call_preview_lines"
+
+    static let transcriptKind = "transcript"
+    static let summaryCardKind = "summary_card"
+
+    private static func jsonStringElement(_ value: String) -> Kotlinx_serialization_jsonJsonElement {
+        let encoded = String(decoding: (try? JSONEncoder().encode(value)) ?? Data("\"\(value)\"".utf8), as: UTF8.self)
+        return Kotlinx_serialization_jsonJson.companion.parseToJsonElement(string: encoded)
+    }
+
+    static func makeTranscriptMetadata(callId: String) -> [String: Kotlinx_serialization_jsonJsonElement] {
+        let normalized = callId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [
+            callIdKey: jsonStringElement(normalized),
+            kindKey: jsonStringElement(transcriptKind)
+        ]
+    }
+
+    static func makeSummaryCardMetadata(
+        callId: String,
+        durationSeconds: Int,
+        turnCount: Int,
+        previewLines: [VoiceCallSummaryPreviewLine]
+    ) -> [String: Kotlinx_serialization_jsonJsonElement] {
+        let normalized = callId.trimmingCharacters(in: .whitespacesAndNewlines)
+        var result: [String: Kotlinx_serialization_jsonJsonElement] = [
+            callIdKey: jsonStringElement(normalized),
+            kindKey: jsonStringElement(summaryCardKind),
+            durationSecondsKey: jsonStringElement(String(max(0, durationSeconds))),
+            turnCountKey: jsonStringElement(String(max(0, turnCount)))
+        ]
+        if let encodedPreview = try? JSONEncoder().encode(previewLines),
+           let previewJSON = String(data: encodedPreview, encoding: .utf8) {
+            result[previewLinesKey] = jsonStringElement(previewJSON)
+        }
+        return result
+    }
+
+    static func transcriptCallId(for message: UIMessage) -> String? {
+        for part in message.parts {
+            guard let textPart = part as? UIMessagePart.Text,
+                  IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: kindKey) == transcriptKind,
+                  let callId = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: callIdKey)?
+                      .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !callId.isEmpty else {
+                continue
+            }
+            return callId
+        }
+        return nil
+    }
+
+    static func isTranscript(_ message: UIMessage) -> Bool {
+        transcriptCallId(for: message) != nil
+    }
+
+    static func isSummaryCard(_ message: UIMessage) -> Bool {
+        guard message.role == MessageRole.assistant else { return false }
+        return message.parts.contains { part in
+            guard let textPart = part as? UIMessagePart.Text else { return false }
+            return IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: kindKey) == summaryCardKind
+        }
+    }
+
+    static func summaryCard(for message: UIMessage) -> VoiceCallSummaryCardModel? {
+        guard message.role == MessageRole.assistant else { return nil }
+        for part in message.parts {
+            guard let textPart = part as? UIMessagePart.Text,
+                  IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: kindKey) == summaryCardKind,
+                  let callId = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: callIdKey)?
+                      .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !callId.isEmpty else {
+                continue
+            }
+            let duration = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: durationSecondsKey)
+                .flatMap(Int.init) ?? 0
+            let turns = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: turnCountKey)
+                .flatMap(Int.init) ?? 0
+            let previewLines: [VoiceCallSummaryPreviewLine]
+            if let rawPreview = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: previewLinesKey),
+               let data = rawPreview.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode([VoiceCallSummaryPreviewLine].self, from: data) {
+                previewLines = decoded
+            } else {
+                previewLines = []
+            }
+            return VoiceCallSummaryCardModel(
+                callId: callId,
+                durationSeconds: max(0, duration),
+                turnCount: max(0, turns),
+                previewLines: previewLines
+            )
+        }
+        return nil
+    }
+
+    static func transcriptEntries(forCallId callId: String, in messages: [UIMessage]) -> [VoiceCallTranscriptEntry] {
+        let targetId = callId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetId.isEmpty else { return [] }
+        return messages.compactMap { message in
+            guard transcriptCallId(for: message) == targetId else { return nil }
+            let rawText = message.parts
+                .compactMap { ($0 as? UIMessagePart.Text)?.text }
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawText.isEmpty else { return nil }
+            let created = message.createdAt
+            let timestamp = String(format: "%02d:%02d", created.hour, created.minute)
+            return VoiceCallTranscriptEntry(
+                id: ChatMessageProjector.messageId(for: message),
+                isUser: message.role == MessageRole.user,
+                text: rawText,
+                timestampLabel: timestamp
+            )
+        }
+    }
+
+    static func buildPreviewLines(
+        from entries: [VoiceCallTranscriptEntry],
+        maxLines: Int = 2,
+        maxCharsPerLine: Int = 48
+    ) -> [VoiceCallSummaryPreviewLine] {
+        guard maxLines > 0, maxCharsPerLine > 1 else { return [] }
+        var lines: [VoiceCallSummaryPreviewLine] = []
+        lines.reserveCapacity(min(maxLines, entries.count))
+        for entry in entries {
+            guard lines.count < maxLines else { break }
+            let collapsed = entry.text
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !collapsed.isEmpty else { continue }
+            let truncated: String
+            if collapsed.count > maxCharsPerLine {
+                truncated = String(collapsed.prefix(maxCharsPerLine - 1)) + "…"
+            } else {
+                truncated = collapsed
+            }
+            lines.append(VoiceCallSummaryPreviewLine(
+                speaker: entry.isUser ? .user : .assistant,
+                text: truncated
+            ))
+        }
+        return lines
+    }
+}
+
 enum ChatMessageProjector {
     static func isVoiceDelegationTrigger(_ message: UIMessage) -> Bool {
         guard message.role == MessageRole.user else { return false }
@@ -220,9 +401,20 @@ enum ChatMessageProjector {
         }
     }
 
+    static func isVoiceCallTranscript(_ message: UIMessage) -> Bool {
+        ChatVoiceCallMetadata.isTranscript(message)
+    }
+
+    static func isVoiceCallSummaryCard(_ message: UIMessage) -> Bool {
+        ChatVoiceCallMetadata.isSummaryCard(message)
+    }
+
     /// Internal progress stays in context; completed results have a dedicated
     /// agent-side card while retaining their provider transport role.
     static func isVisibleInTimeline(_ message: UIMessage) -> Bool {
+        if isVoiceCallTranscript(message) {
+            return false
+        }
         guard message.role == MessageRole.user else { return true }
         if isVoiceDelegationTrigger(message) {
             return false
@@ -250,9 +442,11 @@ enum ChatMessageProjector {
     }
 
     static func isAssistantContinuation(at index: Int, in messages: [UIMessage]) -> Bool {
-        guard index > 0, messages[index].role == MessageRole.assistant else { return false }
+        guard index > 0,
+              messages[index].role == MessageRole.assistant,
+              !isVoiceCallSummaryCard(messages[index]) else { return false }
         for previous in messages[..<index].reversed() where isVisibleInTimeline(previous) {
-            return previous.role == MessageRole.assistant
+            return previous.role == MessageRole.assistant && !isVoiceCallSummaryCard(previous)
         }
         return false
     }

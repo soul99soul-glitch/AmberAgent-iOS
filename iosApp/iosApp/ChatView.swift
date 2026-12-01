@@ -57,6 +57,7 @@ struct ChatView: View {
     @State var isPresentingCreateSpecialistBot = false
     @State var multiDeviceSettingsInitialTab: AmberMultiDeviceTab? = nil
     @State var duetSelectedToolTarget: ToolDetailTarget?
+    @State var selectedVoiceCallSheet: VoiceCallTranscriptSheetTarget?
     @State var activeMacApprovalCard: MacGatewayApprovalCardItem?
     @State var voiceCallSession = VoiceCallSession.appSession
     @Environment(IOSConversationStore.self)  var conversationStore
@@ -565,6 +566,10 @@ struct ChatView: View {
             )
             .amberFloatingSheet(detents: [.medium, .large])
         }
+        .sheet(item: $selectedVoiceCallSheet) { target in
+            VoiceCallTranscriptSheetView(target: target)
+                .amberFloatingSheet(detents: [.medium, .large])
+        }
         .overlay {
             if voiceCallSession.isActive && voiceCallSession.presentationMode == .immersiveOrb {
                 VoiceCallImmersiveOverlayView(
@@ -609,6 +614,7 @@ struct ChatView: View {
             || isPresentingPersonaStudio
             || isPresentingCloudGatewaySettings
             || duetSelectedToolTarget != nil
+            || selectedVoiceCallSheet != nil
             || activeMacApprovalCard != nil
     }
 

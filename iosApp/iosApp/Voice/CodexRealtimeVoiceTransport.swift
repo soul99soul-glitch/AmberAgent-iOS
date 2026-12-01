@@ -953,8 +953,21 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
             case .user:
                 callbacks?.onUserTurnCompleted?(id, trimmed)
             case .assistant:
-                let buffered = assistantTranscripts.removeValue(forKey: id ?? "") ?? ""
-                let wasAcknowledgement = acknowledgementIDs.remove(id ?? "") != nil
+                let key = id ?? ""
+                let matchedBuffered = assistantTranscripts.removeValue(forKey: key)
+                let buffered: String
+                let wasAcknowledgement: Bool
+                if let matchedBuffered {
+                    buffered = matchedBuffered
+                    wasAcknowledgement = acknowledgementIDs.remove(key) != nil
+                } else {
+                    buffered = assistantTranscripts.values.joined()
+                    wasAcknowledgement = !acknowledgementIDs.isEmpty
+                        && !assistantTranscripts.isEmpty
+                        && assistantTranscripts.keys.allSatisfy { acknowledgementIDs.contains($0) }
+                    assistantTranscripts.removeAll()
+                    acknowledgementIDs.removeAll()
+                }
                 if let completed = callbacks?.onAssistantTranscriptCompleted {
                     completed(trimmed.isEmpty ? buffered : trimmed, wasAcknowledgement)
                 } else {

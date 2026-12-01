@@ -27,6 +27,7 @@ struct NativeTimelineMessageFacts {
     let rawRole: MessageRole
     let isVisibleInTimeline: Bool
     let isSubAgentResult: Bool
+    let isVoiceCallSummaryCard: Bool
     let effectiveRole: MessageRole
     let isGlobalStatusOnly: Bool
     let contentObservesGenerationState: Bool
@@ -58,15 +59,19 @@ struct NativeTimelineMessageFacts {
         let mailboxKind: String? = rawRole == MessageRole.user
             ? IosMailboxMessageBridge.shared.kind(message: message)
             : nil
+        let isVoiceCallTranscript = ChatMessageProjector.isVoiceCallTranscript(message)
+        let isVoiceCallSummaryCard = ChatMessageProjector.isVoiceCallSummaryCard(message)
         let isVoiceDelegationTrigger = rawRole == MessageRole.user
             && ChatMessageProjector.isVoiceDelegationTrigger(message)
-        let visible = rawRole != MessageRole.user || (mailboxKind != "MESSAGE" && !isVoiceDelegationTrigger)
+        let visible = !isVoiceCallTranscript
+            && (rawRole != MessageRole.user || (mailboxKind != "MESSAGE" && !isVoiceDelegationTrigger))
         let subAgentResult = rawRole == MessageRole.user && mailboxKind == "FINAL_ANSWER"
         let effectiveRole = subAgentResult ? MessageRole.assistant : rawRole
         let annotationsEmpty = message.annotations.isEmpty
 
         self.isVisibleInTimeline = visible
         self.isSubAgentResult = subAgentResult
+        self.isVoiceCallSummaryCard = isVoiceCallSummaryCard
         self.effectiveRole = effectiveRole
 
         var observesGen = false
@@ -467,8 +472,8 @@ enum NativeTimelineProjector {
             )
             previousVisibleWasRawAssistant = messageFacts.rawRole == MessageRole.assistant
 
-            // The child card owns its heading; the next main reply starts a new heading too.
-            if messageFacts.isSubAgentResult {
+            // The child card / voice call card owns its heading; the next main reply starts a new heading too.
+            if messageFacts.isSubAgentResult || messageFacts.isVoiceCallSummaryCard {
                 chatEntry.isAssistantContinuation = false
                 hasVisibleAssistantInTurn = false
             } else if chatEntry.role == MessageRole.assistant {
@@ -1222,13 +1227,13 @@ enum NativeTimelineProjector {
             for prevIndex in (0 ..< index).reversed() {
                 let prev = factsAt(prevIndex)
                 guard prev.isVisibleInTimeline else { continue }
-                guard prev.rawRole == MessageRole.assistant else { return false }
+                guard prev.rawRole == MessageRole.assistant, !prev.isVoiceCallSummaryCard else { return false }
                 if !prev.isGlobalStatusOnly { return true }
             }
             return false
         }
         for previous in messages[..<index].reversed() where ChatMessageProjector.isVisibleInTimeline(previous) {
-            guard previous.role == MessageRole.assistant else { return false }
+            guard previous.role == MessageRole.assistant, !ChatMessageProjector.isVoiceCallSummaryCard(previous) else { return false }
             if !isGlobalStatusOnly(previous) { return true }
         }
         return false

@@ -545,6 +545,20 @@ extension ChatView {
             router.navigate(to: .subAgentConversation(id: id))
         case let .openToolDetail(tool):
             duetSelectedToolTarget = ToolDetailTarget(tool: tool)
+        case let .openVoiceCallTranscript(summary):
+            let entries = ChatVoiceCallMetadata.transcriptEntries(
+                forCallId: summary.callId,
+                in: viewModel.messages
+            )
+            let resolvedAgentName = activeSpecialistBot?.name
+                ?? AgentSoulStore.shared.displayName
+            selectedVoiceCallSheet = VoiceCallTranscriptSheetTarget(
+                summary: summary,
+                entries: entries,
+                agentDisplayName: resolvedAgentName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? AgentSoulStore.defaultDisplayName
+                    : resolvedAgentName
+            )
         case let .openLocalQuote(conversationID, messageID):
             guard conversationID == currentConversationIdString else { return }
             requestedMessageAnchor = ChatMessageAnchor(conversationID: conversationID, messageID: messageID, requestToken: UUID())

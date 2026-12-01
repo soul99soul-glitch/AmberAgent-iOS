@@ -886,10 +886,11 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertFalse(vm.messages.contains { $0.role == .assistant && $0.toText().contains("马上查一下") })
 
-        // Final user transcript updates the flushed bubble in-place (no duplicate user bubble)
+        // Final user transcript updates the flushed transcript in-place (no duplicate user message, stays folded out of timeline)
         fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"u1","role":"user","transcript":"帮我查今天的日程"}}"#)
         try await waitUntil { vm.messages.contains { $0.toText() == "帮我查今天的日程" } }
-        XCTAssertEqual(vm.messages.filter { $0.role == .user && ChatMessageProjector.isVisibleInTimeline($0) }.count, 1)
+        XCTAssertEqual(vm.messages.filter { $0.role == .user && ChatMessageProjector.isVoiceCallTranscript($0) }.count, 1)
+        XCTAssertEqual(vm.messages.filter { $0.role == .user && ChatMessageProjector.isVisibleInTimeline($0) }.count, 0)
 
         // Codex speaks concise summary -> NOT duplicated onto timeline because main brain already replied
         fakeSocket.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"sum1","text":"你下午三点有个评审会。"}}"#)
@@ -1397,6 +1398,202 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         XCTAssertEqual(exhaustSession.presentationMode, .inlineTalkBar)
         XCTAssertTrue(exhaustSession.errorMessage?.contains("仍无法连接网络") == true)
         XCTAssertFalse(VoiceCallRuntimeRegistry.shared.isActive(forConversationId: vm.currentConversationId?.toHexDashString()))
+    }
+
+    // MARK: - Task 1: Single User Message Per Speaking Turn Across Distinct Chunk IDs & Mismatched turn.done ID
+
+    func testRealtimeUserTranscriptDeltasWithDistinctChunkIdsAndTurnDonePersistSingleUserMessage() async throws {
+        let sharedSettings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+
+        let creds = CodexRealtimeCredentials(accessToken: "tok", accountId: "acct", providerId: "codex-1")
+        let answerSDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+        let okResponse = HTTPURLResponse(
+            url: CodexRealtimeWireProtocol.makeCreateCallURL(),
+            statusCode: 201,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Location": "https://chatgpt.com/backend-api/codex/realtime/calls/rtc_frag_01"]
+        )!
+        let fakeSocket = FakeWebSocketConnection()
+        let signalingClient = CodexRealtimeSignalingClient(
+            credentialProvider: StubCredentialProvider(result: .success(creds)),
+            httpTransport: StubHTTPTransport(responses: [(Data(answerSDP.utf8), okResponse)]),
+            webSocketConnector: ScriptedWebSocketConnector(outcomes: [.success(fakeSocket)])
+        )
+        let transport = CodexRealtimeVoiceTransport(
+            signalingClient: signalingClient,
+            peerEngine: StubRealtimePeerEngine(failFirstDirectFalse: false),
+            delegationExecutor: StubDelegationExecutor(resultText: ""),
+            voice: .cove,
+            instructions: "test"
+        )
+        let session = VoiceCallSession(
+            permissionChecker: StubRealtimePermissionChecker(granted: true),
+            audioPipeline: UnusedAudioPipelineSpy(),
+            ttsPlayer: IOSTTSPlayer(),
+            transportFactory: { transport }
+        )
+
+        await session.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        XCTAssertEqual(session.phase, .listening)
+
+        // Turn 1: per-character input_transcript.added chunks with distinct item IDs + turn.done with different turn ID.
+        fakeSocket.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"c1","text":"我"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"c2","text":"到"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"c3","text":"家"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"c4","text":"了"}}"#)
+        try await waitUntil { session.liveUserTranscript == "我到家了" }
+
+        fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"turn_1","role":"user","transcript":"我到家了"}}"#)
+        try await waitUntil { session.turnCount == 1 }
+
+        // Turn 2: distinct chunk IDs + turn.done with mismatched turn ID and empty transcript (must join buffered chunks).
+        fakeSocket.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"c5","text":"进"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"c6","text":"屋"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"c7","text":"了"}}"#)
+        try await waitUntil { session.liveUserTranscript == "进屋了" }
+
+        fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"turn_2","role":"user","transcript":""}}"#)
+        try await waitUntil { session.turnCount == 2 }
+
+        session.elapsedSeconds = 15
+        session.endCall()
+
+        let userTexts = vm.messages.filter { $0.role == .user }.map { $0.toText() }
+        XCTAssertEqual(userTexts, ["我到家了", "进屋了"])
+    }
+
+    // MARK: - Task 2: Voice Call Summary Card, Timeline Folding, Reconnect Continuity, Context & Persistence
+
+    func testVoiceCallFoldsSpokenTurnsIntoSingleSummaryCardKeepsDelegationReplyVisibleAndPreservesModelContext() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("VoiceCardTest-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        let sharedSettings = makeIsolatedSettingsStore()
+        var voicePrefs = sharedSettings.voiceSettings
+        voicePrefs.callEngineMode = .codexRealtime
+        sharedSettings.voiceSettings = voicePrefs
+
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+        vm.conversationStore = store
+        vm.reloadFromStore()
+
+        // Existing legacy bubble prior to the call must remain visible and untouched.
+        vm.appendRealtimeVoiceTranscriptMessage(role: .user, text: "旧气泡保持原样")
+
+        var transports: [ScriptedRealtimeSessionTransport] = []
+        let session = VoiceCallSession(
+            permissionChecker: StubRealtimePermissionChecker(granted: true),
+            audioPipeline: UnusedAudioPipelineSpy(),
+            cuePlayer: RecordingVoiceCuePlayer(),
+            ttsPlayer: IOSTTSPlayer(),
+            realtimeTransportFactory: { _ in
+                let t = ScriptedRealtimeSessionTransport(startError: nil)
+                transports.append(t)
+                return t
+            },
+            allowsGlobalMemoryProvider: { _ in false },
+            reconnectBackoffSeconds: [0.01, 0.01]
+        )
+
+        await session.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        XCTAssertEqual(session.phase, .listening)
+        let firstTransport = try XCTUnwrap(transports.first)
+
+        // Turn 1: user speaks in per-character chunks with distinct IDs + assistant speaks long reply (> 48 chars to verify preview truncation).
+        let longReply = "辛苦啦，我已经把你今晚要看的全部资料、待办清单以及明天上午产品评审的会议提醒都仔细整理好了，你可以先喝口水休息一下再慢慢看。"
+        firstTransport.callbacks?.onUserTranscriptDelta?("c1", "我")
+        firstTransport.callbacks?.onUserTranscriptDelta?("c2", "到")
+        firstTransport.callbacks?.onUserTranscriptDelta?("c3", "家")
+        firstTransport.callbacks?.onUserTranscriptDelta?("c4", "了")
+        XCTAssertEqual(session.liveUserTranscript, "我到家了")
+        firstTransport.callbacks?.onUserTurnCompleted?("turn_1", "我到家了")
+        firstTransport.callbacks?.onAssistantTranscriptDelta?(longReply, false)
+        firstTransport.callbacks?.onAssistantTranscriptCompleted?(longReply, false)
+
+        // Turn 2: user triggers main-brain delegation -> formal reply bubble stays visible in main timeline.
+        firstTransport.callbacks?.onUserTranscriptDelta?("c5", "帮我查明天北京天气")
+        firstTransport.callbacks?.onDelegationStarted?("del_1")
+        vm.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: "【天气】明天北京晴，12°C–22°C。")
+        firstTransport.callbacks?.onDelegationFinished?("del_1", true)
+        firstTransport.callbacks?.onUserTurnCompleted?("turn_2", "帮我查明天北京天气")
+        // Concise spoken summary after delegation is suppressed from duplicating.
+        firstTransport.callbacks?.onAssistantTranscriptDelta?("明天北京晴天。", false)
+        firstTransport.callbacks?.onAssistantTranscriptCompleted?("明天北京晴天。", false)
+
+        // Mid-call recoverable disconnect + auto-reconnect must keep the same call ID and single card.
+        firstTransport.callbacks?.onUnexpectedDisconnect?("网络闪断", true)
+        try await waitUntil(timeoutSeconds: 3.0) {
+            session.phase == .listening && transports.count == 2
+        }
+
+        // Turn 3 (after reconnect): another spoken exchange.
+        let secondTransport = try XCTUnwrap(transports.last)
+        secondTransport.callbacks?.onUserTranscriptDelta?("c6", "进")
+        secondTransport.callbacks?.onUserTranscriptDelta?("c7", "屋")
+        secondTransport.callbacks?.onUserTranscriptDelta?("c8", "了")
+        secondTransport.callbacks?.onUserTurnCompleted?("turn_3", "")
+        secondTransport.callbacks?.onAssistantTranscriptDelta?("好的，早点休息。", false)
+        secondTransport.callbacks?.onAssistantTranscriptCompleted?("好的，早点休息。", false)
+
+        // End call -> writes ONE summary card covering all 3 turns across reconnect.
+        session.elapsedSeconds = 85
+        session.endCall()
+
+        // 1. Main timeline visibility: legacy bubble + 1 formal delegation reply + 1 summary card (ZERO spoken transcript bubbles).
+        let visibleMessages = vm.messages.filter {
+            ChatMessageProjector.isVisibleInTimeline($0)
+                && NativeTimelineMessageFacts(message: $0).isVisibleInTimeline
+        }
+        XCTAssertEqual(visibleMessages.count, 3)
+        XCTAssertEqual(visibleMessages[0].toText(), "旧气泡保持原样")
+        XCTAssertEqual(visibleMessages[1].toText(), "【天气】明天北京晴，12°C–22°C。")
+        XCTAssertEqual(visibleMessages[2].toText(), "📞 语音通话 · 01:25")
+
+        // 2. Summary card metadata: duration, turn count, truncated 2-line preview.
+        let card = try XCTUnwrap(ChatVoiceCallMetadata.summaryCard(for: visibleMessages[2]))
+        XCTAssertEqual(card.durationSeconds, 85)
+        XCTAssertEqual(card.formattedDuration, "01:25")
+        XCTAssertEqual(card.turnCount, 3)
+        XCTAssertEqual(card.previewLines.count, 2)
+        XCTAssertEqual(card.previewLines[0], VoiceCallSummaryPreviewLine(speaker: .user, text: "我到家了"))
+        XCTAssertEqual(card.previewLines[1].speaker, .assistant)
+        XCTAssertTrue(card.previewLines[1].text.hasSuffix("…"))
+        XCTAssertLessThanOrEqual(card.previewLines[1].text.count, 48)
+
+        // 3. Card detail sheet entries: all N turns across reconnect in chronological order.
+        let detailEntries = ChatVoiceCallMetadata.transcriptEntries(forCallId: card.callId, in: vm.messages)
+        XCTAssertEqual(detailEntries.map(\.text), [
+            "我到家了",
+            longReply,
+            "帮我查明天北京天气",
+            "进屋了",
+            "好的，早点休息。"
+        ])
+        XCTAssertEqual(detailEntries.map(\.isUser), [true, false, true, true, false])
+
+        // 4. Subsequent text conversation context still includes all spoken transcripts.
+        let contextMessages = vm.messagesByInjectingRuntimeContext(vm.messages)
+        let contextTexts = contextMessages.map { $0.toText() }
+        XCTAssertTrue(contextTexts.contains("我到家了"))
+        XCTAssertTrue(contextTexts.contains(longReply))
+        XCTAssertTrue(contextTexts.contains("帮我查明天北京天气"))
+        XCTAssertTrue(contextTexts.contains("进屋了"))
+        XCTAssertTrue(contextTexts.contains("好的，早点休息。"))
+        XCTAssertTrue(contextTexts.contains("【天气】明天北京晴，12°C–22°C。"))
+
+        // 5. Persistence round-trip via IOSConversationStore preserves card & hidden transcripts without new tables.
+        _ = await vm.persistMessages(conversationId: vm.currentConversationId)
+        vm.reloadFromStore()
+        let reloadedCardMessage = try XCTUnwrap(vm.messages.last(where: ChatMessageProjector.isVoiceCallSummaryCard))
+        let reloadedCard = try XCTUnwrap(ChatVoiceCallMetadata.summaryCard(for: reloadedCardMessage))
+        XCTAssertEqual(reloadedCard, card)
+        let reloadedEntries = ChatVoiceCallMetadata.transcriptEntries(forCallId: reloadedCard.callId, in: vm.messages)
+        XCTAssertEqual(reloadedEntries.map(\.text), detailEntries.map(\.text))
+        XCTAssertEqual(vm.messages.filter(ChatMessageProjector.isVisibleInTimeline).count, 3)
     }
 
     // MARK: - Helpers

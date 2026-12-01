@@ -609,11 +609,10 @@ final class VoiceCallSession {
     @ObservationIgnored private var detectedBargeIn = false
     @ObservationIgnored private var isSpeakingASRActive = false
     @ObservationIgnored private var didStartCascadedAudioPipeline = false
-    @ObservationIgnored private var pendingUserText: [String: String] = [:]
-    @ObservationIgnored private var pendingUserOrder: [String] = []
-    @ObservationIgnored private var currentUserItem: String?
+    @ObservationIgnored private var pendingUserTranscript = ""
+    @ObservationIgnored private var provisionalUserMessageId: String?
+    @ObservationIgnored private var activeCallId: String?
     @ObservationIgnored private var realtimeAssistantBuffer = ""
-    @ObservationIgnored private var provisionalUserMessages: [String: String] = [:]
     @ObservationIgnored private var isDelegationInFlight = false
     @ObservationIgnored private var suppressNextDelegationVoiceBubble = false
 
@@ -695,11 +694,10 @@ final class VoiceCallSession {
         elapsedSeconds = 0
         turnCount = 0
         isMuted = false
-        pendingUserText.removeAll()
-        pendingUserOrder.removeAll()
-        currentUserItem = nil
+        pendingUserTranscript = ""
+        provisionalUserMessageId = nil
+        activeCallId = UUID().uuidString.lowercased()
         realtimeAssistantBuffer = ""
-        provisionalUserMessages.removeAll()
         isDelegationInFlight = false
         suppressNextDelegationVoiceBubble = false
         presentationMode = .inlineTalkBar
@@ -1210,7 +1208,7 @@ final class VoiceCallSession {
         }
     }
 
-    private func handleRealtimeUserTranscriptDelta(_ delta: String, id: String?) {
+    private func handleRealtimeUserTranscriptDelta(_ delta: String, id _: String?) {
         guard isActive, !delta.isEmpty else { return }
         clearFallbackNotice()
         interruptedSettleTask?.cancel()
@@ -1218,31 +1216,25 @@ final class VoiceCallSession {
         if phase == .listening || phase == .interrupted || phase == .speaking {
             phase = .hearing
         }
-        let key = id ?? ""
-        if pendingUserText[key] == nil {
-            pendingUserOrder.append(key)
+        if pendingUserTranscript.isEmpty {
             suppressNextDelegationVoiceBubble = false
         }
-        currentUserItem = key
-        pendingUserText[key, default: ""].append(delta)
-        liveUserTranscript = String((pendingUserText[key] ?? "").suffix(120))
+        pendingUserTranscript.append(delta)
+        liveUserTranscript = String(pendingUserTranscript.suffix(120))
     }
 
-    private func handleRealtimeUserTurnCompleted(_ transcript: String, id: String?) {
+    private func handleRealtimeUserTurnCompleted(_ transcript: String, id _: String?) {
         guard isActive else { return }
         gracefulHangup.realtimeTurnBegan()
         clearFallbackNotice()
-        let key = id ?? ""
-        let buffered = pendingUserText.removeValue(forKey: key)
-        pendingUserOrder.removeAll { $0 == key }
-        let existingUserMsgId = provisionalUserMessages.removeValue(forKey: key)
+        let buffered = pendingUserTranscript
+        pendingUserTranscript = ""
+        liveUserTranscript = ""
+        let existingUserMsgId = provisionalUserMessageId
+        provisionalUserMessageId = nil
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedText = trimmed.isEmpty ? (buffered ?? "") : trimmed
-        if existingUserMsgId == nil && buffered == nil { suppressNextDelegationVoiceBubble = false }
-        if currentUserItem == key {
-            currentUserItem = nil
-            liveUserTranscript = ""
-        }
+        let resolvedText = trimmed.isEmpty ? buffered.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
+        if existingUserMsgId == nil && buffered.isEmpty { suppressNextDelegationVoiceBubble = false }
         if phase != .reconnecting {
             if isDelegationInFlight {
                 phase = .acting
@@ -1258,7 +1250,11 @@ final class VoiceCallSession {
             if let existingUserMsgId {
                 viewModel.updateRealtimeVoiceTranscriptMessage(id: existingUserMsgId, text: resolvedText)
             } else {
-                viewModel.appendRealtimeVoiceTranscriptMessage(role: .user, text: resolvedText)
+                viewModel.appendRealtimeVoiceTranscriptMessage(
+                    role: .user,
+                    text: resolvedText,
+                    voiceCallId: activeCallId
+                )
             }
         }
     }
@@ -1271,12 +1267,17 @@ final class VoiceCallSession {
         realtimeAssistantBuffer = ""
         // Flush pending spoken user transcript synchronously BEFORE main brain appends
         // its hidden delegation trigger so timeline order stays strictly user -> main brain.
-        if let key = currentUserItem, provisionalUserMessages[key] == nil,
-           let text = pendingUserText[key], !text.isEmpty,
+        let text = pendingUserTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if provisionalUserMessageId == nil,
+           !text.isEmpty,
            let viewModel = boundViewModel,
            viewModel.currentConversationId?.toHexDashString() == activeConversationId,
-           let appendedId = viewModel.appendRealtimeVoiceTranscriptMessage(role: .user, text: text) {
-            provisionalUserMessages[key] = appendedId
+           let appendedId = viewModel.appendRealtimeVoiceTranscriptMessage(
+               role: .user,
+               text: text,
+               voiceCallId: activeCallId
+           ) {
+            provisionalUserMessageId = appendedId
         }
     }
 
@@ -1350,23 +1351,24 @@ final class VoiceCallSession {
             return vm
         }()
 
-        for key in pendingUserOrder {
-            let raw = pendingUserText.removeValue(forKey: key) ?? ""
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            let existingUserMsgId = provisionalUserMessages.removeValue(forKey: key)
-            guard !trimmed.isEmpty, let viewModel = sameConversationViewModel else { continue }
+        let raw = pendingUserTranscript
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingUserMsgId = provisionalUserMessageId
+        pendingUserTranscript = ""
+        provisionalUserMessageId = nil
+        liveUserTranscript = ""
+        if !trimmed.isEmpty, let viewModel = sameConversationViewModel {
             if let existingUserMsgId {
                 viewModel.updateRealtimeVoiceTranscriptMessage(id: existingUserMsgId, text: trimmed)
                 turnCount += 1
-            } else if viewModel.appendRealtimeVoiceTranscriptMessage(role: .user, text: trimmed) != nil {
+            } else if viewModel.appendRealtimeVoiceTranscriptMessage(
+                role: .user,
+                text: trimmed,
+                voiceCallId: activeCallId
+            ) != nil {
                 turnCount += 1
             }
         }
-        pendingUserText.removeAll()
-        pendingUserOrder.removeAll()
-        provisionalUserMessages.removeAll()
-        currentUserItem = nil
-        liveUserTranscript = ""
 
         let pendingAssistant = realtimeAssistantBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
         realtimeAssistantBuffer = ""
@@ -1375,7 +1377,11 @@ final class VoiceCallSession {
            !isDelegationInFlight,
            !suppressNextDelegationVoiceBubble,
            let viewModel = sameConversationViewModel {
-            viewModel.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: pendingAssistant)
+            viewModel.appendRealtimeVoiceTranscriptMessage(
+                role: .assistant,
+                text: pendingAssistant,
+                voiceCallId: activeCallId
+            )
             turnCount = max(turnCount, 1)
         }
 
@@ -1467,7 +1473,7 @@ final class VoiceCallSession {
                     } else if !self.realtimeAssistantBuffer.isEmpty {
                         self.phase = .speaking
                     } else {
-                        self.phase = self.pendingUserText.isEmpty ? .listening : .hearing
+                        self.phase = self.pendingUserTranscript.isEmpty ? .listening : .hearing
                     }
                     self.readyHapticToken &+= 1
                     self.cuePlayer.play(.ready)
@@ -1635,7 +1641,7 @@ final class VoiceCallSession {
                 guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen else { return }
                 if acknowledgement {
                     guard self.realtimeAssistantBuffer.isEmpty else { return }
-                } else {
+                } else if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     self.realtimeAssistantBuffer = transcript
                 }
                 self.handleAssistantTurnCompleted(acknowledgement: acknowledgement)
@@ -1748,7 +1754,11 @@ final class VoiceCallSession {
                 turnCount = max(turnCount, 1)
                 if let viewModel = boundViewModel,
                    viewModel.currentConversationId?.toHexDashString() == activeConversationId {
-                    viewModel.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: finalText)
+                    viewModel.appendRealtimeVoiceTranscriptMessage(
+                        role: .assistant,
+                        text: finalText,
+                        voiceCallId: activeCallId
+                    )
                 }
             }
             return
@@ -2011,11 +2021,11 @@ final class VoiceCallSession {
         interruptedSettleTask?.cancel()
         interruptedSettleTask = nil
         clearFallbackNotice()
-        pendingUserText.removeAll()
-        pendingUserOrder.removeAll()
-        currentUserItem = nil
+        pendingUserTranscript = ""
+        provisionalUserMessageId = nil
+        let finishedCallId = activeCallId
+        activeCallId = nil
         realtimeAssistantBuffer = ""
-        provisionalUserMessages.removeAll()
         isDelegationInFlight = false
         suppressNextDelegationVoiceBubble = false
         isPushToTalkActive = false
@@ -2045,7 +2055,8 @@ final class VoiceCallSession {
            viewModel.currentConversationId?.toHexDashString() == activeConversationId {
             viewModel.appendVoiceCallSummaryMarker(
                 durationSeconds: durationSeconds,
-                turnCount: turns
+                turnCount: turns,
+                voiceCallId: finishedCallId
             )
         }
         activeConversationId = nil

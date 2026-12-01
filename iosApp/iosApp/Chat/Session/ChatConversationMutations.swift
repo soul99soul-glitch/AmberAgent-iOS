@@ -135,9 +135,15 @@ extension ChatViewModel {
     }
 
     /// Appends a completed realtime voice-call transcript turn (user or assistant)
-    /// directly into the active conversation timeline without starting a new text generation.
+    /// into conversation storage without starting a new text generation.
+    /// When `voiceCallId` is provided, the transcript is tagged with call metadata so it stays
+    /// hidden from the main timeline, feeds subsequent model context, and opens in the call card.
     @discardableResult
-    func appendRealtimeVoiceTranscriptMessage(role: MessageRole, text: String) -> String? {
+    func appendRealtimeVoiceTranscriptMessage(
+        role: MessageRole,
+        text: String,
+        voiceCallId: String? = nil
+    ) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !rejectMessageMutationIfNeeded(),
@@ -145,10 +151,20 @@ extension ChatViewModel {
             return nil
         }
         let now = chatNowLocalDateTime()
+        let normalizedCallId = voiceCallId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let textPart: UIMessagePart.Text
+        if let normalizedCallId, !normalizedCallId.isEmpty {
+            textPart = IosToolOutputJsonBridge.shared.textPart(
+                text: trimmed,
+                metadata: ChatVoiceCallMetadata.makeTranscriptMetadata(callId: normalizedCallId)
+            )
+        } else {
+            textPart = UIMessagePart.Text(text: trimmed, metadata: nil)
+        }
         let message = UIMessage(
             id: KotlinUuid.companion.random(),
             role: role,
-            parts: [UIMessagePart.Text(text: trimmed, metadata: nil)],
+            parts: [textPart],
             annotations: [],
             createdAt: now,
             finishedAt: now,
@@ -158,7 +174,9 @@ extension ChatViewModel {
         )
         let messageId = ChatMessageProjector.messageId(for: message)
         messages.append(message)
-        bumpMessageRevision(reason: role == .user ? .userAppend : .assistantStreamClosed)
+        if normalizedCallId == nil || normalizedCallId?.isEmpty == true {
+            bumpMessageRevision(reason: role == .user ? .userAppend : .assistantStreamClosed)
+        }
         let runConversationId = currentConversationId
         Task { @MainActor [weak self] in
             _ = await self?.persistMessages(conversationId: runConversationId)
@@ -166,7 +184,7 @@ extension ChatViewModel {
         return messageId
     }
 
-    /// Updates a previously flushed realtime voice transcript bubble in-place (e.g. when partial user
+    /// Updates a previously flushed realtime voice transcript in-place (e.g. when partial user
     /// speech was flushed on delegation start and final transcript arrives at `turn.done`).
     func updateRealtimeVoiceTranscriptMessage(id messageId: String, text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -177,15 +195,25 @@ extension ChatViewModel {
             return
         }
         let existing = messages[index]
+        let existingTextPart = existing.parts.first as? UIMessagePart.Text
         let existingText = existing.parts
             .compactMap { ($0 as? UIMessagePart.Text)?.text }
             .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard existingText != trimmed else { return }
+        let updatedTextPart: UIMessagePart.Text
+        if let existingMetadata = existingTextPart?.metadata {
+            updatedTextPart = IosToolOutputJsonBridge.shared.textPart(
+                text: trimmed,
+                metadata: existingMetadata
+            )
+        } else {
+            updatedTextPart = UIMessagePart.Text(text: trimmed, metadata: nil)
+        }
         messages[index] = UIMessage(
             id: existing.id,
             role: existing.role,
-            parts: [UIMessagePart.Text(text: trimmed, metadata: nil)],
+            parts: [updatedTextPart],
             annotations: existing.annotations,
             createdAt: existing.createdAt,
             finishedAt: chatNowLocalDateTime(),
@@ -193,23 +221,41 @@ extension ChatViewModel {
             usage: existing.usage,
             translation: existing.translation
         )
-        bumpMessageRevision(reason: existing.role == .user ? .userAppend : .assistantStreamClosed)
+        if !ChatMessageProjector.isVoiceCallTranscript(messages[index]) {
+            bumpMessageRevision(reason: existing.role == .user ? .userAppend : .assistantStreamClosed)
+        }
         let runConversationId = currentConversationId
         Task { @MainActor [weak self] in
             _ = await self?.persistMessages(conversationId: runConversationId)
         }
     }
 
-    /// Appends a lightweight call-end summary marker (`📞 语音通话 · 03:18`) into the
-    /// current conversation timeline so voice and text stay seamlessly unified.
-    func appendVoiceCallSummaryMarker(durationSeconds: Int, turnCount: Int) {
+    /// Appends a call-end summary card (`📞 语音通话 · 03:18`) with duration, turn count,
+    /// and a 2-line local preview into the current conversation timeline.
+    func appendVoiceCallSummaryMarker(
+        durationSeconds: Int,
+        turnCount: Int,
+        voiceCallId: String? = nil
+    ) {
         guard turnCount > 0 else { return }
         let summaryText = VoiceCallSummaryFormatter.timelineSummaryText(durationSeconds: durationSeconds)
+        let trimmedCallId = voiceCallId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedCallId = trimmedCallId.isEmpty ? UUID().uuidString.lowercased() : trimmedCallId
+        let entries = ChatVoiceCallMetadata.transcriptEntries(forCallId: resolvedCallId, in: messages)
+        let userEntryCount = entries.filter(\.isUser).count
+        let resolvedTurnCount = max(turnCount, userEntryCount > 0 ? userEntryCount : (entries.isEmpty ? 0 : 1))
+        let previewLines = ChatVoiceCallMetadata.buildPreviewLines(from: entries)
+        let metadata = ChatVoiceCallMetadata.makeSummaryCardMetadata(
+            callId: resolvedCallId,
+            durationSeconds: durationSeconds,
+            turnCount: resolvedTurnCount,
+            previewLines: previewLines
+        )
         let now = chatNowLocalDateTime()
         let summaryMessage = UIMessage(
             id: KotlinUuid.companion.random(),
             role: MessageRole.assistant,
-            parts: [UIMessagePart.Text(text: summaryText, metadata: nil)],
+            parts: [IosToolOutputJsonBridge.shared.textPart(text: summaryText, metadata: metadata)],
             annotations: [],
             createdAt: now,
             finishedAt: now,

@@ -1198,7 +1198,8 @@ enum CodexRealtimePromptBuilder {
             persistence.load()
         }
         let latestQuery = messages.reversed().first {
-            $0.role == MessageRole.user && ChatMessageProjector.isVisibleInTimeline($0)
+            $0.role == MessageRole.user
+                && (ChatMessageProjector.isVisibleInTimeline($0) || ChatMessageProjector.isVoiceCallTranscript($0))
         }?.toText() ?? ""
 
         return buildMemoryContext(
@@ -1408,7 +1409,8 @@ enum CodexRealtimePromptBuilder {
 
         for message in messages.reversed() {
             guard collected.count < maxMessages else { break }
-            guard ChatMessageProjector.isVisibleInTimeline(message) else { continue }
+            guard ChatMessageProjector.isVisibleInTimeline(message) || ChatMessageProjector.isVoiceCallTranscript(message) else { continue }
+            guard !ChatMessageProjector.isVoiceCallSummaryCard(message) else { continue }
             let role: CodexRealtimeInitialItem.Role
             switch message.role {
             case .user: role = .user
