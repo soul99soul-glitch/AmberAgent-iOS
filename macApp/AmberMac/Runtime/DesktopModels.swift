@@ -710,7 +710,11 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     var text: String
     var reasoning = ""
     var state: DesktopMessageState = .complete
-    var canonicalJSON: String?
+    var canonicalJSON: String? {
+        didSet { hasVoiceCallKey = Self.containsVoiceCallKey(canonicalJSON) }
+    }
+    // Ordinary history rows have no call metadata. Check once when their source changes.
+    private var hasVoiceCallKey: Bool
     var unsupportedPartCount = 0
     var variantIDs: [UUID] = []
     var editableTextPartIndex: Int?
@@ -889,9 +893,12 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
 
     var isVoiceCallSummary: Bool { voiceCallSummary != nil }
 
+    private static func containsVoiceCallKey(_ json: String?) -> Bool {
+        json?.contains(voiceCallIDKey) == true
+    }
+
     private func canonicalVoiceCallMetadata() -> [String: Any]? {
-        guard let canonicalJSON,
-              canonicalJSON.contains(Self.voiceCallIDKey),
+        guard hasVoiceCallKey, let canonicalJSON,
               let data = canonicalJSON.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let parts = root["parts"] as? [[String: Any]] else {
@@ -952,6 +959,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         self.reasoning = reasoning
         self.state = state
         self.canonicalJSON = canonicalJSON
+        hasVoiceCallKey = Self.containsVoiceCallKey(canonicalJSON)
         self.unsupportedPartCount = unsupportedPartCount
         self.variantIDs = variantIDs
         self.editableTextPartIndex = editableTextPartIndex
@@ -984,6 +992,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         reasoning = try container.decodeIfPresent(String.self, forKey: .reasoning) ?? ""
         state = try container.decodeIfPresent(DesktopMessageState.self, forKey: .state) ?? .complete
         canonicalJSON = try container.decodeIfPresent(String.self, forKey: .canonicalJSON)
+        hasVoiceCallKey = Self.containsVoiceCallKey(canonicalJSON)
         unsupportedPartCount = try container.decodeIfPresent(Int.self, forKey: .unsupportedPartCount) ?? 0
         variantIDs = try container.decodeIfPresent([UUID].self, forKey: .variantIDs) ?? []
         editableTextPartIndex = try container.decodeIfPresent(Int.self, forKey: .editableTextPartIndex)

@@ -1470,6 +1470,19 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         XCTAssertEqual(try JSONSerialization.jsonObject(with: preview) as? [[String: String]], [["speaker": "user", "text": "你好"]])
     }
 
+    func testReplacingCanonicalJSONUpdatesVoiceCallVisibility() throws {
+        var message = DesktopMessage(role: .assistant, text: "你好")
+        message.markVoiceCallTranscript(callID: "call-a")
+        XCTAssertEqual(message.voiceCallTranscriptID, "call-a")
+        let saved = try JSONEncoder().encode(message)
+        message = try JSONDecoder().decode(DesktopMessage.self, from: saved)
+        XCTAssertEqual(message.voiceCallTranscriptID, "call-a")
+        message.canonicalJSON = #"{"parts":[{"type":"text","text":"amber.voice_call_id"}]}"#
+        XCTAssertFalse(message.isVoiceCallTranscript)
+        message.canonicalJSON = nil
+        XCTAssertNil(message.voiceCallSummary)
+    }
+
     func testVoiceCallCardRollsUpMultiTurnTranscriptsPreservesDelegationAndContext() async throws {
         let settings = makeSettings()
         let legacyUser = DesktopMessage(role: .user, text: "历史旧气泡保持不动")
