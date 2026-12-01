@@ -88,7 +88,7 @@ final class IOSSubAgentOutputTests: XCTestCase {
     func testReportSummaryAcceptsOnlyCompletePublicFields() {
         let report = #"{"summary":"最终结论","findings":["发现一","发现二"],"reasoning":"SECRET_REASONING"}"#
         let summary = IOSSubAgentOutputProjection.summaryFromStoredResult(report)
-        XCTAssertEqual(summary, "最终结论\n发现一\n发现二")
+        XCTAssertEqual(summary, "最终结论\n关键产出要点：\n• 发现一\n• 发现二")
         XCTAssertFalse(summary?.contains("SECRET_REASONING") == true)
 
         XCTAssertNil(
