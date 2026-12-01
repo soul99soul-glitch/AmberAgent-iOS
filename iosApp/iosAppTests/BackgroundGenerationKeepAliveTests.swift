@@ -839,14 +839,14 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
             BackgroundGenerationKeepAlive.isAudioKeepAlivePreferenceEnabled(
                 defaults: defaults,
                 backgroundModes: ["audio", "processing"],
-                defaultEnabled: false
+                experimentalBuild: false
             )
         )
         XCTAssertTrue(
             BackgroundGenerationKeepAlive.isAudioKeepAlivePreferenceEnabled(
                 defaults: defaults,
                 backgroundModes: ["audio", "processing"],
-                defaultEnabled: true
+                experimentalBuild: true
             )
         )
         defaults.set(true, forKey: IOSExecutionPreferenceKeys.audioKeepAlive)
@@ -854,14 +854,14 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
             BackgroundGenerationKeepAlive.isAudioKeepAlivePreferenceEnabled(
                 defaults: defaults,
                 backgroundModes: ["processing"],
-                defaultEnabled: true
+                experimentalBuild: true
             )
         )
-        XCTAssertTrue(
+        XCTAssertFalse(
             BackgroundGenerationKeepAlive.isAudioKeepAlivePreferenceEnabled(
                 defaults: defaults,
                 backgroundModes: ["audio", "processing"],
-                defaultEnabled: false
+                experimentalBuild: false
             )
         )
         defaults.set(false, forKey: IOSExecutionPreferenceKeys.audioKeepAlive)
@@ -869,7 +869,7 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
             BackgroundGenerationKeepAlive.isAudioKeepAlivePreferenceEnabled(
                 defaults: defaults,
                 backgroundModes: ["audio", "processing"],
-                defaultEnabled: true
+                experimentalBuild: true
             )
         )
     }
@@ -963,7 +963,7 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
             BackgroundGenerationKeepAlive.isAudioKeepAlivePreferenceEnabled(
                 defaults: defaults,
                 backgroundModes: ["processing"],
-                defaultEnabled: true
+                experimentalBuild: true
             )
         )
     }

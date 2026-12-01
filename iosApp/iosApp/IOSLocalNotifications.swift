@@ -23,6 +23,7 @@ struct IOSLocalNotificationRequest: Equatable {
     var categoryIdentifier: String? = nil
     var userInfo: [String: String] = [:]
     var playsSound = true
+    var timeSensitive = false
 }
 
 enum IOSTaskCompletionNotificationFeedback {
@@ -85,6 +86,7 @@ final class IOSUserNotificationCenterAdapter: IOSLocalNotificationCenter {
             identifier: request.identifier, userInfo: request.userInfo
         )
         content.sound = request.playsSound && (!isCompletion || AmberHaptics.isCompletionHapticEnabled()) ? .default : nil
+        if request.timeSensitive { content.interruptionLevel = .timeSensitive }
         content.threadIdentifier = "amber.local"
         content.userInfo = request.userInfo.merging(["deepLink": request.deepLink.absoluteString]) { _, link in link }
         if let category = request.categoryIdentifier { content.categoryIdentifier = category }
@@ -183,6 +185,29 @@ final class IOSLocalNotificationService {
 
     func authorization() async -> IOSLocalNotificationAuthorization {
         await center.authorization()
+    }
+
+    func sendVoiceCallInvitation(conversationID: String) async -> String {
+        guard let deepLink = IOSAppDeepLink.url(for: .conversation(id: conversationID)) else {
+            return VoiceCallTool.result("conversation_unavailable", ok: false)
+        }
+        guard await center.authorization() == .allowed else {
+            return VoiceCallTool.result("permission_required", ok: false, fields: ["permission": "notifications"])
+        }
+        guard !Task.isCancelled else { return VoiceCallTool.result("cancelled", ok: false) }
+        if let result = VoiceCallSession.appSession.existingCallResult(conversationID: conversationID) { return result }
+        let identifier = VoiceCallTool.invitationIdentifierPrefix + conversationID
+        center.removeDeliveredRequests(identifiers: [identifier])
+        do {
+            try await center.add(IOSLocalNotificationRequest(
+                identifier: identifier, title: VoiceCallTool.invitationTitle, body: VoiceCallTool.invitationBody,
+                fireDate: now(), deepLink: deepLink,
+                userInfo: VoiceCallTool.invitationInfo(conversationID: conversationID), timeSensitive: true
+            ))
+            return VoiceCallTool.result("notification_sent")
+        } catch {
+            return VoiceCallTool.result("notification_failed", ok: false, fields: ["message": error.localizedDescription])
+        }
     }
 
     func requestAuthorization() async -> Bool {
@@ -483,6 +508,8 @@ final class IOSDeepLinkInbox {
     private var pending: [URL] = []
     private var durablePendingURLs: Set<String> = []
     private var handler: ((URL) -> Void)?
+    private var voiceCallHandler: ((String) -> Void)?
+    private var pendingVoiceCallID: String?
     private var promptHandoffs: [String: String] = [:]
     private var phoneAutomationHandoffs: [String: String] = [:]
     private let defaults: UserDefaults
@@ -566,6 +593,20 @@ final class IOSDeepLinkInbox {
 
     func removeHandler() {
         handler = nil
+        voiceCallHandler = nil
+    }
+
+    func installVoiceCallHandler(_ handler: @escaping (String) -> Void) {
+        voiceCallHandler = handler
+        if let pendingVoiceCallID {
+            self.pendingVoiceCallID = nil
+            handler(pendingVoiceCallID)
+        }
+    }
+
+    func submitVoiceCallInvitation(conversationID: String) {
+        if let voiceCallHandler { voiceCallHandler(conversationID) }
+        else { pendingVoiceCallID = conversationID }
     }
 
     private func persistPendingURLs() {
@@ -944,6 +985,15 @@ final class AmberAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency U
         didReceive response: UNNotificationResponse
     ) async {
         let content = response.notification.request.content
+        let request = response.notification.request
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+           !(request.trigger is UNPushNotificationTrigger),
+           let id = content.userInfo["conversationID"] as? String, UUID(uuidString: id) != nil,
+           request.identifier == VoiceCallTool.invitationIdentifierPrefix + id,
+           content.userInfo["autoDial"] as? String == "true" {
+            IOSDeepLinkInbox.shared.submitVoiceCallInvitation(conversationID: id)
+            return
+        }
         if let request = IOSWatchDecisionNotification.request(
             actionIdentifier: response.actionIdentifier,
             userInfo: content.userInfo

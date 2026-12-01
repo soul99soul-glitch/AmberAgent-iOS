@@ -110,6 +110,51 @@ struct CodexRealtimeCallCreationResult: Equatable, Sendable {
     let credentials: CodexRealtimeCredentials
 }
 
+enum CodexRealtimeContextAppendChannel: String, Equatable, Sendable {
+    case speakable
+    case commentary
+}
+
+/// Maps raw English Codex Realtime server error codes/messages into concise user-facing Chinese.
+enum CodexRealtimeErrorLocalizer {
+    static func localizeServerError(code: String?, rawMessage: String?) -> String {
+        let normalizedCode = (code ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let raw = (rawMessage ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowered = raw.lowercased()
+
+        if normalizedCode.contains("rate_limit") || lowered.contains("rate limit") || lowered.contains("too many requests") {
+            return "实时语音请求过于频繁，请稍后再试。"
+        }
+        if normalizedCode.contains("quota") || lowered.contains("quota") {
+            return "当前账号实时语音额度不足，请稍后重试或切回全能模式。"
+        }
+        if normalizedCode.contains("auth") || lowered.contains("unauthorized") || lowered.contains("authentication") {
+            return "ChatGPT 语音通道登录已失效，请前往设置重新登录。"
+        }
+        if lowered.contains("invalid value") || lowered.contains("supported values")
+            || lowered.contains("unknown_parameter") || lowered.contains("missing required")
+            || normalizedCode.contains("invalid_request") {
+            return "实时语音服务未接受这次请求，请重试。"
+        }
+        if lowered.contains("session") && (lowered.contains("expired") || lowered.contains("closed") || lowered.contains("not found")) {
+            return "当前语音会话已失效，请挂断后重新拨打。"
+        }
+        if lowered.contains("timeout") || lowered.contains("timed out") {
+            return "实时语音响应超时，请稍后再试。"
+        }
+        if !raw.isEmpty, containsCJK(raw), !lowered.contains("invalid value") {
+            return String(raw.prefix(120))
+        }
+        return "实时语音服务暂时异常，请稍后再试。"
+    }
+
+    private static func containsCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value)
+        }
+    }
+}
+
 /// Server-to-client Frameless Bidi events (7 supported types).
 enum CodexRealtimeServerEvent: Equatable, Sendable {
     enum TurnRole: String, Equatable, Sendable {
@@ -516,26 +561,46 @@ enum CodexRealtimeWireProtocol {
     static func makeDelegationContextAppendPayloads(
         delegationItemId: String,
         text: String,
+        channel: CodexRealtimeContextAppendChannel? = nil,
         maxChunkBytes: Int = CodexRealtimeConstants.maxContextChunkBytes
     ) -> [String] {
         CodexRealtimeTextChunker.chunkUTF8(text, maxBytes: maxChunkBytes).compactMap { chunk in
-            encodeJSONString([
-                "type": "delegation.context_append",
+            var payload: [String: Any] = [
+                "type": "delegation.context.append",
                 "delegation_item_id": delegationItemId,
-                "text": chunk
-            ])
+                "content": [
+                    [
+                        "type": "input_text",
+                        "text": chunk
+                    ]
+                ]
+            ]
+            if let channel {
+                payload["channel"] = channel.rawValue
+            }
+            return encodeJSONString(payload)
         }
     }
 
     static func makeSessionContextAppendPayloads(
         text: String,
+        channel: CodexRealtimeContextAppendChannel? = nil,
         maxChunkBytes: Int = CodexRealtimeConstants.maxContextChunkBytes
     ) -> [String] {
         CodexRealtimeTextChunker.chunkUTF8(text, maxBytes: maxChunkBytes).compactMap { chunk in
-            encodeJSONString([
-                "type": "session.context_append",
-                "text": chunk
-            ])
+            var payload: [String: Any] = [
+                "type": "session.context.append",
+                "content": [
+                    [
+                        "type": "input_text",
+                        "text": chunk
+                    ]
+                ]
+            ]
+            if let channel {
+                payload["channel"] = channel.rawValue
+            }
+            return encodeJSONString(payload)
         }
     }
 
@@ -899,8 +964,8 @@ actor CodexRealtimeSignalingClient {
         callId: String,
         sessionId: String,
         credentials: CodexRealtimeCredentials,
-        onEvent: @escaping @Sendable (CodexRealtimeServerEvent) -> Void,
-        onDisconnect: @escaping @Sendable (String) -> Void
+        onEvent: @escaping @MainActor @Sendable (CodexRealtimeServerEvent) -> Void,
+        onDisconnect: @escaping @MainActor @Sendable (String) -> Void
     ) async throws {
         disconnectSideband(sendCloseFrame: false)
 
@@ -951,13 +1016,18 @@ actor CodexRealtimeSignalingClient {
 
     // MARK: Step 3 - Outbound Frameless Bidi Messages (500-Byte UTF-8 Chunked)
 
-    func sendDelegationContextAppend(delegationItemId: String, text: String) async throws {
+    func sendDelegationContextAppend(
+        delegationItemId: String,
+        text: String,
+        channel: CodexRealtimeContextAppendChannel? = nil
+    ) async throws {
         guard let socket = activeSocket else {
             throw CodexRealtimeError.sidebandNotConnected
         }
         let payloads = CodexRealtimeWireProtocol.makeDelegationContextAppendPayloads(
             delegationItemId: delegationItemId,
-            text: text
+            text: text,
+            channel: channel
         )
         for payload in payloads {
             try Task.checkCancellation()
@@ -965,11 +1035,17 @@ actor CodexRealtimeSignalingClient {
         }
     }
 
-    func sendSessionContextAppend(text: String) async throws {
+    func sendSessionContextAppend(
+        text: String,
+        channel: CodexRealtimeContextAppendChannel? = nil
+    ) async throws {
         guard let socket = activeSocket else {
             throw CodexRealtimeError.sidebandNotConnected
         }
-        let payloads = CodexRealtimeWireProtocol.makeSessionContextAppendPayloads(text: text)
+        let payloads = CodexRealtimeWireProtocol.makeSessionContextAppendPayloads(
+            text: text,
+            channel: channel
+        )
         for payload in payloads {
             try Task.checkCancellation()
             try await socket.sendText(payload)
@@ -1005,8 +1081,8 @@ actor CodexRealtimeSignalingClient {
 
     private func startReceiveLoop(
         socket: any CodexRealtimeWebSocketConnection,
-        onEvent: @escaping @Sendable (CodexRealtimeServerEvent) -> Void,
-        onDisconnect: @escaping @Sendable (String) -> Void
+        onEvent: @escaping @MainActor @Sendable (CodexRealtimeServerEvent) -> Void,
+        onDisconnect: @escaping @MainActor @Sendable (String) -> Void
     ) {
         receiveTask?.cancel()
         receiveTask = Task { [weak self] in
@@ -1014,7 +1090,7 @@ actor CodexRealtimeSignalingClient {
                 do {
                     let text = try await socket.receiveText()
                     if let event = CodexRealtimeWireProtocol.parseServerEvent(from: text) {
-                        onEvent(event)
+                        await onEvent(event)
                     }
                 } catch is CancellationError {
                     return
@@ -1022,7 +1098,7 @@ actor CodexRealtimeSignalingClient {
                     let isStillCurrent = await self?.isCurrentSocket(socket) ?? false
                     if isStillCurrent {
                         await self?.clearSocketIfCurrent(socket)
-                        onDisconnect("实时语音控制通道已断开：\(error.localizedDescription)")
+                        await onDisconnect("实时语音控制通道已断开：\(error.localizedDescription)")
                     }
                     return
                 }
@@ -1074,8 +1150,10 @@ enum DesktopCodexRealtimePromptBuilder {
             """
             【主脑委派规则】
             - 日常闲聊、快速问答、追问澄清请直接自然口语回答。
+            \(VoiceCallPromptPolicy.realtimeHangupInstruction)
             - 当用户需要查询联网信息、查看或记录个人记忆、操作日程/待办/工作区文件、运行本地终端或调用 MCP 工具时，立即发起 client 委派（delegation），由 Amber macOS 主脑执行真实工具。
-            - 委派执行期间可先用 1 句简短自然的话安抚对方；收到 `delegation.context_append` 核实结果后，用 1–3 句口语提炼重点播报，不要编造未核实的细节。
+            - 委派执行期间最多用 1 句简短自然的话安抚对方；在收到主脑回传的核实结果前，绝对不要假装正在看屏幕、不要编造进度或臆测内容。
+            - 收到主脑回传的结果后，立即用 1–3 句自然口语提炼重点播报；如果主脑提示权限未开启、需要确认或执行受阻/失败，必须第一时间如实口头告知用户，并提醒按文字记录中的步骤处理。
             """
         ]
         if let soul = soulMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines), !soul.isEmpty {
@@ -1094,6 +1172,7 @@ enum DesktopCodexRealtimePromptBuilder {
 
         for message in messages.reversed() {
             guard collected.count < maxMessages else { break }
+            guard !message.isHiddenFromTimeline else { continue }
             let role: CodexRealtimeInitialItem.Role
             switch message.role {
             case .user: role = .user

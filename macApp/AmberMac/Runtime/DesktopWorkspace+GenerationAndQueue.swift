@@ -485,6 +485,7 @@ extension DesktopWorkspace {
         if !generationOrder.contains(conversationID) { generationOrder.append(conversationID) }
         do {
             let isSpecialistBotSession = specialistBots.find(conversationID: conversationID) != nil
+            let executeVoiceCall = isSpecialistBotSession ? nil : voiceCallExecutor(for: conversationID)
             let relayHop = DesktopBotCollaborationCoordinator.extractRelayHop(from: resolvedUserMessage)
             let run = try provider.start(
                 configuration: configuration,
@@ -548,7 +549,8 @@ extension DesktopWorkspace {
                             return #"{"ok":false,"error":"workspace_released"}"#
                         }
                         return self.executeNoteTool(argumentsJSON: argsJSON, conversationID: ownerConvID)
-                    }
+                    },
+                    executeVoiceCall: executeVoiceCall
                 )
             )
             var state = ActiveGeneration(
@@ -671,6 +673,7 @@ extension DesktopWorkspace {
             let finalAssistant = conversations[index].messages.last {
                 $0.role == .assistant && ($0.id == active.assistantID || ownedSet.contains($0.id))
             }
+            active.onVoiceReplyFinished?(finalAssistant)
             let notify = !active.usesTools && (terminal == .complete || terminal == .failed)
             let canonicalIDs = Set(conversations[index].messages.map(\.id))
             for queueIndex in instructionQueue.indices where instructionQueue[queueIndex].conversationID == conversationID
@@ -892,19 +895,24 @@ extension DesktopWorkspace {
 
     /// Submits a spoken user utterance into the active conversation and starts generation,
     /// returning the run token and initial assistant message ID for live delta streaming.
-    func sendVoiceCallMessage(_ rawText: String) -> (conversationID: UUID, runToken: UUID, assistantID: UUID)? {
+    func sendVoiceCallMessage(
+        _ rawText: String,
+        in id: UUID,
+        delegationItemId: String? = nil
+    ) -> (conversationID: UUID, runToken: UUID, assistantID: UUID)? {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
-        guard !isLoading, !isSelectedConversationMutatingBranch,
-              !isManagingBackup, !selectedConversationUnavailable else { return nil }
-        if let selectedID, hasBackgroundWriter(selectedID) {
+        guard !isLoading, !mutatingBranchConversationIDs.contains(id), !isManagingBackup,
+              loadedConversationIDs.contains(id), let index = conversations.firstIndex(where: { $0.id == id }) else {
+            errorMessage = "通话所在的会话暂时不可用。"
+            return nil
+        }
+        if hasBackgroundWriter(id) {
             errorMessage = "后台任务正在这条会话中运行，请等它结束后再发起语音消息。"
             return nil
         }
         do {
-            let request = try requestConfiguration()
-            if selectedID == nil { createConversation() }
-            guard let id = selectedID, let index = conversations.firstIndex(where: { $0.id == id }) else { return nil }
+            let request = try requestConfiguration(conversationID: id)
 
             var message = try provider.userMessage(id: UUID(), text: text, attachments: [])
             let convString = id.uuidString.lowercased()
@@ -913,8 +921,9 @@ extension DesktopWorkspace {
                 originLedgerId: "local:\(convString)",
                 eventId: message.id.uuidString.lowercased()
             )
+            if let delegationItemId { try message.markVoiceDelegation(itemId: delegationItemId) }
             conversations[index].messages.append(message)
-            if conversations[index].messages.count == 1 {
+            if delegationItemId == nil && conversations[index].messages.count == 1 {
                 conversations[index].title = String(text.prefix(60))
                 persistMetadata(conversations[index])
             }
@@ -942,10 +951,15 @@ extension DesktopWorkspace {
     }
 
     /// Appends a completed real-time voice turn (user or assistant) directly into the main timeline.
-    func appendRealtimeVoiceTranscriptMessage(role: DesktopMessageRole, text: String, in conversationID: UUID) {
+    @discardableResult
+    func appendRealtimeVoiceTranscriptMessage(
+        role: DesktopMessageRole,
+        text: String,
+        in conversationID: UUID
+    ) -> UUID? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return nil }
         var message = DesktopMessage(role: role, text: trimmed, state: .complete)
         let convString = conversationID.uuidString.lowercased()
         message.originRef = DesktopMessageOriginRef(
@@ -960,6 +974,31 @@ extension DesktopWorkspace {
         }
         conversations[index].updatedAt = Date()
         persist(conversations[index])
+        return message.id
+    }
+
+    /// Updates a previously flushed real-time voice transcript bubble in-place.
+    func updateRealtimeVoiceTranscriptMessage(id messageID: UUID, text: String, in conversationID: UUID) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let convIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+              let msgIndex = conversations[convIndex].messages.lastIndex(where: { $0.id == messageID }) else {
+            return
+        }
+        guard conversations[convIndex].messages[msgIndex].text.trimmingCharacters(in: .whitespacesAndNewlines) != trimmed else {
+            return
+        }
+        // This bubble contains only voice transcript text. Drop its provisional KMP snapshot.
+        conversations[convIndex].messages[msgIndex].canonicalJSON = nil
+        conversations[convIndex].messages[msgIndex].parts = [.text(trimmed)]
+        conversations[convIndex].messages[msgIndex].editableText = trimmed
+        conversations[convIndex].messages[msgIndex].text = trimmed
+        if msgIndex == 0 && conversations[convIndex].messages[msgIndex].role == .user {
+            conversations[convIndex].title = String(trimmed.prefix(60))
+            persistMetadata(conversations[convIndex])
+        }
+        conversations[convIndex].updatedAt = Date()
+        persist(conversations[convIndex])
     }
 
     /// Appends a lightweight call-end summary line to the conversation timeline.

@@ -36,6 +36,7 @@ final class ChatAsyncTaskSlot {
         personaStatus.clear()
     }
 
+    var onVoiceUpdate: ((ChatMessageUpdateReason) -> Void)?
     let interjections = IOSLiveInterjectionSignal()
     let slotId: String
     var runId: String

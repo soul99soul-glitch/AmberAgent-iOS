@@ -98,6 +98,7 @@ struct ChatGenerationBindings {
     let getMessages: () -> [UIMessage]
     let setMessages: ([UIMessage]) -> Void
     let bumpMessageRevision: (ChatMessageUpdateReason, CGFloat) -> Void
+    var hasLiveVoiceConsumer: () -> Bool = { false }
     let setIsLoading: (Bool) -> Void
     let setPendingMemoryApproval: (MemoryToolApprovalRequest?) -> Void
     let setPendingSearchApproval: (SearchToolApprovalRequest?) -> Void

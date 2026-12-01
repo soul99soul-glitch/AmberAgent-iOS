@@ -13,7 +13,8 @@ extension ChatToolRuntime {
         /// Must be the snapshot that owns this tool call — not a live store read.
         messages: [UIMessage] = [],
         executionPolicy: IOSExecutionPolicySnapshot? = nil,
-        dynamicToolSnapshot: IOSDynamicToolCatalogSnapshot? = nil
+        dynamicToolSnapshot: IOSDynamicToolCatalogSnapshot? = nil,
+        voiceCallEpoch: Int? = nil
     ) -> [String: any IOSToolExecutor] {
         backgroundToolExecutorsWithCurrentPolicy(
             providerSetting: providerSetting,
@@ -23,7 +24,8 @@ extension ChatToolRuntime {
             conversationId: conversationId,
             messages: messages,
             executionPolicy: executionPolicy,
-            dynamicToolSnapshot: dynamicToolSnapshot
+            dynamicToolSnapshot: dynamicToolSnapshot,
+            voiceCallEpoch: voiceCallEpoch
         )
     }
 
@@ -35,10 +37,14 @@ extension ChatToolRuntime {
         conversationId: KotlinUuid?,
         messages: [UIMessage],
         executionPolicy: IOSExecutionPolicySnapshot?,
-        dynamicToolSnapshot: IOSDynamicToolCatalogSnapshot?
+        dynamicToolSnapshot: IOSDynamicToolCatalogSnapshot?,
+        voiceCallEpoch: Int?
     ) -> [String: any IOSToolExecutor] {
         var executors: [String: any IOSToolExecutor] = [:]
         let availableToolNames = Set(params.tools.map(\.name))
+        if availableToolNames.contains(VoiceCallTool.name) {
+            executors[VoiceCallTool.name] = voiceCallToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
+        }
         for name in IOSShortcutAuthoringToolCatalog.toolNames where availableToolNames.contains(name) {
             executors[name] = IOSClosureToolExecutor { _, arguments, _ in
                 .filled(await IOSShortcutAuthoringToolExecutor.execute(input: arguments))
@@ -734,11 +740,16 @@ extension ChatToolRuntime {
         nestedOutcomeUnknownProvider: (@MainActor () -> IOSToolOutcomeUnknownSignal?)? = nil,
         recipeCatalogSnapshot: IOSDynamicToolCatalogSnapshot? = nil,
         executionPolicy: IOSExecutionPolicySnapshot? = nil,
-        phoneControl: IOSPhoneControlController? = nil
+        phoneControl: IOSPhoneControlController? = nil,
+        voiceCallEpoch: Int? = nil
     ) -> [String: any IOSToolExecutor] {
         var executors: [String: any IOSToolExecutor] = [:]
         for tool in params.tools {
             let name = tool.name
+            if name == VoiceCallTool.name {
+                executors[name] = voiceCallToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
+                continue
+            }
             if IOSPhoneControlToolCatalog.isPhoneTool(name: name) {
                 let resolvedController = phoneControl ?? .shared
                 if name == "phone_add_app" {
@@ -776,6 +787,13 @@ extension ChatToolRuntime {
             )
         }
         return executors
+    }
+
+    private func voiceCallToolExecutor(conversationId: KotlinUuid?, epoch: Int?) -> any IOSToolExecutor {
+        let id = conversationId?.toHexDashString()
+        return IOSClosureToolExecutor { _, arguments, _ in
+            .filled(await VoiceCallSession.executeTool(arguments, conversationID: id, expectedEpoch: epoch))
+        }
     }
 
 }

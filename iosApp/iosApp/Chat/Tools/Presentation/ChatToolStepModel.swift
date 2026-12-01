@@ -380,8 +380,10 @@ struct ChatToolStepModel: Identifiable {
         self.init(
             id: stableID,
             visualKind: kind,
-            title: Self.friendlyToolTitle(tool.toolName, executed: executed),
-            detail: failureReason ?? detailInput,
+            title: tool.toolName == VoiceCallTool.name
+                ? Self.localized(VoiceCallTool.title(for: tool.input))
+                : Self.friendlyToolTitle(tool.toolName, executed: executed),
+            detail: failureReason ?? (tool.toolName == VoiceCallTool.name ? nil : detailInput),
             state: Self.state(executed: executed, failureReason: failureReason)
         )
     }
@@ -456,6 +458,7 @@ struct ChatToolStepModel: Identifiable {
         BotCollaborationToolCatalog.listToolName: "查看专职 Bot",
         BotCollaborationToolCatalog.sendMessageToolName: "Bot 协作传话",
         IOSMessageReactionToolCatalog.toolName: "贴表情回应",
+        VoiceCallTool.name: "语音通话",
         IOSCurrentTimeToolCatalog.toolName: "获取当前时间",
         IOSCurrentTimeToolCatalog.aliasToolName: "获取当前时间",
         PersonalTodoToolCatalog.addToolName: "记录待办",
@@ -562,6 +565,8 @@ struct ChatToolStepModel: Identifiable {
             return Self.localized("正在向专职 Bot 传话")
         case IOSMessageReactionToolCatalog.toolName:
             return Self.localized("正在贴表情回应")
+        case VoiceCallTool.name:
+            return Self.localized("正在" + VoiceCallTool.title(for: input))
         case IOSCurrentTimeToolCatalog.toolName, IOSCurrentTimeToolCatalog.aliasToolName:
             return Self.localized("正在获取当前时间")
         case PersonalTodoToolCatalog.addToolName:

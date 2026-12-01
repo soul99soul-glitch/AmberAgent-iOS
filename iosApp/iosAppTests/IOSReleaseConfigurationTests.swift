@@ -8,10 +8,20 @@ final class IOSReleaseConfigurationTests: XCTestCase {
             .deletingLastPathComponent()
     }
 
+    @MainActor
     func testStableInfoPlistUsesReleaseSafeBackgroundAndTransportPolicy() throws {
         let info = try plist("iosApp/Info.plist")
         let modes = try XCTUnwrap(info["UIBackgroundModes"] as? [String])
-        XCTAssertEqual(modes, ["processing"])
+        XCTAssertEqual(modes, ["audio", "processing"])
+
+        let defaults = UserDefaults(suiteName: "amber.release.audio.\(UUID().uuidString)")!
+        defaults.set(true, forKey: IOSExecutionPreferenceKeys.audioKeepAlive)
+        XCTAssertFalse(BackgroundGenerationKeepAlive.isAudioKeepAlivePreferenceEnabled(
+            defaults: defaults, backgroundModes: modes, experimentalBuild: false
+        ))
+        XCTAssertTrue(BackgroundGenerationKeepAlive.isAudioKeepAlivePreferenceEnabled(
+            defaults: defaults, backgroundModes: modes, experimentalBuild: true
+        ))
 
         let ats = try XCTUnwrap(info["NSAppTransportSecurity"] as? [String: Any])
         XCTAssertEqual(ats["NSAllowsLocalNetworking"] as? Bool, true)

@@ -84,10 +84,23 @@ private struct UncheckedSendableMainWork: @unchecked Sendable {
     let run: @MainActor () -> Void
 }
 
-/// 只在音频工作队列上读写：最近一次会话激活的序号。丢弃过期的启动结果时，仅当其
-/// 激活之后没有更新的激活才反激活，避免 stop 后立即 start 时关掉新一代刚激活的会话。
+/// 最近一次会话激活的序号。丢弃过期的启动结果或让出给前景语音通话时，仅当其
+/// 激活之后没有更新的激活才反激活，避免 stop/suspend 时关掉新激活的语音或媒体会话。
 private final class SessionActivationEpoch: @unchecked Sendable {
-    var value = 0
+    private let lock = NSLock()
+    private var _value = 0
+
+    var value: Int {
+        lock.withLock { _value }
+    }
+
+    @discardableResult
+    func increment() -> Int {
+        lock.withLock {
+            _value += 1
+            return _value
+        }
+    }
 }
 
 private let sessionActivationEpoch = SessionActivationEpoch()
@@ -126,10 +139,10 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
         }
     }
 
-    /// Call on the shared audio work queue after foreground media activates
-    /// the session, so a late keep-alive completion cannot deactivate it.
+    /// Call after foreground media or voice call activates the audio session,
+    /// so a late keep-alive completion or suspend deactivation cannot deactivate it.
     nonisolated static func recordMediaSessionActivation() {
-        sessionActivationEpoch.value += 1
+        sessionActivationEpoch.increment()
     }
 
     /// Holds one attempt's outcome across the queue hop. `@unchecked Sendable`
@@ -148,6 +161,7 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
     private var interrupted = false
     private var mediaOwners: Set<String> = []
     private var ownsSession = false
+    private var ownedSessionEpoch = 0
     private var lastAppliedExclusive: Bool?
     private var player: BackgroundAudioKeepAlivePlayer?
     private var observerTokens: [NSObjectProtocol] = []
@@ -263,8 +277,7 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
             do {
                 try Self.performActivateSession(exclusive: exclusive, override: override, session: sessionRef)
                 result.sessionActivated = true
-                sessionActivationEpoch.value += 1
-                result.activationEpoch = sessionActivationEpoch.value
+                result.activationEpoch = sessionActivationEpoch.increment()
                 let candidate = try factory()
                 guard candidate.play() else { throw CocoaError(.coderInvalidValue) }
                 result.player = candidate
@@ -289,6 +302,7 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
         if let candidate = result.player, result.error == nil {
             if result.sessionActivated {
                 ownsSession = true
+                ownedSessionEpoch = result.activationEpoch
                 lastAppliedExclusive = exclusive
             }
             player = candidate
@@ -457,8 +471,7 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
             do {
                 try Self.performActivateSession(exclusive: exclusive, override: override, session: sessionRef)
                 result.sessionActivated = true
-                sessionActivationEpoch.value += 1
-                result.activationEpoch = sessionActivationEpoch.value
+                result.activationEpoch = sessionActivationEpoch.increment()
             } catch {
                 result.error = error
             }
@@ -474,6 +487,7 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
         }
         if result.sessionActivated {
             ownsSession = true
+            ownedSessionEpoch = result.activationEpoch
             lastAppliedExclusive = exclusive
         } else {
             destroyPlayer()
@@ -517,11 +531,15 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
     private func deactivateOwnedSession() {
         guard ownsSession else { return }
         ownsSession = false
+        let expectedEpoch = ownedSessionEpoch
+        ownedSessionEpoch = 0
         let override = activateSessionOverride
         let deactivateOverride = deactivateSessionOverride
         let sessionRef = session
         blockingAudioWorkRunner({
-            Self.performDeactivateSession(override: override, deactivateOverride: deactivateOverride, session: sessionRef)
+            if expectedEpoch == 0 || sessionActivationEpoch.value == expectedEpoch {
+                Self.performDeactivateSession(override: override, deactivateOverride: deactivateOverride, session: sessionRef)
+            }
         }, {})
     }
 

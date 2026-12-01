@@ -29,21 +29,49 @@ protocol CodexRealtimePeerConnectionEngine: AnyObject {
 
 // MARK: - Testable Amber Delegation Seam
 
+struct CodexRealtimeDelegationOutcome: Equatable, Sendable {
+    let text: String
+    let producedVisibleTimelineReply: Bool
+
+    init(text: String, producedVisibleTimelineReply: Bool = false) {
+        self.text = text
+        self.producedVisibleTimelineReply = producedVisibleTimelineReply
+    }
+}
+
 @MainActor
 protocol CodexRealtimeDelegationExecuting: AnyObject {
     func executeDelegation(
         prompt: String,
         onStatus: @escaping @MainActor (String?) -> Void
     ) async throws -> String
+    func executeDelegationWithOutcome(
+        itemId: String,
+        prompt: String,
+        onStatus: @escaping @MainActor (String?) -> Void
+    ) async throws -> CodexRealtimeDelegationOutcome
     func cancelActiveDelegation()
 }
 
+extension CodexRealtimeDelegationExecuting {
+    func executeDelegationWithOutcome(
+        itemId: String,
+        prompt: String,
+        onStatus: @escaping @MainActor (String?) -> Void
+    ) async throws -> CodexRealtimeDelegationOutcome {
+        let text = try await executeDelegation(prompt: prompt, onStatus: onStatus)
+        return CodexRealtimeDelegationOutcome(text: text, producedVisibleTimelineReply: false)
+    }
+}
+
 /// Bridges `delegation.created` back into Amber macOS main brain (`DesktopWorkspace`)
-/// by reusing `DesktopCascadedVoiceCallTransport`.
+/// by reusing `DesktopCascadedVoiceCallTransport` with hidden triggers and voice-bubble isolation.
 @MainActor
 final class DesktopMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting {
     private let cascadedTransport: DesktopCascadedVoiceCallTransport
-    private var activeContinuation: CheckedContinuation<String, Error>?
+    private var activeContinuation: CheckedContinuation<CodexRealtimeDelegationOutcome, Error>?
+    private var submissionTask: Task<Void, Never>?
+    private var requestID: UUID?
     private var accumulatedText = ""
     private var statusHandler: (@MainActor (String?) -> Void)?
 
@@ -55,12 +83,29 @@ final class DesktopMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting
         prompt: String,
         onStatus: @escaping @MainActor (String?) -> Void
     ) async throws -> String {
+        try await executeDelegationWithOutcome(itemId: "delegation", prompt: prompt, onStatus: onStatus).text
+    }
+
+    func executeDelegationWithOutcome(
+        itemId: String,
+        prompt: String,
+        onStatus: @escaping @MainActor (String?) -> Void
+    ) async throws -> CodexRealtimeDelegationOutcome {
+        try Task.checkCancellation()
         cancelActiveDelegation()
+        let requestID = UUID()
+        self.requestID = requestID
+        defer {
+            if self.requestID == requestID {
+                self.requestID = nil
+                submissionTask = nil
+            }
+        }
         accumulatedText = ""
         statusHandler = onStatus
 
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CodexRealtimeDelegationOutcome, Error>) in
                 self.activeContinuation = continuation
                 self.cascadedTransport.attach(callbacks: VoiceCallTransportCallbacks(
                     onAssistantTextDelta: { [weak self] delta in
@@ -70,9 +115,13 @@ final class DesktopMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting
                         guard let self, let cont = self.activeContinuation else { return }
                         self.activeContinuation = nil
                         self.statusHandler = nil
-                        let final = stripAssistantBubbleSplitMarkers(text: self.accumulatedText)
+                        let final = stripAssistantBubbleSplitMarkers(text: self.cascadedTransport.finalLocalReply ?? self.accumulatedText)
                             .trimmingCharacters(in: .whitespacesAndNewlines)
-                        cont.resume(returning: final.isEmpty ? "已完成处理。" : final)
+                        let outcome = CodexRealtimeDelegationOutcome(
+                            text: final.isEmpty ? "已完成处理。" : final,
+                            producedVisibleTimelineReply: !final.isEmpty
+                        )
+                        cont.resume(returning: outcome)
                     },
                     onAssistantTurnFailed: { [weak self] message in
                         guard let self, let cont = self.activeContinuation else { return }
@@ -85,12 +134,12 @@ final class DesktopMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting
                     }
                 ))
 
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
+                submissionTask = Task { @MainActor [weak self] in
+                    guard let self, !Task.isCancelled, self.requestID == requestID else { return }
                     do {
-                        try await self.cascadedTransport.submitUserUtterance(prompt)
+                        try await self.cascadedTransport.submitDelegationUtterance(prompt, itemId: itemId)
                     } catch {
-                        if let cont = self.activeContinuation {
+                        if self.requestID == requestID, let cont = self.activeContinuation {
                             self.activeContinuation = nil
                             self.statusHandler = nil
                             cont.resume(throwing: error)
@@ -100,12 +149,15 @@ final class DesktopMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.cancelActiveDelegation()
+                if self?.requestID == requestID { self?.cancelActiveDelegation() }
             }
         }
     }
 
     func cancelActiveDelegation() {
+        requestID = nil
+        submissionTask?.cancel()
+        submissionTask = nil
         cascadedTransport.cancelCurrentTurn()
         statusHandler = nil
         if let cont = activeContinuation {
@@ -190,10 +242,10 @@ private final class DesktopWebRTCPeerDelegateBridge: NSObject, RTCPeerConnection
         case .failed:
             reportLoss("实时语音网络通道已中断")
         case .disconnected:
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [weak self, weak peerConnection] in
-                guard let self, let peerConnection else { return }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self else { return }
                 let stillDisconnected = self.lock.withLock {
-                    !self.closing && peerConnection.connectionState != .connected
+                    !self.closing && self.connectionState == .disconnected
                 }
                 if stillDisconnected {
                     self.reportLoss("实时语音网络连接已断开")
@@ -475,6 +527,9 @@ final class DesktopCodexRealtimeVoiceTransport: VoiceCallTransport {
     private var callbacks: VoiceCallTransportCallbacks?
     private var isStopped = false
     private var activeDelegationTask: Task<Void, Never>?
+    private var finishedTurns: Set<String> = []
+    private var assistantTranscripts: [String: String] = [:]
+    private var acknowledgementIDs: Set<String> = []
     private var activeDelegationItemId: String?
     private var audioLevelPollTask: Task<Void, Never>?
     private var didReportDisconnect = false
@@ -554,11 +609,18 @@ final class DesktopCodexRealtimeVoiceTransport: VoiceCallTransport {
     }
 
     func cancelCurrentTurn() {
+        let cancelledItemId = activeDelegationItemId
         activeDelegationTask?.cancel()
         activeDelegationTask = nil
         activeDelegationItemId = nil
         delegationExecutor.cancelActiveDelegation()
+        if let cancelledItemId {
+            callbacks?.onDelegationFinished?(cancelledItemId, false)
+        }
         callbacks?.onStatusChanged(nil, false)
+        if !isStopped && cancelledItemId != nil {
+            callbacks?.onRealtimePhaseChanged?(.listening)
+        }
     }
 
     func stop() {
@@ -605,16 +667,16 @@ final class DesktopCodexRealtimeVoiceTransport: VoiceCallTransport {
             sessionId: call.sessionId,
             credentials: call.credentials,
             onEvent: { [weak self] event in
-                Task { @MainActor [weak self] in
-                    self?.handleServerEvent(event)
-                }
+                self?.handleServerEvent(event)
             },
             onDisconnect: { [weak self] reason in
-                Task { @MainActor [weak self] in
-                    self?.handleUnexpectedDisconnect(reason)
-                }
+                self?.handleUnexpectedDisconnect(reason)
             }
         )
+        if isStopped || Task.isCancelled {
+            await signalingClient.disconnectSideband()
+            throw CancellationError()
+        }
     }
 
     // MARK: - Frameless Bidi Event Dispatch
@@ -629,22 +691,30 @@ final class DesktopCodexRealtimeVoiceTransport: VoiceCallTransport {
                 callbacks?.onRealtimePhaseChanged?(.listening)
             }
 
-        case .inputTranscriptAdded(_, let text):
+        case .inputTranscriptAdded(let id, let text):
             guard !text.isEmpty else { return }
-            callbacks?.onUserTranscriptDelta?(text)
+            callbacks?.onUserTranscriptDelta?(id, text)
 
-        case .outputTranscriptAdded(_, let text):
+        case .outputTranscriptAdded(let id, let text):
             guard !text.isEmpty else { return }
+            assistantTranscripts[id ?? "", default: ""].append(text)
+            if activeDelegationItemId != nil { acknowledgementIDs.insert(id ?? "") }
             callbacks?.onAssistantTextDelta(text)
 
-        case .turnDone(let role, let transcript, _):
+        case .turnDone(let role, let transcript, let id):
+            if let id, !finishedTurns.insert(role.rawValue + ":" + id).inserted { return }
             let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             switch role {
             case .user:
-                callbacks?.onUserTurnCompleted?(trimmed)
+                callbacks?.onUserTurnCompleted?(id, trimmed)
             case .assistant:
-                callbacks?.onAssistantTranscriptCompleted?(trimmed)
-                callbacks?.onAssistantTurnCompleted()
+                let buffered = assistantTranscripts.removeValue(forKey: id ?? "") ?? ""
+                let wasAcknowledgement = acknowledgementIDs.remove(id ?? "") != nil
+                if let completed = callbacks?.onAssistantTranscriptCompleted {
+                    completed(trimmed.isEmpty ? buffered : trimmed, wasAcknowledgement)
+                } else {
+                    callbacks?.onAssistantTurnCompleted()
+                }
             case .unknown:
                 break
             }
@@ -653,8 +723,9 @@ final class DesktopCodexRealtimeVoiceTransport: VoiceCallTransport {
             guard target == "client" else { return }
             handleDelegationCreated(itemId: itemId, prompt: prompt)
 
-        case .error(_, let message):
-            callbacks?.onAssistantTurnFailed(message)
+        case .error(let code, let message):
+            let localized = CodexRealtimeErrorLocalizer.localizeServerError(code: code, rawMessage: message)
+            callbacks?.onAssistantTurnFailed(localized)
 
         case .unknown:
             break
@@ -663,46 +734,59 @@ final class DesktopCodexRealtimeVoiceTransport: VoiceCallTransport {
 
     private func handleDelegationCreated(itemId: String, prompt: String) {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPrompt.isEmpty else { return }
+        guard !trimmedPrompt.isEmpty, activeDelegationItemId != itemId else { return }
 
+        let previousItemId = activeDelegationItemId
         activeDelegationTask?.cancel()
         delegationExecutor.cancelActiveDelegation()
+        if let previousItemId {
+            callbacks?.onDelegationFinished?(previousItemId, false)
+        }
         activeDelegationItemId = itemId
+        acknowledgementIDs.formUnion(assistantTranscripts.keys)
 
+        callbacks?.onDelegationStarted?(itemId)
         callbacks?.onStatusChanged("正在由 Amber 主脑处理任务…", true)
         callbacks?.onRealtimePhaseChanged?(.acting)
 
         activeDelegationTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, self.activeDelegationItemId == itemId else { return }
             do {
-                let result = try await self.delegationExecutor.executeDelegation(prompt: trimmedPrompt) { [weak self] status in
+                let outcome = try await self.delegationExecutor.executeDelegationWithOutcome(
+                    itemId: itemId,
+                    prompt: trimmedPrompt
+                ) { [weak self] status in
                     guard let self, !self.isStopped, self.activeDelegationItemId == itemId else { return }
                     self.callbacks?.onStatusChanged(status ?? "正在由 Amber 主脑处理任务…", true)
                 }
                 guard !Task.isCancelled, !self.isStopped, self.activeDelegationItemId == itemId else { return }
-                let cleanResult = result.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanResult = outcome.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 let payloadText = cleanResult.isEmpty ? "主脑已完成执行，但没有返回额外文本。" : cleanResult
-                try await self.signalingClient.sendDelegationContextAppend(
-                    delegationItemId: itemId,
-                    text: payloadText
-                )
+                var delivered = false
+                do {
+                    try await self.signalingClient.sendDelegationContextAppend(delegationItemId: itemId, text: payloadText)
+                    delivered = true
+                } catch {
+                    guard !Task.isCancelled, !self.isStopped, self.activeDelegationItemId == itemId else { return }
+                    self.callbacks?.onAssistantTurnFailed("主脑已处理，语音结果回传失败，请查看文字记录。")
+                }
                 guard !Task.isCancelled, !self.isStopped, self.activeDelegationItemId == itemId else { return }
-                self.activeDelegationItemId = nil
-                self.activeDelegationTask = nil
-                self.callbacks?.onStatusChanged(nil, false)
-            } catch is CancellationError {
-                return
+                self.callbacks?.onDelegationFinished?(itemId, delivered && outcome.producedVisibleTimelineReply)
             } catch {
-                guard !self.isStopped, self.activeDelegationItemId == itemId else { return }
-                let fallbackNote = "后台任务未能完成：\(error.localizedDescription)。请简短如实告诉用户。"
+                guard !Task.isCancelled, !self.isStopped, self.activeDelegationItemId == itemId else { return }
+                let reason = CodexRealtimeErrorLocalizer.localizeServerError(code: nil, rawMessage: error.localizedDescription)
+                self.callbacks?.onAssistantTurnFailed(reason)
                 try? await self.signalingClient.sendDelegationContextAppend(
                     delegationItemId: itemId,
-                    text: fallbackNote
+                    text: "后台任务未能完成：\(reason)。请简短如实告诉用户。"
                 )
-                self.activeDelegationItemId = nil
-                self.activeDelegationTask = nil
-                self.callbacks?.onStatusChanged(nil, false)
+                guard !Task.isCancelled, !self.isStopped, self.activeDelegationItemId == itemId else { return }
+                self.callbacks?.onDelegationFinished?(itemId, false)
             }
+            self.activeDelegationItemId = nil
+            self.activeDelegationTask = nil
+            self.callbacks?.onStatusChanged(nil, false)
+            self.callbacks?.onRealtimePhaseChanged?(.listening)
         }
     }
 

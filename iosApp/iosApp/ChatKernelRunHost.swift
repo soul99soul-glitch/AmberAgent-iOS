@@ -810,6 +810,7 @@ final class ChatKernelRunHost {
         conversationStore: IOSConversationStore?,
         honorKeepAliveLease: Bool = false
     ) -> Bool {
+        if honorKeepAliveLease && bindings.hasLiveVoiceConsumer() { return false }
         guard !externallyManagedBackgroundExecution,
               let runId = currentRunId,
               cancelCause == nil,

@@ -97,53 +97,52 @@ extension ChatViewModel {
 
     /// Sends a committed voice-call utterance directly through the active conversation's
     /// real Agent pipeline without touching or clearing any text composer draft.
-    @discardableResult
-    func sendVoiceCallMessage(_ text: String) -> Bool {
+    func sendVoiceCallMessage(_ text: String, delegationItemId: String? = nil) -> ChatAsyncTaskSlot? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !rejectMessageMutationIfNeeded(),
               conversationStore?.isImportingConversationDocuments != true else {
-            return false
+            return nil
         }
         startDeferredGenerationNow()
         if let blockReason = composerSendBlockReason(for: trimmed) {
             if case .configuration(let issue) = blockReason {
                 configurationError = issue.message
             }
-            return false
+            return nil
         }
-        if isGenerationActive {
+        if delegationItemId == nil && isGenerationActive {
             cancelGeneration()
         }
         configurationError = nil
-        sendUserMessage(
+        let metadata = delegationItemId.map { ChatVoiceDelegationMetadata.makeMetadata(delegationItemId: $0) }
+        let (digest, conversationId, messageId) = appendUserMessage(
             text: trimmed,
             images: [],
-            metadata: nil,
-            startsGenerationAfterInsertion: false,
+            metadata: metadata,
             consumesComposer: false
         )
-        return true
+        if autoGenerateResponses {
+            generateResponse(
+                inputDigest: digest,
+                conversationId: conversationId,
+                phoneControlUserInitiated: true,
+                anchorUserMessageId: messageId,
+                personaMessage: trimmed
+            )
+        }
+        return currentRun.orderedSlots.last { $0.anchorUserMessageId == messageId }
     }
 
     /// Appends a completed realtime voice-call transcript turn (user or assistant)
     /// directly into the active conversation timeline without starting a new text generation.
-    func appendRealtimeVoiceTranscriptMessage(role: MessageRole, text: String) {
+    @discardableResult
+    func appendRealtimeVoiceTranscriptMessage(role: MessageRole, text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !rejectMessageMutationIfNeeded(),
               conversationStore?.isImportingConversationDocuments != true else {
-            return
-        }
-        // Avoid duplicating an identical trailing turn (e.g. if a delegation already inserted the same text).
-        if let last = messages.last, last.role == role {
-            let lastText = last.parts
-                .compactMap { ($0 as? UIMessagePart.Text)?.text }
-                .joined(separator: "\n")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if lastText == trimmed {
-                return
-            }
+            return nil
         }
         let now = chatNowLocalDateTime()
         let message = UIMessage(
@@ -157,8 +156,44 @@ extension ChatViewModel {
             usage: nil,
             translation: nil
         )
+        let messageId = ChatMessageProjector.messageId(for: message)
         messages.append(message)
         bumpMessageRevision(reason: role == .user ? .userAppend : .assistantStreamClosed)
+        let runConversationId = currentConversationId
+        Task { @MainActor [weak self] in
+            _ = await self?.persistMessages(conversationId: runConversationId)
+        }
+        return messageId
+    }
+
+    /// Updates a previously flushed realtime voice transcript bubble in-place (e.g. when partial user
+    /// speech was flushed on delegation start and final transcript arrives at `turn.done`).
+    func updateRealtimeVoiceTranscriptMessage(id messageId: String, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !rejectMessageMutationIfNeeded(),
+              conversationStore?.isImportingConversationDocuments != true,
+              let index = messages.lastIndex(where: { ChatMessageProjector.messageId(for: $0) == messageId }) else {
+            return
+        }
+        let existing = messages[index]
+        let existingText = existing.parts
+            .compactMap { ($0 as? UIMessagePart.Text)?.text }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard existingText != trimmed else { return }
+        messages[index] = UIMessage(
+            id: existing.id,
+            role: existing.role,
+            parts: [UIMessagePart.Text(text: trimmed, metadata: nil)],
+            annotations: existing.annotations,
+            createdAt: existing.createdAt,
+            finishedAt: chatNowLocalDateTime(),
+            modelId: existing.modelId,
+            usage: existing.usage,
+            translation: existing.translation
+        )
+        bumpMessageRevision(reason: existing.role == .user ? .userAppend : .assistantStreamClosed)
         let runConversationId = currentConversationId
         Task { @MainActor [weak self] in
             _ = await self?.persistMessages(conversationId: runConversationId)
@@ -469,7 +504,7 @@ extension ChatViewModel {
         pendingAssistantRegeneration = nil
         // iMessage 式上屏：仅显式前台发送在渲染层门控一次气泡入场，不把整棵时间线包裹进全局弹簧事务，
         // 避免底部锚点与状态占位行继承弹性位移，同时解决新分块（index % 10 == 0）首条消息丢 transition 的问题。
-        if !isStartingWatchQuestion {
+        if !isStartingWatchQuestion && !ChatMessageProjector.isVoiceDelegationTrigger(userMsg) {
             ChatUserSendEntranceGate.arm("local-user:\(messageId)")
         }
         messages.append(userMsg)
@@ -753,6 +788,7 @@ extension ChatViewModel {
                 if isCurrentConversation(run.state.conversationId) {
                     bumpMessageRevision(reason: .generationCancelled)
                 }
+                slot.onVoiceUpdate?(.generationCancelled)
                 runActivityRevision &+= 1
                 _ = reconcileOrphanSteerQueueIfIdle(state: run.state)
                 return true

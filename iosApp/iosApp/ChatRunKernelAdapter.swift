@@ -205,6 +205,7 @@ final class ChatRunKernelAdapter {
         // Host 可能在 run() 进入前已取消(preamble 期间):不发任何回调,
         // 直接以初始消息返回(Host 的终态序列走 cancel 分支)。
         if isStoppedByHost { return request.initialMessages }
+        let voiceCallEpoch = VoiceCallSession.appSession.toolEpoch(for: request.conversationId?.toHexDashString())
         sshArgumentsRunId = request.runId
         defer {
             runtime.dynamicToolLifecycle.sshArguments.discard(runId: request.runId)
@@ -283,7 +284,8 @@ final class ChatRunKernelAdapter {
                 baseMessagesProvider: baseMessagesProvider,
                 nestedToolRunner: nestedToolRunner,
                 nestedOutcomeUnknownProvider: nestedOutcomeUnknownProvider,
-                recipeCatalogSnapshot: recipeCatalog.snapshot()
+                recipeCatalogSnapshot: recipeCatalog.snapshot(),
+                voiceCallEpoch: voiceCallEpoch
             )
             // @Sendable 钩子只携带 Sendable 快照(名字集/目录/计数),不捕获执行器表。
             let executorNames = KernelExecutorNamesBox(Set(executors.keys))
@@ -321,7 +323,8 @@ final class ChatRunKernelAdapter {
                         baseMessagesProvider: baseMessagesProvider,
                         nestedToolRunner: nestedToolRunner,
                         nestedOutcomeUnknownProvider: nestedOutcomeUnknownProvider,
-                        recipeCatalogSnapshot: recipeCatalog.snapshot()
+                        recipeCatalogSnapshot: recipeCatalog.snapshot(),
+                        voiceCallEpoch: voiceCallEpoch
                     )
                     executorNames.replace(with: Set(rebuilt.keys))
                     return rebuilt
@@ -751,7 +754,8 @@ final class ChatRunKernelAdapter {
         baseMessagesProvider: @escaping @MainActor @Sendable () -> [UIMessage],
         nestedToolRunner: IosExecNestedToolRunner?,
         nestedOutcomeUnknownProvider: @escaping @MainActor () -> IOSToolOutcomeUnknownSignal?,
-        recipeCatalogSnapshot: IOSDynamicToolCatalogSnapshot?
+        recipeCatalogSnapshot: IOSDynamicToolCatalogSnapshot?,
+        voiceCallEpoch: Int?
     ) -> [String: any IOSToolExecutor] {
         var executors = runtime.foregroundToolExecutors(
             providerSetting: request.providerSetting,
@@ -767,7 +771,8 @@ final class ChatRunKernelAdapter {
             nestedOutcomeUnknownProvider: nestedOutcomeUnknownProvider,
             recipeCatalogSnapshot: recipeCatalogSnapshot,
             executionPolicy: request.executionPolicy,
-            phoneControl: request.phoneControl
+            phoneControl: request.phoneControl,
+            voiceCallEpoch: voiceCallEpoch
         )
         if let ensureClaimed = request.ensurePhoneControlClaimed {
             let controller = request.phoneControl ?? .shared

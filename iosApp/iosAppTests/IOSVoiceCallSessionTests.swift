@@ -11,6 +11,26 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         super.tearDown()
     }
 
+    func testRealtimeHangupWaitsForOutputAndClearsOldTimer() async throws {
+        let hangup = VoiceCallGracefulHangup()
+        var ended = 0
+        hangup.request(realtime: true) { ended += 1 }
+        hangup.updateRealtimeOutput(level: 0.2)
+        hangup.realtimeTurnFinished()
+        try await Task.sleep(for: .milliseconds(1_100))
+        XCTAssertEqual(ended, 0)
+
+        hangup.updateRealtimeOutput(level: 0)
+        hangup.reset()
+        hangup.request(realtime: true) { ended += 1 }
+        try await Task.sleep(for: .milliseconds(1_100))
+        XCTAssertEqual(ended, 0)
+
+        hangup.realtimeTurnFinished()
+        for _ in 0..<30 where ended == 0 { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(ended, 1)
+    }
+
     // MARK: - Semantic Endpointing, Backchannel Guard & Barge-in Policies
 
     func testSemanticEndpointingDistinguishesCompleteVsIncompleteClauses() {
@@ -93,6 +113,37 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         // 180ms @ 16kHz 16-bit mono = 2880 samples * 2 bytes + 44 header = 5804 bytes
         XCTAssertEqual(readyCue.count, 44 + 2880 * 2)
         XCTAssertEqual(String(decoding: readyCue.prefix(4), as: UTF8.self), "RIFF")
+
+        let reconnectingCue = VoiceAudioPipeline.makeReconnectingCueWAV()
+        // 200ms @ 16kHz 16-bit mono = 3200 samples * 2 bytes + 44 header = 6444 bytes
+        XCTAssertEqual(reconnectingCue.count, 44 + 3200 * 2)
+        XCTAssertEqual(String(decoding: reconnectingCue.prefix(4), as: UTF8.self), "RIFF")
+        XCTAssertNotEqual(reconnectingCue, readyCue)
+
+        let disconnectedCue = VoiceAudioPipeline.makeDisconnectedCueWAV()
+        // 310ms @ 16kHz 16-bit mono = 4960 samples * 2 bytes + 44 header = 9964 bytes
+        XCTAssertEqual(disconnectedCue.count, 44 + 4960 * 2)
+        XCTAssertEqual(String(decoding: disconnectedCue.prefix(4), as: UTF8.self), "RIFF")
+        XCTAssertNotEqual(disconnectedCue, reconnectingCue)
+    }
+
+    func testReconnectPolicyDistinguishesRecoverableVsUnrecoverableErrors() {
+        XCTAssertEqual(VoiceCallReconnectPolicy.defaultBackoffSeconds, [1.0, 2.5, 5.0])
+        XCTAssertEqual(
+            VoiceCallReconnectPolicy.reconnectingStatusLine(attempt: 1, totalAttempts: 3),
+            "网络中断，正在重连（1/3）…"
+        )
+        XCTAssertTrue(VoiceCallReconnectPolicy.isRecoverable(error: CodexRealtimeError.webRTCFailure("ICE disconnected")))
+        XCTAssertTrue(VoiceCallReconnectPolicy.isRecoverable(error: CodexRealtimeError.sidebandConnectFailed(statusCode: 503, message: "Service Unavailable")))
+        XCTAssertTrue(VoiceCallReconnectPolicy.isRecoverable(reason: "实时语音网络通道已中断"))
+        XCTAssertTrue(VoiceCallReconnectPolicy.isRecoverable(reason: "实时语音控制通道已断开：The network connection was lost."))
+
+        XCTAssertFalse(VoiceCallReconnectPolicy.isRecoverable(error: CodexRealtimeError.notSignedIn))
+        XCTAssertFalse(VoiceCallReconnectPolicy.isRecoverable(error: CodexRealtimeError.httpFailure(statusCode: 401, message: "Unauthorized")))
+        XCTAssertFalse(VoiceCallReconnectPolicy.isRecoverable(error: CodexRealtimeError.httpFailure(statusCode: 403, message: "Forbidden")))
+        XCTAssertFalse(VoiceCallReconnectPolicy.isRecoverable(error: CodexRealtimeError.serverError(code: "insufficient_quota", message: "quota exceeded")))
+        XCTAssertFalse(VoiceCallReconnectPolicy.isRecoverable(reason: "当前账号实时语音额度不足"))
+        XCTAssertFalse(VoiceCallReconnectPolicy.isRecoverable(reason: "需要麦克风权限才能给 Agent 打电话"))
     }
 
     // MARK: - Dynamic Spoken Prompt Injection & Revocation
@@ -319,6 +370,77 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertEqual(summaryText, "📞 语音通话 · 03:18")
     }
 
+    func testTransientAudioInterruptionPausesAndRecoversWithoutEndingCall() async {
+        let sharedSettings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+        let pipeline = StubVoiceAudioPipeline()
+        let asr = StubVoiceASRService()
+        let transport = StubVoiceCallTransport()
+        let session = VoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: pipeline,
+            ttsPlayer: IOSTTSPlayer(),
+            asrFactory: { _ in asr },
+            transportFactory: { transport }
+        )
+
+        await session.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        XCTAssertEqual(session.phase, .listening)
+        let asrStartsBefore = asr.startCount
+
+        // Transient interruption began: keep call alive, pause ASR, surface status.
+        pipeline.onSessionInterrupted?(true)
+        XCTAssertTrue(session.isActive)
+        XCTAssertTrue(pipeline.started)
+        XCTAssertEqual(session.activeStatusLine, "音频暂时中断，等待恢复…")
+        XCTAssertGreaterThan(asr.stopCount, 0)
+
+        session.toggleMute()
+        session.toggleMute()
+        XCTAssertEqual(asr.startCount, asrStartsBefore)
+
+        // Interruption ended: reactivate audio pipeline & resume listening without hanging up.
+        pipeline.onSessionInterrupted?(false)
+        pipeline.onSessionInterrupted?(false)
+        for _ in 0..<50 where pipeline.resumeCount == 0 || session.activeStatusLine != nil {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(pipeline.resumeCount, 1)
+        XCTAssertTrue(session.isActive)
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertNil(session.activeStatusLine)
+        XCTAssertGreaterThan(asr.startCount, asrStartsBefore)
+
+        session.endCall()
+    }
+
+    func testUnrecoverableAudioInterruptionFailsCallCleanly() async {
+        let sharedSettings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+        let pipeline = StubVoiceAudioPipeline()
+        pipeline.resumeError = CocoaError(.fileNoSuchFile)
+        let session = VoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: pipeline,
+            ttsPlayer: IOSTTSPlayer(),
+            asrFactory: { _ in StubVoiceASRService() },
+            transportFactory: { StubVoiceCallTransport() }
+        )
+
+        await session.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        XCTAssertEqual(session.phase, .listening)
+
+        pipeline.onSessionInterrupted?(true)
+        pipeline.onSessionInterrupted?(false)
+        for _ in 0..<50 where session.phase != .failed {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(pipeline.resumeCount, 1)
+        XCTAssertEqual(session.phase, .failed)
+        XCTAssertFalse(pipeline.started)
+        XCTAssertEqual(session.errorMessage, "通话音频中断后未能恢复，请重试。")
+    }
+
     // MARK: - Helpers
 
     private func makeIsolatedSettingsStore() -> IOSSharedSettingsStore {
@@ -388,9 +510,17 @@ private final class StubVoiceAudioPipeline: VoiceAudioPipelineControlling {
     var lastIsAgentSpeaking = false
     var lastAllowAutoBargeIn = false
     var readyCueCount = 0
+    var resumeCount = 0
+    var resumeError: Error?
 
     func start() async throws { started = true }
     func stop() { started = false }
+    func resumeAfterInterruption() async throws {
+        resumeCount += 1
+        if let resumeError {
+            throw resumeError
+        }
+    }
     func setMuted(_ muted: Bool) { isMuted = muted }
     func setAgentSpeaking(_ speaking: Bool, allowAutoBargeIn: Bool) {
         lastIsAgentSpeaking = speaking

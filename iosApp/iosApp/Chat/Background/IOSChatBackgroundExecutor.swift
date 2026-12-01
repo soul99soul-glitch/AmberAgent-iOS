@@ -212,6 +212,7 @@ extension IOSChatBackgroundGenerationCoordinator {
         let jobRunId = job.runId
         let requestId = backgroundTask.identifier
         let conversationHex = job.conversationId.toHexDashString()
+        let voiceCallEpoch = VoiceCallSession.appSession.toolEpoch(for: conversationHex)
         let ensureBackgroundPhoneClaimed: (@MainActor () -> Bool)? = job.canClaimPhoneControl ? { @MainActor [weak self] in
             let controller = IOSPhoneControlController.shared
             if controller.ownerRunID == jobRunId { return true }
@@ -242,7 +243,8 @@ extension IOSChatBackgroundGenerationCoordinator {
                 conversationId: job.conversationId,
                 messages: job.displayMessages,
                 executionPolicy: job.executionPolicy,
-                dynamicToolSnapshot: job.dynamicToolSnapshot
+                dynamicToolSnapshot: job.dynamicToolSnapshot,
+                voiceCallEpoch: voiceCallEpoch
             )
             return Self.routingPhoneActivity(
                 executors: executors,

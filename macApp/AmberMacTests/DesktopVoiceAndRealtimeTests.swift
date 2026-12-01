@@ -579,7 +579,7 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         try await transport.start()
         XCTAssertEqual(peer.connectCalls, [false, true], "Should retry once with direct=true after WebRTC failure")
 
-        // Push delegation.created from server and wait deterministically for chunked delegation.context_append frames.
+        // Push delegation.created from server and wait deterministically for chunked delegation.context.append frames.
         ws.pushIncoming(#"{"type":"delegation.created","item":{"id":"del_99","type":"delegation","target":"client","content":[{"type":"text","text":"查一下我明天的日程"}]}}"#)
         for _ in 0..<50 {
             if ws.recordedSent().count >= 2 { break }
@@ -592,13 +592,30 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         var reassembled = ""
         for payload in sent {
             let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
-            XCTAssertEqual(obj["type"] as? String, "delegation.context_append")
+            XCTAssertEqual(obj["type"] as? String, "delegation.context.append")
             XCTAssertEqual(obj["delegation_item_id"] as? String, "del_99")
-            let chunkText = try XCTUnwrap(obj["text"] as? String)
+            XCTAssertNil(obj["text"])
+            let content = try XCTUnwrap(obj["content"] as? [[String: Any]])
+            XCTAssertEqual(content.count, 1)
+            XCTAssertEqual(content.first?["type"] as? String, "input_text")
+            let chunkText = try XCTUnwrap(content.first?["text"] as? String)
             XCTAssertLessThanOrEqual(chunkText.utf8.count, 500)
             reassembled += chunkText
         }
         XCTAssertEqual(reassembled, delegation.resultText)
+
+        let sessionPayloads = CodexRealtimeWireProtocol.makeSessionContextAppendPayloads(
+            text: "补充一条 macOS 上下文",
+            channel: .commentary
+        )
+        XCTAssertEqual(sessionPayloads.count, 1)
+        let sessionObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(sessionPayloads[0].utf8)) as? [String: Any])
+        XCTAssertEqual(sessionObj["type"] as? String, "session.context.append")
+        XCTAssertEqual(sessionObj["channel"] as? String, "commentary")
+        XCTAssertNil(sessionObj["text"])
+        let sessionContent = try XCTUnwrap(sessionObj["content"] as? [[String: Any]])
+        XCTAssertEqual(sessionContent.first?["type"] as? String, "input_text")
+        XCTAssertEqual(sessionContent.first?["text"] as? String, "补充一条 macOS 上下文")
 
         transport.stop()
     }
@@ -809,6 +826,52 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         XCTAssertFalse(afterMessages.first?.text.contains(VoiceCallPromptPolicy.spokenStylePrompt) ?? false)
     }
 
+    func testVoiceToolHangupCannotEndRedialedCallOrAnotherConversation() async throws {
+        let settings = makeSettings()
+        let conversation = DesktopConversation(title: "通话工具测试")
+        let speech = DesktopSpeechPlayer(settings: settings, backend: StubSpeechBackend())
+        let transport = StubCascadedTransport()
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubAudioPipeline(),
+            speechPlayer: speech,
+            asrFactory: { _ in StubASRService() },
+            transportFactory: { transport }
+        )
+        let workspace = DesktopWorkspace(
+            settings: settings,
+            storage: DesktopMemoryConversationStorage([conversation]),
+            provider: StubTextProvider(),
+            initialConversations: [conversation],
+            voiceCall: session
+        )
+        let end = #"{"action":"end"}"#
+        let immediateEnd = #"{"action":"end","immediate":true}"#
+        await session.startCall(workspace: workspace)
+        let original = workspace.voiceCallExecutor(for: conversation.id)
+        let other = workspace.voiceCallExecutor(for: UUID())
+        let otherResult = await other(immediateEnd)
+        XCTAssertEqual(VoiceCallTool.resultStatus(otherResult), "busy_in_other_conversation")
+        let endResult = await original(end)
+        XCTAssertEqual(VoiceCallTool.resultStatus(endResult), "ending")
+        XCTAssertTrue(session.isActive)
+
+        session.endCall()
+        await session.startCall(workspace: workspace)
+        let staleResult = await original(immediateEnd)
+        XCTAssertEqual(VoiceCallTool.resultStatus(staleResult), "stale_call")
+        try await Task.sleep(for: .milliseconds(900))
+        XCTAssertTrue(session.isActive)
+
+        let current = workspace.voiceCallExecutor(for: conversation.id)
+        let endCurrentResult = await current(end)
+        XCTAssertEqual(VoiceCallTool.resultStatus(endCurrentResult), "ending")
+        for _ in 0..<25 where session.isActive { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(session.isActive)
+        let idleResult = await current(end)
+        XCTAssertEqual(VoiceCallTool.resultStatus(idleResult), "not_in_call")
+    }
+
     func testVoiceCallPermissionDeniedEntersInlineFailedState() async {
         let settings = makeSettings()
         let workspace = DesktopWorkspace(
@@ -877,5 +940,329 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         XCTAssertEqual(reqs.count, 2)
         XCTAssertEqual(reqs[0].value(forHTTPHeaderField: "Authorization"), "Bearer stale_tok")
         XCTAssertEqual(reqs[1].value(forHTTPHeaderField: "Authorization"), "Bearer fresh_tok")
+    }
+
+    @MainActor
+    private final class ControlledDelegationExecutor: CodexRealtimeDelegationExecuting {
+        private var continuation: CheckedContinuation<CodexRealtimeDelegationOutcome, Error>?
+        var isWaiting: Bool { continuation != nil }
+
+        func executeDelegation(
+            prompt: String,
+            onStatus: @escaping @MainActor (String?) -> Void
+        ) async throws -> String {
+            try await executeDelegationWithOutcome(itemId: "delegation", prompt: prompt, onStatus: onStatus).text
+        }
+
+        func executeDelegationWithOutcome(
+            itemId: String,
+            prompt: String,
+            onStatus: @escaping @MainActor (String?) -> Void
+        ) async throws -> CodexRealtimeDelegationOutcome {
+            onStatus("正在调用 macOS 主脑工具…")
+            return try await withCheckedThrowingContinuation { cont in
+                self.continuation = cont
+            }
+        }
+
+        func complete(with outcome: CodexRealtimeDelegationOutcome) {
+            let cont = continuation
+            continuation = nil
+            cont?.resume(returning: outcome)
+        }
+
+        func cancelActiveDelegation() {
+            let cont = continuation
+            continuation = nil
+            cont?.resume(throwing: CancellationError())
+        }
+    }
+
+    func testRealtimeErrorLocalizationAutoClearAndDelegationTimelineDeduplication() async throws {
+        // 1. Prompt hardening & error localization
+        let instructions = DesktopCodexRealtimePromptBuilder.buildInstructions(agentName: "Amber")
+        XCTAssertTrue(instructions.contains("不要假装正在看屏幕"))
+        XCTAssertTrue(instructions.contains("第一时间如实口头告知用户"))
+        XCTAssertEqual(
+            CodexRealtimeErrorLocalizer.localizeServerError(code: "invalid_request_error", rawMessage: "Invalid value: 'delegation.context_append'"),
+            "实时语音服务未接受这次请求，请重试。"
+        )
+
+        // 2. Hidden delegation triggers excluded from DesktopTranscriptTurnGrouping & initial_items
+        let hiddenTrigger = DesktopMessage(role: .user, text: "内部委派指令", isHiddenFromTimeline: true)
+        let visibleUser = DesktopMessage(role: .user, text: "帮我看下终端状态")
+        let mainBrainReply = DesktopMessage(role: .assistant, text: "【主脑权威回复】当前无运行任务。")
+        let projected = DesktopTranscriptTurnGrouping.projectRows(
+            messages: [visibleUser, hiddenTrigger, mainBrainReply],
+            hidesToolCalls: false
+        )
+        XCTAssertEqual(projected.map(\.element.text), ["帮我看下终端状态", "【主脑权威回复】当前无运行任务。"])
+        XCTAssertEqual(
+            DesktopCodexRealtimePromptBuilder.buildInitialItems(from: [visibleUser, hiddenTrigger, mainBrainReply]).map(\.text),
+            ["帮我看下终端状态", "【主脑权威回复】当前无运行任务。"]
+        )
+
+        // 3. Full realtime call: localized non-silent notice + auto-clear + ack-filler & summary dedup + phase recovery
+        let settings = makeSettings()
+        let conversation = DesktopConversation(title: "极速语音测试")
+        let workspace = DesktopWorkspace(
+            settings: settings,
+            storage: DesktopMemoryConversationStorage([conversation]),
+            provider: StubTextProvider(),
+            initialConversations: [conversation]
+        )
+        let convID = try XCTUnwrap(workspace.selectedID)
+        let creds = CodexRealtimeCredentials(accessToken: "tok", accountId: "acct", providerId: DesktopCodexVoiceAuthSlot.providerId)
+        let okResponse = HTTPURLResponse(
+            url: CodexRealtimeWireProtocol.makeCreateCallURL(),
+            statusCode: 201,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Location": "https://chatgpt.com/backend-api/codex/realtime/calls/rtc_mac_dedup"]
+        )!
+        let ws = FakeWebSocketConnection()
+        let client = CodexRealtimeSignalingClient(
+            credentialProvider: StubCredentialProvider(result: .success(creds)),
+            httpTransport: StubHTTPTransport(responses: [(Data("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n".utf8), okResponse)]),
+            webSocketConnector: ScriptedWebSocketConnector(outcomes: [.success(ws)])
+        )
+        let peer = StubPeerEngine()
+        let controlled = ControlledDelegationExecutor()
+        let transport = DesktopCodexRealtimeVoiceTransport(
+            signalingClient: client,
+            peerEngine: peer,
+            delegationExecutor: controlled,
+            instructions: instructions
+        )
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubAudioPipeline(),
+            speechPlayer: DesktopSpeechPlayer(settings: settings, backend: StubSpeechBackend()),
+            transportFactory: { transport },
+            fallbackNoticeAutoClearSeconds: 0.15
+        )
+
+        await session.startCall(workspace: workspace)
+        XCTAssertEqual(session.phase, .listening)
+
+        // Server error -> localized Chinese fallbackNotice -> auto-clears
+        ws.pushIncoming(#"{"type":"error","error":{"code":"invalid_request_error","message":"Invalid value: 'delegation.context_append'"}}"#)
+        for _ in 0..<50 where session.fallbackNotice == nil {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(session.fallbackNotice, "实时语音服务未接受这次请求，请重试。")
+        XCTAssertNil(session.errorMessage)
+        for _ in 0..<50 where session.fallbackNotice != nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(session.fallbackNotice)
+
+        // New user speech clears transient notice immediately
+        ws.pushIncoming(#"{"type":"error","error":{"code":"rate_limit","message":"Too many requests"}}"#)
+        for _ in 0..<50 where session.fallbackNotice == nil {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(session.fallbackNotice, "实时语音请求过于频繁，请稍后再试。")
+        ws.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"u1","text":"查一下日志"}}"#)
+        for _ in 0..<50 where session.fallbackNotice != nil || session.phase != .hearing {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertNil(session.fallbackNotice)
+
+        // Delegation starts -> flushes user bubble synchronously & enters .acting
+        ws.pushIncoming(#"{"type":"delegation.created","item":{"id":"del_mac_1","type":"delegation","target":"client","content":[{"type":"input_text","text":"查看最新日志"}]}}"#)
+        for _ in 0..<50 where !controlled.isWaiting {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(session.phase, .acting)
+
+        // Ack-filler spoken during delegation -> not persisted, phase stays .acting
+        ws.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"ack1","text":"好，我这就去看一下"}}"#)
+        ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"ack1","role":"assistant","transcript":"好，我这就去看一下"}}"#)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(session.phase, .acting)
+        let messagesDuringDelegation = workspace.conversations.first(where: { $0.id == convID })?.messages ?? []
+        XCTAssertFalse(messagesDuringDelegation.contains { $0.role == .assistant && $0.text.contains("这就去看一下") })
+
+        // User turn.done updates flushed bubble in-place (no duplicate)
+        ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"u1","role":"user","transcript":"查一下日志"}}"#)
+        try await Task.sleep(for: .milliseconds(40))
+        let userBubbles = (workspace.conversations.first(where: { $0.id == convID })?.messages ?? []).filter { $0.role == .user && !$0.isHiddenFromTimeline }
+        XCTAssertEqual(userBubbles.count, 1)
+
+        // Main brain finishes with visible reply -> phase returns to .listening, voice summary suppressed
+        workspace.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: "【主脑回复】没有异常错误。", in: convID)
+        controlled.complete(with: CodexRealtimeDelegationOutcome(text: "没有异常错误。", producedVisibleTimelineReply: true))
+        for _ in 0..<50 where session.phase != .listening || ws.recordedSent().isEmpty {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(session.phase, .listening)
+
+        ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"sum1","role":"assistant","transcript":"看完了，没有报错。"}}"#)
+        try await Task.sleep(for: .milliseconds(40))
+        let afterSummary = workspace.conversations.first(where: { $0.id == convID })?.messages ?? []
+        XCTAssertFalse(afterSummary.contains { $0.role == .assistant && $0.text == "看完了，没有报错。" })
+
+        // Ordinary chitchat turn persists normally
+        ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"u2","role":"user","transcript":"太好了"}}"#)
+        ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"a2","role":"assistant","transcript":"有需要再告诉我。"}}"#)
+        for _ in 0..<50 {
+            let msgs = workspace.conversations.first(where: { $0.id == convID })?.messages ?? []
+            if msgs.contains(where: { $0.role == .assistant && $0.text == "有需要再告诉我。" }) { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let finalMsgs = workspace.conversations.first(where: { $0.id == convID })?.messages ?? []
+        XCTAssertTrue(finalMsgs.contains { $0.role == .assistant && $0.text == "有需要再告诉我。" })
+
+        session.endCall()
+    }
+
+    func testDelegationAfterSwitchStaysInCallConversation() async throws {
+        let settings = makeSettings()
+        var config = try XCTUnwrap(settings.selectedProvider)
+        config.modelID = "voice-test"
+        try settings.saveProvider(config, apiKey: "test-key")
+        let original = DesktopConversation(title: "通话")
+        let other = DesktopConversation(title: "浏览")
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([original, other]),
+                                         provider: StubTextProvider(), initialConversations: [original, other])
+        workspace.select(original.id)
+        let transport = DesktopCascadedVoiceCallTransport(workspace: workspace)
+        defer { transport.stop() }
+        workspace.select(other.id)
+        try await transport.submitDelegationUtterance("只属于原会话", itemId: "d1")
+        XCTAssertEqual(workspace.selectedID, other.id)
+        XCTAssertTrue(workspace.conversations.first { $0.id == original.id }?.messages.contains { $0.isHiddenFromTimeline } == true)
+        XCTAssertTrue(workspace.selectedConversation?.messages.isEmpty == true)
+    }
+
+    #if !AMBER_MAC_PREVIEW
+    func testVoiceDelegationAndFinalTranscriptSurviveKMPReload() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = DesktopKMPConversationStorage(directory: directory)
+        let user = DesktopMessage(role: .user, text: "帮我")
+        var trigger = try DesktopKMPProvider().userMessage(id: UUID(), text: "内部任务", attachments: [])
+        try trigger.markVoiceDelegation(itemId: "delegation-1")
+        var conversation = DesktopConversation(title: "通话")
+        conversation.messages = [user, trigger]
+        let saved = try await storage.save(conversation)
+        let workspace = DesktopWorkspace(settings: makeSettings(), storage: storage,
+                                         provider: StubTextProvider(), initialConversations: [saved])
+        workspace.updateRealtimeVoiceTranscriptMessage(id: user.id, text: "帮我查日程", in: saved.id)
+        await workspace.persistence?.value
+        let reloaded = try await DesktopKMPConversationStorage(directory: directory).load(saved.id)
+        let rows = DesktopTranscriptTurnGrouping.projectRows(messages: try XCTUnwrap(reloaded).messages, hidesToolCalls: false)
+        XCTAssertEqual(rows.map(\.element.text), ["帮我查日程"])
+        XCTAssertTrue(reloaded?.messages.last?.isHiddenFromTimeline == true)
+    }
+    #endif
+
+    func testVoiceCallAcquiresAndReleasesSleepPreventionAcrossNormalFailureAndDeinit() async {
+        final class SpySleepPreventer: DesktopVoiceCallSleepPreventing, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _beginCount = 0
+            private var _endCount = 0
+            private var _isActive = false
+
+            var beginCount: Int { lock.withLock { _beginCount } }
+            var endCount: Int { lock.withLock { _endCount } }
+            var isActive: Bool { lock.withLock { _isActive } }
+
+            func begin() {
+                lock.withLock {
+                    _beginCount += 1
+                    _isActive = true
+                }
+            }
+
+            func end() {
+                lock.withLock {
+                    if _isActive {
+                        _endCount += 1
+                        _isActive = false
+                    }
+                }
+            }
+        }
+
+        final class FailingAudioPipeline: DesktopVoiceAudioPipelineControlling {
+            var currentRoute: VoiceAudioRoute = .speaker
+            var supportsAutomaticBargeIn = true
+            var isMuted = false
+            var onAudioBuffer: ((AVAudioPCMBuffer) -> Void)?
+            var onInputLevelChanged: ((Float) -> Void)?
+            var onSpeechActivityChanged: ((Bool) -> Void)?
+            var onBargeInDetected: (() -> Void)?
+            var onRouteChanged: ((VoiceAudioRoute) -> Void)?
+
+            func start() async throws { throw DesktopRuntimeError.message("simulated mic failure") }
+            func stop() {}
+            func setMuted(_ muted: Bool) { isMuted = muted }
+            func setAgentSpeaking(_ speaking: Bool, allowAutoBargeIn: Bool) {}
+            func playReadyCue() {}
+            func playSubtleThinkingCue() {}
+        }
+
+        let settings = makeSettings()
+        let conversation = DesktopConversation(title: "休眠保活测试")
+        let workspace = DesktopWorkspace(
+            settings: settings,
+            storage: DesktopMemoryConversationStorage([conversation]),
+            provider: StubTextProvider(),
+            initialConversations: [conversation]
+        )
+        let spy = SpySleepPreventer()
+
+        // 1. Normal start & hangup pairs begin/end cleanly
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubAudioPipeline(),
+            speechPlayer: DesktopSpeechPlayer(settings: settings, backend: StubSpeechBackend()),
+            asrFactory: { _ in StubASRService() },
+            transportFactory: { StubCascadedTransport() },
+            sleepPreventer: spy
+        )
+        await session.startCall(workspace: workspace)
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertEqual(spy.beginCount, 1)
+        XCTAssertTrue(spy.isActive)
+
+        session.endCall()
+        XCTAssertEqual(spy.endCount, 1)
+        XCTAssertFalse(spy.isActive)
+
+        // 2. Start failure releases sleep prevention immediately
+        let failingSession = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: FailingAudioPipeline(),
+            speechPlayer: DesktopSpeechPlayer(settings: settings, backend: StubSpeechBackend()),
+            asrFactory: { _ in StubASRService() },
+            transportFactory: { StubCascadedTransport() },
+            sleepPreventer: spy
+        )
+        await failingSession.startCall(workspace: workspace)
+        XCTAssertEqual(failingSession.phase, .failed)
+        XCTAssertEqual(spy.beginCount, 2)
+        XCTAssertEqual(spy.endCount, 2)
+        XCTAssertFalse(spy.isActive)
+
+        // 3. Deallocation mid-call releases sleep prevention via deinit
+        do {
+            var transientSession: DesktopVoiceCallSession? = DesktopVoiceCallSession(
+                permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+                audioPipeline: StubAudioPipeline(),
+                speechPlayer: DesktopSpeechPlayer(settings: settings, backend: StubSpeechBackend()),
+                asrFactory: { _ in StubASRService() },
+                transportFactory: { StubCascadedTransport() },
+                sleepPreventer: spy
+            )
+            await transientSession?.startCall(workspace: workspace)
+            XCTAssertTrue(spy.isActive)
+            transientSession = nil
+        }
+        XCTAssertEqual(spy.beginCount, 3)
+        XCTAssertEqual(spy.endCount, 3)
+        XCTAssertFalse(spy.isActive)
     }
 }

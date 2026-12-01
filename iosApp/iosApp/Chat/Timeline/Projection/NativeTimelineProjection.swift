@@ -58,7 +58,9 @@ struct NativeTimelineMessageFacts {
         let mailboxKind: String? = rawRole == MessageRole.user
             ? IosMailboxMessageBridge.shared.kind(message: message)
             : nil
-        let visible = rawRole != MessageRole.user || mailboxKind != "MESSAGE"
+        let isVoiceDelegationTrigger = rawRole == MessageRole.user
+            && ChatMessageProjector.isVoiceDelegationTrigger(message)
+        let visible = rawRole != MessageRole.user || (mailboxKind != "MESSAGE" && !isVoiceDelegationTrigger)
         let subAgentResult = rawRole == MessageRole.user && mailboxKind == "FINAL_ANSWER"
         let effectiveRole = subAgentResult ? MessageRole.assistant : rawRole
         let annotationsEmpty = message.annotations.isEmpty

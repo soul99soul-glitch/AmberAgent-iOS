@@ -58,7 +58,7 @@ struct ChatView: View {
     @State var multiDeviceSettingsInitialTab: AmberMultiDeviceTab? = nil
     @State var duetSelectedToolTarget: ToolDetailTarget?
     @State var activeMacApprovalCard: MacGatewayApprovalCardItem?
-    @State var voiceCallSession = VoiceCallSession()
+    @State var voiceCallSession = VoiceCallSession.appSession
     @Environment(IOSConversationStore.self)  var conversationStore
     @Environment(ConversationActivityCenter.self) var conversationActivityCenter
     @Environment(\.accessibilityReduceMotion)  var reduceMotion
@@ -642,7 +642,6 @@ struct ChatView: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .onDisappear {
-            voiceCallSession.endCall()
             personalContextPicker.cancelActiveRequest()
             SpecialistBotStore.shared.clearActiveViewedConversation(currentConversationIdString)
         }
@@ -748,10 +747,7 @@ struct ChatView: View {
             refreshChatListSummary()
             syncIslandPresentation()
         }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background {
-                voiceCallSession.endCall()
-            }
+        .onChange(of: scenePhase) { _, _ in
             updateSpecialistBotReadState()
             syncIslandPresentation()
         }
@@ -837,7 +833,6 @@ struct ChatView: View {
     }
 
     func handleConversationSwitch() {
-        voiceCallSession.endCall()
         composerState.localPendingReplyTo = nil
         composerState.scopedCloudReply = nil
         _ = composerState.takeUnifiedMacTarget()

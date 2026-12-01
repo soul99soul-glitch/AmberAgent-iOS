@@ -566,6 +566,7 @@ extension ChatViewModel {
             toolDeclarations.append(IOSMessageReactionToolCatalog.declaration)
             toolDeclarations.append(contentsOf: PersonalTodoToolCatalog.declarations)
             toolDeclarations.append(LeaveNoteToolCatalog.declaration)
+            if !isSpecialistBot { toolDeclarations.append(VoiceCallSession.toolDeclaration) }
         }
         // Agent 自配置 provider/model：非常驻 deferred；写密钥仅前台 + 审批。
         toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
@@ -643,6 +644,7 @@ extension ChatViewModel {
             ]
             if !isSpecialistBot {
                 residentTools.append(BotCollaborationToolCatalog.createToolName)
+                residentTools.append(VoiceCallTool.name)
             }
             exposureBridge.exposeToolNames(names: residentTools)
         }

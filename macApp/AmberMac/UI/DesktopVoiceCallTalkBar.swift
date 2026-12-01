@@ -10,14 +10,18 @@ struct DesktopVoiceCallTalkBar: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            if let caption = floatingCaptionLine, !caption.isEmpty, session.phase != .failed {
+            if let caption = floatingCaption, !caption.text.isEmpty, session.phase != .failed {
                 HStack(spacing: 8) {
-                    if session.phase == .acting || session.phase == .thinking {
+                    if caption.isNotice {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(DesktopTheme.accentInk)
+                    } else if caption.isStatus && (session.phase == .acting || session.phase == .thinking) {
                         ProgressView().controlSize(.mini)
                     }
-                    Text(caption)
+                    Text(caption.text)
                         .font(.system(size: 12.5))
-                        .foregroundStyle(session.phase == .acting ? DesktopTheme.accentInk : DesktopTheme.inkSecondary)
+                        .foregroundStyle(caption.isStatus && session.phase == .acting ? DesktopTheme.accentInk : DesktopTheme.inkSecondary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     Spacer(minLength: 0)
@@ -228,19 +232,25 @@ struct DesktopVoiceCallTalkBar: View {
         .desktopGlass(cornerRadius: 20)
     }
 
-    private var floatingCaptionLine: String? {
+    private struct FloatingCaption: Equatable {
+        let text: String
+        let isStatus: Bool
+        let isNotice: Bool
+    }
+
+    private var floatingCaption: FloatingCaption? {
         if let status = session.activeStatusLine, !status.isEmpty {
-            return status
+            return FloatingCaption(text: status, isStatus: true, isNotice: false)
         }
         if let fallback = session.fallbackNotice, !fallback.isEmpty {
-            return fallback
+            return FloatingCaption(text: fallback, isStatus: false, isNotice: true)
         }
         guard session.showLiveTranscript else { return nil }
         if session.phase == .speaking && !session.liveAgentCaption.isEmpty {
-            return session.liveAgentCaption
+            return FloatingCaption(text: session.liveAgentCaption, isStatus: false, isNotice: false)
         }
         if !session.liveUserTranscript.isEmpty {
-            return session.liveUserTranscript
+            return FloatingCaption(text: session.liveUserTranscript, isStatus: false, isNotice: false)
         }
         return nil
     }
@@ -250,7 +260,7 @@ struct DesktopVoiceCallTalkBar: View {
         switch session.phase {
         case .listening: return DesktopTheme.accent
         case .hearing: return Color.green
-        case .thinking, .acting, .speaking: return DesktopTheme.accent
+        case .thinking, .acting, .speaking, .reconnecting: return DesktopTheme.accent
         case .interrupted, .failed: return DesktopTheme.danger
         case .connecting, .idle, .ended: return DesktopTheme.inkTertiary
         }
@@ -264,6 +274,7 @@ struct DesktopVoiceCallTalkBar: View {
         case .acting: return "wrench.and.screwdriver.fill"
         case .speaking: return "waveform.circle.fill"
         case .interrupted: return "hand.raised.fill"
+        case .reconnecting: return "arrow.triangle.2.circlepath"
         case .connecting, .failed, .idle, .ended: return "phone.fill"
         }
     }
@@ -289,6 +300,7 @@ private struct DesktopVoiceFiveBars: View {
         case .speaking: return max(0.38, max(CGFloat(inputMeter.outputLevel), CGFloat(outputMeter.outputLevel)))
         case .thinking, .acting: return 0.34
         case .interrupted: return 0.24
+        case .reconnecting: return 0.18
         case .connecting, .failed, .idle, .ended: return 0.12
         }
     }
@@ -319,6 +331,7 @@ struct DesktopVoiceCallBottomGlow: View {
         if isMuted { return 0.05 }
         switch phase {
         case .connecting: return 0.08
+        case .reconnecting: return 0.14
         case .listening: return 0.12
         case .hearing: return 0.24
         case .thinking, .acting: return 0.18

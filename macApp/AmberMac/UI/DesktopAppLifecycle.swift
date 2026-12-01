@@ -46,7 +46,12 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
         }
         guard let id = info["conversationID"] as? String,
               let id = UUID(uuidString: id) else { return }
-        await notificationRouter.receive(conversationID: id)?.value
+        let request = response.notification.request
+        let autoDial = action == UNNotificationDefaultActionIdentifier
+            && !(request.trigger is UNPushNotificationTrigger)
+            && request.identifier == VoiceCallTool.invitationIdentifierPrefix + id.uuidString.lowercased()
+            && info["autoDial"] as? String == "true"
+        await notificationRouter.receive(conversationID: id, autoDial: autoDial)?.value
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

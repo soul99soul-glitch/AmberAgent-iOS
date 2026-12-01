@@ -30,6 +30,7 @@ struct AppShell: View {
     @State private var pendingAgentActivityURL: URL?
     @State private var pendingAppDeepLinkDestination: IOSAppDeepLink.Destination?
     @State private var pendingAppDeepLinkURL: URL?
+    @State private var pendingVoiceCallInvitation: String?
     @State private var isOpeningPendingAppDeepLink = false
     @State private var didBootstrapConversations = false
     @State private var didRunStartupRecovery = false
@@ -217,9 +218,34 @@ struct AppShell: View {
             IOSDeepLinkInbox.shared.installHandler { url in
                 enqueueAppURL(url)
             }
+            IOSDeepLinkInbox.shared.installVoiceCallHandler { id in
+                pendingVoiceCallInvitation = id
+            }
+            VoiceCallSession.startInsideApp = { id in
+                await startAgentVoiceCall(conversationID: id)
+            }
         }
         .onDisappear {
             IOSDeepLinkInbox.shared.removeHandler()
+            VoiceCallSession.startInsideApp = nil
+        }
+        .onChange(of: readyVoiceCallInvitation, initial: true) { _, id in
+            guard let id else { return }
+            pendingVoiceCallInvitation = nil
+            Task {
+                let result = await startAgentVoiceCall(conversationID: id, acceptedInvitation: true)
+                switch VoiceCallTool.resultStatus(result) {
+                case "conversation_unavailable":
+                    showVoiceCallInvitationError("这段对话已被删除或暂时无法打开。")
+                case "busy_in_other_conversation":
+                    showVoiceCallInvitationError("另一段对话正在通话，请先结束当前通话。")
+                default:
+                    break
+                }
+            }
+        }
+        .onChange(of: conversationStore.conversationSwitchedRevision) { _, _ in
+            VoiceCallSession.appSession.endIfConversationChanged(to: chatViewModel.currentConversationId?.toHexDashString())
         }
         .onReceive(NotificationCenter.default.publisher(for: .amberThemeTryOnTakenOver)) { notification in
             if let approval = notification.object as? AmberThemeTryOnApproval {
@@ -600,6 +626,47 @@ struct AppShell: View {
             pendingAppDeepLinkURL = url
             Task { await openPendingAppDeepLinkIfReady() }
         }
+    }
+
+    private var readyVoiceCallInvitation: String? {
+        didBootstrapConversations && scenePhase == .active ? pendingVoiceCallInvitation : nil
+    }
+
+    private func showVoiceCallInvitationError(_ message: String) {
+        conversationStore.publishUserVisibleError(.init(title: "暂时无法接通语音", message: message, severity: .warning))
+    }
+
+    private func startAgentVoiceCall(conversationID: String, acceptedInvitation: Bool = false) async -> String {
+        let session = VoiceCallSession.appSession
+        if let result = session.existingCallResult(conversationID: conversationID) { return result }
+        guard didBootstrapConversations,
+              let summary = conversationStore.summaries.first(where: {
+                  $0.id.toHexDashString() == conversationID
+              }) else { return VoiceCallTool.result("conversation_unavailable", ok: false) }
+        if conversationStore.currentConversation?.id != summary.id {
+            let revision = conversationStore.conversationSwitchedRevision
+            guard chatViewModel.prepareForConversationChange(to: summary.id),
+                  await conversationStore.selectConversationIfAvailable(id: summary.id, commitIf: {
+                      !Task.isCancelled && !session.isActive && UIApplication.shared.applicationState == .active
+                          && conversationStore.conversationSwitchedRevision == revision
+                  }) else {
+                if let result = session.existingCallResult(conversationID: conversationID) { return result }
+                return VoiceCallTool.result("conversation_unavailable", ok: false)
+            }
+            chatViewModel.reloadFromStore(reason: .conversationSwitch)
+        }
+        guard !Task.isCancelled else { return VoiceCallTool.result("cancelled", ok: false) }
+        if let result = session.existingCallResult(conversationID: conversationID) { return result }
+        guard UIApplication.shared.applicationState == .active else {
+            return VoiceCallTool.result("app_inactive", ok: false)
+        }
+        guard acceptedInvitation || VoiceCallSession.microphonePermission == "granted" else {
+            return VoiceCallTool.result("permission_required", ok: false, fields: ["permission": "microphone"])
+        }
+        if !rootRouter.isShowingChat { rootRouter.path = [.chat] }
+        await session.startInChat(viewModel: chatViewModel, sharedSettings: sharedSettings)
+        if session.toolEpoch(for: conversationID) != nil { return VoiceCallTool.result("started") }
+        return VoiceCallTool.result("start_failed", ok: false, fields: ["message": session.errorMessage ?? "通话未接通。"])
     }
 
     private func openPendingAppDeepLinkIfReady() async {

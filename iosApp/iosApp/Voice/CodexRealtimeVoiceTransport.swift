@@ -13,6 +13,7 @@ struct CodexRealtimeAudioLevels: Equatable, Sendable {
 protocol CodexRealtimePeerConnectionEngine: AnyObject {
     var onConnectionLost: ((String) -> Void)? { get set }
     var onRouteChanged: ((VoiceAudioRoute) -> Void)? { get set }
+    var onAudioInterruptionChanged: ((Bool) -> Void)? { get set }
 
     func connect(
         direct: Bool,
@@ -28,29 +29,60 @@ protocol CodexRealtimePeerConnectionEngine: AnyObject {
 
 // MARK: - Testable Amber Delegation Seam
 
+struct CodexRealtimeDelegationOutcome: Equatable, Sendable {
+    let text: String
+    let producedVisibleTimelineReply: Bool
+
+    init(text: String, producedVisibleTimelineReply: Bool = false) {
+        self.text = text
+        self.producedVisibleTimelineReply = producedVisibleTimelineReply
+    }
+}
+
 @MainActor
 protocol CodexRealtimeDelegationExecuting: AnyObject {
     func executeDelegation(
         prompt: String,
         onStatus: @escaping @MainActor (String?) -> Void
     ) async throws -> String
+    func executeDelegationWithOutcome(
+        itemId: String,
+        prompt: String,
+        onStatus: @escaping @MainActor (String?) -> Void
+    ) async throws -> CodexRealtimeDelegationOutcome
     func cancelActiveDelegation()
 }
 
+extension CodexRealtimeDelegationExecuting {
+    func executeDelegationWithOutcome(
+        itemId: String,
+        prompt: String,
+        onStatus: @escaping @MainActor (String?) -> Void
+    ) async throws -> CodexRealtimeDelegationOutcome {
+        let text = try await executeDelegation(prompt: prompt, onStatus: onStatus)
+        return CodexRealtimeDelegationOutcome(text: text, producedVisibleTimelineReply: false)
+    }
+}
+
 /// Bridges `delegation.created` back into Amber's live `ChatViewModel` / Mac / Cloud pipeline
-/// by reusing `CascadedVoiceCallTransport` (zero duplicated agent/tool orchestration).
+/// by reusing `CascadedVoiceCallTransport` with hidden delegation triggers and voice-bubble isolation.
 @MainActor
 final class AmberMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting {
     private let cascadedTransport: CascadedVoiceCallTransport
-    private var activeContinuation: CheckedContinuation<String, Error>?
+    private let localHangupForRemoteHost: (() -> String)?
+    private var activeContinuation: CheckedContinuation<CodexRealtimeDelegationOutcome, Error>?
+    private var submissionTask: Task<Void, Never>?
+    private var requestID: UUID?
     private var accumulatedText = ""
     private var statusHandler: (@MainActor (String?) -> Void)?
 
     init(
         viewModel: ChatViewModel,
         executionTarget: AmberComposerExecutionTarget,
-        isCloudMainDialogueActive: Bool
+        isCloudMainDialogueActive: Bool,
+        localHangupForRemoteHost: (() -> String)? = nil
     ) {
+        self.localHangupForRemoteHost = localHangupForRemoteHost
         self.cascadedTransport = CascadedVoiceCallTransport(
             viewModel: viewModel,
             executionTarget: executionTarget,
@@ -62,12 +94,32 @@ final class AmberMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting {
         prompt: String,
         onStatus: @escaping @MainActor (String?) -> Void
     ) async throws -> String {
+        try await executeDelegationWithOutcome(itemId: "delegation", prompt: prompt, onStatus: onStatus).text
+    }
+
+    func executeDelegationWithOutcome(
+        itemId: String,
+        prompt: String,
+        onStatus: @escaping @MainActor (String?) -> Void
+    ) async throws -> CodexRealtimeDelegationOutcome {
+        try Task.checkCancellation()
         cancelActiveDelegation()
+        if prompt == VoiceCallPromptPolicy.realtimeHangupCommand, let localHangupForRemoteHost {
+            return .init(text: localHangupForRemoteHost(), producedVisibleTimelineReply: false)
+        }
+        let requestID = UUID()
+        self.requestID = requestID
+        defer {
+            if self.requestID == requestID {
+                self.requestID = nil
+                submissionTask = nil
+            }
+        }
         accumulatedText = ""
         statusHandler = onStatus
 
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CodexRealtimeDelegationOutcome, Error>) in
                 self.activeContinuation = continuation
                 self.cascadedTransport.attach(callbacks: VoiceCallTransportCallbacks(
                     onAssistantTextDelta: { [weak self] delta in
@@ -77,9 +129,13 @@ final class AmberMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting {
                         guard let self, let cont = self.activeContinuation else { return }
                         self.activeContinuation = nil
                         self.statusHandler = nil
-                        let final = stripAssistantBubbleSplitMarkers(text: self.accumulatedText)
+                        let final = stripAssistantBubbleSplitMarkers(text: self.cascadedTransport.finalLocalReply ?? self.accumulatedText)
                             .trimmingCharacters(in: .whitespacesAndNewlines)
-                        cont.resume(returning: final.isEmpty ? "已完成处理。" : final)
+                        let outcome = CodexRealtimeDelegationOutcome(
+                            text: final.isEmpty ? "已完成处理。" : final,
+                            producedVisibleTimelineReply: !final.isEmpty
+                        )
+                        cont.resume(returning: outcome)
                     },
                     onAssistantTurnFailed: { [weak self] message in
                         guard let self, let cont = self.activeContinuation else { return }
@@ -92,12 +148,12 @@ final class AmberMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting {
                     }
                 ))
 
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
+                submissionTask = Task { @MainActor [weak self] in
+                    guard let self, !Task.isCancelled, self.requestID == requestID else { return }
                     do {
-                        try await self.cascadedTransport.submitUserUtterance(prompt)
+                        try await self.cascadedTransport.submitDelegationUtterance(prompt, delegationItemId: itemId)
                     } catch {
-                        if let cont = self.activeContinuation {
+                        if self.requestID == requestID, let cont = self.activeContinuation {
                             self.activeContinuation = nil
                             self.statusHandler = nil
                             cont.resume(throwing: error)
@@ -107,12 +163,15 @@ final class AmberMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting {
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.cancelActiveDelegation()
+                if self?.requestID == requestID { self?.cancelActiveDelegation() }
             }
         }
     }
 
     func cancelActiveDelegation() {
+        requestID = nil
+        submissionTask?.cancel()
+        submissionTask = nil
         cascadedTransport.cancelCurrentTurn()
         statusHandler = nil
         if let cont = activeContinuation {
@@ -201,10 +260,10 @@ private final class WebRTCPeerDelegateBridge: NSObject, RTCPeerConnectionDelegat
             reportLoss("实时语音网络通道已中断")
         case .disconnected:
             // Give ICE a brief window to recover from a transient Wi-Fi/cellular blip.
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [weak self, weak peerConnection] in
-                guard let self, let peerConnection else { return }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self else { return }
                 let stillDisconnected = self.lock.withLock {
-                    !self.closing && peerConnection.connectionState != .connected
+                    !self.closing && self.connectionState == .disconnected
                 }
                 if stillDisconnected {
                     self.reportLoss("实时语音网络连接已断开")
@@ -247,7 +306,7 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
         let audio = RTCAudioSessionConfiguration.webRTC()
         audio.category = AVAudioSession.Category.playAndRecord.rawValue
         audio.mode = AVAudioSession.Mode.voiceChat.rawValue
-        audio.categoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
+        audio.categoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
         RTCAudioSessionConfiguration.setWebRTC(audio)
     }()
 
@@ -269,18 +328,42 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
 
     var onConnectionLost: ((String) -> Void)?
     var onRouteChanged: ((VoiceAudioRoute) -> Void)?
+    var onAudioInterruptionChanged: ((Bool) -> Void)?
 
     private let connectTimeoutSeconds: TimeInterval
+    private let verifyAudioRecovery: @MainActor () async throws -> Void
+    private let interruptionRetryDelayNanoseconds: UInt64
     private var peer: RTCPeerConnection?
     private var bridge: WebRTCPeerDelegateBridge?
-    private var holdsAudioSession = false
+    // The shared audio queue owns the lease state, including hang-up during activation.
+    private final class AudioSessionLease: @unchecked Sendable {
+        enum State { case pending, active, released }
+        var state = State.pending
+    }
+
+    private var audioLease: AudioSessionLease?
+    private var holdsAudioSession: Bool { audioLease != nil }
     private var preferSpeaker = true
     private var inputMuted = false
     private var remoteVolume: Double = 1.0
+    private var isAudioInterrupted = false
+    private var interruptionRecoveryTask: Task<Void, Never>?
     private var observerTokens: [NSObjectProtocol] = []
 
-    init(connectTimeoutSeconds: TimeInterval = 12.0) {
+    init(
+        connectTimeoutSeconds: TimeInterval = 12.0,
+        verifyAudioRecovery: (@MainActor () async throws -> Void)? = nil,
+        interruptionRetryDelayNanoseconds: UInt64 = 350_000_000
+    ) {
         self.connectTimeoutSeconds = connectTimeoutSeconds
+        self.verifyAudioRecovery = verifyAudioRecovery ?? {
+            // WebRTC reactivates the existing session after interruptions and media resets.
+            // setActive(true) here would acquire a second counted activation on every recovery.
+            guard RTCAudioSession.sharedInstance().isActive else {
+                throw CodexRealtimeError.webRTCFailure("系统音频尚未恢复")
+            }
+        }
+        self.interruptionRetryDelayNanoseconds = interruptionRetryDelayNanoseconds
     }
 
     func connect(
@@ -317,8 +400,11 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
         self.peer = peer
 
         do {
-            try Self.activateAudioSession(preferSpeaker: preferSpeaker)
-            holdsAudioSession = true
+            let lease = AudioSessionLease()
+            audioLease = lease
+            try await Self.activateAudioSessionAsync(preferSpeaker: preferSpeaker, lease: lease)
+            guard self.peer === peer else { throw CancellationError() }
+            isAudioInterrupted = false
             installAudioSessionObservers()
 
             let micTrack = factory.audioTrack(with: factory.audioSource(with: constraints), trackId: "amber-mic")
@@ -383,7 +469,7 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
             bridge.markOpened()
             onRouteChanged?(currentAudioRoute())
         } catch {
-            close()
+            if self.peer === peer { close() }
             throw error
         }
     }
@@ -403,16 +489,21 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
         guard !route.isHeadworn else { return }
         preferSpeaker.toggle()
         let wantsSpeaker = preferSpeaker
-        let session = RTCAudioSession.sharedInstance()
-        session.lockForConfiguration()
-        defer { session.unlockForConfiguration() }
-        var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP]
-        if wantsSpeaker {
-            options.insert(.defaultToSpeaker)
+        VoiceAudioPipeline.enqueueAudioWork { [weak self] in
+            let session = RTCAudioSession.sharedInstance()
+            session.lockForConfiguration()
+            defer { session.unlockForConfiguration() }
+            var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP]
+            if wantsSpeaker {
+                options.insert(.defaultToSpeaker)
+            }
+            try? session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+            try? AVAudioSession.sharedInstance().overrideOutputAudioPort(wantsSpeaker ? .speaker : .none)
+            Task { @MainActor [weak self] in
+                guard let self, self.holdsAudioSession else { return }
+                self.onRouteChanged?(self.currentAudioRoute())
+            }
         }
-        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
-        try? AVAudioSession.sharedInstance().overrideOutputAudioPort(wantsSpeaker ? .speaker : .none)
-        onRouteChanged?(currentAudioRoute())
     }
 
     func currentAudioRoute() -> VoiceAudioRoute {
@@ -451,25 +542,43 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
     }
 
     func close() {
+        interruptionRecoveryTask?.cancel()
+        interruptionRecoveryTask = nil
+        isAudioInterrupted = false
         removeObservers()
         bridge?.markClosing()
         bridge = nil
         peer?.close()
         peer = nil
-        if holdsAudioSession {
-            holdsAudioSession = false
-            Self.deactivateAudioSession()
+        if let lease = audioLease {
+            audioLease = nil
+            Self.deactivateAudioSessionAsync(lease)
         }
     }
 
     // MARK: - Audio Session Helpers
 
-    private static func activateAudioSession(preferSpeaker: Bool) throws {
+    private static func activateAudioSessionAsync(preferSpeaker: Bool, lease: AudioSessionLease) async throws {
         _ = configureWebRTCAudioDefaults
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            VoiceAudioPipeline.enqueueAudioWork {
+                do {
+                    guard lease.state == .pending else { throw CancellationError() }
+                    try Self.activateAudioSessionOnWorkQueue(preferSpeaker: preferSpeaker)
+                    lease.state = .active
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func activateAudioSessionOnWorkQueue(preferSpeaker: Bool) throws {
         let rtcSession = RTCAudioSession.sharedInstance()
         rtcSession.lockForConfiguration()
         defer { rtcSession.unlockForConfiguration() }
-        var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP]
+        var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP]
         if preferSpeaker {
             options.insert(.defaultToSpeaker)
         }
@@ -488,12 +597,71 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
         BackgroundAudioKeepAlive.recordMediaSessionActivation()
     }
 
-    private static func deactivateAudioSession() {
-        let rtcSession = RTCAudioSession.sharedInstance()
-        rtcSession.lockForConfiguration()
-        defer { rtcSession.unlockForConfiguration() }
-        try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(false)
-        try? rtcSession.setActive(false)
+    private static func deactivateAudioSessionAsync(_ lease: AudioSessionLease) {
+        VoiceAudioPipeline.enqueueAudioWork {
+            let wasActive = lease.state == .active
+            lease.state = .released
+            guard wasActive else { return }
+            let rtcSession = RTCAudioSession.sharedInstance()
+            rtcSession.lockForConfiguration()
+            defer { rtcSession.unlockForConfiguration() }
+            try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(false)
+            try? rtcSession.setActive(false)
+        }
+    }
+
+    /// Exposed internally so unit tests can exercise transient interruption vs unrecoverable reactivation.
+    func handleAudioSessionInterruption(type: AVAudioSession.InterruptionType, forceActiveForTesting: Bool = false) {
+        guard holdsAudioSession || forceActiveForTesting else { return }
+        switch type {
+        case .began:
+            isAudioInterrupted = true
+            interruptionRecoveryTask?.cancel()
+            interruptionRecoveryTask = nil
+            onAudioInterruptionChanged?(true)
+        case .ended:
+            guard isAudioInterrupted else { return }
+            isAudioInterrupted = false
+            scheduleAudioSessionRecovery(
+                reasonOnFailure: "系统音频中断后未能恢复，请重试。",
+                forceActiveForTesting: forceActiveForTesting
+            )
+        @unknown default:
+            break
+        }
+    }
+
+    private func scheduleAudioSessionRecovery(reasonOnFailure: String, forceActiveForTesting: Bool = false) {
+        interruptionRecoveryTask?.cancel()
+        interruptionRecoveryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var recovered = false
+            for attempt in 0..<2 {
+                if attempt > 0, self.interruptionRetryDelayNanoseconds > 0 {
+                    try? await Task.sleep(nanoseconds: self.interruptionRetryDelayNanoseconds)
+                }
+                guard !Task.isCancelled, (self.holdsAudioSession || forceActiveForTesting), !self.isAudioInterrupted else {
+                    return
+                }
+                do {
+                    try await self.verifyAudioRecovery()
+                    recovered = true
+                    break
+                } catch {
+                    continue
+                }
+            }
+            guard !Task.isCancelled, (self.holdsAudioSession || forceActiveForTesting), !self.isAudioInterrupted else {
+                return
+            }
+            self.interruptionRecoveryTask = nil
+            if recovered {
+                self.onAudioInterruptionChanged?(false)
+                self.onRouteChanged?(self.currentAudioRoute())
+            } else {
+                self.onConnectionLost?(reasonOnFailure)
+            }
+        }
     }
 
     private func installAudioSessionObservers() {
@@ -512,9 +680,17 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
                 let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
                 Task { @MainActor [weak self] in
                     guard let self, let rawType,
-                          let type = AVAudioSession.InterruptionType(rawValue: rawType),
-                          type == .began else { return }
-                    self.onConnectionLost?("通话已被系统音频中断，请重试。")
+                          let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+                    self.handleAudioSessionInterruption(type: type)
+                }
+            }
+        )
+        observerTokens.append(
+            center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.holdsAudioSession, !self.isAudioInterrupted else { return }
+                    self.onAudioInterruptionChanged?(true)
+                    self.scheduleAudioSessionRecovery(reasonOnFailure: "系统音频服务已重置，请重试。")
                 }
             }
         )
@@ -570,6 +746,9 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
     private var callbacks: VoiceCallTransportCallbacks?
     private var isStopped = false
     private var activeDelegationTask: Task<Void, Never>?
+    private var finishedTurns: Set<String> = []
+    private var assistantTranscripts: [String: String] = [:]
+    private var acknowledgementIDs: Set<String> = []
     private var activeDelegationItemId: String?
     private var audioLevelPollTask: Task<Void, Never>?
     private var didReportDisconnect = false
@@ -601,6 +780,14 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
         peerEngine.onRouteChanged = { [weak self] route in
             self?.callbacks?.onAudioRouteChanged?(route)
         }
+        peerEngine.onAudioInterruptionChanged = { [weak self] interrupted in
+            guard let self, !self.isStopped else { return }
+            if interrupted {
+                self.callbacks?.onStatusChanged("音频暂时中断，等待恢复…", false)
+            } else if self.activeDelegationTask == nil {
+                self.callbacks?.onStatusChanged(nil, false)
+            }
+        }
         peerEngine.onConnectionLost = { [weak self] reason in
             self?.handleUnexpectedDisconnect(reason)
         }
@@ -610,10 +797,12 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
         } catch is CancellationError {
             stop()
             throw CancellationError()
-        } catch let error as CodexRealtimeError where error.shouldRetryDirectWebRTC && !isStopped {
+        } catch let error as CodexRealtimeError where error.shouldRetryDirectWebRTC
+            && VoiceCallReconnectPolicy.isRecoverable(error: error) && !isStopped && !Task.isCancelled {
             // Poki proxy/VPN penetration pattern: retry once with VPN & loopback adapters ignored.
             callbacks?.onStatusChanged("正在切换直连通道重试…", false)
             await signalingClient.disconnectSideband(sendCloseFrame: false)
+            guard !isStopped, !Task.isCancelled else { throw CancellationError() }
             peerEngine.close()
             do {
                 try await connectAttempt(direct: true)
@@ -626,6 +815,10 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
             throw error
         }
 
+        guard !isStopped, !Task.isCancelled else {
+            stop()
+            throw CancellationError()
+        }
         callbacks?.onStatusChanged(nil, false)
         callbacks?.onAudioRouteChanged?(peerEngine.currentAudioRoute())
         startAudioLevelPolling()
@@ -650,11 +843,18 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
     }
 
     func cancelCurrentTurn() {
+        let cancelledItemId = activeDelegationItemId
         activeDelegationTask?.cancel()
         activeDelegationTask = nil
         activeDelegationItemId = nil
         delegationExecutor.cancelActiveDelegation()
+        if let cancelledItemId {
+            callbacks?.onDelegationFinished?(cancelledItemId, false)
+        }
         callbacks?.onStatusChanged(nil, false)
+        if !isStopped && cancelledItemId != nil {
+            callbacks?.onRealtimePhaseChanged?(.listening)
+        }
     }
 
     func stop() {
@@ -665,10 +865,16 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
         cancelCurrentTurn()
         peerEngine.onConnectionLost = nil
         peerEngine.onRouteChanged = nil
+        peerEngine.onAudioInterruptionChanged = nil
         peerEngine.close()
         let client = signalingClient
+        let disconnected = didReportDisconnect
         Task {
-            await client.closeGracefully()
+            if disconnected {
+                await client.disconnectSideband(sendCloseFrame: false)
+            } else {
+                await client.closeGracefully()
+            }
         }
         callbacks = nil
     }
@@ -701,16 +907,16 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
             sessionId: call.sessionId,
             credentials: call.credentials,
             onEvent: { [weak self] event in
-                Task { @MainActor [weak self] in
-                    self?.handleServerEvent(event)
-                }
+                self?.handleServerEvent(event)
             },
             onDisconnect: { [weak self] reason in
-                Task { @MainActor [weak self] in
-                    self?.handleUnexpectedDisconnect(reason)
-                }
+                self?.handleUnexpectedDisconnect(reason)
             }
         )
+        if isStopped || Task.isCancelled {
+            await signalingClient.disconnectSideband()
+            throw CancellationError()
+        }
     }
 
     // MARK: - Frameless Bidi Event Dispatch
@@ -725,22 +931,35 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
                 callbacks?.onRealtimePhaseChanged?(.listening)
             }
 
-        case .inputTranscriptAdded(_, let text):
+        case .inputTranscriptAdded(let id, let text):
             guard !text.isEmpty else { return }
-            callbacks?.onUserTranscriptDelta?(text)
+            callbacks?.onUserTranscriptDelta?(id, text)
 
-        case .outputTranscriptAdded(_, let text):
+        case .outputTranscriptAdded(let id, let text):
             guard !text.isEmpty else { return }
-            callbacks?.onAssistantTextDelta(text)
+            let key = id ?? ""
+            assistantTranscripts[key, default: ""].append(text)
+            if activeDelegationItemId != nil { acknowledgementIDs.insert(key) }
+            if let onDelta = callbacks?.onAssistantTranscriptDelta {
+                onDelta(text, acknowledgementIDs.contains(key))
+            } else {
+                callbacks?.onAssistantTextDelta(text)
+            }
 
-        case .turnDone(let role, let transcript, _):
+        case .turnDone(let role, let transcript, let id):
+            if let id, !finishedTurns.insert(role.rawValue + ":" + id).inserted { return }
             let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             switch role {
             case .user:
-                callbacks?.onUserTurnCompleted?(trimmed)
+                callbacks?.onUserTurnCompleted?(id, trimmed)
             case .assistant:
-                callbacks?.onAssistantTranscriptCompleted?(trimmed)
-                callbacks?.onAssistantTurnCompleted()
+                let buffered = assistantTranscripts.removeValue(forKey: id ?? "") ?? ""
+                let wasAcknowledgement = acknowledgementIDs.remove(id ?? "") != nil
+                if let completed = callbacks?.onAssistantTranscriptCompleted {
+                    completed(trimmed.isEmpty ? buffered : trimmed, wasAcknowledgement)
+                } else {
+                    callbacks?.onAssistantTurnCompleted()
+                }
             case .unknown:
                 break
             }
@@ -749,8 +968,25 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
             guard target == "client" else { return }
             handleDelegationCreated(itemId: itemId, prompt: prompt)
 
-        case .error(_, let message):
-            callbacks?.onAssistantTurnFailed(message)
+        case .error(let code, let message):
+            let localized = CodexRealtimeErrorLocalizer.localizeServerError(code: code, rawMessage: message)
+            let normalizedCode = (code ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let lowered = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isUnrecoverableAccountError = normalizedCode.contains("auth")
+                || !VoiceCallReconnectPolicy.isRecoverable(reason: "\(normalizedCode) \(lowered)")
+            if isUnrecoverableAccountError {
+                handleUnexpectedDisconnect(localized, isRecoverable: false)
+                return
+            }
+            let isSessionDropped = normalizedCode.contains("session_expired")
+                || normalizedCode.contains("session_closed")
+                || normalizedCode.contains("session_not_found")
+                || (lowered.contains("session") && (lowered.contains("expired") || lowered.contains("closed") || lowered.contains("not found")))
+            if isSessionDropped {
+                handleUnexpectedDisconnect("语音会话已断开", isRecoverable: true)
+                return
+            }
+            callbacks?.onAssistantTurnFailed(localized)
 
         case .unknown:
             break
@@ -759,55 +995,73 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
 
     private func handleDelegationCreated(itemId: String, prompt: String) {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPrompt.isEmpty else { return }
+        guard !trimmedPrompt.isEmpty, activeDelegationItemId != itemId else { return }
 
+        let previousItemId = activeDelegationItemId
         activeDelegationTask?.cancel()
         delegationExecutor.cancelActiveDelegation()
+        if let previousItemId {
+            callbacks?.onDelegationFinished?(previousItemId, false)
+        }
         activeDelegationItemId = itemId
+        acknowledgementIDs.formUnion(assistantTranscripts.keys)
 
+        callbacks?.onDelegationStarted?(itemId)
         callbacks?.onStatusChanged("正在由 Amber 主脑处理任务…", true)
         callbacks?.onRealtimePhaseChanged?(.acting)
 
         activeDelegationTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, self.activeDelegationItemId == itemId else { return }
             do {
-                let result = try await self.delegationExecutor.executeDelegation(prompt: trimmedPrompt) { [weak self] status in
+                let outcome = try await self.delegationExecutor.executeDelegationWithOutcome(
+                    itemId: itemId,
+                    prompt: trimmedPrompt
+                ) { [weak self] status in
                     guard let self, !self.isStopped, self.activeDelegationItemId == itemId else { return }
                     self.callbacks?.onStatusChanged(status ?? "正在由 Amber 主脑处理任务…", true)
                 }
                 guard !Task.isCancelled, !self.isStopped, self.activeDelegationItemId == itemId else { return }
-                let cleanResult = result.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanResult = outcome.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 let payloadText = cleanResult.isEmpty ? "主脑已完成执行，但没有返回额外文本。" : cleanResult
-                try await self.signalingClient.sendDelegationContextAppend(
-                    delegationItemId: itemId,
-                    text: payloadText
-                )
+                var delivered = false
+                do {
+                    try await self.signalingClient.sendDelegationContextAppend(delegationItemId: itemId, text: payloadText)
+                    delivered = true
+                } catch {
+                    guard !Task.isCancelled, !self.isStopped, self.activeDelegationItemId == itemId else { return }
+                    self.callbacks?.onAssistantTurnFailed("主脑已处理，语音结果回传失败，请查看文字记录。")
+                }
                 guard !Task.isCancelled, !self.isStopped, self.activeDelegationItemId == itemId else { return }
-                self.activeDelegationItemId = nil
-                self.activeDelegationTask = nil
-                self.callbacks?.onStatusChanged(nil, false)
-            } catch is CancellationError {
-                return
+                self.callbacks?.onDelegationFinished?(itemId, delivered && outcome.producedVisibleTimelineReply)
             } catch {
-                guard !self.isStopped, self.activeDelegationItemId == itemId else { return }
-                let fallbackNote = "后台任务未能完成：\(error.localizedDescription)。请简短如实告诉用户。"
+                guard !Task.isCancelled, !self.isStopped, self.activeDelegationItemId == itemId else { return }
+                let reason = CodexRealtimeErrorLocalizer.localizeServerError(code: nil, rawMessage: error.localizedDescription)
+                self.callbacks?.onAssistantTurnFailed(reason)
                 try? await self.signalingClient.sendDelegationContextAppend(
                     delegationItemId: itemId,
-                    text: fallbackNote
+                    text: "后台任务未能完成：\(reason)。请简短如实告诉用户。"
                 )
-                self.activeDelegationItemId = nil
-                self.activeDelegationTask = nil
-                self.callbacks?.onStatusChanged(nil, false)
+                guard !Task.isCancelled, !self.isStopped, self.activeDelegationItemId == itemId else { return }
+                self.callbacks?.onDelegationFinished?(itemId, false)
             }
+            self.activeDelegationItemId = nil
+            self.activeDelegationTask = nil
+            self.callbacks?.onStatusChanged(nil, false)
+            self.callbacks?.onRealtimePhaseChanged?(.listening)
         }
     }
 
-    private func handleUnexpectedDisconnect(_ reason: String) {
+    private func handleUnexpectedDisconnect(_ reason: String, isRecoverable: Bool = true) {
         guard !isStopped, !didReportDisconnect else { return }
         didReportDisconnect = true
+        let onUnexpected = callbacks?.onUnexpectedDisconnect
         let onClosed = callbacks?.onConnectionClosed
-        stop()
-        onClosed?(reason)
+        defer { stop() }
+        if let onUnexpected {
+            onUnexpected(reason, isRecoverable)
+        } else {
+            onClosed?(reason)
+        }
     }
 
     private func startAudioLevelPolling() {

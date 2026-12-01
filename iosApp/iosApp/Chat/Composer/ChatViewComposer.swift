@@ -515,14 +515,9 @@ extension ChatView {
                                         onStartVoiceCall: {
                                             dismissKeyboard()
                                             Task { @MainActor in
-                                                let agentName = activeSpecialistBot?.name
-                                                    ?? AgentSoulStore.shared.displayName
-                                                await voiceCallSession.startCall(
+                                                await voiceCallSession.startInChat(
                                                     viewModel: viewModel,
-                                                    sharedSettings: sharedSettings,
-                                                    executionTarget: effectiveExecutionTarget,
-                                                    isCloudMainDialogueActive: isCloudMainDialogueActive,
-                                                    agentDisplayName: agentName
+                                                    sharedSettings: sharedSettings
                                                 )
                                             }
                                         },

@@ -195,13 +195,13 @@ final class BackgroundGenerationKeepAlive {
     static func isAudioKeepAlivePreferenceEnabled(
         defaults: UserDefaults = .standard,
         backgroundModes: [String] = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? [],
-        defaultEnabled: Bool = defaultAudioKeepAliveEnabled
+        experimentalBuild: Bool = defaultAudioKeepAliveEnabled
     ) -> Bool {
-        guard backgroundModes.contains("audio") else { return false }
+        guard experimentalBuild, backgroundModes.contains("audio") else { return false }
         if let stored = defaults.object(forKey: IOSExecutionPreferenceKeys.audioKeepAlive) as? Bool {
             return stored
         }
-        return defaultEnabled
+        return true
     }
 
     private static var defaultAudioKeepAliveEnabled: Bool {

@@ -66,7 +66,9 @@ extension ChatViewModel {
                     if self.isCurrentConversation(state.conversationId) {
                         self.bumpMessageRevision(reason: reason, lagAllowance: lagAllowance)
                     }
+                    taskSlot?.onVoiceUpdate?(reason)
                 },
+                hasLiveVoiceConsumer: { taskSlot?.onVoiceUpdate != nil },
                 setIsLoading: { [weak self] isLoading in
                     if isLoading { state.clearChildResultWait() }
                     if let taskSlot, let self {

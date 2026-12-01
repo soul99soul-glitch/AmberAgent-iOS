@@ -192,11 +192,41 @@ enum ChatTimelinePlanner {
     }
 }
 
+enum ChatVoiceDelegationMetadata {
+    static let itemIdKey = "amber.voice_delegation_item_id"
+
+    static func makeMetadata(delegationItemId: String) -> [String: Kotlinx_serialization_jsonJsonElement] {
+        let value = delegationItemId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = value.isEmpty ? "delegation" : value
+        let encoded = String(decoding: (try? JSONEncoder().encode(normalized)) ?? Data("\"\(normalized)\"".utf8), as: UTF8.self)
+        return [
+            itemIdKey: Kotlinx_serialization_jsonJson.companion.parseToJsonElement(string: encoded)
+        ]
+    }
+}
+
 enum ChatMessageProjector {
+    static func isVoiceDelegationTrigger(_ message: UIMessage) -> Bool {
+        guard message.role == MessageRole.user else { return false }
+        return message.parts.contains { part in
+            guard let textPart = part as? UIMessagePart.Text,
+                  let value = IosToolOutputJsonBridge.shared.metadataString(
+                      part: textPart,
+                      key: ChatVoiceDelegationMetadata.itemIdKey
+                  ) else {
+                return false
+            }
+            return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
     /// Internal progress stays in context; completed results have a dedicated
     /// agent-side card while retaining their provider transport role.
     static func isVisibleInTimeline(_ message: UIMessage) -> Bool {
         guard message.role == MessageRole.user else { return true }
+        if isVoiceDelegationTrigger(message) {
+            return false
+        }
         switch IosMailboxMessageBridge.shared.kind(message: message) {
         case "MESSAGE": return false
         default: return true

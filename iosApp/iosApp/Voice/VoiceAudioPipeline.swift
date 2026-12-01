@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import WebRTC
 
 /// Lightweight on-device Voice Activity Detector (energy RMS + zero-crossing rate).
 /// Pure value type so barge-in onset (`>= 220ms`) and silence detection are deterministically testable.
@@ -128,6 +129,7 @@ protocol VoiceAudioPipelineControlling: AnyObject {
 
     func start() async throws
     func stop()
+    func resumeAfterInterruption() async throws
     func setMuted(_ muted: Bool)
     func setAgentSpeaking(_ speaking: Bool, allowAutoBargeIn: Bool)
     func toggleSpeakerOverride()
@@ -135,6 +137,10 @@ protocol VoiceAudioPipelineControlling: AnyObject {
     /// (falling back to a light haptic if output volume is muted).
     func playReadyCue()
     func playSubtleThinkingCue()
+}
+
+extension VoiceAudioPipelineControlling {
+    func resumeAfterInterruption() async throws {}
 }
 
 /// Native Apple full-duplex voice audio pipeline:
@@ -169,9 +175,12 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     }
     private let engineState = EngineState()
     private var isRunning = false
+    private var isInterrupted = false
     private var generation = 0
     private var preferSpeaker = true
     private var observerTokens: [NSObjectProtocol] = []
+    private var configRecoveryTask: Task<Void, Never>?
+    private var recoveryID: UUID?
 
     /// State shared with the realtime audio tap callback, synchronized via a lock.
     private final class TapSharedState: @unchecked Sendable {
@@ -196,6 +205,9 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         guard !isRunning else { return }
         generation &+= 1
         let startGeneration = generation
+        isInterrupted = false
+        configRecoveryTask?.cancel()
+        configRecoveryTask = nil
         installObserversIfNeeded(generation: startGeneration)
         tapState.lock.withLock {
             tapState.isMuted = isMuted
@@ -204,11 +216,64 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
             tapState.lastSpeechState = false
         }
 
+        try await activateSessionAndStartEngine(generation: startGeneration)
+
+        guard generation == startGeneration, !Task.isCancelled else {
+            if generation == startGeneration { stop() }
+            throw CancellationError()
+        }
+        self.isRunning = true
+        refreshCurrentRoute()
+    }
+
+    func resumeAfterInterruption() async throws {
+        guard isRunning else { return }
+        let expectedGeneration = generation
+        let recovery = UUID()
+        recoveryID = recovery
+        defer { if recoveryID == recovery { recoveryID = nil } }
+        isInterrupted = false
+        configRecoveryTask?.cancel()
+        configRecoveryTask = nil
+        tapState.lock.withLock {
+            tapState.vad.reset()
+            tapState.lastSpeechState = false
+        }
+
+        var lastError: Error?
+        for attempt in 0..<2 {
+            if attempt > 0 {
+                try await Task.sleep(for: .milliseconds(350))
+            }
+            guard isRunning, generation == expectedGeneration, !isInterrupted, !Task.isCancelled else {
+                return
+            }
+            do {
+                try await activateSessionAndStartEngine(generation: expectedGeneration)
+                guard isRunning, generation == expectedGeneration, !isInterrupted else { return }
+                refreshCurrentRoute()
+                return
+            } catch {
+                lastError = error
+            }
+        }
+        if let lastError {
+            throw lastError
+        }
+    }
+
+    private func activateSessionAndStartEngine(generation startGeneration: Int) async throws {
         let preferSpeakerSnapshot = preferSpeaker
         let engineState = engineState
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
             Self.enqueueAudioWork { [self] in
                 do {
+                    if let existingEngine = engineState.engine {
+                        existingEngine.inputNode.removeTap(onBus: 0)
+                        existingEngine.stop()
+                        try? existingEngine.inputNode.setVoiceProcessingEnabled(false)
+                        engineState.engine = nil
+                    }
                     let session = AVAudioSession.sharedInstance()
                     try Self.configureSession(session, preferSpeaker: preferSpeakerSnapshot)
                     // Prevent iOS from swallowing ready tones and sensory feedback while recording.
@@ -239,18 +304,15 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                 }
             }
         }
-
-        guard generation == startGeneration, !Task.isCancelled else {
-            if generation == startGeneration { stop() }
-            throw CancellationError()
-        }
-        self.isRunning = true
-        refreshCurrentRoute()
     }
 
     func stop() {
         generation &+= 1
         isRunning = false
+        recoveryID = nil
+        isInterrupted = false
+        configRecoveryTask?.cancel()
+        configRecoveryTask = nil
         removeObservers()
         let engineState = engineState
         onInputLevelChanged?(0)
@@ -384,7 +446,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
             let copiedBuffer = Self.copyPCMBuffer(buffer)
 
             Task { @MainActor [weak self] in
-                guard let self, self.isRunning, self.generation == generation else { return }
+                guard let self, self.isRunning, !self.isInterrupted, self.generation == generation else { return }
                 if let copiedBuffer {
                     self.onAudioBuffer?(copiedBuffer.buffer)
                 }
@@ -422,10 +484,16 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         guard observerTokens.isEmpty else { return }
         let center = NotificationCenter.default
         observerTokens.append(
-            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+                let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
                 Task { @MainActor [weak self] in
                     guard let self, self.generation == generation else { return }
                     self.refreshCurrentRoute()
+                    if let rawReason,
+                       let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason),
+                       reason == .oldDeviceUnavailable || reason == .newDeviceAvailable || reason == .routeConfigurationChange {
+                        self.scheduleEngineRecoveryIfNeeded(expectedGeneration: generation)
+                    }
                 }
             }
         )
@@ -435,10 +503,76 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                 Task { @MainActor [weak self] in
                     guard let self, self.generation == generation, let rawType,
                           let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
-                    self.onSessionInterrupted?(type == .began)
+                    if type == .began {
+                        self.isInterrupted = true
+                        self.configRecoveryTask?.cancel()
+                        self.configRecoveryTask = nil
+                        self.pauseEngineForInterruption()
+                        self.onSessionInterrupted?(true)
+                    } else if type == .ended, self.isInterrupted {
+                        self.isInterrupted = false
+                        self.onSessionInterrupted?(false)
+                    }
                 }
             }
         )
+        observerTokens.append(
+            center.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == generation else { return }
+                    self.scheduleEngineRecoveryIfNeeded(expectedGeneration: generation)
+                }
+            }
+        )
+        observerTokens.append(
+            center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == generation, self.isRunning, !self.isInterrupted else { return }
+                    self.isInterrupted = true
+                    self.configRecoveryTask?.cancel()
+                    self.configRecoveryTask = nil
+                    self.pauseEngineForInterruption()
+                    self.onSessionInterrupted?(true)
+                    self.isInterrupted = false
+                    self.onSessionInterrupted?(false)
+                }
+            }
+        )
+    }
+
+    private func pauseEngineForInterruption() {
+        let engineState = engineState
+        onInputLevelChanged?(0)
+        Self.enqueueAudioWork {
+            engineState.cuePlayer?.stop()
+            engineState.cuePlayer = nil
+            if let existingEngine = engineState.engine {
+                existingEngine.inputNode.removeTap(onBus: 0)
+                existingEngine.stop()
+                try? existingEngine.inputNode.setVoiceProcessingEnabled(false)
+                engineState.engine = nil
+            }
+        }
+    }
+
+    private func scheduleEngineRecoveryIfNeeded(expectedGeneration: Int) {
+        guard isRunning, !isInterrupted, recoveryID == nil, generation == expectedGeneration else { return }
+        configRecoveryTask?.cancel()
+        configRecoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, !Task.isCancelled, self.isRunning, !self.isInterrupted,
+                  self.generation == expectedGeneration else { return }
+            let engineState = self.engineState
+            let needsRestart = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                Self.enqueueAudioWork {
+                    continuation.resume(returning: engineState.engine?.isRunning != true)
+                }
+            }
+            guard needsRestart, !Task.isCancelled, self.isRunning, !self.isInterrupted,
+                  self.generation == expectedGeneration else { return }
+            self.onSessionInterrupted?(true)
+            self.onSessionInterrupted?(false)
+        }
     }
 
     private func removeObservers() {
@@ -487,6 +621,57 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         return WAVAudioEncoder.encodeMono16BitPCM(samples: pcm, sampleRate: sampleRate)
     }
 
+    /// Generates a crisp ~200ms low "du" beep in memory for unexpected disconnect -> auto-reconnect start.
+    nonisolated static func makeReconnectingCueWAV() -> Data {
+        let sampleRate = 16_000
+        let duration = 0.20
+        let frameCount = Int(Double(sampleRate) * duration)
+        var pcm: [Int16] = []
+        pcm.reserveCapacity(frameCount)
+        let attackFrames = Double(sampleRate) * 0.015
+        let releaseFrames = Double(sampleRate) * 0.035
+        for i in 0..<frameCount {
+            let t = Double(i) / Double(sampleRate)
+            let progress = Double(i) / Double(max(1, frameCount - 1))
+            let freq = 350.0 - 45.0 * progress // Gentle low-mid "du" drop (350Hz -> 305Hz)
+            let attack = min(1.0, Double(i) / max(1.0, attackFrames))
+            let release = min(1.0, Double(frameCount - 1 - i) / max(1.0, releaseFrames))
+            let envelope = attack * release
+            let fundamental = sin(2.0 * .pi * freq * t)
+            let warmth = 0.18 * sin(2.0 * .pi * (freq * 2.0) * t)
+            let sample = (fundamental + warmth) * envelope * 0.34
+            pcm.append(Int16(max(-32767, min(32767, sample * 32767.0))))
+        }
+        return WAVAudioEncoder.encodeMono16BitPCM(samples: pcm, sampleRate: sampleRate)
+    }
+
+    /// Generates a distinct ~310ms double low tone in memory when reconnect retries are exhausted.
+    nonisolated static func makeDisconnectedCueWAV() -> Data {
+        let sampleRate = 16_000
+        let tone1Frames = Int(Double(sampleRate) * 0.11)
+        let gapFrames = Int(Double(sampleRate) * 0.07)
+        let tone2Frames = Int(Double(sampleRate) * 0.13)
+        let totalFrames = tone1Frames + gapFrames + tone2Frames
+        var pcm: [Int16] = []
+        pcm.reserveCapacity(totalFrames)
+
+        func appendTone(frames: Int, freq: Double) {
+            let attack = Double(sampleRate) * 0.012
+            let release = Double(sampleRate) * 0.025
+            for i in 0..<frames {
+                let t = Double(i) / Double(sampleRate)
+                let env = min(1.0, Double(i) / max(1.0, attack)) * min(1.0, Double(frames - 1 - i) / max(1.0, release))
+                let sample = (sin(2.0 * .pi * freq * t) + 0.14 * sin(2.0 * .pi * freq * 2.0 * t)) * env * 0.34
+                pcm.append(Int16(max(-32767, min(32767, sample * 32767.0))))
+            }
+        }
+
+        appendTone(frames: tone1Frames, freq: 320.0)
+        pcm.append(contentsOf: repeatElement(Int16(0), count: gapFrames))
+        appendTone(frames: tone2Frames, freq: 235.0)
+        return WAVAudioEncoder.encodeMono16BitPCM(samples: pcm, sampleRate: sampleRate)
+    }
+
     /// Generates a tiny 140ms soft warm sine chime in memory for long tool waits.
     private nonisolated static func makeSoftThinkingChimeWAV() -> Data {
         let sampleRate = 16_000
@@ -503,5 +688,152 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
             pcm.append(Int16(max(-32767, min(32767, sample * 32767.0))))
         }
         return WAVAudioEncoder.encodeMono16BitPCM(samples: pcm, sampleRate: sampleRate)
+    }
+}
+
+// MARK: - Unified Lightweight Voice Call Cue Player (WebRTC + Cascaded)
+
+enum VoiceCallCueTone: String, Equatable, Sendable {
+    /// Light ascending "ding" when reconnected / ready to speak.
+    case ready
+    /// Short low ~200ms "du" + light haptic when an unexpected drop begins auto-reconnect.
+    case reconnecting
+    /// Distinct double low tone when all reconnect attempts fail or call drops unrecoverably.
+    case disconnected
+}
+
+@MainActor
+protocol VoiceCallCuePlaying: AnyObject {
+    func play(_ tone: VoiceCallCueTone)
+    func stop()
+}
+
+/// Shared off-main-thread cue synthesizer/player usable across both WebRTC (realtime)
+/// and cascaded voice calls. Synthesizes PCM WAV strictly in memory, ensures audio
+/// session audibility even in background/lock-screen reconnect windows, and safely
+/// falls back to haptics when system volume is muted or very low without ever blocking.
+@MainActor
+final class VoiceCallCuePlayer: VoiceCallCuePlaying {
+    private final class PlaybackState: @unchecked Sendable {
+        var player: AVAudioPlayer?
+        var generation = 0
+        var holdsAudioSession = false
+        var keepAliveOwner: String?
+
+        func release() {
+            player?.stop()
+            player = nil
+            if holdsAudioSession {
+                holdsAudioSession = false
+                let rtcSession = RTCAudioSession.sharedInstance()
+                rtcSession.lockForConfiguration()
+                defer { rtcSession.unlockForConfiguration() }
+                try? rtcSession.setActive(false)
+            }
+            if let owner = keepAliveOwner {
+                keepAliveOwner = nil
+                Task { @MainActor in BackgroundAudioKeepAlive.shared.resume(for: owner) }
+            }
+        }
+    }
+
+    private nonisolated static let readyWAV = VoiceAudioPipeline.makeReadyCueWAV()
+    private nonisolated static let reconnectingWAV = VoiceAudioPipeline.makeReconnectingCueWAV()
+    private nonisolated static let disconnectedWAV = VoiceAudioPipeline.makeDisconnectedCueWAV()
+
+    private let state = PlaybackState()
+
+    func play(_ tone: VoiceCallCueTone) {
+        let wav: Data
+        let volume: Float
+        let ensureSessionActive: Bool
+        let alwaysEmitLightHaptic: Bool
+        let fallbackHaptic: AmberHapticEvent
+
+        switch tone {
+        case .ready:
+            wav = Self.readyWAV
+            volume = 0.30
+            ensureSessionActive = false
+            alwaysEmitLightHaptic = false
+            fallbackHaptic = .lightImpact
+        case .reconnecting:
+            wav = Self.reconnectingWAV
+            volume = 0.36
+            ensureSessionActive = true
+            alwaysEmitLightHaptic = true
+            fallbackHaptic = .lightImpact
+        case .disconnected:
+            wav = Self.disconnectedWAV
+            volume = 0.36
+            ensureSessionActive = true
+            alwaysEmitLightHaptic = false
+            fallbackHaptic = .warning
+        }
+
+        if alwaysEmitLightHaptic {
+            AmberHaptics.trigger(.lightImpact)
+        }
+
+        let owner = ensureSessionActive ? "voice-cue-\(UUID().uuidString)" : nil
+        if let owner { BackgroundAudioKeepAlive.shared.suspend(for: owner) }
+        let playbackState = state
+        VoiceAudioPipeline.enqueueAudioWork {
+            playbackState.generation &+= 1
+            let currentGen = playbackState.generation
+            playbackState.release()
+            playbackState.keepAliveOwner = owner
+
+            let session = AVAudioSession.sharedInstance()
+            if ensureSessionActive, session.outputVolume > 0.02 {
+                let rtcSession = RTCAudioSession.sharedInstance()
+                rtcSession.lockForConfiguration()
+                defer { rtcSession.unlockForConfiguration() }
+                if session.category != .playAndRecord {
+                    try? rtcSession.setCategory(.playAndRecord, mode: .voiceChat, options: [
+                        .defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP
+                    ])
+                }
+                if (try? rtcSession.setActive(true)) != nil {
+                    playbackState.holdsAudioSession = true
+                    BackgroundAudioKeepAlive.recordMediaSessionActivation()
+                }
+            }
+
+            if session.outputVolume > 0.02,
+               !ensureSessionActive || playbackState.holdsAudioSession,
+               let player = try? AVAudioPlayer(data: wav) {
+                player.volume = volume
+                player.prepareToPlay()
+                if player.play() {
+                    playbackState.player = player
+                    let clearDelay = player.duration + 0.10
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + clearDelay) {
+                        Task { @MainActor in
+                            VoiceAudioPipeline.enqueueAudioWork {
+                                guard playbackState.generation == currentGen else { return }
+                                playbackState.release()
+                            }
+                        }
+                    }
+                    return
+                }
+            }
+
+            playbackState.release()
+            if !alwaysEmitLightHaptic {
+                Task { @MainActor in
+                    AmberHaptics.trigger(fallbackHaptic)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        let playbackState = state
+        VoiceAudioPipeline.enqueueAudioWork {
+            playbackState.generation &+= 1
+            playbackState.release()
+        }
     }
 }

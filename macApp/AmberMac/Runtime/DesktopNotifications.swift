@@ -28,6 +28,7 @@ enum DesktopNotificationAction {
     private weak var workspace: DesktopWorkspace?
     private var openMainWindow: (@MainActor () -> Void)?
     private var pendingConversationID: UUID?
+    private var pendingAutoDial = false
     private var routingTask: Task<Void, Never>?
 
     @discardableResult
@@ -38,8 +39,9 @@ enum DesktopNotificationAction {
     }
 
     @discardableResult
-    func receive(conversationID: UUID) -> Task<Void, Never>? {
+    func receive(conversationID: UUID, autoDial: Bool = false) -> Task<Void, Never>? {
         pendingConversationID = conversationID
+        pendingAutoDial = autoDial
         return routePending()
     }
 
@@ -50,10 +52,18 @@ enum DesktopNotificationAction {
         let task = Task { [weak self] in
             await workspace.waitUntilLoaded()
             guard !Task.isCancelled, let self, self.pendingConversationID == id else { return }
+            let autoDial = self.pendingAutoDial
             self.pendingConversationID = nil
             self.routingTask = nil
             openMainWindow()
-            if workspace.summaries.contains(where: { $0.id == id }) { workspace.select(id) }
+            if autoDial {
+                let result = await workspace.startAgentVoiceCall(conversationID: id, acceptedInvitation: true)
+                switch VoiceCallTool.resultStatus(result) {
+                case "conversation_unavailable": workspace.errorMessage = "语音邀请对应的会话已删除或暂时无法打开。"
+                case "busy_in_other_conversation": workspace.errorMessage = "另一段对话正在通话，请先结束当前通话。"
+                default: break
+                }
+            } else if workspace.summaries.contains(where: { $0.id == id }) { workspace.select(id) }
             else { workspace.errorMessage = "通知对应的会话已删除，任务记录仍可在工作台查看。" }
         }
         routingTask = task
@@ -93,6 +103,9 @@ extension DesktopNotificationDelivery {
         let content = UNMutableNotificationContent()
         content.title = title; content.body = body
         content.sound = .default
+        if identifier.hasPrefix(VoiceCallTool.invitationIdentifierPrefix) {
+            content.interruptionLevel = .timeSensitive
+        }
         content.userInfo = userInfo
         if let category { content.categoryIdentifier = category }
         try await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
@@ -127,6 +140,25 @@ extension DesktopScheduleRunRecord {
     private(set) var lastDeliveryError: String?
     @ObservationIgnored private let settings: DesktopSettings
     @ObservationIgnored private let delivery: any DesktopNotificationDelivery
+
+    func sendVoiceCallInvitation(conversationID: UUID) async -> String {
+        guard await delivery.isAuthorized() else {
+            return VoiceCallTool.result("permission_required", ok: false, fields: ["permission": "notifications"])
+        }
+        guard !Task.isCancelled else { return VoiceCallTool.result("cancelled", ok: false) }
+        let id = conversationID.uuidString.lowercased()
+        let identifier = VoiceCallTool.invitationIdentifierPrefix + id
+        delivery.remove(identifiers: [identifier])
+        do {
+            try await delivery.send(
+                identifier: identifier, title: VoiceCallTool.invitationTitle, body: VoiceCallTool.invitationBody,
+                userInfo: VoiceCallTool.invitationInfo(conversationID: id)
+            )
+            return VoiceCallTool.result("notification_sent")
+        } catch {
+            return VoiceCallTool.result("notification_failed", ok: false, fields: ["message": error.localizedDescription])
+        }
+    }
     @ObservationIgnored private var handledRuns: Set<UUID> = []
 
     init(settings: DesktopSettings, delivery: any DesktopNotificationDelivery = DesktopSystemNotificationDelivery()) {

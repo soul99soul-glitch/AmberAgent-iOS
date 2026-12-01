@@ -237,7 +237,7 @@ struct ChatToolDetailSheet: View {
 
     @ViewBuilder private var toolSections: some View {
         section("工具") {
-            Text(tool.toolName.isEmpty ? friendlyName : tool.toolName)
+            Text(tool.toolName.isEmpty || tool.toolName == VoiceCallTool.name ? localizedFriendlyName : tool.toolName)
                 .font(.system(.footnote, design: .monospaced))
                 .foregroundStyle(AmberTheme.muted)
                 .lineLimit(nil)
@@ -613,6 +613,7 @@ struct ChatToolDetailSheet: View {
     }
 
     private var friendlyName: String {
+        if tool.toolName == VoiceCallTool.name { return VoiceCallTool.title(for: tool.input) }
         if IOSPhoneControlToolCatalog.isPhoneTool(name: tool.toolName)
             || tool.toolName == IOSPhoneControlToolCatalog.preflightToolName {
             return ChatToolStepModel.friendlyToolTitle(tool.toolName, executed: executed)

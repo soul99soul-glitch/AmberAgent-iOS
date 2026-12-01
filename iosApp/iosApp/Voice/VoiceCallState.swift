@@ -6,6 +6,8 @@ import Observation
 enum VoiceCallPhase: String, Equatable, Sendable {
     case idle
     case connecting
+    /// Automatically reconnecting after a recoverable unexpected drop while preserving call state.
+    case reconnecting
     /// Ready and waiting for the user to start speaking.
     case listening
     /// User speech actively detected (VAD / live partial transcript).
@@ -24,7 +26,7 @@ enum VoiceCallPhase: String, Equatable, Sendable {
 
     var isActive: Bool {
         switch self {
-        case .connecting, .listening, .hearing, .thinking, .acting, .speaking, .interrupted:
+        case .connecting, .reconnecting, .listening, .hearing, .thinking, .acting, .speaking, .interrupted:
             return true
         case .idle, .failed, .ended:
             return false
@@ -45,6 +47,7 @@ enum VoiceCallPhase: String, Equatable, Sendable {
         switch self {
         case .idle: "未通话"
         case .connecting: "正在接通…"
+        case .reconnecting: "正在重连…"
         case .listening: "正在聆听"
         case .hearing: "听见你在说…"
         case .thinking: "正在思考"
@@ -206,6 +209,10 @@ enum VoiceBargeInPolicy {
 /// for the current conversation, and immediately revoked upon hang-up.
 enum VoiceCallPromptPolicy {
     static let sectionName = "voiceCall"
+    static let realtimeHangupCommand = #"voice_call(action="end")"#
+    static let realtimeHangupInstruction = """
+    - 当用户明确说“挂了吧”“拜拜”“先这样”或要求结束通话，先简短自然道别，随即发起 client 委派，委派 prompt 只填写 \\(realtimeHangupCommand)，请 Amber 主脑执行。挂断交给工具，别假装已经挂断。委派结果已安排挂断时，无需再播报。
+    """
 
     static let spokenStylePrompt = """
     【语音通话模式（仅本通电话生效）】
@@ -215,6 +222,140 @@ enum VoiceCallPromptPolicy {
     3. 如果需要给出代码、链接、长清单或详细工具结果，口头提炼 1–2 句核心重点，并自然说明“完整内容我放到文字记录里了”。
     4. 区分停顿指令与轻附和：若用户明确说“停”“先别发了”“先取消”，立即中止当前回复或任务并简短确认；若仅是极短附和（如“嗯”“好的”），保持自然节奏，不要把它当成打断或新需求反复追问。
     """
+}
+
+enum VoiceCallTool {
+    static let name = "voice_call"
+    static let invitationIdentifierPrefix = "amber.voice-call-invitation."
+    static let invitationTitle = "Amber 邀请你语音通话"
+    static let invitationBody = "点按接通语音。"
+    static let description = "发起、结束或查询 Amber 语音通话。仅当用户明确要求语音通话或明确同意语音联系时调用 start。用户要求挂断时调用 end，默认等当前回复播完再挂断。在标准语音中，调用 end 后用一句自然的告别语作为最终回复。"
+    static let schema = #"{"type":"object","properties":{"action":{"type":"string","enum":["start","end","status"]},"reason":{"type":"string"},"immediate":{"type":"boolean","default":false,"description":"仅用于 end，立即挂断并跳过告别播报"}},"required":["action"],"additionalProperties":false}"#
+
+    enum Action: String, Decodable {
+        case start, end, status
+
+        var title: String {
+            switch self {
+            case .start: "发起语音通话"
+            case .end: "结束语音通话"
+            case .status: "查看通话状态"
+            }
+        }
+    }
+
+    struct Request: Decodable {
+        let action: Action
+        let reason: String?
+        let immediate: Bool?
+
+        static func parse(_ input: String) -> Self? {
+            try? JSONDecoder().decode(Self.self, from: Data(input.utf8))
+        }
+    }
+
+    static func title(for input: String) -> String {
+        Request.parse(input)?.action.title ?? "语音通话"
+    }
+
+    static func result(_ status: String, ok: Bool = true, fields: [String: Any] = [:]) -> String {
+        var payload = fields
+        payload["ok"] = ok
+        payload["status"] = status
+        let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        return data.map { String(decoding: $0, as: UTF8.self) } ?? #"{"ok":false,"status":"encoding_failed"}"#
+    }
+
+    static func resultStatus(_ result: String) -> String? {
+        let fields = try? JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any]
+        return fields?["status"] as? String
+    }
+
+    static func status(
+        phase: VoiceCallPhase, realtime: Bool, conversationID: String?, appActive: Bool, microphone: String
+    ) -> String {
+        result("ok", fields: [
+            "in_call": phase.isActive,
+            "mode": realtime ? "realtime" : "standard",
+            "phase": phase.rawValue,
+            "conversation_id": conversationID as Any? ?? NSNull(),
+            "app_active": appActive,
+            "microphone_permission": microphone,
+        ])
+    }
+
+    static func invitationInfo(conversationID: String) -> [String: String] {
+        ["conversationID": conversationID, "autoDial": "true"]
+    }
+}
+
+@MainActor
+final class VoiceCallGracefulHangup {
+    private var timeout: Task<Void, Never>?
+    private var completion: Task<Void, Never>?
+    private var end: (() -> Void)?
+    private var realtimeSegmentFinished = false
+    private var realtimeOutputActive = false
+
+    var isPending: Bool { end != nil }
+
+    func request(realtime: Bool, end: @escaping () -> Void) {
+        guard self.end == nil else { return }
+        self.end = end
+        timeout = task(after: realtime ? .seconds(5) : .seconds(10))
+        if realtime { finishRealtimeIfQuiet() }
+    }
+
+    func finish(after delay: Duration) {
+        guard end != nil, completion == nil else { return }
+        completion = task(after: delay)
+    }
+
+    func realtimeTurnBegan() {
+        realtimeSegmentFinished = false
+        completion?.cancel()
+        completion = nil
+    }
+
+    func realtimeTurnFinished() {
+        realtimeSegmentFinished = true
+        finishRealtimeIfQuiet()
+    }
+
+    func updateRealtimeOutput(level: Float) {
+        let active = level >= 0.015
+        guard realtimeOutputActive != active else { return }
+        realtimeOutputActive = active
+        if active {
+            completion?.cancel()
+            completion = nil
+        } else {
+            finishRealtimeIfQuiet()
+        }
+    }
+
+    func reset() {
+        timeout?.cancel()
+        completion?.cancel()
+        timeout = nil
+        completion = nil
+        end = nil
+        realtimeSegmentFinished = false
+        realtimeOutputActive = false
+    }
+
+    private func finishRealtimeIfQuiet() {
+        if realtimeSegmentFinished && !realtimeOutputActive { finish(after: .seconds(1)) }
+    }
+
+    private func task(after delay: Duration) -> Task<Void, Never> {
+        Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self, let end = self.end else { return }
+            reset()
+            end()
+        }
+    }
 }
 
 /// Lightweight registry tracking which conversations currently have an active voice call
@@ -274,11 +415,11 @@ struct VoiceCallTransportCallbacks {
     /// Reports `(statusLine, isToolOrActionActive)` so the session cleanly separates `.thinking` vs `.acting`.
     var onStatusChanged: (String?, Bool) -> Void
     /// Optional realtime full-duplex user transcript delta (e.g. `input_transcript.added`).
-    var onUserTranscriptDelta: ((String) -> Void)? = nil
+    var onUserTranscriptDelta: ((String?, String) -> Void)? = nil
     /// Optional completed user turn transcript (e.g. `turn.done` with `role == "user"`).
-    var onUserTurnCompleted: ((String) -> Void)? = nil
+    var onUserTurnCompleted: ((String?, String) -> Void)? = nil
     /// Optional completed assistant turn transcript (e.g. `turn.done` with `role == "assistant"`).
-    var onAssistantTranscriptCompleted: ((String) -> Void)? = nil
+    var onAssistantTranscriptCompleted: ((String, Bool) -> Void)? = nil
     /// Optional direct phase signal for full-duplex realtime transports (e.g. `.listening` / `.hearing` / `.speaking` / `.acting`).
     var onRealtimePhaseChanged: ((VoiceCallPhase) -> Void)? = nil
     /// Optional live audio levels `(inputLevel, outputLevel)` in `0...1` for WebRTC calls.
@@ -287,6 +428,14 @@ struct VoiceCallTransportCallbacks {
     var onAudioRouteChanged: ((VoiceAudioRoute) -> Void)? = nil
     /// Optional unexpected transport disconnection notice.
     var onConnectionClosed: ((String) -> Void)? = nil
+    /// Optional delegation lifecycle hooks so realtime sessions can flush user speech
+    /// before main-brain execution and suppress duplicate ack-filler / summary bubbles.
+    var onDelegationStarted: ((String) -> Void)? = nil
+    var onDelegationFinished: ((String, Bool) -> Void)? = nil
+    /// Optional unexpected disconnect hook carrying explicit `(reason, isRecoverable)`.
+    var onUnexpectedDisconnect: ((String, Bool) -> Void)? = nil
+    /// Realtime caption delta with acknowledgement classification for transcript persistence.
+    var onAssistantTranscriptDelta: ((String, Bool) -> Void)? = nil
 }
 
 /// Minimal extensible transport seam for voice calls.

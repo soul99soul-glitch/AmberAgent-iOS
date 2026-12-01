@@ -357,14 +357,16 @@ struct IOSOpenAICompatibleProviderSummary: Identifiable, Equatable, Sendable {
 extension IOSSharedSettingsStore {
     static let voiceSettingsDefaultsKey = "app.amber.ios.voiceSettings.v1"
 
-    var voiceSettings: IOSVoiceSettings {
-        get {
-            guard let data = defaults.data(forKey: Self.voiceSettingsDefaultsKey),
-                  let decoded = try? JSONDecoder().decode(IOSVoiceSettings.self, from: data) else {
-                return IOSVoiceSettings()
-            }
-            return decoded
+    static func readVoiceSettings(defaults: UserDefaults = .standard) -> IOSVoiceSettings {
+        guard let data = defaults.data(forKey: voiceSettingsDefaultsKey),
+              let decoded = try? JSONDecoder().decode(IOSVoiceSettings.self, from: data) else {
+            return IOSVoiceSettings()
         }
+        return decoded
+    }
+
+    var voiceSettings: IOSVoiceSettings {
+        get { Self.readVoiceSettings(defaults: defaults) }
         set {
             guard let data = try? JSONEncoder().encode(newValue) else { return }
             defaults.set(data, forKey: Self.voiceSettingsDefaultsKey)

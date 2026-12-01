@@ -366,6 +366,7 @@ final class DesktopWorkspace {
         var assistantID: UUID?
         var prefixIDs: [UUID]
         var ownedMessageIDs: [UUID]
+        var onVoiceReplyFinished: ((DesktopMessage?) -> Void)?
         let usesTools: Bool
         var task: Task<Void, Never>?
         var lastCheckpoint: Date

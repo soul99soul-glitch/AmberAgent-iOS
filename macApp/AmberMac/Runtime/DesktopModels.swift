@@ -732,6 +732,33 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     var replyTo: DesktopReplyTo? = nil
     var reactions: [String: DesktopMessageReactionState] = [:]
     var botRelay: DesktopBotRelayMetadata? = nil
+    /// Marks internal user trigger messages (such as Codex Realtime main-brain delegations)
+    /// that stay in LLM context while remaining hidden from the visible chat transcript.
+    var isHiddenFromTimeline = false
+
+    private static let voiceDelegationKey = "amber.voice_delegation_item_id"
+
+    mutating func markVoiceDelegation(itemId: String) throws {
+        // Provider-generated triggers are single text messages. Keep the marker in the
+        // canonical text part so KMP storage, exports and iOS all see the same metadata.
+        var root: [String: Any] = ["id": id.uuidString.lowercased(), "role": "user"]
+        if let canonicalJSON {
+            guard let decoded = try JSONSerialization.jsonObject(with: Data(canonicalJSON.utf8)) as? [String: Any] else {
+                throw DesktopRuntimeError.message("无法保存语音委派消息。")
+            }
+            root = decoded
+        }
+        var parts = root["parts"] as? [[String: Any]] ?? [["type": "text", "text": text]]
+        guard let index = parts.firstIndex(where: { $0["type"] as? String == "text" }) else {
+            throw DesktopRuntimeError.message("语音委派缺少文本。")
+        }
+        var metadata = parts[index]["metadata"] as? [String: Any] ?? [:]
+        metadata[Self.voiceDelegationKey] = itemId
+        parts[index]["metadata"] = metadata
+        root["parts"] = parts
+        canonicalJSON = String(decoding: try JSONSerialization.data(withJSONObject: root), as: UTF8.self)
+        isHiddenFromTimeline = true
+    }
 
     var variantIndex: Int { variantIDs.firstIndex(of: id) ?? 0 }
     var variantCount: Int { max(1, variantIDs.count) }
@@ -747,7 +774,8 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
          originRef: DesktopMessageOriginRef? = nil,
          replyTo: DesktopReplyTo? = nil,
          reactions: [String: DesktopMessageReactionState] = [:],
-         botRelay: DesktopBotRelayMetadata? = nil) {
+         botRelay: DesktopBotRelayMetadata? = nil,
+         isHiddenFromTimeline: Bool = false) {
         self.id = id
         self.role = role
         self.text = text
@@ -768,12 +796,14 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         self.replyTo = replyTo
         self.reactions = reactions
         self.botRelay = botRelay
+        self.isHiddenFromTimeline = isHiddenFromTimeline
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, reasoning, state, canonicalJSON, unsupportedPartCount
         case variantIDs, editableTextPartIndex, editableText, estimatedTokens
         case images, videos, audios, tools, parts, originRef, replyTo, reactions, botRelay
+        case isHiddenFromTimeline
     }
 
     init(from decoder: any Decoder) throws {
@@ -798,6 +828,16 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         replyTo = try container.decodeIfPresent(DesktopReplyTo.self, forKey: .replyTo)
         reactions = try container.decodeIfPresent([String: DesktopMessageReactionState].self, forKey: .reactions) ?? [:]
         botRelay = try container.decodeIfPresent(DesktopBotRelayMetadata.self, forKey: .botRelay)
+        isHiddenFromTimeline = try container.decodeIfPresent(Bool.self, forKey: .isHiddenFromTimeline) ?? false
+        if role == .user, let canonicalJSON, canonicalJSON.contains(Self.voiceDelegationKey),
+           let root = try? JSONSerialization.jsonObject(with: Data(canonicalJSON.utf8)) as? [String: Any],
+           let parts = root["parts"] as? [[String: Any]] {
+            isHiddenFromTimeline = isHiddenFromTimeline || parts.contains { part in
+                guard part["type"] as? String == "text",
+                      let value = (part["metadata"] as? [String: Any])?[Self.voiceDelegationKey] as? String else { return false }
+                return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+        }
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -822,6 +862,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         try container.encodeIfPresent(replyTo, forKey: .replyTo)
         if !reactions.isEmpty { try container.encode(reactions, forKey: .reactions) }
         try container.encodeIfPresent(botRelay, forKey: .botRelay)
+        if isHiddenFromTimeline { try container.encode(true, forKey: .isHiddenFromTimeline) }
     }
 
     /// Ordered content parts preserving the exact sequence of text, images, media, and tools across

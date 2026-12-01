@@ -92,6 +92,10 @@ struct DesktopToolActivity: Equatable {
             action = ("正在更新形象人设", "已更新形象人设"); detail = string("display_name", "displayName")
         case "react_to_message":
             action = ("正在回应消息表情", "已回应消息表情"); detail = string("emoji")
+        case VoiceCallTool.name:
+            let title = VoiceCallTool.title(for: tool.input)
+            action = ("正在" + title, title)
+            englishAction = action
         case "bot_create":
             action = ("正在创建专职 Bot", "已创建专职 Bot"); detail = string("name")
         case "bot_list":
@@ -272,6 +276,10 @@ enum DesktopTranscriptTurnGrouping {
         var index = 0
         while index < messages.count {
             let current = messages[index]
+            if current.isHiddenFromTimeline {
+                index += 1
+                continue
+            }
             guard current.role == .assistant else {
                 result.append((offset: index, element: current))
                 index += 1

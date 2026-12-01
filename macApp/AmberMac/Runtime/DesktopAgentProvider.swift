@@ -118,7 +118,7 @@ import CryptoKit
         var input = try bridge.agentRequestHistory(messages: bridge.messages(json: DesktopJSON.encode(messages)))
         // Scheduled runs carry their own policy; they never see the tools that create or edit tasks.
         let scheduling = scheduler != nil && context.approvalPolicy == nil
-        let declarations = DesktopToolRegistry.agentDeclarations(
+        var declarations = DesktopToolRegistry.agentDeclarations(
             toolsEnabled: context.toolsEnabled,
             subagentsEnabled: context.subagentsEnabled,
             scheduling: scheduling,
@@ -136,10 +136,15 @@ import CryptoKit
                 return context.executeNoteTool != nil
             }
             if declaration.name == DesktopMessageReactionTool.toolName { return context.applyLocalReaction != nil }
+            if declaration.name == VoiceCallTool.name { return context.executeVoiceCall != nil }
             return !context.isSpecialistBot || declaration.name != "agent_soul_update"
+        }
+        if !context.toolsEnabled, context.executeVoiceCall != nil {
+            declarations.append(DesktopToolRegistry.voiceCallDeclaration)
         }
         let tools = try bridge.declarations(json: Self.schemaJSON(declarations))
         let exposure = IosToolExposureBridge(tools: tools)
+        if context.executeVoiceCall != nil { exposure.exposeToolNames(names: [VoiceCallTool.name]) }
         if context.toolsEnabled {
             var residentTools = ["agent_soul_get", DesktopMessageReactionTool.toolName,
                                  DesktopCurrentTime.toolName,
@@ -191,7 +196,8 @@ import CryptoKit
                     approvalPolicy: context.approvalPolicy, historySnapshot: context.historySnapshot,
                     isSpecialistBot: context.isSpecialistBot, relayHop: context.relayHop,
                     executeBotTool: context.executeBotTool, applyLocalReaction: context.applyLocalReaction,
-                    executeTodoTool: context.executeTodoTool, executeNoteTool: context.executeNoteTool)
+                    executeTodoTool: context.executeTodoTool, executeNoteTool: context.executeNoteTool,
+                    executeVoiceCall: context.executeVoiceCall)
                 if scheduling { executor.scheduler = scheduler }
                 let sink = DesktopEngineTranscript(input: input, responseID: responseID, generation: generation)
                 let ledger = DesktopEngineLedger(tasks: tasks, runID: id)
@@ -578,6 +584,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)?
     let executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)?
     let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
+    let executeVoiceCall: (@MainActor @Sendable (String) async -> String)?
     /// Only for conversation runs; nil makes `schedule_*` unavailable even if a model names them.
     weak var scheduler: DesktopScheduler?
 
@@ -589,6 +596,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         DesktopPersonalTodoTools.completeToolName,
         DesktopPersonalTodoTools.listToolName,
         DesktopLeaveNoteTool.toolName,
+        VoiceCallTool.name,
         DesktopBotCollaborationConstants.botCreateToolName,
         DesktopBotCollaborationConstants.botListToolName,
         DesktopBotCollaborationConstants.botSendMessageToolName
@@ -603,7 +611,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)? = nil,
         applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)? = nil,
         executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)? = nil,
-        executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)? = nil) {
+        executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)? = nil,
+        executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil) {
         self.approvalPolicy = approvalPolicy
         self.isSpecialistBot = isSpecialistBot
         self.relayHop = relayHop
@@ -611,6 +620,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         self.applyLocalReaction = applyLocalReaction
         self.executeTodoTool = executeTodoTool
         self.executeNoteTool = executeNoteTool
+        self.executeVoiceCall = executeVoiceCall
         self.runID = runID; self.owner = owner; self.tasks = tasks; self.files = files
         self.knowledge = knowledge; self.mcp = mcp; self.declarations = declarations
         self.exposure = exposure; self.sourceMessageIDs = sourceMessageIDs
@@ -751,6 +761,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     let allowed = await MainActor.run { knowledge.allSkills.first(where: { $0.name == name && $0.enabled })?.allowedTools ?? [] }
                     scopeLock.withLock { skillScope.apply(allowed) }
                 }
+            case VoiceCallTool.name:
+                guard let executeVoiceCall else { return .failed("当前会话不支持语音通话控制。") }
+                output = await executeVoiceCall(tool.input)
             case DesktopMessageReactionTool.toolName:
                 guard let applyLocalReaction else {
                     return .failed("当前会话不支持本机表情回应。")

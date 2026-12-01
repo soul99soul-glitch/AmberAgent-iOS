@@ -880,6 +880,9 @@ enum IOSToolEffectClassMapping {
     }
 
     static func forToolName(_ toolName: String, input: String) -> IOSToolEffectClass {
+        if toolName == VoiceCallTool.name {
+            return VoiceCallTool.Request.parse(input)?.action == .status ? .pure : .sideEffect
+        }
         if toolName == IOSWakeToolCatalog.list { return .pure }
         if IOSShortcutAuthoringToolCatalog.toolNames.contains(toolName) { return .pure }
         if toolName == IOSWakeToolCatalog.schedule || toolName == IOSWakeToolCatalog.cancel { return .sideEffect }

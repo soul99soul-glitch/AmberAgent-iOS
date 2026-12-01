@@ -47,10 +47,9 @@ def declared_privacy(path, label):
 
 
 background_modes = info.get("UIBackgroundModes", [])
-if "audio" in background_modes:
-    errors.append("stable release must not declare the audio background mode")
-if "processing" not in background_modes:
-    errors.append("BGContinuedProcessingTask requires the processing background mode")
+if set(background_modes) != {"audio", "processing"}:
+    errors.append("stable background modes must contain only audio (voice calls) and processing")
+
 
 ats = info.get("NSAppTransportSecurity", {})
 if ats.get("NSAllowsArbitraryLoads") is True:

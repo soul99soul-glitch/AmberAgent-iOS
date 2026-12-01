@@ -9,7 +9,7 @@ struct DesktopSkillToolScope: Sendable {
     }
     func permits(_ name: String) -> Bool {
         if ["tool_search", "tools_list", "use_skill", "agent_soul_get", "agent_soul_update",
-            "react_to_message", "bot_create", "bot_list", "bot_send_message",
+            "react_to_message", "bot_create", "bot_list", "bot_send_message", VoiceCallTool.name,
             DesktopCurrentTime.toolName,
             DesktopPersonalTodoTools.addToolName,
             DesktopPersonalTodoTools.completeToolName,
@@ -83,7 +83,13 @@ enum DesktopToolRegistry {
         DesktopPersonalTodoTools.completeDeclaration,
         DesktopPersonalTodoTools.listDeclaration,
         DesktopLeaveNoteTool.declaration,
+        voiceCallDeclaration,
     ]
+
+    static let voiceCallDeclaration = DesktopToolDeclaration(
+        name: VoiceCallTool.name, description: VoiceCallTool.description,
+        parametersJSON: VoiceCallTool.schema, needsApproval: false
+    )
 
     static let reactToMessageDeclaration = DesktopToolDeclaration(
         name: "react_to_message",
@@ -192,6 +198,7 @@ enum DesktopToolRegistry {
         "todo_add",
         "todo_complete",
         "leave_note",
+        VoiceCallTool.name,
         "memory_tool",
         "memory_write",
     ]
@@ -305,6 +312,8 @@ enum DesktopToolRegistry {
              "todo_add", "todo_complete", "leave_note": return .idempotent
         case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar": return .networkRead
         case "memory_tool": return memoryEffect(arguments)
+        case VoiceCallTool.name:
+            return VoiceCallTool.Request.parse(arguments)?.action == .status ? .pure : .sideEffect
         default: return .sideEffect
         }
     }

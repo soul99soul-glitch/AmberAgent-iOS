@@ -21,8 +21,10 @@ struct DesktopToolCallCard: View {
 
             if expanded {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(tool.name).font(.system(size: 11, design: .monospaced)).foregroundStyle(DesktopTheme.inkTertiary)
-                        .textSelection(.enabled)
+                    if tool.name != VoiceCallTool.name {
+                        Text(tool.name).font(.system(size: 11, design: .monospaced)).foregroundStyle(DesktopTheme.inkTertiary)
+                            .textSelection(.enabled)
+                    }
                     if let pluginSummary = DesktopToolCallPreview.pluginSummary(for: tool) {
                         HStack(spacing: 8) {
                             Image(systemName: pluginSummary.symbol)
@@ -107,7 +109,7 @@ struct DesktopToolCallCard: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
-            .help(tool.name)
+            .help(tool.name == VoiceCallTool.name ? activity.title : tool.name)
             .accessibilityLabel("\(expanded ? "收起" : "展开")：\(activity.title)\(activity.detail.map { " " + $0 } ?? "")")
         }
 
@@ -304,9 +306,11 @@ struct DesktopTurnToolProgressBar: View {
                                     .foregroundStyle(DesktopTheme.ink)
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
-                                Text(tool.name)
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(DesktopTheme.inkTertiary)
+                                if tool.name != VoiceCallTool.name {
+                                    Text(tool.name)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(DesktopTheme.inkTertiary)
+                                }
                             }
                             if !tool.output.isEmpty {
                                 Text(DesktopToolCallCard.prettyJSON(tool.output))

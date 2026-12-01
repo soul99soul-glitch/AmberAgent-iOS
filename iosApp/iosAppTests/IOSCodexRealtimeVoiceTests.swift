@@ -395,13 +395,30 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         var reassembled = ""
         for payload in payloads {
             let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
-            XCTAssertEqual(obj["type"] as? String, "delegation.context_append")
+            XCTAssertEqual(obj["type"] as? String, "delegation.context.append")
             XCTAssertEqual(obj["delegation_item_id"] as? String, "del_42")
-            let chunkText = try XCTUnwrap(obj["text"] as? String)
+            XCTAssertNil(obj["text"])
+            let content = try XCTUnwrap(obj["content"] as? [[String: Any]])
+            XCTAssertEqual(content.count, 1)
+            XCTAssertEqual(content.first?["type"] as? String, "input_text")
+            let chunkText = try XCTUnwrap(content.first?["text"] as? String)
             XCTAssertLessThanOrEqual(chunkText.utf8.count, 500)
             reassembled.append(chunkText)
         }
         XCTAssertEqual(reassembled, sample)
+
+        let sessionPayloads = CodexRealtimeWireProtocol.makeSessionContextAppendPayloads(
+            text: "补充一条上下文",
+            channel: .speakable
+        )
+        XCTAssertEqual(sessionPayloads.count, 1)
+        let sessionObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(sessionPayloads[0].utf8)) as? [String: Any])
+        XCTAssertEqual(sessionObj["type"] as? String, "session.context.append")
+        XCTAssertEqual(sessionObj["channel"] as? String, "speakable")
+        XCTAssertNil(sessionObj["text"])
+        let sessionContent = try XCTUnwrap(sessionObj["content"] as? [[String: Any]])
+        XCTAssertEqual(sessionContent.first?["type"] as? String, "input_text")
+        XCTAssertEqual(sessionContent.first?["text"] as? String, "补充一条上下文")
     }
 
     // MARK: - End-to-End Transport: Direct VPN Retry + Delegation Loop + Timeline Sync + Close
@@ -485,9 +502,12 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         var reassembledResult = ""
         for raw in sentDelegationPayloads {
             let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
-            XCTAssertEqual(json["type"] as? String, "delegation.context_append")
+            XCTAssertEqual(json["type"] as? String, "delegation.context.append")
             XCTAssertEqual(json["delegation_item_id"] as? String, "del_weather_1")
-            let text = try XCTUnwrap(json["text"] as? String)
+            XCTAssertNil(json["text"])
+            let content = try XCTUnwrap(json["content"] as? [[String: Any]])
+            XCTAssertEqual(content.first?["type"] as? String, "input_text")
+            let text = try XCTUnwrap(content.first?["text"] as? String)
             XCTAssertLessThanOrEqual(text.utf8.count, 500)
             reassembledResult.append(text)
         }
@@ -766,7 +786,652 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         XCTAssertTrue(errorText.contains("全能模式"))
     }
 
+    func testRealtimeErrorLocalizationAutoClearAndDelegationTimelineDeduplication() async throws {
+        // 1. Prompt hardening & error localizer
+        let instructions = CodexRealtimePromptBuilder.buildInstructions(agentName: "Amber")
+        XCTAssertTrue(instructions.contains("不要假装正在看屏幕"))
+        XCTAssertTrue(instructions.contains("第一时间如实口头告知用户"))
+        XCTAssertEqual(
+            CodexRealtimeErrorLocalizer.localizeServerError(code: "invalid_request_error", rawMessage: "Invalid value: 'delegation.context_append'"),
+            "实时语音服务未接受这次请求，请重试。"
+        )
+        XCTAssertEqual(
+            CodexRealtimeErrorLocalizer.localizeServerError(code: "rate_limit_exceeded", rawMessage: "Too many requests"),
+            "实时语音请求过于频繁，请稍后再试。"
+        )
+
+        // 2. Hidden delegation trigger filtering (timeline + initial_items)
+        let hiddenTrigger = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: .user,
+            parts: [IosToolOutputJsonBridge.shared.textPart(
+                text: "改写后的内部委派指令",
+                metadata: ChatVoiceDelegationMetadata.makeMetadata(delegationItemId: "del_hidden")
+            )],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        XCTAssertTrue(ChatMessageProjector.isVoiceDelegationTrigger(hiddenTrigger))
+        XCTAssertFalse(ChatMessageProjector.isVisibleInTimeline(hiddenTrigger))
+        XCTAssertFalse(NativeTimelineMessageFacts(message: hiddenTrigger).isVisibleInTimeline)
+        XCTAssertTrue(CodexRealtimePromptBuilder.buildInitialItems(from: [hiddenTrigger]).isEmpty)
+
+        // 3. Full realtime call: non-silent localized error notice + auto-clear + delegation ack-filler & summary deduplication
+        let sharedSettings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+        let creds = CodexRealtimeCredentials(accessToken: "tok", accountId: "acct", providerId: "codex-1")
+        let answerSDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+        let okResponse = HTTPURLResponse(
+            url: CodexRealtimeWireProtocol.makeCreateCallURL(),
+            statusCode: 201,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Location": "https://chatgpt.com/backend-api/codex/realtime/calls/rtc_dedup_01"]
+        )!
+        let fakeSocket = FakeWebSocketConnection()
+        let signalingClient = CodexRealtimeSignalingClient(
+            credentialProvider: StubCredentialProvider(result: .success(creds)),
+            httpTransport: StubHTTPTransport(responses: [(Data(answerSDP.utf8), okResponse)]),
+            webSocketConnector: ScriptedWebSocketConnector(outcomes: [.success(fakeSocket)])
+        )
+        let peerEngine = StubRealtimePeerEngine(failFirstDirectFalse: false)
+        let controlledExecutor = ControlledDelegationExecutor()
+        let transport = CodexRealtimeVoiceTransport(
+            signalingClient: signalingClient,
+            peerEngine: peerEngine,
+            delegationExecutor: controlledExecutor,
+            voice: .cove,
+            instructions: instructions
+        )
+        let session = VoiceCallSession(
+            permissionChecker: StubRealtimePermissionChecker(granted: true),
+            audioPipeline: UnusedAudioPipelineSpy(),
+            ttsPlayer: IOSTTSPlayer(),
+            transportFactory: { transport },
+            fallbackNoticeAutoClearSeconds: 0.15
+        )
+
+        await session.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        XCTAssertEqual(session.phase, .listening)
+
+        // Server English error -> localized Chinese fallbackNotice (non-silent) -> auto-clears
+        fakeSocket.pushIncoming(#"{"type":"error","error":{"code":"invalid_request_error","message":"Invalid value: 'delegation.context_append'. Supported values are: 'delegation.context.append'."}}"#)
+        try await waitUntil { session.fallbackNotice == "实时语音服务未接受这次请求，请重试。" }
+        XCTAssertNil(session.errorMessage)
+        try await waitUntil { session.fallbackNotice == nil }
+
+        // Immediate clear on new user speech
+        fakeSocket.pushIncoming(#"{"type":"error","error":{"code":"timeout","message":"Request timed out"}}"#)
+        try await waitUntil { session.fallbackNotice == "实时语音响应超时，请稍后再试。" }
+        fakeSocket.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"u1","text":"帮我查日程"}}"#)
+        try await waitUntil { session.fallbackNotice == nil && session.phase == .hearing }
+
+        // Delegation starts before user turn.done -> flushes user bubble synchronously & enters .acting
+        fakeSocket.pushIncoming(#"{"type":"delegation.created","item":{"id":"del_1","type":"delegation","target":"client","content":[{"type":"input_text","text":"查询用户今天的日程"}]}}"#)
+        try await waitUntil { controlledExecutor.isWaiting && session.phase == .acting }
+
+        // Ack-filler spoken during delegation -> live caption only, NOT persisted to timeline, phase stays .acting
+        fakeSocket.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"ack1","text":"好的，我马上查一下"}}"#)
+        try await waitUntil { session.liveAgentCaption.contains("马上查一下") }
+        XCTAssertEqual(session.phase, .acting)
+        // Main brain finishes with a visible authoritative reply -> phase recovers to .listening
+        vm.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: "【主脑权威回复】下午三点有产品评审会。")
+        controlledExecutor.complete(with: CodexRealtimeDelegationOutcome(text: "下午三点有产品评审会。", producedVisibleTimelineReply: true))
+        try await waitUntil { session.phase == .listening && !fakeSocket.sentPayloads().isEmpty }
+
+        fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"ack1","role":"assistant","transcript":"好的，我马上查一下"}}"#)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertFalse(vm.messages.contains { $0.role == .assistant && $0.toText().contains("马上查一下") })
+
+        // Final user transcript updates the flushed bubble in-place (no duplicate user bubble)
+        fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"u1","role":"user","transcript":"帮我查今天的日程"}}"#)
+        try await waitUntil { vm.messages.contains { $0.toText() == "帮我查今天的日程" } }
+        XCTAssertEqual(vm.messages.filter { $0.role == .user && ChatMessageProjector.isVisibleInTimeline($0) }.count, 1)
+
+        // Codex speaks concise summary -> NOT duplicated onto timeline because main brain already replied
+        fakeSocket.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"sum1","text":"你下午三点有个评审会。"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"sum1","role":"assistant","transcript":"你下午三点有个评审会。"}}"#)
+        try await waitUntil { session.phase == .listening && session.liveAgentCaption.isEmpty }
+        XCTAssertFalse(vm.messages.contains { $0.role == .assistant && $0.toText() == "你下午三点有个评审会。" })
+
+        // Ordinary chitchat turn (no delegation) -> persists normally
+        fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"u2","role":"user","transcript":"谢谢你"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"a2","role":"assistant","transcript":"不客气，随时叫我。"}}"#)
+        try await waitUntil {
+            vm.messages.contains { $0.role == .assistant && $0.toText() == "不客气，随时叫我。" }
+        }
+
+        XCTAssertFalse(vm.messages.contains { $0.toText() == "你下午三点有个评审会。" })
+        session.endCall()
+    }
+
+    func testLocalDelegationKeepsItsRunOnBackgroundAndIgnoresAnotherReply() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        let settings = makeIsolatedSettingsStore()
+        let provider = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Test", apiKey: "test", baseUrl: "https://example.test/v1", modelName: "Test", modelId: "test"
+        ))
+        settings.setCurrentChatModelId(try XCTUnwrap(provider.models.first).id.description())
+        let scripted = IOSChatScriptedStreamingProvider(streams: [])
+        let db = IosDatabaseFactory.shared.createDatabase(atFilePath: directory.appendingPathComponent("runs.db").path)
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings,
+                               searchTransport: IOSForegroundNoopSearchTransport(), autoGenerateResponses: true,
+                               auxiliaryTextProvider: scripted, agentRuntimeDao: db.agentRuntimeDao())
+        vm.conversationStore = store
+        vm.kernelTextProviderOverrideForTesting = scripted
+        vm.reloadFromStore()
+        let transport = CascadedVoiceCallTransport(viewModel: vm, executionTarget: .local, isCloudMainDialogueActive: false)
+        defer { transport.stop() }
+        var text = ""
+        var completed = false
+        transport.attach(callbacks: .init(onAssistantTextDelta: { text += $0 }, onAssistantTurnCompleted: { completed = true },
+                                          onAssistantTurnFailed: { XCTFail($0) }, onStatusChanged: { _, _ in }))
+        try await transport.submitDelegationUtterance("当前任务", delegationItemId: "d1")
+        XCTAssertFalse(vm.handoffGenerationToBackgroundIfNeeded(honorKeepAliveLease: true))
+        vm.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: "另一条语音回复")
+        vm.bumpMessageRevision(reason: .generationCompleted)
+        XCTAssertFalse(completed)
+        try await waitUntil(timeoutSeconds: 10) { completed }
+        XCTAssertEqual(text, "stop")
+        XCTAssertEqual(transport.finalLocalReply, "stop")
+    }
+
+    func testWebRTCPeerEngineRecoversFromTransientAudioInterruptionAndFailsWhenUnrecoverable() async throws {
+        var activationAttempts = 0
+        var shouldFailActivations = false
+        var failFirstAttemptOnly = true
+
+        let engine = WebRTCPeerConnectionEngine(
+            verifyAudioRecovery: {
+                activationAttempts += 1
+                if shouldFailActivations || (failFirstAttemptOnly && activationAttempts == 1) {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+            },
+            interruptionRetryDelayNanoseconds: 10_000_000
+        )
+
+        var interruptionStates: [Bool] = []
+        var lostReasons: [String] = []
+        engine.onAudioInterruptionChanged = { interrupted in
+            interruptionStates.append(interrupted)
+        }
+        engine.onConnectionLost = { reason in
+            lostReasons.append(reason)
+        }
+
+        // 1. Transient interruption began -> surfaces interrupted state without disconnecting.
+        engine.handleAudioSessionInterruption(type: .began, forceActiveForTesting: true)
+        XCTAssertEqual(interruptionStates, [true])
+        XCTAssertTrue(lostReasons.isEmpty)
+
+        // 2. Interruption ended -> first attempt throws, automatic retry succeeds -> recovered without losing call.
+        engine.handleAudioSessionInterruption(type: .ended, forceActiveForTesting: true)
+        try await waitUntil { interruptionStates == [true, false] }
+        XCTAssertEqual(activationAttempts, 2)
+        XCTAssertTrue(lostReasons.isEmpty)
+
+        // 3. Unrecoverable interruption -> both attempts fail -> reports connection lost cleanly.
+        failFirstAttemptOnly = false
+        shouldFailActivations = true
+        engine.handleAudioSessionInterruption(type: .began, forceActiveForTesting: true)
+        engine.handleAudioSessionInterruption(type: .ended, forceActiveForTesting: true)
+        try await waitUntil { !lostReasons.isEmpty }
+        XCTAssertEqual(lostReasons, ["系统音频中断后未能恢复，请重试。"])
+    }
+
+    // MARK: - Task 1: Full Persona Placement, Specialist Bot, Legacy Fallback & Local Core Memory
+
+    func testRealtimePromptPlacesFullPersonaFirstAndSupportsSpecialistBotAndLegacyFallback() throws {
+        let sharedSettings = makeIsolatedSettingsStore()
+        let soulDefaults = UserDefaults(suiteName: "VoiceSoulTest-\(UUID().uuidString)")!
+        let soulStore = AgentSoulStore(userDefaults: soulDefaults, settingsStore: sharedSettings)
+
+        let longSoulBody = String(repeating: "你说话豪爽仗义、接地气又靠谱，遇到正事直接拍板给实在主意。", count: 40) // > 1000 chars
+        XCTAssertGreaterThan(longSoulBody.count, 1_000)
+        soulStore.update(
+            displayName: "赵匡胤",
+            tagline: "豪爽靠谱的宋朝大哥",
+            soulPrompt: longSoulBody,
+            userAddressing: "老弟",
+            source: .manual
+        )
+
+        let botDir = FileManager.default.temporaryDirectory.appendingPathComponent("VoiceBotTest-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: botDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: botDir) }
+        let botStore = SpecialistBotStore(
+            storageURL: botDir.appendingPathComponent("bots.json"),
+            userDefaults: soulDefaults
+        )
+        let bot = try botStore.create(
+            name: "财务军师",
+            instructions: "专注帮用户理清家庭预算和现金流，口吻干练直接。",
+            tagline: "冷静靠谱的财务参谋"
+        )
+
+        // 1. Main conversation resolves full AgentSoulStore fields and puts persona BEFORE spoken/delegation rules.
+        let mainPersona = CodexRealtimePromptBuilder.resolvePersonaContext(
+            conversationId: UUID().uuidString.lowercased(),
+            fallbackAgentName: "Amber",
+            sharedSettings: sharedSettings,
+            soulStore: soulStore,
+            specialistBotStore: botStore
+        )
+        XCTAssertFalse(mainPersona.isSpecialistBot)
+        XCTAssertEqual(mainPersona.displayName, "赵匡胤")
+        XCTAssertEqual(mainPersona.userAddressing, "老弟")
+        XCTAssertEqual(mainPersona.tagline, "豪爽靠谱的宋朝大哥")
+        XCTAssertEqual(mainPersona.soulPrompt, longSoulBody)
+
+        let mainInstructions = CodexRealtimePromptBuilder.buildInstructions(persona: mainPersona)
+        let personaRange = try XCTUnwrap(mainInstructions.range(of: "【核心身份与人设"))
+        let spokenRange = try XCTUnwrap(mainInstructions.range(of: "【语音通话模式"))
+        let delegationRange = try XCTUnwrap(mainInstructions.range(of: "【主脑委派规则】"))
+        XCTAssertLessThan(personaRange.lowerBound, spokenRange.lowerBound, "Persona block must be placed at the very top")
+        XCTAssertLessThan(spokenRange.lowerBound, delegationRange.lowerBound)
+        XCTAssertTrue(mainInstructions.contains("赵匡胤"))
+        XCTAssertTrue(mainInstructions.contains("老弟"))
+        XCTAssertTrue(mainInstructions.contains("豪爽靠谱的宋朝大哥"))
+        XCTAssertTrue(mainInstructions.contains(longSoulBody), "Long soulPrompt must not be truncated at 600 chars")
+        XCTAssertTrue(mainInstructions.contains("从接通后的第一句话起"))
+        XCTAssertTrue(mainInstructions.contains("默认助手腔"))
+
+        // 2. Specialist Bot conversation uses bot persona instead of main AgentSoul.
+        let botPersona = CodexRealtimePromptBuilder.resolvePersonaContext(
+            conversationId: bot.conversationId,
+            fallbackAgentName: "Amber",
+            sharedSettings: sharedSettings,
+            soulStore: soulStore,
+            specialistBotStore: botStore
+        )
+        XCTAssertTrue(botPersona.isSpecialistBot)
+        XCTAssertEqual(botPersona.displayName, "财务军师")
+        XCTAssertEqual(botPersona.tagline, "冷静靠谱的财务参谋")
+        XCTAssertTrue(botPersona.soulPrompt.contains("家庭预算"))
+        let botInstructions = CodexRealtimePromptBuilder.buildInstructions(persona: botPersona)
+        XCTAssertTrue(botInstructions.contains("财务军师"))
+        XCTAssertTrue(botInstructions.contains("家庭预算"))
+        XCTAssertFalse(botInstructions.contains("赵匡胤"))
+
+        // 3. Empty AgentSoulStore.soulPrompt falls back to custom legacy agentSoulMarkdown.
+        let legacyDefaults = UserDefaults(suiteName: "VoiceLegacySoul-\(UUID().uuidString)")!
+        let legacySettings = makeIsolatedSettingsStore()
+        legacySettings.setAgentSoulMarkdown(SettingsKt.DEFAULT_AGENT_SOUL_MARKDOWN)
+        let migratedSoulStore = AgentSoulStore(userDefaults: legacyDefaults, settingsStore: legacySettings)
+        XCTAssertFalse(migratedSoulStore.soulPrompt.isEmpty)
+        XCTAssertTrue(CodexRealtimePromptBuilder.resolvePersonaContext(
+            conversationId: nil, sharedSettings: legacySettings,
+            soulStore: migratedSoulStore, specialistBotStore: botStore
+        ).soulPrompt.isEmpty)
+        legacySettings.setAgentSoulMarkdown("你是沉稳温和的旧版人设，习惯称呼用户为先生。")
+        let emptySoulStore = AgentSoulStore(userDefaults: legacyDefaults)
+        let fallbackPersona = CodexRealtimePromptBuilder.resolvePersonaContext(
+            conversationId: UUID().uuidString.lowercased(),
+            fallbackAgentName: "Amber",
+            sharedSettings: legacySettings,
+            soulStore: emptySoulStore,
+            specialistBotStore: botStore
+        )
+        XCTAssertEqual(fallbackPersona.soulPrompt, "你是沉稳温和的旧版人设，习惯称呼用户为先生。")
+    }
+
+    func testRealtimeLocalMemoryInjectionIncludesProfileAndCoreRecordsAndRespectsGlobalBoundary() throws {
+        let now: Int64 = 1_760_000_000_000
+        let records = [
+            makeMemoryRecord(id: 1, content: "用户习惯中文交流，喜欢干脆利落。", scope: .longTerm, kind: .user, updatedAt: 100),
+            makeMemoryRecord(id: 2, content: "用户在做 AmberAgent 跨端个人助理项目。", scope: .core, kind: .project, pinned: true, updatedAt: 200),
+            makeMemoryRecord(id: 3, content: "归档旧记录不应注入。", scope: .core, kind: .user, archived: true, updatedAt: 300),
+            makeMemoryRecord(id: 4, content: "已过期临时提醒。", scope: .shortTerm, kind: .user, updatedAt: 400, expiresAt: now - 1_000)
+        ]
+        let profile = IOSMemoryProfile(
+            items: [.init(text: "偏好中文干脆交流，注重直给结论。", memoryIds: [1])],
+            sourceVersions: ["1": 100],
+            generatedAt: 150
+        )
+
+        let memoryText = try XCTUnwrap(
+            CodexRealtimePromptBuilder.buildMemoryContext(
+                records: records,
+                profile: profile,
+                runtime: nil,
+                queryText: "AmberAgent 项目",
+                now: now,
+                maxChars: 1_500
+            )
+        )
+        XCTAssertTrue(memoryText.contains("偏好中文干脆交流，注重直给结论。"))
+        XCTAssertTrue(memoryText.contains("AmberAgent 跨端个人助理项目"))
+        XCTAssertFalse(memoryText.contains("归档旧记录"))
+        XCTAssertFalse(memoryText.contains("已过期临时提醒"))
+        XCTAssertFalse(memoryText.contains("memory_id="), "Realtime voice memory should omit tool/citation template noise")
+        XCTAssertFalse(memoryText.contains("amber-mem-cite"))
+        XCTAssertLessThanOrEqual(memoryText.count, 1_500)
+
+        let longProfile = IOSMemoryProfile(
+            items: [
+                .init(text: String(repeating: "偏", count: 120), memoryIds: [1]),
+                .init(text: String(repeating: "项", count: 120), memoryIds: [2])
+            ],
+            sourceVersions: ["1": 100, "2": 200],
+            generatedAt: 250
+        )
+        let boundedMemory = try XCTUnwrap(CodexRealtimePromptBuilder.buildMemoryContext(
+            records: records, profile: longProfile, now: now, maxChars: 200
+        ))
+        XCTAssertTrue(boundedMemory.contains("AmberAgent 跨端个人助理项目"))
+        XCTAssertLessThanOrEqual(boundedMemory.count, 200)
+
+        let instructions = CodexRealtimePromptBuilder.buildInstructions(
+            agentName: "赵匡胤",
+            soulMarkdown: "豪爽大哥",
+            userAddressing: "兄弟",
+            memoryContext: memoryText
+        )
+        XCTAssertTrue(instructions.contains("【你记得的关于用户的背景与偏好】"))
+        XCTAssertTrue(instructions.contains("AmberAgent 跨端个人助理项目"))
+
+        // Global memory boundary disabled -> returns nil
+        let sharedSettings = makeIsolatedSettingsStore()
+        let denied = CodexRealtimePromptBuilder.resolveLocalMemoryContext(
+            conversationId: UUID().uuidString.lowercased(),
+            messages: [],
+            sharedSettings: sharedSettings,
+            allowsGlobalMemory: false,
+            records: records,
+            profile: profile
+        )
+        XCTAssertNil(denied)
+    }
+
+    // MARK: - Task 2: Unexpected Disconnect Cue, Auto-Reconnect, Flushed Context & Cancellation
+
+    func testRealtimeRecoverableDisconnectPlaysCueAutoReconnectsWithFlushedContextAndPreservesCallState() async throws {
+        let sharedSettings = makeIsolatedSettingsStore()
+        var voicePrefs = sharedSettings.voiceSettings
+        voicePrefs.callEngineMode = .codexRealtime
+        sharedSettings.voiceSettings = voicePrefs
+
+        let soulDefaults = UserDefaults(suiteName: "ReconnectSoul-\(UUID().uuidString)")!
+        let soulStore = AgentSoulStore(userDefaults: soulDefaults, settingsStore: sharedSettings)
+        soulStore.update(displayName: "赵匡胤", tagline: "豪爽宋朝大哥", soulPrompt: "称呼用户老弟，豪爽直接。", userAddressing: "老弟", source: .manual)
+
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+        let cueSpy = RecordingVoiceCuePlayer()
+
+        var builtContexts: [RealtimeVoiceTransportBuildContext] = []
+        var createdTransports: [ScriptedRealtimeSessionTransport] = []
+
+        let session = VoiceCallSession(
+            permissionChecker: StubRealtimePermissionChecker(granted: true),
+            audioPipeline: UnusedAudioPipelineSpy(),
+            cuePlayer: cueSpy,
+            ttsPlayer: IOSTTSPlayer(),
+            realtimeTransportFactory: { context in
+                builtContexts.append(context)
+                let transport = ScriptedRealtimeSessionTransport(startError: nil)
+                if createdTransports.count == 1 {
+                    transport.onStart = { callbacks in
+                        callbacks?.onAssistantTextDelta("还有下一件事")
+                        callbacks?.onUnexpectedDisconnect?("控制通道刚接通又断开", true)
+                        callbacks?.onConnectionClosed?("同一条媒体通道也断开了")
+                    }
+                }
+                createdTransports.append(transport)
+                return transport
+            },
+            soulStore: soulStore,
+            allowsGlobalMemoryProvider: { _ in false },
+            reconnectBackoffSeconds: [0.02, 0.02, 0.02]
+        )
+
+        await session.startCall(viewModel: vm, sharedSettings: sharedSettings, agentDisplayName: "赵匡胤")
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertEqual(builtContexts.count, 1)
+        XCTAssertFalse(builtContexts[0].isReconnect)
+        XCTAssertTrue(builtContexts[0].instructions.contains("赵匡胤"))
+        XCTAssertFalse(builtContexts[0].instructions.contains("【通话重连续聊提示】"))
+
+        // Preserve user call state before drop: muted + immersive orb + elapsed time + in-flight user & assistant text.
+        session.presentationMode = .immersiveOrb
+        session.toggleMute()
+        XCTAssertTrue(session.isMuted)
+        session.elapsedSeconds = 35
+        let convId = vm.currentConversationId?.toHexDashString()
+        XCTAssertTrue(VoiceCallRuntimeRegistry.shared.isActive(forConversationId: convId))
+
+        let initialTransport = createdTransports[0]
+        initialTransport.callbacks?.onUserTranscriptDelta?("u_partial", "大哥帮我看看")
+        initialTransport.callbacks?.onDelegationStarted?("d1")
+        initialTransport.callbacks?.onUserTranscriptDelta?("u_partial", "明天行程")
+        initialTransport.callbacks?.onDelegationFinished?("d1", false)
+        initialTransport.callbacks?.onAssistantTextDelta("老弟你明天上午十点有个")
+        initialTransport.callbacks?.onAssistantTranscriptCompleted?("我马上查", true)
+
+        // Simulate unexpected recoverable network drop mid-sentence.
+        initialTransport.callbacks?.onUnexpectedDisconnect?("实时语音网络通道已中断", true)
+
+        // Immediately plays low "du" cue, enters .reconnecting without ending call, preserves state.
+        XCTAssertEqual(cueSpy.playedTones.first, .reconnecting)
+        XCTAssertEqual(session.phase, .reconnecting)
+        XCTAssertTrue(session.isActive)
+        XCTAssertEqual(session.elapsedSeconds, 35)
+        XCTAssertEqual(session.presentationMode, .immersiveOrb)
+        XCTAssertTrue(session.isMuted)
+        XCTAssertTrue(VoiceCallRuntimeRegistry.shared.isActive(forConversationId: convId))
+        XCTAssertTrue(session.activeStatusLine?.contains("正在重连") == true)
+
+        // Wait for reconnect retry #2 to succeed.
+        try await waitUntil(timeoutSeconds: 3.0) {
+            session.phase == .listening && createdTransports.count == 3
+        }
+
+        // Verify cue sequence: .reconnecting -> .ready ("ding")
+        XCTAssertEqual(cueSpy.playedTones, [.reconnecting, .ready])
+        XCTAssertNil(session.activeStatusLine)
+        XCTAssertEqual(session.presentationMode, .immersiveOrb)
+        XCTAssertTrue(session.isMuted)
+        XCTAssertGreaterThanOrEqual(session.elapsedSeconds, 35)
+        XCTAssertTrue(VoiceCallRuntimeRegistry.shared.isActive(forConversationId: convId))
+
+        // Verify rebuilt transport received flushed transcripts, reconnect continuation hint, and preserved mute state.
+        let reconnectedContext = try XCTUnwrap(builtContexts.last)
+        XCTAssertTrue(reconnectedContext.isReconnect)
+        XCTAssertTrue(reconnectedContext.instructions.contains("【通话重连续聊提示】"))
+        XCTAssertTrue(reconnectedContext.instructions.contains("不要重新寒暄"))
+        XCTAssertTrue(reconnectedContext.initialItems.contains(where: { $0.role == .user && $0.text == "大哥帮我看看明天行程" }))
+        XCTAssertTrue(reconnectedContext.initialItems.contains(where: { $0.role == .assistant && $0.text == "老弟你明天上午十点有个" }))
+        XCTAssertTrue(reconnectedContext.initialItems.contains(where: { $0.role == .assistant && $0.text == "还有下一件事" }))
+        XCTAssertEqual(createdTransports.last?.lastMutedValue, true)
+        XCTAssertEqual(session.turnCount, 1, "A user turn flushed before delegation still counts once")
+
+        // Verify no duplicate bubbles were written to the timeline.
+        XCTAssertEqual(vm.messages.filter { $0.role == .user && $0.toText() == "大哥帮我看看明天行程" }.count, 1)
+        XCTAssertEqual(vm.messages.filter { $0.role == .assistant && $0.toText() == "老弟你明天上午十点有个" }.count, 1)
+
+        // Stale disconnect callback from the old transport must be ignored cleanly.
+        initialTransport.callbacks?.onUnexpectedDisconnect?("旧通道残留回调", true)
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertEqual(createdTransports.count, 3)
+
+        session.endCall()
+    }
+
+    func testRealtimeUnrecoverableDisconnectFailsImmediatelyWithoutRetry() async throws {
+        let sharedSettings = makeIsolatedSettingsStore()
+        var voicePrefs = sharedSettings.voiceSettings
+        voicePrefs.callEngineMode = .codexRealtime
+        sharedSettings.voiceSettings = voicePrefs
+
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+        let cueSpy = RecordingVoiceCuePlayer()
+        var transports: [ScriptedRealtimeSessionTransport] = []
+
+        let session = VoiceCallSession(
+            permissionChecker: StubRealtimePermissionChecker(granted: true),
+            audioPipeline: UnusedAudioPipelineSpy(),
+            cuePlayer: cueSpy,
+            ttsPlayer: IOSTTSPlayer(),
+            realtimeTransportFactory: { _ in
+                let t = ScriptedRealtimeSessionTransport(startError: nil)
+                transports.append(t)
+                return t
+            },
+            allowsGlobalMemoryProvider: { _ in false },
+            reconnectBackoffSeconds: [0.02, 0.02, 0.02]
+        )
+
+        await session.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertEqual(transports.count, 1)
+
+        // Trigger unrecoverable 401/auth failure -> must NOT retry, must play .disconnected and fail immediately.
+        transports[0].callbacks?.onUnexpectedDisconnect?("ChatGPT 语音通道登录已失效，请前往设置重新登录。", false)
+
+        XCTAssertEqual(session.phase, .failed)
+        XCTAssertFalse(session.isActive)
+        XCTAssertEqual(transports.count, 1)
+        XCTAssertEqual(cueSpy.playedTones, [.disconnected])
+        XCTAssertEqual(session.errorMessage, "ChatGPT 语音通道登录已失效，请前往设置重新登录。")
+        XCTAssertFalse(VoiceCallRuntimeRegistry.shared.isActive(forConversationId: vm.currentConversationId?.toHexDashString()))
+    }
+
+    func testRealtimeHangupDuringReconnectCancelsImmediatelyAndExhaustedRetriesFailWithDisconnectedCue() async throws {
+        let sharedSettings = makeIsolatedSettingsStore()
+        var voicePrefs = sharedSettings.voiceSettings
+        voicePrefs.callEngineMode = .codexRealtime
+        sharedSettings.voiceSettings = voicePrefs
+
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        vm.conversationStore = store
+        vm.reloadFromStore()
+        let conversationID = try XCTUnwrap(vm.currentConversationId?.toHexDashString())
+
+        // Part A: End through the tool during reconnect, including its default graceful mode.
+        let cancelCueSpy = RecordingVoiceCuePlayer()
+        var cancelTransports: [ScriptedRealtimeSessionTransport] = []
+        let cancelSession = VoiceCallSession(
+            permissionChecker: StubRealtimePermissionChecker(granted: true),
+            audioPipeline: UnusedAudioPipelineSpy(),
+            cuePlayer: cancelCueSpy,
+            ttsPlayer: IOSTTSPlayer(),
+            realtimeTransportFactory: { _ in
+                let t = ScriptedRealtimeSessionTransport(startError: nil)
+                cancelTransports.append(t)
+                return t
+            },
+            allowsGlobalMemoryProvider: { _ in false },
+            reconnectBackoffSeconds: [0.05, 0.05, 0.05]
+        )
+
+        await cancelSession.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        XCTAssertEqual(cancelSession.phase, .listening)
+        cancelTransports[0].callbacks?.onUnexpectedDisconnect?("网络闪断", true)
+        XCTAssertEqual(cancelSession.phase, .reconnecting)
+        XCTAssertEqual(cancelCueSpy.playedTones, [.reconnecting])
+
+        _ = cancelSession.endFromTool(
+            conversationID: conversationID, expectedEpoch: cancelSession.toolEpoch(for: conversationID), immediate: false
+        )
+        XCTAssertEqual(cancelSession.phase, .ended)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(cancelTransports.count, 1, "Tool hangup must cancel pending retry immediately")
+        XCTAssertFalse(VoiceCallRuntimeRegistry.shared.isActive(forConversationId: vm.currentConversationId?.toHexDashString()))
+
+        await cancelSession.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        cancelTransports.last?.callbacks?.onUnexpectedDisconnect?("网络闪断", true)
+        NotificationCenter.default.post(
+            name: AVAudioSession.interruptionNotification, object: nil,
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue]
+        )
+        XCTAssertEqual(cancelSession.phase, .failed)
+        NotificationCenter.default.post(
+            name: AVAudioSession.interruptionNotification, object: nil,
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.ended.rawValue]
+        )
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(cancelTransports.count, 2)
+
+        // Part B: Exhaust all 3 reconnect retries -> plays .reconnecting then .disconnected and enters .failed.
+        let exhaustCueSpy = RecordingVoiceCuePlayer()
+        var exhaustTransports: [ScriptedRealtimeSessionTransport] = []
+        let exhaustSession = VoiceCallSession(
+            permissionChecker: StubRealtimePermissionChecker(granted: true),
+            audioPipeline: UnusedAudioPipelineSpy(),
+            cuePlayer: exhaustCueSpy,
+            ttsPlayer: IOSTTSPlayer(),
+            realtimeTransportFactory: { _ in
+                let isInitial = exhaustTransports.isEmpty
+                let t = ScriptedRealtimeSessionTransport(
+                    startError: isInitial ? nil : CodexRealtimeError.webRTCFailure("仍无法连接网络")
+                )
+                exhaustTransports.append(t)
+                return t
+            },
+            allowsGlobalMemoryProvider: { _ in false },
+            reconnectBackoffSeconds: [0.01, 0.01, 0.01]
+        )
+
+        await exhaustSession.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        XCTAssertEqual(exhaustSession.phase, .listening)
+        exhaustSession.presentationMode = .immersiveOrb
+        exhaustTransports[0].callbacks?.onUnexpectedDisconnect?("实时语音网络通道已中断", true)
+
+        try await waitUntil(timeoutSeconds: 3.0) {
+            exhaustSession.phase == .failed
+        }
+
+        XCTAssertEqual(exhaustTransports.count, 4, "1 initial + 3 reconnect attempts")
+        XCTAssertEqual(exhaustCueSpy.playedTones, [.reconnecting, .disconnected])
+        XCTAssertEqual(exhaustSession.presentationMode, .inlineTalkBar)
+        XCTAssertTrue(exhaustSession.errorMessage?.contains("仍无法连接网络") == true)
+        XCTAssertFalse(VoiceCallRuntimeRegistry.shared.isActive(forConversationId: vm.currentConversationId?.toHexDashString()))
+    }
+
     // MARK: - Helpers
+
+    private func makeMemoryRecord(
+        id: Int32,
+        content: String,
+        scope: MemoryScope,
+        kind: MemoryKind,
+        pinned: Bool = false,
+        archived: Bool = false,
+        updatedAt: Int64 = 0,
+        expiresAt: Int64? = nil
+    ) -> MemoryRecord {
+        MemoryRecord(
+            id: id,
+            content: content,
+            scope: scope,
+            kind: kind,
+            assistantId: scope == .longTerm ? "__long_term__" : "__global__",
+            sourceConversationId: nil,
+            sourceMessageIds: [],
+            supersedesIds: [],
+            expiresAt: expiresAt.map { KotlinLong(value: $0) },
+            confidence: 1.0,
+            pinned: pinned,
+            archived: archived,
+            createdAt: updatedAt,
+            updatedAt: updatedAt,
+            lastUsedAt: nil,
+            topicTitle: nil,
+            memberIds: [],
+            lastReinforcedAt: nil
+        )
+    }
 
     private func makeIsolatedSettingsStore() -> IOSSharedSettingsStore {
         let suite = "CodexRealtimeVoiceTest-\(UUID().uuidString)"
@@ -902,6 +1567,7 @@ private final class FakeWebSocketConnection: CodexRealtimeWebSocketConnection, @
 private final class StubRealtimePeerEngine: CodexRealtimePeerConnectionEngine {
     var onConnectionLost: ((String) -> Void)?
     var onRouteChanged: ((VoiceAudioRoute) -> Void)?
+    var onAudioInterruptionChanged: ((Bool) -> Void)?
 
     private let failFirstDirectFalse: Bool
     var connectDirectFlags: [Bool] = []
@@ -960,6 +1626,42 @@ private final class StubDelegationExecutor: CodexRealtimeDelegationExecuting {
 }
 
 @MainActor
+private final class ControlledDelegationExecutor: CodexRealtimeDelegationExecuting {
+    private var continuation: CheckedContinuation<CodexRealtimeDelegationOutcome, Error>?
+    var isWaiting: Bool { continuation != nil }
+
+    func executeDelegation(
+        prompt: String,
+        onStatus: @escaping @MainActor (String?) -> Void
+    ) async throws -> String {
+        try await executeDelegationWithOutcome(itemId: "delegation", prompt: prompt, onStatus: onStatus).text
+    }
+
+    func executeDelegationWithOutcome(
+        itemId: String,
+        prompt: String,
+        onStatus: @escaping @MainActor (String?) -> Void
+    ) async throws -> CodexRealtimeDelegationOutcome {
+        onStatus("正在调用主脑工具…")
+        return try await withCheckedThrowingContinuation { cont in
+            self.continuation = cont
+        }
+    }
+
+    func complete(with outcome: CodexRealtimeDelegationOutcome) {
+        let cont = continuation
+        continuation = nil
+        cont?.resume(returning: outcome)
+    }
+
+    func cancelActiveDelegation() {
+        let cont = continuation
+        continuation = nil
+        cont?.resume(throwing: CancellationError())
+    }
+}
+
+@MainActor
 private final class StubRealtimePermissionChecker: VoiceCallPermissionChecking {
     let granted: Bool
     var lastRequireSpeechRecognition: Bool?
@@ -996,4 +1698,50 @@ private final class UnusedAudioPipelineSpy: VoiceAudioPipelineControlling {
     func toggleSpeakerOverride() {}
     func playReadyCue() {}
     func playSubtleThinkingCue() {}
+}
+
+@MainActor
+private final class RecordingVoiceCuePlayer: VoiceCallCuePlaying {
+    var playedTones: [VoiceCallCueTone] = []
+    var stopCount = 0
+
+    func play(_ tone: VoiceCallCueTone) {
+        playedTones.append(tone)
+    }
+
+    func stop() {
+        stopCount += 1
+    }
+}
+
+@MainActor
+private final class ScriptedRealtimeSessionTransport: VoiceCallTransport {
+    let transportName = "scripted-realtime"
+    let handlesFullDuplexAudio = true
+
+    private let startError: Error?
+    var onStart: ((VoiceCallTransportCallbacks?) -> Void)?
+    var callbacks: VoiceCallTransportCallbacks?
+    var lastMutedValue: Bool?
+    var stopCount = 0
+
+    init(startError: Error?) {
+        self.startError = startError
+    }
+
+    func attach(callbacks: VoiceCallTransportCallbacks) {
+        self.callbacks = callbacks
+    }
+
+    func start() async throws {
+        onStart?(callbacks)
+        if let startError {
+            throw startError
+        }
+    }
+
+    func submitUserUtterance(_ text: String) async throws {}
+    func setInputMuted(_ muted: Bool) { lastMutedValue = muted }
+    func cancelCurrentTurn() {}
+    func stop() { stopCount += 1 }
 }
