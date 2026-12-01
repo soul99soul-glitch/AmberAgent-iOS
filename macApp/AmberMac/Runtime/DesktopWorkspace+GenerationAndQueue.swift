@@ -898,7 +898,8 @@ extension DesktopWorkspace {
     func sendVoiceCallMessage(
         _ rawText: String,
         in id: UUID,
-        delegationItemId: String? = nil
+        delegationItemId: String? = nil,
+        voiceCallID: String? = nil
     ) -> (conversationID: UUID, runToken: UUID, assistantID: UUID)? {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
@@ -921,7 +922,11 @@ extension DesktopWorkspace {
                 originLedgerId: "local:\(convString)",
                 eventId: message.id.uuidString.lowercased()
             )
-            if let delegationItemId { try message.markVoiceDelegation(itemId: delegationItemId) }
+            if let delegationItemId {
+                try message.markVoiceDelegation(itemId: delegationItemId)
+            } else if let voiceCallID {
+                message.markVoiceCallTranscript(callID: voiceCallID)
+            }
             conversations[index].messages.append(message)
             if delegationItemId == nil && conversations[index].messages.count == 1 {
                 conversations[index].title = String(text.prefix(60))
@@ -950,11 +955,25 @@ extension DesktopWorkspace {
         }
     }
 
-    /// Appends a completed real-time voice turn (user or assistant) directly into the main timeline.
+    /// Marks an existing completed message (such as a cascaded spoken assistant reply without tools/media)
+    /// as belonging to a voice call transcript so it rolls up into the call summary card.
+    func markVoiceCallTranscriptMessage(id messageID: UUID, callID: String, in conversationID: UUID) {
+        guard let convIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+              let msgIndex = conversations[convIndex].messages.lastIndex(where: { $0.id == messageID }) else {
+            return
+        }
+        conversations[convIndex].messages[msgIndex].markVoiceCallTranscript(callID: callID)
+        conversations[convIndex].updatedAt = Date()
+        persist(conversations[convIndex])
+    }
+
+    /// Appends a completed real-time voice turn (user or assistant) into conversation history,
+    /// tagged with `callID` when part of a voice call so it stays in LLM context and rolls into the call card.
     @discardableResult
     func appendRealtimeVoiceTranscriptMessage(
         role: DesktopMessageRole,
         text: String,
+        callID: String? = nil,
         in conversationID: UUID
     ) -> UUID? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -967,6 +986,9 @@ extension DesktopWorkspace {
             originLedgerId: "local:\(convString)",
             eventId: message.id.uuidString.lowercased()
         )
+        if let callID {
+            message.markVoiceCallTranscript(callID: callID)
+        }
         conversations[index].messages.append(message)
         if conversations[index].messages.count == 1, role == .user {
             conversations[index].title = String(trimmed.prefix(60))
@@ -977,7 +999,7 @@ extension DesktopWorkspace {
         return message.id
     }
 
-    /// Updates a previously flushed real-time voice transcript bubble in-place.
+    /// Updates a previously flushed real-time voice transcript bubble in-place while preserving call metadata.
     func updateRealtimeVoiceTranscriptMessage(id messageID: UUID, text: String, in conversationID: UUID) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -988,11 +1010,7 @@ extension DesktopWorkspace {
         guard conversations[convIndex].messages[msgIndex].text.trimmingCharacters(in: .whitespacesAndNewlines) != trimmed else {
             return
         }
-        // This bubble contains only voice transcript text. Drop its provisional KMP snapshot.
-        conversations[convIndex].messages[msgIndex].canonicalJSON = nil
-        conversations[convIndex].messages[msgIndex].parts = [.text(trimmed)]
-        conversations[convIndex].messages[msgIndex].editableText = trimmed
-        conversations[convIndex].messages[msgIndex].text = trimmed
+        conversations[convIndex].messages[msgIndex].updateTextPreservingVoiceCallMetadata(trimmed)
         if msgIndex == 0 && conversations[convIndex].messages[msgIndex].role == .user {
             conversations[convIndex].title = String(trimmed.prefix(60))
             persistMetadata(conversations[convIndex])
@@ -1001,13 +1019,38 @@ extension DesktopWorkspace {
         persist(conversations[convIndex])
     }
 
-    /// Appends a lightweight call-end summary line to the conversation timeline.
-    func appendVoiceCallSummaryMarker(durationSeconds: Int, turnCount: Int, in conversationID: UUID) {
-        guard turnCount > 0,
-              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
-        let summary = VoiceCallSummaryFormatter.timelineSummaryText(durationSeconds: durationSeconds)
-        let message = DesktopMessage(role: .assistant, text: summary, state: .complete)
-        conversations[index].messages.append(message)
+    /// Appends or updates the single call-end summary card for `callID` in the conversation timeline.
+    func appendVoiceCallSummaryMarker(
+        callID: String = UUID().uuidString.lowercased(),
+        durationSeconds: Int,
+        turnCount: Int,
+        in conversationID: UUID
+    ) {
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        let entries = DesktopVoiceCallCardModel.transcriptEntries(
+            forCallID: callID,
+            in: conversations[index].messages
+        )
+        let resolvedTurns = DesktopVoiceCallCardModel.resolvedTurnCount(
+            entries: entries,
+            reportedTurnCount: turnCount
+        )
+        guard resolvedTurns > 0 || !entries.isEmpty else { return }
+
+        let summary = DesktopVoiceCallSummary(
+            callID: callID,
+            durationSeconds: max(0, durationSeconds),
+            turnCount: resolvedTurns,
+            previewLines: DesktopVoiceCallCardModel.previewLines(from: entries)
+        )
+        if let existingIndex = conversations[index].messages.lastIndex(where: { $0.voiceCallSummary?.callID == callID }) {
+            var updated = conversations[index].messages.remove(at: existingIndex)
+            updated.applyVoiceCallSummary(summary)
+            conversations[index].messages.append(updated)
+        } else {
+            let message = DesktopMessage.voiceCallSummaryMessage(summary: summary)
+            conversations[index].messages.append(message)
+        }
         conversations[index].updatedAt = Date()
         persist(conversations[index])
     }

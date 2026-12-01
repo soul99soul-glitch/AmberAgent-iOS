@@ -1150,8 +1150,9 @@ final class DesktopWorkspace {
         // and pass the prefix and recall as overhead, so the system block can never be dropped.
         let timePrefix = settings.injectCurrentTimePerTurn ? DesktopCurrentTime.tag(now: now, timeZone: timeZone) + "\n\n" : ""
         let overhead = [stableSystem, memoryContext, timePrefix].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let modelHistory = history.filter { !$0.isVoiceCallSummary }
         let fit = DesktopContextBudget.fitting(
-            insights.prepare(messages: history, conversationID: conversationID), model: model, extraText: overhead)
+            insights.prepare(messages: modelHistory, conversationID: conversationID), model: model, extraText: overhead)
         var messages = fit.messages
         if !stableSystem.isEmpty { messages.insert(DesktopMessage(role: .system, text: stableSystem), at: 0) }
         contextPrefixFingerprints[conversationID] = DesktopContextBudget.prefixFingerprint(messages)

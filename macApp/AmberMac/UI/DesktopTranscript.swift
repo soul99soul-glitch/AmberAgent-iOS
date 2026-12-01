@@ -21,6 +21,13 @@ struct DesktopTranscript: View {
     @State private var confirmation: MessageConfirmation?
     @State private var quoteHighlightedMessageID: UUID?
     @State private var quoteHighlightTask: Task<Void, Never>?
+    @State private var selectedVoiceCallSheet: VoiceCallDetailSheetItem?
+
+    private struct VoiceCallDetailSheetItem: Identifiable {
+        let id: String
+        let summary: DesktopVoiceCallSummary
+        let assistantDisplayName: String
+    }
 
     private var mutationsDisabled: Bool {
         workspace.isLoading || workspace.isConversationGenerating(conversation.id)
@@ -71,6 +78,7 @@ struct DesktopTranscript: View {
                         // (growth below the viewport is invisible), so history reading costs no per-chunk layout.
                         // Lazy stacks virtualize themselves; image rows reload (and change height) when remounted.
                         if windowed, message.images.isEmpty, message.videos.isEmpty, message.audios.isEmpty,
+                           message.voiceCallSummary == nil,
                            !IOSIntelligentUIPayloadDetector.mayContainTaskUI(in: message.text),
                            !highlighted, !(liveRows?.contains(index) ?? true),
                            let height = message.state == .streaming ? rowHeights.anyHeight(message.rowIdentity)
@@ -80,6 +88,34 @@ struct DesktopTranscript: View {
                                     rowHeights.place(message.rowIdentity, $0)
                                 }
                                 .id(message.rowIdentity)
+                        } else if let voiceCallSummary = message.voiceCallSummary {
+                            let specialistBot = workspace.specialistBots.find(conversationID: conversation.id)
+                            let resolvedAssistantName = specialistBot?.name
+                                ?? (workspace.agentSoul.isDefault ? workspace.settings.assistantDisplayName : workspace.agentSoul.displayName)
+                            DesktopVoiceCallSummaryCard(
+                                summary: voiceCallSummary,
+                                transcriptEntries: DesktopVoiceCallCardModel.transcriptEntries(
+                                    forCallID: voiceCallSummary.callID,
+                                    in: conversation.messages
+                                ),
+                                userDisplayName: workspace.settings.userDisplayName,
+                                assistantDisplayName: resolvedAssistantName,
+                                highlighted: highlighted,
+                                onSelect: {
+                                    selectedVoiceCallSheet = VoiceCallDetailSheetItem(
+                                        id: voiceCallSummary.callID,
+                                        summary: voiceCallSummary,
+                                        assistantDisplayName: resolvedAssistantName
+                                    )
+                                }
+                            )
+                            .equatable()
+                            .onGeometryChange(for: DesktopRowHeights.Measurement.self) {
+                                .init(layout: layout, frame: $0.frame(in: .named(Self.contentSpace)))
+                            } action: {
+                                if rowHeights.record(message.rowIdentity, $0) { repickLiveRows() }
+                            }
+                            .id(message.rowIdentity)
                         } else {
                         let matchedTask = workspace.activeTask(forMessageID: message.id)
                         let taskToken = matchedTask?.token
@@ -263,6 +299,17 @@ struct DesktopTranscript: View {
         .onChange(of: conversation.messages) { if findPresented { updateFind() } }
         .onDisappear { workspace.transcriptIsUserScrolling = false }
         .accessibilityIdentifier("conversation-transcript")
+        .sheet(item: $selectedVoiceCallSheet) { item in
+            DesktopVoiceCallDetailSheet(
+                summary: item.summary,
+                entries: DesktopVoiceCallCardModel.transcriptEntries(
+                    forCallID: item.summary.callID,
+                    in: conversation.messages
+                ),
+                userDisplayName: workspace.settings.userDisplayName,
+                assistantDisplayName: item.assistantDisplayName
+            )
+        }
         .sheet(item: $editingMessage) { draft in
             DesktopMessageEditor(initialText: draft.text, followingCount: draft.followingCount,
                 canSubmit: !mutationsDisabled && workspace.selectedID == draft.ownerID) { text in

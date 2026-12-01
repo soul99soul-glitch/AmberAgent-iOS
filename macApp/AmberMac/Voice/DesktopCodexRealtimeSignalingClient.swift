@@ -1172,7 +1172,7 @@ enum DesktopCodexRealtimePromptBuilder {
 
         for message in messages.reversed() {
             guard collected.count < maxMessages else { break }
-            guard !message.isHiddenFromTimeline else { continue }
+            guard !message.isHiddenFromTimeline, !message.isVoiceCallSummary else { continue }
             let role: CodexRealtimeInitialItem.Role
             switch message.role {
             case .user: role = .user

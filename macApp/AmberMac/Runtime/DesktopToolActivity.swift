@@ -276,11 +276,16 @@ enum DesktopTranscriptTurnGrouping {
         var index = 0
         while index < messages.count {
             let current = messages[index]
-            if current.isHiddenFromTimeline {
+            if current.isHiddenFromTimeline || current.isVoiceCallTranscript {
                 index += 1
                 continue
             }
             guard current.role == .assistant else {
+                result.append((offset: index, element: current))
+                index += 1
+                continue
+            }
+            if current.isVoiceCallSummary {
                 result.append((offset: index, element: current))
                 index += 1
                 continue
@@ -292,7 +297,10 @@ enum DesktopTranscriptTurnGrouping {
             var lookahead = index + 1
             while lookahead < messages.count {
                 let candidate = messages[lookahead]
-                guard candidate.role == .assistant else { break }
+                guard candidate.role == .assistant,
+                      !candidate.isHiddenFromTimeline,
+                      !candidate.isVoiceCallTranscript,
+                      !candidate.isVoiceCallSummary else { break }
                 let candidateGroup = groupByMessageID[candidate.id]
                 if startGroup != candidateGroup {
                     break

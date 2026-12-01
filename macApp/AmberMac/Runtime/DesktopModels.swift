@@ -737,6 +737,14 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     var isHiddenFromTimeline = false
 
     private static let voiceDelegationKey = "amber.voice_delegation_item_id"
+    private static let voiceCallIDKey = "amber.voice_call_id"
+    private static let voiceCallKindKey = "amber.voice_call_kind"
+    private static let voiceCallTimestampKey = "amber.voice_call_ts"
+    private static let voiceCallDurationKey = "amber.voice_call_duration_seconds"
+    private static let voiceCallTurnCountKey = "amber.voice_call_turn_count"
+    private static let voiceCallPreviewKey = "amber.voice_call_preview"
+    private static let voiceCallTranscriptKind = "transcript"
+    private static let voiceCallSummaryKind = "summary"
 
     mutating func markVoiceDelegation(itemId: String) throws {
         // Provider-generated triggers are single text messages. Keep the marker in the
@@ -758,6 +766,160 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         root["parts"] = parts
         canonicalJSON = String(decoding: try JSONSerialization.data(withJSONObject: root), as: UTF8.self)
         isHiddenFromTimeline = true
+    }
+
+    mutating func markVoiceCallTranscript(callID: String, timestamp: Date = Date()) {
+        let trimmedCallID = callID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCallID.isEmpty else { return }
+        let tsMs = String(Int64((timestamp.timeIntervalSince1970 * 1000).rounded()))
+        applyCanonicalTextMetadata([
+            Self.voiceCallIDKey: trimmedCallID,
+            Self.voiceCallKindKey: Self.voiceCallTranscriptKind,
+            Self.voiceCallTimestampKey: tsMs
+        ])
+    }
+
+    mutating func updateTextPreservingVoiceCallMetadata(_ newText: String) {
+        let existingCallID = voiceCallTranscriptID
+        let existingTimestamp = voiceCallTranscriptTimestamp
+        parts = [.text(newText)]
+        editableText = newText
+        text = newText
+        if let existingCallID {
+            canonicalJSON = nil
+            markVoiceCallTranscript(callID: existingCallID, timestamp: existingTimestamp ?? Date())
+        } else {
+            canonicalJSON = nil
+        }
+    }
+
+    static func voiceCallSummaryMessage(
+        id: UUID = UUID(),
+        summary: DesktopVoiceCallSummary
+    ) -> DesktopMessage {
+        var message = DesktopMessage(
+            id: id,
+            role: .assistant,
+            text: summary.fallbackTimelineText,
+            state: .complete
+        )
+        message.applyVoiceCallSummary(summary)
+        return message
+    }
+
+    mutating func applyVoiceCallSummary(_ summary: DesktopVoiceCallSummary) {
+        let fallbackText = summary.fallbackTimelineText
+        text = fallbackText
+        editableText = fallbackText
+        parts = [.text(fallbackText)]
+        canonicalJSON = nil
+        let previewJSON: String
+        if let data = try? JSONEncoder().encode(summary.previewLines),
+           let encoded = String(data: data, encoding: .utf8) {
+            previewJSON = encoded
+        } else {
+            previewJSON = "[]"
+        }
+        applyCanonicalTextMetadata([
+            Self.voiceCallIDKey: summary.callID,
+            Self.voiceCallKindKey: Self.voiceCallSummaryKind,
+            Self.voiceCallDurationKey: String(max(0, summary.durationSeconds)),
+            Self.voiceCallTurnCountKey: String(max(0, summary.turnCount)),
+            Self.voiceCallPreviewKey: previewJSON
+        ])
+    }
+
+    var voiceCallTranscriptID: String? {
+        guard let meta = canonicalVoiceCallMetadata(),
+              meta[Self.voiceCallKindKey] as? String == Self.voiceCallTranscriptKind,
+              let callID = (meta[Self.voiceCallIDKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !callID.isEmpty else {
+            return nil
+        }
+        return callID
+    }
+
+    var isVoiceCallTranscript: Bool { voiceCallTranscriptID != nil }
+
+    var voiceCallTranscriptTimestamp: Date? {
+        guard let meta = canonicalVoiceCallMetadata(),
+              let raw = meta[Self.voiceCallTimestampKey] as? String,
+              let ms = Double(raw) else {
+            return nil
+        }
+        return Date(timeIntervalSince1970: ms / 1000.0)
+    }
+
+    var voiceCallSummary: DesktopVoiceCallSummary? {
+        guard let meta = canonicalVoiceCallMetadata(),
+              meta[Self.voiceCallKindKey] as? String == Self.voiceCallSummaryKind,
+              let callID = (meta[Self.voiceCallIDKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !callID.isEmpty else {
+            return nil
+        }
+        let durationSeconds = (meta[Self.voiceCallDurationKey] as? String).flatMap(Int.init)
+            ?? (meta[Self.voiceCallDurationKey] as? Int)
+            ?? 0
+        let turnCount = (meta[Self.voiceCallTurnCountKey] as? String).flatMap(Int.init)
+            ?? (meta[Self.voiceCallTurnCountKey] as? Int)
+            ?? 0
+        let previewLines: [DesktopVoiceCallPreviewLine]
+        if let rawPreview = meta[Self.voiceCallPreviewKey] as? String,
+           let data = rawPreview.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([DesktopVoiceCallPreviewLine].self, from: data) {
+            previewLines = decoded
+        } else {
+            previewLines = []
+        }
+        return DesktopVoiceCallSummary(
+            callID: callID,
+            durationSeconds: max(0, durationSeconds),
+            turnCount: max(0, turnCount),
+            previewLines: previewLines
+        )
+    }
+
+    var isVoiceCallSummary: Bool { voiceCallSummary != nil }
+
+    private func canonicalVoiceCallMetadata() -> [String: Any]? {
+        guard let canonicalJSON,
+              canonicalJSON.contains(Self.voiceCallIDKey),
+              let data = canonicalJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let parts = root["parts"] as? [[String: Any]] else {
+            return nil
+        }
+        for part in parts where part["type"] as? String == "text" {
+            if let metadata = part["metadata"] as? [String: Any], metadata[Self.voiceCallIDKey] != nil {
+                return metadata
+            }
+        }
+        return nil
+    }
+
+    private mutating func applyCanonicalTextMetadata(_ entries: [String: String]) {
+        var root: [String: Any] = ["id": id.uuidString.lowercased(), "role": role.rawValue]
+        if let canonicalJSON,
+           let decoded = (try? JSONSerialization.jsonObject(with: Data(canonicalJSON.utf8))) as? [String: Any] {
+            root = decoded
+        }
+        var rawParts = root["parts"] as? [[String: Any]] ?? [["type": "text", "text": text]]
+        let textIndex: Int
+        if let existing = rawParts.firstIndex(where: { $0["type"] as? String == "text" }) {
+            textIndex = existing
+        } else {
+            rawParts.insert(["type": "text", "text": text], at: 0)
+            textIndex = 0
+        }
+        var metadata = rawParts[textIndex]["metadata"] as? [String: Any] ?? [:]
+        for (key, value) in entries {
+            metadata[key] = value
+        }
+        rawParts[textIndex]["metadata"] = metadata
+        root["parts"] = rawParts
+        if let data = try? JSONSerialization.data(withJSONObject: root) {
+            canonicalJSON = String(decoding: data, as: UTF8.self)
+        }
     }
 
     var variantIndex: Int { variantIDs.firstIndex(of: id) ?? 0 }
@@ -1073,5 +1235,89 @@ enum DesktopJSON {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970
         return try decoder.decode(type, from: Data(value.utf8))
+    }
+}
+
+// MARK: - Voice Call Summary Card & Transcript Models
+
+struct DesktopVoiceCallPreviewLine: Codable, Equatable, Sendable {
+    var role: DesktopMessageRole
+    var text: String
+}
+
+struct DesktopVoiceCallSummary: Codable, Equatable, Identifiable, Sendable {
+    var callID: String
+    var durationSeconds: Int
+    var turnCount: Int
+    var previewLines: [DesktopVoiceCallPreviewLine]
+
+    var id: String { callID }
+
+    var formattedDuration: String {
+        let clamped = max(0, durationSeconds)
+        return String(format: "%02d:%02d", clamped / 60, clamped % 60)
+    }
+
+    var fallbackTimelineText: String {
+        "📞 语音通话 · \(formattedDuration)"
+    }
+}
+
+struct DesktopVoiceCallTranscriptEntry: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let role: DesktopMessageRole
+    let text: String
+    let timestamp: Date?
+}
+
+enum DesktopVoiceCallCardModel {
+    /// Collects all persisted spoken transcript utterances belonging to `callID` in chronological order.
+    static func transcriptEntries(
+        forCallID callID: String,
+        in messages: [DesktopMessage]
+    ) -> [DesktopVoiceCallTranscriptEntry] {
+        let trimmedID = callID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return [] }
+        return messages.compactMap { message in
+            guard message.voiceCallTranscriptID == trimmedID else { return nil }
+            let trimmed = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return DesktopVoiceCallTranscriptEntry(
+                id: message.id,
+                role: message.role,
+                text: trimmed,
+                timestamp: message.voiceCallTranscriptTimestamp
+            )
+        }
+    }
+
+    /// Builds up to `maxLines` truncated original-text preview lines without calling any model.
+    static func previewLines(
+        from entries: [DesktopVoiceCallTranscriptEntry],
+        maxLines: Int = 2,
+        maxCharsPerLine: Int = 72
+    ) -> [DesktopVoiceCallPreviewLine] {
+        guard maxLines > 0 else { return [] }
+        return entries.prefix(maxLines).map { entry in
+            let collapsed = entry.text
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let clipped: String
+            if collapsed.count > maxCharsPerLine {
+                clipped = String(collapsed.prefix(max(1, maxCharsPerLine - 1))).trimmingCharacters(in: .whitespaces) + "…"
+            } else {
+                clipped = collapsed
+            }
+            return DesktopVoiceCallPreviewLine(role: entry.role, text: clipped)
+        }
+    }
+
+    static func resolvedTurnCount(
+        entries: [DesktopVoiceCallTranscriptEntry],
+        reportedTurnCount: Int
+    ) -> Int {
+        let userTurns = entries.filter { $0.role == .user }.count
+        let inferred = userTurns > 0 ? userTurns : (entries.isEmpty ? 0 : 1)
+        return max(reportedTurnCount, inferred)
     }
 }

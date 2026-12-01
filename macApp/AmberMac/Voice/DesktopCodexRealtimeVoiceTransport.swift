@@ -528,8 +528,8 @@ final class DesktopCodexRealtimeVoiceTransport: VoiceCallTransport {
     private var isStopped = false
     private var activeDelegationTask: Task<Void, Never>?
     private var finishedTurns: Set<String> = []
-    private var assistantTranscripts: [String: String] = [:]
-    private var acknowledgementIDs: Set<String> = []
+    private var assistantTranscriptBuffer = ""
+    private var isAssistantTurnAcknowledgement = false
     private var activeDelegationItemId: String?
     private var audioLevelPollTask: Task<Void, Never>?
     private var didReportDisconnect = false
@@ -626,6 +626,8 @@ final class DesktopCodexRealtimeVoiceTransport: VoiceCallTransport {
     func stop() {
         guard !isStopped else { return }
         isStopped = true
+        assistantTranscriptBuffer = ""
+        isAssistantTurnAcknowledgement = false
         audioLevelPollTask?.cancel()
         audioLevelPollTask = nil
         cancelCurrentTurn()
@@ -695,10 +697,10 @@ final class DesktopCodexRealtimeVoiceTransport: VoiceCallTransport {
             guard !text.isEmpty else { return }
             callbacks?.onUserTranscriptDelta?(id, text)
 
-        case .outputTranscriptAdded(let id, let text):
+        case .outputTranscriptAdded(_, let text):
             guard !text.isEmpty else { return }
-            assistantTranscripts[id ?? "", default: ""].append(text)
-            if activeDelegationItemId != nil { acknowledgementIDs.insert(id ?? "") }
+            assistantTranscriptBuffer.append(text)
+            if activeDelegationItemId != nil { isAssistantTurnAcknowledgement = true }
             callbacks?.onAssistantTextDelta(text)
 
         case .turnDone(let role, let transcript, let id):
@@ -708,8 +710,10 @@ final class DesktopCodexRealtimeVoiceTransport: VoiceCallTransport {
             case .user:
                 callbacks?.onUserTurnCompleted?(id, trimmed)
             case .assistant:
-                let buffered = assistantTranscripts.removeValue(forKey: id ?? "") ?? ""
-                let wasAcknowledgement = acknowledgementIDs.remove(id ?? "") != nil
+                let buffered = assistantTranscriptBuffer
+                assistantTranscriptBuffer = ""
+                let wasAcknowledgement = isAssistantTurnAcknowledgement
+                isAssistantTurnAcknowledgement = false
                 if let completed = callbacks?.onAssistantTranscriptCompleted {
                     completed(trimmed.isEmpty ? buffered : trimmed, wasAcknowledgement)
                 } else {
@@ -743,7 +747,9 @@ final class DesktopCodexRealtimeVoiceTransport: VoiceCallTransport {
             callbacks?.onDelegationFinished?(previousItemId, false)
         }
         activeDelegationItemId = itemId
-        acknowledgementIDs.formUnion(assistantTranscripts.keys)
+        if !assistantTranscriptBuffer.isEmpty {
+            isAssistantTurnAcknowledgement = true
+        }
 
         callbacks?.onDelegationStarted?(itemId)
         callbacks?.onStatusChanged("正在由 Amber 主脑处理任务…", true)
