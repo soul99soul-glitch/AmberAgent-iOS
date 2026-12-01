@@ -22,6 +22,7 @@ struct ChatSwiftUIMessageBubble: View, @MainActor Equatable {
         MessageBubbleView(
             message: row.message,
             displayTexts: row.displayTexts,
+            voiceCallCard: row.voiceCallCard,
             messageIndex: row.index,
             isAssistantContinuation: row.isAssistantContinuation,
             variantInfo: variantInfo,
@@ -271,6 +272,7 @@ private struct ChatMessageHostedBubble: View {
         MessageBubbleView(
             message: message,
             displayTexts: displayTexts ?? model.row.displayTexts,
+            voiceCallCard: model.row.voiceCallCard,
             messageIndex: model.row.index,
             isAssistantContinuation: model.row.isAssistantContinuation,
             variantInfo: model.variantInfo,

@@ -733,6 +733,7 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
 
     @MainActor
     private final class StubTextProvider: DesktopTextProvider {
+        var completesImmediately = true
         func start(
             configuration: DesktopProviderConfiguration,
             apiKey: String,
@@ -740,7 +741,7 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
             responseID: UUID
         ) throws -> DesktopGeneration {
             let gen = DesktopGeneration()
-            gen.yield(.complete)
+            if completesImmediately { gen.yield(.complete) }
             return gen
         }
     }
@@ -1075,13 +1076,15 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         }
         XCTAssertEqual(session.phase, .acting)
 
-        // Ack-filler spoken during delegation -> not persisted, phase stays .acting
+        // The spoken acknowledgement belongs in the transcript; the task stays active.
         ws.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"ack1","text":"好，我这就去看一下"}}"#)
         ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"ack1","role":"assistant","transcript":"好，我这就去看一下"}}"#)
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertEqual(session.phase, .acting)
         let messagesDuringDelegation = workspace.conversations.first(where: { $0.id == convID })?.messages ?? []
-        XCTAssertFalse(messagesDuringDelegation.contains { $0.role == .assistant && $0.text.contains("这就去看一下") })
+        XCTAssertTrue(messagesDuringDelegation.contains { $0.isVoiceCallTranscript && $0.text.contains("这就去看一下") })
+        let activeRows = DesktopTranscriptTurnGrouping.projectRows(messages: messagesDuringDelegation, hidesToolCalls: false)
+        XCTAssertFalse(activeRows.contains { $0.element.text.contains("这就去看一下") })
 
         // User turn.done updates flushed bubble in-place (no duplicate)
         ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"u1","role":"user","transcript":"查一下日志"}}"#)
@@ -1089,7 +1092,11 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         let userBubbles = (workspace.conversations.first(where: { $0.id == convID })?.messages ?? []).filter { $0.role == .user && !$0.isHiddenFromTimeline }
         XCTAssertEqual(userBubbles.count, 1)
 
-        // Main brain finishes with visible reply -> phase returns to .listening, voice summary suppressed
+        // The written reply stays visible, and the separate spoken reply belongs to the call.
+        ws.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"ack2","text":"稍等"}}"#)
+        for _ in 0..<50 where !session.liveAgentCaption.contains("稍等") {
+            try await Task.sleep(for: .milliseconds(15))
+        }
         workspace.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: "【主脑回复】没有异常错误。", in: convID)
         controlled.complete(with: CodexRealtimeDelegationOutcome(text: "没有异常错误。", producedVisibleTimelineReply: true))
         for _ in 0..<50 where session.phase != .listening || ws.recordedSent().isEmpty {
@@ -1097,10 +1104,16 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         }
         XCTAssertEqual(session.phase, .listening)
 
-        ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"sum1","role":"assistant","transcript":"看完了，没有报错。"}}"#)
+        ws.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"sum1","text":"看完了，没有报错。"}}"#)
+        ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"ack2","role":"assistant","transcript":""}}"#)
+        ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"sum1","role":"assistant","transcript":""}}"#)
         try await Task.sleep(for: .milliseconds(40))
         let afterSummary = workspace.conversations.first(where: { $0.id == convID })?.messages ?? []
-        XCTAssertFalse(afterSummary.contains { $0.role == .assistant && $0.text == "看完了，没有报错。" })
+        XCTAssertTrue(afterSummary.contains { $0.isVoiceCallTranscript && $0.text == "看完了，没有报错。" })
+        XCTAssertEqual(afterSummary.filter { $0.isVoiceCallTranscript && $0.role == .assistant }.map(\.text),
+                       ["好，我这就去看一下", "稍等", "看完了，没有报错。"])
+        let writtenRows = DesktopTranscriptTurnGrouping.projectRows(messages: afterSummary, hidesToolCalls: false)
+        XCTAssertEqual(writtenRows.map(\.element.text), ["【主脑回复】没有异常错误。"])
 
         // Ordinary chitchat turn persists normally
         ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"u2","role":"user","transcript":"太好了"}}"#)
@@ -1114,6 +1127,40 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         XCTAssertTrue(finalMsgs.contains { $0.role == .assistant && $0.text == "有需要再告诉我。" })
 
         session.endCall()
+    }
+
+    func testCascadedSpeechRemainsInCardDuringStreamingAndAfterHangup() async throws {
+        let settings = makeSettings()
+        var config = try XCTUnwrap(settings.selectedProvider)
+        config.modelID = "voice-test"
+        try settings.saveProvider(config, apiKey: "test-key")
+        let conversation = DesktopConversation(title: "级联通话")
+        let provider = StubTextProvider()
+        provider.completesImmediately = false
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([conversation]),
+                                         provider: provider, initialConversations: [conversation])
+        let callID = "cascaded-call"
+        let transport = DesktopCascadedVoiceCallTransport(workspace: workspace, voiceCallID: callID)
+        try await transport.submitUserUtterance("你好")
+        let token = try XCTUnwrap(workspace.activeTaskOrder.last)
+        func visibleRows() -> [DesktopMessage] {
+            DesktopTranscriptTurnGrouping.projectRows(
+                messages: workspace.selectedConversation?.messages ?? [], hidesToolCalls: false
+            ).map(\.element)
+        }
+        XCTAssertTrue(visibleRows().isEmpty)
+        workspace.apply([.snapshot(text: "你", reasoning: "")], for: conversation.id, token: token)
+        XCTAssertTrue(visibleRows().isEmpty)
+        let toolStep = DesktopMessage(role: .assistant, text: "", tools: [DesktopToolCall(id: "lookup", name: "search")])
+        let spokenReply = DesktopMessage(role: .assistant, text: "你好呀", state: .streaming)
+        workspace.apply([.transcript([toolStep, spokenReply])], for: conversation.id, token: token)
+        XCTAssertEqual(visibleRows().map(\.id), [toolStep.id])
+        transport.stop()
+        workspace.appendVoiceCallSummaryMarker(callID: callID, durationSeconds: 8, turnCount: 1, in: conversation.id)
+        XCTAssertEqual(visibleRows().compactMap(\.voiceCallSummary).count, 1)
+        XCTAssertFalse(visibleRows().contains { $0.id == spokenReply.id })
+        let entries = DesktopVoiceCallCardModel.transcriptEntries(forCallID: callID, in: workspace.selectedConversation?.messages ?? [])
+        XCTAssertEqual(entries.map(\.text), ["你好", "你好呀"])
     }
 
     func testDelegationAfterSwitchStaysInCallConversation() async throws {
@@ -1382,6 +1429,9 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
             transportFactory: { transport2 }
         )
         await session2.startCall(workspace: workspace2)
+        // No user.done arrives for this exchange; the next input must start a fresh turn.
+        ws2.pushIncoming(#"{"type":"input_transcript.added","text":"到家"}"#)
+        ws2.pushIncoming(#"{"type":"turn.done","turn":{"id":"again_a1","role":"assistant","transcript":"欢迎回来"}}"#)
         for (idx, ch) in ["进", "屋", "了", "好", "再", "见"].enumerated() {
             ws2.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"frag_\#(idx)","text":"\#(ch)"}}"#)
         }
@@ -1390,10 +1440,35 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         }
         session2.endCall()
         let flushedUsers = (workspace2.conversations.first(where: { $0.id == conv2ID })?.messages ?? []).filter { $0.role == .user }
-        XCTAssertEqual(flushedUsers.map(\.text), ["进屋了好再见"])
+        XCTAssertEqual(flushedUsers.map(\.text), ["到家", "进屋了好再见"])
     }
 
     // MARK: - 11. Voice Call Card Roll-up, Delegation Reply Bubble, Detail Entries, Context & Reconnect
+
+    func testMacAndIOSCallCardsShareMetadataAndLegacyMacCardsStillOpen() throws {
+        func card(kind: String, previewKey: String, speakerKey: String) throws -> DesktopMessage {
+            let preview = try JSONSerialization.data(withJSONObject: [[speakerKey: "user", "text": "你好"]])
+            let metadata = ["amber.voice_call_id": "shared-call", "amber.voice_call_kind": kind,
+                            "amber.voice_call_duration_seconds": "12", "amber.voice_call_turn_count": "1",
+                            previewKey: String(decoding: preview, as: UTF8.self)]
+            let json = try JSONSerialization.data(withJSONObject: ["parts": [["type": "text", "metadata": metadata]]])
+            return DesktopMessage(role: .assistant, text: "📞 语音通话 · 00:12", canonicalJSON: String(decoding: json, as: UTF8.self))
+        }
+
+        let ios = try card(kind: "summary_card", previewKey: "amber.voice_call_preview_lines", speakerKey: "speaker")
+        let legacy = try card(kind: "summary", previewKey: "amber.voice_call_preview", speakerKey: "role")
+        let summary = try XCTUnwrap(ios.voiceCallSummary)
+        XCTAssertEqual(legacy.voiceCallSummary, summary)
+        XCTAssertEqual(summary.previewLines, [DesktopVoiceCallPreviewLine(role: .user, text: "你好")])
+        let written = DesktopMessage.voiceCallSummaryMessage(summary: summary)
+        let data = Data(try XCTUnwrap(written.canonicalJSON).utf8)
+        let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let parts = try XCTUnwrap(root["parts"] as? [[String: Any]])
+        let metadata = try XCTUnwrap(parts.first?["metadata"] as? [String: String])
+        XCTAssertEqual(metadata["amber.voice_call_kind"], "summary_card")
+        let preview = Data(try XCTUnwrap(metadata["amber.voice_call_preview_lines"]).utf8)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: preview) as? [[String: String]], [["speaker": "user", "text": "你好"]])
+    }
 
     func testVoiceCallCardRollsUpMultiTurnTranscriptsPreservesDelegationAndContext() async throws {
         let settings = makeSettings()
@@ -1438,9 +1513,10 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
 
         // Turn 1: Ordinary spoken exchange (long text to verify preview truncation vs full detail)
         let longTurn1User = "我刚到家准备整理一下今天开会记下来的五个重点事项，另外晚上还想顺便确认一下明早的航班时间"
-        ws.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"c1_u1","text":"\#(longTurn1User)"}}"#)
-        ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"c1_tu1","role":"user","transcript":"\#(longTurn1User)"}}"#)
+        ws.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"c1_u1","text":"我刚到家"}}"#)
+        ws.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"a1","text":"欢迎回家"}}"#)
         ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"c1_ta1","role":"assistant","transcript":"欢迎回家，你想先整理哪一项？"}}"#)
+        ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"c1_tu1","role":"user","transcript":"\#(longTurn1User)"}}"#)
 
         // Turn 2: Delegation producing a formal visible main-brain reply bubble
         ws.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"c1_u2","text":"帮我查下终端状态"}}"#)
@@ -1496,11 +1572,12 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
 
         // Detail entries contain ALL spoken lines across all 3 turns in chronological order with full untruncated text.
         let detailEntries = DesktopVoiceCallCardModel.transcriptEntries(forCallID: cardSummary.callID, in: storedMessages)
-        XCTAssertEqual(detailEntries.map(\.role), [.user, .assistant, .user, .user, .assistant])
+        XCTAssertEqual(detailEntries.map(\.role), [.user, .assistant, .user, .assistant, .user, .assistant])
         XCTAssertEqual(detailEntries.map(\.text), [
             longTurn1User,
             "欢迎回家，你想先整理哪一项？",
             "帮我查下终端状态",
+            "看过了，后台都正常。",
             "好，那先挂了再见",
             "好的，早点休息，拜拜！"
         ])
@@ -1513,6 +1590,7 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
             configuration: try XCTUnwrap(settings.selectedProvider)
         )
         XCTAssertTrue(llmMessages.contains { $0.role == .user && $0.text == longTurn1User })
+        XCTAssertTrue(llmMessages.contains { $0.role == .assistant && $0.text == "看过了，后台都正常。" })
         XCTAssertTrue(llmMessages.contains { $0.role == .assistant && $0.text == "好的，早点休息，拜拜！" })
         XCTAssertFalse(llmMessages.contains { $0.isVoiceCallSummary })
 
@@ -1578,10 +1656,19 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         // Unexpected disconnect
         peerQueue[0].onConnectionLost?("网络连接已断开")
         XCTAssertEqual(session.phase, .failed)
+        let disconnectedRows = DesktopTranscriptTurnGrouping.projectRows(
+            messages: workspace.selectedConversation?.messages ?? [], hidesToolCalls: false
+        )
+        let disconnectedCard = try XCTUnwrap(disconnectedRows.first?.element.voiceCallSummary)
 
         // Reconnect via retryLastCall() -> must keep the same callID and single summary card
         await session.retryLastCall()
         XCTAssertEqual(session.phase, .listening)
+        XCTAssertEqual(session.activeCallID, disconnectedCard.callID)
+        XCTAssertTrue(DesktopTranscriptTurnGrouping.projectRows(
+            messages: workspace.selectedConversation?.messages ?? [], hidesToolCalls: false,
+            activeVoiceCallID: session.activeCallID
+        ).isEmpty)
         session.elapsedSeconds += 15
         wsQueue[1].pushIncoming(#"{"type":"turn.done","turn":{"id":"r2_u2","role":"user","transcript":"重连后第二句"}}"#)
         wsQueue[1].pushIncoming(#"{"type":"turn.done","turn":{"id":"r2_a2","role":"assistant","transcript":"收到第二句"}}"#)

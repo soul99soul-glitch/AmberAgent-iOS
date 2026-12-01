@@ -96,6 +96,7 @@ struct MessageBubbleView: View {
 
     let message: UIMessage
     var displayTexts: [Int: String] = [:]
+    var voiceCallCard: VoiceCallSummaryCardModel?
     var messageIndex: Int = 0
     var isAssistantContinuation: Bool = false
     var variantInfo: IOSConversationStore.VariantInfo? = nil
@@ -180,6 +181,7 @@ struct MessageBubbleView: View {
         MessageBubbleEquatableContent(
             message: message,
             displayTexts: displayTexts,
+            voiceCallCard: voiceCallCard,
             contentIdentity: ChatMessageContentIdentity(message, index: messageIndex),
             messageIndex: messageIndex,
             isAssistantContinuation: isAssistantContinuation,
@@ -296,6 +298,7 @@ struct MessageBubbleView: View {
 private struct MessageBubbleEquatableContent: View, @MainActor Equatable {
     let message: UIMessage
     let displayTexts: [Int: String]
+    let voiceCallCard: VoiceCallSummaryCardModel?
     let contentIdentity: ChatMessageContentIdentity
     let messageIndex: Int
     let isAssistantContinuation: Bool
@@ -368,6 +371,7 @@ private struct MessageBubbleEquatableContent: View, @MainActor Equatable {
         MessageBubbleStatefulContent(
             message: message,
             displayTexts: displayTexts,
+            voiceCallCard: voiceCallCard,
             contentIdentity: contentIdentity,
             messageIndex: messageIndex,
             isAssistantContinuation: isAssistantContinuation,
@@ -511,6 +515,7 @@ private final class MessageBubbleOuterLayoutTracker {
 private struct MessageBubbleStatefulContent: View {
     let message: UIMessage
     let displayTexts: [Int: String]
+    let voiceCallCard: VoiceCallSummaryCardModel?
     let contentIdentity: ChatMessageContentIdentity
     let messageIndex: Int
     let isAssistantContinuation: Bool
@@ -703,7 +708,7 @@ private struct MessageBubbleStatefulContent: View {
                     displaySetting: displaySetting
                 )
                     .frame(maxWidth: .infinity, alignment: .leading)
-            } else if let voiceCallCard = ChatVoiceCallMetadata.summaryCard(for: message) {
+            } else if let voiceCallCard {
                 VoiceCallSummaryCardView(
                     card: voiceCallCard,
                     onTap: { onOpenVoiceCallTranscript?(voiceCallCard) }

@@ -27,7 +27,8 @@ struct NativeTimelineMessageFacts {
     let rawRole: MessageRole
     let isVisibleInTimeline: Bool
     let isSubAgentResult: Bool
-    let isVoiceCallSummaryCard: Bool
+    let voiceCallCard: VoiceCallSummaryCardModel?
+    var isVoiceCallSummaryCard: Bool { voiceCallCard != nil }
     let effectiveRole: MessageRole
     let isGlobalStatusOnly: Bool
     let contentObservesGenerationState: Bool
@@ -60,7 +61,6 @@ struct NativeTimelineMessageFacts {
             ? IosMailboxMessageBridge.shared.kind(message: message)
             : nil
         let isVoiceCallTranscript = ChatMessageProjector.isVoiceCallTranscript(message)
-        let isVoiceCallSummaryCard = ChatMessageProjector.isVoiceCallSummaryCard(message)
         let isVoiceDelegationTrigger = rawRole == MessageRole.user
             && ChatMessageProjector.isVoiceDelegationTrigger(message)
         let visible = !isVoiceCallTranscript
@@ -71,7 +71,7 @@ struct NativeTimelineMessageFacts {
 
         self.isVisibleInTimeline = visible
         self.isSubAgentResult = subAgentResult
-        self.isVoiceCallSummaryCard = isVoiceCallSummaryCard
+        self.voiceCallCard = ChatVoiceCallMetadata.summaryCard(for: message)
         self.effectiveRole = effectiveRole
 
         var observesGen = false
@@ -203,6 +203,7 @@ struct NativeTimelineEntry: Identifiable, Equatable {
     var contentObservesGenerationState: Bool? = nil
     var contentHasVisibleBodyText: Bool? = nil
     var displayTexts: [Int: String] = [:]
+    var voiceCallCard: VoiceCallSummaryCardModel?
 
     var isGenerating: Bool {
         isStreaming || isTaskLive
@@ -447,7 +448,7 @@ enum NativeTimelineProjector {
             let messageId = messageFacts.messageId
             let isResult = messageFacts.isSubAgentResult
             let isLast = index == lastVisibleIndex
-            let isStreaming = eventForRows == .assistantStreamDelta && isLast && messageFacts.rawRole == MessageRole.assistant
+            let isStreaming = eventForRows == .assistantStreamDelta && index == messages.count - 1 && messageFacts.rawRole == MessageRole.assistant
             let hasEverStreamed = !isResult && (isStreaming || streamedMessageIDs.contains(messageId))
             let canAnimateInsertion = (eventForRows == .toolResultAppended && isResult) ||
                 (eventForRows == .userMessageAppended && isLast && messageFacts.rawRole == MessageRole.user && !isResult)
@@ -650,7 +651,8 @@ enum NativeTimelineProjector {
             isTaskLive: liveTaskTailIDs.contains(messageID),
             contentObservesGenerationState: tailFacts.contentObservesGenerationState,
             contentHasVisibleBodyText: tailFacts.contentHasVisibleBodyText,
-            displayTexts: tailFacts.displayTexts
+            displayTexts: tailFacts.displayTexts,
+            voiceCallCard: tailFacts.voiceCallCard
         )
         if ChatPhoneToolGrouping.tailMayAffectGroups(
             tail: message,
@@ -882,7 +884,7 @@ enum NativeTimelineProjector {
             let messageId = messageFacts.messageId
             let isResult = messageFacts.isSubAgentResult
             let isLast = index == lastVisibleIndex
-            let isStreaming = eventForRows == .assistantStreamDelta && isLast && messageFacts.rawRole == MessageRole.assistant
+            let isStreaming = eventForRows == .assistantStreamDelta && index == messages.count - 1 && messageFacts.rawRole == MessageRole.assistant
             let hasEverStreamed = !isResult && (isStreaming || streamedMessageIDs.contains(messageId))
             let canAnimateInsertion = (eventForRows == .toolResultAppended && isResult) ||
                 (eventForRows == .userMessageAppended && isLast && messageFacts.rawRole == MessageRole.user && !isResult)
@@ -890,7 +892,7 @@ enum NativeTimelineProjector {
             previousVisibleWasRawAssistant = messageFacts.rawRole == MessageRole.assistant
 
             let entryContinuation: Bool
-            if messageFacts.isSubAgentResult {
+            if messageFacts.isSubAgentResult || messageFacts.isVoiceCallSummaryCard {
                 entryContinuation = false
                 hasVisibleAssistantInTurn = false
             } else if messageFacts.effectiveRole == MessageRole.assistant {
@@ -1137,7 +1139,8 @@ enum NativeTimelineProjector {
             isTaskLive: isTaskLive,
             contentObservesGenerationState: facts.contentObservesGenerationState,
             contentHasVisibleBodyText: facts.contentHasVisibleBodyText,
-            displayTexts: facts.displayTexts
+            displayTexts: facts.displayTexts,
+            voiceCallCard: facts.voiceCallCard
         )
     }
 

@@ -169,21 +169,11 @@ final class DesktopCascadedVoiceCallTransport: VoiceCallTransport {
         trackedConversationID = started.conversationID
         trackedRunToken = started.runToken
         trackedAssistantID = started.assistantID
-        workspace.activeTasks[started.runToken]?.onVoiceReplyFinished = { [weak self, weak workspace] reply in
+        workspace.activeTasks[started.runToken]?.onVoiceReplyFinished = { [weak self] reply in
             guard let self, self.trackedRunToken == started.runToken else { return }
             if self.trackedAssistantID != reply?.id { self.deliveredAssistantCharCount = 0 }
             self.trackedAssistantID = reply?.id
             self.finalLocalReply = reply?.text ?? ""
-            if let callIDForTranscript,
-               let reply,
-               reply.tools.isEmpty,
-               reply.images.isEmpty,
-               reply.videos.isEmpty,
-               reply.audios.isEmpty,
-               !IOSIntelligentUIPayloadDetector.mayContainTaskUI(in: reply.text),
-               !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                workspace?.markVoiceCallTranscriptMessage(id: reply.id, callID: callIDForTranscript, in: started.conversationID)
-            }
         }
         startObservationLoop(workspace: workspace)
     }
@@ -375,11 +365,10 @@ final class DesktopVoiceCallSession {
     @ObservationIgnored private var registeredRuntimeCall = false
     @ObservationIgnored private var pendingUserBuffer = ""
     @ObservationIgnored private var realtimeAssistantBuffer = ""
+    @ObservationIgnored private var realtimeAcknowledgementBuffer = ""
     @ObservationIgnored private var provisionalUserMessageID: UUID?
-    @ObservationIgnored private var provisionalUserTurnCounted = false
     @ObservationIgnored private var isDelegationInFlight = false
-    @ObservationIgnored private var suppressNextDelegationVoiceBubble = false
-    @ObservationIgnored private var activeCallID: String?
+    private(set) var activeCallID: String?
     private struct ResumableCallContext {
         let callID: String
         let conversationID: UUID
@@ -460,10 +449,9 @@ final class DesktopVoiceCallSession {
         isMuted = false
         pendingUserBuffer = ""
         realtimeAssistantBuffer = ""
+        realtimeAcknowledgementBuffer = ""
         provisionalUserMessageID = nil
-        provisionalUserTurnCounted = false
         isDelegationInFlight = false
-        suppressNextDelegationVoiceBubble = false
         executionTargetLabel = voicePrefs.callEngineMode == .codexRealtime ? "极速 · 本机" : "全能 · 本机"
 
         callGeneration &+= 1
@@ -538,7 +526,8 @@ final class DesktopVoiceCallSession {
                 self?.handleTransportStatusChanged(line: line, isActing: isActing)
             },
             onUserTranscriptDelta: { [weak self] id, delta in
-                self?.handleRealtimeUserTranscriptDelta(delta, id: id)
+                guard let self, self.callGeneration == generation else { return }
+                self.handleRealtimeUserTranscriptDelta(delta, id: id)
             },
             onUserTurnCompleted: { [weak self] id, transcript in
                 guard let self, self.callGeneration == generation else { return }
@@ -546,8 +535,7 @@ final class DesktopVoiceCallSession {
             },
             onAssistantTranscriptCompleted: { [weak self] transcript, acknowledgement in
                 guard let self, self.callGeneration == generation else { return }
-                self.realtimeAssistantBuffer = transcript
-                self.handleAssistantTurnCompleted(acknowledgement: acknowledgement)
+                self.handleAssistantTurnCompleted(transcript: transcript, acknowledgement: acknowledgement)
             },
             onRealtimePhaseChanged: { [weak self] nextPhase in
                 guard let self, self.callGeneration == generation else { return }
@@ -565,16 +553,20 @@ final class DesktopVoiceCallSession {
                 self?.audioRoute = route
             },
             onConnectionClosed: { [weak self] reason in
-                self?.handleRealtimeConnectionClosed(reason)
+                guard let self, self.callGeneration == generation else { return }
+                self.handleRealtimeConnectionClosed(reason)
             },
             onDelegationStarted: { [weak self] itemId in
-                self?.handleRealtimeDelegationStarted(itemId: itemId)
+                guard let self, self.callGeneration == generation else { return }
+                self.handleRealtimeDelegationStarted(itemId: itemId)
             },
-            onDelegationFinished: { [weak self] itemId, producedVisibleTimelineReply in
-                self?.handleRealtimeDelegationFinished(
-                    itemId: itemId,
-                    producedVisibleTimelineReply: producedVisibleTimelineReply
-                )
+            onDelegationFinished: { [weak self] _, _ in
+                guard let self, self.callGeneration == generation else { return }
+                self.isDelegationInFlight = false
+            },
+            onAssistantTranscriptDelta: { [weak self] delta, acknowledgement in
+                guard let self, self.callGeneration == generation else { return }
+                self.handleAssistantTextDelta(delta, acknowledgement: acknowledgement)
             }
         ))
 
@@ -993,19 +985,9 @@ final class DesktopVoiceCallSession {
         if phase == .listening || phase == .interrupted || phase == .speaking {
             phase = .hearing
         }
-        if pendingUserBuffer.isEmpty && provisionalUserMessageID == nil {
-            suppressNextDelegationVoiceBubble = false
-        }
+        if pendingUserBuffer.isEmpty { provisionalUserMessageID = nil }
         pendingUserBuffer.append(delta)
         liveUserTranscript = String(pendingUserBuffer.suffix(120))
-        if let existingID = provisionalUserMessageID,
-           let workspace = boundWorkspace,
-           let convId = activeConversationID {
-            let trimmed = pendingUserBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                workspace.updateRealtimeVoiceTranscriptMessage(id: existingID, text: trimmed, in: convId)
-            }
-        }
     }
 
     private func handleRealtimeUserTurnCompleted(_ transcript: String, id _: String?) {
@@ -1016,20 +998,17 @@ final class DesktopVoiceCallSession {
         pendingUserBuffer = ""
         let existingUserMsgId = provisionalUserMessageID
         provisionalUserMessageID = nil
-        let alreadyCounted = provisionalUserTurnCounted
-        provisionalUserTurnCounted = false
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedText = trimmed.isEmpty ? buffered.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
-        if existingUserMsgId == nil && buffered.isEmpty { suppressNextDelegationVoiceBubble = false }
         liveUserTranscript = ""
         if isDelegationInFlight {
             phase = .acting
-        } else if phase == .hearing || phase == .listening || phase == .interrupted {
+        } else if (existingUserMsgId == nil || !buffered.isEmpty) && (phase == .hearing || phase == .listening || phase == .interrupted) {
             phase = .thinking
         }
 
         guard !resolvedText.isEmpty else { return }
-        if !alreadyCounted { turnCount += 1 }
+        if existingUserMsgId == nil { turnCount += 1 }
         if let workspace = boundWorkspace, let convId = activeConversationID {
             if let existingUserMsgId {
                 workspace.updateRealtimeVoiceTranscriptMessage(id: existingUserMsgId, text: resolvedText, in: convId)
@@ -1048,7 +1027,7 @@ final class DesktopVoiceCallSession {
         guard isActive else { return }
         clearFallbackNotice()
         isDelegationInFlight = true
-        suppressNextDelegationVoiceBubble = false
+        realtimeAcknowledgementBuffer += realtimeAssistantBuffer
         realtimeAssistantBuffer = ""
         // Flush pending spoken user transcript synchronously BEFORE main brain appends
         // its hidden delegation trigger so timeline order stays strictly user -> main brain.
@@ -1056,68 +1035,27 @@ final class DesktopVoiceCallSession {
     }
 
     private func flushProvisionalUserTranscriptIfNeeded() {
-        guard provisionalUserMessageID == nil else { return }
         let trimmed = pendingUserBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let workspace = boundWorkspace,
-              let convId = activeConversationID,
-              let appendedId = workspace.appendRealtimeVoiceTranscriptMessage(
-                  role: .user,
-                  text: trimmed,
-                  callID: activeCallID,
-                  in: convId
-              ) else {
-            return
+        guard !trimmed.isEmpty, let workspace = boundWorkspace, let convId = activeConversationID else { return }
+        if let id = provisionalUserMessageID {
+            workspace.updateRealtimeVoiceTranscriptMessage(id: id, text: trimmed, in: convId)
+        } else if let id = workspace.appendRealtimeVoiceTranscriptMessage(role: .user, text: trimmed, callID: activeCallID, in: convId) {
+            provisionalUserMessageID = id
+            turnCount += 1
         }
-        provisionalUserMessageID = appendedId
-        turnCount += 1
-        provisionalUserTurnCounted = true
     }
 
     private func flushPendingRealtimeTranscripts() {
-        let trimmedUser = pendingUserBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-        let existingUserID = provisionalUserMessageID
-        let alreadyCounted = provisionalUserTurnCounted
+        flushProvisionalUserTranscriptIfNeeded()
         pendingUserBuffer = ""
         provisionalUserMessageID = nil
-        provisionalUserTurnCounted = false
         liveUserTranscript = ""
 
-        if !trimmedUser.isEmpty, let workspace = boundWorkspace, let convId = activeConversationID {
-            if let existingUserID {
-                workspace.updateRealtimeVoiceTranscriptMessage(id: existingUserID, text: trimmedUser, in: convId)
-            } else {
-                workspace.appendRealtimeVoiceTranscriptMessage(
-                    role: .user,
-                    text: trimmedUser,
-                    callID: activeCallID,
-                    in: convId
-                )
-            }
-            if !alreadyCounted { turnCount += 1 }
-        }
-
-        let trimmedAssistant = realtimeAssistantBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        persistAssistantTranscript(realtimeAcknowledgementBuffer)
+        persistAssistantTranscript(realtimeAssistantBuffer)
+        realtimeAcknowledgementBuffer = ""
         realtimeAssistantBuffer = ""
         liveAgentCaption = ""
-        if !trimmedAssistant.isEmpty,
-           !isDelegationInFlight,
-           !suppressNextDelegationVoiceBubble,
-           let workspace = boundWorkspace,
-           let convId = activeConversationID {
-            turnCount = max(turnCount, 1)
-            workspace.appendRealtimeVoiceTranscriptMessage(
-                role: .assistant,
-                text: trimmedAssistant,
-                callID: activeCallID,
-                in: convId
-            )
-        }
-    }
-
-    private func handleRealtimeDelegationFinished(itemId _: String, producedVisibleTimelineReply: Bool) {
-        isDelegationInFlight = false
-        suppressNextDelegationVoiceBubble = producedVisibleTimelineReply
     }
 
     private func handleRealtimePhaseChanged(_ nextPhase: VoiceCallPhase) {
@@ -1154,13 +1092,14 @@ final class DesktopVoiceCallSession {
         failInline(message: reason, requiresSettings: false)
     }
 
-    private func handleAssistantTextDelta(_ delta: String) {
+    private func handleAssistantTextDelta(_ delta: String, acknowledgement: Bool = false) {
         guard isActive, !delta.isEmpty else { return }
         if isRealtimeFullDuplex {
             gracefulHangup.realtimeTurnBegan()
             clearFallbackNotice()
-            if !isDelegationInFlight {
-                flushProvisionalUserTranscriptIfNeeded()
+            if acknowledgement || isDelegationInFlight {
+                realtimeAcknowledgementBuffer.append(delta)
+            } else {
                 realtimeAssistantBuffer.append(delta)
                 if phase != .speaking {
                     phase = .speaking
@@ -1192,42 +1131,31 @@ final class DesktopVoiceCallSession {
         }
     }
 
-    private func handleAssistantTurnCompleted(acknowledgement: Bool = false) {
+    private func persistAssistantTranscript(_ text: String) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let workspace = boundWorkspace, let convID = activeConversationID else { return }
+        flushProvisionalUserTranscriptIfNeeded()
+        workspace.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: text, callID: activeCallID, in: convID)
+        turnCount = max(turnCount, 1)
+    }
+
+    private func handleAssistantTurnCompleted(transcript: String = "", acknowledgement: Bool = false) {
         guard isActive else { return }
         if isRealtimeFullDuplex {
-            gracefulHangup.realtimeTurnFinished()
-            let finalText = realtimeAssistantBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-            realtimeAssistantBuffer = ""
-            liveAgentCaption = ""
-            if isDelegationInFlight || acknowledgement {
-                // Ack-filler spoken while Amber main brain is working: live caption only.
-                phase = isDelegationInFlight ? .acting : .listening
-                return
-            }
-            if provisionalUserMessageID != nil {
+            let isAcknowledgement = acknowledgement || isDelegationInFlight
+            let buffered = isAcknowledgement ? realtimeAcknowledgementBuffer : realtimeAssistantBuffer
+            let finalText = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            persistAssistantTranscript(finalText.isEmpty ? buffered : finalText)
+            if isAcknowledgement {
+                realtimeAcknowledgementBuffer = ""
+                if !realtimeAssistantBuffer.isEmpty { return }
+            } else {
                 pendingUserBuffer = ""
-                provisionalUserMessageID = nil
-                provisionalUserTurnCounted = false
+                realtimeAssistantBuffer = ""
             }
-            phase = .listening
-            if suppressNextDelegationVoiceBubble {
-                // Main brain already wrote the authoritative reply to the timeline;
-                // let Realtime speak the concise summary without duplicating bubbles.
-                suppressNextDelegationVoiceBubble = false
-                return
-            }
-            if !finalText.isEmpty {
-                turnCount = max(turnCount, 1)
-                if let workspace = boundWorkspace,
-                   let convId = activeConversationID {
-                    workspace.appendRealtimeVoiceTranscriptMessage(
-                        role: .assistant,
-                        text: finalText,
-                        callID: activeCallID,
-                        in: convId
-                    )
-                }
-            }
+            gracefulHangup.realtimeTurnFinished()
+            liveAgentCaption = ""
+            phase = isDelegationInFlight ? .acting : .listening
             return
         }
         thinkingCueTask?.cancel()
@@ -1409,10 +1337,9 @@ final class DesktopVoiceCallSession {
         clearFallbackNotice()
         pendingUserBuffer = ""
         realtimeAssistantBuffer = ""
+        realtimeAcknowledgementBuffer = ""
         provisionalUserMessageID = nil
-        provisionalUserTurnCounted = false
         isDelegationInFlight = false
-        suppressNextDelegationVoiceBubble = false
         isPushToTalkActive = false
         callStartedAt = nil
         asrService?.stopListening()

@@ -370,6 +370,112 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertEqual(summaryText, "📞 语音通话 · 03:18")
     }
 
+    func testSwitchingConversationFlushesPendingVoiceTurnsAndCardToOriginalConversation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        let settings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        vm.conversationStore = store
+        vm.reloadFromStore()
+        let original = try XCTUnwrap(vm.currentConversationId)
+        let transport = StubVoiceCallTransport()
+        transport.handlesFullDuplexAudio = true
+        let session = VoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubVoiceAudioPipeline(), transportFactory: { transport }
+        )
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        transport.callbacks?.onUserTranscriptDelta?("u", "切换前的问题")
+        transport.callbacks?.onAssistantTranscriptDelta?("还没讲完", false)
+
+        _ = await store.newConversation()
+        vm.reloadFromStore()
+        XCTAssertNotEqual(vm.currentConversationId, original)
+        session.endIfConversationChanged(to: vm.currentConversationId?.toHexDashString())
+        XCTAssertTrue(vm.messages.isEmpty)
+        // Wait for the actual hangup write before reopening the original conversation.
+        for _ in 0..<200 {
+            if let saved = await store.messages(for: original), saved.contains(where: ChatMessageProjector.isVoiceCallSummaryCard) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await store.selectConversation(id: original)
+        vm.reloadFromStore()
+        let visible = vm.messages.filter(ChatMessageProjector.isVisibleInTimeline)
+        XCTAssertEqual(visible.count, 1)
+        let card = try XCTUnwrap(visible.first.flatMap(ChatVoiceCallMetadata.summaryCard(for:)))
+        XCTAssertEqual(ChatVoiceCallMetadata.transcriptEntries(forCallId: card.callId, in: vm.messages).map(\.text),
+                       ["切换前的问题", "还没讲完"])
+    }
+
+    func testCascadedCallFoldsLocalUserAndStreamingReplyIntoPersistedCard() async throws {
+        typealias Fixtures = IOSChatForegroundFixtures
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        let settings = makeIsolatedSettingsStore()
+        var voice = settings.voiceSettings
+        voice.callEngineMode = .cascaded
+        settings.voiceSettings = voice
+        let configured = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Test", apiKey: "test", baseUrl: "https://example.test/v1", modelName: "Test", modelId: "test"
+        ))
+        settings.setCurrentChatModelId(try XCTUnwrap(configured.models.first).id.description())
+        let provider = IOSChatProgressStreamingProvider()
+        let db = IosDatabaseFactory.shared.createDatabase(atFilePath: directory.appendingPathComponent("runs.db").path)
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings,
+                               searchTransport: IOSForegroundNoopSearchTransport(),
+                               auxiliaryTextProvider: IOSChatScriptedStreamingProvider(streams: []),
+                               agentRuntimeDao: db.agentRuntimeDao())
+        vm.conversationStore = store
+        vm.kernelTextProviderOverrideForTesting = provider
+        vm.reloadFromStore()
+        let session = VoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubVoiceAudioPipeline(),
+            ttsPlayer: IOSTTSPlayer(cloudSynthesizer: StubCallCloudTTS(), playbackBackend: StubCallAudioBackend()),
+            asrFactory: { _ in StubVoiceASRService() }
+        )
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        session.handleCommittedUserTranscript("到家了吗")
+        for _ in 0..<500 where provider.callCount == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(provider.callCount, 1)
+        // The current turn has a separate <current_time> text part in its provider request.
+        let spokenInput = try XCTUnwrap(provider.latestMessages.last(where: { $0.role == .user }))
+        XCTAssertTrue(spokenInput.parts.contains { ($0 as? UIMessagePart.Text)?.text == "到家了吗" })
+        provider.emit(Fixtures.streamChunk(delta: Fixtures.assistantText("到了")))
+        for _ in 0..<500 where !vm.messages.contains(where: { $0.toText() == "到了" }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(vm.messages.contains { ChatMessageProjector.isVoiceCallTranscript($0) && $0.toText() == "到了" })
+        XCTAssertTrue(vm.messages.filter(ChatMessageProjector.isVisibleInTimeline).isEmpty)
+        provider.finishRound()
+        for _ in 0..<500 where vm.isGenerationActive { try await Task.sleep(for: .milliseconds(10)) }
+        session.endCall()
+        _ = await vm.persistMessages(state: vm.currentRun.state)
+        vm.reloadFromStore()
+        let visible = vm.messages.filter(ChatMessageProjector.isVisibleInTimeline)
+        XCTAssertEqual(visible.count, 1)
+        let card = try XCTUnwrap(visible.first.flatMap(ChatVoiceCallMetadata.summaryCard(for:)))
+        XCTAssertEqual(card.turnCount, 1)
+        XCTAssertEqual(ChatVoiceCallMetadata.transcriptEntries(forCallId: card.callId, in: vm.messages).map(\.text),
+                       ["到家了吗", "到了"])
+
+        vm.inputText = "电话里你说什么了？"
+        XCTAssertTrue(vm.sendMessage())
+        for _ in 0..<500 where provider.callCount < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        let request = provider.latestMessages
+        XCTAssertTrue(request.contains { $0.role == .user && $0.toText() == "到家了吗" })
+        XCTAssertTrue(request.contains { $0.role == .assistant && $0.toText() == "到了" })
+        let followupInput = try XCTUnwrap(request.last(where: { $0.role == .user }))
+        XCTAssertTrue(followupInput.parts.contains { ($0 as? UIMessagePart.Text)?.text == "电话里你说什么了？" })
+        provider.finishRound()
+        for _ in 0..<500 where vm.isGenerationActive { try await Task.sleep(for: .milliseconds(10)) }
+    }
+
     func testTransientAudioInterruptionPausesAndRecoversWithoutEndingCall() async {
         let sharedSettings = makeIsolatedSettingsStore()
         let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
@@ -552,6 +658,7 @@ private final class StubVoiceASRService: VoiceASRServiceProtocol {
 @MainActor
 private final class StubVoiceCallTransport: VoiceCallTransport {
     let transportName = "stub"
+    var handlesFullDuplexAudio = false
     var callbacks: VoiceCallTransportCallbacks?
     var submittedUtterances: [String] = []
     var cancelCount = 0

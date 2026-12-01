@@ -873,7 +873,7 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         fakeSocket.pushIncoming(#"{"type":"delegation.created","item":{"id":"del_1","type":"delegation","target":"client","content":[{"type":"input_text","text":"查询用户今天的日程"}]}}"#)
         try await waitUntil { controlledExecutor.isWaiting && session.phase == .acting }
 
-        // Ack-filler spoken during delegation -> live caption only, NOT persisted to timeline, phase stays .acting
+        // The spoken acknowledgement appears in live captions and the transcript while the main brain works.
         fakeSocket.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"ack1","text":"好的，我马上查一下"}}"#)
         try await waitUntil { session.liveAgentCaption.contains("马上查一下") }
         XCTAssertEqual(session.phase, .acting)
@@ -883,8 +883,7 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         try await waitUntil { session.phase == .listening && !fakeSocket.sentPayloads().isEmpty }
 
         fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"ack1","role":"assistant","transcript":"好的，我马上查一下"}}"#)
-        try await Task.sleep(for: .milliseconds(40))
-        XCTAssertFalse(vm.messages.contains { $0.role == .assistant && $0.toText().contains("马上查一下") })
+        try await waitUntil { vm.messages.contains { ChatMessageProjector.isVoiceCallTranscript($0) && $0.toText() == "好的，我马上查一下" } }
 
         // Final user transcript updates the flushed transcript in-place (no duplicate user message, stays folded out of timeline)
         fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"u1","role":"user","transcript":"帮我查今天的日程"}}"#)
@@ -895,8 +894,7 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         // Codex speaks concise summary -> NOT duplicated onto timeline because main brain already replied
         fakeSocket.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"sum1","text":"你下午三点有个评审会。"}}"#)
         fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"sum1","role":"assistant","transcript":"你下午三点有个评审会。"}}"#)
-        try await waitUntil { session.phase == .listening && session.liveAgentCaption.isEmpty }
-        XCTAssertFalse(vm.messages.contains { $0.role == .assistant && $0.toText() == "你下午三点有个评审会。" })
+        try await waitUntil { vm.messages.contains { ChatMessageProjector.isVoiceCallTranscript($0) && $0.toText() == "你下午三点有个评审会。" } }
 
         // Ordinary chitchat turn (no delegation) -> persists normally
         fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"u2","role":"user","transcript":"谢谢你"}}"#)
@@ -905,8 +903,12 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
             vm.messages.contains { $0.role == .assistant && $0.toText() == "不客气，随时叫我。" }
         }
 
-        XCTAssertFalse(vm.messages.contains { $0.toText() == "你下午三点有个评审会。" })
         session.endCall()
+        let card = try XCTUnwrap(vm.messages.last.flatMap(ChatVoiceCallMetadata.summaryCard))
+        XCTAssertEqual(ChatVoiceCallMetadata.transcriptEntries(forCallId: card.callId, in: vm.messages).map(\.text), [
+            "帮我查今天的日程", "好的，我马上查一下", "你下午三点有个评审会。", "谢谢你", "不客气，随时叫我。"
+        ])
+        XCTAssertEqual(vm.messages.filter(ChatMessageProjector.isVisibleInTimeline).map { $0.toText() }.first, "【主脑权威回复】下午三点有产品评审会。")
     }
 
     func testLocalDelegationKeepsItsRunOnBackgroundAndIgnoresAnotherReply() async throws {
@@ -1456,11 +1458,35 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"turn_2","role":"user","transcript":""}}"#)
         try await waitUntil { session.turnCount == 2 }
 
+        // An empty assistant done can name the last chunk or a separate turn.
+        fakeSocket.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"a1","text":"客"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"a2","text":"厅"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"a2","role":"assistant","transcript":""}}"#)
+        fakeSocket.pushIncoming(#"{"type":"output_transcript.added","item":{"text":"亮"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"a4","text":"了"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"next","role":"assistant","transcript":""}}"#)
+        try await waitUntil { vm.messages.filter { $0.role == .assistant }.count == 2 }
+        XCTAssertEqual(vm.messages.filter { $0.role == .assistant }.map { $0.toText() }, ["客厅", "亮了"])
+
+        // User completion can lag behind the spoken reply. Preserve order and correct the first row.
+        fakeSocket.pushIncoming(#"{"type":"input_transcript.added","item":{"text":"再见"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"bye","role":"assistant","transcript":"晚安"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"last-user","role":"user","transcript":"明天再见"}}"#)
+        try await waitUntil { vm.messages.contains { $0.toText() == "明天再见" } }
+        XCTAssertEqual(vm.messages.suffix(2).map { $0.toText() }, ["明天再见", "晚安"])
+        XCTAssertEqual(session.turnCount, 3)
+
+        // Missing user.done leaves a correctable row. A new input after the reply starts a new turn.
+        fakeSocket.pushIncoming(#"{"type":"input_transcript.added","item":{"text":"上句话"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"turn.done","turn":{"id":"respond","role":"assistant","transcript":"听见了"}}"#)
+        fakeSocket.pushIncoming(#"{"type":"input_transcript.added","item":{"text":"下一句"}}"#)
+        try await waitUntil { session.liveUserTranscript == "下一句" }
+
         session.elapsedSeconds = 15
         session.endCall()
 
         let userTexts = vm.messages.filter { $0.role == .user }.map { $0.toText() }
-        XCTAssertEqual(userTexts, ["我到家了", "进屋了"])
+        XCTAssertEqual(userTexts, ["我到家了", "进屋了", "明天再见", "上句话", "下一句"])
     }
 
     // MARK: - Task 2: Voice Call Summary Card, Timeline Folding, Reconnect Continuity, Context & Persistence
@@ -1520,7 +1546,7 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         vm.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: "【天气】明天北京晴，12°C–22°C。")
         firstTransport.callbacks?.onDelegationFinished?("del_1", true)
         firstTransport.callbacks?.onUserTurnCompleted?("turn_2", "帮我查明天北京天气")
-        // Concise spoken summary after delegation is suppressed from duplicating.
+        // The actual spoken summary stays in the card, separate from the visible written reply.
         firstTransport.callbacks?.onAssistantTranscriptDelta?("明天北京晴天。", false)
         firstTransport.callbacks?.onAssistantTranscriptCompleted?("明天北京晴天。", false)
 
@@ -1570,10 +1596,11 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
             "我到家了",
             longReply,
             "帮我查明天北京天气",
+            "明天北京晴天。",
             "进屋了",
             "好的，早点休息。"
         ])
-        XCTAssertEqual(detailEntries.map(\.isUser), [true, false, true, true, false])
+        XCTAssertEqual(detailEntries.map(\.isUser), [true, false, true, false, true, false])
 
         // 4. Subsequent text conversation context still includes all spoken transcripts.
         let contextMessages = vm.messagesByInjectingRuntimeContext(vm.messages)
@@ -1591,9 +1618,35 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         let reloadedCardMessage = try XCTUnwrap(vm.messages.last(where: ChatMessageProjector.isVoiceCallSummaryCard))
         let reloadedCard = try XCTUnwrap(ChatVoiceCallMetadata.summaryCard(for: reloadedCardMessage))
         XCTAssertEqual(reloadedCard, card)
+        let timeline = NativeTimelineProjector.build(messages: vm.messages, event: .conversationLoaded)
+        XCTAssertEqual(timeline.entries.compactMap(\.voiceCallCard), [card])
+        XCTAssertEqual(timeline.entries.filter { $0.kind == .message }.count, 3)
         let reloadedEntries = ChatVoiceCallMetadata.transcriptEntries(forCallId: reloadedCard.callId, in: vm.messages)
         XCTAssertEqual(reloadedEntries.map(\.text), detailEntries.map(\.text))
         XCTAssertEqual(vm.messages.filter(ChatMessageProjector.isVisibleInTimeline).count, 3)
+    }
+
+    func testImportedMacSummaryKeepsItsOriginalPreview() throws {
+        let plain = UIMessagePart.Text(text: "📞 语音通话 · 00:08", metadata: nil)
+        let part = IosToolOutputJsonBridge.shared.mergeTextMetadata(part: plain, updates: [
+            "amber.voice_call_id": "old-mac-call", "amber.voice_call_kind": "summary",
+            "amber.voice_call_duration_seconds": "8", "amber.voice_call_turn_count": "1",
+            "amber.voice_call_preview": #"[{"role":"user","text":"到家了"}]"#
+        ])
+        let message = UIMessage(id: KotlinUuid.companion.random(), role: .assistant, parts: [part], annotations: [],
+                                createdAt: chatNowLocalDateTime(), finishedAt: nil, modelId: nil, usage: nil, translation: nil)
+        let card = try XCTUnwrap(NativeTimelineMessageFacts(message: message).voiceCallCard)
+        XCTAssertEqual(card.previewLines, [VoiceCallSummaryPreviewLine(speaker: .user, text: "到家了")])
+        XCTAssertEqual(card.formattedDuration, "00:08")
+
+        let spokenPart = IosToolOutputJsonBridge.shared.textPart(text: "新通话的口播",
+            metadata: ChatVoiceCallMetadata.makeTranscriptMetadata(callId: "new-call"))
+        let spoken = UIMessage(id: KotlinUuid.companion.random(), role: .assistant, parts: [spokenPart], annotations: [],
+                               createdAt: chatNowLocalDateTime(), finishedAt: nil, modelId: nil, usage: nil, translation: nil)
+        let projection = NativeTimelineProjector.build(messages: [message, spoken], event: .assistantStreamDelta)
+        let rows = projection.entries.filter { $0.kind == .message }
+        XCTAssertEqual(rows.compactMap(\.voiceCallCard), [card])
+        XCTAssertFalse(try XCTUnwrap(rows.first).isStreaming)
     }
 
     // MARK: - Helpers

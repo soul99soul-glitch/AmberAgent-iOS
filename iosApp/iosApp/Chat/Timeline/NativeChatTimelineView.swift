@@ -1137,7 +1137,8 @@ struct NativeChatTimelineView: View {
             hasEverStreamed: entry.renderHasEverStreamed,
             canAnimateInsertion: entry.canAnimateInsertion,
             isAssistantContinuation: entry.isAssistantContinuation,
-            displayTexts: entry.displayTexts
+            displayTexts: entry.displayTexts,
+            voiceCallCard: entry.voiceCallCard
         )
         let renderState = entry.renderState ?? context.renderStateStore.stateForRow(
             row,
@@ -1231,8 +1232,8 @@ struct NativeChatTimelineView: View {
         }
         streamedMessageIDs.formUnion(liveTaskTailIDs)
         if event == .assistantStreamDelta,
-           let last = messages.last(where: ChatMessageProjector.isConversationMessage),
-           last.role == MessageRole.assistant,
+           let last = messages.last, last.role == MessageRole.assistant,
+           ChatMessageProjector.isConversationMessage(last),
            (!usesIndependentTasks || liveTaskTailIDs.contains(ChatMessageProjector.messageId(for: last))) {
             streamedMessageIDs.insert(ChatMessageProjector.messageId(for: last))
         } else {
@@ -1264,8 +1265,8 @@ struct NativeChatTimelineView: View {
 
     private func effectiveStreamedMessageIDsForRender(event: ChatEvent, messages: [UIMessage]) -> Set<String> {
         if event == .assistantStreamDelta,
-           let last = messages.last(where: ChatMessageProjector.isConversationMessage),
-           last.role == MessageRole.assistant,
+           let last = messages.last, last.role == MessageRole.assistant,
+           ChatMessageProjector.isConversationMessage(last),
            (!usesIndependentTasks || liveTaskTailIDs.contains(ChatMessageProjector.messageId(for: last))) {
             var next = streamedMessageIDs.union(liveTaskTailIDs)
             next.insert(ChatMessageProjector.messageId(for: last))
@@ -1359,7 +1360,7 @@ struct NativeChatTimelineView: View {
         guard !usesIndependentTasks || liveTaskTailIDs.contains(messageID) else { return }
         let isLast = indexedMessage.offset == messages.lastIndex(where: ChatMessageProjector.isVisibleInTimeline)
         let currentSignal = timelineUpdates?.latestSignal ?? signal
-        let isStreaming = currentSignal.event == .assistantStreamDelta && isLast
+        let isStreaming = currentSignal.event == .assistantStreamDelta && isLast && indexedMessage.offset == messages.count - 1
         let row = ChatMessageRowModel(
             rowId: messageID, messageId: messageID, message: message, role: message.role,
             parts: message.parts, index: indexedMessage.offset, isLast: isLast, isStreaming: isStreaming,

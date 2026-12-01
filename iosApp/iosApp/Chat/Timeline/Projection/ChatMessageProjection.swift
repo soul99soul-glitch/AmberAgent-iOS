@@ -15,6 +15,7 @@ struct ChatMessageRowModel: Identifiable {
 
     var isAssistantContinuation: Bool = false
     var displayTexts: [Int: String] = [:]
+    var voiceCallCard: VoiceCallSummaryCardModel?
 
     var id: String { rowId }
 }
@@ -55,6 +56,7 @@ struct ChatTimelineMessageEntry: Equatable {
 
     var isAssistantContinuation: Bool = false
     var displayTexts: [Int: String] = [:]
+    var voiceCallCard: VoiceCallSummaryCardModel?
 
     var rowModel: ChatMessageRowModel {
         ChatMessageRowModel(
@@ -69,7 +71,8 @@ struct ChatTimelineMessageEntry: Equatable {
             hasEverStreamed: hasEverStreamed,
             canAnimateInsertion: canAnimateInsertion,
             isAssistantContinuation: isAssistantContinuation,
-            displayTexts: displayTexts
+            displayTexts: displayTexts,
+            voiceCallCard: voiceCallCard
         )
     }
 }
@@ -137,7 +140,8 @@ enum ChatTimelinePlanner {
             canAnimateInsertion: row.canAnimateInsertion, renderer: rendererKind(for: row),
             renderToken: includeRenderToken ? renderToken(for: row, partTokensBody: partTokensBody) : "",
             isAssistantContinuation: row.isAssistantContinuation,
-            displayTexts: row.displayTexts
+            displayTexts: row.displayTexts,
+            voiceCallCard: row.voiceCallCard
         )
     }
 
@@ -213,6 +217,17 @@ struct VoiceCallSummaryPreviewLine: Codable, Equatable, Sendable {
 
     let speaker: Speaker
     let text: String
+}
+
+// Earlier Mac call cards used "role" for the speaker.
+extension VoiceCallSummaryPreviewLine {
+    init(from decoder: Decoder) throws {
+        enum LegacyKey: String, CodingKey { case role }
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        speaker = try values.decodeIfPresent(Speaker.self, forKey: .speaker)
+            ?? decoder.container(keyedBy: LegacyKey.self).decode(Speaker.self, forKey: .role)
+        text = try values.decode(String.self, forKey: .text)
+    }
 }
 
 struct VoiceCallSummaryCardModel: Equatable, Identifiable, Sendable {
@@ -300,15 +315,20 @@ enum ChatVoiceCallMetadata {
         guard message.role == MessageRole.assistant else { return false }
         return message.parts.contains { part in
             guard let textPart = part as? UIMessagePart.Text else { return false }
-            return IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: kindKey) == summaryCardKind
+            return isSummaryPart(textPart)
         }
+    }
+
+    private static func isSummaryPart(_ part: UIMessagePart.Text) -> Bool {
+        let kind = IosToolOutputJsonBridge.shared.metadataString(part: part, key: kindKey)
+        return kind == summaryCardKind || kind == "summary"
     }
 
     static func summaryCard(for message: UIMessage) -> VoiceCallSummaryCardModel? {
         guard message.role == MessageRole.assistant else { return nil }
         for part in message.parts {
             guard let textPart = part as? UIMessagePart.Text,
-                  IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: kindKey) == summaryCardKind,
+                  isSummaryPart(textPart),
                   let callId = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: callIdKey)?
                       .trimmingCharacters(in: .whitespacesAndNewlines),
                   !callId.isEmpty else {
@@ -319,7 +339,8 @@ enum ChatVoiceCallMetadata {
             let turns = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: turnCountKey)
                 .flatMap(Int.init) ?? 0
             let previewLines: [VoiceCallSummaryPreviewLine]
-            if let rawPreview = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: previewLinesKey),
+            if let rawPreview = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: previewLinesKey)
+                ?? IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: "amber.voice_call_preview"),
                let data = rawPreview.data(using: .utf8),
                let decoded = try? JSONDecoder().decode([VoiceCallSummaryPreviewLine].self, from: data) {
                 previewLines = decoded
@@ -473,7 +494,7 @@ enum ChatMessageProjector {
         let messageId = messageId(for: message)
         let isResult = isSubAgentResult(message)
         let isLast = index == lastVisibleIndex
-        let isStreaming = event == .assistantStreamDelta && isLast && message.role == MessageRole.assistant
+        let isStreaming = event == .assistantStreamDelta && index == messages.count - 1 && message.role == MessageRole.assistant
         let hasEverStreamed = !isResult && (isStreaming || streamedMessageIDs.contains(messageId))
         let canAnimateInsertion = (event == .toolResultAppended && isResult) ||
             (event == .userMessageAppended && isLast && message.role == MessageRole.user && !isResult)
@@ -483,7 +504,8 @@ enum ChatMessageProjector {
             isLast: isLast, isStreaming: isStreaming, hasEverStreamed: hasEverStreamed,
             canAnimateInsertion: canAnimateInsertion,
             isAssistantContinuation: isAssistantContinuation(at: index, in: messages),
-            displayTexts: IOSSubAgentOutputProjection.unpreparedDisplayTexts(in: message)
+            displayTexts: IOSSubAgentOutputProjection.unpreparedDisplayTexts(in: message),
+            voiceCallCard: ChatVoiceCallMetadata.summaryCard(for: message)
         )
     }
 

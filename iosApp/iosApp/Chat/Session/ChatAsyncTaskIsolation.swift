@@ -37,6 +37,28 @@ final class ChatAsyncTaskSlot {
     }
 
     var onVoiceUpdate: ((ChatMessageUpdateReason) -> Void)?
+    var voiceCallId: String?
+
+    /// Decorate the conversation copy only. Keep provider snapshots and rich task results intact.
+    func conversationMessage(for message: UIMessage) -> UIMessage {
+        guard let voiceCallId, message.role == .assistant, message.annotations.isEmpty else { return message }
+        let parts = message.parts
+        guard parts.allSatisfy({ $0 is UIMessagePart.Text || $0 is UIMessagePart.Reasoning }),
+              let index = parts.firstIndex(where: { $0 is UIMessagePart.Text }),
+              let firstText = parts[index] as? UIMessagePart.Text,
+              !parts.contains(where: { part in
+                  guard let text = part as? UIMessagePart.Text else { return false }
+                  return IOSIntelligentUIPayloadDetector(text: text.text).mayContainPayload
+              }) else { return message }
+        var marked = parts
+        marked[index] = IosToolOutputJsonBridge.shared.mergeTextMetadata(part: firstText, updates: [
+            ChatVoiceCallMetadata.kindKey: ChatVoiceCallMetadata.transcriptKind,
+            ChatVoiceCallMetadata.callIdKey: voiceCallId
+        ])
+        return UIMessage(id: message.id, role: message.role, parts: marked,
+                         annotations: message.annotations, createdAt: message.createdAt, finishedAt: message.finishedAt,
+                         modelId: message.modelId, usage: message.usage, translation: message.translation)
+    }
     let interjections = IOSLiveInterjectionSignal()
     let slotId: String
     var runId: String
@@ -469,7 +491,7 @@ extension ChatViewModel {
             slot.personaStatus.clear()
             slot.recordMeaningfulUserVisibleProgress()
         }
-        var displayed = newGenerated
+        var displayed = slot.voiceCallId == nil ? newGenerated : newGenerated.map(slot.conversationMessage(for:))
         var replyIDs: Set<String> = []
         if !state.interjectionReplyIDs.isEmpty {
             for (index, message) in newGenerated.enumerated().reversed() where message.role == .user {
@@ -574,7 +596,7 @@ extension ChatViewModel {
                 slot.lastSyncedVisibleProseSignature = nil
                 slot.currentTranscript[slot.currentTranscript.count - 1] = message
                 slot.generatedMessages[slot.generatedMessages.count - 1] = message
-                state.messages[index] = message
+                state.messages[index] = slot.conversationMessage(for: message)
                 slot.lastSplicedTailIndex = index
                 if message.role == .assistant, slot.isActiveOrQueued, let id = slot.lastSplicedTailID,
                    !state.liveTaskTailMessageIds.contains(id) {

@@ -6,10 +6,10 @@ import SwiftUI
 @preconcurrency import Shared
 
 extension ChatViewModel {
-    private func rejectMessageMutationIfNeeded() -> Bool {
-        guard let store = conversationStore, let id = currentConversationId,
+    private func rejectMessageMutationIfNeeded(in state: ChatConversationRunState? = nil) -> Bool {
+        guard let store = conversationStore, let id = (state ?? currentRun.state).conversationId,
               store.isMessageMutationInProgress(for: id) else { return false }
-        configurationError = IOSConversationStore.messageMutationPendingMessage
+        if isCurrentConversation(id) { configurationError = IOSConversationStore.messageMutationPendingMessage }
         return true
     }
 
@@ -97,7 +97,7 @@ extension ChatViewModel {
 
     /// Sends a committed voice-call utterance directly through the active conversation's
     /// real Agent pipeline without touching or clearing any text composer draft.
-    func sendVoiceCallMessage(_ text: String, delegationItemId: String? = nil) -> ChatAsyncTaskSlot? {
+    func sendVoiceCallMessage(_ text: String, delegationItemId: String? = nil, voiceCallId: String? = nil) -> ChatAsyncTaskSlot? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !rejectMessageMutationIfNeeded(),
@@ -116,6 +116,7 @@ extension ChatViewModel {
         }
         configurationError = nil
         let metadata = delegationItemId.map { ChatVoiceDelegationMetadata.makeMetadata(delegationItemId: $0) }
+            ?? voiceCallId.map(ChatVoiceCallMetadata.makeTranscriptMetadata(callId:))
         let (digest, conversationId, messageId) = appendUserMessage(
             text: trimmed,
             images: [],
@@ -128,7 +129,8 @@ extension ChatViewModel {
                 conversationId: conversationId,
                 phoneControlUserInitiated: true,
                 anchorUserMessageId: messageId,
-                personaMessage: trimmed
+                personaMessage: trimmed,
+                voiceCallId: delegationItemId == nil ? voiceCallId : nil
             )
         }
         return currentRun.orderedSlots.last { $0.anchorUserMessageId == messageId }
@@ -142,11 +144,13 @@ extension ChatViewModel {
     func appendRealtimeVoiceTranscriptMessage(
         role: MessageRole,
         text: String,
-        voiceCallId: String? = nil
+        voiceCallId: String? = nil,
+        in conversation: ChatConversationRunState? = nil
     ) -> String? {
+        let owner = conversation ?? currentRun.state
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              !rejectMessageMutationIfNeeded(),
+              !rejectMessageMutationIfNeeded(in: owner),
               conversationStore?.isImportingConversationDocuments != true else {
             return nil
         }
@@ -173,28 +177,30 @@ extension ChatViewModel {
             translation: nil
         )
         let messageId = ChatMessageProjector.messageId(for: message)
-        messages.append(message)
-        if normalizedCallId == nil || normalizedCallId?.isEmpty == true {
+        owner.messages.append(message)
+        if isCurrentConversation(owner.conversationId), normalizedCallId?.isEmpty != false {
             bumpMessageRevision(reason: role == .user ? .userAppend : .assistantStreamClosed)
         }
-        let runConversationId = currentConversationId
         Task { @MainActor [weak self] in
-            _ = await self?.persistMessages(conversationId: runConversationId)
+            _ = await self?.persistMessages(state: owner)
         }
         return messageId
     }
 
     /// Updates a previously flushed realtime voice transcript in-place (e.g. when partial user
     /// speech was flushed on delegation start and final transcript arrives at `turn.done`).
-    func updateRealtimeVoiceTranscriptMessage(id messageId: String, text: String) {
+    func updateRealtimeVoiceTranscriptMessage(
+        id messageId: String, text: String, in conversation: ChatConversationRunState? = nil
+    ) {
+        let owner = conversation ?? currentRun.state
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              !rejectMessageMutationIfNeeded(),
+              !rejectMessageMutationIfNeeded(in: owner),
               conversationStore?.isImportingConversationDocuments != true,
-              let index = messages.lastIndex(where: { ChatMessageProjector.messageId(for: $0) == messageId }) else {
+              let index = owner.messages.lastIndex(where: { ChatMessageProjector.messageId(for: $0) == messageId }) else {
             return
         }
-        let existing = messages[index]
+        let existing = owner.messages[index]
         let existingTextPart = existing.parts.first as? UIMessagePart.Text
         let existingText = existing.parts
             .compactMap { ($0 as? UIMessagePart.Text)?.text }
@@ -210,7 +216,7 @@ extension ChatViewModel {
         } else {
             updatedTextPart = UIMessagePart.Text(text: trimmed, metadata: nil)
         }
-        messages[index] = UIMessage(
+        owner.messages[index] = UIMessage(
             id: existing.id,
             role: existing.role,
             parts: [updatedTextPart],
@@ -221,12 +227,11 @@ extension ChatViewModel {
             usage: existing.usage,
             translation: existing.translation
         )
-        if !ChatMessageProjector.isVoiceCallTranscript(messages[index]) {
+        if isCurrentConversation(owner.conversationId), !ChatMessageProjector.isVoiceCallTranscript(owner.messages[index]) {
             bumpMessageRevision(reason: existing.role == .user ? .userAppend : .assistantStreamClosed)
         }
-        let runConversationId = currentConversationId
         Task { @MainActor [weak self] in
-            _ = await self?.persistMessages(conversationId: runConversationId)
+            _ = await self?.persistMessages(state: owner)
         }
     }
 
@@ -235,13 +240,15 @@ extension ChatViewModel {
     func appendVoiceCallSummaryMarker(
         durationSeconds: Int,
         turnCount: Int,
-        voiceCallId: String? = nil
+        voiceCallId: String? = nil,
+        in conversation: ChatConversationRunState? = nil
     ) {
+        let owner = conversation ?? currentRun.state
         guard turnCount > 0 else { return }
         let summaryText = VoiceCallSummaryFormatter.timelineSummaryText(durationSeconds: durationSeconds)
         let trimmedCallId = voiceCallId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedCallId = trimmedCallId.isEmpty ? UUID().uuidString.lowercased() : trimmedCallId
-        let entries = ChatVoiceCallMetadata.transcriptEntries(forCallId: resolvedCallId, in: messages)
+        let entries = ChatVoiceCallMetadata.transcriptEntries(forCallId: resolvedCallId, in: owner.messages)
         let userEntryCount = entries.filter(\.isUser).count
         let resolvedTurnCount = max(turnCount, userEntryCount > 0 ? userEntryCount : (entries.isEmpty ? 0 : 1))
         let previewLines = ChatVoiceCallMetadata.buildPreviewLines(from: entries)
@@ -263,11 +270,10 @@ extension ChatViewModel {
             usage: nil,
             translation: nil
         )
-        messages.append(summaryMessage)
-        bumpMessageRevision(reason: .assistantStreamClosed)
-        let runConversationId = currentConversationId
+        owner.messages.append(summaryMessage)
+        if isCurrentConversation(owner.conversationId) { bumpMessageRevision(reason: .assistantStreamClosed) }
         Task { @MainActor [weak self] in
-            _ = await self?.persistMessages(conversationId: runConversationId)
+            _ = await self?.persistMessages(state: owner)
         }
     }
 

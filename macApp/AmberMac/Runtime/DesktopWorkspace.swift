@@ -362,6 +362,7 @@ final class DesktopWorkspace {
         let title: String
         let userMessageID: UUID?
         let initialAssistantID: UUID
+        var voiceCallID: String?
         let run: DesktopGeneration
         var assistantID: UUID?
         var prefixIDs: [UUID]

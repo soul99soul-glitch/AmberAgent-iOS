@@ -297,6 +297,7 @@ struct DesktopTranscript: View {
         }
         .onChange(of: findQuery) { updateFind() }
         .onChange(of: conversation.messages) { if findPresented { updateFind() } }
+        .onChange(of: workspace.voiceCall.activeCallID) { if findPresented { updateFind() } }
         .onDisappear { workspace.transcriptIsUserScrolling = false }
         .accessibilityIdentifier("conversation-transcript")
         .sheet(item: $selectedVoiceCallSheet) { item in
@@ -395,7 +396,8 @@ struct DesktopTranscript: View {
         DesktopTranscriptTurnGrouping.projectRows(
             messages: conversation.messages,
             hidesToolCalls: workspace.settings.hidesToolCalls,
-            activeOwnedGroups: workspace.activeOwnedMessageGroups(in: conversation.id)
+            activeOwnedGroups: workspace.activeOwnedMessageGroups(in: conversation.id),
+            activeVoiceCallID: workspace.voiceCall.isActive ? workspace.voiceCall.activeCallID : nil
         )
     }
 
@@ -418,7 +420,7 @@ struct DesktopTranscript: View {
     private var windowed: Bool { conversation.messages.count <= 120 }
     nonisolated private static let contentSpace = "desktop-transcript-content"
 
-    private func updateFind() { find.update(findQuery, messages: conversation.messages) }
+    private func updateFind() { find.update(findQuery, messages: visibleRows.map(\.element)) }
 
     private func closeFind() {
         findPresented = false

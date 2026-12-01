@@ -263,7 +263,8 @@ enum DesktopTranscriptTurnGrouping {
     static func projectRows(
         messages: [DesktopMessage],
         hidesToolCalls: Bool,
-        activeOwnedGroups: [[UUID]] = []
+        activeOwnedGroups: [[UUID]] = [],
+        activeVoiceCallID: String? = nil
     ) -> [(offset: Int, element: DesktopMessage)] {
         var groupByMessageID: [UUID: Int] = [:]
         for (groupIndex, group) in activeOwnedGroups.enumerated() {
@@ -285,8 +286,12 @@ enum DesktopTranscriptTurnGrouping {
                 index += 1
                 continue
             }
-            if current.isVoiceCallSummary {
-                result.append((offset: index, element: current))
+            if let summary = current.voiceCallSummary {
+                // A failed connection leaves a usable card. Hide that checkpoint while
+                // this same call resumes, until hang-up updates it with both legs.
+                if summary.callID != activeVoiceCallID {
+                    result.append((offset: index, element: current))
+                }
                 index += 1
                 continue
             }

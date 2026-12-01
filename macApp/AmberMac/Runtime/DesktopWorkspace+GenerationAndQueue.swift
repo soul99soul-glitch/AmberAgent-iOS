@@ -432,7 +432,8 @@ extension DesktopWorkspace {
         preparedResponseID: UUID? = nil,
         triggerUserMessageID: UUID? = nil,
         taskTitle: String? = nil,
-        statusInput: String? = nil
+        statusInput: String? = nil,
+        voiceCallID: String? = nil
     ) {
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
         let otherOwnedIDs = Set(activeTasks(in: conversationID).flatMap(\.ownedMessageIDs))
@@ -443,7 +444,8 @@ extension DesktopWorkspace {
             replyID = preparedResponseID
             messages.removeLast()
         } else {
-            let reply = DesktopMessage(role: .assistant, text: "", state: .streaming)
+            var reply = DesktopMessage(role: .assistant, text: "", state: .streaming)
+            if let voiceCallID { reply.markCascadedSpokenReply(callID: voiceCallID) }
             replyID = reply.id
             conversations[index].messages.append(reply)
             conversations[index].updatedAt = Date()
@@ -559,6 +561,7 @@ extension DesktopWorkspace {
                 title: resolvedTitle,
                 userMessageID: resolvedUserMessage?.id,
                 initialAssistantID: replyID,
+                voiceCallID: voiceCallID,
                 run: run,
                 assistantID: replyID,
                 prefixIDs: prefixIDs,
@@ -624,6 +627,9 @@ extension DesktopWorkspace {
                 conversations[index].messages[messageIndex].unsupportedPartCount = unsupportedPartCount
                 if conversations[index].messages[messageIndex].tools != tools {
                     conversations[index].messages[messageIndex].tools = tools
+                }
+                if let callID = active.voiceCallID {
+                    conversations[index].messages[messageIndex].markCascadedSpokenReply(callID: callID)
                 }
             case .transcript(let turns):
                 guard !turns.isEmpty else { continue }
@@ -765,12 +771,17 @@ extension DesktopWorkspace {
             }
         }
 
+        var incoming = turns
+        if let callID = active.voiceCallID {
+            for index in incoming.indices {
+                incoming[index].markCascadedSpokenReply(callID: callID)
+            }
+        }
         let ownedSet = Set(active.ownedMessageIDs)
         if let firstOwned = messages.firstIndex(where: { ownedSet.contains($0.id) }),
            let lastOwned = messages.lastIndex(where: { ownedSet.contains($0.id) }),
            firstOwned <= lastOwned {
             let previous = messages[firstOwned...lastOwned]
-            var incoming = turns
             mergePreservedInteractionMetadata(&incoming, from: previous)
             messages.replaceSubrange(firstOwned...lastOwned, with: incoming)
             active.ownedMessageIDs = incoming.map(\.id)
@@ -780,7 +791,6 @@ extension DesktopWorkspace {
         let prefix = Array(messages.prefix(active.prefixIDs.count))
         guard prefix.map(\.id) == active.prefixIDs else { return }
         let previous = messages.dropFirst(prefix.count)
-        var incoming = turns
         mergePreservedInteractionMetadata(&incoming, from: previous)
         messages = prefix + incoming
         active.ownedMessageIDs = incoming.map(\.id)
@@ -941,7 +951,8 @@ extension DesktopWorkspace {
                 apiKey: request.1,
                 triggerUserMessageID: message.id,
                 taskTitle: taskTitle,
-                statusInput: text
+                statusInput: text,
+                voiceCallID: delegationItemId == nil ? voiceCallID : nil
             )
 
             guard let newToken = activeTaskOrder.last(where: { !previousTokens.contains($0) }),
@@ -953,18 +964,6 @@ extension DesktopWorkspace {
             errorMessage = error.localizedDescription
             return nil
         }
-    }
-
-    /// Marks an existing completed message (such as a cascaded spoken assistant reply without tools/media)
-    /// as belonging to a voice call transcript so it rolls up into the call summary card.
-    func markVoiceCallTranscriptMessage(id messageID: UUID, callID: String, in conversationID: UUID) {
-        guard let convIndex = conversations.firstIndex(where: { $0.id == conversationID }),
-              let msgIndex = conversations[convIndex].messages.lastIndex(where: { $0.id == messageID }) else {
-            return
-        }
-        conversations[convIndex].messages[msgIndex].markVoiceCallTranscript(callID: callID)
-        conversations[convIndex].updatedAt = Date()
-        persist(conversations[convIndex])
     }
 
     /// Appends a completed real-time voice turn (user or assistant) into conversation history,

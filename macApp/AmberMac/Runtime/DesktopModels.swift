@@ -742,9 +742,9 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     private static let voiceCallTimestampKey = "amber.voice_call_ts"
     private static let voiceCallDurationKey = "amber.voice_call_duration_seconds"
     private static let voiceCallTurnCountKey = "amber.voice_call_turn_count"
-    private static let voiceCallPreviewKey = "amber.voice_call_preview"
+    private static let voiceCallPreviewKey = "amber.voice_call_preview_lines"
     private static let voiceCallTranscriptKind = "transcript"
-    private static let voiceCallSummaryKind = "summary"
+    private static let voiceCallSummaryKind = "summary_card"
 
     mutating func markVoiceDelegation(itemId: String) throws {
         // Provider-generated triggers are single text messages. Keep the marker in the
@@ -777,6 +777,13 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
             Self.voiceCallKindKey: Self.voiceCallTranscriptKind,
             Self.voiceCallTimestampKey: tsMs
         ])
+    }
+
+    mutating func markCascadedSpokenReply(callID: String) {
+        guard role == .assistant, tools.isEmpty, images.isEmpty, videos.isEmpty,
+              audios.isEmpty, unsupportedPartCount == 0,
+              !IOSIntelligentUIPayloadDetector.mayContainTaskUI(in: text) else { return }
+        markVoiceCallTranscript(callID: callID)
     }
 
     mutating func updateTextPreservingVoiceCallMetadata(_ newText: String) {
@@ -852,7 +859,8 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
 
     var voiceCallSummary: DesktopVoiceCallSummary? {
         guard let meta = canonicalVoiceCallMetadata(),
-              meta[Self.voiceCallKindKey] as? String == Self.voiceCallSummaryKind,
+              let kind = meta[Self.voiceCallKindKey] as? String,
+              kind == Self.voiceCallSummaryKind || kind == "summary",
               let callID = (meta[Self.voiceCallIDKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !callID.isEmpty else {
             return nil
@@ -864,7 +872,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
             ?? (meta[Self.voiceCallTurnCountKey] as? Int)
             ?? 0
         let previewLines: [DesktopVoiceCallPreviewLine]
-        if let rawPreview = meta[Self.voiceCallPreviewKey] as? String,
+        if let rawPreview = (meta[Self.voiceCallPreviewKey] ?? meta["amber.voice_call_preview"]) as? String,
            let data = rawPreview.data(using: .utf8),
            let decoded = try? JSONDecoder().decode([DesktopVoiceCallPreviewLine].self, from: data) {
             previewLines = decoded
@@ -1243,6 +1251,21 @@ enum DesktopJSON {
 struct DesktopVoiceCallPreviewLine: Codable, Equatable, Sendable {
     var role: DesktopMessageRole
     var text: String
+
+    private enum CodingKeys: String, CodingKey { case role = "speaker", text }
+}
+
+extension DesktopVoiceCallPreviewLine {
+    init(from decoder: Decoder) throws {
+        enum LegacyKey: String, CodingKey { case role }
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        if let speaker = try values.decodeIfPresent(DesktopMessageRole.self, forKey: .role) {
+            role = speaker
+        } else {
+            role = try decoder.container(keyedBy: LegacyKey.self).decode(DesktopMessageRole.self, forKey: .role)
+        }
+        text = try values.decode(String.self, forKey: .text)
+    }
 }
 
 struct DesktopVoiceCallSummary: Codable, Equatable, Identifiable, Sendable {

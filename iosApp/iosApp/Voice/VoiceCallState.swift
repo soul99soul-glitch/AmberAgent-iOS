@@ -406,6 +406,36 @@ final class VoiceCallRuntimeRegistry {
     }
 }
 
+/// IDs distinguish an outstanding spoken acknowledgement from the reply following delegation.
+/// Text itself is collected in arrival order because each fragment may have a different ID.
+struct RealtimeAssistantTurnIDs {
+    private var reply: Set<String?> = []
+    private var acknowledgement: Set<String?> = []
+
+    mutating func beginDelegation() {
+        acknowledgement.formUnion(reply)
+        reply.removeAll()
+    }
+
+    mutating func receive(_ id: String?, delegating: Bool) -> Bool {
+        if delegating || (id != nil && acknowledgement.contains(id)) {
+            acknowledgement.insert(id)
+            return true
+        }
+        reply.insert(id)
+        return false
+    }
+
+    mutating func finish(_ id: String?, delegating: Bool) -> Bool {
+        if delegating || (!acknowledgement.isEmpty && (acknowledgement.contains(id) || !reply.contains(id))) {
+            acknowledgement.removeAll()
+            return true
+        }
+        reply.removeAll()
+        return false
+    }
+}
+
 /// Callbacks from a `VoiceCallTransport` back to `VoiceCallSession`.
 @MainActor
 struct VoiceCallTransportCallbacks {
@@ -429,7 +459,7 @@ struct VoiceCallTransportCallbacks {
     /// Optional unexpected transport disconnection notice.
     var onConnectionClosed: ((String) -> Void)? = nil
     /// Optional delegation lifecycle hooks so realtime sessions can flush user speech
-    /// before main-brain execution and suppress duplicate ack-filler / summary bubbles.
+    /// before main-brain execution and distinguish spoken acknowledgements from replies.
     var onDelegationStarted: ((String) -> Void)? = nil
     var onDelegationFinished: ((String, Bool) -> Void)? = nil
     /// Optional unexpected disconnect hook carrying explicit `(reason, isRecoverable)`.

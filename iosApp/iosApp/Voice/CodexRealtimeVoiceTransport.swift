@@ -747,8 +747,7 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
     private var isStopped = false
     private var activeDelegationTask: Task<Void, Never>?
     private var finishedTurns: Set<String> = []
-    private var assistantTranscripts: [String: String] = [:]
-    private var acknowledgementIDs: Set<String> = []
+    private var assistantTurnIDs = RealtimeAssistantTurnIDs()
     private var activeDelegationItemId: String?
     private var audioLevelPollTask: Task<Void, Never>?
     private var didReportDisconnect = false
@@ -937,11 +936,9 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
 
         case .outputTranscriptAdded(let id, let text):
             guard !text.isEmpty else { return }
-            let key = id ?? ""
-            assistantTranscripts[key, default: ""].append(text)
-            if activeDelegationItemId != nil { acknowledgementIDs.insert(key) }
+            let acknowledgement = assistantTurnIDs.receive(id, delegating: activeDelegationItemId != nil)
             if let onDelta = callbacks?.onAssistantTranscriptDelta {
-                onDelta(text, acknowledgementIDs.contains(key))
+                onDelta(text, acknowledgement)
             } else {
                 callbacks?.onAssistantTextDelta(text)
             }
@@ -953,23 +950,9 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
             case .user:
                 callbacks?.onUserTurnCompleted?(id, trimmed)
             case .assistant:
-                let key = id ?? ""
-                let matchedBuffered = assistantTranscripts.removeValue(forKey: key)
-                let buffered: String
-                let wasAcknowledgement: Bool
-                if let matchedBuffered {
-                    buffered = matchedBuffered
-                    wasAcknowledgement = acknowledgementIDs.remove(key) != nil
-                } else {
-                    buffered = assistantTranscripts.values.joined()
-                    wasAcknowledgement = !acknowledgementIDs.isEmpty
-                        && !assistantTranscripts.isEmpty
-                        && assistantTranscripts.keys.allSatisfy { acknowledgementIDs.contains($0) }
-                    assistantTranscripts.removeAll()
-                    acknowledgementIDs.removeAll()
-                }
+                let wasAcknowledgement = assistantTurnIDs.finish(id, delegating: activeDelegationItemId != nil)
                 if let completed = callbacks?.onAssistantTranscriptCompleted {
-                    completed(trimmed.isEmpty ? buffered : trimmed, wasAcknowledgement)
+                    completed(trimmed, wasAcknowledgement)
                 } else {
                     callbacks?.onAssistantTurnCompleted()
                 }
@@ -1017,7 +1000,7 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
             callbacks?.onDelegationFinished?(previousItemId, false)
         }
         activeDelegationItemId = itemId
-        acknowledgementIDs.formUnion(assistantTranscripts.keys)
+        assistantTurnIDs.beginDelegation()
 
         callbacks?.onDelegationStarted?(itemId)
         callbacks?.onStatusChanged("正在由 Amber 主脑处理任务…", true)
