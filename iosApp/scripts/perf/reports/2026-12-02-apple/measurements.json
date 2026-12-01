@@ -1,0 +1,745 @@
+{
+  "baseline": "34a8b38ea98c0e92b9b0ac429038d96a14de650a",
+  "final": "bfaac88d63eb425a99dbf1fea739a15c8c469f90",
+  "ios": {
+    "base": {
+      "release": {
+        "app": "iosApp.app",
+        "bytes": 483251902,
+        "zipBytes": 145909504,
+        "groups": {
+          "resources": 14030496,
+          "executables": 173592848,
+          "dependencies": 295628558
+        },
+        "largest": [
+          [
+            "python",
+            209075672
+          ],
+          [
+            "iosApp",
+            170402408
+          ],
+          [
+            "Frameworks/Shared.framework",
+            46113055
+          ],
+          [
+            "Frameworks/WebRTC.framework",
+            12281467
+          ],
+          [
+            "noto_serif_sc_vf.otf",
+            6149276
+          ],
+          [
+            "Frameworks/Python.framework",
+            5873722
+          ],
+          [
+            "Frameworks/_ssl.framework",
+            4656858
+          ],
+          [
+            "Watch/AmberWatchApp.app",
+            3957445
+          ],
+          [
+            "Frameworks/_hashlib.framework",
+            3656254
+          ],
+          [
+            "iosMath_iosMath.bundle",
+            2425304
+          ],
+          [
+            "Frameworks/_zstd.framework",
+            2121364
+          ],
+          [
+            "vchart.min.js",
+            2099695
+          ],
+          [
+            "PlugIns/AmberAgentActivityWidget.appex",
+            1630357
+          ],
+          [
+            "Frameworks/unicodedata.framework",
+            804754
+          ],
+          [
+            "three.min.js",
+            765444
+          ]
+        ]
+      },
+      "firstFrameSeconds": [
+        1.339019,
+        1.318836,
+        1.299709,
+        1.243212,
+        1.305994
+      ],
+      "idle": [
+        {
+          "footprint": 72452712,
+          "peak": 72862312,
+          "rss": 468107264
+        },
+        {
+          "footprint": 72764032,
+          "peak": 73222784,
+          "rss": 468320256
+        },
+        {
+          "footprint": 72354408,
+          "peak": 72600168,
+          "rss": 467369984
+        }
+      ],
+      "chat": [
+        {
+          "loadCPUms": 548.328334,
+          "scrollCPUms": 27.465916,
+          "streamCPUms": 478.806584,
+          "footprint": 118819576.0,
+          "peak": 118819576.0
+        },
+        {
+          "loadCPUms": 599.027708,
+          "scrollCPUms": 63.021084,
+          "streamCPUms": 526.617125,
+          "footprint": 119589648.0,
+          "peak": 119982864.0
+        },
+        {
+          "loadCPUms": 623.493166,
+          "scrollCPUms": 64.39975,
+          "streamCPUms": 490.83875,
+          "footprint": 120965880.0,
+          "peak": 120965880.0
+        }
+      ],
+      "toolUpdatesMs": [
+        11.860145833333334,
+        12.27275,
+        12.377441
+      ],
+      "inlineImage": [
+        {
+          "cpuMs": 11.121875,
+          "peak": 55887792
+        },
+        {
+          "cpuMs": 11.188292,
+          "peak": 55887792
+        },
+        {
+          "cpuMs": 12.344958,
+          "peak": 55887792
+        }
+      ],
+      "chatMedian": {
+        "loadCPUms": 599.027708,
+        "scrollCPUms": 63.021084,
+        "streamCPUms": 490.83875,
+        "footprint": 119589648.0,
+        "peak": 119982864.0
+      },
+      "idleMedian": {
+        "footprint": 72452712,
+        "peak": 72862312,
+        "rss": 468107264
+      }
+    },
+    "final": {
+      "release": {
+        "app": "iosApp.app",
+        "bytes": 295651251,
+        "zipBytes": 99317774,
+        "groups": {
+          "resources": 14030496,
+          "executables": 92132872,
+          "dependencies": 189487883
+        },
+        "largest": [
+          [
+            "python",
+            102934997
+          ],
+          [
+            "iosApp",
+            88942432
+          ],
+          [
+            "Frameworks/Shared.framework",
+            46113055
+          ],
+          [
+            "Frameworks/WebRTC.framework",
+            12281467
+          ],
+          [
+            "noto_serif_sc_vf.otf",
+            6149276
+          ],
+          [
+            "Frameworks/Python.framework",
+            5873722
+          ],
+          [
+            "Frameworks/_ssl.framework",
+            4656858
+          ],
+          [
+            "Watch/AmberWatchApp.app",
+            3957445
+          ],
+          [
+            "Frameworks/_hashlib.framework",
+            3656254
+          ],
+          [
+            "iosMath_iosMath.bundle",
+            2425304
+          ],
+          [
+            "Frameworks/_zstd.framework",
+            2121364
+          ],
+          [
+            "vchart.min.js",
+            2099695
+          ],
+          [
+            "PlugIns/AmberAgentActivityWidget.appex",
+            1630357
+          ],
+          [
+            "Frameworks/unicodedata.framework",
+            804754
+          ],
+          [
+            "three.min.js",
+            765444
+          ]
+        ]
+      },
+      "firstFrameSeconds": [
+        1.303103,
+        1.257103,
+        1.274247,
+        1.267868,
+        1.301477
+      ],
+      "idle": [
+        {
+          "footprint": 72452688,
+          "peak": 72878672,
+          "rss": 467419136
+        },
+        {
+          "footprint": 72141440,
+          "peak": 72698496,
+          "rss": 467484672
+        },
+        {
+          "footprint": 72960616,
+          "peak": 73189992,
+          "rss": 468140032
+        }
+      ],
+      "chat": [
+        {
+          "loadCPUms": 641.715208,
+          "scrollCPUms": 36.543667,
+          "streamCPUms": 516.388792,
+          "footprint": 121031440.0,
+          "peak": 121031440.0
+        },
+        {
+          "loadCPUms": 602.697208,
+          "scrollCPUms": 55.571417,
+          "streamCPUms": 529.391583,
+          "footprint": 120064784.0,
+          "peak": 120064784.0
+        },
+        {
+          "loadCPUms": 603.161542,
+          "scrollCPUms": 63.435166,
+          "streamCPUms": 538.231209,
+          "footprint": 120048400.0,
+          "peak": 120048400.0
+        }
+      ],
+      "toolUpdatesMs": [
+        13.227572916666666,
+        12.460840249999999,
+        12.3734445
+      ],
+      "inlineImage": [
+        {
+          "cpuMs": 8.843542,
+          "peak": 43206576
+        },
+        {
+          "cpuMs": 9.581292,
+          "peak": 43206576
+        },
+        {
+          "cpuMs": 9.570417,
+          "peak": 43190168
+        }
+      ],
+      "chatMedian": {
+        "loadCPUms": 603.161542,
+        "scrollCPUms": 55.571417,
+        "streamCPUms": 529.391583,
+        "footprint": 120064784.0,
+        "peak": 120064784.0
+      },
+      "idleMedian": {
+        "footprint": 72452688,
+        "peak": 72878672,
+        "rss": 467484672
+      }
+    }
+  },
+  "mac": {
+    "base": {
+      "release": {
+        "app": "Amber.app",
+        "bytes": 65720470,
+        "zipBytes": 25781486,
+        "groups": {
+          "resources": 108782,
+          "executables": 18255200,
+          "dependencies": 47356488
+        },
+        "largest": [
+          [
+            "Frameworks/WebRTC.framework",
+            28853512
+          ],
+          [
+            "MacOS/Amber",
+            17230128
+          ],
+          [
+            "Frameworks/Shared.framework",
+            16077224
+          ],
+          [
+            "Resources",
+            2523912
+          ],
+          [
+            "MacOS/amber-gateway",
+            1025072
+          ],
+          [
+            "_CodeSignature",
+            7777
+          ],
+          [
+            "Info.plist",
+            2160
+          ],
+          [
+            "Library",
+            677
+          ],
+          [
+            "PkgInfo",
+            8
+          ]
+        ]
+      },
+      "firstFrameMs": [
+        845.070416,
+        447.047125,
+        430.907083
+      ],
+      "idle": [
+        {
+          "run": 1.0,
+          "firstVisibleMs": 475.79,
+          "footprint": 58999984.0,
+          "peak": 120685744.0,
+          "resident": 137920512.0,
+          "status": 0.0
+        },
+        {
+          "run": 2.0,
+          "firstVisibleMs": 402.56,
+          "footprint": 59294872.0,
+          "peak": 120997016.0,
+          "resident": 138215424.0,
+          "status": 0.0
+        },
+        {
+          "run": 3.0,
+          "firstVisibleMs": 374.51,
+          "footprint": 58885272.0,
+          "peak": 120538264.0,
+          "resident": 137838592.0,
+          "status": 0.0
+        },
+        {
+          "run": 4.0,
+          "firstVisibleMs": 368.25,
+          "footprint": 61047960.0,
+          "peak": 120636568.0,
+          "resident": 137904128.0,
+          "status": 0.0
+        },
+        {
+          "run": 5.0,
+          "firstVisibleMs": 369.61,
+          "footprint": 58999960.0,
+          "peak": 120702104.0,
+          "resident": 137920512.0,
+          "status": 0.0
+        }
+      ],
+      "chat": [
+        {
+          "loadCPUms": 482.431625,
+          "scrollCPUms": 800.293166,
+          "streamCPUms": 1834.974167,
+          "footprint": 148489368.0,
+          "peak": 155452568.0
+        },
+        {
+          "loadCPUms": 489.37475,
+          "scrollCPUms": 725.265166,
+          "streamCPUms": 1818.083625,
+          "footprint": 146572416.0,
+          "peak": 159450240.0
+        },
+        {
+          "loadCPUms": 490.143875,
+          "scrollCPUms": 894.874708,
+          "streamCPUms": 1806.349167,
+          "footprint": 158188696.0,
+          "peak": 168920216.0
+        }
+      ],
+      "inlineImages": [
+        {
+          "count": 64.0,
+          "width": 640.0,
+          "footprint": 196559568.0,
+          "lifetimePeak": 196559568.0,
+          "peakSample": 196559568.0
+        },
+        {
+          "count": 64.0,
+          "width": 640.0,
+          "footprint": 198198016.0,
+          "lifetimePeak": 198198016.0,
+          "peakSample": 198198016.0
+        },
+        {
+          "count": 64.0,
+          "width": 640.0,
+          "footprint": 198263552.0,
+          "lifetimePeak": 198263552.0,
+          "peakSample": 198263552.0
+        }
+      ],
+      "chatMedian": {
+        "loadCPUms": 489.37475,
+        "scrollCPUms": 800.293166,
+        "streamCPUms": 1818.083625,
+        "footprint": 148489368.0,
+        "peak": 159450240.0
+      },
+      "idleMedian": {
+        "run": 3.0,
+        "firstVisibleMs": 374.51,
+        "footprint": 58999984.0,
+        "peak": 120685744.0,
+        "resident": 137920512.0,
+        "status": 0.0
+      }
+    },
+    "final": {
+      "release": {
+        "app": "Amber.app",
+        "bytes": 49221792,
+        "zipBytes": 18543047,
+        "groups": {
+          "resources": 108728,
+          "executables": 18255264,
+          "dependencies": 30857800
+        },
+        "largest": [
+          [
+            "MacOS/Amber",
+            17230192
+          ],
+          [
+            "Frameworks/Shared.framework",
+            16077224
+          ],
+          [
+            "Frameworks/WebRTC.framework",
+            12354824
+          ],
+          [
+            "Resources",
+            2523912
+          ],
+          [
+            "MacOS/amber-gateway",
+            1025072
+          ],
+          [
+            "_CodeSignature",
+            7723
+          ],
+          [
+            "Info.plist",
+            2160
+          ],
+          [
+            "Library",
+            677
+          ],
+          [
+            "PkgInfo",
+            8
+          ]
+        ]
+      },
+      "firstFrameMs": [
+        424.559792,
+        419.071458,
+        426.573125
+      ],
+      "idle": [
+        {
+          "run": 1.0,
+          "firstVisibleMs": 390.13,
+          "footprint": 60638360.0,
+          "peak": 120259736.0,
+          "resident": 137641984.0,
+          "status": 0.0
+        },
+        {
+          "run": 2.0,
+          "firstVisibleMs": 378.38,
+          "footprint": 58393752.0,
+          "peak": 120456344.0,
+          "resident": 133955584.0,
+          "status": 0.0
+        },
+        {
+          "run": 3.0,
+          "firstVisibleMs": 414.36,
+          "footprint": 65143984.0,
+          "peak": 120587440.0,
+          "resident": 131137536.0,
+          "status": 0.0
+        },
+        {
+          "run": 4.0,
+          "firstVisibleMs": 424.19,
+          "footprint": 58836120.0,
+          "peak": 120472728.0,
+          "resident": 123830272.0,
+          "status": 0.0
+        },
+        {
+          "run": 5.0,
+          "firstVisibleMs": 531.65,
+          "footprint": 58819736.0,
+          "peak": 120571032.0,
+          "resident": 124354560.0,
+          "status": 0.0
+        }
+      ],
+      "chat": [
+        {
+          "loadCPUms": 215.653542,
+          "scrollCPUms": 247.624041,
+          "streamCPUms": 1730.307375,
+          "footprint": 161645696.0,
+          "peak": 169493632.0
+        },
+        {
+          "loadCPUms": 251.420458,
+          "scrollCPUms": 342.616875,
+          "streamCPUms": 1681.728958,
+          "footprint": 155960496.0,
+          "peak": 164447408.0
+        },
+        {
+          "loadCPUms": 225.049625,
+          "scrollCPUms": 350.981875,
+          "streamCPUms": 1711.839541,
+          "footprint": 159073432.0,
+          "peak": 166954136.0
+        }
+      ],
+      "inlineImages": [
+        {
+          "count": 64.0,
+          "width": 640.0,
+          "footprint": 77791904.0,
+          "lifetimePeak": 77791904.0,
+          "peakSample": 77791904.0
+        },
+        {
+          "count": 64.0,
+          "width": 640.0,
+          "footprint": 79430280.0,
+          "lifetimePeak": 79430280.0,
+          "peakSample": 79430280.0
+        },
+        {
+          "count": 64.0,
+          "width": 640.0,
+          "footprint": 86082208.0,
+          "lifetimePeak": 86082208.0,
+          "peakSample": 86082208.0
+        }
+      ],
+      "chatMedian": {
+        "loadCPUms": 225.049625,
+        "scrollCPUms": 342.616875,
+        "streamCPUms": 1711.839541,
+        "footprint": 159073432.0,
+        "peak": 166954136.0
+      },
+      "idleMedian": {
+        "run": 3.0,
+        "firstVisibleMs": 414.36,
+        "footprint": 58836120.0,
+        "peak": 120472728.0,
+        "resident": 131137536.0,
+        "status": 0.0
+      }
+    }
+  },
+  "extra": {
+    "mac-proj-base.txt": "APPLEBENCH mac production projection rows=360 updates=30 cpu_ms=235.034667 samples=[203.386708, 235.034667, 227.517834, 245.292625, 222.784667, 224.609875, 247.582041] checksum=308910",
+    "mac-proj-index.txt": "APPLEBENCH mac production projection rows=360 updates=30 cpu_ms=2.928417 samples=[3.067792, 2.917208, 2.928417, 1.922291, 3.1915, 3.048291, 2.386167] checksum=308910",
+    "wait-base.txt": "APPLEBENCH waitingClassify history inputs=960 cpu_ms=17.59525 samples=[18.276917, 17.303459, 18.058292, 16.992292, 17.59525] checksum=0\nAPPLEBENCH waitingClassify short inputs=1800 cpu_ms=18.620584 samples=[18.620584, 16.748958, 20.634584, 19.875, 16.670041] checksum=5400",
+    "Wait-shipping.txt": "APPLEBENCH waitingClassify history inputs=960 cpu_ms=0.438917 samples=[0.438917, 0.439167, 0.436625, 0.438208, 0.439042] checksum=0\nAPPLEBENCH waitingClassify short inputs=1800 cpu_ms=12.5535 samples=[12.950125, 12.5535, 12.594458, 12.367459, 12.41925] checksum=5400",
+    "envelope-base.txt": "APPLEBENCH waitingClassify history inputs=960 cpu_ms=129.233959 samples=[136.794583, 141.193708, 129.233959, 119.594208, 128.928917] checksum=0\nAPPLEBENCH waitingClassify short inputs=1800 cpu_ms=1.581834 samples=[1.309333, 1.581834, 1.580541, 1.583208, 1.624584] checksum=0",
+    "Envelope-shipping.txt": "APPLEBENCH waitingClassify history inputs=960 cpu_ms=0.188 samples=[0.189125, 0.188, 0.188291, 0.18775, 0.187916] checksum=0\nAPPLEBENCH waitingClassify short inputs=1800 cpu_ms=0.015833 samples=[0.015833, 0.015833, 0.015875, 0.015875, 0.015791] checksum=0"
+  },
+  "duringBuild": {
+    "ios": {
+      "base": {
+        "chat": [
+          {
+            "loadCPUms": 695.389583,
+            "scrollCPUms": 55.724959,
+            "streamCPUms": 681.204791,
+            "footprint": 129911544.0,
+            "peak": 129927928.0
+          },
+          {
+            "loadCPUms": 801.868041,
+            "scrollCPUms": 52.733334,
+            "streamCPUms": 735.442375,
+            "footprint": 130943736.0,
+            "peak": 131091192.0
+          },
+          {
+            "loadCPUms": 911.589792,
+            "scrollCPUms": 109.041458,
+            "streamCPUms": 740.781542,
+            "footprint": 132254480.0,
+            "peak": 132254480.0
+          }
+        ],
+        "firstFrameSeconds": [
+          1.670552,
+          1.469219,
+          1.381168,
+          1.505992,
+          1.540903
+        ]
+      },
+      "final": {
+        "chat": [
+          {
+            "loadCPUms": 719.566792,
+            "scrollCPUms": 48.950458,
+            "streamCPUms": 624.535709,
+            "footprint": 129649376.0,
+            "peak": 129698528.0
+          },
+          {
+            "loadCPUms": 917.918417,
+            "scrollCPUms": 98.385125,
+            "streamCPUms": 710.918166,
+            "footprint": 132500216.0,
+            "peak": 132516600.0
+          },
+          {
+            "loadCPUms": 874.903,
+            "scrollCPUms": 89.925833,
+            "streamCPUms": 702.276333,
+            "footprint": 124603128.0,
+            "peak": 124685048.0
+          }
+        ],
+        "firstFrameSeconds": [
+          1.377334,
+          1.363129,
+          1.355334,
+          1.34619,
+          1.381029
+        ]
+      }
+    },
+    "mac": {
+      "base": {
+        "firstFrameMs": [
+          576.128708,
+          730.5755,
+          640.595834
+        ]
+      },
+      "final": {
+        "firstFrameMs": [
+          1145.574542,
+          852.71325,
+          895.780417
+        ]
+      }
+    }
+  },
+  "iosTests": {
+    "result": "Passed",
+    "passedTests": 126,
+    "failedTests": 0,
+    "skippedTests": 0
+  },
+  "archiveSymbols": {
+    "ios-final": {
+      "binaryBytes": 170422176,
+      "dsymBytes": 250780832,
+      "uuid": "28cfdc75e47434728da7819618296e09",
+      "exportsSHA256": "048478b1f3f92bad4ecf5baf00d25670861453b9e8620d510bfa472e4ec71f1d",
+      "symbolicationSample": "closure #1 in static AccountView.$s6iosApp11AccountViewV11displayName33_4FECC561E5F21D8FA4410E8324C0D89FLL5StatefMp_20_initialStoredValue_fMu_.getter (in iosApp) + 0"
+    },
+    "ios-delivery": {
+      "binaryBytes": 88942432,
+      "dsymBytes": 250780832,
+      "uuid": "28cfdc75e47434728da7819618296e09",
+      "exportsSHA256": "048478b1f3f92bad4ecf5baf00d25670861453b9e8620d510bfa472e4ec71f1d",
+      "symbolicationSample": "closure #1 in static AccountView.$s6iosApp11AccountViewV11displayName33_4FECC561E5F21D8FA4410E8324C0D89FLL5StatefMp_20_initialStoredValue_fMu_.getter (in iosApp) + 0"
+    },
+    "runtimeSectionsCompared": 52,
+    "identicalDWARFSections": 15,
+    "totalDWARFSections": 15
+  }
+}
