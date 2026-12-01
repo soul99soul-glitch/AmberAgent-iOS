@@ -135,13 +135,16 @@ enum IOSAppLocalization {
 // Foundation.framework does not yet export these symbols, leaving the weak import at
 // 0x0 and crashing with EXC_BAD_ACCESS on launch. Providing strong definitions here
 // satisfies the linker and prevents the null-pointer jump on 27.2 beta builds.
-@_silgen_name("$s10Foundation4DateV2leoiySbAC_ACtFZ")
-public func __amber_ios27_2_beta_date_le(_ lhs: Date, _ rhs: Date) -> Bool {
-    lhs.timeIntervalSinceReferenceDate <= rhs.timeIntervalSinceReferenceDate
-}
+// Match the SDK's static-method calling convention, including Date.Type.
+extension Date {
+    @_silgen_name("$s10Foundation4DateV2leoiySbAC_ACtFZ")
+    public static func __amber_ios27_2_beta_date_le(_ lhs: Date, _ rhs: Date) -> Bool {
+        lhs.timeIntervalSinceReferenceDate <= rhs.timeIntervalSinceReferenceDate
+    }
 
-@_silgen_name("$s10Foundation4DateV2geoiySbAC_ACtFZ")
-public func __amber_ios27_2_beta_date_ge(_ lhs: Date, _ rhs: Date) -> Bool {
-    lhs.timeIntervalSinceReferenceDate >= rhs.timeIntervalSinceReferenceDate
+    @_silgen_name("$s10Foundation4DateV2geoiySbAC_ACtFZ")
+    public static func __amber_ios27_2_beta_date_ge(_ lhs: Date, _ rhs: Date) -> Bool {
+        lhs.timeIntervalSinceReferenceDate >= rhs.timeIntervalSinceReferenceDate
+    }
 }
 
