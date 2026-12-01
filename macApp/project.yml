@@ -124,6 +124,18 @@ targets:
           fi
           cd "$SRCROOT/.."
           ./gradlew ":desktop-shared:link${CONFIGURATION}FrameworkMacosArm64"
+    postBuildScripts:
+      - name: Match embedded WebRTC to the shipping Mac architecture
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          [ "$CONFIGURATION" = Release ] && [ "$ARCHS" = arm64 ] || exit 0
+          binary="$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH/WebRTC.framework/Versions/Current/WebRTC"
+          archs="$(/usr/bin/lipo -archs "$binary")"
+          if [ "$archs" != arm64 ]; then
+            /usr/bin/lipo "$binary" -thin arm64 -output "$TEMP_DIR/WebRTC-arm64"
+            /bin/mv "$TEMP_DIR/WebRTC-arm64" "$binary"
+          fi
     dependencies:
       - package: iosMath
         product: iosMath
