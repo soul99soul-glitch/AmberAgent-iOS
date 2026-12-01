@@ -13,7 +13,14 @@ enum ChatDataImageLoadState: Sendable {
 
     static func rawData(from urlString: String) -> Data? {
         guard let comma = urlString.firstIndex(of: ",") else { return nil }
-        return Data(base64Encoded: String(urlString[urlString.index(after: comma)...]))
+        var payload = urlString[urlString.index(after: comma)...]
+        return payload.withUTF8 { bytes in
+            guard let start = bytes.baseAddress else { return Data() }
+            // The decoder reads the borrowed input synchronously and owns the decoded bytes.
+            let input = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: start),
+                             count: bytes.count, deallocator: .none)
+            return Data(base64Encoded: input)
+        }
     }
 }
 
@@ -127,7 +134,12 @@ actor ChatDataImageLoader {
     }
 
     private static func cacheKey(for urlString: String, maxPixelSize: Int?) -> String {
-        let digest = SHA256.hash(data: Data(urlString.utf8))
+        var source = urlString
+        let digest = source.withUTF8 { bytes in
+            var hasher = SHA256()
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(bytes))
+            return hasher.finalize()
+        }
         let hash = digest.map { String(format: "%02x", $0) }.joined()
         if let maxPixelSize {
             return "data-image:\(hash):\(maxPixelSize)"
