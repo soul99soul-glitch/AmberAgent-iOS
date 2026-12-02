@@ -300,6 +300,51 @@ extension IOSConversationStore {
         return acceptsImportEpoch(operationImportEpoch)
     }
 
+    /// Remove a message node addressed by stable message UUID (safe across index shifts
+    /// when deleting consecutive fragmented messages or hidden voice transcripts).
+    @discardableResult
+    func deleteMessage(
+        messageId: String,
+        conversationId: KotlinUuid? = nil
+    ) async -> Bool {
+        let normalizedId = messageId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedId.isEmpty else { return false }
+        let operationImportEpoch = importEpoch
+        guard let targetConversationId = conversationId ?? currentConversation?.id,
+              beginBranchMutation(for: targetConversationId) else { return false }
+        var mutationReleased = false
+        defer { if !mutationReleased { finishBranchMutation(for: targetConversationId) } }
+        guard acceptsImportEpoch(operationImportEpoch),
+              let conversation = await conversationForMessageMutation(
+                  id: targetConversationId,
+                  operation: "删除消息"
+              ),
+              acceptsImportEpoch(operationImportEpoch),
+              let messageIndex = conversation.messageNodes.firstIndex(where: { node in
+                  node.messages.contains {
+                      $0.id.toHexDashString().caseInsensitiveCompare(normalizedId) == .orderedSame
+                  }
+              }) else {
+            return false
+        }
+        var nodes = conversation.messageNodes
+        let removed = nodes.remove(at: messageIndex)
+        let updated = conversationWithNodes(conversation, nodes: nodes)
+        guard let persisted = await persist(
+            updated,
+            expectedImportEpoch: operationImportEpoch,
+            ownsBranchMutation: true
+        ) else { return false }
+        interactionStore.removeMessages(Set(removed.messages.map { $0.id.toHexDashString() }), in: targetConversationId.toHexDashString())
+        if currentConversation?.id == targetConversationId {
+            setCurrent(persisted)
+        }
+        finishBranchMutation(for: targetConversationId)
+        mutationReleased = true
+        await refreshSummaries()
+        return acceptsImportEpoch(operationImportEpoch)
+    }
+
     /// Truncate the conversation to end at (and include) the given node index.
     /// Used by regenerate-from-USER-message: Android drops everything after the
     /// user turn, then re-runs generation. Mirrors `ChatService.regenerateAtMessage`

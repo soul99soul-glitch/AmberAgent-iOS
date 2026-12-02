@@ -1154,8 +1154,43 @@ extension ChatViewModel {
     }
 
     func deleteMessage(messageId: String) {
-        guard let index = messageIndex(forMessageId: messageId) else { return }
-        deleteMessage(atMessageIndex: index)
+        guard !rejectIntelligentUISubmissionMutationIfNeeded(),
+              !rejectVisionRecognitionMutationIfNeeded(),
+              !isGenerationActive,
+              !currentConversationIsOrchestratedChild,
+              let store = conversationStore,
+              let conversation = store.currentConversation else { return }
+        let conversationId = conversation.id
+        let state = currentRun.state
+        if state.pendingDeleteMessageCount == 0, rejectMessageMutationIfNeeded() {
+            return
+        }
+        guard messageIndex(forMessageId: messageId) != nil else { return }
+        clearMessageMutationPendingErrorIfNeeded(for: conversationId)
+        let previousDelete = state.messageDeletionTail
+        state.pendingDeleteMessageCount += 1
+        let task = Task { @MainActor [weak self] in
+            defer {
+                state.pendingDeleteMessageCount = max(0, state.pendingDeleteMessageCount - 1)
+                self?.clearMessageMutationPendingErrorIfNeeded(for: conversationId)
+            }
+            await previousDelete?.value
+            if let pendingSave = state.messagePersistenceTail {
+                _ = await pendingSave.value
+            }
+            guard let self else { return }
+            let deleted = await store.deleteMessage(
+                messageId: messageId,
+                conversationId: conversationId
+            )
+            guard deleted else { return }
+            _ = self.applyPersistedBranchIfCurrent(
+                conversationId: conversationId,
+                state: state,
+                store: store
+            )
+        }
+        state.messageDeletionTail = task
     }
 
     func selectVariant(messageId: String, variantIndex: Int) {

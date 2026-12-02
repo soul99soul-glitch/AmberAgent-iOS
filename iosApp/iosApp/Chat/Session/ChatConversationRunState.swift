@@ -77,6 +77,8 @@ final class ChatConversationRunState {
     @ObservationIgnored var routingEntryIds: Set<String> = []
     @ObservationIgnored var messagePersistencePendingCount = 0
     @ObservationIgnored var messagePersistenceTail: Task<ChatMessagePersistenceResult, Never>?
+    @ObservationIgnored var pendingDeleteMessageCount = 0
+    @ObservationIgnored var messageDeletionTail: Task<Void, Never>?
     @ObservationIgnored var terminalContinuationCount = 0
     @ObservationIgnored var steerCommitWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored var isCommittingSteerQueue = false

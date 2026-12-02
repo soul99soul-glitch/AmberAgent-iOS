@@ -764,4 +764,58 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         XCTAssertEqual(store.currentMessages.count, 1)
         XCTAssertNil(viewModel.configurationError, "消息更改完成后不得继续残留『正在保存消息更改』提示")
     }
+
+    func testDeletingLegacyFragmentedVoiceUserBubblesSucceedsConsecutivelyAndPersistsAcrossRestart() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("VoiceFragmentDeleteTest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "VoiceFragmentDelete-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = IOSConversationStore(baseDirectory: dir)
+        await store.bootstrap()
+        let conv = try XCTUnwrap(store.currentConversation)
+
+        // Legacy pre-call-card fragmented voice-mode user bubbles (no voiceCall metadata)
+        let frag1 = UIMessage.companion.user(prompt: "喂")
+        let frag2 = UIMessage.companion.user(prompt: "嗯")
+        let frag3 = UIMessage.companion.user(prompt: "那个")
+        let keepUser = UIMessage.companion.user(prompt: "帮我整理今天的安排")
+        let keepAssistant = UIMessage.companion.assistant(prompt: "好的，已为你整理。")
+        let seeded = await store.save(messages: [frag1, frag2, frag3, keepUser, keepAssistant], to: conv.id)
+        XCTAssertTrue(seeded)
+
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: false)
+        viewModel.conversationStore = store
+        viewModel.reloadFromStore(reason: .initialLoad)
+
+        // Also append one fresh voice fragment whose async persistMessages is still in flight,
+        // then delete all fragmented voice bubbles back-to-back without waiting.
+        let inFlightFragId = try XCTUnwrap(viewModel.appendRealtimeVoiceTranscriptMessage(role: .user, text: "啊"))
+
+        viewModel.deleteMessage(messageId: ChatMessageProjector.messageId(for: frag1))
+        viewModel.deleteMessage(messageId: ChatMessageProjector.messageId(for: frag2))
+        viewModel.deleteMessage(messageId: ChatMessageProjector.messageId(for: frag3))
+        viewModel.deleteMessage(messageId: inFlightFragId)
+
+        for _ in 0..<100 {
+            if viewModel.messages.count == 2 && !store.isMessageMutationInProgress(for: conv.id) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertNil(viewModel.configurationError, "连续删除旧语音碎片气泡不得触发『正在保存消息更改』提示")
+        XCTAssertNil(store.lastUserVisibleError, "连续删除旧语音碎片气泡不得触发保存冲突弹窗")
+        XCTAssertEqual(viewModel.messages.map { $0.toText() }, ["帮我整理今天的安排", "好的，已为你整理。"])
+
+        // Simulate App restart and verify deleted voice fragments never resurrect.
+        let restartedStore = IOSConversationStore(baseDirectory: dir)
+        await restartedStore.bootstrap()
+        XCTAssertEqual(
+            restartedStore.currentMessages.map { $0.toText() },
+            ["帮我整理今天的安排", "好的，已为你整理。"],
+            "重启 App 后已删除的旧语音碎片气泡不得复活"
+        )
+    }
 }

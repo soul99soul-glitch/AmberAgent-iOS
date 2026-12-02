@@ -721,7 +721,8 @@ final class IOSConversationStore {
     ) async -> Bool {
         let operationImportEpoch = expectedImportEpoch ?? importEpoch
         guard beginMessageSnapshotWrite(to: id) else { return false }
-        defer { finishMessageSnapshotWrite(to: id) }
+        var snapshotWriteReleased = false
+        defer { if !snapshotWriteReleased { finishMessageSnapshotWrite(to: id) } }
         guard !isDeletedConversation(id) else { return false }
         guard acceptsWrite(
             to: id,
@@ -771,6 +772,8 @@ final class IOSConversationStore {
         if currentConversation?.id == id {
             setCurrent(persisted)
         }
+        finishMessageSnapshotWrite(to: id)
+        snapshotWriteReleased = true
         await refreshSummaries()
         return acceptsImportEpoch(operationImportEpoch)
     }
