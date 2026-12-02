@@ -144,7 +144,11 @@ enum AgentNotesWallBuilder {
 
             let isRead = cloudProactiveFeedbackBySignalId[signalId] != nil || readCloudSet.contains(signalId)
             let isPinned = pinnedCloudSet.contains(signalId)
-            let createdAtMs = event.createdAtMs ?? event.updatedAtMs ?? (event.seq > 0 ? event.seq : 0)
+            let createdAtMs: Int64 = {
+                if let created = event.createdAtMs, created > 0 { return created }
+                if let updated = event.updatedAtMs, updated > 0 { return updated }
+                return 0
+            }()
 
             allEntries.append(
                 NotesWallEntry(
@@ -170,6 +174,9 @@ enum AgentNotesWallBuilder {
         let sorted = allEntries.sorted { lhs, rhs in
             if lhs.pinned != rhs.pinned { return lhs.pinned && !rhs.pinned }
             if lhs.createdAtMs != rhs.createdAtMs { return lhs.createdAtMs > rhs.createdAtMs }
+            let lhsSeq = lhs.cloudEvent?.seq ?? 0
+            let rhsSeq = rhs.cloudEvent?.seq ?? 0
+            if lhsSeq != rhsSeq { return lhsSeq > rhsSeq }
             return lhs.id < rhs.id
         }
 

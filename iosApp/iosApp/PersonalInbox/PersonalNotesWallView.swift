@@ -128,6 +128,11 @@ private struct PersonalNotesWallContent: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .accessibilityIdentifier("chat.duet.notesWallPanel")
+        .task {
+            let cloudSlot = gateway.slot(for: .cloud)
+            guard cloudSlot.connection != nil else { return }
+            await cloudSlot.pollCloudDialogueCatchUp()
+        }
         .sheet(isPresented: Binding(
             get: { current.findById(selectedNoteId) != nil },
             set: { if !$0 { selectedNoteId = nil } }
@@ -344,6 +349,7 @@ private struct PersonalNotesWallContent: View {
         withAnimation(.snappy(duration: 0.2)) {
             if entry.isCloudCard {
                 if notesStore.archiveCloudCard(entry.rawId) {
+                    _ = gateway.slot(for: .cloud).removeArchivedProactiveEvent(signalId: entry.rawId)
                     sendCloudFeedback(.dismiss, for: entry)
                 }
             } else {

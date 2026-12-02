@@ -635,4 +635,133 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         XCTAssertTrue(composerSource.contains("AmberDuetSlidingPanels(selection: composerState.activeDuetTab)"))
         XCTAssertTrue(composerSource.contains("AmberDuetPanelTransitionPolicy.transition("))
     }
+
+    func testDismissedCloudProactiveCardNeverResurrectsAcrossResyncAndLegacyEventsAvoidJanFirst() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("NotesResyncTest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let notesFile = dir.appendingPathComponent("agent_notes.json")
+        let suite = "NotesResync-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let notesStore = AgentNotesStore(storageFileURL: notesFile)
+        let gateway = MacGatewayStore(defaults: defaults)
+        gateway.onDismissedProactiveSignalIdsReceived = { ids in
+            _ = notesStore.mergeArchivedCloudSignalIds(ids)
+        }
+
+        let legacyEvent = MacGatewayCloudDialogueEvent(
+            seq: 18,
+            id: "proactive:brief_2026-11-29",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "早安！今日（2026-11-29）共有 1 场日程安排。",
+            topicId: "proactive:brief_2026-11-29",
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "brief_2026-11-29",
+                topicKey: "cron:morning_briefing:2026-11-29",
+                category: "CLOCK_CRON",
+                title: "晨间 Pulse 简报 · 2026-11-29"
+            ),
+            createdAtMs: nil
+        )
+        let prepEvent = MacGatewayCloudDialogueEvent(
+            seq: 25,
+            id: "proactive:prep_ev_abc123",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "会前要点：1. 明确今日议程",
+            topicId: "proactive:prep_ev_abc123",
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "prep_ev_abc123",
+                topicKey: "prep:event:abc123",
+                category: "EXTERNAL_SENSOR",
+                title: "会前主动准备 · Q2/Q5背屏 AI应用卡日会"
+            ),
+            createdAtMs: 1_796_000_000_000
+        )
+
+        _ = gateway.ingestCloudDialogueEventsPage(
+            MacGatewayCloudDialogueEventsPage(items: [legacyEvent, prepEvent], nextCursor: 25),
+            requestedAfter: 0
+        )
+
+        // Legacy event without createdAtMs must keep createdAtMs == 0 (never event.seq -> "1/1").
+        let initial = AgentNotesWallBuilder.buildProjection(
+            notesState: notesStore.state,
+            cloudProactiveEvents: gateway.cloudDialogueEvents
+        )
+        XCTAssertEqual(initial.focusNote?.rawId, "prep_ev_abc123")
+        let legacyEntry = try XCTUnwrap(initial.gridNotes.first(where: { $0.rawId == "brief_2026-11-29" }))
+        XCTAssertEqual(legacyEntry.createdAtMs, 0)
+        XCTAssertEqual(PersonalTasksInboxBuilder.formatRelativeTaskTime(timestampMs: legacyEntry.createdAtMs), "")
+
+        // Server dismissal tombstone on an otherwise empty poll page prunes cached card and persists tombstone.
+        let didMutate = gateway.ingestCloudDialogueEventsPage(
+            MacGatewayCloudDialogueEventsPage(
+                items: [],
+                nextCursor: 25,
+                dismissedProactiveSignalIds: ["prep_ev_abc123"]
+            ),
+            requestedAfter: 25
+        )
+        XCTAssertTrue(didMutate)
+        XCTAssertFalse(gateway.cloudDialogueEvents.contains(where: { $0.proactiveSignalId == "prep_ev_abc123" }))
+
+        // Even if a replay page re-delivers the dismissed event, it never resurrects locally or after disk reload.
+        _ = gateway.ingestCloudDialogueEventsPage(
+            MacGatewayCloudDialogueEventsPage(
+                items: [prepEvent],
+                nextCursor: 25,
+                dismissedProactiveSignalIds: ["prep_ev_abc123"]
+            ),
+            requestedAfter: 0
+        )
+        let reloadedNotes = AgentNotesStore(storageFileURL: notesFile)
+        let afterResync = AgentNotesWallBuilder.buildProjection(
+            notesState: reloadedNotes.state,
+            cloudProactiveEvents: [legacyEvent, prepEvent]
+        )
+        XCTAssertNil(afterResync.findById("cloud:prep_ev_abc123"), "已删除的主动留言重新同步后不得复活")
+        XCTAssertEqual(afterResync.focusNote?.rawId, "brief_2026-11-29")
+    }
+
+    func testBranchMutationLockReleasesAndClearsPendingBanner() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("BranchLockTest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "BranchLock-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = IOSConversationStore(baseDirectory: dir)
+        await store.bootstrap()
+        let conv = try XCTUnwrap(store.currentConversation)
+        let msg1 = UIMessage.companion.user(prompt: "第一条消息")
+        let msg2 = UIMessage.companion.assistant(prompt: "第二条回复")
+        let saved = await store.save(messages: [msg1, msg2], to: conv.id)
+        XCTAssertTrue(saved)
+
+        // Unbalanced finishMessageSnapshotWrite must never underflow below 0 and wedge beginBranchMutation.
+        store.finishMessageSnapshotWrite(to: conv.id)
+        XCTAssertEqual(store.messageSnapshotWriteCounts[conv.id.toHexDashString(), default: 0], 0)
+
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: false)
+        viewModel.conversationStore = store
+        viewModel.reloadFromStore(reason: .initialLoad)
+
+        // Simulate a transient busy rejection banner from overlapping mutations.
+        viewModel.configurationError = IOSConversationStore.messageMutationPendingMessage
+        viewModel.deleteMessage(atMessageIndex: 1)
+
+        // Wait for async deletion task to settle.
+        for _ in 0..<50 {
+            if store.currentMessages.count == 1 && !store.isMessageMutationInProgress(for: conv.id) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(store.isMessageMutationInProgress(for: conv.id))
+        XCTAssertEqual(store.currentMessages.count, 1)
+        XCTAssertNil(viewModel.configurationError, "消息更改完成后不得继续残留『正在保存消息更改』提示")
+    }
 }

@@ -344,6 +344,7 @@ final class MacGatewayStore {
         }
     }
     @ObservationIgnored var boundRuleStore: IOSProceduralRuleStore = .shared
+    @ObservationIgnored var onDismissedProactiveSignalIdsReceived: (@MainActor ([String]) -> Void)?
     @ObservationIgnored let dialogueFiles: MacGatewayDialogueFiles?
     @ObservationIgnored let persistenceCoordinator = MacGatewayPersistenceCoordinator()
     @ObservationIgnored let defaults: UserDefaults
@@ -367,6 +368,11 @@ final class MacGatewayStore {
         let directory = dialogueDirectory ?? (defaults === UserDefaults.standard
             ? MacGatewayDialogueFiles.applicationDirectory : nil)
         self.dialogueFiles = directory.map { MacGatewayDialogueFiles(directory: $0, role: endpointRole) }
+        if defaults === UserDefaults.standard, endpointRole == .cloud {
+            self.onDismissedProactiveSignalIdsReceived = { signalIds in
+                _ = AgentNotesStore.shared.mergeArchivedCloudSignalIds(signalIds)
+            }
+        }
         self.endpointRole = endpointRole
         self.defaults = defaults
         self.biometricAuthenticator = biometricAuthenticator

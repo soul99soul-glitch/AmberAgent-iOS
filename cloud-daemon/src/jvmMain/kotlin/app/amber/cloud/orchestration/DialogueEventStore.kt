@@ -276,6 +276,15 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             )
             """.trimIndent()
         )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS proactive_dismissals(
+                signal_id TEXT PRIMARY KEY,
+                action TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
         restorePrivateQuoteAudiences()
     } }
 
@@ -1250,6 +1259,41 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         }
     }
 
+    fun recordProactiveDismissal(
+        signalId: String,
+        action: String,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): Unit = synchronized(lock) {
+        val clean = signalId.trim()
+        if (clean.isEmpty()) return@synchronized
+        db.prepare(
+            """
+            INSERT INTO proactive_dismissals(signal_id, action, updated_at_ms)
+            VALUES(?, ?, ?)
+            ON CONFLICT(signal_id) DO UPDATE SET
+                action = excluded.action,
+                updated_at_ms = excluded.updated_at_ms
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.bindText(1, clean)
+            stmt.bindText(2, action)
+            stmt.bindLong(3, nowEpochMs)
+            stmt.step()
+        }
+    }
+
+    fun listDismissedProactiveSignalIds(limit: Int = 500): List<String> = synchronized(lock) {
+        val bounded = limit.coerceIn(1, 2_000)
+        db.prepare(
+            "SELECT signal_id FROM proactive_dismissals ORDER BY updated_at_ms DESC, signal_id ASC LIMIT ?"
+        ).use { stmt ->
+            stmt.bindLong(1, bounded.toLong())
+            buildList {
+                while (stmt.step()) add(stmt.getText(0))
+            }
+        }
+    }
+
     fun page(
         after: Long,
         limit: Int,
@@ -1277,13 +1321,23 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         val reactionFilter = if (legacyClient || !supportsReaction) {
             " AND json_extract(e.payload,'$.kind') <> 'message_reaction' "
         } else ""
+        val dismissedProactiveFilter = """
+            AND NOT (
+                json_extract(e.payload,'$.kind') = 'proactive_message'
+                AND EXISTS (
+                    SELECT 1 FROM proactive_dismissals d
+                    WHERE e.id = 'proactive:' || d.signal_id
+                       OR json_extract(e.payload,'$.proactive.signalId') = d.signal_id
+                )
+            )
+        """.trimIndent()
         // Older native events store the primary conversation as NULL.
         val logicalConversation = "COALESCE(json_extract(e.payload,'$.conversationId'), ?)"
         val conversationFilter = if (scopedConv == null) "" else "AND $logicalConversation = ?"
         val privateAudience = if (scopedConv == null || viewerDeviceId == null) "" else
             "OR json_extract(e.payload,'$.audienceOwnerId') = ?"
         val audienceFilter = "AND (COALESCE(json_extract(e.payload,'$.privateAudienceOnly'), 0) = 0 $privateAudience)"
-        val sql = "SELECT e.seq,e.payload FROM dialogue_events e WHERE e.seq>? $legacyFilter $reactionFilter $conversationFilter $audienceFilter ORDER BY e.seq LIMIT ?"
+        val sql = "SELECT e.seq,e.payload FROM dialogue_events e WHERE e.seq>? $legacyFilter $reactionFilter $dismissedProactiveFilter $conversationFilter $audienceFilter ORDER BY e.seq LIMIT ?"
         val primary = PRIMARY_CONVERSATION_ID.toString()
         val items = db.prepare(sql).use { stmt ->
             var idx = 1

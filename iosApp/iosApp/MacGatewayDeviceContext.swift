@@ -46,6 +46,7 @@ extension MacGatewayStore {
         await syncDeviceContextIfNeeded(trigger: .foreground)
         if endpointRole == .cloud {
             await syncCloudMemoryIfNeeded(trigger: .foreground, observedRev: nil)
+            await pollCloudDialogueCatchUp()
         }
     }
 
@@ -207,12 +208,13 @@ extension MacGatewayStore {
         calendarItems: [IOSDeviceContextSnapshotPayload.CalendarItem]?,
         reminderItems: [IOSDeviceContextSnapshotPayload.ReminderItem]?,
         artifactRecords: [IOSWorkspaceArtifactRecord]?,
-        ttlSeconds: Int64 = 43_200,
+        ttlSeconds: Int64 = 86_400,
         now: Date = Date()
     ) -> IOSDeviceContextSnapshotPayload {
         let truncatedCal = calendarItems.map { items in
-            IOSDeviceContextSnapshotPayload.CalendarDomain(
-                items: items.prefix(20).map { item in
+            let deduped = deduplicatedCalendarItems(items)
+            return IOSDeviceContextSnapshotPayload.CalendarDomain(
+                items: deduped.prefix(20).map { item in
                     IOSDeviceContextSnapshotPayload.CalendarItem(
                         title: truncatedRedacted(item.title, maxLength: 120),
                         startMs: item.startMs,
@@ -261,6 +263,24 @@ extension MacGatewayStore {
         )
     }
 
+    nonisolated static func deduplicatedCalendarItems(
+        _ items: [IOSDeviceContextSnapshotPayload.CalendarItem]
+    ) -> [IOSDeviceContextSnapshotPayload.CalendarItem] {
+        var seen = Set<String>()
+        var result: [IOSDeviceContextSnapshotPayload.CalendarItem] = []
+        for item in items {
+            let normalizedTitle = item.title
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .lowercased()
+            let key = "\(normalizedTitle)|\(item.startMs)|\(item.allDay)"
+            if seen.insert(key).inserted {
+                result.append(item)
+            }
+        }
+        return result
+    }
+
     nonisolated private static func truncatedRedacted(_ raw: String, maxLength: Int) -> String {
         let singleLine = raw
             .replacingOccurrences(of: "\r\n", with: " ")
@@ -285,17 +305,17 @@ extension MacGatewayStore {
         if includeCalendar, EKEventStore.authorizationStatus(for: .event) == .fullAccess {
             let end = now.addingTimeInterval(48 * 3600)
             let predicate = store.predicateForEvents(withStart: now, end: end, calendars: nil)
-            let events = store.events(matching: predicate)
+            let rawEvents = store.events(matching: predicate)
                 .sorted { $0.startDate < $1.startDate }
-                .prefix(20)
-            calendarResult = events.map { ev in
-                IOSDeviceContextSnapshotPayload.CalendarItem(
-                    title: truncatedRedacted(ev.title ?? "", maxLength: 120),
-                    startMs: Int64(ev.startDate.timeIntervalSince1970 * 1_000),
-                    endMs: Int64(ev.endDate.timeIntervalSince1970 * 1_000),
-                    allDay: ev.isAllDay
-                )
-            }
+                .map { ev in
+                    IOSDeviceContextSnapshotPayload.CalendarItem(
+                        title: truncatedRedacted(ev.title ?? "", maxLength: 120),
+                        startMs: Int64(ev.startDate.timeIntervalSince1970 * 1_000),
+                        endMs: Int64(ev.endDate.timeIntervalSince1970 * 1_000),
+                        allDay: ev.isAllDay
+                    )
+                }
+            calendarResult = Array(deduplicatedCalendarItems(rawEvents).prefix(20))
         }
 
         if includeReminders, EKEventStore.authorizationStatus(for: .reminder) == .fullAccess {

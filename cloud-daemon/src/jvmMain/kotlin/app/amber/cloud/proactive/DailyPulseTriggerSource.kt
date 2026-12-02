@@ -100,8 +100,9 @@ class DailyPulseTriggerSource(
                 val overlapsToday = item.startMs < dayEndMs && effectiveEndMs > dayStartMs
                 if (!overlapsToday) continue
 
+                val normalizedTitle = item.title.trim().replace(WHITESPACE_REGEX, " ").lowercase()
                 val sig = L1DeterministicFilter.sha256Hex(
-                    "${item.title.trim().lowercase()}|${item.startMs}|${item.endMs}|${item.allDay}"
+                    "$normalizedTitle|${item.startMs}|${item.allDay}"
                 ).take(16)
                 if (!seenSignatures.add(sig)) continue
 
@@ -135,6 +136,7 @@ class DailyPulseTriggerSource(
         const val SCHEDULE_NAME = "morning_briefing"
         const val PULSE_WINDOW_HOURS = 3L
         private const val PULSE_WINDOW_SECONDS = PULSE_WINDOW_HOURS * 3_600L
+        private val WHITESPACE_REGEX = Regex("\\s+")
         private val CALENDAR_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 
         /**

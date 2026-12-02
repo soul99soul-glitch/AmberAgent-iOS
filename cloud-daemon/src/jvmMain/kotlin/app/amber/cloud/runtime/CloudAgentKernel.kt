@@ -923,6 +923,14 @@ class CloudAgentKernel(
             }
         }
 
+        if (action == ProactiveFeedbackAction.DISMISS || action == ProactiveFeedbackAction.MUTE_TOPIC) {
+            orchestrationStore.dialogue.recordProactiveDismissal(
+                signalId = signalId,
+                action = action.wire,
+                nowEpochMs = nowEpochMs,
+            )
+        }
+
         if (outcome.applied) {
             val summary = when (action) {
                 ProactiveFeedbackAction.OPENED -> "用户已打开卡片"

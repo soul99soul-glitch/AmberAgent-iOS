@@ -17,6 +17,7 @@ import io.ktor.server.routing.*
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -155,7 +156,12 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
                     supportsReaction = supportsReaction,
                 ).copy(soulRevision = kernel.soulStore.currentRevision())
                 val pageObject = json.encodeToJsonElement(app.amber.cloud.orchestration.DialoguePage.serializer(), page).jsonObject
-                val payload = JsonObject(pageObject + ("memoryRev" to JsonPrimitive(kernel.memoryStore.currentMemoryRev())))
+                val dismissedIds = kernel.orchestrationStore.dialogue.listDismissedProactiveSignalIds()
+                val payload = JsonObject(
+                    pageObject +
+                        ("memoryRev" to JsonPrimitive(kernel.memoryStore.currentMemoryRev())) +
+                        ("dismissedProactiveSignalIds" to JsonArray(dismissedIds.map(::JsonPrimitive)))
+                )
                 call.respondText(json.encodeToString(JsonObject.serializer(), payload), ContentType.Application.Json)
             }catch(_:IllegalArgumentException){call.error(400,"invalid_cursor")}
         }

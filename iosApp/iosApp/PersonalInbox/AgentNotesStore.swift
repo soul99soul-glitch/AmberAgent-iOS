@@ -320,6 +320,26 @@ final class AgentNotesStore {
         return (try? commit(next)) != nil
     }
 
+    @discardableResult
+    func mergeArchivedCloudSignalIds(_ signalIds: [String]) -> Bool {
+        guard !signalIds.isEmpty else { return false }
+        var seen = state.archivedCloudSignalSet
+        var added: [String] = []
+        for raw in signalIds {
+            guard let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank else { continue }
+            if seen.insert(key).inserted {
+                added.append(key)
+            }
+        }
+        guard !added.isEmpty else { return false }
+        let addedSet = Set(added)
+        var next = state
+        next.archivedCloudSignalIds.append(contentsOf: added)
+        next.readCloudSignalIds = Self.capOrderedUnique(next.readCloudSignalIds + added)
+        next.pinnedCloudSignalIds.removeAll { addedSet.contains($0) }
+        return (try? commit(next)) != nil
+    }
+
     // MARK: - Persistence (Atomic File Write)
 
     private static func loadFromDisk(fileURL: URL?) throws -> AgentNotesState {
@@ -338,7 +358,7 @@ final class AgentNotesStore {
                 archivedNoteIds: Set(envelope.archivedNoteIds ?? []).union(notes.lazy.filter(\.archived).map(\.id)),
                 pinnedCloudSignalIds: capOrderedUnique(envelope.pinnedCloudSignalIds),
                 readCloudSignalIds: capOrderedUnique(envelope.readCloudSignalIds),
-                archivedCloudSignalIds: envelope.archivedCloudSignalIds
+                archivedCloudSignalIds: orderedUniqueUncapped(envelope.archivedCloudSignalIds)
             )
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return AgentNotesState()
@@ -397,7 +417,7 @@ final class AgentNotesStore {
         return String(raw.prefix(max(1, maxLength - 1))) + "…"
     }
 
-    private nonisolated static func capOrderedUnique(_ values: [String]) -> [String] {
+    private nonisolated static func orderedUniqueUncapped(_ values: [String]) -> [String] {
         var seen = Set<String>()
         var result: [String] = []
         for raw in values {
@@ -405,6 +425,11 @@ final class AgentNotesStore {
             guard !clean.isEmpty, seen.insert(clean).inserted else { continue }
             result.append(clean)
         }
+        return result
+    }
+
+    private nonisolated static func capOrderedUnique(_ values: [String]) -> [String] {
+        let result = orderedUniqueUncapped(values)
         if result.count <= maxTrackedCloudIds {
             return result
         }

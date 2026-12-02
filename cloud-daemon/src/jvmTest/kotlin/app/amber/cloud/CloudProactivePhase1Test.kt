@@ -799,4 +799,68 @@ class CloudProactivePhase1Test {
             closeKernel(kernel2)
         }
     }
+
+    @Test
+    fun `dismissed proactive card is excluded from dialogue events resync and reported in dismissedProactiveSignalIds`() = runBlocking {
+        val dir = Files.createTempDirectory("proactive-p1-dismiss-tombstone").toFile()
+        val l2Client = CloudModelClient { _, _ ->
+            UIMessage.assistant("""{"noteworthy":true,"urgency":4,"importance":4,"actionable":true,"recommended_channel":"im_direct","summary":"任务已完成"}""")
+        }
+        val kernel = CloudAgentKernel(dir, l2Client, masterSecretOverride = "p1-dismiss-secret")
+        try {
+            val ios = pairIosWithPush(kernel)
+            val nowMs = epochMsAt(2026, 12, 2, 10, 0)
+            val sig1 = ProactiveTriggerSignal.EdgeNodeSensorSignal(
+                signalId = "sig_dismiss_01",
+                nodeId = "mac-1",
+                eventKind = "agent_session_ended",
+                deduplicationKey = "dk_dismiss_01",
+                summaryText = "任务 1 完成",
+                topicKey = "watchtower:dismiss_one",
+                timestampEpochMs = nowMs,
+            )
+            val sig2 = ProactiveTriggerSignal.EdgeNodeSensorSignal(
+                signalId = "sig_keep_02",
+                nodeId = "mac-1",
+                eventKind = "agent_session_ended",
+                deduplicationKey = "dk_keep_02",
+                summaryText = "任务 2 完成",
+                topicKey = "watchtower:keep_two",
+                timestampEpochMs = nowMs + 1_000L,
+            )
+            assertIs<ProactiveRunResult.PushedAtL3>(kernel.triggerProactiveSignal(sig1, nowOverrideMs = nowMs))
+            assertIs<ProactiveRunResult.PushedAtL3>(kernel.triggerProactiveSignal(sig2, nowOverrideMs = nowMs + 1_000L))
+
+            testApplication {
+                application { configureCloudGateway(kernel.gatewayState, agentApi = AgentCentricApi(kernel)) }
+
+                val dismissResp = client.post("/v2/proactive/signals/sig_dismiss_01/feedback") {
+                    bearerAuth(ios.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"action":"dismiss"}""")
+                }
+                assertEquals(200, dismissResp.status.value)
+
+                // Re-syncing from cursor 0 must not resurrect sig_dismiss_01 and must advertise its tombstone ID.
+                val resync = client.get("/v2/dialogue/events?after=0&limit=100") {
+                    bearerAuth(ios.token)
+                    header("X-Amber-Dialogue-Version", "1")
+                }
+                assertEquals(200, resync.status.value)
+                val body = json.parseToJsonElement(resync.bodyAsText()).jsonObject
+                val itemIds = body["items"]!!.jsonArray.map { it.jsonObject["id"]!!.jsonPrimitive.content }
+                assertFalse("proactive:sig_dismiss_01" in itemIds, "已忽略的主动卡片不得在重新同步时复活")
+                assertTrue("proactive:sig_keep_02" in itemIds, "未忽略的主动卡片仍应正常返回")
+                val dismissedIds = body["dismissedProactiveSignalIds"]!!.jsonArray.map { it.jsonPrimitive.content }
+                assertTrue("sig_dismiss_01" in dismissedIds)
+                assertFalse("sig_keep_02" in dismissedIds)
+
+                // Single-signal lookup still resolves so follow-up feedback (e.g. mute_topic) keeps working.
+                val direct = client.get("/v2/proactive/signals/sig_dismiss_01") { bearerAuth(ios.token) }
+                assertEquals(200, direct.status.value)
+            }
+        } finally {
+            closeKernel(kernel)
+        }
+    }
 }

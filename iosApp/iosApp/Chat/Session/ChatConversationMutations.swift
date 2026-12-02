@@ -13,6 +13,15 @@ extension ChatViewModel {
         return true
     }
 
+    private func clearMessageMutationPendingErrorIfNeeded(for conversationId: KotlinUuid) {
+        guard isCurrentConversation(conversationId),
+              configurationError == IOSConversationStore.messageMutationPendingMessage,
+              conversationStore?.isMessageMutationInProgress(for: conversationId) != true else {
+            return
+        }
+        configurationError = nil
+    }
+
     /// - Parameter startsGenerationAfterInsertion: composer 发送传 true：生成在用户消息
     ///   入场动画落位后才启动（见 `DeferredGenerationStart`）。其他调用方需要同步拿到 run。
     @discardableResult
@@ -956,6 +965,8 @@ extension ChatViewModel {
         }
 
         let conversationId = conversation.id
+        clearMessageMutationPendingErrorIfNeeded(for: conversationId)
+        defer { clearMessageMutationPendingErrorIfNeeded(for: conversationId) }
         let targetNode = conversation.messageNodes[index]
         if targetNode.role == MessageRole.user {
             let needsTruncation = index + 1 < conversation.messageNodes.count
@@ -1028,8 +1039,10 @@ extension ChatViewModel {
         let edited = Self.editedUserMessage(original: original, newText: trimmed)
         let conversationId = conversation.id
         let state = currentRun.state
+        clearMessageMutationPendingErrorIfNeeded(for: conversationId)
         Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.clearMessageMutationPendingErrorIfNeeded(for: conversationId) }
             let saved = await store.appendVariantAndTruncateAfter(
                 messageIndex: index,
                 message: edited,
@@ -1056,8 +1069,10 @@ extension ChatViewModel {
               index >= 0, index < conversation.messageNodes.count else { return }
         let conversationId = conversation.id
         let state = currentRun.state
+        clearMessageMutationPendingErrorIfNeeded(for: conversationId)
         Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.clearMessageMutationPendingErrorIfNeeded(for: conversationId) }
             let deleted = await store.deleteMessage(
                 messageIndex: index,
                 conversationId: conversationId
@@ -1080,8 +1095,10 @@ extension ChatViewModel {
               messageIndex >= 0, messageIndex < conversation.messageNodes.count else { return }
         let conversationId = conversation.id
         let state = currentRun.state
+        clearMessageMutationPendingErrorIfNeeded(for: conversationId)
         Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.clearMessageMutationPendingErrorIfNeeded(for: conversationId) }
             let selected = await store.selectVariant(
                 messageIndex: messageIndex,
                 variantIndex: variantIndex,

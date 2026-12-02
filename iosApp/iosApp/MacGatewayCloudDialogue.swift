@@ -1072,6 +1072,7 @@ struct MacGatewayCloudDialogueEventsPage: Codable, Equatable, Sendable {
     var conversationId: String? = nil
     var epoch: Int64? = nil
     var observedSeq: Int64? = nil
+    var dismissedProactiveSignalIds: [String]? = nil
 
     init(
         items: [MacGatewayCloudDialogueEvent],
@@ -1080,7 +1081,8 @@ struct MacGatewayCloudDialogueEventsPage: Codable, Equatable, Sendable {
         memoryRev: Int64? = nil,
         conversationId: String? = nil,
         epoch: Int64? = nil,
-        observedSeq: Int64? = nil
+        observedSeq: Int64? = nil,
+        dismissedProactiveSignalIds: [String]? = nil
     ) {
         self.items = items
         self.nextCursor = nextCursor
@@ -1089,6 +1091,7 @@ struct MacGatewayCloudDialogueEventsPage: Codable, Equatable, Sendable {
         self.conversationId = conversationId
         self.epoch = epoch
         self.observedSeq = observedSeq
+        self.dismissedProactiveSignalIds = dismissedProactiveSignalIds
     }
 }
 
@@ -3658,6 +3661,55 @@ extension MacGatewayStore {
         }
     }
 
+    /// Polls consecutive pages of `/v2/dialogue/events` until caught up (bounded by `maxPages`),
+    /// so foreground resume and opening the Notes wall pull new Cloud proactive cards even while
+    /// the composer is in local mode (`isCloudMainDialogueSelected == false`).
+    func pollCloudDialogueCatchUp(maxPages: Int = 5) async {
+        guard client != nil, maxPages > 0 else { return }
+        for pageIndex in 0..<maxPages {
+            guard !Task.isCancelled, client != nil else { return }
+            let beforeCursor = cloudDialogueCursor
+            let result = await pollCloudDialogueEvents(limit: 100, reconcileSubmissions: pageIndex == 0)
+            guard case .success(let page) = result else { return }
+            if page.items.count < 100 || cloudDialogueCursor <= beforeCursor {
+                return
+            }
+        }
+    }
+
+    @discardableResult
+    func removeArchivedProactiveEvent(signalId: String) -> Bool {
+        guard let clean = Self.nonEmptyTrimmed(signalId) else { return false }
+        let removed = pruneDismissedProactiveEvents(signalIds: [clean])
+        if removed {
+            persistCloudDialogueState()
+        }
+        return removed
+    }
+
+    @discardableResult
+    private func pruneDismissedProactiveEvents(signalIds: Set<String>) -> Bool {
+        guard !signalIds.isEmpty else { return false }
+        let beforeCount = cloudDialogueEvents.count
+        cloudDialogueEvents.removeAll { event in
+            guard event.kind == .proactiveMessage else { return false }
+            let resolvedId = Self.resolvedProactiveSignalKey(for: event)
+            return !resolvedId.isEmpty && signalIds.contains(resolvedId)
+        }
+        return cloudDialogueEvents.count != beforeCount
+    }
+
+    private nonisolated static func resolvedProactiveSignalKey(for event: MacGatewayCloudDialogueEvent) -> String {
+        if let sig = event.proactiveSignalId?.trimmingCharacters(in: .whitespacesAndNewlines), !sig.isEmpty {
+            return sig
+        }
+        let trimmedId = event.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedId.hasPrefix("proactive:") {
+            return String(trimmedId.dropFirst("proactive:".count))
+        }
+        return trimmedId
+    }
+
     @discardableResult
     func ingestCloudDialogueEventsPage(
         _ page: MacGatewayCloudDialogueEventsPage,
@@ -3669,8 +3721,18 @@ extension MacGatewayStore {
         if cloudDialogueInitialHistoryThroughSeq == nil, page.items.count < limit {
             cloudDialogueInitialHistoryThroughSeq = max(requestedAfter, page.items.map(\.seq).max() ?? requestedAfter)
         }
-        // Empty page must NOT advance cursor.
-        guard !page.items.isEmpty else { return false }
+        var dismissedSet = Set<String>()
+        var prunedDismissed = false
+        if let dismissedIds = page.dismissedProactiveSignalIds, !dismissedIds.isEmpty {
+            let cleaned = dismissedIds.compactMap { Self.nonEmptyTrimmed($0) }
+            if !cleaned.isEmpty {
+                dismissedSet = Set(cleaned)
+                onDismissedProactiveSignalIdsReceived?(cleaned)
+                prunedDismissed = pruneDismissedProactiveEvents(signalIds: dismissedSet)
+            }
+        }
+        // Empty page must NOT advance cursor (but still persists pruned dismissals if any).
+        guard !page.items.isEmpty else { return prunedDismissed }
         let pageHasAuthoritativeSoulRevision = page.soulRevision != nil
 
         var eventsById = Dictionary(cloudDialogueEvents.map { ($0.timelineOrigin, $0) }, uniquingKeysWith: { _, newer in newer })
@@ -3688,6 +3750,12 @@ extension MacGatewayStore {
             guard !event.requiresConversationScope else { continue }
             if event.kind == .unknown {
                 continue
+            }
+            if event.kind == .proactiveMessage, !dismissedSet.isEmpty {
+                let resolvedId = Self.resolvedProactiveSignalKey(for: event)
+                if !resolvedId.isEmpty, dismissedSet.contains(resolvedId) {
+                    continue
+                }
             }
             // M3: intercept message_reaction before bubble/timeline insertion, generation, or memory handling.
             if event.kind == .messageReaction {
@@ -3801,7 +3869,7 @@ extension MacGatewayStore {
             cloudDialogueCursor = nextCursor
         }
         let didTrimWindow = trimCloudDialogueMemoryWindowIfNeeded()
-        return eventsChanged || !newlyAcceptedEvents.isEmpty || didApplySyntheticProgress || didMutateReactions || cursorChanged || didTrimWindow
+        return prunedDismissed || eventsChanged || !newlyAcceptedEvents.isEmpty || didApplySyntheticProgress || didMutateReactions || cursorChanged || didTrimWindow
     }
 
     private func resolveWorkItemProgress(

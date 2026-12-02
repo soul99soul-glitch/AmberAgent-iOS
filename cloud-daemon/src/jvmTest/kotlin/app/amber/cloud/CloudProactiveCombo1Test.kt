@@ -828,4 +828,62 @@ class CloudProactiveCombo1Test {
             closeKernel(kernel)
         }
     }
+
+    @Test
+    fun `same calendar event across duplicate entries or L1 reset generates at most one pre-meeting prep card`() = runBlocking {
+        val dir = Files.createTempDirectory("proactive-combo1-prep-dedup").toFile()
+        val nowMs = 1_796_200_000_000L
+        val startMs = nowMs + 20 * 60_000L
+        val model = CloudModelClient { _, _ ->
+            UIMessage.assistant(
+                """{"noteworthy":true,"urgency":4,"importance":4,"actionable":true,"recommended_channel":"im_direct","summary":"1. 明确今日议程"}"""
+            )
+        }
+        val kernel1 = CloudAgentKernel(dir, model, masterSecretOverride = "combo1-prep-dedup")
+        try {
+            val ios = pairIosWithPush(kernel1)
+            val device = kernel1.gatewayState.findDeviceById(ios.deviceId)!!
+            // Two duplicate calendar copies for the same meeting start (different spacing & slightly different endMs)
+            val snapshotJson = """
+                {
+                  "capturedAtEpochMs": ${nowMs - 60_000L},
+                  "ttlSeconds": 86400,
+                  "domains": {
+                    "calendarUpcoming": {
+                      "items": [
+                        {"title": "Q2/Q5 背屏  AI应用卡日会", "startMs": $startMs, "endMs": ${startMs + 30 * 60_000L}, "allDay": false},
+                        {"title": "q2/q5 背屏 AI应用卡日会", "startMs": $startMs, "endMs": ${startMs + 60 * 60_000L}, "allDay": false}
+                      ]
+                    }
+                  }
+                }
+            """.trimIndent()
+            assertIs<app.amber.cloud.gateway.DeviceContextSnapshotStore.PutResult.Stored>(
+                kernel1.gatewayState.deviceContextStore.putRawJson(device, snapshotJson.toByteArray(), nowMs)
+            )
+            val signals = kernel1.deviceContextPrepTriggerSource.pollAll(nowMs)
+            assertEquals(1, signals.size, "同一场会议的重复日程副本应只产出一条会前准备信号")
+            val prepSignal = assertIs<ProactiveTriggerSignal.UpcomingEventPrepSignal>(signals.single())
+            assertEquals("prep_ev_${prepSignal.eventSignature}", prepSignal.signalId)
+
+            val cycle1 = kernel1.runProactiveCycle(nowOverrideMs = nowMs)
+            assertEquals(1, cycle1.filterIsInstance<ProactiveRunResult.PushedAtL3>().size)
+        } finally {
+            closeKernel(kernel1)
+        }
+
+        // Even if l1-filter.json is wiped and the daemon restarts inside the 15-30m window,
+        // deterministic signalId keeps DialogueEventStore deduplicated to 1 card.
+        File(File(dir, "proactive"), "l1-filter.json").delete()
+        val kernel2 = CloudAgentKernel(dir, model, masterSecretOverride = "combo1-prep-dedup")
+        try {
+            kernel2.runProactiveCycle(nowOverrideMs = nowMs + 60_000L)
+            val proactiveEvents = kernel2.orchestrationStore.dialogue.page(after = 0, limit = 100)
+                .items
+                .filter { it.kind == app.amber.cloud.orchestration.DialogueEventKinds.PROACTIVE_MESSAGE }
+            assertEquals(1, proactiveEvents.size, "即使 L1 缓存重建，同一场会议也只应保留一张会前准备卡")
+        } finally {
+            closeKernel(kernel2)
+        }
+    }
 }

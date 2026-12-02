@@ -46,10 +46,11 @@ extension IOSConversationStore {
 
     func finishMessageSnapshotWrite(to id: KotlinUuid) {
         let key = id.toHexDashString()
-        if messageSnapshotWriteCounts[key] == 1 {
+        let current = messageSnapshotWriteCounts[key, default: 0]
+        if current <= 1 {
             messageSnapshotWriteCounts.removeValue(forKey: key)
         } else {
-            messageSnapshotWriteCounts[key, default: 0] -= 1
+            messageSnapshotWriteCounts[key] = current - 1
         }
     }
 
@@ -209,7 +210,8 @@ extension IOSConversationStore {
     ) async -> Bool {
         let operationImportEpoch = importEpoch
         guard beginBranchMutation(for: conversationId) else { return false }
-        defer { finishBranchMutation(for: conversationId) }
+        var mutationReleased = false
+        defer { if !mutationReleased { finishBranchMutation(for: conversationId) } }
         guard let conversation = await conversationForMessageMutation(
             id: conversationId,
             operation: "保存重新生成分支"
@@ -249,6 +251,8 @@ extension IOSConversationStore {
         if currentConversation?.id == conversationId {
             setCurrent(persisted)
         }
+        finishBranchMutation(for: conversationId)
+        mutationReleased = true
         await refreshSummaries()
         return acceptsImportEpoch(operationImportEpoch)
     }
@@ -263,7 +267,8 @@ extension IOSConversationStore {
         let operationImportEpoch = importEpoch
         guard let targetConversationId = conversationId ?? currentConversation?.id,
               beginBranchMutation(for: targetConversationId) else { return false }
-        defer { finishBranchMutation(for: targetConversationId) }
+        var mutationReleased = false
+        defer { if !mutationReleased { finishBranchMutation(for: targetConversationId) } }
         guard acceptsImportEpoch(operationImportEpoch),
               let conversation = await conversationForMessageMutation(
                   id: targetConversationId,
@@ -289,6 +294,8 @@ extension IOSConversationStore {
         if currentConversation?.id == targetConversationId {
             setCurrent(persisted)
         }
+        finishBranchMutation(for: targetConversationId)
+        mutationReleased = true
         await refreshSummaries()
         return acceptsImportEpoch(operationImportEpoch)
     }

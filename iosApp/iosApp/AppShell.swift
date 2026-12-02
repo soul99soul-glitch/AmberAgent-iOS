@@ -40,6 +40,7 @@ struct AppShell: View {
     @State private var lastMemoryMaintenanceResumeAt: Date?
     @State private var lastStoreCoordinatorSyncAt: Date?
     @State private var lastWakeSchedulerActiveAt: Date?
+    @State private var lastGatewayForegroundSyncAt: Date?
     @State private var isResolvingThemeTryOn = false
     @State private var themeTryOnError: String?
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -264,7 +265,9 @@ struct AppShell: View {
                 }
                 resumeMemoryMaintenanceIfNeeded()
                 MacGatewayStore.shared.boundSharedSettings = sharedSettings
-                Task { await MacGatewayStore.shared.handleForegroundBecameActive() }
+                if shouldRunColdStartDeduplicated(&lastGatewayForegroundSyncAt) {
+                    Task { await MacGatewayStore.shared.handleForegroundBecameActive() }
+                }
             }
         }
         .onChange(of: sharedSettings.revision) { _, _ in
@@ -408,6 +411,11 @@ struct AppShell: View {
         if scenePhase == .active,
            shouldRunColdStartDeduplicated(&lastWakeSchedulerActiveAt) {
             await IOSWakeScheduler.shared.applicationBecameActive()
+        }
+        if scenePhase == .active,
+           shouldRunColdStartDeduplicated(&lastGatewayForegroundSyncAt) {
+            MacGatewayStore.shared.boundSharedSettings = sharedSettings
+            Task { await MacGatewayStore.shared.handleForegroundBecameActive() }
         }
         #if DEBUG && targetEnvironment(simulator)
         // Create the explicit preview after launch recovery has removed orphan cards.
@@ -583,6 +591,7 @@ struct AppShell: View {
             lastMemoryMaintenanceResumeAt = nil
             lastStoreCoordinatorSyncAt = nil
             lastWakeSchedulerActiveAt = nil
+            lastGatewayForegroundSyncAt = nil
             MacGatewayStore.shared.setAppInBackground(true)
             councilChatViewModel.runtimeWillEnterBackground()
             // 握着后台执行权就别交接，让正在跑的流自己跑完。

@@ -234,4 +234,22 @@ final class MacGatewayDeviceContextTests: XCTestCase {
         XCTAssertTrue(store.pendingDeviceContextRemoteDelete)
         XCTAssertTrue(defaults.bool(forKey: MacGatewayStore.pendingDeviceContextDeleteKey))
     }
+
+    func testDeviceContextDefaultTTLIs24HoursAndDeduplicatesCalendarCopies() {
+        let now = Date(timeIntervalSince1970: 1_796_200_000)
+        let startMs: Int64 = 1_796_201_200_000
+        let payload = MacGatewayStore.assembleDeviceContextSnapshot(
+            deviceId: "ios-dedup",
+            calendarItems: [
+                .init(title: "Q2/Q5 背屏  AI应用卡日会", startMs: startMs, endMs: startMs + 1_800_000, allDay: false),
+                .init(title: "q2/q5 背屏 AI应用卡日会", startMs: startMs, endMs: startMs + 3_600_000, allDay: false),
+                .init(title: "Q2/Q5 背屏 AI应用卡日会", startMs: startMs + 86_400_000, endMs: startMs + 90_000_000, allDay: false),
+            ],
+            reminderItems: nil,
+            artifactRecords: nil,
+            now: now
+        )
+        XCTAssertEqual(payload.ttlSeconds, 86_400, "默认 TTL 应为 24 小时，避免跨夜过期导致次日晨报漏发")
+        XCTAssertEqual(payload.domains.calendarUpcoming?.items.count, 2, "同一起始时间的重复日历副本应去重为 1 条，次日例会保留")
+    }
 }

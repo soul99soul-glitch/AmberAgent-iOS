@@ -46,8 +46,9 @@ class DeviceContextPrepTriggerSource(
                 if (item.allDay) continue
                 val deltaMs = item.startMs - nowEpochMs
                 if (deltaMs < UPCOMING_WINDOW_MIN_MS || deltaMs > UPCOMING_WINDOW_MAX_MS) continue
+                val normalizedTitle = item.title.trim().replace(WHITESPACE_REGEX, " ").lowercase()
                 val sig = L1DeterministicFilter.sha256Hex(
-                    "${item.title.trim().lowercase()}|${item.startMs}|${item.endMs}"
+                    "$normalizedTitle|${item.startMs}"
                 ).take(24)
                 if (!seenEventSignatures.add(sig)) continue
 
@@ -57,7 +58,7 @@ class DeviceContextPrepTriggerSource(
                 val minutesUntil = (deltaMs.toDouble() / 60_000.0).roundToInt().coerceIn(15, 30)
                 signals.add(
                     ProactiveTriggerSignal.UpcomingEventPrepSignal(
-                        signalId = "prep_ev_${sig}_$nowEpochMs",
+                        signalId = "prep_ev_$sig",
                         eventSignature = sig,
                         eventTitle = item.title,
                         startMs = item.startMs,
@@ -110,5 +111,6 @@ class DeviceContextPrepTriggerSource(
         const val UPCOMING_WINDOW_MIN_MS = 15 * 60_000L
         const val UPCOMING_WINDOW_MAX_MS = 30 * 60_000L
         const val OVERDUE_THRESHOLD_MS = 24 * 60 * 60 * 1000L
+        private val WHITESPACE_REGEX = Regex("\\s+")
     }
 }

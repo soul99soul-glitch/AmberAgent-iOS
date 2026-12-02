@@ -747,6 +747,14 @@ struct CloudProactiveCardView: View {
                 completedAction = action
                 isErrorFeedback = false
                 feedbackMessage = action.successMessage
+                if let signalId {
+                    if action == .mute {
+                        _ = AgentNotesStore.shared.archiveCloudCard(signalId)
+                        _ = MacGatewayStore.shared.slot(for: .cloud).removeArchivedProactiveEvent(signalId: signalId)
+                    } else {
+                        _ = AgentNotesStore.shared.markCloudCardRead(signalId)
+                    }
+                }
                 onActionCompleted?(action)
             } else {
                 isErrorFeedback = true
