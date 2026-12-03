@@ -21,6 +21,8 @@ public struct GatewayConfig: Codable, Sendable, Equatable {
     public var preventIdleSleepWhileRunning = false
     /// HTTPS control API port (design doc 5.1).
     public var port: UInt16 = 47821
+    /// Phase 2 §3.4: set false to disable legacy 47821 HTTPS control plane while keeping local hook collection active.
+    public var controlPlaneEnabled: Bool = true
     /// Extra hosts that reach this Mac from outside the LAN on the same port (e.g. a VPS reverse tunnel).
     /// They go into the pairing QR after the `.local`/Tailscale names and before LAN IPs.
     public var publicAddresses: [String] = []
@@ -42,6 +44,7 @@ public struct GatewayConfig: Codable, Sendable, Equatable {
         batteryThresholdPercent = try c.decodeIfPresent(Int.self, forKey: .batteryThresholdPercent) ?? d.batteryThresholdPercent
         preventIdleSleepWhileRunning = try c.decodeIfPresent(Bool.self, forKey: .preventIdleSleepWhileRunning) ?? d.preventIdleSleepWhileRunning
         port = try c.decodeIfPresent(UInt16.self, forKey: .port) ?? d.port
+        controlPlaneEnabled = try c.decodeIfPresent(Bool.self, forKey: .controlPlaneEnabled) ?? d.controlPlaneEnabled
         publicAddresses = try c.decodeIfPresent([String].self, forKey: .publicAddresses) ?? d.publicAddresses
         synaraURL = try c.decodeIfPresent(String.self, forKey: .synaraURL)
     }

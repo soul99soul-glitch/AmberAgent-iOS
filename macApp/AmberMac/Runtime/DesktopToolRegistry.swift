@@ -18,6 +18,7 @@ struct DesktopSkillToolScope: Sendable {
             CrossDeviceToolNames.deviceList,
             CrossDeviceToolNames.deviceCall,
             CrossDeviceToolNames.deviceScreenSnapshot,
+            DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
             CrossDeviceToolNames.deviceSendFile,
             CrossDeviceToolNames.handoffToDevice,
             CrossDeviceToolNames.delegateTo,
@@ -99,6 +100,7 @@ enum DesktopToolRegistry {
         deviceListDeclaration,
         deviceCallDeclaration,
         deviceScreenSnapshotDeclaration,
+        deviceScreenRecordDeclaration,
         deviceSendFileDeclaration,
         handoffToDeviceDeclaration,
         delegateToDeclaration,
@@ -109,22 +111,56 @@ enum DesktopToolRegistry {
 
     static let deviceListDeclaration = DesktopToolDeclaration(
         name: CrossDeviceToolNames.deviceList,
-        description: "列出当前账号下已配对的所有设备、在线状态、最近活跃时间以及可调用的能力清单。",
+        description: "列出当前账号下已配对的所有设备、在线状态、最近活跃时间、可调用的能力清单以及每台设备的工具说明（toolSpecs）。",
         parametersJSON: #"{"type":"object","properties":{},"additionalProperties":false}"#,
         needsApproval: false
     )
 
     static let deviceCallDeclaration = DesktopToolDeclaration(
         name: CrossDeviceToolNames.deviceCall,
-        description: "调用另一台在线已配对设备声明的能力工具。",
-        parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["deviceId","tool","arguments"],"additionalProperties":false}"#,
+        description: "调用另一台在线已配对设备声明的能力工具。连续多步跨设备协作时，可传 orchestrationId、orchestrationTitle 和 stepTitle 原地更新对话中的编排进度卡片。",
+        parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"},"orchestrationId":{"type":"string"},"orchestrationTitle":{"type":"string"},"stepTitle":{"type":"string"}},"required":["deviceId","tool","arguments"],"additionalProperties":false}"#,
         needsApproval: false
     )
+
+    /// D-lite: dynamically augments `device_call`'s description with every online device's `toolSpecs`
+    /// so the model knows what each device can do and how to fill parameters without registering per-device tools.
+    static func deviceCallDeclaration(onlineDevices: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot]) -> DesktopToolDeclaration {
+        let onlineWithSpecs = onlineDevices.filter { $0.live && !($0.toolSpecs?.isEmpty ?? true) }
+        guard !onlineWithSpecs.isEmpty else { return deviceCallDeclaration }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+        var lines: [String] = [
+            deviceCallDeclaration.description,
+            "当前在线设备可用能力说明："
+        ]
+        for device in onlineWithSpecs {
+            lines.append("- 设备「\(device.deviceName)」(deviceId=\(device.deviceId), platform=\(device.platform)):")
+            for spec in device.toolSpecs ?? [] {
+                let schemaText = (try? encoder.encode(spec.parameters)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                lines.append("  • \(spec.name): \(spec.description) 参数: \(schemaText)")
+            }
+        }
+        let combined = String(lines.joined(separator: "\n").prefix(12_000))
+        return DesktopToolDeclaration(
+            name: deviceCallDeclaration.name,
+            description: combined,
+            parametersJSON: deviceCallDeclaration.parametersJSON,
+            needsApproval: deviceCallDeclaration.needsApproval
+        )
+    }
 
     static let deviceScreenSnapshotDeclaration = DesktopToolDeclaration(
         name: CrossDeviceToolNames.deviceScreenSnapshot,
         description: "获取指定在线设备的屏幕画面，并在当前对话中插入屏幕画面卡片。",
         parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"}},"additionalProperties":false}"#,
+        needsApproval: true
+    )
+
+    static let deviceScreenRecordDeclaration = DesktopToolDeclaration(
+        name: DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
+        description: "录制本机或指定在线设备的屏幕短视频（1–30 秒，默认 10 秒，H.264 MP4，不超过 8 MB），并在对话中插入可播放的视频卡片；每次调用均需单次确认。",
+        parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string","description":"目标设备 ID，留空表示录制当前 Mac 本机屏幕"},"seconds":{"type":"integer","minimum":1,"maximum":30,"description":"录制秒数（1–30，默认 10）"}},"additionalProperties":false}"#,
         needsApproval: true
     )
 
@@ -137,8 +173,8 @@ enum DesktopToolRegistry {
 
     static let handoffToDeviceDeclaration = DesktopToolDeclaration(
         name: CrossDeviceToolNames.handoffToDevice,
-        description: "将当前对话的完整上下文和摘要接力到另一台设备继续处理，并在对话中插入接力卡片。",
-        parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"},"pendingTask":{"type":"string"}},"additionalProperties":false}"#,
+        description: "将当前对话的完整上下文与附件接力到指定目标设备继续（kind=continue），或把接力处理后的结论与产出带回原设备原对话（kind=return_result）。",
+        parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"},"pendingTask":{"type":"string"},"kind":{"type":"string","enum":["continue","return_result"]},"targetConversationId":{"type":"string"}},"additionalProperties":false}"#,
         needsApproval: false
     )
 
@@ -285,6 +321,7 @@ enum DesktopToolRegistry {
         VoiceCallTool.name,
         CrossDeviceToolNames.deviceCall,
         CrossDeviceToolNames.deviceScreenSnapshot,
+        DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
         CrossDeviceToolNames.deviceSendFile,
         CrossDeviceToolNames.handoffToDevice,
         CrossDeviceToolNames.delegateTo,

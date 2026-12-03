@@ -569,7 +569,8 @@ extension DesktopWorkspace {
                         return self.executeNoteTool(argumentsJSON: argsJSON, conversationID: ownerConvID)
                     },
                     executeVoiceCall: executeVoiceCall,
-                    executeRelayTool: executeRelayTool
+                    executeRelayTool: executeRelayTool,
+                    onlineDevicesForToolSpecs: cloudSelf?.pairedDevicesCapabilities ?? []
                 )
             )
             var state = ActiveGeneration(
@@ -800,7 +801,7 @@ extension DesktopWorkspace {
            firstOwned <= lastOwned {
             let previous = messages[firstOwned...lastOwned]
             mergePreservedInteractionMetadata(&incoming, from: previous)
-            let cards = previous.filter { !ownedSet.contains($0.id) && $0.crossDeviceCard != nil }
+            let cards = previous.filter { !ownedSet.contains($0.id) && $0.isCrossDeviceCard }
             messages.replaceSubrange(firstOwned...lastOwned, with: incoming + cards)
             active.ownedMessageIDs = incoming.map(\.id)
             active.assistantID = incoming.last?.role == .assistant ? incoming.last?.id : nil
@@ -810,7 +811,7 @@ extension DesktopWorkspace {
         guard prefix.map(\.id) == active.prefixIDs else { return }
         let previous = messages.dropFirst(prefix.count)
         mergePreservedInteractionMetadata(&incoming, from: previous)
-        let cards = previous.filter { !ownedSet.contains($0.id) && $0.crossDeviceCard != nil }
+        let cards = previous.filter { !ownedSet.contains($0.id) && $0.isCrossDeviceCard }
         messages = prefix + incoming + cards
         active.ownedMessageIDs = incoming.map(\.id)
         active.assistantID = incoming.last?.role == .assistant ? incoming.last?.id : nil
@@ -1114,6 +1115,95 @@ extension DesktopWorkspace {
         return !unsavedConversationIDs.contains(targetID)
     }
 
+    /// F-lite: Persists or updates a `crossDeviceCard(kind="screen")` carrying video payload (`videoRef`, `durationMs`, `posterRef`).
+    @discardableResult
+    func appendOrUpdateScreenVideoCard(
+        _ card: CrossDeviceCard,
+        video: DesktopScreenCardVideoPayload,
+        conversationIdHex: String? = nil
+    ) -> Bool {
+        let targetID: UUID? = {
+            if let hex = conversationIdHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !hex.isEmpty, let parsed = UUID(uuidString: hex) {
+                return parsed
+            }
+            return selectedID
+        }()
+        guard let targetID,
+              let index = conversations.firstIndex(where: { $0.id == targetID }) else {
+            return false
+        }
+        if let existingIndex = conversations[index].messages.lastIndex(where: { $0.crossDeviceCard?.cardId == card.cardId }) {
+            var updated = conversations[index].messages[existingIndex]
+            updated.applyCrossDeviceScreenVideoCard(card, video: video)
+            conversations[index].messages[existingIndex] = updated
+        } else {
+            conversations[index].messages.append(DesktopMessage.crossDeviceScreenVideoMessage(card: card, video: video))
+        }
+        conversations[index].updatedAt = Date()
+        persist(conversations[index])
+        return true
+    }
+
+    func persistScreenVideoCard(
+        _ card: CrossDeviceCard,
+        video: DesktopScreenCardVideoPayload,
+        conversationIdHex: String?
+    ) async -> Bool {
+        let targetID = conversationIdHex == nil ? selectedID : conversationIdHex.flatMap(UUID.init(uuidString:))
+        guard let targetID else { return false }
+        if !conversations.contains(where: { $0.id == targetID }) {
+            guard let loaded = try? await storage.load(targetID) else { return false }
+            if !conversations.contains(where: { $0.id == targetID }) { conversations.append(loaded) }
+        }
+        guard appendOrUpdateScreenVideoCard(card, video: video, conversationIdHex: targetID.uuidString) else { return false }
+        await persistence?.value
+        return !unsavedConversationIDs.contains(targetID)
+    }
+
+    /// §4: Persists or updates a `crossDeviceCard(kind="orchestration")` in-place by `cardId`.
+    @discardableResult
+    func appendOrUpdateOrchestrationCard(_ card: DesktopOrchestrationCard, conversationIdHex: String? = nil) -> Bool {
+        let targetID: UUID? = {
+            if let hex = conversationIdHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !hex.isEmpty, let parsed = UUID(uuidString: hex) {
+                return parsed
+            }
+            return selectedID
+        }()
+        guard let targetID,
+              let index = conversations.firstIndex(where: { $0.id == targetID }) else {
+            return false
+        }
+        if let existingIndex = conversations[index].messages.lastIndex(where: { $0.orchestrationCard?.cardId == card.cardId }) {
+            var updated = conversations[index].messages[existingIndex]
+            updated.applyOrchestrationCard(card)
+            conversations[index].messages[existingIndex] = updated
+        } else {
+            conversations[index].messages.append(DesktopMessage.orchestrationCardMessage(card: card))
+        }
+        conversations[index].updatedAt = Date()
+        persist(conversations[index])
+        return true
+    }
+
+    func persistOrchestrationCard(_ card: DesktopOrchestrationCard, conversationIdHex: String?) async -> Bool {
+        let targetID = conversationIdHex == nil ? selectedID : conversationIdHex.flatMap(UUID.init(uuidString:))
+        guard let targetID else { return false }
+        if !conversations.contains(where: { $0.id == targetID }) {
+            guard let loaded = try? await storage.load(targetID) else { return false }
+            if !conversations.contains(where: { $0.id == targetID }) { conversations.append(loaded) }
+        }
+        guard appendOrUpdateOrchestrationCard(card, conversationIdHex: targetID.uuidString) else { return false }
+        await persistence?.value
+        return !unsavedConversationIDs.contains(targetID)
+    }
+
+    func handoffSourcePointer(for conversationID: UUID?) -> DesktopHandoffSourcePointer? {
+        guard let conversationID else { return nil }
+        return DesktopHandoffSourcePointer.pointer(for: conversationID, defaults: cloudSelf?.defaults ?? .standard)
+    }
+
     func updateCrossDeviceCardStatus(cardId: String, status: CrossDeviceCard.Status, conversationID: UUID? = nil) {
         guard let selectedID = conversationID ?? selectedID,
               let index = conversations.firstIndex(where: { $0.id == selectedID }),
@@ -1198,9 +1288,114 @@ extension DesktopWorkspace {
         persist(conversation)
         await persistence?.value
         guard !unsavedConversationIDs.contains(conversation.id) else { return nil }
+        // §1.3: Persist source pointer so this conversation can one-click `return_result` back to the originator.
+        if !handoff.sourceDeviceId.isEmpty {
+            let sourceConvId = handoff.sourceConversationId ?? handoff.conversationId ?? ""
+            DesktopHandoffSourcePointer.save(
+                DesktopHandoffSourcePointer(
+                    sourceDeviceId: handoff.sourceDeviceId,
+                    sourceDeviceName: sourceName,
+                    sourceConversationId: sourceConvId,
+                    handoffId: handoff.id,
+                    acceptedAtMs: Int64(Date().timeIntervalSince1970 * 1_000)
+                ),
+                for: conversation.id,
+                defaults: cloudSelf?.defaults ?? .standard
+            )
+        }
         select(conversation.id)
         activeSurface = .chat
         cloudDialoguePresented = false
         return conversation.id
+    }
+
+    /// §1.3: Handles an incoming `kind == "return_result"` handoff by downloading referenced attachments
+    /// and inserting a `crossDeviceCard(kind="result")` directly into the original `targetConversationId`
+    /// (or the currently selected conversation if the original conversation was deleted).
+    @discardableResult
+    func applyReturnResultHandoff(_ handoff: DesktopUnifiedHandoffItem) async -> Bool {
+        let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "另一台设备"
+            : handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var attachments: [CrossDeviceCardAttachment] = []
+        for msg in handoff.resolvedMessages {
+            for reference in msg.attachments ?? [] {
+                var savedPath: String? = nil
+                var sizeBytes: Int64? = nil
+                if let client = cloudSelf?.activeCloudClient,
+                   let item = try? await client.getRelayItem(id: reference.relayId) {
+                    let data = item.dataBase64.flatMap { Data(base64Encoded: $0) } ?? item.text.map { Data($0.utf8) }
+                    if let data, !data.isEmpty {
+                        sizeBytes = Int64(data.count)
+                        let path = DesktopCloudSelfStore.persistCrossDeviceMedia(
+                            data: data,
+                            mimeType: item.mimeType,
+                            preferredName: reference.name
+                        )
+                        if !path.isEmpty { savedPath = path }
+                    }
+                }
+                attachments.append(
+                    CrossDeviceCardAttachment(
+                        name: reference.name,
+                        mimeType: reference.mimeType,
+                        sizeBytes: sizeBytes,
+                        relayId: reference.relayId,
+                        localPath: savedPath
+                    )
+                )
+            }
+        }
+
+        let detailLines = handoff.resolvedMessages
+            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let detail = detailLines.isEmpty ? handoff.summary : detailLines.joined(separator: "\n\n")
+        let title = (handoff.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "来自 \(sourceName) 的处理结果"
+
+        var targetHex = handoff.targetConversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var fellBackToCurrent = false
+        if let hex = targetHex, !hex.isEmpty, let parsed = UUID(uuidString: hex) {
+            let existsInMemory = conversations.contains(where: { $0.id == parsed })
+            let existsInStorage: Bool
+            if existsInMemory {
+                existsInStorage = true
+            } else {
+                existsInStorage = (try? await storage.load(parsed)) != nil
+            }
+            if !existsInStorage {
+                targetHex = nil
+                fellBackToCurrent = true
+            }
+        } else {
+            targetHex = nil
+        }
+
+        if targetHex == nil && selectedID == nil {
+            createConversation()
+        }
+
+        let card = CrossDeviceCard(
+            kind: .result,
+            cardId: "handoff:return:\(handoff.id)",
+            sourceDeviceId: handoff.sourceDeviceId,
+            sourceDeviceName: sourceName,
+            title: title,
+            status: .done,
+            createdAt: handoff.createdAtMs,
+            payload: CrossDeviceCardPayload(
+                targetLabel: sourceName,
+                summary: handoff.summary.isEmpty ? String(detail.prefix(160)) : handoff.summary,
+                detailText: detail,
+                attachments: attachments.isEmpty ? nil : attachments
+            )
+        )
+        let persisted = await persistCrossDeviceCard(card, conversationIdHex: targetHex)
+        if persisted && fellBackToCurrent {
+            cloudSelf?.notice = .init(text: "原会话已删除，来自 \(sourceName) 的处理结果已放入当前对话", isError: false)
+        }
+        return persisted
     }
 }

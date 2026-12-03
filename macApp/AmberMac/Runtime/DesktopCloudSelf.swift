@@ -462,11 +462,57 @@ actor DesktopCloudClient {
         var consent: [String: Bool]
         var live: Bool
         var updatedAtMs: Int64
+        var toolSpecs: [DesktopDeviceToolSpec]? = nil
+        var lanAccel: DesktopLanAccelDescriptor? = nil
         var id: String { deviceId }
     }
 
     func fetchDeviceCapabilities() async throws -> [PairedDeviceCapabilitiesSnapshot] {
         try decode(await send("GET", "/v2/devices/capabilities"))
+    }
+
+    // MARK: - Phase 2 Cross-Device Endpoints
+
+    func createPhase2Handoff(_ request: DesktopPhase2HandoffCreateRequest) async throws -> DesktopUnifiedHandoffItem {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let body = try encoder.encode(request)
+        let (status, data) = try await sendRaw("POST", "/v2/handoff", rawBody: body)
+        if (200..<300).contains(status) { return try decode(data) }
+        if let err = Self.responseError(status: status, data: data) { throw err }
+        throw DesktopCloudError.invalidResponse
+    }
+
+    func reportDeviceApproval(_ request: DesktopMacApprovalReportRequest) async throws -> DesktopMacApprovalReportResponse {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let body = try encoder.encode(request)
+        let (status, data) = try await sendRaw("POST", "/v2/devices/self/approvals", rawBody: body)
+        if (200..<300).contains(status) { return try decode(data) }
+        if let err = Self.responseError(status: status, data: data) { throw err }
+        throw DesktopCloudError.invalidResponse
+    }
+
+    func putDeviceTasksSnapshot(_ request: DesktopMacTasksSnapshotRequest) async throws -> DesktopMacTasksSnapshotResponse {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let body = try encoder.encode(request)
+        return try decode(await send("PUT", "/v2/devices/self/tasks-snapshot", rawBody: body))
+    }
+
+    func postExternalSessions(_ request: DesktopMacExternalSessionsRequest) async throws -> DesktopMacExternalSessionsResponse {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let body = try encoder.encode(request)
+        return try decode(await send("POST", "/v2/devices/self/external-sessions", rawBody: body))
+    }
+
+    func issueLanTicket(targetDeviceId: String, request: DesktopLanTicketRequest) async throws -> DesktopLanTicketResponse {
+        let encodedId = targetDeviceId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? targetDeviceId
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let body = try encoder.encode(request)
+        return try decode(await send("POST", "/v2/devices/\(encodedId)/lan-ticket", rawBody: body))
     }
 
     func createRelayItem(_ request: RelayItemCreateRequest) async throws -> RelayItemMetadata {

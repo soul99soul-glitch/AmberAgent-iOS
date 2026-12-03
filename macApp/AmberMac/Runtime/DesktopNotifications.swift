@@ -216,6 +216,57 @@ extension DesktopScheduleRunRecord {
             title: "⏱ \(taskName) " + (record.status == .completed ? "已完成" : "未完成"), body: body, userInfo: info, category: nil)
     }
 
+    // MARK: - Phase 2 Cross-Device Local Notifications (Zero-Body Privacy Rule)
+
+    /// Strictly follows §2.3 zero-body templates: never includes message text, summary, arguments, or diff.
+    @discardableResult
+    func notifyCrossDeviceApproval(approvalId: String, highRisk: Bool, conversationId: String? = nil) async -> Bool {
+        var info: [String: String] = [
+            "crossDeviceType": "approval",
+            "approvalId": approvalId,
+            "highRisk": highRisk ? "true" : "false",
+        ]
+        if let conversationId, !conversationId.isEmpty { info["conversationID"] = conversationId }
+        return await deliver(
+            identifier: "amber.xdev.approval." + approvalId,
+            title: "Amber 需要确认",
+            body: highRisk ? "高风险操作，请在 App 内核对" : "有新的操作等待处理",
+            userInfo: info,
+            category: nil
+        )
+    }
+
+    @discardableResult
+    func notifyCrossDeviceHandoff(handoffId: String, sourceDeviceName: String, isReturnResult: Bool) async -> Bool {
+        let safeName = sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "另一台设备" : sourceDeviceName
+        return await deliver(
+            identifier: "amber.xdev.handoff." + handoffId,
+            title: "来自 \(safeName) 的对话接力",
+            body: isReturnResult ? "对方已返回处理结果，点击查看" : "点击继续对话",
+            userInfo: [
+                "crossDeviceType": "handoff",
+                "handoffId": handoffId,
+                "handoffKind": isReturnResult ? "return_result" : "continue",
+            ],
+            category: nil
+        )
+    }
+
+    @discardableResult
+    func notifyCrossDeviceRelay(relayId: String, sourceDeviceName: String) async -> Bool {
+        let safeName = sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "另一台设备" : sourceDeviceName
+        return await deliver(
+            identifier: "amber.xdev.relay." + relayId,
+            title: "收到来自 \(safeName) 的文件",
+            body: "点击查看并处理",
+            userInfo: [
+                "crossDeviceType": "relay",
+                "relayId": relayId,
+            ],
+            category: nil
+        )
+    }
+
     private func deliver(identifier: String, title: String, body: String, userInfo: [String: String], category: String?) async -> Bool {
         guard settings.notificationsEnabled else { return false }
         guard await delivery.isAuthorized(), settings.notificationsEnabled else {

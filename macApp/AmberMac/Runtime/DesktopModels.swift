@@ -973,7 +973,105 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         return nil
     }
 
-    var isCrossDeviceCard: Bool { crossDeviceCard != nil }
+    var isCrossDeviceCard: Bool { crossDeviceCard != nil || orchestrationCard != nil }
+
+    static func crossDeviceScreenVideoMessage(
+        id: UUID = UUID(),
+        card: CrossDeviceCard,
+        video: DesktopScreenCardVideoPayload
+    ) -> DesktopMessage {
+        var message = DesktopMessage(
+            id: id,
+            role: .assistant,
+            text: Self.screenVideoAgentReadableText(card: card, video: video),
+            state: .complete
+        )
+        message.applyCrossDeviceScreenVideoCard(card, video: video)
+        return message
+    }
+
+    mutating func applyCrossDeviceScreenVideoCard(_ card: CrossDeviceCard, video: DesktopScreenCardVideoPayload) {
+        text = Self.screenVideoAgentReadableText(card: card, video: video)
+        parts = [.text(text)]
+        if let json = DesktopScreenCardVideoPayload.encodeMergedScreenCardJSON(card: card, video: video) {
+            applyCanonicalTextMetadata([CrossDeviceCard.metadataKey: json])
+        }
+    }
+
+    var crossDeviceScreenVideoPayload: DesktopScreenCardVideoPayload? {
+        guard let canonicalJSON,
+              canonicalJSON.contains(CrossDeviceCard.metadataKey),
+              let data = canonicalJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let parts = root["parts"] as? [[String: Any]] else {
+            return nil
+        }
+        for part in parts where part["type"] as? String == "text" {
+            if let metadata = part["metadata"] as? [String: Any],
+               let raw = metadata[CrossDeviceCard.metadataKey] as? String,
+               let video = DesktopScreenCardVideoPayload.decode(fromCardJSON: raw) {
+                return video
+            }
+        }
+        return nil
+    }
+
+    private static func screenVideoAgentReadableText(card: CrossDeviceCard, video: DesktopScreenCardVideoPayload) -> String {
+        var lines = ["[跨设备屏幕录制 · \(card.sourceDeviceName)] \(card.title)"]
+        if let ms = video.durationMs, ms > 0 {
+            let secs = max(1, Int((Double(ms) / 1_000.0).rounded()))
+            lines.append("时长：\(secs) 秒")
+        }
+        if let ref = video.videoRef, !ref.isEmpty {
+            lines.append("视频：\(ref)")
+        }
+        if let poster = video.posterRef, !poster.isEmpty {
+            lines.append("封面：\(poster)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func orchestrationCardMessage(
+        id: UUID = UUID(),
+        card: DesktopOrchestrationCard
+    ) -> DesktopMessage {
+        var message = DesktopMessage(
+            id: id,
+            role: .assistant,
+            text: card.agentReadableText(),
+            state: .complete
+        )
+        message.applyOrchestrationCard(card)
+        return message
+    }
+
+    mutating func applyOrchestrationCard(_ card: DesktopOrchestrationCard) {
+        text = card.agentReadableText()
+        parts = [.text(text)]
+        if let json = card.encodedJSONString() {
+            applyCanonicalTextMetadata([CrossDeviceCard.metadataKey: json])
+        }
+    }
+
+    var orchestrationCard: DesktopOrchestrationCard? {
+        guard let canonicalJSON,
+              canonicalJSON.contains(CrossDeviceCard.metadataKey),
+              let data = canonicalJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let parts = root["parts"] as? [[String: Any]] else {
+            return nil
+        }
+        for part in parts where part["type"] as? String == "text" {
+            if let metadata = part["metadata"] as? [String: Any],
+               let raw = metadata[CrossDeviceCard.metadataKey] as? String,
+               let card = DesktopOrchestrationCard.decode(fromJSONString: raw) {
+                return card
+            }
+        }
+        return nil
+    }
+
+    var isOrchestrationCard: Bool { orchestrationCard != nil }
 
     private static func containsVoiceCallKey(_ json: String?) -> Bool {
         json?.contains(voiceCallIDKey) == true

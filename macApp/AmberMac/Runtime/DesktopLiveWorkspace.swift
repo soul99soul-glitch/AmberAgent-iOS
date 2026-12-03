@@ -64,8 +64,9 @@ import Foundation
                 }
                 return await self.runScheduled(task, scheduledFor: slot)
             })
-        scheduler.onRunFinished = { task, record in
+        scheduler.onRunFinished = { [weak self] task, record in
             Task { await notifications.notifySchedule(taskName: task.name, record: record) }
+            self?.cloudSelf?.macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.5)
         }
         scheduler.startObservingSystem()
         self.scheduler = scheduler
@@ -81,6 +82,12 @@ import Foundation
         tasks.onUnattendedApproval = { [weak self] conversationID, approval in
             reporter.approval(conversationID: conversationID, approval)
             self?.handleDialogueApprovalUpdate(conversationID: conversationID, approval: approval)
+            self?.cloudSelf?.macCloudBridge?.handleUnattendedApprovalChange(conversationID: conversationID, approval: approval)
+        }
+        tasks.onUnattendedApprovalDecision = { [weak self] runID, toolCallId, allow, answer in
+            self?.cloudSelf?.macCloudBridge?.handleUnattendedApprovalDecision(
+                runID: runID, toolCallId: toolCallId, allow: allow, answer: answer
+            )
         }
         let dialogueCoordinator = DesktopMacDialogueCoordinator(
             fileURL: directory.appendingPathComponent("mac-dialogue-state.json"),
@@ -106,12 +113,68 @@ import Foundation
             knowledgeStore: knowledge,
             autoStartDeviceToolLoop: !isTestHost
         )
+        cloudSelf?.notifications = notifications
         cloudSelf?.localDialogueCoordinator = dialogueCoordinator
-        cloudSelf?.deviceToolLoop?.executor.runMacTask = { [weak dialogueCoordinator] callId, task in
+        if let cloudStore = cloudSelf {
+            let bridge = DesktopCloudMacBridge(
+                tasks: tasks,
+                scheduler: scheduler,
+                boardProvider: { [weak self] in self?.boardItems() ?? [] },
+                transportProvider: { [weak cloudStore] in cloudStore?.activeCloudClient },
+                availabilityProvider: { [weak cloudStore] in cloudStore?.phase2FeatureAvailability ?? DesktopCloudPhase2FeatureAvailability() },
+                availabilityUpdater: { [weak cloudStore] mutate in
+                    guard let cloudStore else { return }
+                    mutate(&cloudStore.phase2FeatureAvailability)
+                },
+                deviceIdProvider: { [weak cloudStore] in cloudStore?.connection?.deviceId }
+            )
+            cloudStore.macCloudBridge = bridge
+            cloudStore.deviceToolLoop?.executor.scheduleControlHandler = { [weak bridge] args in
+                guard let bridge else { return (false, ["reason": "bridge_unavailable"]) }
+                return await bridge.executeScheduleControl(args: args)
+            }
+            if !isTestHost, cloudStore.connection != nil {
+                bridge.startLocalHookCollectionIfLegacyDaemonStopped()
+                bridge.scheduleTasksSnapshotPush(delaySeconds: 1.5)
+                bridge.scheduleExternalSessionsPush(delaySeconds: 2.0)
+            }
+        }
+        cloudSelf?.deviceToolLoop?.executor.runMacTask = { [weak self, weak dialogueCoordinator] callId, task, relayIds in
             guard let dialogueCoordinator else { throw DesktopDialogueError.storageUnavailable }
+            var attachments: [DesktopDialogueAttachmentInput] = []
+            if !relayIds.isEmpty {
+                guard let cloud = self?.cloudSelf, let client = cloud.activeCloudClient else { throw DesktopCloudError.unreachable }
+                var attachmentBytes: Int64 = 0
+                for id in relayIds {
+                    let item = try await client.getRelayItem(id: id)
+                    guard cloud.activeCloudClient === client, item.id == id,
+                          item.byteSize > 0, item.byteSize <= RelayStore.maxItemBytes else {
+                        throw DesktopDialogueError.invalidAttachment
+                    }
+                    attachmentBytes += item.byteSize
+                    guard attachmentBytes <= RelayStore.maxItemBytes else { throw DesktopDialogueError.attachmentTooLarge }
+                    attachments.append(.init(
+                        relayId: item.id, mimeType: item.mimeType, filename: item.filename,
+                        dataBase64: item.dataBase64, text: item.text
+                    ))
+                }
+                guard cloud.deviceToolConsent.macRunTask else { return nil }
+            }
+            try Task.checkCancellation()
             let (_, receipt) = try dialogueCoordinator.submit(deviceId: "cloud", requestId: callId,
-                text: task, kind: "message", conversationId: callId)
+                text: task, kind: "message", conversationId: callId, attachments: attachments)
             return receipt.workItemIds.first
+        }
+        dialogueCoordinator.onWorkItemSettled = { [weak self] workItemId, outcome, text, artifacts in
+            Task { @MainActor [weak self] in
+                _ = await self?.cloudSelf?.deviceToolLoop?.completeMacRunTask(
+                    workItemId: workItemId,
+                    succeeded: outcome == "completed",
+                    summary: text,
+                    detailText: text,
+                    artifacts: artifacts
+                )
+            }
         }
         // Not as a test host: the title model's key is a Keychain read, which prompts an unsigned test build.
         if !isTestHost {
@@ -120,8 +183,13 @@ import Foundation
                 while true {
                     try? await Task.sleep(for: .seconds(20))
                     self?.writeBoardTitles()
-                    if self?.cloudSelf?.connection != nil {
-                        await self?.cloudSelf?.refresh()
+                    if let cloud = self?.cloudSelf, cloud.connection != nil {
+                        // §2.2: When SSE is live, skip redundant 20s full polling; keep external-sessions sync light.
+                        if cloud.sseState != .connected {
+                            await cloud.refresh()
+                        } else {
+                            _ = await cloud.macCloudBridge?.pushExternalSessionsNow()
+                        }
                     }
                 }
             }

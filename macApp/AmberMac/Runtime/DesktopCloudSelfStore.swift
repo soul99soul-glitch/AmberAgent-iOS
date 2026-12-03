@@ -236,7 +236,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
     var relayInboxItems: [RelayItemMetadata] = []
     private(set) var isRefreshingRelay = false
     private(set) var relayError: String?
-    private(set) var pairedDevicesCapabilities: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = []
+    var pairedDevicesCapabilities: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = []
     /// Wave 2 Approve Anywhere, Live Presence, Unified Sync, Remote Screen Peek & Handoff state.
     var pendingCrossDeviceApprovals: [DesktopPendingApprovalItem] = []
     var busyCrossDeviceApprovalIds: Set<String> = []
@@ -270,6 +270,21 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
 
     @ObservationIgnored var activeCrossDeviceCardInserter: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil
     @ObservationIgnored var activeCrossDeviceCardStatusUpdater: (@MainActor (String, CrossDeviceCard.Status) async -> Void)? = nil
+    /// Phase 2 Cross-Device state (SSE, LAN Accel, Mac->Cloud bridge, Orchestration, F-lite video cards, return_result).
+    var phase2FeatureAvailability = DesktopCloudPhase2FeatureAvailability()
+    var sseState: DesktopCloudEventStreamClient.ConnectionState = .stopped
+    var liveDialogueProcessText: String? = nil
+    @ObservationIgnored var eventStreamClient: DesktopCloudEventStreamClient?
+    @ObservationIgnored var sseFallbackTimerTask: Task<Void, Never>?
+    @ObservationIgnored var lanAccelServer: DesktopLanAccelServer?
+    @ObservationIgnored var macCloudBridge: DesktopCloudMacBridge?
+    @ObservationIgnored var notifications: DesktopNotifications?
+    @ObservationIgnored var activeScreenVideoCardInserter: (@MainActor (CrossDeviceCard, DesktopScreenCardVideoPayload, String?) async -> Bool)? = nil
+    @ObservationIgnored var activeOrchestrationCardInserter: (@MainActor (DesktopOrchestrationCard, String?) async -> Bool)? = nil
+    @ObservationIgnored var activeReturnResultHandoffHandler: (@MainActor (DesktopUnifiedHandoffItem) async -> Bool)? = nil
+    @ObservationIgnored var activeOrchestrationsByConversation: [String: DesktopOrchestrationCard] = [:]
+    @ObservationIgnored var localScreenRecorder: DesktopScreenRecorder = DesktopScreenRecorder()
+    @ObservationIgnored var activeCloudToken: String? = nil
     var pendingPairing: DesktopCloudPairingPayload?
     var notice: Notice?
 
@@ -385,6 +400,20 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                 dataBase64: data.base64EncodedString(), ttlSeconds: 900))
             return item.id
         }
+        executor.uploadRelayMedia = { [weak self] targetDeviceId, kind, mimeType, filename, data in
+            guard let client = self?.activeCloudClient else { throw DesktopCloudError.invalidResponse }
+            let item = try await client.createRelayItem(.init(
+                kind: kind,
+                targetDeviceId: targetDeviceId,
+                targetPlatform: nil,
+                mimeType: mimeType,
+                filename: filename,
+                text: nil,
+                dataBase64: data.base64EncodedString(),
+                ttlSeconds: 900
+            ))
+            return item.id
+        }
         if let data = defaults.data(forKey: Self.connectionKey),
            let saved = try? JSONDecoder().decode(DesktopCloudConnection.self, from: data),
            let token = tokens.load(key: Self.tokenKey) {
@@ -437,6 +466,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         heartbeatError = nil
         isUpdatingHeartbeat = false
         self.client = client
+        self.activeCloudToken = token
         self.sync = makeSync(client, connection)
         self.rulesSync = makeRulesSync(client, connection)
         self.pairingBootstrapSync = makePairingBootstrapSync(client, connection)
@@ -460,6 +490,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         memoryCoordinator?.onUnauthorized = onUnauthorized
         if autoStartDeviceToolLoop, let transport = makeDeviceToolTransport(client, connection) {
             deviceToolLoop?.attach(transport: transport)
+            startPhase2Services(connection: connection, token: token)
         }
     }
 
@@ -1249,7 +1280,21 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                 }
                 let snapshots = try await client.fetchDeviceCapabilities()
                 pairedDevicesCapabilities = snapshots
-                let entries = pairedDeviceListEntries
+                let entries: [DesktopDeviceListEntryWithSpecs] = snapshots.map { item in
+                    DesktopDeviceListEntryWithSpecs(
+                        deviceId: item.deviceId,
+                        name: item.deviceName,
+                        platform: item.platform,
+                        online: item.live,
+                        lastActiveAt: item.updatedAtMs,
+                        capabilities: item.tools,
+                        toolSpecs: item.toolSpecs,
+                        lanAccel: item.lanAccel
+                    )
+                }.sorted { lhs, rhs in
+                    if lhs.online != rhs.online { return lhs.online && !rhs.online }
+                    return lhs.lastActiveAt > rhs.lastActiveAt
+                }
                 guard let data = try? encoder.encode(entries), let text = String(data: data, encoding: .utf8) else {
                     return "[]"
                 }
@@ -1258,10 +1303,25 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
             case CrossDeviceToolNames.deviceCall:
                 guard let deviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceId.isEmpty,
                       let tool = (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !tool.isEmpty else {
-                    return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "invalid_args", "message": "缺少 deviceId 或 tool 参数"]])
+                    return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "invalid_args", "message": "请选择要调用的设备和能力"]])
                 }
                 let rawArgs = (args["arguments"] as? [String: Any]) ?? [:]
                 let jsonArgs = rawArgs.mapValues(CrossDeviceJSONValue.fromAny)
+                let orchId = (args["orchestrationId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let orchTitle = (args["orchestrationTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let stepTitle = (args["stepTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let targetName = pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName ?? "其他设备"
+
+                let stepHandle = await beginLocalOrchestrationStep(
+                    conversationId: conversationId,
+                    orchestrationId: orchId,
+                    orchestrationTitle: orchTitle,
+                    stepTitle: stepTitle,
+                    targetDeviceId: deviceId,
+                    targetDeviceName: targetName,
+                    tool: tool
+                )
+
                 let result = await invokeRemoteDeviceCall(
                     deviceId: deviceId,
                     tool: tool,
@@ -1271,15 +1331,38 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                 )
                 switch result {
                 case .success(let callResponse):
+                    await finishLocalOrchestrationStep(
+                        handle: stepHandle,
+                        response: callResponse,
+                        errorMessage: callResponse.error?.message
+                    )
                     guard let data = try? encoder.encode(callResponse), let text = String(data: data, encoding: .utf8) else {
                         return encodeResult(["callId": callResponse.callId, "status": callResponse.status])
                     }
                     return text
                 case .failure(DesktopCloudError.notFound):
+                    await finishLocalOrchestrationStep(
+                        handle: stepHandle,
+                        response: nil,
+                        errorMessage: "当前云端版本暂不支持直接调用其他设备"
+                    )
                     return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "unsupported", "message": "当前云端版本暂不支持直接调用其他设备"]])
-                case .failure(let err):
-                    return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "call_failed", "message": err.localizedDescription]])
+                case .failure:
+                    let message = "暂时无法联系目标设备，请重试"
+                    await finishLocalOrchestrationStep(
+                        handle: stepHandle,
+                        response: nil,
+                        errorMessage: message
+                    )
+                    return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "call_failed", "message": message]])
                 }
+
+            case DesktopCrossDevicePhase2ToolNames.deviceScreenRecord:
+                return await executeDeviceScreenRecordTool(
+                    args: args,
+                    conversationId: conversationId,
+                    encodeResult: encodeResult
+                )
 
             case CrossDeviceToolNames.deviceScreenSnapshot:
                 let requested = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1332,15 +1415,48 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                 if let path, !path.isEmpty {
                     let expanded = (path as NSString).expandingTildeInPath
                     let url = URL(fileURLWithPath: expanded)
+                    let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+                    guard fileSize > 0 else {
+                        return encodeResult(["ok": false, "error": "file_not_found", "message": "找不到要发送的文件：\(url.lastPathComponent)"])
+                    }
+                    let resolvedFileName = url.lastPathComponent
+                    let resolvedMimeType = Self.mimeTypeForFilename(resolvedFileName)
+                    // §3.3: Try LAN direct acceleration first (especially for > 8 MiB files); fallback to cloud for <= 8 MiB.
+                    if let lanTicketId = await tryLanUploadFile(
+                        fileURL: url,
+                        targetDeviceId: deviceId,
+                        filename: resolvedFileName,
+                        mimeType: resolvedMimeType,
+                        sizeBytes: fileSize
+                    ) {
+                        let targetName = pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName ?? "目标设备"
+                        let card = CrossDeviceCard(
+                            kind: .file,
+                            cardId: "file:lan:\(lanTicketId)",
+                            sourceDeviceId: deviceId,
+                            sourceDeviceName: targetName,
+                            title: resolvedFileName,
+                            status: .done,
+                            createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
+                            payload: CrossDeviceCardPayload(
+                                name: resolvedFileName,
+                                mimeType: resolvedMimeType,
+                                sizeBytes: fileSize,
+                                localPath: expanded
+                            )
+                        )
+                        _ = await resolvedInserter?(card, conversationId)
+                        return encodeResult(["ok": true, "lanTicketId": lanTicketId, "transport": "lan"])
+                    }
+                    guard fileSize <= Int64(RelayStore.maxItemBytes) else {
+                        return encodeResult(["ok": false, "error": "file_too_large", "message": "文件超过 8 MB，请在与目标设备处于同一局域网时重试"])
+                    }
                     guard let loaded = try? Data(contentsOf: url), !loaded.isEmpty else {
                         return encodeResult(["ok": false, "error": "file_not_found", "message": "找不到要发送的文件：\(url.lastPathComponent)"])
                     }
-                    guard loaded.count <= RelayStore.maxItemBytes else {
-                        return encodeResult(["ok": false, "error": "file_too_large", "message": "文件超过 8 MB 发送上限"])
-                    }
                     fileData = loaded
-                    fileName = url.lastPathComponent
-                    mimeType = Self.mimeTypeForFilename(fileName)
+                    fileName = resolvedFileName
+                    mimeType = resolvedMimeType
                     localPath = expanded
                 } else if let attachmentId, !attachmentId.isEmpty {
                     let existing = try await client.getRelayItem(id: attachmentId)
@@ -1386,19 +1502,39 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                 return encodeResult(["relayId": meta.id])
 
             case CrossDeviceToolNames.handoffToDevice:
-                let rawDeviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawKind = (args["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let handoffKind: DesktopHandoffKind = rawKind == DesktopHandoffKind.returnResult.rawValue ? .returnResult : .continue
+                var rawDeviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                var targetConversationId = (args["targetConversationId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if handoffKind == .returnResult,
+                   let convHex = conversationId,
+                   let convUUID = UUID(uuidString: convHex),
+                   let pointer = DesktopHandoffSourcePointer.pointer(for: convUUID, defaults: defaults) {
+                    if rawDeviceId?.isEmpty != false { rawDeviceId = pointer.sourceDeviceId }
+                    if targetConversationId?.isEmpty != false { targetConversationId = pointer.sourceConversationId }
+                }
+                if handoffKind == .continue, rawDeviceId?.isEmpty != false {
+                    let otherOnline = pairedDevicesCapabilities.filter { $0.live && $0.deviceId != connection?.deviceId }
+                    if otherOnline.count == 1 { rawDeviceId = otherOnline[0].deviceId }
+                }
                 let targetDeviceId = (rawDeviceId?.isEmpty == false) ? rawDeviceId : nil
+                let resolvedTargetConvId = (targetConversationId?.isEmpty == false) ? targetConversationId : nil
                 let rawPending = (args["pendingTask"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let pendingTask = (rawPending?.isEmpty == false) ? rawPending : nil
-                let request = if let handoffProvider {
+                let baseRequest = if let handoffProvider {
                     await handoffProvider(targetDeviceId, pendingTask)
                 } else {
                     await activeConversationFullHandoffProvider?(targetDeviceId, pendingTask, conversationId)
                 }
-                guard let request else {
+                guard let baseRequest else {
                     return encodeResult(["ok": false, "error": "handoff_failed", "message": "暂时无法准备对话接力内容，请重试"])
                 }
-                guard let created = await createUnifiedConversationHandoff(request) else {
+                let phase2Req = DesktopPhase2HandoffCreateRequest(
+                    from: baseRequest,
+                    kind: handoffKind,
+                    targetConversationId: resolvedTargetConvId
+                )
+                guard let created = await createPhase2ConversationHandoff(phase2Req) else {
                     return encodeResult(["ok": false, "error": "handoff_failed", "message": "暂时无法发起对话接力，请确认已连接 Amber 云端"])
                 }
                 let targetName = targetDeviceId.flatMap { id in
@@ -1409,19 +1545,19 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                     cardId: "handoff:out:\(created.id)",
                     sourceDeviceId: targetDeviceId ?? "",
                     sourceDeviceName: targetName,
-                    title: request.title,
+                    title: handoffKind == .returnResult ? "已将结果带回 \(targetName)" : baseRequest.title,
                     status: .done,
                     createdAt: created.createdAtMs,
                     payload: CrossDeviceCardPayload(
-                        summary: request.summary,
+                        summary: baseRequest.summary,
                         handoffId: created.id,
                         direction: "out",
-                        messageCount: request.messages.count,
-                        pendingTask: request.pendingTask
+                        messageCount: baseRequest.messages.count,
+                        pendingTask: baseRequest.pendingTask
                     )
                 )
                 _ = await resolvedInserter?(card, conversationId)
-                return encodeResult(["handoffId": created.id])
+                return encodeResult(["handoffId": created.id, "kind": handoffKind.rawValue])
 
             case CrossDeviceToolNames.delegateTo:
                 guard let rawTarget = (args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -1725,6 +1861,8 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         case "png": return "image/png"
         case "jpg", "jpeg": return "image/jpeg"
         case "webp": return "image/webp"
+        case "mp4": return "video/mp4"
+        case "mov": return "video/quicktime"
         case "txt", "md": return "text/plain"
         case "json": return "application/json"
         default: return "application/octet-stream"
@@ -1764,6 +1902,11 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         unifiedIncomingHandoffs = []
         recentCallReceipts = []
         cloudFeatureAvailability.reset()
+        phase2FeatureAvailability.reset()
+        stopPhase2Services()
+        activeOrchestrationsByConversation.removeAll()
+        activeCloudToken = nil
+        liveDialogueProcessText = nil
         lastCrossDeviceInboxCursorMs = 0
         crossDeviceInboxPollingTask?.cancel()
         crossDeviceInboxPollingTask = nil
