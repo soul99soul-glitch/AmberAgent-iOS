@@ -525,7 +525,7 @@ extension DesktopCloudSelfStore {
             guard NSApp.isActive else { return false }
             let context = LAContext()
             biometricVerified = (try? await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
-                localizedReason: "确认批准跨端操作「\(item.toolName)」")) == true
+                localizedReason: "确认批准「\(CrossDeviceCapabilityDisplay.humanLabel(for: item.toolName))」")) == true
             guard activeCloudClient === client else { return false }
             guard biometricVerified, NSApp.isActive else {
                 notice = .init(text: "高风险审批需在 App 前台完成生物识别验证", isError: true)
@@ -555,8 +555,8 @@ extension DesktopCloudSelfStore {
             pendingCrossDeviceApprovals.removeAll { $0.id == item.id }
             let msg: String
             switch res.status {
-            case "approved": msg = "已跨端批准「\(item.toolName)」"
-            case "denied": msg = "已拒绝「\(item.toolName)」"
+            case "approved": msg = "已批准操作"
+            case "denied": msg = "已拒绝操作"
             case "answered": msg = "已提交回复"
             default: msg = "该确认已在其他端处理"
             }
@@ -565,7 +565,7 @@ extension DesktopCloudSelfStore {
         } catch {
             guard activeCloudClient === client else { return false }
             if !handleWave2Error(error, for: client) {
-                notice = .init(text: error.localizedDescription, isError: true)
+                notice = .init(text: "暂时无法提交审批，请重试", isError: true)
             }
             return false
         }
@@ -783,9 +783,19 @@ extension DesktopCloudSelfStore {
             let deviceName = pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName
             if let conversationId, !response.callId.isEmpty, response.status == "pending", let connection {
                 var calls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
-                calls[response.callId] = CrossDevicePendingCall(conversationId: conversationId,
+                let owner = CrossDevicePendingCall(conversationId: conversationId,
                     deviceId: deviceId, deviceName: deviceName ?? "其他设备", tool: tool)
+                calls[response.callId] = owner
                 CrossDevicePendingCall.save(calls, to: defaults, deviceId: connection.deviceId)
+                // A terminal SSE frame can arrive while the original HTTP request is still returning.
+                if let receipt = recentCallReceipts.first(where: { $0.callId == response.callId && $0.status != "pending" }) {
+                    if await insertDeviceCallReceipt(receipt, owner: owner, now: receipt.createdAtMs ?? 0), activeCloudClient === client {
+                        var updated = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
+                        updated.removeValue(forKey: response.callId)
+                        CrossDevicePendingCall.save(updated, to: defaults, deviceId: connection.deviceId)
+                    }
+                    return .success(response)
+                }
             }
             recentCallReceipts.insert(
                 CrossDeviceInboxCallReceipt(
@@ -1121,11 +1131,11 @@ extension DesktopCloudSelfStore {
                 }
             }
             var processedCallIds = Set<String>()
-            for receipt in response.callReceipts + recentCallReceipts where processedCallIds.insert(receipt.callId).inserted {
+            for receipt in response.callReceipts + recentCallReceipts
+            where receipt.status != "pending" && processedCallIds.insert(receipt.callId).inserted {
                 let calls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
                 guard let owner = calls[receipt.callId] else { continue }
-                let card = owner.card(for: receipt, now: response.now)
-                if await inserter(card, owner.conversationId) {
+                if await insertDeviceCallReceipt(receipt, owner: owner, now: response.now) {
                     guard activeCloudClient === client, !Task.isCancelled else { return false }
                     var updated = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
                     updated.removeValue(forKey: receipt.callId)

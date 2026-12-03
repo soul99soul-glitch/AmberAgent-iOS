@@ -37,9 +37,7 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
     private var availabilityUpdater: (@MainActor ((inout DesktopCloudPhase2FeatureAvailability) -> Void) -> Void)?
     private var deviceIdProvider: (@MainActor () -> String?)?
 
-    /// Tracks which local approval IDs were reported to the cloud so local resolutions notify cloud.
-    private var reportedApprovalByConversation: [UUID: String] = [:]
-    private var resolvedApprovalIds: Set<String> = []
+    private var approvalReports: [String: Task<Void, Never>] = [:]
     private var localHookServer: UnixSocketServer?
     private let hookQueue = DispatchQueue(label: "app.amber.macos.cloudHooks")
     private var localRegistry = Registry()
@@ -109,7 +107,6 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
                 return
             }
             let approvalId = Self.canonicalApprovalId(runID: run.id, toolCallId: approval.id)
-            reportedApprovalByConversation[conversationID] = approvalId
             let question = approval.question
             let meta = DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments)
             let req = DesktopMacApprovalReportRequest(
@@ -128,18 +125,21 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
                 question: question?.question,
                 options: question?.options
             )
-            Task { @MainActor [weak self] in
+            approvalReports[approvalId] = Task { @MainActor [weak self] in
                 await self?.uploadApproval(req)
-            }
-        } else if let pendingId = reportedApprovalByConversation.removeValue(forKey: conversationID) {
-            // Resolved locally on Mac (not via cloud SSE): inform cloud so other devices clear their banner.
-            guard !resolvedApprovalIds.contains(pendingId) else { return }
-            resolvedApprovalIds.insert(pendingId)
-            Task { @MainActor [weak self] in
-                await self?.notifyCloudApprovalResolvedLocally(id: pendingId, decision: "approve")
             }
         }
         scheduleTasksSnapshotPush()
+    }
+
+    func handleUnattendedApprovalDecision(runID: UUID, toolCallId: String, allow: Bool, answer: String?) {
+        let id = Self.canonicalApprovalId(runID: runID, toolCallId: toolCallId)
+        guard let report = approvalReports.removeValue(forKey: id) else { return }
+        let decision = allow ? (answer == nil ? "approve" : "answer") : "deny"
+        Task { @MainActor [weak self] in
+            await report.value
+            await self?.notifyCloudApprovalResolvedLocally(id: id, decision: decision, answer: allow ? answer : nil)
+        }
     }
 
     func uploadApproval(_ request: DesktopMacApprovalReportRequest) async {
@@ -154,18 +154,17 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         }
     }
 
-    func notifyCloudApprovalResolvedLocally(id: String, decision: String) async {
+    private func notifyCloudApprovalResolvedLocally(id: String, decision: String, answer: String?) async {
         guard let transport = transportProvider?(),
               availabilityProvider?().macApprovalsSupported ?? true else { return }
         let req = DesktopApprovalResolveRequest(
             decision: decision,
+            answer: answer,
             actorDeviceId: deviceIdProvider?(),
-            actorPlatform: "macos",
-            trustedForeground: true,
-            biometricVerified: true
+            actorPlatform: "macos"
         )
         do {
-            _ = try await transport.resolveApproval(id: id, request: req, trustedForeground: true, biometricVerified: true)
+            _ = try await transport.resolveApproval(id: id, request: req, trustedForeground: false, biometricVerified: false)
         } catch {
             // Ignore already-resolved or transient errors.
         }
@@ -175,13 +174,11 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
     @discardableResult
     func applyCloudApprovalResolution(_ payload: DesktopSSEApprovalResolvedPayload) async -> Bool {
         guard let tasks else { return false }
-        guard !resolvedApprovalIds.contains(payload.id) else { return false }
-        let matches = tasks.records.filter { rec in
+        let run = tasks.records.first { rec in
             guard rec.status == .waiting, let approval = rec.approval else { return false }
-            let canonical = Self.canonicalApprovalId(runID: rec.id, toolCallId: approval.id)
-            return canonical == payload.id || (payload.toolCallId != nil && approval.id == payload.toolCallId)
+            return Self.canonicalApprovalId(runID: rec.id, toolCallId: approval.id) == payload.id
         }
-        guard let run = matches.first, let approval = run.approval else { return false }
+        guard let run, let approval = run.approval else { return false }
         let normalizedStatus = payload.status.lowercased()
         let allow: Bool
         switch normalizedStatus {
@@ -189,15 +186,14 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         case "denied", "expired": allow = false
         default: return false
         }
-        resolvedApprovalIds.insert(payload.id)
-        reportedApprovalByConversation.removeValue(forKey: run.conversationID)
         let outcome = await tasks.resolveRemoteDecision(
             runID: run.id,
             toolID: approval.id,
             allow: allow,
             answer: normalizedStatus == "answered" ? payload.answer : nil,
-            allowBiometricVerifiedL3: true
+            fromCloud: true
         )
+        if outcome == .applied { approvalReports.removeValue(forKey: payload.id) }
         scheduleTasksSnapshotPush()
         return outcome == .applied
     }

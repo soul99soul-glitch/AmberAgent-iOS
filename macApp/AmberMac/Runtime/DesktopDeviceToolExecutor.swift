@@ -356,7 +356,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
 
     var uploadScreen: (@MainActor (String, Data) async throws -> String)?
     var uploadRelayMedia: (@MainActor (_ targetDeviceId: String?, _ kind: String, _ mimeType: String, _ filename: String, _ data: Data) async throws -> String)?
-    var runMacTask: (@MainActor (String, String) throws -> String?)?
+    var runMacTask: (@MainActor (String, String, [String]) async throws -> String?)?
     var scheduleControlHandler: (@MainActor ([String: AnySendableValue]) async -> (ok: Bool, result: [String: Any]))?
     var lanAccelDescriptorProvider: (@MainActor () -> DesktopLanAccelDescriptor?)?
     var screenRecorder: DesktopScreenRecorder = DesktopScreenRecorder()
@@ -514,7 +514,8 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
             return finish(status: "denied", result: ["reason": "consent_disabled"])
         }
 
-        let remainingSec = min(DesktopGWSGmailAdapter.maxTimeoutSeconds, (Double(call.deadlineAt) - Double(startedMs)) / 1_000)
+        let timeUntilDeadline = (Double(call.deadlineAt) - Double(startedMs)) / 1_000
+        let remainingSec = call.tool == "screen.record" ? timeUntilDeadline : min(DesktopGWSGmailAdapter.maxTimeoutSeconds, timeUntilDeadline)
         guard remainingSec > 0, !Task.isCancelled else {
             return finish(status: "error", result: ["reason": "timeout"])
         }
@@ -621,11 +622,21 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
             guard !task.isEmpty else {
                 return finish("error", ["reason": "invalid_args", "message": "缺少任务内容"])
             }
+            var relayIds: [String] = []
+            if let value = call.args["inputRelayIds"] {
+                guard case .array(let items) = value, items.count <= 6 else {
+                    return finish("error", ["reason": "invalid_args", "message": "最多可以为 Mac 任务附加六个文件"])
+                }
+                relayIds = items.compactMap(\.stringValue).filter { !$0.isEmpty }
+                guard relayIds.count == items.count else {
+                    return finish("error", ["reason": "invalid_args", "message": "任务附件无法识别"])
+                }
+            }
             do {
-                guard let workItemId = try runMacTask?(call.callId, task) else {
+                guard let workItemId = try await runMacTask?(call.callId, task, relayIds) else {
                     return finish("error", ["message": "Mac 暂时无法接手任务"])
                 }
-                // Stage 1 receipt: accepted. Final result (`completed` / `failed` + summary + attachments)
+                // Stage 1 receipt: accepted. Final result (`ok` / `error` + summary)
                 // is posted via `POST /v2/devices/self/calls/{callId}/result` once `workItemId` settles.
                 return finish("accepted", ["accepted": true, "workItemId": workItemId])
             } catch {
@@ -638,58 +649,53 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
             let outcome = await handler(call.args)
             return finish(outcome.ok ? "ok" : "error", outcome.result)
         case "screen.record":
+            guard let targetDeviceId = call.args["targetDeviceId"]?.stringValue, !targetDeviceId.isEmpty,
+                  let uploadRelayMedia else {
+                return finish("error", ["message": "无法将录屏发送到请求设备"])
+            }
             let seconds = DesktopScreenRecorder.clampedSeconds(call.args["seconds"]?.intValue)
             do {
-                let output = try await screenRecorder.record(seconds: seconds, promptPermissionOnSpot: true)
-                guard consentStore.screenRecord, !Task.isCancelled else {
-                    return finish("denied", ["message": "本次录屏已取消或权限已撤回"])
+                let output = try await screenRecorder.record(seconds: seconds, promptPermissionOnSpot: false)
+                let videoURL = URL(fileURLWithPath: output.videoPath)
+                defer {
+                    try? FileManager.default.removeItem(at: videoURL)
+                    if let posterPath = output.posterPath { try? FileManager.default.removeItem(atPath: posterPath) }
                 }
-                let targetDeviceId = call.args["targetDeviceId"]?.stringValue
-                if let uploadRelayMedia,
-                   let videoData = try? Data(contentsOf: URL(fileURLWithPath: output.videoPath)),
-                   !videoData.isEmpty, videoData.count <= Int(DesktopScreenRecorder.maxBytes) {
-                    let videoRelayId = try await uploadRelayMedia(
-                        targetDeviceId,
-                        "file",
-                        "video/mp4",
-                        URL(fileURLWithPath: output.videoPath).lastPathComponent,
-                        videoData
-                    )
-                    var posterRelayId: String? = nil
-                    if let posterPath = output.posterPath,
-                       let posterData = try? Data(contentsOf: URL(fileURLWithPath: posterPath)),
-                       !posterData.isEmpty {
-                        posterRelayId = try? await uploadRelayMedia(
-                            targetDeviceId,
-                            "image",
-                            "image/jpeg",
-                            "mac-screen-poster.jpg",
-                            posterData
-                        )
-                    }
-                    var res: [String: Any] = [
-                        "relayId": videoRelayId,
-                        "videoRef": videoRelayId,
-                        "mimeType": "video/mp4",
-                        "durationMs": output.durationMs,
-                        "sizeBytes": output.sizeBytes,
-                    ]
-                    if let posterRelayId { res["posterRef"] = posterRelayId }
-                    return finish("ok", res)
+                guard consentStore.screenRecord, !Task.isCancelled,
+                      Int64(nowProvider().timeIntervalSince1970 * 1_000) < call.deadlineAt else {
+                    return finish("denied", ["message": "本次录屏已结束或权限已撤回"])
                 }
-                var res: [String: Any] = [
-                    "localPath": output.videoPath,
-                    "videoRef": output.videoPath,
+                let videoData = try Data(contentsOf: videoURL)
+                guard videoData.count == output.sizeBytes, !videoData.isEmpty,
+                      videoData.count <= Int(DesktopScreenRecorder.maxBytes) else {
+                    return finish("error", ["message": "录屏文件大小异常，请重试"])
+                }
+                let videoRelayId = try await uploadRelayMedia(
+                    targetDeviceId, "video", "video/mp4", videoURL.lastPathComponent, videoData
+                )
+                var result: [String: Any] = [
+                    "relayId": videoRelayId,
+                    "videoRef": videoRelayId,
                     "mimeType": "video/mp4",
                     "durationMs": output.durationMs,
                     "sizeBytes": output.sizeBytes,
                 ]
-                if let posterPath = output.posterPath { res["posterRef"] = posterPath }
-                return finish("ok", res)
+                if let posterPath = output.posterPath,
+                   let posterData = try? Data(contentsOf: URL(fileURLWithPath: posterPath)),
+                   !posterData.isEmpty {
+                    result["posterRef"] = try? await uploadRelayMedia(
+                        targetDeviceId,
+                        "image",
+                        "image/jpeg",
+                        "mac-screen-poster.jpg",
+                        posterData
+                    )
+                }
+                return finish("ok", result)
             } catch DesktopScreenRecordError.permissionDenied {
                 return finish("denied", ["reason": "permission_denied", "message": DesktopScreenRecordError.permissionDenied.localizedDescription])
             } catch {
-                return finish("error", ["reason": "screen_record_failed", "message": error.localizedDescription])
+                return finish("error", ["reason": "screen_record_failed", "message": "暂时无法录制或发送 Mac 屏幕，请重试"])
             }
         default:
             return finish("unsupported", ["reason": "not_in_local_l1_table"])
@@ -1188,7 +1194,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
     static let maxRelayArtifactBytes = 8 * 1024 * 1024
 
     /// Builds the terminal `POST /v2/devices/self/calls/{callId}/result` payload for a settled `mac_run_task`.
-    /// - `status`: `"completed"` or `"failed"`
+    /// - `status`: `"ok"` or `"error"`
     /// - `result`: always contains `summary` (and optional `detailText`, `workItemId`, `attachments`)
     /// - Artifacts `<= 64 KiB` that fit within the 64 KiB total body budget are inlined with `dataBase64`;
     ///   larger artifacts (or those whose inline base64 would push the total payload over 64 KiB) are uploaded
@@ -1202,9 +1208,15 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
         targetDeviceId: String? = nil,
         durationMs: Int64
     ) async -> DesktopDeviceCallResultPayload {
-        let terminalStatus = succeeded ? "completed" : "failed"
         let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         let boundedSummary = String((trimmedSummary.isEmpty ? (succeeded ? "任务已完成。" : "Mac 端执行未完成。") : trimmedSummary).prefix(800))
+        guard succeeded else {
+            return DesktopDeviceCallResultPayload(
+                status: "error",
+                result: .object(["workItemId": .string(workItemId), "summary": .string(boundedSummary)]),
+                durationMs: max(0, durationMs)
+            )
+        }
         let trimmedDetail = detailText?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         func makePayload(detail: String?, attachmentObjects: [[String: Any]]) -> DesktopDeviceCallResultPayload {
@@ -1226,7 +1238,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
                 }
             }
             return DesktopDeviceCallResultPayload(
-                status: terminalStatus,
+                status: "ok",
                 result: .from(jsonObject: resultObj),
                 durationMs: max(0, durationMs)
             )

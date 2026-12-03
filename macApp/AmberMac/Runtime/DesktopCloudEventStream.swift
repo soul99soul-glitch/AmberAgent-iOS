@@ -108,6 +108,13 @@ struct DesktopSSEParser: Sendable {
         lastEventSeq = max(0, seq)
     }
 
+    func updateDeviceState(_ newValue: String) {
+        guard deviceState != newValue else { return }
+        deviceState = newValue
+        guard let connection, let token, state != .unsupported404, state != .revoked401 else { return }
+        start(connection: connection, token: token, initialSeq: lastEventSeq)
+    }
+
     func start(connection: DesktopCloudConnection, token: String, initialSeq: Int64 = 0) {
         stop()
         self.connection = connection
@@ -240,10 +247,11 @@ struct DesktopSSEParser: Sendable {
                         let line = String(decoding: lineBuffer, as: UTF8.self)
                         lineBuffer.removeAll(keepingCapacity: true)
                         if let frame = parser.feedLine(line) {
-                            if let idStr = frame.id, let parsed = Int64(idStr) {
+                            await onFrame?(frame)
+                            if generation == self.generation, !Task.isCancelled,
+                               let idStr = frame.id, let parsed = Int64(idStr) {
                                 updateLastEventSeq(parsed)
                             }
-                            await onFrame?(frame)
                         }
                     } else {
                         lineBuffer.append(byte)

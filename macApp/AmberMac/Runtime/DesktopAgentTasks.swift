@@ -230,6 +230,7 @@ final class DesktopAgentTasks {
     /// Approval lifecycle of unattended runs, for reporting to the Mac Gateway: (conversation, approval or nil when answered).
     @ObservationIgnored var onWorkspaceRead: (@MainActor (UUID, String, String) -> Void)?
     @ObservationIgnored var onUnattendedApproval: (@MainActor (UUID, DesktopToolApproval?) -> Void)?
+    @ObservationIgnored var onUnattendedApprovalDecision: (@MainActor (UUID, String, Bool, String?) -> Void)?
 
     init(directory: URL? = nil, defaults: UserDefaults = .standard, notifications: DesktopNotifications? = nil) {
         self.defaults = defaults
@@ -301,7 +302,7 @@ final class DesktopAgentTasks {
     }
 
     private func applyDecision(
-        runID: UUID, approval: DesktopToolApproval, allow: Bool, answer: String?
+        runID: UUID, approval: DesktopToolApproval, allow: Bool, answer: String?, fromCloud: Bool = false
     ) -> Task<DesktopApprovalDecisionResult, Never>? {
         guard !invalidated.contains(runID), cancellations[runID] != nil,
               !allow || approval.name != "ask_user" || answer?.isEmpty == false,
@@ -319,7 +320,10 @@ final class DesktopAgentTasks {
                 if allow, let answer { approvalAnswers[runID, default: [:]][approval.id] = answer }
                 publish(record)
                 notifications?.clearApproval(runID: runID)
-                if unattendedConversations[record.conversationID] != nil { onUnattendedApproval?(record.conversationID, nil) }
+                if unattendedConversations[record.conversationID] != nil {
+                    onUnattendedApproval?(record.conversationID, nil)
+                    if !fromCloud { onUnattendedApprovalDecision?(runID, approval.id, allow, answer) }
+                }
                 waiters.removeValue(forKey: runID)?.resume(returning: allow)
                 return .applied
             } catch DesktopApprovalDecisionResult.stale {
@@ -343,17 +347,17 @@ final class DesktopAgentTasks {
         toolID: String,
         allow: Bool,
         answer: String? = nil,
-        allowBiometricVerifiedL3: Bool = false
+        fromCloud: Bool = false
     ) async -> DesktopApprovalDecisionResult {
         await loading?.value
         guard let approval = records.first(where: { $0.id == runID && $0.status == .waiting })?.approval,
               approval.id == toolID else { return .stale }
-        if allow, !allowBiometricVerifiedL3, DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3 {
+        if allow, !fromCloud, DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3 {
             return .stale
         }
         if deciding.contains(runID) { return .busy }
         // Waits for the decision to be written, so a remote caller's next status read already reflects it.
-        return await applyDecision(runID: runID, approval: approval, allow: allow, answer: answer)?.value ?? .stale
+        return await applyDecision(runID: runID, approval: approval, allow: allow, answer: answer, fromCloud: fromCloud)?.value ?? .stale
     }
 
     func finish(_ runID: UUID, status: DesktopAgentStatus, error: String? = nil) async {

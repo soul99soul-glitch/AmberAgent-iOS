@@ -78,7 +78,7 @@ extension DesktopCloudSelfStore {
     }
 
     func updateSSEDeviceState(active: Bool) {
-        eventStreamClient?.deviceState = active ? "active" : "background"
+        eventStreamClient?.updateDeviceState(active ? "active" : "background")
         if active, connection != nil {
             // §2.2: Returning to foreground triggers one reconcile pull.
             Task { @MainActor [weak self] in
@@ -95,6 +95,7 @@ extension DesktopCloudSelfStore {
         sseState = newState
         switch newState {
         case .connected:
+            startLanAccelServerIfNeeded()
             phase2FeatureAvailability.sseSupported = true
             sseFallbackTimerTask?.cancel()
             sseFallbackTimerTask = nil
@@ -343,8 +344,7 @@ extension DesktopCloudSelfStore {
             if let connection {
                 let pendingCalls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
                 if let owner = pendingCalls[callResp.callId] {
-                    let card = owner.card(for: receipt, now: nowMs)
-                    if await activeCrossDeviceCardInserter?(card, owner.conversationId) == true {
+                    if await insertDeviceCallReceipt(receipt, owner: owner, now: nowMs) {
                         var updated = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
                         updated.removeValue(forKey: callResp.callId)
                         CrossDevicePendingCall.save(updated, to: defaults, deviceId: connection.deviceId)
@@ -400,6 +400,40 @@ extension DesktopCloudSelfStore {
         default:
             break
         }
+    }
+
+    func insertDeviceCallReceipt(_ receipt: CrossDeviceInboxCallReceipt, owner: CrossDevicePendingCall, now: Int64) async -> Bool {
+        if let card = activeOrchestrationsByConversation[owner.conversationId],
+           let step = card.payload.steps.first(where: { $0.callId == receipt.callId && $0.status == .running }) {
+            await finishLocalOrchestrationStep(
+                handle: .init(conversationKey: owner.conversationId, taskId: card.payload.taskId, stepId: step.stepId),
+                response: .init(callId: receipt.callId, status: receipt.status, result: receipt.result, error: receipt.error),
+                errorMessage: receipt.resolvedErrorMessage
+            )
+        }
+        if owner.tool == "screen.record", receipt.status == "completed", let result = receipt.result?.objectValue {
+            return await insertRemoteScreenRecording(
+                callId: receipt.callId, targetId: owner.deviceId, targetName: owner.deviceName,
+                result: result, conversationId: owner.conversationId, now: now
+            )
+        }
+        return await activeCrossDeviceCardInserter?(owner.card(for: receipt, now: now), owner.conversationId) == true
+    }
+
+    private func insertRemoteScreenRecording(
+        callId: String, targetId: String, targetName: String, result: [String: CrossDeviceJSONValue],
+        conversationId: String?, now: Int64
+    ) async -> Bool {
+        guard let relayId = result["relayId"]?.stringValue, !relayId.isEmpty,
+              case .int(let durationMs) = result["durationMs"] else { return false }
+        let posterRef = result["posterRef"]?.stringValue
+        let card = CrossDeviceCard(
+            kind: .screen, cardId: "screen:record:\(callId)", sourceDeviceId: targetId, sourceDeviceName: targetName,
+            title: "\(targetName) 屏幕录制（\(max(1, Int((Double(durationMs) / 1_000).rounded()))) 秒）",
+            status: .done, createdAt: now, payload: CrossDeviceCardPayload(imageRef: posterRef)
+        )
+        let video = DesktopScreenCardVideoPayload(videoRef: relayId, durationMs: Int(durationMs), posterRef: posterRef)
+        return await activeScreenVideoCardInserter?(card, video, conversationId) == true
     }
 
     // MARK: - §1 Phase 2 Handoff Creation (`kind`, `targetConversationId`)
@@ -553,7 +587,7 @@ extension DesktopCloudSelfStore {
 
     func finishLocalOrchestrationStep(
         handle: LocalOrchestrationStepHandle?,
-        response: CrossDeviceCallResponse?,
+        response initialResponse: CrossDeviceCallResponse?,
         errorMessage: String?
     ) async {
         guard let handle, var card = activeOrchestrationsByConversation[handle.conversationKey],
@@ -561,12 +595,17 @@ extension DesktopCloudSelfStore {
               let idx = card.payload.steps.firstIndex(where: { $0.stepId == handle.stepId }) else {
             return
         }
+        var response = initialResponse
+        if let initialResponse, initialResponse.status == "pending",
+           let receipt = recentCallReceipts.first(where: { $0.callId == initialResponse.callId && $0.status != "pending" }) {
+            response = .init(callId: receipt.callId, status: receipt.status, result: receipt.result, error: receipt.error)
+        }
         let succeeded = response != nil && (response?.status == "completed" || response?.status == "ok")
         let pending = response?.status == "pending"
         card.payload.steps[idx].callId = response?.callId
         card.payload.steps[idx].status = pending ? .running : (succeeded ? .done : .failed)
         let summaryText: String = {
-            if let errorMessage, !errorMessage.isEmpty { return errorMessage }
+            if let errorMessage = errorMessage ?? response?.error?.message, !errorMessage.isEmpty { return errorMessage }
             if let obj = response?.result?.objectValue {
                 for key in ["summary", "output", "text", "message"] {
                     if let s = obj[key]?.stringValue, !s.isEmpty { return String(s.prefix(160)) }
@@ -638,11 +677,16 @@ extension DesktopCloudSelfStore {
                     "durationMs": output.durationMs,
                     "sizeBytes": output.sizeBytes,
                 ])
+            } catch DesktopScreenRecordError.permissionDenied {
+                return encodeResult([
+                    "ok": false, "error": "permission_denied",
+                    "message": DesktopScreenRecordError.permissionDenied.localizedDescription,
+                ])
             } catch {
                 return encodeResult([
                     "ok": false,
                     "error": "screen_record_failed",
-                    "message": error.localizedDescription,
+                    "message": "暂时无法录制 Mac 屏幕，请重试",
                 ])
             }
         }
@@ -664,54 +708,35 @@ extension DesktopCloudSelfStore {
         )
         switch outcome {
         case .success(let resp):
-            guard resp.status == "completed" || resp.status == "ok",
-                  let obj = resp.result?.objectValue else {
-                let msg = resp.error?.message ?? "目标设备未能完成录屏"
-                return encodeResult(["ok": false, "error": "screen_record_failed", "message": msg])
+            if resp.status == "pending" {
+                return encodeResult(["ok": true, "status": "pending", "message": "录屏申请已送出，完成后会发回当前对话"])
             }
-            let relayId = obj["relayId"]?.stringValue ?? obj["videoRef"]?.stringValue ?? ""
-            let localPath = obj["localPath"]?.stringValue
+            guard resp.status == "completed" || resp.status == "ok",
+                  let obj = resp.result?.objectValue,
+                  let relayId = obj["relayId"]?.stringValue, !relayId.isEmpty,
+                  case .int(let durationMs) = obj["durationMs"],
+                  case .int(let sizeBytes) = obj["sizeBytes"] else {
+                return encodeResult(["ok": false, "error": "screen_record_failed", "message": "目标设备未能完成录屏"])
+            }
             let posterRef = obj["posterRef"]?.stringValue
-            let durationMs: Int = {
-                if case .int(let v) = obj["durationMs"] { return Int(v) }
-                return seconds * 1_000
-            }()
-            let sizeBytes: Int64 = {
-                if case .int(let v) = obj["sizeBytes"] { return v }
-                return 0
-            }()
-            let videoRef = !relayId.isEmpty ? relayId : (localPath ?? "")
             let targetName = pairedDevicesCapabilities.first(where: { $0.deviceId == targetId })?.deviceName ?? "其他设备"
-            let card = CrossDeviceCard(
-                kind: .screen,
-                cardId: "screen:record:\(resp.callId)",
-                sourceDeviceId: targetId,
-                sourceDeviceName: targetName,
-                title: "\(targetName) 屏幕录制（\(max(1, Int((Double(durationMs) / 1_000.0).rounded()))) 秒）",
-                status: .done,
-                createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
-                payload: CrossDeviceCardPayload(imageRef: posterRef)
+            _ = await insertRemoteScreenRecording(
+                callId: resp.callId, targetId: targetId, targetName: targetName, result: obj,
+                conversationId: conversationId, now: Int64(Date().timeIntervalSince1970 * 1_000)
             )
-            let videoPayload = DesktopScreenCardVideoPayload(
-                videoRef: videoRef,
-                durationMs: durationMs,
-                posterRef: posterRef
-            )
-            _ = await activeScreenVideoCardInserter?(card, videoPayload, conversationId)
             var resultObj: [String: Any] = [
                 "ok": true,
+                "relayId": relayId,
                 "durationMs": durationMs,
                 "sizeBytes": sizeBytes,
             ]
-            if !relayId.isEmpty { resultObj["relayId"] = relayId }
-            if let localPath, !localPath.isEmpty { resultObj["localPath"] = localPath }
             if let posterRef, !posterRef.isEmpty { resultObj["posterRef"] = posterRef }
             return encodeResult(resultObj)
 
         case .failure(DesktopCloudError.notFound):
             return encodeResult(["ok": false, "error": "unsupported", "message": "当前云端版本暂不支持远程录屏"])
-        case .failure(let err):
-            return encodeResult(["ok": false, "error": "screen_record_failed", "message": err.localizedDescription])
+        case .failure:
+            return encodeResult(["ok": false, "error": "screen_record_failed", "message": "暂时无法向目标设备申请录屏，请重试"])
         }
     }
 }

@@ -84,7 +84,7 @@ final class DesktopLanTicketStore: @unchecked Sendable {
             guard hashMatch else {
                 return .unauthorized
             }
-            guard now <= record.expiresAtMs else {
+            guard now < record.expiresAtMs else {
                 tickets.removeValue(forKey: expectedTicketId)
                 return .expired
             }
@@ -98,7 +98,7 @@ final class DesktopLanTicketStore: @unchecked Sendable {
     /// Enforces <= 5 fps rate limit per `screen_peek` ticket (200 ms minimum spacing).
     func allowScreenFrame(ticketId: String, nowSec: TimeInterval = Date().timeIntervalSince1970) -> Bool {
         lock.withLock {
-            if let last = lastScreenFrameAtByTicket[ticketId], (nowSec - last) < 0.19 {
+            if let last = lastScreenFrameAtByTicket[ticketId], nowSec < last + 0.2 {
                 return false
             }
             lastScreenFrameAtByTicket[ticketId] = nowSec
@@ -154,9 +154,10 @@ final class DesktopLanAccelServer: @unchecked Sendable {
     private let transfersDirectory: URL
     private let tlsIdentityURL: URL
     private let requestedPort: UInt16
+    private let bindAddresses: [String]?
     private let queue = DispatchQueue(label: "app.amber.macos.lanAccel")
     private let lock = NSLock()
-    private var listener: NWListener?
+    private var listeners: [String: NWListener] = [:]
     private var openConnections = 0
     private var activeFingerprint: String?
     private var boundPort: UInt16?
@@ -170,18 +171,16 @@ final class DesktopLanAccelServer: @unchecked Sendable {
         port: UInt16 = defaultPort,
         ticketStore: DesktopLanTicketStore = DesktopLanTicketStore(),
         transfersDirectory: URL? = nil,
-        tlsIdentityURL: URL? = nil
+        tlsIdentityURL: URL? = nil,
+        bindAddresses: [String]? = nil
     ) {
         self.requestedPort = port
+        self.bindAddresses = bindAddresses
         self.ticketStore = ticketStore
         let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.transfersDirectory = transfersDirectory ?? baseDir.appendingPathComponent("AmberMacLanTransfers", isDirectory: true)
         self.tlsIdentityURL = tlsIdentityURL ?? baseDir.appendingPathComponent("Amber/lan-accel-tls.p12")
-    }
-
-    var isRunning: Bool {
-        lock.withLock { listener != nil && boundPort != nil }
     }
 
     var currentPort: UInt16? {
@@ -193,19 +192,22 @@ final class DesktopLanAccelServer: @unchecked Sendable {
     }
 
     func currentDescriptor() -> DesktopLanAccelDescriptor? {
-        guard let port = currentPort, let fp = currentFingerprint else { return nil }
-        let addrs = Self.localLanAddresses()
-        guard !addrs.isEmpty else { return nil }
-        return DesktopLanAccelDescriptor(
-            enabled: true,
-            addresses: addrs,
-            port: Int(port),
-            spkiFingerprint: fp
-        )
+        lock.withLock {
+            guard let port = boundPort, let fp = activeFingerprint, !listeners.isEmpty else { return nil }
+            return DesktopLanAccelDescriptor(
+                enabled: true,
+                addresses: listeners.keys.sorted(),
+                port: Int(port),
+                spkiFingerprint: fp
+            )
+        }
     }
 
     func start() throws {
-        if isRunning { return }
+        let addresses = bindAddresses ?? Self.localLanAddresses()
+        if lock.withLock({ Set(addresses) == Set(listeners.keys) }) { return }
+        stop()
+        guard !addresses.isEmpty else { return }
         try FileManager.default.createDirectory(at: transfersDirectory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: tlsIdentityURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let tls = try TLSIdentity.loadOrCreate(at: tlsIdentityURL, commonName: "Amber LAN Accel")
@@ -217,9 +219,31 @@ final class DesktopLanAccelServer: @unchecked Sendable {
         sec_protocol_options_set_min_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv12)
         let parameters = NWParameters(tls: tlsOptions)
         parameters.allowLocalEndpointReuse = true
-        let nwPort: NWEndpoint.Port = requestedPort == 0 ? .any : (NWEndpoint.Port(rawValue: requestedPort) ?? .any)
-        let newListener = try NWListener(using: parameters, on: nwPort)
+        parameters.acceptLocalOnly = true
+        var port = NWEndpoint.Port(rawValue: requestedPort) ?? .any
+        var started: [String: NWListener] = [:]
+        var lastError: Error?
+        for address in addresses {
+            let configuration = parameters.copy()
+            configuration.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(address), port: port)
+            do {
+                let listener = try startListener(using: configuration)
+                port = listener.port ?? port
+                started[address] = listener
+            } catch {
+                lastError = error
+            }
+        }
+        if started.isEmpty, let lastError { throw lastError }
+        lock.withLock {
+            listeners = started
+            activeFingerprint = tls.fingerprint
+            boundPort = port.rawValue == 0 ? nil : port.rawValue
+        }
+    }
 
+    private func startListener(using parameters: NWParameters) throws -> NWListener {
+        let newListener = try NWListener(using: parameters)
         let ready = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var startError: Error?
         newListener.stateUpdateHandler = { state in
@@ -233,26 +257,26 @@ final class DesktopLanAccelServer: @unchecked Sendable {
             self?.accept(conn)
         }
         newListener.start(queue: queue)
-        _ = ready.wait(timeout: .now() + 5)
+        guard ready.wait(timeout: .now() + 5) == .success else {
+            newListener.cancel()
+            throw DesktopCloudError.server("启动局域网加速超时")
+        }
         if let startError {
             newListener.cancel()
             throw startError
         }
-        lock.withLock {
-            listener = newListener
-            activeFingerprint = tls.fingerprint
-            boundPort = newListener.port?.rawValue ?? (requestedPort == 0 ? nil : requestedPort)
-        }
+        return newListener
     }
 
     func stop() {
-        let current = lock.withLock { () -> NWListener? in
-            let old = listener
-            listener = nil
+        let current = lock.withLock { () -> [NWListener] in
+            let old = Array(listeners.values)
+            listeners.removeAll()
+            activeFingerprint = nil
             boundPort = nil
             return old
         }
-        current?.cancel()
+        for listener in current { listener.cancel() }
     }
 
     // MARK: - Streaming Connection Handling
@@ -364,9 +388,17 @@ final class DesktopLanAccelServer: @unchecked Sendable {
             sendJSON(connection, status: 413, object: ["error": "payload_too_large"])
             return
         }
+        if let expected = record.sizeBytes, head.contentLength != expected {
+            sendJSON(connection, status: 400, object: ["error": "content_length_mismatch"])
+            return
+        }
         let safeFilename = Self.sanitizeFilename(record.filename ?? "lan-transfer.bin")
         let dir = transfersDirectory.appendingPathComponent(Self.sanitizeFilename(ticketId), isDirectory: true)
         let dest = dir.appendingPathComponent(safeFilename)
+        guard isManagedTransfer(dest) else {
+            sendJSON(connection, status: 403, object: ["error": "invalid_transfer_path"])
+            return
+        }
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             FileManager.default.createFile(atPath: dest.path, contents: nil)
@@ -465,8 +497,9 @@ final class DesktopLanAccelServer: @unchecked Sendable {
         case .forbiddenScope: sendJSON(connection, status: 403, object: ["error": "scope_mismatch"]); return
         }
         guard let path = record.storedFilePath,
-              FileManager.default.fileExists(atPath: path),
+              isManagedTransfer(URL(fileURLWithPath: path)),
               let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
               let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
               fileSize <= Self.maxTransferBytes,
               let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else {
@@ -554,7 +587,8 @@ final class DesktopLanAccelServer: @unchecked Sendable {
             let rawQuery = String(target[target.index(after: qIdx)...])
             for pair in rawQuery.split(separator: "&") {
                 let kv = pair.split(separator: "=", maxSplits: 1)
-                let k = String(kv[0]).removingPercentEncoding ?? String(kv[0])
+                guard let key = kv.first else { continue }
+                let k = String(key).removingPercentEncoding ?? String(key)
                 let v = kv.count > 1 ? (String(kv[1]).removingPercentEncoding ?? String(kv[1])) : ""
                 if query[k] == nil { query[k] = v }
             }
@@ -603,6 +637,13 @@ final class DesktopLanAccelServer: @unchecked Sendable {
         return leaf
     }
 
+    private func isManagedTransfer(_ file: URL) -> Bool {
+        let directory = transfersDirectory.resolvingSymlinksInPath().path
+        let path = file.deletingLastPathComponent().resolvingSymlinksInPath().path
+        let resolvedFile = file.resolvingSymlinksInPath()
+        return path.hasPrefix(directory + "/") && resolvedFile.deletingLastPathComponent().path == path
+    }
+
     static func localLanAddresses() -> [String] {
         var result: [String] = []
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
@@ -612,22 +653,22 @@ final class DesktopLanAccelServer: @unchecked Sendable {
             while let ptr = cursor {
                 defer { cursor = ptr.pointee.ifa_next }
                 let flags = Int32(ptr.pointee.ifa_flags)
-                guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
+                guard (flags & IFF_UP) != 0, (flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) == 0,
                       let addr = ptr.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else {
                     continue
                 }
                 var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                 if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
                     let ip = String(cString: host)
-                    if !ip.hasPrefix("169.254."), !result.contains(ip) {
+                    let fields = ip.split(separator: ".").compactMap { UInt8($0) }
+                    if fields.count == 4,
+                       fields[0] == 10 || (fields[0] == 172 && (16...31).contains(fields[1]))
+                           || (fields[0] == 192 && fields[1] == 168),
+                       !result.contains(ip) {
                         result.append(ip)
                     }
                 }
             }
-        }
-        let hostName = ProcessInfo.processInfo.hostName
-        if !hostName.isEmpty, hostName.hasSuffix(".local"), !result.contains(hostName) {
-            result.append(hostName)
         }
         return result
     }

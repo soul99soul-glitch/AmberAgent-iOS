@@ -43,6 +43,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         let workItemId: String
         let targetDeviceId: String?
         let startedAtMs: Int64
+        let acceptance: Task<Void, Never>
     }
 
     @ObservationIgnored private var seenCallIds: [String] = []
@@ -116,8 +117,6 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         sseConnected = connected
         guard transport != nil else { return }
         if connected {
-            loopTask?.cancel()
-            loopTask = nil
             state = .live
             Task { @MainActor [weak self] in
                 await self?.announceCapabilities()
@@ -170,14 +169,15 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
     }
 
     private func runLoop(generation: UUID) async {
-        while generation == self.generation, !Task.isCancelled {
+        defer { if generation == self.generation { loopTask = nil } }
+        while generation == self.generation, !Task.isCancelled, !sseConnected {
             guard let transport else { return }
             do {
                 if needsAnnouncement {
                     needsAnnouncement = false
                     try await publishCapabilities(to: transport, generation: generation)
                 }
-                guard generation == self.generation else { return }
+                guard generation == self.generation, !sseConnected else { return }
                 state = .live
                 let items = try await transport.pollDeviceCalls(waitSeconds: pollWaitSeconds)
                 guard generation == self.generation else { return }
@@ -201,7 +201,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
                 handleRevoked(generation: generation)
                 return
             } catch {
-                guard generation == self.generation, !Task.isCancelled else { return }
+                guard generation == self.generation, !Task.isCancelled, !sseConnected else { return }
                 needsAnnouncement = true
                 state = .offline(error.localizedDescription)
                 try? await Task.sleep(for: .seconds(backoffSeconds))
@@ -222,45 +222,47 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
             payload = await executor.execute(item)
         }
         guard generation == self.generation, !Task.isCancelled else { return }
-        // Track accepted `mac_run_task` work items so we post the terminal `completed`/`failed` result when settled.
-        if item.tool == "mac_run_task",
-           payload.status == "accepted",
-           let workItemId = payload.result.objectValue?["workItemId"]?.stringValue,
-           !workItemId.isEmpty {
-            let requesterId = item.args["targetDeviceId"]?.stringValue ?? item.args["requesterDeviceId"]?.stringValue
-            pendingMacRunTasks[workItemId] = PendingMacRunTask(
-                callId: item.callId,
-                workItemId: workItemId,
-                targetDeviceId: requesterId,
-                startedAtMs: startedAtMs
-            )
-        }
         handledCallsCount += 1
-        do {
-            _ = try await transport.submitDeviceCallResult(callId: item.callId, payload: payload)
-        } catch DesktopCloudError.unauthorized {
-            handleRevoked(generation: generation)
-        } catch {
-            guard generation == self.generation, !Task.isCancelled,
-                  Int64(Date().timeIntervalSince1970 * 1_000) < item.deadlineAt else { return }
-            // A lost response may already have been accepted. Replay once before expiry.
-            if payload.status == "ok", let consentKey {
-                guard executor.consentStore.consentMap[consentKey] == true else { return }
-                if (consentKey == "mailRead" || consentKey == "mailWatch"),
-                   binding != executor.consentStore.gmailAccountBinding || destination != executor.consentStore.state.mailModelDestination { return }
-            }
+        func submit() async {
+            guard generation == self.generation, !Task.isCancelled else { return }
             do {
                 _ = try await transport.submitDeviceCallResult(callId: item.callId, payload: payload)
             } catch DesktopCloudError.unauthorized {
                 handleRevoked(generation: generation)
-            } catch { }
+            } catch {
+                guard generation == self.generation, !Task.isCancelled,
+                      Int64(Date().timeIntervalSince1970 * 1_000) < item.deadlineAt else { return }
+                // A lost response may already have been accepted. Replay once before expiry.
+                if payload.status == "ok", let consentKey {
+                    guard executor.consentStore.consentMap[consentKey] == true else { return }
+                    if (consentKey == "mailRead" || consentKey == "mailWatch"),
+                       binding != executor.consentStore.gmailAccountBinding || destination != executor.consentStore.state.mailModelDestination { return }
+                }
+                do {
+                    _ = try await transport.submitDeviceCallResult(callId: item.callId, payload: payload)
+                } catch DesktopCloudError.unauthorized {
+                    handleRevoked(generation: generation)
+                } catch { }
+            }
+        }
+        if item.tool == "mac_run_task", payload.status == "accepted",
+           let workItemId = payload.result.objectValue?["workItemId"]?.stringValue, !workItemId.isEmpty {
+            let acceptance = Task { await submit() }
+            pendingMacRunTasks[workItemId] = PendingMacRunTask(
+                callId: item.callId, workItemId: workItemId,
+                targetDeviceId: item.args["targetDeviceId"]?.stringValue ?? item.args["requesterDeviceId"]?.stringValue,
+                startedAtMs: startedAtMs, acceptance: acceptance
+            )
+            await acceptance.value
+        } else {
+            await submit()
         }
         if generation == self.generation, wasPaused != executor.consentStore.state.mailPausedReason {
             await announceCapabilities()
         }
     }
 
-    /// Stage 2 terminal callback for an accepted `mac_run_task`: posts `status: "completed" | "failed"`,
+    /// Stage 2 terminal callback for an accepted `mac_run_task`: posts `status: "ok" | "error"`,
     /// `result.summary`, and inline (<= 64 KiB) or relay-uploaded (> 64 KiB) `attachments` to
     /// `POST /v2/devices/self/calls/{callId}/result`.
     @discardableResult
@@ -277,6 +279,8 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         }
         let gen = generation
         let elapsedMs = max(0, Int64(Date().timeIntervalSince1970 * 1_000) - pending.startedAtMs)
+        await pending.acceptance.value
+        guard generation == gen, !Task.isCancelled else { return false }
         let finalPayload = await executor.buildMacTaskFinalResultPayload(
             workItemId: pending.workItemId,
             succeeded: succeeded,

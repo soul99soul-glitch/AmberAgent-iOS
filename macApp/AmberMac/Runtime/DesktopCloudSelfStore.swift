@@ -1303,7 +1303,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
             case CrossDeviceToolNames.deviceCall:
                 guard let deviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceId.isEmpty,
                       let tool = (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !tool.isEmpty else {
-                    return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "invalid_args", "message": "缺少 deviceId 或 tool 参数"]])
+                    return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "invalid_args", "message": "请选择要调用的设备和能力"]])
                 }
                 let rawArgs = (args["arguments"] as? [String: Any]) ?? [:]
                 let jsonArgs = rawArgs.mapValues(CrossDeviceJSONValue.fromAny)
@@ -1347,13 +1347,14 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                         errorMessage: "当前云端版本暂不支持直接调用其他设备"
                     )
                     return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "unsupported", "message": "当前云端版本暂不支持直接调用其他设备"]])
-                case .failure(let err):
+                case .failure:
+                    let message = "暂时无法联系目标设备，请重试"
                     await finishLocalOrchestrationStep(
                         handle: stepHandle,
                         response: nil,
-                        errorMessage: err.localizedDescription
+                        errorMessage: message
                     )
-                    return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "call_failed", "message": err.localizedDescription]])
+                    return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "call_failed", "message": message]])
                 }
 
             case DesktopCrossDevicePhase2ToolNames.deviceScreenRecord:

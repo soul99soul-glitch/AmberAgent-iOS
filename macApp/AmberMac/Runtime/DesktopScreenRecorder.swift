@@ -107,6 +107,10 @@ struct SystemDesktopScreenRecordingBackend: DesktopScreenRecordingBackend {
             .appendingPathComponent("AmberMacCrossDeviceMedia", isDirectory: true)
             .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var keepRecording = false
+        defer {
+            if !keepRecording { try? FileManager.default.removeItem(at: dir) }
+        }
         let videoURL = dir.appendingPathComponent("mac-screen-\(seconds)s.mp4")
 
         let bitrate = DesktopScreenRecorder.targetBitrate(forSeconds: seconds, maxBytes: maxBytes)
@@ -131,18 +135,19 @@ struct SystemDesktopScreenRecordingBackend: DesktopScreenRecordingBackend {
             }
         }
         guard fileSize > 0, fileSize <= maxBytes else {
-            try? FileManager.default.removeItem(at: finalURL)
             throw DesktopScreenRecordError.exceedsSizeLimit
         }
 
         let posterURL = dir.appendingPathComponent("mac-screen-poster.jpg")
         let posterPath = await extractPosterJPEG(videoURL: finalURL, destinationURL: posterURL) ? posterURL.path : nil
         let actualDurationMs = await assetDurationMs(videoURL: finalURL) ?? recordedMs
+        try Task.checkCancellation()
+        keepRecording = true
 
         return DesktopScreenRecordOutput(
             videoPath: finalURL.path,
             posterPath: posterPath,
-            durationMs: max(500, actualDurationMs),
+            durationMs: min(seconds * 1_000, max(1, actualDurationMs)),
             sizeBytes: fileSize
         )
     }
@@ -190,9 +195,17 @@ struct SystemDesktopScreenRecordingBackend: DesktopScreenRecordingBackend {
         guard writer.startWriting() else {
             throw DesktopScreenRecordError.recordingFailed("无法开始写入录屏文件")
         }
+        defer {
+            if writer.status == .writing { writer.cancelWriting() }
+        }
         try await stream.startCapture()
-        try await Task.sleep(for: .seconds(seconds))
-        try? await stream.stopCapture()
+        do {
+            try await Task.sleep(for: .seconds(seconds))
+        } catch {
+            try? await stream.stopCapture()
+            throw error
+        }
+        try await stream.stopCapture()
         sink.finishAppending()
         await writer.finishWriting()
         guard writer.status == .completed else {

@@ -84,6 +84,11 @@ import Foundation
             self?.handleDialogueApprovalUpdate(conversationID: conversationID, approval: approval)
             self?.cloudSelf?.macCloudBridge?.handleUnattendedApprovalChange(conversationID: conversationID, approval: approval)
         }
+        tasks.onUnattendedApprovalDecision = { [weak self] runID, toolCallId, allow, answer in
+            self?.cloudSelf?.macCloudBridge?.handleUnattendedApprovalDecision(
+                runID: runID, toolCallId: toolCallId, allow: allow, answer: answer
+            )
+        }
         let dialogueCoordinator = DesktopMacDialogueCoordinator(
             fileURL: directory.appendingPathComponent("mac-dialogue-state.json"),
             soulRevisionProvider: { [weak agentSoul] in agentSoul?.revision ?? 0 }
@@ -134,10 +139,30 @@ import Foundation
                 bridge.scheduleExternalSessionsPush(delaySeconds: 2.0)
             }
         }
-        cloudSelf?.deviceToolLoop?.executor.runMacTask = { [weak dialogueCoordinator] callId, task in
+        cloudSelf?.deviceToolLoop?.executor.runMacTask = { [weak self, weak dialogueCoordinator] callId, task, relayIds in
             guard let dialogueCoordinator else { throw DesktopDialogueError.storageUnavailable }
+            var attachments: [DesktopDialogueAttachmentInput] = []
+            if !relayIds.isEmpty {
+                guard let cloud = self?.cloudSelf, let client = cloud.activeCloudClient else { throw DesktopCloudError.unreachable }
+                var attachmentBytes: Int64 = 0
+                for id in relayIds {
+                    let item = try await client.getRelayItem(id: id)
+                    guard cloud.activeCloudClient === client, item.id == id,
+                          item.byteSize > 0, item.byteSize <= RelayStore.maxItemBytes else {
+                        throw DesktopDialogueError.invalidAttachment
+                    }
+                    attachmentBytes += item.byteSize
+                    guard attachmentBytes <= RelayStore.maxItemBytes else { throw DesktopDialogueError.attachmentTooLarge }
+                    attachments.append(.init(
+                        relayId: item.id, mimeType: item.mimeType, filename: item.filename,
+                        dataBase64: item.dataBase64, text: item.text
+                    ))
+                }
+                guard cloud.deviceToolConsent.macRunTask else { return nil }
+            }
+            try Task.checkCancellation()
             let (_, receipt) = try dialogueCoordinator.submit(deviceId: "cloud", requestId: callId,
-                text: task, kind: "message", conversationId: callId)
+                text: task, kind: "message", conversationId: callId, attachments: attachments)
             return receipt.workItemIds.first
         }
         dialogueCoordinator.onWorkItemSettled = { [weak self] workItemId, outcome, text, artifacts in

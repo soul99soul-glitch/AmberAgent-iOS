@@ -236,6 +236,11 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(reported.count, 1)
         XCTAssertEqual(reported.first?.id, canonicalId)
 
+        let unrelated = await bridge.applyCloudApprovalResolution(
+            DesktopSSEApprovalResolvedPayload(id: "other-approval", status: "approved", toolCallId: "tc-l3")
+        )
+        XCTAssertFalse(unrelated)
+
         // 2) D6: Phone approves Mac L3 remotely via cloud SSE `approval.resolved` -> Mac honors approval!
         let applied = await bridge.applyCloudApprovalResolution(
             DesktopSSEApprovalResolvedPayload(id: canonicalId, status: "approved", actorDeviceId: "ios-1", toolCallId: "tc-l3")
@@ -247,6 +252,23 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         } else {
             decisionTask.cancel()
         }
+
+        tasks.onUnattendedApproval = { bridge.handleUnattendedApprovalChange(conversationID: $0, approval: $1) }
+        tasks.onUnattendedApprovalDecision = { bridge.handleUnattendedApprovalDecision(runID: $0, toolCallId: $1, allow: $2, answer: $3) }
+        let localConversation = UUID()
+        tasks.unattendedConversations[localConversation] = "核对操作"
+        let localRun = try await tasks.begin(conversationID: localConversation, title: "核对操作", cancel: {})
+        try await tasks.requestApproval(runID: localRun, approval: approval)
+        let denied = await tasks.decide(runID: localRun, allow: false)?.value
+        XCTAssertEqual(denied, true)
+        let localApprovalId = DesktopCloudMacBridge.canonicalApprovalId(runID: localRun, toolCallId: approval.id)
+        try await Task.sleep(for: .milliseconds(100))
+        let localResolution = await transport.resolvedApprovals.first
+        XCTAssertEqual(localResolution?.id, localApprovalId)
+        XCTAssertEqual(localResolution?.request.decision, "deny")
+        XCTAssertNil(localResolution?.request.biometricVerified)
+        tasks.onUnattendedApproval = nil
+        tasks.onUnattendedApprovalDecision = nil
 
         // 3) `mac_schedule_control` creates & toggles a schedule and pushes tasks snapshot with executionHost = "mac"
         let createOutcome = await bridge.executeScheduleControl(args: [
@@ -300,13 +322,15 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
             port: 0,
             ticketStore: ticketStore,
             transfersDirectory: dir.appendingPathComponent("transfers", isDirectory: true),
-            tlsIdentityURL: dir.appendingPathComponent("lan.p12")
+            tlsIdentityURL: dir.appendingPathComponent("lan.p12"),
+            bindAddresses: ["127.0.0.1"]
         )
         try server.start()
         defer { server.stop() }
 
         let port = try XCTUnwrap(server.currentPort)
         let fp = try XCTUnwrap(server.currentFingerprint)
+        XCTAssertEqual(server.currentDescriptor()?.addresses, ["127.0.0.1"])
         let secret = "super-random-secret-value-123456"
         let hash = DesktopLanTicketStore.sha256Hex(secret)
 
@@ -344,7 +368,7 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
             ticketStore.validate(headerValue: "lan_up_1.\(secret)", expectedTicketId: "lan_up_1", requiredScope: "screen_peek"),
             .forbiddenScope
         )
-        clock.advance(120_000)
+        clock.advance(60_000)
         XCTAssertEqual(
             ticketStore.validate(headerValue: "lan_up_1.\(secret)", expectedTicketId: "lan_up_1", requiredScope: "file_upload"),
             .expired
@@ -420,7 +444,7 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         loop.detach()
     }
 
-    // MARK: - 8. `mac_run_task` Two-Phase Result Callback (Accepted -> Terminal Completed/Failed + Inline/Relay Artifacts)
+    // MARK: - 8. `mac_run_task` Two-Phase Result Callback (Accepted -> OK/Error + Inline/Relay Artifacts)
 
     func testMacRunTaskSubmitsAcceptanceThenFinalResultWithInlineAndRelayArtifacts() async throws {
         let suite = "amber.xdev2.macruntask.\(UUID().uuidString)"
@@ -430,7 +454,11 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         let consent = DesktopDeviceToolConsentStore(defaults: defaults)
         consent.macRunTask = true
         let executor = DesktopDeviceToolExecutor(consentStore: consent)
-        executor.runMacTask = { callId, _ in "wk-\(callId)" }
+        var receivedInputRelayIds: [[String]] = []
+        executor.runMacTask = { callId, _, inputRelayIds in
+            receivedInputRelayIds.append(inputRelayIds)
+            return "wk-\(callId)"
+        }
 
         var uploadedRelayCalls: [(targetDeviceId: String?, kind: String, mimeType: String, filename: String, size: Int)] = []
         executor.uploadRelayMedia = { targetDeviceId, kind, mimeType, filename, data in
@@ -450,6 +478,7 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
             args: [
                 "task": .string("整理合同并生成 PDF 摘要"),
                 "targetDeviceId": .string("ios-1"),
+                "inputRelayIds": .array([.string("rly_input_pdf")]),
             ],
             deadlineAt: Int64(Date().timeIntervalSince1970 * 1_000) + 60_000
         )
@@ -462,6 +491,7 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(afterAccept[0].payload.status, "accepted")
         XCTAssertEqual(afterAccept[0].payload.result.objectValue?["accepted"]?.boolValue, true)
         XCTAssertEqual(afterAccept[0].payload.result.objectValue?["workItemId"]?.stringValue, "wk-call-mac-42")
+        XCTAssertEqual(receivedInputRelayIds, [["rly_input_pdf"]])
 
         // 2) Settle task with one small artifact (<= 64 KiB -> inline) and one large artifact (> 64 KiB -> uploaded to /v2/relay/items)
         let smallBytes = Data("合同要点：1. 付款周期 30 天\n2. 违约金上限 10%".utf8)
@@ -482,7 +512,7 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(allSubmissions.count, 2)
         let finalSubmission = allSubmissions[1]
         XCTAssertEqual(finalSubmission.callId, "call-mac-42")
-        XCTAssertEqual(finalSubmission.payload.status, "completed")
+        XCTAssertEqual(finalSubmission.payload.status, "ok")
         let encodedBytes = try finalSubmission.payload.encodeJSONData().count
         XCTAssertLessThanOrEqual(encodedBytes, DesktopDeviceToolExecutor.maxPayloadBytes)
 
@@ -519,7 +549,7 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(secondAtt["sizeBytes"]?.intValue, largeBytes.count)
         XCTAssertNil(secondAtt["dataBase64"])
 
-        // 3) Verify failure path posts status = "failed" with summary
+        // 3) Failure carries only the summary and work item ID, without uploading partial artifacts.
         let failCall = DesktopDeviceCallItem(
             callId: "call-mac-fail",
             tool: "mac_run_task",
@@ -531,13 +561,19 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         let postedFail = await loop.completeMacRunTask(
             workItemId: "wk-call-mac-fail",
             succeeded: false,
-            summary: "编译失败：缺少依赖"
+            summary: "编译失败：缺少依赖",
+            detailText: "不应随失败回执发送的内部详情",
+            artifacts: [DesktopMacTaskOutputArtifact(name: "partial.pdf", mimeType: "application/pdf", data: largeBytes)]
         )
         XCTAssertTrue(postedFail)
         let afterFail = await transport.submissions
         XCTAssertEqual(afterFail.last?.callId, "call-mac-fail")
-        XCTAssertEqual(afterFail.last?.payload.status, "failed")
-        XCTAssertEqual(afterFail.last?.payload.result.objectValue?["summary"]?.stringValue, "编译失败：缺少依赖")
+        XCTAssertEqual(afterFail.count, 4)
+        XCTAssertEqual(afterFail.last?.payload.status, "error")
+        XCTAssertEqual(afterFail.last?.payload.result.objectValue, [
+            "summary": .string("编译失败：缺少依赖"), "workItemId": .string("wk-call-mac-fail"),
+        ])
+        XCTAssertEqual(uploadedRelayCalls.count, 1)
 
         loop.detach()
     }
@@ -596,8 +632,15 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         )
         await store.finishLocalOrchestrationStep(
             handle: h2,
-            response: CrossDeviceCallResponse(callId: "c2", status: "completed", result: .object(["summary": .string("已输出 5 条重点")])),
+            response: CrossDeviceCallResponse(callId: "c2", status: "pending"),
             errorMessage: nil
+        )
+        XCTAssertEqual(store.activeOrchestrationsByConversation[convHex]?.payload.steps.last?.status, .running)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        _ = await store.insertDeviceCallReceipt(
+            .init(callId: "c2", result: .object(["summary": .string("已输出 5 条重点")])),
+            owner: .init(conversationId: convHex, deviceId: "mac-1", deviceName: "MacBook Pro", tool: "mac_run_task"),
+            now: nowMs
         )
 
         let updatedConv = try XCTUnwrap(workspace.conversations.first(where: { $0.id == conv.id }))
@@ -752,6 +795,42 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(msg.crossDeviceScreenVideoPayload?.videoRef, "/tmp/fake-screen.mp4")
         XCTAssertEqual(msg.crossDeviceScreenVideoPayload?.posterRef, "/tmp/fake-poster.jpg")
         XCTAssertEqual(msg.crossDeviceScreenVideoPayload?.durationMs, 6_000)
+
+        // Remote results are requester-scoped video relays and never contain a Mac-local path.
+        let videoURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
+        let videoBytes = Data(repeating: 0x17, count: 512)
+        try videoBytes.write(to: videoURL)
+        defer { try? FileManager.default.removeItem(at: videoURL) }
+        executor.screenRecorder = DesktopScreenRecorder(backend: FakeScreenRecordingBackend(
+            granted: true, requestResult: false, sizeBytes: Int64(videoBytes.count), videoPath: videoURL.path, posterPath: nil
+        ))
+        var uploadKind: String?
+        executor.uploadRelayMedia = { targetDeviceId, kind, mimeType, _, data in
+            XCTAssertEqual(targetDeviceId, "ios-requester")
+            XCTAssertEqual(mimeType, "video/mp4")
+            XCTAssertEqual(data, videoBytes)
+            uploadKind = kind
+            return "rly_screen_video"
+        }
+        let result = await executor.execute(DesktopDeviceCallItem(
+            callId: "screen-record-30", tool: "screen.record",
+            args: ["seconds": .int(30), "targetDeviceId": .string("ios-requester")],
+            deadlineAt: Int64(Date().timeIntervalSince1970 * 1_000) + 60_000
+        ))
+        XCTAssertEqual(result.status, "ok")
+        XCTAssertEqual(uploadKind, "video")
+        XCTAssertEqual(result.result.objectValue?["relayId"]?.stringValue, "rly_screen_video")
+        XCTAssertEqual(result.result.objectValue?["durationMs"]?.intValue, 30_000)
+        XCTAssertNil(result.result.objectValue?["localPath"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: videoURL.path))
+
+        let owner = CrossDevicePendingCall(conversationId: "conv-mac-origin", deviceId: "mac-target", deviceName: "另一台 Mac", tool: "screen.record")
+        let inserted = await store.insertDeviceCallReceipt(.init(callId: "late-video", result: .object([
+            "relayId": .string("rly_remote_video"), "posterRef": .string("rly_remote_poster"), "durationMs": .int(30_000),
+        ])), owner: owner, now: 1_000)
+        XCTAssertTrue(inserted)
+        XCTAssertEqual(capturedCard?.cardId, "screen:record:late-video")
+        XCTAssertEqual(capturedVideo?.videoRef, "rly_remote_video")
     }
 }
 
@@ -782,6 +861,7 @@ private final class NoopScheduleActivity: DesktopScheduleActivity {
 
 private actor MockMacReportingTransport: DesktopCloudMacReportingTransport {
     var reportedApprovals: [DesktopMacApprovalReportRequest] = []
+    var resolvedApprovals: [(id: String, request: DesktopApprovalResolveRequest)] = []
     var lastTasksSnapshot: DesktopMacTasksSnapshotRequest?
     var lastExternalSessions: DesktopMacExternalSessionsRequest?
     var return404 = false
@@ -796,6 +876,7 @@ private actor MockMacReportingTransport: DesktopCloudMacReportingTransport {
 
     func resolveApproval(id: String, request: DesktopApprovalResolveRequest, trustedForeground: Bool, biometricVerified: Bool) async throws -> DesktopApprovalResolveResponse {
         if return404 { throw DesktopCloudError.notFound }
+        resolvedApprovals.append((id, request))
         return DesktopApprovalResolveResponse(resolved: true, id: id, status: "approved")
     }
 
@@ -816,13 +897,15 @@ private struct FakeScreenRecordingBackend: DesktopScreenRecordingBackend {
     var granted: Bool
     var requestResult: Bool
     var sizeBytes: Int64
+    var videoPath = "/tmp/fake-screen.mp4"
+    var posterPath: String? = "/tmp/fake-poster.jpg"
 
     func hasPermission() -> Bool { granted }
     func requestPermission() -> Bool { requestResult }
     func recordMainDisplay(seconds: Int, maxBytes: Int64) async throws -> DesktopScreenRecordOutput {
         DesktopScreenRecordOutput(
-            videoPath: "/tmp/fake-screen.mp4",
-            posterPath: "/tmp/fake-poster.jpg",
+            videoPath: videoPath,
+            posterPath: posterPath,
             durationMs: seconds * 1_000,
             sizeBytes: sizeBytes
         )
