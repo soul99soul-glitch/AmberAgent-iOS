@@ -102,6 +102,11 @@ enum CrossDeviceJSONValue: Codable, Equatable, Hashable, Sendable {
         return nil
     }
 
+    var intValue: Int? {
+        if case .int(let value) = self { return Int(exactly: value) }
+        return nil
+    }
+
     var stringValue: String? {
         if case .string(let value) = self { return value }
         return nil
@@ -190,6 +195,7 @@ struct CrossDeviceHandoffOriginPointer: Codable, Equatable, Hashable, Sendable {
     var sourceDeviceId: String
     var sourceDeviceName: String
     var sourceConversationId: String
+    var importedThroughMessageId: String? = nil
 }
 
 enum IOSHandoffOriginStore {
@@ -399,10 +405,18 @@ struct CrossDeviceInboxCallReceipt: Codable, Equatable, Hashable, Identifiable, 
 
 /// The cloud receipt does not echo the requester’s conversation or target.
 struct CrossDevicePendingCall: Codable {
+    struct Orchestration: Codable {
+        let card: CrossDeviceCard
+        let stepId: String
+        let isFinalStep: Bool
+        let finalSummary: String?
+    }
+
     let conversationId: String
     let deviceId: String
     let deviceName: String
     let tool: String
+    var orchestration: Orchestration? = nil
 
     private static func storageKey(deviceId: String) -> String {
         "crossDevice.pendingCalls.\(deviceId)"
@@ -418,17 +432,18 @@ struct CrossDevicePendingCall: Codable {
     }
 
     func card(for receipt: CrossDeviceInboxCallReceipt, now: Int64) -> CrossDeviceCard {
-        let detail = receipt.error?.message ?? ["output", "summary", "text", "message"]
-            .lazy.compactMap { receipt.result?.objectValue?[$0]?.stringValue }.first ?? (receipt.status == "completed" ? "设备已完成调用" : "设备未能完成调用")
-        let attachments = receipt.result?.objectValue?["relayId"]?.stringValue.map {
-            [CrossDeviceCardAttachment(name: "返回的文件",
-                mimeType: receipt.result?.objectValue?["mimeType"]?.stringValue ?? "application/octet-stream", relayId: $0)]
-        }
+        let accepted = tool == "mac_run_task" && receipt.result?.objectValue?["accepted"] == .bool(true)
+        let status: CrossDeviceCard.Status = accepted ? .running : (receipt.status == "completed" ? .done : .failed)
+        let result = receipt.result?.objectValue
+        let summary = ["summary", "output", "text", "message"]
+            .lazy.compactMap { result?[$0]?.stringValue }.first
+            ?? (accepted ? "Mac 已接手任务" : (status == .done ? "设备已完成调用" : "设备未能完成调用"))
         return CrossDeviceCard(kind: .result, cardId: "device-call:\(receipt.callId)",
             sourceDeviceId: deviceId, sourceDeviceName: deviceName, title: CrossDeviceCapabilityDisplay.humanLabel(for: tool),
-            status: receipt.status == "completed" ? .done : .failed, createdAt: now,
-            payload: CrossDeviceCardPayload(targetLabel: deviceName, summary: String(detail.prefix(160)),
-                detailText: detail, attachments: attachments))
+            status: status, createdAt: now,
+            payload: CrossDeviceCardPayload(targetLabel: deviceName, summary: String(summary.prefix(160)),
+                detailText: result?["detailText"]?.stringValue ?? summary,
+                attachments: CrossDeviceCardAttachment.deviceCallAttachments(from: result)))
     }
 }
 
@@ -765,6 +780,30 @@ struct CrossDeviceCardAttachment: Codable, Equatable, Hashable, Identifiable, Se
     var localPath: String? = nil
 
     var id: String { "\(name):\(relayId ?? localPath ?? mimeType)" }
+
+    static func deviceCallAttachments(from result: [String: CrossDeviceJSONValue]?) -> [Self]? {
+        guard let result else { return nil }
+        if case .array(let entries) = result["attachments"] {
+            let attachments: [Self] = entries.compactMap { entry in
+                guard let fields = entry.objectValue else { return nil }
+                let name = fields["name"]?.stringValue ?? "返回的文件"
+                let mimeType = fields["mimeType"]?.stringValue ?? "application/octet-stream"
+                let sizeBytes = fields["sizeBytes"]?.intValue.map(Int64.init)
+                if let relayId = fields["relayId"]?.stringValue, !relayId.isEmpty {
+                    return Self(name: name, mimeType: mimeType, sizeBytes: sizeBytes, relayId: relayId)
+                }
+                guard let base64 = fields["dataBase64"]?.stringValue,
+                      let data = Data(base64Encoded: base64), !data.isEmpty else { return nil }
+                let path = MacGatewayStore.persistCrossDeviceMedia(data: data, mimeType: mimeType, preferredName: name)
+                guard !path.isEmpty else { return nil }
+                return Self(name: name, mimeType: mimeType, sizeBytes: Int64(data.count), localPath: path)
+            }
+            if !attachments.isEmpty { return attachments }
+        }
+        guard let relayId = result["relayId"]?.stringValue, !relayId.isEmpty else { return nil }
+        return [Self(name: result["filename"]?.stringValue ?? "返回的文件",
+                     mimeType: result["mimeType"]?.stringValue ?? "application/octet-stream", relayId: relayId)]
+    }
 }
 
 struct CrossDeviceOrchestrationStep: Codable, Equatable, Hashable, Identifiable, Sendable {

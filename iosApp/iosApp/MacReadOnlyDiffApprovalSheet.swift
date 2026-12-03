@@ -46,6 +46,7 @@ struct MacReadOnlyDiffApprovalSheet: View {
     /// Only fall back to local-only notice if a legacy gateway explicitly rejected this callId with HTTP 403.
     private var isLocalApprovalRequired: Bool {
         store.localApprovalOnlyCallIds.contains(item.toolCallId)
+            || (item.endpointRole == .mac && item.requiresLocalApproval)
     }
 
     private var requiresBiometricConfirmation: Bool {

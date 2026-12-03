@@ -195,7 +195,7 @@ private struct AmberMacSlotSettingsContent: View {
                         },
                         onHandoff: { device in
                             Task {
-                                if let draft = await cloudStore.activeConversationFullHandoffProvider?(device.deviceId, nil, nil) {
+                                if let draft = await cloudStore.activeConversationFullHandoffProvider?(device.deviceId, nil, nil, false) {
                                     _ = await cloudStore.createUnifiedConversationHandoff(draft)
                                 }
                             }
@@ -290,7 +290,7 @@ private struct AmberMacSlotSettingsContent: View {
                         },
                         onHandoff: { device in
                             Task {
-                                if let draft = await cloudStore.activeConversationFullHandoffProvider?(device.deviceId, nil, nil) {
+                                if let draft = await cloudStore.activeConversationFullHandoffProvider?(device.deviceId, nil, nil, false) {
                                     _ = await cloudStore.createUnifiedConversationHandoff(draft)
                                 }
                             }

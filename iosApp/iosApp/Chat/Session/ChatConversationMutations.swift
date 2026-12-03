@@ -565,13 +565,15 @@ extension ChatViewModel {
         if isCurrentConversation(owner.conversationId) {
             bumpMessageRevision(reason: .assistantStreamClosed)
         }
+        let importedThrough = owner.messages.last.map(ChatMessageProjector.messageId(for:))
         let persisted = await persistMessages(state: owner)
         if persisted, let convId = owner.conversationId {
             let origin = CrossDeviceHandoffOriginPointer(
                 handoffId: handoff.id,
                 sourceDeviceId: handoff.sourceDeviceId,
                 sourceDeviceName: sourceName,
-                sourceConversationId: handoff.resolvedConversationId ?? ""
+                sourceConversationId: handoff.resolvedConversationId ?? "",
+                importedThroughMessageId: importedThrough
             )
             IOSHandoffOriginStore.save(origin, for: convId.toHexDashString())
         }

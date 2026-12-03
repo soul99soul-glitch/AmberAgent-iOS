@@ -1099,37 +1099,22 @@ extension ChatView {
 
         Task { @MainActor in
             defer { composerState.isSubmittingCloudDialogue = false }
-            var inputRelayIds: [CrossDeviceJSONValue] = []
+            let inputRelayIds: [CrossDeviceJSONValue]
             do {
-                if !pendingImages.isEmpty || pendingFile != nil {
-                    let prepared = try await IOSDialogueAttachmentUploader.prepareAttachments(
-                        imageDataURLs: pendingImages.map(\.dataUrl),
-                        selectedFile: pendingFile,
-                        client: cloudClient
-                    )
-                    for item in prepared {
-                        if let relayId = item.relayId, !relayId.isEmpty {
-                            inputRelayIds.append(.string(relayId))
-                        } else if let b64 = item.dataBase64, !b64.isEmpty {
-                            let kind = item.mimeType.hasPrefix("image/") ? "image" : "file"
-                            let meta = try await cloudClient.createRelayItem(
-                                IOSRelayItemCreateRequest(
-                                    kind: kind,
-                                    targetDeviceId: macDevice.deviceId,
-                                    mimeType: item.mimeType,
-                                    filename: item.filename,
-                                    dataBase64: b64,
-                                    ttlSeconds: 900
-                                )
-                            )
-                            inputRelayIds.append(.string(meta.id))
-                        }
-                    }
-                }
+                let prepared = try await IOSDialogueAttachmentUploader.prepareAttachments(
+                    imageDataURLs: pendingImages.map(\.dataUrl),
+                    selectedFile: pendingFile,
+                    client: cloudClient,
+                    targetDeviceId: macDevice.deviceId
+                )
+                inputRelayIds = prepared.compactMap { $0.relayId.map(CrossDeviceJSONValue.string) }
             } catch {
-                composerState.cloudDialogueErrorMessage = error.localizedDescription
+                if currentConversationIdString == conversationId {
+                    composerState.cloudDialogueErrorMessage = macGatewayL("附件发送失败，草稿已保留，请重试")
+                }
                 return
             }
+            guard store.client === cloudClient, currentConversationIdString == conversationId else { return }
 
             var callArgs: [String: CrossDeviceJSONValue] = [
                 "task": .string(text),
@@ -1147,30 +1132,29 @@ extension ChatView {
             )
             switch result {
             case .success(let response):
-                viewModel.inputText = ""
-                clearSentDialogueAttachments(images: pendingImages, file: pendingFile)
-                let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
-                let status: CrossDeviceCard.Status = switch response.status {
-                case "completed", "ok": .done
-                case "pending", "running": .running
-                default: .failed
+                let isCurrent = currentConversationIdString == conversationId
+                guard response.status == "pending" || response.status == "completed" || response.status == "ok" else {
+                    if isCurrent {
+                        composerState.cloudDialogueErrorMessage = macGatewayL("Mac 暂时无法接手任务，草稿已保留")
+                    }
+                    return
                 }
+                if isCurrent, store.client === cloudClient {
+                    if (composerInputController.currentText() ?? viewModel.inputText).trimmingCharacters(in: .whitespacesAndNewlines) == text {
+                        viewModel.inputText = ""
+                    }
+                    clearSentDialogueAttachments(images: pendingImages, file: pendingFile)
+                }
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+                let accepted = response.result?.objectValue?["accepted"] == .bool(true)
+                let status: CrossDeviceCard.Status = response.status == "pending" || accepted ? .running : .done
                 let output = response.error?.message
                     ?? ["output", "summary", "text", "message"]
                         .lazy
                         .compactMap { response.result?.objectValue?[$0]?.stringValue }
                         .first
-                    ?? (status == .running ? "已交给 \(macDevice.deviceName) 执行，完成后结果会自动回到当前对话。" : "Mac 已完成任务")
-                var attachments: [CrossDeviceCardAttachment]? = nil
-                if let relayId = response.result?.objectValue?["relayId"]?.stringValue, !relayId.isEmpty {
-                    attachments = [
-                        CrossDeviceCardAttachment(
-                            name: response.result?.objectValue?["filename"]?.stringValue ?? "返回的文件",
-                            mimeType: response.result?.objectValue?["mimeType"]?.stringValue ?? "application/octet-stream",
-                            relayId: relayId
-                        )
-                    ]
-                }
+                    ?? (status == .running ? "已交给 \(macDevice.deviceName) 执行" : "Mac 已完成任务")
+                let outputFields = response.result?.objectValue
                 let card = CrossDeviceCard(
                     kind: .result,
                     cardId: "device-call:\(response.callId)",
@@ -1182,13 +1166,19 @@ extension ChatView {
                     payload: CrossDeviceCardPayload(
                         targetLabel: macDevice.deviceName,
                         summary: String(output.prefix(160)),
-                        detailText: output,
-                        attachments: attachments
+                        detailText: outputFields?["detailText"]?.stringValue ?? output,
+                        attachments: CrossDeviceCardAttachment.deviceCallAttachments(from: outputFields)
                     )
                 )
                 _ = await viewModel.appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: conversationId)
-            case .failure(let error):
-                composerState.cloudDialogueErrorMessage = error.localizedDescription
+            case .failure(MacGatewayError.notFound):
+                if currentConversationIdString == conversationId {
+                    composerState.cloudDialogueErrorMessage = macGatewayL("当前云端暂不支持交给 Mac，草稿已保留")
+                }
+            case .failure:
+                if currentConversationIdString == conversationId {
+                    composerState.cloudDialogueErrorMessage = macGatewayL("暂时无法交给 Mac，草稿已保留，请重试")
+                }
             }
         }
     }

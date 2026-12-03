@@ -181,7 +181,7 @@ struct MacGatewaySettingsView: View {
                         },
                         onHandoff: { device in
                             Task {
-                                if let draft = await store.activeConversationFullHandoffProvider?(device.deviceId, nil, nil) {
+                                if let draft = await store.activeConversationFullHandoffProvider?(device.deviceId, nil, nil, false) {
                                     _ = await store.createUnifiedConversationHandoff(draft)
                                 } else {
                                     store.notice = MacGatewayStore.Notice(text: L("当前对话暂无可接力内容"), isError: true)
@@ -1149,7 +1149,7 @@ struct MacGatewaySettingsView: View {
 
     private func initiateConversationHandoff(targetDeviceId: String?) {
         Task {
-            if let draft = await store.activeConversationFullHandoffProvider?(targetDeviceId, nil, nil) {
+            if let draft = await store.activeConversationFullHandoffProvider?(targetDeviceId, nil, nil, false) {
                 _ = await store.createUnifiedConversationHandoff(draft)
             } else {
                 store.notice = MacGatewayStore.Notice(text: L("当前对话暂无可接力内容"), isError: true)

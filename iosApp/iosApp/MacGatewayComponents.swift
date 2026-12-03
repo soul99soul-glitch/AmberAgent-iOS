@@ -134,8 +134,8 @@ struct MacGatewayApprovalRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var isLocalOnly: Bool {
-        approval.requiresLocalApproval
-            || store.requiresLocalApprovalOnly(sessionKey: approval.sessionKey, toolCallId: approval.toolCallId)
+        store.localApprovalOnlyCallIds.contains(approval.toolCallId)
+            || (store.endpointRole == .mac && store.requiresLocalApprovalOnly(sessionKey: approval.sessionKey, toolCallId: approval.toolCallId))
     }
 
     var approvalCardItem: MacGatewayApprovalCardItem {
@@ -183,7 +183,7 @@ struct MacGatewayApprovalRow: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(MacDelegationSemanticInk.danger)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if approval.highRisk {
+            } else if approvalCardItem.riskTier == .l3 || approval.highRisk {
                 Text(verbatim: macGatewayL("高风险操作，需在本机前台通过生物识别核对后批准（通知栏仅可拒绝）"))
                     .font(.caption2)
                     .foregroundStyle(AmberTheme.muted)

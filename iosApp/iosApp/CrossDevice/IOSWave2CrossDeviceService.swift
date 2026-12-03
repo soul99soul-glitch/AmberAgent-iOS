@@ -10,6 +10,7 @@ struct IOSPendingApprovalItem: Codable, Equatable, Sendable, Identifiable {
     var id: String
     var kind: String
     var sessionId: String? = nil
+    var conversationId: String? = nil
     var workItemId: String? = nil
     var toolCallId: String
     var toolName: String
@@ -27,10 +28,17 @@ struct IOSPendingApprovalItem: Codable, Equatable, Sendable, Identifiable {
     var pairingDeviceId: String? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, sessionId, workItemId, toolCallId, toolName, detail, highRisk, riskLevel, requiresLocalApproval
+        case id, kind, sessionId, conversationId, workItemId, toolCallId, toolName, detail, highRisk, riskLevel, requiresLocalApproval
         case sourceDeviceId, sourcePlatform, question, options, createdAtMs, expiresAtMs
     }
 
+    var displayToolName: String {
+        toolName == "screen.record" ? "录制屏幕" : toolName
+    }
+    var displayDetail: String {
+        if let question { return question }
+        return toolName == "screen.record" ? (detail.components(separatedBy: " · ").first ?? detail) : detail
+    }
     var isAskUser: Bool { kind == "ask_user" }
     var isHighRiskOrL3: Bool { highRisk || riskLevel.uppercased() == "L3" }
     var sourceKey: String { "\(endpointRole.rawValue):\(pairingDeviceId ?? ""):\(id)" }
@@ -245,25 +253,17 @@ extension MacGatewayClient {
     func resolveApproval(
         id: String,
         request: IOSApprovalResolveRequest,
-        trustedForeground: Bool = false,
-        biometricVerified: Bool = false
+        trustContext: MacGatewayDecisionTrustContext = .unverifiedForegroundApp
     ) async throws -> IOSApprovalResolveResponse {
         let encodedId = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         let bodyData = try encoder.encode(request)
-        var headers: [String: String] = [:]
-        if trustedForeground {
-            headers["X-Amber-Trusted-Foreground"] = "true"
-        }
-        if biometricVerified {
-            headers["X-Amber-Biometric-Verified"] = "true"
-        }
         let response = try await requestData(
             "POST",
             "/v2/approvals/\(encodedId)/resolve",
             bodyData: bodyData,
-            headers: headers,
+            headers: trustContext.httpHeaders,
             slow: false
         )
         switch response.status {
@@ -272,13 +272,11 @@ extension MacGatewayClient {
         case 401:
             throw MacGatewayError.unauthorized
         case 403:
-            let message = Self.extractErrorMessage(from: response.data) ?? "该操作需在目标设备本机确认"
-            throw MacGatewayError.forbidden(message)
+            throw MacGatewayError.forbidden(macGatewayL("这次批准未通过安全验证，请在 App 内重新核对"))
         case 404:
             throw MacGatewayError.server("审批项不存在或已过期")
         default:
-            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode ?? "HTTP \(response.status)"
-            throw MacGatewayError.server(message)
+            throw MacGatewayError.server(macGatewayL("暂时无法提交确认，请重试"))
         }
     }
 
@@ -565,7 +563,7 @@ extension MacGatewayStore {
                 return false
             }
             biometricVerified = await verifyBiometricForCrossDeviceApproval(
-                reason: localized("确认批准跨端操作「\(item.toolName)」")
+                reason: localized("确认批准跨端操作「\(item.displayToolName)」")
             )
             guard biometricVerified else {
                 notice = Notice(text: localized("未通过生物识别验证，已取消批准"), isError: true)
@@ -573,32 +571,34 @@ extension MacGatewayStore {
             }
         }
 
-        guard self.client === client, pendingCrossDeviceApprovals.contains(item) else { return false }
-        let isForeground = isApplicationForeground()
-        if biometricVerified && !isForeground { return false }
+        guard self.client === client, pendingCrossDeviceApprovals.contains(item), !Task.isCancelled else { return false }
+        if biometricVerified && !isApplicationForeground() {
+            notice = Notice(text: localized("请回到 App 前台重新验证"), isError: true)
+            return false
+        }
+        let trustContext: MacGatewayDecisionTrustContext = biometricVerified ? .verifiedForegroundApp() : .unverifiedForegroundApp
         let req = IOSApprovalResolveRequest(
             decision: decision,
             answer: answer,
             reason: reason,
             actorDeviceId: connection.deviceId,
             actorPlatform: "ios",
-            trustedForeground: isForeground,
-            biometricVerified: biometricVerified
+            trustedForeground: trustContext.trustedForeground,
+            biometricVerified: trustContext.biometricVerified
         )
         do {
             let res = try await client.resolveApproval(
                 id: item.id,
                 request: req,
-                trustedForeground: isForeground,
-                biometricVerified: biometricVerified
+                trustContext: trustContext
             )
             guard self.client === client, res.resolved, res.id == item.id else { return false }
             approvalRefreshGeneration += 1
             pendingCrossDeviceApprovals.removeAll { $0.id == item.id }
             let feedback: String
             switch res.status {
-            case "approved": feedback = localized("已跨端批准「\(item.toolName)」")
-            case "denied": feedback = localized("已拒绝「\(item.toolName)」")
+            case "approved": feedback = localized("已跨端批准「\(item.displayToolName)」")
+            case "denied": feedback = localized("已拒绝「\(item.displayToolName)」")
             case "answered": feedback = localized("已提交回复")
             default: feedback = localized("该确认已在其他端处理")
             }
@@ -682,11 +682,16 @@ extension MacGatewayStore {
         do {
             let list = try await client.fetchLatestHandoffs(since: 0)
             guard self.client === client, handoffRefreshGeneration == generation else { return }
-            incomingHandoffs = list.items.map { item in
-                var scoped = item
-                scoped.endpointRole = endpointRole
-                scoped.pairingDeviceId = connection.deviceId
-                return scoped
+            let scoped = list.items.map { item in
+                var item = item
+                item.endpointRole = endpointRole
+                item.pairingDeviceId = connection.deviceId
+                return item
+            }
+            incomingHandoffs = scoped.filter { !$0.isReturnResult }
+            for item in scoped where item.isReturnResult {
+                guard self.client === client, !Task.isCancelled else { return }
+                _ = await applyReturnResultHandoff(item)
             }
         } catch {
             _ = forgetIfRevoked(error, for: client)
@@ -789,7 +794,7 @@ extension MacGatewayStore {
                     id: "approval:\(item.id)",
                     kind: .approval,
                     title: item.isAskUser ? "跨设备待回答" : "待确认 · \(CrossDeviceCapabilityDisplay.humanLabel(for: item.toolName))",
-                    detail: item.question ?? item.detail,
+                    detail: item.displayDetail,
                     sourceDeviceName: item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName) ?? "另一台设备",
                     timestampMs: item.createdAtMs,
                     statusLabel: "等待确认"
@@ -823,15 +828,16 @@ extension MacGatewayStore {
             )
         }
         for receipt in recentCallReceipts {
+            let accepted = receipt.result?.objectValue?["accepted"] == .bool(true)
             combined.append(
                 CrossDeviceRecentActivityItem(
                     id: "call:\(receipt.callId)",
                     kind: .call,
                     title: receipt.tool.map(CrossDeviceCapabilityDisplay.humanLabel(for:)) ?? "跨设备调用",
-                    detail: receipt.summary ?? receipt.errorMessage ?? "",
+                    detail: receipt.status == "failed" ? "目标设备未能完成这次操作" : "",
                     sourceDeviceName: receipt.targetDeviceName ?? "其他设备",
                     timestampMs: receipt.createdAtMs ?? Int64(Date().timeIntervalSince1970 * 1_000),
-                    statusLabel: receipt.status == "completed" ? "已完成" : (receipt.status == "failed" ? "未完成" : "进行中")
+                    statusLabel: accepted ? "已接手" : (receipt.status == "completed" ? "已完成" : (receipt.status == "failed" ? "未完成" : "进行中"))
                 )
             )
         }
@@ -844,7 +850,8 @@ extension MacGatewayStore {
         tool: String,
         arguments: [String: CrossDeviceJSONValue] = [:],
         waitSeconds: Int = 20,
-        conversationId: String? = nil
+        conversationId: String? = nil,
+        orchestration: CrossDevicePendingCall.Orchestration? = nil
     ) async -> Result<CrossDeviceCallResponse, Error> {
         guard endpointRole == .cloud, let client else {
             return .failure(MacGatewayError.server(localized("请先连接 Amber 云端后再调用其他设备")))
@@ -865,8 +872,13 @@ extension MacGatewayStore {
             if let conversationId, !response.callId.isEmpty, response.status == "pending", let connection {
                 var calls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
                 calls[response.callId] = CrossDevicePendingCall(conversationId: conversationId,
-                    deviceId: deviceId, deviceName: deviceName ?? "其他设备", tool: tool)
+                    deviceId: deviceId, deviceName: deviceName ?? "其他设备", tool: tool, orchestration: orchestration)
                 CrossDevicePendingCall.save(calls, to: defaults, deviceId: connection.deviceId)
+                // A completion may reach SSE before the POST response registers this call.
+                if let settled = recentCallReceipts.first(where: { $0.callId == response.callId && $0.status != "pending" }) {
+                    _ = await writeBackCrossDeviceCall(settled, now: settled.createdAtMs ?? Int64(Date().timeIntervalSince1970 * 1_000))
+                    return .success(response)
+                }
             }
             recentCallReceipts.insert(
                 CrossDeviceInboxCallReceipt(
@@ -891,6 +903,36 @@ extension MacGatewayStore {
             _ = forgetIfRevoked(error, for: client)
             return .failure(error)
         }
+    }
+
+    @discardableResult
+    func writeBackCrossDeviceCall(_ receipt: CrossDeviceInboxCallReceipt, now: Int64) async -> Bool {
+        guard receipt.status != "pending", let connection, let client,
+              let owner = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)[receipt.callId] else { return true }
+        guard let inserter = activeCrossDeviceCardInserter,
+              callWritebacksInFlight.insert(receipt.callId).inserted else { return false }
+        defer { callWritebacksInFlight.remove(receipt.callId) }
+
+        let response = CrossDeviceCallResponse(callId: receipt.callId, status: receipt.status, result: receipt.result, error: receipt.error)
+        if owner.tool == "screen.record", receipt.status == "completed" {
+            guard let video = await IOSRelayToolService.screenRecordingCard(
+                response: response, deviceId: owner.deviceId, deviceName: owner.deviceName, client: client
+            ), self.client === client, !Task.isCancelled,
+                await inserter(video, owner.conversationId) else { return false }
+        }
+        if let step = owner.orchestration, let taskId = step.card.payload.taskId {
+            guard let card = IOSCrossDeviceOrchestrationTracker.shared.finishStep(
+                taskId: taskId, stepId: step.stepId, response: response, errorMessage: receipt.resolvedErrorMessage,
+                isFinalStep: step.isFinalStep, finalSummary: step.finalSummary, restoring: step.card
+            ), await inserter(card, owner.conversationId) else { return false }
+        } else if owner.tool != "screen.record" || receipt.status != "completed" {
+            guard await inserter(owner.card(for: receipt, now: now), owner.conversationId) else { return false }
+        }
+        guard self.client === client, !Task.isCancelled else { return false }
+        var remaining = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
+        remaining.removeValue(forKey: receipt.callId)
+        CrossDevicePendingCall.save(remaining, to: defaults, deviceId: connection.deviceId)
+        return true
     }
 
     /// §2.3 Create a full-context conversation handoff. Handles HTTP 404 gracefully.
@@ -1093,12 +1135,15 @@ extension MacGatewayStore {
                     cardsSaved = false
                 }
             }
-            incomingHandoffs = CrossDeviceInboxDeduplicator.mergeByID(
-                incoming: continueHandoffs,
-                existing: incomingHandoffs,
-                isRetained: { $0.expiresAtMs > response.now },
-                orderBy: { $0.createdAtMs > $1.createdAtMs }
-            )
+            if resetVisibleHandoffs && handoffRefreshGeneration == handoffGeneration {
+                incomingHandoffs = CrossDeviceInboxDeduplicator.mergeByID(
+                    incoming: continueHandoffs,
+                    existing: incomingHandoffs,
+                    isRetained: { $0.expiresAtMs > response.now },
+                    orderBy: { $0.createdAtMs > $1.createdAtMs }
+                )
+            }
+            guard self.client === client, !Task.isCancelled else { return false }
 
             relayInboxItems = CrossDeviceInboxDeduplicator.mergeByID(
                 incoming: response.relayItems,
@@ -1130,13 +1175,13 @@ extension MacGatewayStore {
                         createdAt: item.createdAtMs,
                         payload: CrossDeviceCardPayload(
                             requestId: item.id,
-                            actionSummary: item.question ?? item.detail,
+                            actionSummary: item.displayDetail,
                             riskLevel: item.riskLevel,
                             expiresAt: item.expiresAtMs,
                             requiresLocalApproval: item.requiresLocalApproval
                         )
                     )
-                    if await inserter(card, nil) {
+                    if await inserter(card, item.conversationId) {
                         guard self.client === client, !Task.isCancelled else { return false }
                         cardHistory[cardId] = item.expiresAtMs ?? (response.now + 900_000)
                     } else {
@@ -1212,18 +1257,13 @@ extension MacGatewayStore {
             }
             var processedCallIds = Set<String>()
             for receipt in response.callReceipts + recentCallReceipts where processedCallIds.insert(receipt.callId).inserted {
-                let calls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
-                guard let owner = calls[receipt.callId] else { continue }
-                let card = owner.card(for: receipt, now: response.now)
-                if await inserter(card, owner.conversationId) {
-                    guard self.client === client, !Task.isCancelled else { return false }
-                    var updated = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
-                    updated.removeValue(forKey: receipt.callId)
-                    CrossDevicePendingCall.save(updated, to: defaults, deviceId: connection.deviceId)
-                } else {
+                if !(await writeBackCrossDeviceCall(receipt, now: response.now)) {
                     cardsSaved = false
                 }
             }
+            guard self.client === client, !Task.isCancelled else { return false }
+            let latestHistory = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: response.now)
+            cardHistory.merge(latestHistory, uniquingKeysWith: max)
             CrossDeviceInboxCardHistory.save(cardHistory, defaults: defaults, deviceId: connection.deviceId)
             if cardsSaved {
                 lastCrossDeviceInboxCursorMs = max(lastCrossDeviceInboxCursorMs, response.now)
@@ -1243,7 +1283,7 @@ extension MacGatewayStore {
     /// Starts the 10-second foreground inbox polling loop on the chat page.
     func startForegroundCrossDeviceInboxPolling() {
         guard endpointRole == .cloud else { return }
-        guard crossDeviceInboxPollingTask == nil else { return }
+        guard crossDeviceInboxPollingTask == nil, !isCrossDeviceEventStreamConnected else { return }
         crossDeviceInboxPollingTask = Task { @MainActor [weak self] in
             while let self, !Task.isCancelled {
                 for slot in [self, self.mac] {
@@ -1354,7 +1394,7 @@ struct IOSCrossDeviceApprovalsBanner: View {
                 }
             }
 
-            Text(item.question ?? item.detail)
+            Text(item.displayDetail)
                 .font(.footnote)
                 .foregroundStyle(AmberTheme.muted)
                 .lineLimit(3)

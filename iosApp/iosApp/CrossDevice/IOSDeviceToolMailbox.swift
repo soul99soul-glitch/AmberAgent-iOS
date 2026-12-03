@@ -774,6 +774,7 @@ final class IOSDeviceToolLoop {
     let executor: IOSDeviceToolExecutor
     @ObservationIgnored private var transport: (any IOSDeviceToolTransport)?
     @ObservationIgnored private var loopTask: Task<Void, Never>?
+    @ObservationIgnored private var pollTask: Task<[IOSDeviceCallItem], Error>?
     @ObservationIgnored private var announcementTask: Task<Void, Never>?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var needsAnnouncement = true
@@ -830,7 +831,7 @@ final class IOSDeviceToolLoop {
         guard isLongPollPaused != paused else { return }
         isLongPollPaused = paused
         if paused {
-            stop()
+            pollTask?.cancel()
             if transport != nil, isAppActive, executor.consentStore.anyEnabled || needsConsentAnnouncement {
                 state = .live
                 announceCapabilitiesIfNeeded()
@@ -838,6 +839,12 @@ final class IOSDeviceToolLoop {
         } else {
             reconcileLifecycle()
         }
+    }
+
+    func pauseLongPollForEventStream() async {
+        let pendingPoll = pollTask
+        setLongPollPaused(true)
+        _ = await pendingPoll?.result
     }
 
     func announceCapabilitiesIfNeeded() {
@@ -868,21 +875,23 @@ final class IOSDeviceToolLoop {
     /// Phase 2 §2.2: Executes a `device_call.queued` item delivered over SSE and posts the result back.
     func handleStreamedCall(_ item: IOSDeviceCallItem) async {
         guard let transport, isAppActive else { return }
+        let activeGeneration = generation
         guard !seenCallIds.contains(item.callId) else { return }
         seenCallIds.append(item.callId)
         if seenCallIds.count > 256 { seenCallIds.removeFirst() }
         let result = await executor.execute(item, relayTransport: transport)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, activeGeneration == generation else { return }
         handledCallsCount += 1
         do {
             let status = try await transport.submitDeviceCallResult(callId: item.callId, payload: result)
             if status >= 500 { throw MacGatewayError.server("HTTP \(status)") }
         } catch MacGatewayError.unauthorized {
+            guard generation == activeGeneration else { return }
             detach()
             onRevoked?(transport)
             state = .revoked
         } catch {
-            guard !Task.isCancelled,
+            guard generation == activeGeneration, !Task.isCancelled,
                   item.deadlineAt <= 0 || Int64(Date().timeIntervalSince1970 * 1_000) < item.deadlineAt else { return }
             _ = try? await transport.submitDeviceCallResult(callId: item.callId, payload: result)
         }
@@ -896,7 +905,6 @@ final class IOSDeviceToolLoop {
             return
         }
         if isLongPollPaused {
-            if isRunning { stop() }
             state = executor.consentStore.anyEnabled ? .live : .stopped
             announceCapabilitiesIfNeeded()
             return
@@ -926,6 +934,7 @@ final class IOSDeviceToolLoop {
     func stop() {
         generation = UUID()
         loopTask?.cancel()
+        pollTask?.cancel()
         announcementTask?.cancel()
         announcementTask = nil
         needsAnnouncement = true
@@ -933,7 +942,7 @@ final class IOSDeviceToolLoop {
     }
 
     private func runLoop(generation: UUID) async {
-        while generation == self.generation, !Task.isCancelled {
+        while generation == self.generation, !Task.isCancelled, !isLongPollPaused {
             guard let transport, isAppActive else { return }
             do {
                 if needsAnnouncement || needsConsentAnnouncement {
@@ -947,7 +956,12 @@ final class IOSDeviceToolLoop {
                     return
                 }
                 state = .live
-                let items = try await transport.pollDeviceCalls(waitSeconds: pollWaitSeconds)
+                guard !isLongPollPaused else { return }
+                let polling = Task { try await transport.pollDeviceCalls(waitSeconds: pollWaitSeconds) }
+                pollTask = polling
+                let polled = await polling.result
+                pollTask = nil
+                let items = try polled.get()
                 guard generation == self.generation else { return }
                 for item in items {
                     guard generation == self.generation, !Task.isCancelled else { return }
@@ -976,7 +990,7 @@ final class IOSDeviceToolLoop {
                 state = .revoked
                 return
             } catch {
-                guard generation == self.generation, !Task.isCancelled else { return }
+                guard generation == self.generation, !Task.isCancelled, !isLongPollPaused else { return }
                 needsAnnouncement = true
                 state = .offline(error.localizedDescription)
                 try? await Task.sleep(for: .seconds(backoffSeconds))

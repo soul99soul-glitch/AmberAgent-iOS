@@ -734,13 +734,14 @@ actor MacGatewayClient {
     func unregisterPushToken() async throws {
         let response = try await requestData("DELETE", "/v1/push-token")
         switch response.status {
-        case 200..<300, 404:
+        case 200..<300:
             return
         case 401:
             throw MacGatewayError.unauthorized
+        case 404:
+            throw MacGatewayError.notFound
         default:
-            let message = Self.extractErrorMessage(from: response.data) ?? "暂时无法关闭推送通知，请重试"
-            throw MacGatewayError.server(message)
+            throw MacGatewayError.server(macGatewayL("暂时无法关闭推送通知，请重试"))
         }
     }
 
@@ -943,7 +944,7 @@ actor MacGatewayClient {
         deviceState: String = "active"
     ) async throws -> AsyncThrowingStream<String, Error> {
         var queryItems: [String] = ["deviceState=\(deviceState)"]
-        if let after, after > 0 {
+        if let after, after >= 0 {
             queryItems.append("after=\(after)")
         }
         if let topics, !topics.isEmpty {
@@ -965,7 +966,7 @@ actor MacGatewayClient {
             if let token {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
-            if let after, after > 0 {
+            if let after, after >= 0 {
                 request.setValue("\(after)", forHTTPHeaderField: "Last-Event-ID")
             }
 

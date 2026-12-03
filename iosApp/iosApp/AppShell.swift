@@ -200,15 +200,25 @@ struct AppShell: View {
         store.activeCrossDeviceCardInserter = { [chatViewModel] card, conversationId in
             await chatViewModel.appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: conversationId)
         }
+        store.activeCrossDeviceConversationExists = { id in
+            guard !conversationStore.isImportingConversationDocuments else { return nil }
+            guard let uuid = KotlinUuid.companion.parseOrNull(uuidString: id) else { return false }
+            if chatViewModel.currentConversationId == uuid { return true }
+            do {
+                return try await conversationStore.loadConversationForOrchestration(uuid) != nil
+            } catch {
+                return nil
+            }
+        }
         for slot in [store, store.mac] {
             for event in slot.cloudDialogueEvents {
                 slot.writeBackUnifiedDelegatedResultIfNeeded(for: event)
             }
         }
-        store.activeCrossDeviceCardStatusUpdater = { [chatViewModel] cardId, status in
-            await chatViewModel.updateCrossDeviceCardStatus(cardId: cardId, status: status)
+        store.activeCrossDeviceCardStatusUpdater = { [chatViewModel] cardId, status, targetId in
+            await chatViewModel.updateCrossDeviceCardStatus(cardId: cardId, status: status, targetConversationIdHex: targetId)
         }
-        store.activeConversationFullHandoffProvider = { [chatViewModel, conversationStore] targetDeviceId, pendingTask, sourceId in
+        store.activeConversationFullHandoffProvider = { [chatViewModel, conversationStore] targetDeviceId, pendingTask, sourceId, returningResult in
             let convId = sourceId.flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0) } ?? chatViewModel.currentConversationId
             let source: [UIMessage]
             if let convId, convId != chatViewModel.currentConversationId {
@@ -217,13 +227,33 @@ struct AppShell: View {
             } else {
                 source = chatViewModel.messages
             }
+            let messagesToSend: ArraySlice<UIMessage>
+            if returningResult {
+                guard targetDeviceId != nil, let convId,
+                      let origin = IOSHandoffOriginStore.origin(for: convId.toHexDashString()) else { return nil }
+                let importedBoundary: Int
+                if let marker = origin.importedThroughMessageId {
+                    guard let index = source.firstIndex(where: { ChatMessageProjector.messageId(for: $0) == marker }) else { return nil }
+                    importedBoundary = index + 1
+                } else if let index = source.firstIndex(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == "handoff:accepted:\(origin.handoffId)" }),
+                          let accepted = ChatCrossDeviceCardMetadata.card(for: source[index]) {
+                    importedBoundary = index + 1 + (accepted.payload.messageCount ?? 0) + (accepted.payload.pendingTask == nil ? 0 : 1)
+                } else {
+                    return nil
+                }
+                messagesToSend = source.dropFirst(importedBoundary).filter { $0.role == .assistant }.suffix(3)
+                guard !messagesToSend.isEmpty else { return nil }
+            } else {
+                messagesToSend = source.filter { $0.role == .user || $0.role == .assistant }.suffix(CrossDeviceHandoffBuilder.maxMessageCount)
+            }
             var messages: [CrossDeviceHandoffMessage] = []
-            for msg in source.filter({ $0.role == .user || $0.role == .assistant }).suffix(CrossDeviceHandoffBuilder.maxMessageCount) {
+            for msg in messagesToSend {
                 let text = msg.toText().trimmingCharacters(in: .whitespacesAndNewlines)
                 let images = msg.parts.compactMap { ($0 as? UIMessagePart.Image)?.url }
                     .compactMap { CrossDeviceHandoffFile(dataURL: $0, name: "对话图片") }
                 let files = msg.role == .user
-                    ? CrossDeviceHandoffFile.preservedFiles(in: text, directory: "AmberSelectedAttachments") : []
+                    ? CrossDeviceHandoffFile.preservedFiles(in: text, directory: "AmberSelectedAttachments")
+                    : CrossDeviceHandoffFile.preservedFiles(in: text, directory: "AmberCrossDeviceMedia")
                 var attachments: [CrossDeviceHandoffAttachment] = []
                 for file in (images + files).prefix(6) {
                     guard let client = MacGatewayStore.shared.client,
@@ -238,6 +268,7 @@ struct AppShell: View {
                     messages.append(.init(role: msg.role == .user ? "user" : "assistant", text: text, attachments: attachments))
                 }
             }
+            guard !returningResult || !messages.isEmpty else { return nil }
             let currentTitle = conversationStore.currentConversation
                 .flatMap { $0.id == convId ? $0.title.trimmingCharacters(in: .whitespacesAndNewlines) : nil }
             let summaryTitle = convId.flatMap { id in
@@ -391,7 +422,8 @@ struct AppShell: View {
                 ?? (card.sourceDeviceId.isEmpty ? nil : card.sourceDeviceId)
             let targetConversationId = origin?.sourceConversationId.isEmpty == false ? origin?.sourceConversationId : nil
             let sourceName = origin?.sourceDeviceName ?? card.sourceDeviceName
-            guard var req = await store.activeConversationFullHandoffProvider?(targetDeviceId, nil, currentConvId) else {
+            guard let targetDeviceId,
+                  var req = await store.activeConversationFullHandoffProvider?(targetDeviceId, nil, currentConvId, true) else {
                 store.notice = .init(text: "当前对话暂无可带回的结果", isError: true)
                 return
             }
@@ -539,11 +571,13 @@ struct AppShell: View {
                 chatViewModel.resolveThemeTryOnApproval(approval, allow: false)
             }
         }
+        .onChange(of: MacGatewayStore.shared.client.map(ObjectIdentifier.init)) { _, _ in
+            if scenePhase == .active { MacGatewayStore.shared.startForegroundCrossDeviceEventStream() }
+        }
         .onChange(of: scenePhase, initial: true) { _, phase in
             MacGatewayStore.shared.setDeviceToolAppActive(phase == .active)
             if phase == .active {
                 MacGatewayStore.shared.startForegroundCrossDeviceEventStream()
-                Task { await MacGatewayStore.shared.triggerCrossDeviceFallbackSync(includeCloudDialogue: false) }
             } else {
                 MacGatewayStore.shared.stopForegroundCrossDeviceEventStream()
                 MacGatewayStore.shared.stopForegroundCrossDeviceInboxPolling()

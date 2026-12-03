@@ -38,11 +38,12 @@ extension MacGatewayClient {
             return try JSONDecoder().decode(CrossDeviceLanTicketResponse.self, from: response.data)
         case 401:
             throw MacGatewayError.unauthorized
+        case 404 where Self.extractErrorMessage(from: response.data) == "device_not_found":
+            throw CrossDeviceLanAccelError.unavailable
         case 404:
             throw MacGatewayError.notFound
         default:
-            let message = Self.extractErrorMessage(from: response.data) ?? "暂时无法建立局域网加速通道"
-            throw MacGatewayError.server(message)
+            throw CrossDeviceLanAccelError.unavailable
         }
     }
 }
@@ -192,9 +193,12 @@ struct IOSCrossDeviceLanAccelerator: Sendable {
             : nil
         defer { session?.invalidateAndCancel() }
 
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.connectTimeoutSeconds
         var lastError: Error = CrossDeviceLanAccelError.unavailable
         for rawAddress in ticket.lanAccel.addresses {
             try Task.checkCancellation()
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { break }
             let address = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !address.isEmpty else { continue }
             let host = address.contains(":") ? "[\(address)]" : address
@@ -202,7 +206,7 @@ struct IOSCrossDeviceLanAccelerator: Sendable {
 
             var request = URLRequest(url: url)
             request.httpMethod = method
-            request.timeoutInterval = Self.connectTimeoutSeconds
+            request.timeoutInterval = remaining
             request.setValue("\(ticket.ticketId).\(ticket.secret)", forHTTPHeaderField: "X-Amber-Lan-Ticket")
             for (k, v) in headers {
                 request.setValue(v, forHTTPHeaderField: k)
@@ -307,6 +311,7 @@ extension MacGatewayStore {
             )
             guard self.client === client else { return nil }
             let jpeg = try await accelerator.fetchScreenFrame(ticket: ticket, maxEdgePx: maxEdgePx)
+            guard self.client === client, !Task.isCancelled else { return nil }
             return (jpeg, target.deviceId, target.deviceName)
         } catch MacGatewayError.notFound {
             if self.client === client {
@@ -367,6 +372,7 @@ extension MacGatewayStore {
                         filename: filename
                     )
                 )
+                guard self.client === client else { throw CancellationError() }
                 if let fileURL {
                     try await accelerator.uploadFile(ticket: ticket, fileURL: fileURL, mimeType: mimeType, filename: filename)
                 } else if let data {
@@ -378,6 +384,8 @@ extension MacGatewayStore {
                     ticketId: ticket.ticketId,
                     byteSize: byteSize
                 )
+            } catch is CancellationError {
+                throw CancellationError()
             } catch MacGatewayError.notFound {
                 if self.client === client {
                     cloudFeatureAvailability.lanTicketSupported = false
@@ -395,6 +403,8 @@ extension MacGatewayStore {
             throw CrossDeviceLanAccelError.fileTooLargeForCloud
         }
 
+        try Task.checkCancellation()
+        guard self.client === client else { throw CancellationError() }
         let payloadData: Data
         if let data {
             payloadData = data

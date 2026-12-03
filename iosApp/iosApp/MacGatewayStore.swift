@@ -345,10 +345,13 @@ final class MacGatewayStore {
     @ObservationIgnored var crossDeviceEventStreamHalfOpenTimeoutSeconds: Double = 45.0
     @ObservationIgnored var writtenBackDelegationKeys: Set<String> = []
     @ObservationIgnored var retryDelegatedResults: [String: MacGatewayCloudDialogueEvent] = [:]
+    @ObservationIgnored var returnHandoffsInFlight: Set<String> = []
+    @ObservationIgnored var callWritebacksInFlight: Set<String> = []
+    @ObservationIgnored var activeCrossDeviceConversationExists: (@MainActor (String) async -> Bool?)?
     @ObservationIgnored var activeCrossDeviceCardInserter: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil
-    @ObservationIgnored var activeCrossDeviceCardStatusUpdater: (@MainActor (String, CrossDeviceCard.Status) async -> Void)? = nil
+    @ObservationIgnored var activeCrossDeviceCardStatusUpdater: (@MainActor (String, CrossDeviceCard.Status, String?) async -> Void)? = nil
     @ObservationIgnored var activeConversationHandoffProvider: (@MainActor () -> IOSHandoffCreateRequest?)? = nil
-    @ObservationIgnored var activeConversationFullHandoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?, _ conversationId: String?) async -> CrossDeviceHandoffCreateRequest?)? = nil
+    @ObservationIgnored var activeConversationFullHandoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?, _ conversationId: String?, _ returningResult: Bool) async -> CrossDeviceHandoffCreateRequest?)? = nil
     /// Cloud configuration (/v2 config API): non-secret remote view plus fetch/
     /// import state. Owned here so behavior extensions in CloudConfigStore.swift
     /// stay tracked by @Observable.
@@ -378,6 +381,7 @@ final class MacGatewayStore {
     var client: MacGatewayClient? {
         didSet {
             guard oldValue !== client else { return }
+            lastUploadedPushToken = nil
             pendingCrossDeviceApprovals = []
             busyCrossDeviceApprovalIds = []
             incomingHandoffs = []
@@ -407,6 +411,9 @@ final class MacGatewayStore {
             }
         }
     }
+    @ObservationIgnored private var lastUploadedPushToken: String?
+    @ObservationIgnored private var pushRegistrationTask: Task<Void, Never>?
+    @ObservationIgnored private var isUnregisteringPush = false
     @ObservationIgnored private var apnsToken: String?
     @ObservationIgnored var cloudPollTask: Task<Void, Never>?
     @ObservationIgnored var cloudDialoguePollTask: Task<Void, Never>?
@@ -1126,7 +1133,8 @@ final class MacGatewayStore {
         }
         // Phase 2 D6: Foreground App with biometric verification may remotely approve Mac L3 (`requiresLocalApproval`).
         // Only block upfront if the server explicitly rejected this callId with HTTP 403 or if triggered from a notification.
-        if allow, localApprovalOnlyCallIds.contains(toolCallId) {
+        if allow, localApprovalOnlyCallIds.contains(toolCallId)
+            || (endpointRole == .mac && requiresLocalApprovalOnly(sessionKey: sessionKey, toolCallId: toolCallId)) {
             notice = Notice(text: localized("该操作需在目标设备确认"), isError: true)
             return false
         }
@@ -1188,7 +1196,13 @@ final class MacGatewayStore {
                 localApprovalOnlyCallIds.insert(toolCallId)
                 notice = Notice(text: localized("此高危操作请在 Mac 上批准"), isError: true)
             } else if !forgetIfRevoked(error, for: client) {
-                notice = Notice(text: error.localizedDescription, isError: true)
+                let message: String
+                if case MacGatewayError.forbidden = error {
+                    message = localized("这次批准未通过安全验证，请在 App 内重新核对")
+                } else {
+                    message = localized("暂时无法提交确认，请重试")
+                }
+                notice = Notice(text: message, isError: true)
             }
             if refreshAfterDecision { await refresh() }
             return false
@@ -1383,12 +1397,18 @@ final class MacGatewayStore {
         await refreshBoard()
     }
 
+    private var pushDisabledKey: String {
+        "crossDevice.pushDisabled.\(connection?.gatewayId ?? "").\(connection?.deviceId ?? "")"
+    }
+
     func enablePush() async {
+        guard !isUnregisteringPush else { return }
         guard await IOSLocalNotificationService.shared.requestAuthorization() else {
             pushError = localized("通知权限未开启，请到系统设置 > Amber > 通知中开启")
             return
         }
         pushError = nil
+        defaults.removeObject(forKey: pushDisabledKey)
         UIApplication.shared.registerForRemoteNotifications()
         if let apnsToken { await uploadPushToken(apnsToken) }
     }
@@ -1396,10 +1416,15 @@ final class MacGatewayStore {
     /// Phase 2 §2.3: Actively unregister this device's push token via `DELETE /v1/push-token`.
     @discardableResult
     func unregisterPushToken() async -> Bool {
-        guard let client else { return false }
+        guard let client, !isUnregisteringPush else { return false }
+        isUnregisteringPush = true
+        defer { isUnregisteringPush = false }
+        await pushRegistrationTask?.value
+        guard self.client === client else { return false }
         do {
             try await client.unregisterPushToken()
             guard self.client === client else { return false }
+            defaults.set(true, forKey: pushDisabledKey)
             pushError = nil
             if status?.device.pushRegistered == true {
                 status?.device.pushRegistered = false
@@ -1417,10 +1442,26 @@ final class MacGatewayStore {
     // MARK: - Private
 
     private func uploadPushToken(_ hex: String) async {
-        guard let client else { return }
+        guard let client, !isUnregisteringPush, !defaults.bool(forKey: pushDisabledKey) else { return }
+        if let inFlight = pushRegistrationTask {
+            await inFlight.value
+            if self.client === client, apnsToken == hex, lastUploadedPushToken != hex {
+                await uploadPushToken(hex)
+            }
+            return
+        }
+        let registration = Task { await registerPushToken(hex, client: client) }
+        pushRegistrationTask = registration
+        await registration.value
+    }
+
+    private func registerPushToken(_ hex: String, client: MacGatewayClient) async {
+        defer { pushRegistrationTask = nil }
+        guard self.client === client, !isUnregisteringPush, !defaults.bool(forKey: pushDisabledKey) else { return }
         do {
             try await client.registerPushToken(hex, environment: Self.apnsEnvironment)
             guard self.client === client else { return }
+            lastUploadedPushToken = hex
             pushError = nil
             if status?.device.pushRegistered == false { status?.device.pushRegistered = true }
         } catch is CancellationError {
