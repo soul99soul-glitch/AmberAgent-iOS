@@ -90,6 +90,7 @@ internal fun Application.configureHandoffRoutes(
                             "device" to device.id,
                             "handoffId" to outcome.item.id,
                             "host" to outcome.item.host,
+                            "kind" to outcome.item.kind,
                         ),
                     )
                     call.respondText(

@@ -20,8 +20,10 @@ data class HandoffRecentMessage(
 
 @Serializable
 data class HandoffCreateRequest(
+    val kind: String? = null,
     val conversationId: String? = null,
     val sourceConversationId: String? = null,
+    val targetConversationId: String? = null,
     val sourceDeviceName: String? = null,
     val workItemId: String? = null,
     val host: String = "cloud",
@@ -37,8 +39,10 @@ data class HandoffCreateRequest(
 @Serializable
 data class HandoffItem(
     val id: String,
+    val kind: String = HandoffStore.KIND_CONTINUE,
     val conversationId: String? = null,
     val sourceConversationId: String? = null,
+    val targetConversationId: String? = null,
     val workItemId: String? = null,
     val host: String,
     val title: String? = null,
@@ -90,12 +94,17 @@ class HandoffStore(
     private val items = LinkedHashMap<String, HandoffItem>()
 
     fun create(device: PairedDevice, request: HandoffCreateRequest): HandoffCreateOutcome {
+        val kind = request.kind?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: KIND_CONTINUE
+        if (kind !in ALLOWED_KINDS) {
+            return HandoffCreateOutcome.Invalid(400, "invalid_handoff_kind")
+        }
         val host = request.host.trim().lowercase()
         if (host !in ALLOWED_HOSTS) {
             return HandoffCreateOutcome.Invalid(400, "invalid_handoff_host")
         }
         val usesContractFields = request.sourceConversationId != null || request.sourceDeviceName != null ||
-            request.messages != null || request.pendingTask != null
+            request.messages != null || request.pendingTask != null ||
+            request.kind != null || request.targetConversationId != null
         val summary = CredentialRedactor.redact(request.summary).trim().take(
             if (usesContractFields) MAX_CONTRACT_SUMMARY_CHARS else MAX_SUMMARY_CHARS,
         )
@@ -109,6 +118,10 @@ class HandoffStore(
         val targetPlatform = request.targetPlatform?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
         if (targetPlatform != null && targetPlatform !in DeviceToolMailbox.ALLOWED_PLATFORMS) {
             return HandoffCreateOutcome.Invalid(400, "invalid_target_platform")
+        }
+        val targetConversationId = request.targetConversationId?.trim()?.takeIf { it.isNotEmpty() }
+        if (targetConversationId != null && (targetConversationId.length > 128 || targetConversationId.any(Char::isISOControl))) {
+            return HandoffCreateOutcome.Invalid(400, "invalid_target_conversation_id")
         }
         val conversationId = request.sourceConversationId?.trim()?.takeIf { it.isNotEmpty() }?.take(128)
             ?: request.conversationId?.trim()?.takeIf { it.isNotEmpty() }?.take(128)
@@ -133,11 +146,16 @@ class HandoffStore(
 
         val rawMessages = request.messages ?: request.recentMessages.orEmpty()
         val legacyMessages = request.messages == null
-        val messageLimit = if (legacyMessages) MAX_LEGACY_MESSAGES else MAX_RECENT_MESSAGES
-        if (rawMessages.size > messageLimit) {
-            return HandoffCreateOutcome.Invalid(400, "too_many_recent_messages")
+        val boundedMessages = if (legacyMessages) {
+            if (rawMessages.size > MAX_LEGACY_MESSAGES) {
+                return HandoffCreateOutcome.Invalid(400, "too_many_recent_messages")
+            }
+            rawMessages
+        } else {
+            // Contract: keep up to 30 newest messages instead of rejecting >30 with 400.
+            if (rawMessages.size > MAX_RECENT_MESSAGES) rawMessages.takeLast(MAX_RECENT_MESSAGES) else rawMessages
         }
-        val cleanMessages = rawMessages.mapNotNull { msg ->
+        val cleanMessages = boundedMessages.mapNotNull { msg ->
             val role = msg.role.trim().lowercase()
             if (role != "user" && role != "assistant" && !(legacyMessages && role == "system")) {
                 return HandoffCreateOutcome.Invalid(400, "invalid_message_role")
@@ -189,8 +207,10 @@ class HandoffStore(
         val now = clockMs()
         val item = HandoffItem(
             id = generateId(),
+            kind = kind,
             conversationId = conversationId,
             sourceConversationId = conversationId,
+            targetConversationId = targetConversationId,
             workItemId = workItemId,
             host = host,
             title = title,
@@ -280,6 +300,9 @@ class HandoffStore(
         private const val MAX_LEGACY_MESSAGE_TEXT_CHARS: Int = 1_000
         const val MAX_ATTACHMENTS_PER_MESSAGE: Int = 10
 
+        const val KIND_CONTINUE: String = "continue"
+        const val KIND_RETURN_RESULT: String = "return_result"
+        val ALLOWED_KINDS: Set<String> = setOf(KIND_CONTINUE, KIND_RETURN_RESULT)
         val ALLOWED_HOSTS: Set<String> = setOf("cloud", "mac", "local")
     }
 }

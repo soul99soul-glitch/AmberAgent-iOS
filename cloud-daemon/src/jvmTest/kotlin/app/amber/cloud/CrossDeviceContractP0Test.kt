@@ -493,21 +493,55 @@ class CrossDeviceContractP0Test {
             }
             assertEquals(HttpStatusCode.BadRequest, badRole.status)
 
-            // 3. 31 messages rejected with 400 too_many_recent_messages
+            // 3. >30 messages are truncated from newest to oldest (keeping latest 30) instead of hard-rejecting 400
             val thirtyOneResp = client.post("/v2/handoff") {
                 bearerAuth(ios.token)
                 contentType(ContentType.Application.Json)
                 setBody(
                     json.encodeToString(
                         HandoffCreateRequest(
-                            summary = "超消息条数",
+                            summary = "超消息条数截断",
                             messages = (1..31).map { HandoffRecentMessage(role = "user", text = "m$it") },
                         ),
                     ),
                 )
             }
-            assertEquals(HttpStatusCode.BadRequest, thirtyOneResp.status)
-            assertTrue(thirtyOneResp.bodyAsText().contains("too_many_recent_messages"))
+            assertEquals(HttpStatusCode.Created, thirtyOneResp.status)
+            val truncatedItem = json.decodeFromString<HandoffItem>(thirtyOneResp.bodyAsText())
+            assertEquals("continue", truncatedItem.kind)
+            assertEquals(30, truncatedItem.messages.size)
+            assertEquals("m2", truncatedItem.messages.first().text)
+            assertEquals("m31", truncatedItem.messages.last().text)
+
+            // 3b. Phase 2 return_result kind + targetConversationId + invalid kind rejection
+            val returnResultResp = client.post("/v2/handoff") {
+                bearerAuth(mac.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    json.encodeToString(
+                        HandoffCreateRequest(
+                            kind = "return_result",
+                            targetDeviceId = ios.deviceId,
+                            targetConversationId = "conv-ios-42",
+                            sourceConversationId = "conv-mac-99",
+                            summary = "Mac 已整理完成并带回结果",
+                            messages = listOf(HandoffRecentMessage(role = "assistant", text = "最终结论如下")),
+                        ),
+                    ),
+                )
+            }
+            assertEquals(HttpStatusCode.Created, returnResultResp.status)
+            val returnedItem = json.decodeFromString<HandoffItem>(returnResultResp.bodyAsText())
+            assertEquals("return_result", returnedItem.kind)
+            assertEquals("conv-ios-42", returnedItem.targetConversationId)
+            assertEquals("conv-mac-99", returnedItem.sourceConversationId)
+
+            val badKindResp = client.post("/v2/handoff") {
+                bearerAuth(ios.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"kind":"invalid_kind","summary":"bad"}""")
+            }
+            assertEquals(HttpStatusCode.BadRequest, badKindResp.status)
 
             // 4. Payload > 128 KiB and <= 256 KiB succeeds; payload > 256 KiB returns 413
             val midMessages = (1..25).map { HandoffRecentMessage(role = "user", text = "a".repeat(3_500)) }
@@ -545,11 +579,11 @@ class CrossDeviceContractP0Test {
             assertEquals(801, legacyItem.summary.length)
             assertEquals(1000, legacyItem.recentMessages.single().text.length)
 
-            // Mac receives all three handoffs via /v2/handoff/latest
+            // Mac receives all four handoffs via /v2/handoff/latest (initial + truncated + big + legacy)
             val latest = json.decodeFromString<HandoffListResponse>(
                 client.get("/v2/handoff/latest") { bearerAuth(mac.token) }.bodyAsText(),
             )
-            assertEquals(3, latest.items.size)
+            assertEquals(4, latest.items.size)
         } finally {
             dir.deleteRecursively()
         }

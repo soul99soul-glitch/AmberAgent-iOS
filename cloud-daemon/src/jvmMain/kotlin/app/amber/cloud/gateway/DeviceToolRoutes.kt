@@ -335,6 +335,27 @@ internal fun Application.configureDeviceToolRoutes(
             val target = if (useLegacyTool) legacyTarget else screenTarget
 
             if (target == null) {
+                val deniedCandidates = candidates.filter {
+                    (screenTool in it.tools && !DeviceToolMailbox.isToolConsentSatisfied(screenTool, it.consent)) ||
+                        (it.platform == "android" && legacyTool in it.tools && it.consent["virtualScreen"] != true)
+                }
+                val deniedTarget = deniedCandidates.firstOrNull { it.deviceId != requester.id } ?: deniedCandidates.firstOrNull()
+                if (deniedTarget != null) {
+                    call.respondText(
+                        json.encodeToString(
+                            buildJsonObject {
+                                put("status", "device_denied")
+                                put("code", "device_denied")
+                                put("deviceId", deniedTarget.deviceId)
+                                put("deviceName", deniedTarget.deviceName)
+                                put("message", "目标设备未开启看屏授权开关")
+                            },
+                        ),
+                        ContentType.Application.Json,
+                        HttpStatusCode.OK,
+                    )
+                    return@post
+                }
                 call.respondText(
                     json.encodeToString(
                         buildJsonObject {
@@ -433,7 +454,11 @@ internal fun Application.configureDeviceToolRoutes(
                     )
                 }
                 is DeviceInvokeOutcome.Error -> {
-                    val status = if (outcome.code == "device_offline") "offline" else "error"
+                    val status = when (outcome.code) {
+                        "device_offline" -> "offline"
+                        "device_denied" -> "device_denied"
+                        else -> "error"
+                    }
                     call.respondText(
                         json.encodeToString(
                             buildJsonObject {

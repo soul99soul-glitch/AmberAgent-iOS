@@ -313,27 +313,31 @@ class CrossDeviceProtocolE2ERegressionTest {
             assertEquals(listOf(broadcastId), pollInbox(client, harmony, since = 0L).handoffs.map { it.id })
             assertTrue(pollInbox(client, iphone, since = 0L).handoffs.isEmpty())
 
-            // Contract changelog validation: role != user|assistant and >30 messages are rejected
+            // Contract validation: role != user|assistant rejected; >30 messages truncated to newest 30
             val badRoleResp = client.post("/v2/handoff") {
                 bearerAuth(iphone.token)
                 contentType(ContentType.Application.Json)
                 setBody("""{"sourceConversationId":"c-bad","summary":"bad role","messages":[{"role":"system","text":"forbidden"}]}""")
             }
             assertEquals(HttpStatusCode.BadRequest, badRoleResp.status)
-            val tooManyResp = client.post("/v2/handoff") {
+            val over30Resp = client.post("/v2/handoff") {
                 bearerAuth(iphone.token)
                 contentType(ContentType.Application.Json)
                 setBody(
                     json.encodeToString(
                         HandoffCreateRequest(
                             sourceConversationId = "c-31",
-                            summary = "超过 30 条",
+                            summary = "超过 30 条自动截断",
                             messages = (1..31).map { HandoffRecentMessage(role = "user", text = "msg-$it") },
                         ),
                     ),
                 )
             }
-            assertEquals(HttpStatusCode.BadRequest, tooManyResp.status)
+            assertEquals(HttpStatusCode.Created, over30Resp.status)
+            val truncatedHandoff = json.decodeFromString<HandoffItem>(over30Resp.bodyAsText())
+            assertEquals(30, truncatedHandoff.messages.size)
+            assertEquals("msg-2", truncatedHandoff.messages.first().text)
+            assertEquals("msg-31", truncatedHandoff.messages.last().text)
 
             // Verify 15-minute TTL expiry prunes unconsumed handoff
             nowSec.addAndGet(900)
@@ -982,7 +986,8 @@ class CrossDeviceProtocolE2ERegressionTest {
                     setBody("""{"deviceId":"${harmony.deviceId}","uploadToRelay":true}""")
                 }.bodyAsText(),
             ).jsonObject
-            assertTrue(peekUnconsented["status"]?.jsonPrimitive?.content != "ok")
+            assertEquals("device_denied", peekUnconsented["status"]?.jsonPrimitive?.content)
+            assertEquals("device_denied", peekUnconsented["code"]?.jsonPrimitive?.content)
             val harmonyQueue = json.decodeFromString<List<DeviceCallPollItem>>(
                 client.get("/v2/devices/self/calls?wait=0") { bearerAuth(harmony.token) }.bodyAsText(),
             )
