@@ -14,6 +14,7 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
 import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -22,6 +23,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlin.time.TimeSource
 
 /**
  * Phase 2 real-time Server-Sent Events endpoint (§2.2):
@@ -98,69 +100,59 @@ internal fun Application.configureCrossDeviceEventsRoutes(
                 contentType = ContentType.Text.EventStream.withCharset(Charsets.UTF_8),
                 status = HttpStatusCode.OK,
             ) {
+                var cursor = requestedAfter ?: eventBus.latestEventSeq()
                 val isForeground = deviceState == "active"
                 state.deviceToolMailbox.registerSseConnection(device.id)
                 if (isForeground) {
                     eventBus.registerForegroundSse(device.id)
                 }
-                val liveQueue = Channel<StoredCrossDeviceEvent>(capacity = 256)
+                val changes = Channel<Unit>(Channel.CONFLATED)
                 try {
                     coroutineScope {
-                        val collector = launch {
-                            eventBus.liveEvents.collect { event ->
-                                liveQueue.trySend(event)
-                            }
+                        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+                            eventBus.changes.collect { changes.trySend(Unit) }
                         }
                         try {
-                            var lastSentSeq: Long
-                            if (requestedAfter == null) {
-                                lastSentSeq = eventBus.latestEventSeq()
-                            } else {
-                                when (val replay = eventBus.replayAfter(device, requestedAfter, topics)) {
+                            flush()
+                            var lastWrite = TimeSource.Monotonic.markNow()
+                            while (state.findDeviceById(device.id)?.tokenHash == device.tokenHash) {
+                                when (val replay = eventBus.replayAfter(device, cursor, topics)) {
                                     is EventReplayResult.Reset -> {
                                         writeStringUtf8(eventBus.formatStreamResetFrame(replay.reason, replay.latestEventSeq))
                                         flush()
-                                        lastSentSeq = replay.latestEventSeq
+                                        lastWrite = TimeSource.Monotonic.markNow()
+                                        cursor = replay.latestEventSeq
                                     }
                                     is EventReplayResult.Events -> {
-                                        lastSentSeq = requestedAfter
                                         for (event in replay.events) {
-                                            writeStringUtf8(eventBus.formatSseFrame(event.envelope))
-                                            lastSentSeq = maxOf(lastSentSeq, event.envelope.eventSeq)
+                                            val frame = state.resolveSseEvent(event.envelope, device) ?: continue
+                                            writeStringUtf8(eventBus.formatSseFrame(frame))
+                                            flush()
+                                            lastWrite = TimeSource.Monotonic.markNow()
                                         }
-                                        flush()
+                                        cursor = replay.latestSeq
                                     }
                                 }
-                            }
-                            // Flush HTTP headers promptly even when there are no replayed events yet.
-                            flush()
-
-                            while (true) {
-                                val next = withTimeoutOrNull(eventBus.heartbeatIntervalMs) {
-                                    liveQueue.receive()
-                                }
-                                if (next == null) {
+                                val untilPingMs = eventBus.heartbeatIntervalMs - lastWrite.elapsedNow().inWholeMilliseconds
+                                if (untilPingMs <= 0) {
                                     writeStringUtf8(": ping ${eventBus.clockMs()}\n\n")
                                     flush()
-                                    continue
+                                    lastWrite = TimeSource.Monotonic.markNow()
                                 }
-                                if (next.envelope.eventSeq <= lastSentSeq) continue
-                                if (!eventBus.isVisibleTo(next, device)) continue
-                                if (!eventBus.matchesTopics(next.envelope.type, topics)) continue
-                                writeStringUtf8(eventBus.formatSseFrame(next.envelope))
-                                flush()
-                                lastSentSeq = next.envelope.eventSeq
+                                withTimeoutOrNull(
+                                    (eventBus.heartbeatIntervalMs - lastWrite.elapsedNow().inWholeMilliseconds).coerceAtLeast(1L),
+                                ) { changes.receive() }
                             }
                         } catch (ce: CancellationException) {
                             throw ce
-                        } catch (_: Exception) {
+                        } catch (_: java.io.IOException) {
                             // Client closed the SSE connection.
                         } finally {
                             collector.cancel()
                         }
                     }
                 } finally {
-                    liveQueue.close()
+                    changes.close()
                     if (isForeground) {
                         eventBus.unregisterForegroundSse(device.id)
                     }

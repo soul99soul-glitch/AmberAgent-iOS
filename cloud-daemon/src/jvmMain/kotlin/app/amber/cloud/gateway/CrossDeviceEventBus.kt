@@ -15,13 +15,11 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import java.io.Closeable
 import java.io.File
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 
 @Serializable
 data class CrossDeviceEventEnvelope(
@@ -77,14 +75,11 @@ class CrossDeviceEventBus(
     private var maxPrunedSeq: Long = 0L
     private var latestKnownSeq: Long = 0L
 
-    private val _liveEvents = MutableSharedFlow<StoredCrossDeviceEvent>(
-        replay = 0,
-        extraBufferCapacity = 512,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
-    )
-    val liveEvents: SharedFlow<StoredCrossDeviceEvent> = _liveEvents.asSharedFlow()
+    // The signal can be coalesced. Subscribers always read the ordered ledger.
+    private val _changes = MutableSharedFlow<Unit>(replay = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    val changes: SharedFlow<Unit> = _changes.asSharedFlow()
 
-    private val activeForegroundSseByDevice = ConcurrentHashMap<String, AtomicInteger>()
+    private val activeForegroundSseByDevice = ConcurrentHashMap<String, Int>()
 
     init {
         dataDir.mkdirs()
@@ -116,25 +111,25 @@ class CrossDeviceEventBus(
             "CREATE INDEX IF NOT EXISTS idx_cross_device_events_target ON cross_device_events(target_device_id, event_seq)",
         )
         latestKnownSeq = readLatestSeqLocked()
-        val minSeq = readMinSeqLocked()
-        if (minSeq != null && minSeq > 1L) {
-            maxPrunedSeq = maxOf(maxPrunedSeq, minSeq - 1L)
-        }
+        maxPrunedSeq = readMinSeqLocked()?.minus(1L) ?: latestKnownSeq
+        pruneLocked(clockMs())
+        pruneOverflowLocked()
     }
 
     fun registerForegroundSse(deviceId: String) {
-        activeForegroundSseByDevice.computeIfAbsent(deviceId) { AtomicInteger(0) }.incrementAndGet()
+        activeForegroundSseByDevice.merge(deviceId, 1, Int::plus)
     }
 
     fun unregisterForegroundSse(deviceId: String) {
-        val counter = activeForegroundSseByDevice[deviceId] ?: return
-        if (counter.decrementAndGet() <= 0) {
-            activeForegroundSseByDevice.remove(deviceId, counter)
-        }
+        activeForegroundSseByDevice.computeIfPresent(deviceId) { _, count -> (count - 1).takeIf { it > 0 } }
     }
 
     fun hasActiveForegroundSse(deviceId: String): Boolean {
-        return (activeForegroundSseByDevice[deviceId]?.get() ?: 0) > 0
+        return activeForegroundSseByDevice.containsKey(deviceId)
+    }
+
+    internal fun signalChange() {
+        _changes.tryEmit(Unit)
     }
 
     fun latestEventSeq(): Long = synchronized(lock) {
@@ -159,10 +154,19 @@ class CrossDeviceEventBus(
         val payloadJson = json.encodeToString(JsonElement.serializer(), payload)
 
         val stored = synchronized(lock) {
-            pruneLocked(occurredAtMs)
-            val insertedSeq = connection.prepare(
+            pruneLocked(clockMs())
+            connection.prepare(
                 """
-                INSERT OR IGNORE INTO cross_device_events (
+                SELECT event_seq, event_id, type, target_device_id, conversation_id, payload_json, occurred_at_ms
+                FROM cross_device_events WHERE event_id = ?
+                """.trimIndent(),
+            ).use { stmt ->
+                stmt.bindText(1, cleanEventId)
+                if (stmt.step()) return readEvent(stmt)
+            }
+            val seq = connection.prepare(
+                """
+                INSERT INTO cross_device_events (
                     event_id, type, target_device_id, conversation_id, payload_json, occurred_at_ms
                 ) VALUES (?, ?, ?, ?, ?, ?)
                 RETURNING event_seq
@@ -174,14 +178,8 @@ class CrossDeviceEventBus(
                 if (cleanConv != null) stmt.bindText(4, cleanConv) else stmt.bindNull(4)
                 stmt.bindText(5, payloadJson)
                 stmt.bindLong(6, occurredAtMs)
-                if (stmt.step()) stmt.getLong(0) else null
-            }
-
-            val seq = insertedSeq ?: connection.prepare(
-                "SELECT event_seq FROM cross_device_events WHERE event_id = ?",
-            ).use { stmt ->
-                stmt.bindText(1, cleanEventId)
-                if (stmt.step()) stmt.getLong(0) else latestKnownSeq
+                check(stmt.step())
+                stmt.getLong(0)
             }
             if (seq > latestKnownSeq) {
                 latestKnownSeq = seq
@@ -199,7 +197,7 @@ class CrossDeviceEventBus(
                 targetDeviceId = cleanTarget,
             )
         }
-        _liveEvents.tryEmit(stored)
+        signalChange()
         return stored
     }
 
@@ -212,22 +210,8 @@ class CrossDeviceEventBus(
         pruneLocked(now)
         val latestSeq = maxOf(latestKnownSeq, readLatestSeqLocked())
         latestKnownSeq = latestSeq
-        val minSeq = readMinSeqLocked()
-
-        if (afterSeq > 0L) {
-            val expired = when {
-                afterSeq > latestSeq -> true
-                afterSeq < maxPrunedSeq -> true
-                minSeq != null && afterSeq < minSeq - 1L -> true
-                minSeq == null && maxPrunedSeq > 0L && afterSeq <= maxPrunedSeq -> true
-                else -> false
-            }
-            if (expired) {
-                return@synchronized EventReplayResult.Reset(
-                    reason = "cursor_expired",
-                    latestEventSeq = latestSeq,
-                )
-            }
+        if (afterSeq > latestSeq || (afterSeq > 0L && afterSeq < maxPrunedSeq)) {
+            return@synchronized EventReplayResult.Reset("cursor_expired", latestSeq)
         }
 
         val rows = ArrayList<StoredCrossDeviceEvent>()
@@ -239,35 +223,14 @@ class CrossDeviceEventBus(
             WHERE event_seq > ?
               AND (target_device_id IS NULL OR target_device_id = ?)
             ORDER BY event_seq ASC
-            LIMIT ?
             """.trimIndent(),
         ).use { stmt ->
             stmt.bindLong(1, afterSeq)
             stmt.bindText(2, device.id)
-            // Fetch more than maxReplayEvents in case some broadcast rows are filtered by targetPlatform/sourceDeviceId.
-            stmt.bindLong(3, (maxReplayEvents * 4 + 1).toLong())
             while (stmt.step()) {
-                val eventSeq = stmt.getLong(0)
-                val eventId = stmt.getText(1)
-                val type = stmt.getText(2)
-                val targetId = if (stmt.isNull(3)) null else stmt.getText(3)
-                val convId = if (stmt.isNull(4)) null else stmt.getText(4)
-                val payloadRaw = stmt.getText(5)
-                val occurredAtMs = stmt.getLong(6)
-                val payloadEl = runCatching { json.parseToJsonElement(payloadRaw) }.getOrNull() ?: continue
-                val stored = StoredCrossDeviceEvent(
-                    envelope = CrossDeviceEventEnvelope(
-                        eventSeq = eventSeq,
-                        eventId = eventId,
-                        type = type,
-                        occurredAtMs = occurredAtMs,
-                        conversationId = convId,
-                        payload = payloadEl,
-                    ),
-                    targetDeviceId = targetId,
-                )
+                if (!matchesTopics(stmt.getText(2), topics)) continue
+                val stored = readEvent(stmt)
                 if (!isVisibleTo(stored, device)) continue
-                if (!matchesTopics(stored.envelope.type, topics)) continue
                 if (rows.size >= maxReplayEvents) {
                     backlogExceeded = true
                     break
@@ -288,6 +251,19 @@ class CrossDeviceEventBus(
             )
         }
     }
+
+    private fun readEvent(stmt: androidx.sqlite.SQLiteStatement): StoredCrossDeviceEvent =
+        StoredCrossDeviceEvent(
+            envelope = CrossDeviceEventEnvelope(
+                eventSeq = stmt.getLong(0),
+                eventId = stmt.getText(1),
+                type = stmt.getText(2),
+                occurredAtMs = stmt.getLong(6),
+                conversationId = if (stmt.isNull(4)) null else stmt.getText(4),
+                payload = json.parseToJsonElement(stmt.getText(5)),
+            ),
+            targetDeviceId = if (stmt.isNull(3)) null else stmt.getText(3),
+        )
 
     fun pruneNow(nowMs: Long = clockMs()) = synchronized(lock) {
         pruneLocked(nowMs)
@@ -313,6 +289,11 @@ class CrossDeviceEventBus(
             EVENT_DEVICE_PRESENCE -> {
                 val sourceId = (payloadObj["deviceId"] as? JsonPrimitive)?.contentOrNull
                 sourceId == null || sourceId != device.id
+            }
+            EVENT_HANDOFF_DELETED, EVENT_RELAY_DELETED -> {
+                val platform = (payloadObj["targetPlatform"] as? JsonPrimitive)?.contentOrNull
+                val sourceId = (payloadObj["sourceDeviceId"] as? JsonPrimitive)?.contentOrNull
+                platform == null || platform.equals(device.platform, ignoreCase = true) || sourceId == device.id
             }
             else -> true
         }
@@ -362,24 +343,14 @@ class CrossDeviceEventBus(
                 maxPrunedSeq = maxExpired
             }
         }
-        pruneOverflowLocked()
     }
 
     private fun pruneOverflowLocked() {
-        val count = connection.prepare("SELECT COUNT(*) FROM cross_device_events").use { stmt ->
-            if (stmt.step()) stmt.getLong(0) else 0L
-        }
-        val overflow = count - maxRows
-        if (overflow <= 0L) return
         val cutoffSeq = connection.prepare(
-            """
-            SELECT MAX(event_seq) FROM (
-                SELECT event_seq FROM cross_device_events ORDER BY event_seq ASC LIMIT ?
-            )
-            """.trimIndent(),
+            "SELECT event_seq FROM cross_device_events ORDER BY event_seq DESC LIMIT 1 OFFSET ?",
         ).use { stmt ->
-            stmt.bindLong(1, overflow)
-            if (stmt.step() && !stmt.isNull(0)) stmt.getLong(0) else null
+            stmt.bindLong(1, maxRows.toLong())
+            if (stmt.step()) stmt.getLong(0) else null
         }
         if (cutoffSeq != null) {
             connection.prepare("DELETE FROM cross_device_events WHERE event_seq <= ?").use { stmt ->

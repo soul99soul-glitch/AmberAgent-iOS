@@ -231,6 +231,10 @@ class DeviceToolInvokeExecutor(
         val pairedDevices = runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList())
         val targetDevice = pairedDevices.firstOrNull { it.id == deviceId }
             ?: return errorResponse("device_not_found", "目标设备未配对或不存在", deviceId = deviceId)
+        val recordingRequester = if (toolName == DeviceToolMailbox.SCREEN_RECORD_TOOL) {
+            pairedDevices.firstOrNull { it.id == workerAuth?.sourceDeviceId }
+                ?: return errorResponse("device_tool_forbidden", "录屏需要从已配对的设备发起", deviceId = deviceId)
+        } else null
 
         val caps = mailbox.capabilitiesOf(deviceId)
         if (caps == null || !caps.live) {
@@ -292,6 +296,8 @@ class DeviceToolInvokeExecutor(
             args = effectiveArgs,
             timeoutMs = requestedTimeoutMs ?: defaultTimeout,
             background = false,
+            recordingRequester = recordingRequester,
+            conversationId = workerAuth?.conversationId,
         )
 
         val response = when (outcome) {

@@ -363,16 +363,15 @@ fun Application.configureCloudGateway(
             // (`X-Amber-Trusted-Foreground: true` or `trustedForeground: true`) and is not from
             // lockscreen / notification / watch / dynamic_island / IM surface.
             val surfaceHeader = call.request.header("X-Amber-Surface")?.trim()?.lowercase()
-            val isUntrustedSurface = surfaceHeader in UNTRUSTED_SURFACES
-            val foregroundHeader = call.request.header("X-Amber-Trusted-Foreground")?.equals("true", ignoreCase = true) == true
-            val foregroundBody = body["trustedForeground"]?.jsonPrimitive?.booleanOrNull == true
+            val foregroundHeader = call.request.header("X-Amber-Trusted-Foreground")?.trim()?.lowercase()
+            val foregroundBody = body["trustedForeground"]?.jsonPrimitive?.booleanOrNull
             val biometricHeader = call.request.header("X-Amber-Biometric-Verified")?.lowercase()
             val biometricBody = body["biometricVerified"]?.jsonPrimitive?.booleanOrNull
             val biometricVerified = (biometricHeader == "true" || biometricBody == true) && biometricHeader != "false" && biometricBody != false
-            val trustedForeground = device.trustedApprovalSurface &&
-                !isUntrustedSurface &&
+            val trustedForeground = device.isTrustedApprovalSurface(surfaceHeader) &&
                 biometricVerified &&
-                (foregroundHeader || foregroundBody)
+                (foregroundHeader == "true" || foregroundBody == true) &&
+                foregroundHeader != "false" && foregroundBody != false
 
             val decisionResult = state.processDecision(
                 sessionKey = sessionKey,
@@ -559,7 +558,11 @@ private fun buildPairingBootstrap(
     )
 }
 
-internal val UNTRUSTED_SURFACES = setOf(
+internal fun PairedDevice.isTrustedApprovalSurface(surface: String?): Boolean =
+    trustedApprovalSurface && platform.trim().lowercase() in CloudGatewayState.NATIVE_PLATFORMS &&
+        surface !in UNTRUSTED_SURFACES
+
+private val UNTRUSTED_SURFACES = setOf(
     "lockscreen",
     "notification",
     "banner",

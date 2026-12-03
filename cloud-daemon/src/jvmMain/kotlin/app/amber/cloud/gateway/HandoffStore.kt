@@ -256,6 +256,11 @@ class HandoffStore(
 
     fun delete(id: String, device: PairedDevice): Boolean = deleteAndReturn(id, device) != null
 
+    internal fun getForTarget(id: String, device: PairedDevice): HandoffItem? = synchronized(lock) {
+        pruneExpiredLocked(clockMs())
+        items[id]?.takeIf { it.isTarget(device) }
+    }
+
     fun deleteAndReturn(id: String, device: PairedDevice): HandoffItem? = synchronized(lock) {
         val now = clockMs()
         pruneExpiredLocked(now)

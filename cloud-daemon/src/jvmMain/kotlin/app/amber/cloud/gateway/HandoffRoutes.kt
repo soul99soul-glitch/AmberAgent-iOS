@@ -96,7 +96,11 @@ internal fun Application.configureHandoffRoutes(
                     )
                     state.eventBus.publish(
                         type = CrossDeviceEventBus.EVENT_HANDOFF_CREATED,
-                        payload = json.encodeToJsonElement(HandoffItem.serializer(), createdItem),
+                        payload = buildJsonObject {
+                            put("id", createdItem.id)
+                            put("sourceDeviceId", createdItem.sourceDeviceId)
+                            createdItem.targetPlatform?.let { put("targetPlatform", it) }
+                        },
                         targetDeviceId = createdItem.targetDeviceId,
                         conversationId = createdItem.targetConversationId ?: createdItem.sourceConversationId,
                         eventId = "handoff_created:${createdItem.id}",
@@ -149,7 +153,11 @@ internal fun Application.configureHandoffRoutes(
                 return@delete call.respondError(404, "handoff_not_found")
             }
             state.recordAudit("handoff-delete", mapOf("device" to device.id, "handoffId" to id))
-            val deletedPayload = buildJsonObject { put("id", deleted.id) }
+            val deletedPayload = buildJsonObject {
+                put("id", deleted.id)
+                put("sourceDeviceId", deleted.sourceDeviceId)
+                deleted.targetPlatform?.let { put("targetPlatform", it) }
+            }
             if (deleted.targetDeviceId != null) {
                 state.eventBus.publish(
                     type = CrossDeviceEventBus.EVENT_HANDOFF_DELETED,

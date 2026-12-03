@@ -2194,12 +2194,13 @@ class CrossDeviceProtocolE2ERegressionTest {
             clockEpochSeconds = { nowMs.get() / 1_000.0 },
             sseHeartbeatIntervalMs = 200L,
         )
+        state.dialogueEventById = kernel.orchestrationStore.dialogue::findEvent
         kernel.orchestrationStore.dialogue.onEventAppended = { event ->
             val targetId = if (event.privateAudienceOnly) event.audienceOwnerId else null
             if (!event.privateAudienceOnly || targetId != null) {
                 state.eventBus.publish(
                     type = CrossDeviceEventBus.EVENT_DIALOGUE_EVENT,
-                    payload = json.encodeToJsonElement(app.amber.cloud.orchestration.DialogueEvent.serializer(), event.copy(mailConsentReceipt = null)),
+                    payload = buildJsonObject { put("dialogueEventId", event.id) },
                     targetDeviceId = targetId,
                     conversationId = event.conversationId,
                     eventId = "dialogue_event:${event.id}:${event.seq}",
@@ -2306,6 +2307,44 @@ class CrossDeviceProtocolE2ERegressionTest {
             }
         } finally {
             closeKernel(kernel)
+            state.eventBus.close()
+            state.macMergeStore.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `SSE replays matching rows beyond filtered traffic and preserves a live burst`() = testApplication {
+        val dir = tempDir("xdev-sse-replay")
+        val state = CloudGatewayState(dir, sseHeartbeatIntervalMs = 100L)
+        application { configureCloudGateway(state) }
+        try {
+            val phone = pairViaHttp(client, state, "ios", "iPhone")
+            val first = state.eventBus.publish("sync.hint", buildJsonObject { put("revision", 0) })
+            repeat(2_005) { state.eventBus.publish("ignored.event", JsonNull) }
+            val next = state.eventBus.publish("sync.hint", buildJsonObject { put("revision", 1) })
+            val duplicate = state.eventBus.publish("sync.hint", JsonNull, eventId = next.envelope.eventId)
+            assertEquals(next, duplicate)
+            assertEquals(next.envelope.eventSeq, state.eventBus.latestEventSeq())
+            coroutineScope {
+                val sse = openSse(client, state, phone, after = first.envelope.eventSeq, topics = "sync")
+                try {
+                    assertEquals(next.envelope.eventSeq, sse.nextEvent().eventSeq)
+                    val burst = (2..321).map { revision ->
+                        state.eventBus.publish("sync.hint", buildJsonObject { put("revision", revision) }).envelope.eventSeq
+                    }
+                    assertEquals(burst, List(burst.size) { sse.nextEvent().eventSeq })
+                    assertEquals(HttpStatusCode.OK, client.post("/v1/unpair") { bearerAuth(phone.token) }.status)
+                    state.eventBus.publish("sync.hint", JsonNull)
+                    withTimeout(2_000L) {
+                        while (state.hasActiveForegroundSse(phone.deviceId)) delay(10)
+                    }
+                    assertNull(withTimeoutOrNull(150L) { sse.nextEvent() })
+                } finally {
+                    sse.close()
+                }
+            }
+        } finally {
             state.eventBus.close()
             state.macMergeStore.close()
             dir.deleteRecursively()
@@ -2663,6 +2702,7 @@ class CrossDeviceProtocolE2ERegressionTest {
 
         // Lightweight mock LAN data-plane server verifying X-Amber-Lan-Ticket against secretHash & expiresAtMs
         val validTickets = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+        val usedTickets = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val receivedBytes = AtomicLong(0L)
         val lanServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         lanServer.createContext("/lan/v1/transfers/") { exchange ->
@@ -2680,6 +2720,9 @@ class CrossDeviceProtocolE2ERegressionTest {
                 }
                 nowMs >= entry.second -> {
                     exchange.sendResponseHeaders(410, -1)
+                }
+                !usedTickets.add(ticketId) -> {
+                    exchange.sendResponseHeaders(401, -1)
                 }
                 else -> {
                     val buf = ByteArray(64 * 1024)
@@ -2772,6 +2815,13 @@ class CrossDeviceProtocolE2ERegressionTest {
                     }
                     assertEquals(200, uploadStatus)
                     assertEquals(twelveMiB, receivedBytes.get())
+                    val reusedCode = withContext(Dispatchers.IO) {
+                        val conn = URI("http://127.0.0.1:$lanPort/lan/v1/transfers/${issued.ticketId}").toURL().openConnection() as HttpURLConnection
+                        conn.requestMethod = "PUT"
+                        conn.setRequestProperty("X-Amber-Lan-Ticket", "${issued.ticketId}.${issued.secret}")
+                        conn.responseCode.also { conn.disconnect() }
+                    }
+                    assertEquals(401, reusedCode)
 
                     // 2. Wrong secret -> 401
                     val badSecretCode = withContext(Dispatchers.IO) {
@@ -3252,6 +3302,17 @@ class CrossDeviceProtocolE2ERegressionTest {
                 val macSse = openSse(client, state, mac)
                 val iosSse = openSse(client, state, iphone)
                 try {
+                    suspend fun approveRecording(callId: String, trusted: Boolean = true): HttpStatusCode =
+                        client.post("/v2/approvals/${DeviceToolMailbox.SCREEN_RECORD_APPROVAL_PREFIX}$callId/resolve") {
+                            bearerAuth(iphone.token)
+                            if (trusted) {
+                                header("X-Amber-Trusted-Foreground", "true")
+                                header("X-Amber-Biometric-Verified", "true")
+                            }
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"decision":"approve"}""")
+                        }.status
+
                     val deniedMissing = json.decodeFromString<ClientDeviceCallResponse>(
                         client.post("/v2/devices/${mac.deviceId}/calls") {
                             bearerAuth(iphone.token)
@@ -3288,6 +3349,9 @@ class CrossDeviceProtocolE2ERegressionTest {
                         }.bodyAsText(),
                     )
                     assertEquals("pending", callStart.status)
+                    assertEquals(HttpStatusCode.Forbidden, approveRecording(callStart.callId, trusted = false))
+                    assertNull(withTimeoutOrNull(120L) { macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED) })
+                    assertEquals(HttpStatusCode.OK, approveRecording(callStart.callId))
                     val queued = json.decodeFromString<DeviceCallPollItem>(
                         macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED, timeoutMs = 1_500L).payload.toString(),
                     )
@@ -3379,6 +3443,8 @@ class CrossDeviceProtocolE2ERegressionTest {
                         }.bodyAsText(),
                     )
                     assertEquals("pending", inflight.status)
+                    assertNull(withTimeoutOrNull(120L) { macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED) })
+                    assertEquals(HttpStatusCode.OK, approveRecording(inflight.callId))
                     macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED, timeoutMs = 1_500L)
 
                     announceCapabilities(client, mac, listOf("screen.record"), mapOf("screen.record" to false), bringOnline = false)

@@ -154,6 +154,9 @@ internal fun Application.configureMacGatewayMergeRoutes(
 
         put("/v2/devices/self/tasks-snapshot") {
             val device = call.authenticateDevice() ?: return@put
+            if (device.platform != "macos" || device.nodeRole == "viewer") {
+                return@put call.respondError(403, "executor_device_required")
+            }
             val raw = try {
                 call.receiveChannel().readBoundedBody(MacGatewayMergeStore.MAX_TASKS_SNAPSHOT_BODY_BYTES)
                     ?.decodeToString(throwOnInvalidSequence = true)
@@ -193,6 +196,9 @@ internal fun Application.configureMacGatewayMergeRoutes(
 
         post("/v2/devices/self/external-sessions") {
             val device = call.authenticateDevice() ?: return@post
+            if (device.platform != "macos" || device.nodeRole == "viewer") {
+                return@post call.respondError(403, "executor_device_required")
+            }
             val raw = try {
                 call.receiveChannel().readBoundedBody(MacGatewayMergeStore.MAX_EXTERNAL_SESSIONS_BODY_BYTES)
                     ?.decodeToString(throwOnInvalidSequence = true)
@@ -269,6 +275,9 @@ internal fun Application.configureMacGatewayMergeRoutes(
 
             val nowMs = (state.clockEpochSeconds() * 1_000.0).toLong()
             val allowed = synchronized(lanRateLock) {
+                lanRateWindowByRequester.values.removeAll { window ->
+                    window.isEmpty() || nowMs - window.last() >= LAN_TICKET_RATE_WINDOW_MS
+                }
                 val window = lanRateWindowByRequester.getOrPut(requester.id) { ArrayDeque() }
                 while (window.isNotEmpty() && nowMs - window.first() >= LAN_TICKET_RATE_WINDOW_MS) {
                     window.removeFirst()
@@ -291,7 +300,7 @@ internal fun Application.configureMacGatewayMergeRoutes(
             }
             val caps = state.deviceToolMailbox.capabilitiesOf(targetDeviceId)
                 ?: return@post call.respondError(409, "device_offline")
-            if (!caps.live) {
+            if (!state.deviceToolMailbox.hasSseConnection(targetDeviceId)) {
                 return@post call.respondError(409, "device_offline")
             }
             val lanAccel = caps.lanAccel?.takeIf {

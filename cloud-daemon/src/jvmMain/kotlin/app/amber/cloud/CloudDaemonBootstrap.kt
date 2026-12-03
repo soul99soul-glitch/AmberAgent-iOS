@@ -32,7 +32,8 @@ internal fun loadConfiguredDaemon(
     val vault = EnvelopeCredentialVault(File(dataDir, "secrets.enc.json"), masterSecretOverride = masterSecret)
     val ownerBinding = OwnerBindingManager(persistenceFile = File(dataDir, "owner-bindings.json"))
     val config = CloudConfigLoader.loadAndIngest(configFile, env, vault, logger, ownerBinding)
-    val manager = CloudConfigurationManager(vault, CloudGatewayState(dataDir).identity.id, config)
+    val gatewayId = CloudGatewayState(dataDir).use { it.identity.id }
+    val manager = CloudConfigurationManager(vault, gatewayId, config)
     val proactiveDir = File(dataDir, "proactive").also { ProactiveFilePersistence.ensureOwnerOnlyDir(it) }
     val l2ModelClient = CloudProactiveL2Judge.configuredModelClientOrNull(
         config = config,

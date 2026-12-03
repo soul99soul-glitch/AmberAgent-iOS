@@ -144,18 +144,17 @@ internal fun Application.configureApprovalsRoutes(
             }
 
             val surfaceHeader = call.request.header("X-Amber-Surface")?.trim()?.lowercase()
-            val isUntrustedSurface = surfaceHeader in UNTRUSTED_SURFACES
-            val foregroundHeader = call.request.header("X-Amber-Trusted-Foreground")?.equals("true", ignoreCase = true) == true
-            val foregroundBody = req.trustedForeground == true
+            val trustedNativeSurface = device.isTrustedApprovalSurface(surfaceHeader)
+            val foregroundHeader = call.request.header("X-Amber-Trusted-Foreground")?.trim()?.lowercase()
+            val foregroundBody = req.trustedForeground
             val biometricHeader = call.request.header("X-Amber-Biometric-Verified")?.lowercase()
             val biometricBody = req.biometricVerified
             val biometricVerified = (biometricHeader == "true" || biometricBody == true) &&
                 biometricHeader != "false" && biometricBody != false
-            val trustedForeground = device.trustedApprovalSurface &&
-                !isUntrustedSurface &&
+            val trustedForeground = trustedNativeSurface &&
                 biometricVerified &&
-                (foregroundHeader || foregroundBody)
-            val trustedNativeSurface = device.trustedApprovalSurface && !isUntrustedSurface
+                (foregroundHeader == "true" || foregroundBody == true) &&
+                foregroundHeader != "false" && foregroundBody != false
 
             val outcome = state.resolveUnifiedApproval(
                 id = id,

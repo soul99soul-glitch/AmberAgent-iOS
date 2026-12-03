@@ -11,6 +11,9 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import java.security.SecureRandom
 import java.util.ArrayDeque
 
@@ -86,6 +89,7 @@ data class ClientDeviceCallResponse(
 )
 
 enum class DeviceCallState {
+    AWAITING_APPROVAL,
     QUEUED,
     DELIVERED,
     COMPLETED,
@@ -172,6 +176,7 @@ class DeviceToolMailbox(
 
     @Volatile
     var onCallSettled: ((requesterDeviceId: String, response: ClientDeviceCallResponse, conversationId: String?) -> Unit)? = null
+    internal var onScreenRecordingApproval: (suspend (PendingApprovalItem) -> Unit)? = null
 
     private data class CallRecord(
         val callId: String,
@@ -185,7 +190,8 @@ class DeviceToolMailbox(
         val deadlineAtMs: Long,
         val requester: PairedDevice? = null,
         val conversationId: String? = null,
-        var state: DeviceCallState = DeviceCallState.QUEUED,
+        var state: DeviceCallState = if (tool == SCREEN_RECORD_TOOL) DeviceCallState.AWAITING_APPROVAL else DeviceCallState.QUEUED,
+        var deliveredViaSse: Boolean = false,
         var terminalAtMs: Long? = null,
         var submittedStatus: String? = null,
         var submittedResult: JsonElement? = null,
@@ -215,7 +221,8 @@ class DeviceToolMailbox(
                 it in ToolRiskPolicy.P3_CLIENT_CALLABLE_TOOLS &&
                     (normalizedPlatform == "macos" || it !in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS) &&
                     (normalizedPlatform == "macos" || it !in ToolRiskPolicy.P3_MAC_DELEGATED_TOOLS) &&
-                    (normalizedPlatform == "android" || it !in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS)
+                    (normalizedPlatform == "android" || it !in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS) &&
+                    (it != SCREEN_RECORD_TOOL || normalizedPlatform in setOf("android", "macos"))
             }
             .toSet()
         val normalizedConsent = buildMap {
@@ -326,6 +333,10 @@ class DeviceToolMailbox(
         isLiveLocked(deviceId, clockMs())
     }
 
+    internal fun hasSseConnection(deviceId: String): Boolean = synchronized(lock) {
+        (livenessByDevice[deviceId]?.activeSseConnections ?: 0) > 0
+    }
+
     private fun isLiveLocked(deviceId: String, now: Long): Boolean {
         val state = livenessByDevice[deviceId] ?: return false
         if (state.activePollers > 0 || state.activeSseConnections > 0) return true
@@ -393,7 +404,7 @@ class DeviceToolMailbox(
         } finally {
             synchronized(lock) {
                 val now = clockMs()
-                val liveness = livenessByDevice.getOrPut(device.id) { DeviceLiveness() }
+                val liveness = livenessByDevice[device.id] ?: return@synchronized
                 liveness.activePollers = maxOf(0, liveness.activePollers - 1)
                 liveness.lastPollReturnMs = now
                 liveness.lastActiveAtMs = now
@@ -416,6 +427,70 @@ class DeviceToolMailbox(
                 tool = rec.tool,
                 args = rec.args,
                 deadlineAt = rec.deadlineAtMs,
+            )
+        }
+    }
+
+    internal fun deliverSseCall(deviceId: String, callId: String): DeviceCallPollItem? = synchronized(lock) {
+        val now = clockMs()
+        expireStaleCallsLocked(now)
+        val record = callsById[callId] ?: return@synchronized null
+        if (record.deviceId != deviceId ||
+            (record.state != DeviceCallState.QUEUED &&
+                !(record.state == DeviceCallState.DELIVERED && record.deliveredViaSse))
+        ) return@synchronized null
+        record.state = DeviceCallState.DELIVERED
+        record.deliveredViaSse = true
+        DeviceCallPollItem(record.callId, record.tool, record.args, record.deadlineAtMs)
+    }
+
+    internal fun pendingScreenRecordingApprovals(): List<PendingApprovalItem> = synchronized(lock) {
+        expireStaleCallsLocked(clockMs())
+        callsById.values.filter { it.state == DeviceCallState.AWAITING_APPROVAL }.map { it.recordingApproval() }
+    }
+
+    internal fun resolveScreenRecordingApproval(callId: String, allow: Boolean): Boolean = synchronized(lock) {
+        expireStaleCallsLocked(clockMs())
+        val record = callsById[callId]?.takeIf { it.state == DeviceCallState.AWAITING_APPROVAL }
+            ?: return@synchronized false
+        if (allow) {
+            record.state = DeviceCallState.QUEUED
+            livenessByDevice[record.deviceId]?.waiter?.complete(Unit)
+            publishQueuedCall(record)
+        } else {
+            cancelCall(callId)
+        }
+        true
+    }
+
+    private fun CallRecord.recordingApproval() = PendingApprovalItem(
+        id = SCREEN_RECORD_APPROVAL_PREFIX + callId,
+        kind = "tool_approval",
+        conversationId = conversationId,
+        toolCallId = callId,
+        toolName = SCREEN_RECORD_TOOL,
+        detail = "录制 ${args["seconds"]} 秒屏幕画面 · ${deviceId}",
+        highRisk = true,
+        riskLevel = "L3",
+        requiresLocalApproval = false,
+        createdAtMs = createdAtMs,
+        expiresAtMs = deadlineAtMs,
+    )
+
+    private suspend fun publishNewCall(record: CallRecord) {
+        if (record.tool == SCREEN_RECORD_TOOL) {
+            onScreenRecordingApproval?.invoke(record.recordingApproval())
+        } else {
+            publishQueuedCall(record)
+        }
+    }
+
+    private fun publishQueuedCall(record: CallRecord) {
+        runCatching {
+            onCallQueued?.invoke(
+                record.deviceId,
+                DeviceCallPollItem(record.callId, record.tool, record.args, record.deadlineAtMs),
+                record.conversationId,
             )
         }
     }
@@ -451,6 +526,7 @@ class DeviceToolMailbox(
                 return@synchronized DeviceCallSubmitOutcome.NotFound
             }
             when (record.state) {
+                DeviceCallState.AWAITING_APPROVAL -> DeviceCallSubmitOutcome.Invalid("approval_required")
                 DeviceCallState.CANCELLED -> DeviceCallSubmitOutcome.Cancelled
                 DeviceCallState.EXPIRED -> DeviceCallSubmitOutcome.Expired
                 DeviceCallState.COMPLETED, DeviceCallState.FAILED, DeviceCallState.DENIED -> {
@@ -465,6 +541,9 @@ class DeviceToolMailbox(
                         return@synchronized DeviceCallSubmitOutcome.Expired
                     }
                     val requester = record.requester
+                    if (record.tool == SCREEN_RECORD_TOOL && status == "ok" &&
+                        (requester == null || !screenRecordingResultValid(request.result, device.id, requester))
+                    ) return@synchronized DeviceCallSubmitOutcome.Invalid("invalid_screen_recording_result")
                     if (requester != null && status == "ok" && request.result != JsonNull) {
                         val result = request.result as? JsonObject
                             ?: return@synchronized DeviceCallSubmitOutcome.Invalid("invalid_result_payload")
@@ -501,6 +580,22 @@ class DeviceToolMailbox(
         toComplete?.let { (deferred, value) -> deferred.complete(value) }
         settledNotify?.let { (reqId, resp, convId) -> runCatching { onCallSettled?.invoke(reqId, resp, convId) } }
         return outcome
+    }
+
+    private fun screenRecordingResultValid(result: JsonElement, executorId: String, requester: PairedDevice): Boolean {
+        val fields = result as? JsonObject ?: return false
+        val id = (fields["relayId"] as? JsonPrimitive)?.contentOrNull ?: return false
+        val video = relayStore?.getMetadata(id, requester) ?: return false
+        if (video.sourceDeviceId != executorId || video.targetDeviceId != requester.id ||
+            video.kind != "video" || video.mimeType != "video/mp4" ||
+            (fields["sizeBytes"] as? JsonPrimitive)?.longOrNull != video.byteSize
+        ) return false
+        val durationMs = (fields["durationMs"] as? JsonPrimitive)?.longOrNull ?: return false
+        if (durationMs !in 1..30_000) return false
+        val posterRef = fields["posterRef"]?.takeUnless { it == JsonNull } ?: return true
+        val posterId = (posterRef as? JsonPrimitive)?.contentOrNull ?: return false
+        val poster = relayStore.getMetadata(posterId, requester) ?: return false
+        return poster.sourceDeviceId == executorId && poster.targetDeviceId == requester.id && poster.kind == "image"
     }
 
     private fun clientResultRelaysValid(result: JsonObject, executorId: String, requester: PairedDevice, privateScreen: Boolean): Boolean {
@@ -704,6 +799,8 @@ class DeviceToolMailbox(
         background: Boolean = false,
         requiredAccountBinding: String? = null,
         requiredMailDestination: String? = null,
+        recordingRequester: PairedDevice? = null,
+        conversationId: String? = null,
     ): DeviceInvokeOutcome {
         val maxAllowedTimeout = if (
             tool in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS ||
@@ -717,6 +814,12 @@ class DeviceToolMailbox(
         val clampedTimeoutMs = timeoutMs.coerceIn(MIN_TIMEOUT_MS, maxAllowedTimeout)
         val consentKey = consentKeyForTool(tool)
         val isMailTool = tool in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS
+        val recordingArgs = if (tool == SCREEN_RECORD_TOOL) {
+            val requester = recordingRequester
+                ?: return DeviceInvokeOutcome.Error("device_tool_forbidden", "录屏需要从已配对的设备发起", deviceId)
+            screenRecordingArgs(args, requester.id)
+                ?: return DeviceInvokeOutcome.Error("invalid_args", "录屏时长必须为 1–30 秒", deviceId)
+        } else null
 
         val created: CallRecord = synchronized(lock) {
             val now = clockMs()
@@ -772,7 +875,7 @@ class DeviceToolMailbox(
                 callId = callId,
                 deviceId = deviceId,
                 tool = tool,
-                args = if (isMailTool) JsonObject(args + mapOf(
+                args = recordingArgs ?: if (isMailTool) JsonObject(args + mapOf(
                     "accountBinding" to JsonPrimitive(caps.accountBinding),
                     "mailModelDestination" to JsonPrimitive(requiredMailDestination),
                 )) else args,
@@ -781,26 +884,16 @@ class DeviceToolMailbox(
                 background = background,
                 createdAtMs = now,
                 deadlineAtMs = now + clampedTimeoutMs,
+                requester = recordingRequester,
+                conversationId = conversationId,
             )
             callsById[callId] = record
             livenessByDevice[deviceId]?.waiter?.complete(Unit)
             record
         }
 
-        runCatching {
-            onCallQueued?.invoke(
-                created.deviceId,
-                DeviceCallPollItem(
-                    callId = created.callId,
-                    tool = created.tool,
-                    args = created.args,
-                    deadlineAt = created.deadlineAtMs,
-                ),
-                created.conversationId,
-            )
-        }
-
         return try {
+            publishNewCall(created)
             val result = withTimeoutOrNull(clampedTimeoutMs) {
                 created.completion.await()
             }
@@ -846,6 +939,10 @@ class DeviceToolMailbox(
         val normalizedTool = tool.trim()
         val consentKey = consentKeyForTool(normalizedTool)
         val isMailTool = normalizedTool in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS
+        val recordingArgs = if (normalizedTool == SCREEN_RECORD_TOOL) {
+            screenRecordingArgs(arguments, requester.id)
+                ?: return clientCallFailed("", "invalid_args", "录屏时长必须为 1–30 秒")
+        } else null
         val executionTimeoutMs = if (
             normalizedTool in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS ||
             normalizedTool in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
@@ -904,8 +1001,8 @@ class DeviceToolMailbox(
                 callId = callId,
                 deviceId = targetDeviceId,
                 tool = normalizedTool,
-                args = when (normalizedTool) {
-                    SCREEN_SNAPSHOT_TOOL, SCREEN_RECORD_TOOL, "mac_run_task" -> JsonObject(arguments + ("targetDeviceId" to JsonPrimitive(requester.id)))
+                args = recordingArgs ?: when (normalizedTool) {
+                    SCREEN_SNAPSHOT_TOOL, "mac_run_task" -> JsonObject(arguments + ("targetDeviceId" to JsonPrimitive(requester.id)))
                     LEGACY_SCREEN_SNAPSHOT_TOOL -> JsonObject(arguments + ("uploadToRelay" to JsonPrimitive(false)))
                     else -> arguments
                 },
@@ -922,18 +1019,7 @@ class DeviceToolMailbox(
             record
         }
 
-        runCatching {
-            onCallQueued?.invoke(
-                created.deviceId,
-                DeviceCallPollItem(
-                    callId = created.callId,
-                    tool = created.tool,
-                    args = created.args,
-                    deadlineAt = created.deadlineAtMs,
-                ),
-                created.conversationId,
-            )
-        }
+        publishNewCall(created)
 
         if (waitSeconds > 0) {
             withTimeoutOrNull(waitSeconds * 1_000L) {
@@ -980,7 +1066,7 @@ class DeviceToolMailbox(
     }
 
     private fun toClientCallResponseLocked(record: CallRecord): ClientDeviceCallResponse = when (record.state) {
-        DeviceCallState.QUEUED, DeviceCallState.DELIVERED -> ClientDeviceCallResponse(
+        DeviceCallState.AWAITING_APPROVAL, DeviceCallState.QUEUED, DeviceCallState.DELIVERED -> ClientDeviceCallResponse(
             callId = record.callId,
             status = "pending",
             result = null,
@@ -1151,6 +1237,7 @@ class DeviceToolMailbox(
         const val PROTOCOL_VERSION = "device-tool/1"
         const val SCREEN_SNAPSHOT_TOOL = "screen.snapshot"
         const val SCREEN_RECORD_TOOL = "screen.record"
+        internal const val SCREEN_RECORD_APPROVAL_PREFIX = "screen_record:"
         const val LEGACY_SCREEN_SNAPSHOT_TOOL = "android_virtual_screen_screenshot"
         const val MAX_TOOL_SPECS_BYTES = 16 * 1024
         const val DEFAULT_TIMEOUT_MS = 8_000L
@@ -1190,6 +1277,14 @@ class DeviceToolMailbox(
             "mac_open_url",
         )
         val VALID_RESULT_STATUSES = setOf("ok", "error", "denied", "unsupported", "device_locked")
+
+        private fun screenRecordingArgs(args: JsonObject, requesterId: String): JsonObject? {
+            val seconds = args["seconds"]?.let { value ->
+                (value as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull ?: return null
+            } ?: 10
+            if (seconds !in 1..30) return null
+            return JsonObject(mapOf("seconds" to JsonPrimitive(seconds), "targetDeviceId" to JsonPrimitive(requesterId)))
+        }
 
         fun consentKeyForTool(tool: String): String? = when (tool) {
             "local_mail_search", "local_mail_read" -> "mailRead"

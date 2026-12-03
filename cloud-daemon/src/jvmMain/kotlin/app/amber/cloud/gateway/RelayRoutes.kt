@@ -86,7 +86,11 @@ internal fun Application.configureRelayRoutes(
                     )
                     state.eventBus.publish(
                         type = CrossDeviceEventBus.EVENT_RELAY_CREATED,
-                        payload = json.encodeToJsonElement(RelayItemMetadata.serializer(), meta),
+                        payload = buildJsonObject {
+                            put("id", meta.id)
+                            put("sourceDeviceId", meta.sourceDeviceId)
+                            meta.targetPlatform?.let { put("targetPlatform", it) }
+                        },
                         targetDeviceId = meta.targetDeviceId,
                         eventId = "relay_created:${meta.id}",
                     )
@@ -157,7 +161,11 @@ internal fun Application.configureRelayRoutes(
                 return@delete call.respondError(404, "relay_item_not_found")
             }
             state.recordAudit("relay-item-delete", mapOf("device" to device.id, "itemId" to id))
-            val deletedPayload = buildJsonObject { put("id", deleted.id) }
+            val deletedPayload = buildJsonObject {
+                put("id", deleted.id)
+                put("sourceDeviceId", deleted.sourceDeviceId)
+                deleted.targetPlatform?.let { put("targetPlatform", it) }
+            }
             if (deleted.targetDeviceId != null) {
                 state.eventBus.publish(
                     type = CrossDeviceEventBus.EVENT_RELAY_DELETED,

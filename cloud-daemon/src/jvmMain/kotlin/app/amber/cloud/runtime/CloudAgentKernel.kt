@@ -241,17 +241,16 @@ class CloudAgentKernel(
     val deviceToolExecutor = DeviceToolInvokeExecutor(gatewayState = gatewayState, memoryStore = memoryStore, clockMs = clockMs)
     private val approvalHelper = ToolApprovalHelper(vault, gatewayState, conversationStorage)
     val orchestrationStore = CloudOrchestrationStore(dataDir).also { store ->
+        gatewayState.dialogueEventById = store.dialogue::findEvent
         store.dialogue.onEventAppended = { event ->
             val targetId = if (event.privateAudienceOnly) event.audienceOwnerId else null
             if (!event.privateAudienceOnly || targetId != null) {
-                val safeEvent = event.copy(mailConsentReceipt = null)
                 gatewayState.eventBus.publish(
                     type = app.amber.cloud.gateway.CrossDeviceEventBus.EVENT_DIALOGUE_EVENT,
-                    payload = json.encodeToJsonElement(DialogueEvent.serializer(), safeEvent),
+                    payload = buildJsonObject { put("dialogueEventId", event.id) },
                     targetDeviceId = targetId,
-                    conversationId = safeEvent.conversationId,
-                    eventId = "dialogue_event:${safeEvent.id}:${safeEvent.seq}",
-                    occurredAtMs = safeEvent.createdAtMs ?: clockMs(),
+                    conversationId = event.conversationId,
+                    eventId = "dialogue_event:${event.id}:${event.seq}",
                 )
             }
         }
@@ -423,16 +422,11 @@ class CloudAgentKernel(
                 val msgUuid = Uuid.parse(UUID.nameUUIDFromBytes(eventId.toByteArray()).toString())
                 routerIngress.recordScopedProjection(convId, "【补充进展 · $title】\n$text", msgUuid, isPrivate)
             },
-            onPublicHighTierNotify = { _, signalId, title, text, tier, silent ->
+            onPublicHighTierNotify = { _, signalId, _, _, tier, silent ->
                 if (tier >= 3 && !silent) {
-                    val card = app.amber.cloud.channel.OutboundCard(
-                        title = title,
-                        markdownBody = text,
-                    )
                     gatewayState.sendToPairedAppleDevices("proactive-push-failed", urgent = false) { device ->
                         gatewayState.buildProactivePushPayload(
                             device = device,
-                            card = card,
                             signalId = signalId,
                             silentDelivery = false,
                             urgency = ProactiveUrgency.NORMAL,
@@ -761,6 +755,7 @@ class CloudAgentKernel(
         proactiveJob = proactiveScope.launch {
             while (isActive) {
                 try {
+                    gatewayState.eventBus.pruneNow()
                     runProactiveCycle()
                 } catch (ce: CancellationException) {
                     throw ce
@@ -1111,7 +1106,6 @@ class CloudAgentKernel(
         ) { device ->
             gatewayState.buildProactivePushPayload(
                 device = device,
-                card = card,
                 signalId = signalId,
                 silentDelivery = pushed.restraintVerdict.silentDelivery,
                 urgency = pushed.restraintVerdict.urgency,
