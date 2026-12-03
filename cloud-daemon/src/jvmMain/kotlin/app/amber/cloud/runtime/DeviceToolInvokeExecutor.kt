@@ -231,10 +231,12 @@ class DeviceToolInvokeExecutor(
         val pairedDevices = runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList())
         val targetDevice = pairedDevices.firstOrNull { it.id == deviceId }
             ?: return errorResponse("device_not_found", "目标设备未配对或不存在", deviceId = deviceId)
-        val recordingRequester = if (toolName == DeviceToolMailbox.SCREEN_RECORD_TOOL) {
+        val requester = if (toolName == DeviceToolMailbox.SCREEN_RECORD_TOOL || toolName == DeviceToolMailbox.MAC_RUN_TASK) {
             pairedDevices.firstOrNull { it.id == workerAuth?.sourceDeviceId }
-                ?: return errorResponse("device_tool_forbidden", "录屏需要从已配对的设备发起", deviceId = deviceId)
         } else null
+        if (toolName == DeviceToolMailbox.SCREEN_RECORD_TOOL && requester == null) {
+            return errorResponse("device_tool_forbidden", "录屏需要从已配对的设备发起", deviceId = deviceId)
+        }
 
         val caps = mailbox.capabilitiesOf(deviceId)
         if (caps == null || !caps.live) {
@@ -275,7 +277,7 @@ class DeviceToolInvokeExecutor(
             workerAuth?.sourceDeviceId != null &&
             (toolName == DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL ||
                 toolName == DeviceToolMailbox.SCREEN_RECORD_TOOL ||
-                toolName == "mac_run_task")
+                toolName == DeviceToolMailbox.MAC_RUN_TASK)
         ) {
             JsonObject(arguments + ("targetDeviceId" to JsonPrimitive(workerAuth.sourceDeviceId)))
         } else {
@@ -284,7 +286,7 @@ class DeviceToolInvokeExecutor(
         val defaultTimeout = if (
             toolName in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS ||
             toolName in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
-            toolName == "mac_run_task"
+            toolName == DeviceToolMailbox.MAC_RUN_TASK
         ) {
             DeviceToolMailbox.DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS
         } else {
@@ -296,8 +298,9 @@ class DeviceToolInvokeExecutor(
             args = effectiveArgs,
             timeoutMs = requestedTimeoutMs ?: defaultTimeout,
             background = false,
-            recordingRequester = recordingRequester,
+            requester = requester,
             conversationId = workerAuth?.conversationId,
+            macTaskWorkerId = workerAuth?.workItemId?.takeIf { toolName == DeviceToolMailbox.MAC_RUN_TASK },
         )
 
         val response = when (outcome) {

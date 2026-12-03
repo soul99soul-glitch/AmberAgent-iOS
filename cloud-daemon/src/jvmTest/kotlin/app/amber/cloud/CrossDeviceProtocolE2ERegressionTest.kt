@@ -45,12 +45,15 @@ import app.amber.cloud.gateway.ScheduleListResponseDto
 import app.amber.cloud.gateway.ScheduleSummaryDto
 import app.amber.cloud.gateway.SessionDto
 import app.amber.cloud.gateway.StatusResponseDto
+import app.amber.cloud.gateway.WorkerDeviceCallAuthContext
 import app.amber.cloud.gateway.configureCloudGateway
 import app.amber.cloud.gateway.configureDialogueRoutes
 import app.amber.cloud.orchestration.CloudPrincipal
 import app.amber.cloud.orchestration.WorkItemState
 import app.amber.cloud.runtime.CloudAgentKernel
+import app.amber.cloud.runtime.CloudMemoryStore
 import app.amber.cloud.runtime.CloudModelClient
+import app.amber.cloud.runtime.DeviceToolInvokeExecutor
 import com.sun.net.httpserver.HttpServer
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
@@ -165,6 +168,143 @@ class CrossDeviceProtocolE2ERegressionTest {
         val deviceId = assertNotNull(obj["deviceId"]?.jsonPrimitive?.content)
         val token = assertNotNull(obj["token"]?.jsonPrimitive?.content)
         return SimDevice(deviceId = deviceId, token = token, platform = platform, name = name)
+    }
+
+    @Test
+    fun `mac_run_task acceptance keeps its worker pending and terminal error reaches the originating conversation`() = testApplication {
+        val dir = tempDir("xdev-mac-accepted-error")
+        val state = CloudGatewayState(dir)
+        val executor = DeviceToolInvokeExecutor(state, CloudMemoryStore(File(dir, "memory")))
+        application { configureCloudGateway(state) }
+        try {
+            val iphone = pairViaHttp(client, state, "ios", "iPhone")
+            val mac = pairViaHttp(client, state, "macos", "Mac")
+            announceCapabilities(client, mac, listOf("mac_run_task", "mac_open_url"), mapOf("mac_run_task" to true, "mac_open_url" to true), bringOnline = false)
+            coroutineScope {
+                val macSse = openSse(client, state, mac)
+                val iosSse = openSse(client, state, iphone)
+                try {
+                    val worker = async {
+                        withContext(WorkerDeviceCallAuthContext("cloud-task", true, "conv-mac-error", iphone.deviceId, iphone.name, "Mac 文件整理")) {
+                            executor.executeDeviceCall(buildJsonObject {
+                                put("deviceId", mac.deviceId)
+                                put("tool", "mac_run_task")
+                                put("arguments", buildJsonObject { put("task", "整理文件") })
+                            })
+                        }
+                    }
+                    val callId = macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED).payload.jsonObject.getValue("callId").jsonPrimitive.content
+                    suspend fun submit(body: String, id: String = callId) = client.post("/v2/devices/self/calls/$id/result") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(body)
+                    }
+                    val acceptedBody = """{"status":"accepted","result":{"accepted":true,"workItemId":"mac-work-error"}}"""
+                    assertEquals(HttpStatusCode.OK, submit(acceptedBody).status)
+                    assertNull(withTimeoutOrNull(100L) { worker.await() })
+                    assertTrue(pollInbox(client, iphone).callReceipts.none { it.callId == callId })
+
+                    val failure = """{"status":"error","result":{"summary":"Mac 找不到指定文件","workItemId":"mac-work-error"}}"""
+                    assertEquals(HttpStatusCode.OK, submit(failure).status)
+                    val workerReceipt = withTimeout(2_000) { worker.await() }
+                    assertEquals("failed", workerReceipt["status"]?.jsonPrimitive?.content)
+                    assertEquals("Mac 找不到指定文件", workerReceipt["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content)
+                    val evt = iosSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_COMPLETED)
+                    assertEquals("conv-mac-error", evt.conversationId)
+                    val receipt = json.decodeFromString<ClientDeviceCallResponse>(evt.payload.toString())
+                    assertEquals("failed", receipt.status)
+                    assertEquals("Mac 找不到指定文件", receipt.error?.message)
+                    assertEquals(receipt, pollInbox(client, iphone).callReceipts.single { it.callId == callId })
+
+                    val unrelated = client.post("/v2/devices/${mac.deviceId}/calls") {
+                        bearerAuth(iphone.token)
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"tool":"mac_open_url","arguments":{"url":"https://example.test"},"waitSeconds":0}""")
+                    }
+                    assertEquals(HttpStatusCode.OK, unrelated.status)
+                    val unrelatedId = json.decodeFromString<ClientDeviceCallResponse>(unrelated.bodyAsText()).callId
+                    val rejected = submit(acceptedBody, unrelatedId)
+                    assertEquals(HttpStatusCode.BadRequest, rejected.status)
+                    assertEquals("invalid_result_status", json.parseToJsonElement(rejected.bodyAsText()).jsonObject["error"]?.jsonPrimitive?.content)
+                } finally {
+                    macSse.close()
+                    iosSse.close()
+                }
+            }
+        } finally {
+            state.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `mac_run_task expires thirty minutes after the first acceptance and fails its orchestration step`() = testApplication {
+        val dir = tempDir("xdev-mac-accepted-timeout")
+        val nowSec = AtomicLong(1_765_100_000L)
+        val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec.get().toDouble() })
+        val executor = DeviceToolInvokeExecutor(state, CloudMemoryStore(File(dir, "memory")))
+        application { configureCloudGateway(state) }
+        try {
+            val iphone = pairViaHttp(client, state, "ios", "iPhone")
+            val mac = pairViaHttp(client, state, "macos", "Mac")
+            announceCapabilities(client, mac, listOf("mac_run_task"), mapOf("mac_run_task" to true), bringOnline = false)
+            coroutineScope {
+                val macSse = openSse(client, state, mac)
+                val iosSse = openSse(client, state, iphone)
+                try {
+                    val worker = async {
+                        withContext(WorkerDeviceCallAuthContext("cloud-task", true, "conv-mac-timeout", iphone.deviceId, iphone.name, "Mac 文件整理")) {
+                            executor.executeDeviceCall(buildJsonObject {
+                                put("deviceId", mac.deviceId)
+                                put("tool", "mac_run_task")
+                                put("stepId", "s1")
+                                put("arguments", buildJsonObject { put("task", "整理文件") })
+                            })
+                        }
+                    }
+                    val callId = macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED).payload.jsonObject.getValue("callId").jsonPrimitive.content
+                    val running = iosSse.nextEvent(CrossDeviceEventBus.EVENT_ORCHESTRATION_STEP_UPDATED)
+                    assertEquals("running", json.decodeFromString<CrossDeviceOrchestrationCard>(running.payload.toString()).payload.steps.single().status)
+                    suspend fun submit(body: String) = client.post("/v2/devices/self/calls/$callId/result") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(body)
+                    }
+                    nowSec.addAndGet(10)
+                    val acceptedBody = """{"status":"accepted","result":{"accepted":true,"workItemId":"mac-work-timeout"}}"""
+                    assertEquals(HttpStatusCode.OK, submit(acceptedBody).status)
+                    nowSec.addAndGet(1_799)
+                    val retry = submit(acceptedBody)
+                    assertEquals(HttpStatusCode.OK, retry.status)
+                    assertEquals("true", json.parseToJsonElement(retry.bodyAsText()).jsonObject["replayed"]?.jsonPrimitive?.content)
+                    assertFalse(worker.isCompleted)
+                    assertTrue(pollInbox(client, iphone).callReceipts.none { it.callId == callId })
+
+                    nowSec.incrementAndGet()
+                    state.deviceToolMailbox.expireStaleCalls()
+                    val expired = withTimeout(2_000) { worker.await() }
+                    val timeoutMessage = "Mac 没有在 30 分钟内返回结果"
+                    assertEquals("failed", expired["status"]?.jsonPrimitive?.content)
+                    assertEquals(timeoutMessage, expired["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content)
+                    val events = List(2) { iosSse.nextEvent() }
+                    val failedStep = events.single { it.type == CrossDeviceEventBus.EVENT_ORCHESTRATION_STEP_UPDATED }
+                    val card = json.decodeFromString<CrossDeviceOrchestrationCard>(failedStep.payload.toString())
+                    assertEquals("failed", card.payload.steps.single().status)
+                    assertEquals(timeoutMessage, card.payload.steps.single().outputSummary)
+                    val receipt = events.single { it.type == CrossDeviceEventBus.EVENT_DEVICE_CALL_COMPLETED }
+                    assertEquals("conv-mac-timeout", receipt.conversationId)
+                    assertEquals(timeoutMessage, pollInbox(client, iphone).callReceipts.single { it.callId == callId }.error?.message)
+                    val late = submit("""{"status":"ok","result":{"summary":"已完成","workItemId":"mac-work-timeout"}}""")
+                    assertEquals(HttpStatusCode.Gone, late.status)
+                } finally {
+                    macSse.close()
+                    iosSse.close()
+                }
+            }
+        } finally {
+            state.close()
+            dir.deleteRecursively()
+        }
     }
 
     private suspend fun announceCapabilities(
@@ -1816,13 +1956,26 @@ class CrossDeviceProtocolE2ERegressionTest {
                     assertEquals(pending.callId, queuedCall.callId)
                     assertEquals("mac_run_task", queuedCall.tool)
 
+                    repeat(2) { attempt ->
+                        val accepted = client.post("/v2/devices/self/calls/${queuedCall.callId}/result") {
+                            bearerAuth(mac.token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"status":"accepted","result":{"accepted":true,"workItemId":"mac-work-s2"}}""")
+                        }
+                        assertEquals(HttpStatusCode.OK, accepted.status, accepted.bodyAsText())
+                        assertEquals((attempt > 0).toString(), json.parseToJsonElement(accepted.bodyAsText()).jsonObject["replayed"]?.jsonPrimitive?.content)
+                    }
+                    assertTrue(pollInbox(client, iphone).callReceipts.none { it.callId == pending.callId })
+                    assertNull(withTimeoutOrNull(100) { iosSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_COMPLETED) })
+                    nowSec.addAndGet(61)
+
                     // Mac uploads >64KiB screenshot to relay targeting iPhone and submits result
                     val shotBytes = ByteArray(75_000) { (it * 19 and 0xFF).toByte() }
                     val shotRelay = uploadRelay(client, mac, "image", "image/png", targetDeviceId = iphone.deviceId, filename = "desk.png", bytes = shotBytes)
                     val submitResp = client.post("/v2/devices/self/calls/${queuedCall.callId}/result") {
                         bearerAuth(mac.token)
                         contentType(ContentType.Application.Json)
-                        setBody("""{"status":"ok","result":{"summary":"桌面截图已完成","attachments":[{"relayId":"${shotRelay.id}","mimeType":"image/png","name":"desk.png"}]}}""")
+                        setBody("""{"status":"ok","result":{"summary":"桌面截图已完成","workItemId":"mac-work-s2","attachments":[{"relayId":"${shotRelay.id}","mimeType":"image/png","name":"desk.png"}]}}""")
                     }
                     assertEquals(HttpStatusCode.OK, submitResp.status)
 
@@ -1832,6 +1985,7 @@ class CrossDeviceProtocolE2ERegressionTest {
                     val receipt = json.decodeFromString<ClientDeviceCallResponse>(completedEvt.payload.toString())
                     assertEquals(pending.callId, receipt.callId)
                     assertEquals("completed", receipt.status)
+                    assertTrue(pollInbox(client, iphone).callReceipts.any { it.callId == pending.callId })
 
                     val dl = json.decodeFromString<RelayItemFull>(
                         client.get("/v2/relay/items/${shotRelay.id}") { bearerAuth(iphone.token) }.bodyAsText(),
@@ -2970,7 +3124,7 @@ class CrossDeviceProtocolE2ERegressionTest {
         var macIdHolder = ""
         var photoRelayIdHolder = ""
 
-        val model = CloudModelClient { _, tools ->
+        val model = CloudModelClient { messages, tools ->
             val names = tools.map { it.name }.toSet()
             if ("task_finish" !in names) {
                 return@CloudModelClient UIMessage.assistant("ok")
@@ -2998,15 +3152,23 @@ class CrossDeviceProtocolE2ERegressionTest {
                         ),
                     ),
                 )
-                else -> UIMessage.assistant("").copy(
-                    parts = listOf(
-                        UIMessagePart.Tool(
-                            toolCallId = "tc-orch-finish",
-                            toolName = "task_finish",
-                            input = """{"outcome":"completed","summary":"已完成合同拍照并由 Mac 整理出重点清单"}""",
+                else -> {
+                    val macTool = messages.flatMap { it.parts }.filterIsInstance<UIMessagePart.Tool>()
+                        .last { it.toolCallId == "tc-orch-2" }
+                    val output = json.parseToJsonElement((macTool.output.single() as UIMessagePart.Text).text).jsonObject
+                    val result = output.getValue("result").jsonObject
+                    assertEquals("Mac 已整理出重点清单", result.getValue("summary").jsonPrimitive.content)
+                    assertEquals("checklist.md", result.getValue("attachments").jsonArray.single().jsonObject.getValue("name").jsonPrimitive.content)
+                    UIMessage.assistant("").copy(
+                        parts = listOf(
+                            UIMessagePart.Tool(
+                                toolCallId = "tc-orch-finish",
+                                toolName = "task_finish",
+                                input = """{"outcome":"completed","summary":"已完成合同拍照并由 Mac 整理出重点清单"}""",
+                            ),
                         ),
-                    ),
-                )
+                    )
+                }
             }
         }
 
@@ -3126,6 +3288,17 @@ class CrossDeviceProtocolE2ERegressionTest {
                         val evt = macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED, timeoutMs = 5_000L)
                         val callItem = json.decodeFromString<DeviceCallPollItem>(evt.payload.toString())
                         assertEquals("mac_run_task", callItem.tool)
+                        val accepted = client.post("/v2/devices/self/calls/${callItem.callId}/result") {
+                            bearerAuth(mac.token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"status":"accepted","result":{"accepted":true,"workItemId":"mac-work-s11"}}""")
+                        }
+                        assertEquals(HttpStatusCode.OK, accepted.status, accepted.bodyAsText())
+                        assertFalse(workerJob.isCompleted)
+                        assertTrue(pollInbox(client, iphone).callReceipts.none { it.callId == callItem.callId })
+                        assertEquals(WorkItemState.WORKING, kernel.orchestrationStore.getWorkItem(workItem.workItemId)?.state)
+                        val health = kernel.orchestrationKernel.runDeterministicHealthTick(nowMs.get() + 20 * 60_000L)
+                        assertTrue(health.none { it.workItemId == workItem.workItemId })
                         val summaryRelay = uploadRelay(
                             client = client,
                             sender = mac,
@@ -3138,7 +3311,7 @@ class CrossDeviceProtocolE2ERegressionTest {
                         client.post("/v2/devices/self/calls/${callItem.callId}/result") {
                             bearerAuth(mac.token)
                             contentType(ContentType.Application.Json)
-                            setBody("""{"status":"ok","result":{"summary":"Mac 已整理出重点清单","attachments":[{"relayId":"${summaryRelay.id}","mimeType":"text/markdown","name":"checklist.md"}]}}""")
+                            setBody("""{"status":"ok","result":{"summary":"Mac 已整理出重点清单","workItemId":"mac-work-s11","attachments":[{"relayId":"${summaryRelay.id}","mimeType":"text/markdown","name":"checklist.md"}]}}""")
                         }
                     }
 

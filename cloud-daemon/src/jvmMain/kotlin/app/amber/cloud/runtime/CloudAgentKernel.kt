@@ -756,6 +756,7 @@ class CloudAgentKernel(
             while (isActive) {
                 try {
                     gatewayState.eventBus.pruneNow()
+                    gatewayState.deviceToolMailbox.expireStaleCalls()
                     runProactiveCycle()
                 } catch (ce: CancellationException) {
                     throw ce
