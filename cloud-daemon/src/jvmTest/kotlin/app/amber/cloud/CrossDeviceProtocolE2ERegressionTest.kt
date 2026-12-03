@@ -3126,4 +3126,281 @@ class CrossDeviceProtocolE2ERegressionTest {
             dir.deleteRecursively()
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 Addendum D-lite: PUT/GET capabilities + device_list 透传 toolSpecs（单设备 ≤16 KiB）
+    // -------------------------------------------------------------------------
+    @Test
+    fun `phase2 addendum D-lite - capabilities stores toolSpecs verbatim up to 16KiB and exposes them in capabilities and device_list`() = testApplication {
+        val dir = tempDir("xdev-p2-dlite")
+        val nowMs = AtomicLong(1_765_200_000_000L)
+        val kernel = CloudAgentKernel(
+            dataDir = dir,
+            modelClient = CloudModelClient { _, _ -> UIMessage.assistant("ok") },
+            masterSecretOverride = "dlite-secret",
+            clockMs = { nowMs.get() },
+        )
+        val state = kernel.gatewayState
+        application { configureCloudGateway(state) }
+
+        try {
+            val iphone = pairViaHttp(client, state, "ios", "iPhone 18 Pro")
+            val mac = pairViaHttp(client, state, "macos", "Studio Mac")
+
+            // 1. Omitting toolSpecs preserves legacy behavior (toolSpecs is null)
+            val legacySnap = announceCapabilities(
+                client = client,
+                device = mac,
+                tools = listOf("mac_run_task"),
+                consent = mapOf("mac_run_task" to true),
+            )
+            assertNull(legacySnap.toolSpecs)
+
+            // 2. Uploading toolSpecs stores verbatim without interpreting schema contents
+            val rawSpecs = """[
+              {
+                "name": "mac_run_task",
+                "description": "在 Mac 上执行本地任务并返回结果",
+                "parameters": {
+                  "type": "object",
+                  "properties": { "task": { "type": "string" } },
+                  "required": ["task"],
+                  "x-custom-hint": "keep-verbatim"
+                }
+              }
+            ]"""
+            val expectedSpecs = json.parseToJsonElement(rawSpecs).jsonArray
+            val putOk = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(mac.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol": "device-tool/1",
+                        "appVersion": "2.10.0",
+                        "platform": "macos",
+                        "tools": ["mac_run_task"],
+                        "consent": { "mac_run_task": true },
+                        "toolSpecs": $rawSpecs
+                    }""",
+                )
+            }
+            assertEquals(HttpStatusCode.OK, putOk.status, putOk.bodyAsText())
+            val putSnap = json.decodeFromString<DeviceCapabilitiesSnapshot>(putOk.bodyAsText())
+            assertEquals(expectedSpecs, putSnap.toolSpecs)
+
+            // 3. GET /v2/devices/capabilities returns toolSpecs verbatim
+            val listedCaps = json.decodeFromString<List<DeviceCapabilitiesSnapshot>>(
+                client.get("/v2/devices/capabilities") { bearerAuth(iphone.token) }.bodyAsText(),
+            )
+            val listedMac = listedCaps.single { it.deviceId == mac.deviceId }
+            assertEquals(expectedSpecs, listedMac.toolSpecs)
+
+            // 4. device_list tool returns toolSpecs verbatim alongside capabilities
+            val deviceListResult = withContext(
+                app.amber.cloud.orchestration.RouterTurnAuthContext(
+                    ownerAuthorized = true,
+                    conversationId = PRIMARY_CONVERSATION_ID.toString(),
+                ),
+            ) {
+                kernel.deviceToolExecutor.executeDeviceList().jsonArray
+            }
+            val macEntry = deviceListResult.first { it.jsonObject["deviceId"]?.jsonPrimitive?.content == mac.deviceId }.jsonObject
+            assertEquals(expectedSpecs, macEntry["toolSpecs"]?.jsonArray)
+
+            // 5. toolSpecs > 16 KiB is rejected with 400 tool_specs_too_large
+            val oversizedPad = "x".repeat(16_500)
+            val putTooLarge = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(mac.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol": "device-tool/1",
+                        "appVersion": "2.10.0",
+                        "platform": "macos",
+                        "tools": ["mac_run_task"],
+                        "consent": { "mac_run_task": true },
+                        "toolSpecs": [{"name":"mac_run_task","description":"$oversizedPad","parameters":{}}]
+                    }""",
+                )
+            }
+            assertEquals(HttpStatusCode.BadRequest, putTooLarge.status)
+            assertTrue(putTooLarge.bodyAsText().contains("tool_specs_too_large"))
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 Addendum F-lite: screen.record 授权/撤回取消 + 8 MiB MP4 私密 relay
+    // -------------------------------------------------------------------------
+    @Test
+    fun `phase2 addendum F-lite - screen record enforces consent, cancels in-flight calls on revocation, and relays private MP4 up to 8MiB`() = testApplication {
+        val dir = tempDir("xdev-p2-flite")
+        val nowSec = AtomicLong(1_765_200_000L)
+        val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec.get().toDouble() })
+        application { configureCloudGateway(state) }
+
+        try {
+            val iphone = pairViaHttp(client, state, "ios", "iPhone 18 Pro")
+            val mac = pairViaHttp(client, state, "macos", "Studio Mac")
+            val harmony = pairViaHttp(client, state, "harmony", "Huawei Pura")
+
+            // 1. Unconsented screen.record is denied (missing consent, explicit false, and conflicting alias)
+            announceCapabilities(client, mac, listOf("screen.record"), emptyMap(), bringOnline = false)
+            coroutineScope {
+                val macSse = openSse(client, state, mac)
+                val iosSse = openSse(client, state, iphone)
+                try {
+                    val deniedMissing = json.decodeFromString<ClientDeviceCallResponse>(
+                        client.post("/v2/devices/${mac.deviceId}/calls") {
+                            bearerAuth(iphone.token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"tool":"screen.record","arguments":{"seconds":5},"waitSeconds":0}""")
+                        }.bodyAsText(),
+                    )
+                    assertEquals("failed", deniedMissing.status)
+                    assertEquals("device_denied", deniedMissing.error?.code)
+
+                    announceCapabilities(
+                        client,
+                        mac,
+                        listOf("screen.record"),
+                        mapOf("screen.record" to true, "screenRecord" to false),
+                        bringOnline = false,
+                    )
+                    val deniedConflict = json.decodeFromString<ClientDeviceCallResponse>(
+                        client.post("/v2/devices/${mac.deviceId}/calls") {
+                            bearerAuth(iphone.token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"tool":"screen.record","arguments":{"seconds":5},"waitSeconds":0}""")
+                        }.bodyAsText(),
+                    )
+                    assertEquals("device_denied", deniedConflict.error?.code)
+
+                    // 2. Authorized screen.record delivers via SSE and returns private MP4 relay (<= 8 MiB); > 8 MiB rejected 413
+                    announceCapabilities(client, mac, listOf("screen.record"), mapOf("screen.record" to true), bringOnline = false)
+                    val callStart = json.decodeFromString<ClientDeviceCallResponse>(
+                        client.post("/v2/devices/${mac.deviceId}/calls") {
+                            bearerAuth(iphone.token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"tool":"screen.record","arguments":{"seconds":6},"waitSeconds":0,"conversationId":"conv-flite"}""")
+                        }.bodyAsText(),
+                    )
+                    assertEquals("pending", callStart.status)
+                    val queued = json.decodeFromString<DeviceCallPollItem>(
+                        macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED, timeoutMs = 1_500L).payload.toString(),
+                    )
+                    assertEquals("screen.record", queued.tool)
+                    assertEquals(iphone.deviceId, queued.args["targetDeviceId"]?.jsonPrimitive?.content)
+
+                    // Oversized (> 8 MiB) MP4 upload rejected with 413
+                    val over8MiB = ByteArray(8 * 1024 * 1024 + 64) { 0x11 }
+                    val overResp = client.post("/v2/relay/items") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                RelayItemCreateRequest(
+                                    kind = "video",
+                                    targetDeviceId = iphone.deviceId,
+                                    mimeType = "video/mp4",
+                                    filename = "too-large.mp4",
+                                    dataBase64 = Base64.getEncoder().encodeToString(over8MiB),
+                                ),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.PayloadTooLarge, overResp.status)
+
+                    // Broadcast (non-private) MP4 relay is rejected as a screen.record result
+                    val broadcastMp4 = uploadRelay(
+                        client = client,
+                        sender = mac,
+                        kind = "video",
+                        mimeType = "video/mp4",
+                        targetDeviceId = null,
+                        filename = "broadcast.mp4",
+                        bytes = byteArrayOf(0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70),
+                    )
+                    val badPrivateSubmit = client.post("/v2/devices/self/calls/${queued.callId}/result") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"status":"ok","result":{"relayId":"${broadcastMp4.id}","durationMs":6000,"sizeBytes":8}}""")
+                    }
+                    assertEquals(HttpStatusCode.BadRequest, badPrivateSubmit.status)
+
+                    // Private MP4 + poster targeted to iPhone succeeds
+                    val mp4Bytes = byteArrayOf(0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70) + ByteArray(64_000) { (it * 7 and 0xFF).toByte() }
+                    val videoRelay = uploadRelay(
+                        client = client,
+                        sender = mac,
+                        kind = "video",
+                        mimeType = "video/mp4",
+                        targetDeviceId = iphone.deviceId,
+                        filename = "mac-screen.mp4",
+                        bytes = mp4Bytes,
+                    )
+                    val posterRelay = uploadRelay(
+                        client = client,
+                        sender = mac,
+                        kind = "image",
+                        mimeType = "image/jpeg",
+                        targetDeviceId = iphone.deviceId,
+                        filename = "poster.jpg",
+                        bytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()),
+                    )
+                    val okSubmit = client.post("/v2/devices/self/calls/${queued.callId}/result") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"status":"ok","result":{"relayId":"${videoRelay.id}","posterRef":"${posterRelay.id}","durationMs":6000,"sizeBytes":${mp4Bytes.size}}}""")
+                    }
+                    assertEquals(HttpStatusCode.OK, okSubmit.status)
+
+                    val completedEvt = iosSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_COMPLETED, timeoutMs = 1_500L)
+                    val completedResp = json.decodeFromString<ClientDeviceCallResponse>(completedEvt.payload.toString())
+                    assertEquals("completed", completedResp.status)
+                    assertEquals(videoRelay.id, completedResp.result?.jsonObject?.get("relayId")?.jsonPrimitive?.content)
+
+                    // iPhone downloads exact MP4; Harmony gets 404
+                    val dlVideo = json.decodeFromString<RelayItemFull>(
+                        client.get("/v2/relay/items/${videoRelay.id}") { bearerAuth(iphone.token) }.bodyAsText(),
+                    )
+                    assertEquals("video/mp4", dlVideo.mimeType)
+                    assertEquals(sha256Hex(mp4Bytes), sha256Hex(Base64.getDecoder().decode(assertNotNull(dlVideo.dataBase64))))
+                    assertEquals(HttpStatusCode.NotFound, client.get("/v2/relay/items/${videoRelay.id}") { bearerAuth(harmony.token) }.status)
+
+                    // 3. Revoking screen.record consent cancels in-flight call and rejects late result with 409 call_cancelled
+                    val inflight = json.decodeFromString<ClientDeviceCallResponse>(
+                        client.post("/v2/devices/${mac.deviceId}/calls") {
+                            bearerAuth(iphone.token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"tool":"screen.record","arguments":{"seconds":10},"waitSeconds":0}""")
+                        }.bodyAsText(),
+                    )
+                    assertEquals("pending", inflight.status)
+                    macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED, timeoutMs = 1_500L)
+
+                    announceCapabilities(client, mac, listOf("screen.record"), mapOf("screen.record" to false), bringOnline = false)
+                    val cancelledStatus = json.decodeFromString<ClientDeviceCallResponse>(
+                        client.get("/v2/devices/calls/${inflight.callId}") { bearerAuth(iphone.token) }.bodyAsText(),
+                    )
+                    assertEquals("failed", cancelledStatus.status)
+                    assertEquals("call_cancelled", cancelledStatus.error?.code)
+
+                    val lateResult = client.post("/v2/devices/self/calls/${inflight.callId}/result") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"status":"ok","result":{"relayId":"${videoRelay.id}"}}""")
+                    }
+                    assertEquals(HttpStatusCode.Conflict, lateResult.status)
+                } finally {
+                    macSse.close()
+                    iosSse.close()
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

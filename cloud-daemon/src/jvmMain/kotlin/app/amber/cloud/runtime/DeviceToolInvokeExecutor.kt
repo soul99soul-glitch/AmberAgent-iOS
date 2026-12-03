@@ -187,6 +187,7 @@ class DeviceToolInvokeExecutor(
                         put("online", cap?.live == true)
                         put("lastActiveAt", cap?.updatedAtMs ?: (dev.lastSeenAt * 1_000.0).toLong())
                         put("capabilities", buildJsonArray { enabledTools.forEach { add(JsonPrimitive(it)) } })
+                        cap?.toolSpecs?.let { put("toolSpecs", it) }
                     },
                 )
             }
@@ -266,7 +267,12 @@ class DeviceToolInvokeExecutor(
             stepId
         } else null
 
-        val effectiveArgs = if (workerAuth?.sourceDeviceId != null && (toolName == DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL || toolName == "mac_run_task")) {
+        val effectiveArgs = if (
+            workerAuth?.sourceDeviceId != null &&
+            (toolName == DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL ||
+                toolName == DeviceToolMailbox.SCREEN_RECORD_TOOL ||
+                toolName == "mac_run_task")
+        ) {
             JsonObject(arguments + ("targetDeviceId" to JsonPrimitive(workerAuth.sourceDeviceId)))
         } else {
             arguments

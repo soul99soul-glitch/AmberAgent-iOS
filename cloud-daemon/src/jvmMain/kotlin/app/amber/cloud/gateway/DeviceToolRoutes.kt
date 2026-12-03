@@ -96,7 +96,7 @@ internal fun Application.configureDeviceToolRoutes(
         put("/v2/devices/self/capabilities") {
             val device = call.authenticateDevice() ?: return@put
             val raw = try {
-                call.receiveChannel().readBoundedBody(16_384)?.decodeToString()
+                call.receiveChannel().readBoundedBody(32_768)?.decodeToString()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {

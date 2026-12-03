@@ -45,6 +45,7 @@ object ToolRiskPolicy {
 
     val P3_CROSS_DEVICE_SCREEN_TOOLS = setOf(
         "screen.snapshot",
+        "screen.record",
     )
 
     val P3_MAC_DELEGATED_TOOLS = setOf(

@@ -34,6 +34,7 @@ data class DeviceCapabilitiesRequest(
     val lastErrorCategory: String? = null,
     val mailModelDestination: String? = null,
     val lanAccel: LanAccelConfig? = null,
+    val toolSpecs: JsonArray? = null,
 )
 
 @Serializable
@@ -50,6 +51,7 @@ data class DeviceCapabilitiesSnapshot(
     val lastErrorCategory: String? = null,
     val mailModelDestination: String? = null,
     val lanAccel: LanAccelConfig? = null,
+    val toolSpecs: JsonArray? = null,
     val live: Boolean,
     val updatedAtMs: Long,
 )
@@ -153,6 +155,7 @@ class DeviceToolMailbox(
         val lastReadAtMs: Long?,
         val lastErrorCategory: String?,
         val lanAccel: LanAccelConfig?,
+        val toolSpecs: JsonArray?,
         val updatedAtMs: Long,
     )
 
@@ -251,6 +254,11 @@ class DeviceToolMailbox(
             }
         }
 
+        val rawToolSpecs = request.toolSpecs
+        if (rawToolSpecs != null && rawToolSpecs.toString().toByteArray(Charsets.UTF_8).size > MAX_TOOL_SPECS_BYTES) {
+            return Result.failure(IllegalArgumentException("tool_specs_too_large"))
+        }
+
         val now = clockMs()
         val stored = StoredCapabilities(
             deviceId = device.id,
@@ -265,6 +273,7 @@ class DeviceToolMailbox(
             lastReadAtMs = request.lastReadAtMs?.takeIf { it >= 0L },
             lastErrorCategory = safeErrorCategory,
             lanAccel = normalizedLanAccel,
+            toolSpecs = rawToolSpecs,
             updatedAtMs = now,
         )
         val snapshot = synchronized(lock) {
@@ -459,7 +468,7 @@ class DeviceToolMailbox(
                     if (requester != null && status == "ok" && request.result != JsonNull) {
                         val result = request.result as? JsonObject
                             ?: return@synchronized DeviceCallSubmitOutcome.Invalid("invalid_result_payload")
-                        val privateScreen = record.tool == SCREEN_SNAPSHOT_TOOL
+                        val privateScreen = record.tool == SCREEN_SNAPSHOT_TOOL || record.tool == SCREEN_RECORD_TOOL
                         if (!clientResultRelaysValid(result, device.id, requester, privateScreen)) {
                             return@synchronized DeviceCallSubmitOutcome.Invalid("invalid_result_relay_id")
                         }
@@ -896,7 +905,7 @@ class DeviceToolMailbox(
                 deviceId = targetDeviceId,
                 tool = normalizedTool,
                 args = when (normalizedTool) {
-                    SCREEN_SNAPSHOT_TOOL, "mac_run_task" -> JsonObject(arguments + ("targetDeviceId" to JsonPrimitive(requester.id)))
+                    SCREEN_SNAPSHOT_TOOL, SCREEN_RECORD_TOOL, "mac_run_task" -> JsonObject(arguments + ("targetDeviceId" to JsonPrimitive(requester.id)))
                     LEGACY_SCREEN_SNAPSHOT_TOOL -> JsonObject(arguments + ("uploadToRelay" to JsonPrimitive(false)))
                     else -> arguments
                 },
@@ -1084,6 +1093,7 @@ class DeviceToolMailbox(
             lastReadAtMs = stored.lastReadAtMs,
             lastErrorCategory = stored.lastErrorCategory,
             lanAccel = stored.lanAccel,
+            toolSpecs = stored.toolSpecs,
             live = isLiveLocked(stored.deviceId, now),
             updatedAtMs = stored.updatedAtMs,
         )
@@ -1140,7 +1150,9 @@ class DeviceToolMailbox(
 
         const val PROTOCOL_VERSION = "device-tool/1"
         const val SCREEN_SNAPSHOT_TOOL = "screen.snapshot"
+        const val SCREEN_RECORD_TOOL = "screen.record"
         const val LEGACY_SCREEN_SNAPSHOT_TOOL = "android_virtual_screen_screenshot"
+        const val MAX_TOOL_SPECS_BYTES = 16 * 1024
         const val DEFAULT_TIMEOUT_MS = 8_000L
         const val DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS = 45_000L
         const val CLIENT_CALL_EXECUTION_TIMEOUT_MS = 30_000L
@@ -1172,6 +1184,8 @@ class DeviceToolMailbox(
             "virtualScreen",
             SCREEN_SNAPSHOT_TOOL,
             "screenSnapshot",
+            SCREEN_RECORD_TOOL,
+            "screenRecord",
             "mac_run_task",
             "mac_open_url",
         )
@@ -1199,6 +1213,11 @@ class DeviceToolMailbox(
             if (tool == SCREEN_SNAPSHOT_TOOL) {
                 val primary = consent[SCREEN_SNAPSHOT_TOOL]
                 val alias = consent["screenSnapshot"]
+                return (primary ?: alias) == true && alias != false
+            }
+            if (tool == SCREEN_RECORD_TOOL) {
+                val primary = consent[SCREEN_RECORD_TOOL]
+                val alias = consent["screenRecord"]
                 return (primary ?: alias) == true && alias != false
             }
             return true
