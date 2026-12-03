@@ -42,9 +42,14 @@ struct MacReadOnlyDiffApprovalSheet: View {
     @State private var isSubmitting = false
     @State private var localNotice: String? = nil
 
+    /// Phase 2 D6: Remote L3 approval is permitted in foreground with biometric verification.
+    /// Only fall back to local-only notice if a legacy gateway explicitly rejected this callId with HTTP 403.
     private var isLocalApprovalRequired: Bool {
-        item.requiresLocalApproval
-            || store.requiresLocalApprovalOnly(sessionKey: item.sessionKey, toolCallId: item.toolCallId)
+        store.localApprovalOnlyCallIds.contains(item.toolCallId)
+    }
+
+    private var requiresBiometricConfirmation: Bool {
+        item.requiresLocalApproval || item.riskTier == .l3 || item.highRisk
     }
 
     private var isBusy: Bool {
@@ -77,6 +82,8 @@ struct MacReadOnlyDiffApprovalSheet: View {
 
                     if isLocalApprovalRequired {
                         macLocalRedlineBanner
+                    } else if requiresBiometricConfirmation {
+                        biometricL3NoticeBanner
                     }
 
                     if !diffLines.isEmpty {
@@ -237,6 +244,34 @@ struct MacReadOnlyDiffApprovalSheet: View {
         }
     }
 
+    private var biometricL3NoticeBanner: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "faceid")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(MacDelegationSemanticInk.warning)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: macGatewayL("高风险操作 · 需生物识别验证"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AmberTheme.foreground)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text(verbatim: macGatewayL("点按「验证并接受」后将通过面容 ID 或触控 ID 确认，无需回到 Mac 前操作。"))
+                    .font(.caption)
+                    .foregroundStyle(AmberTheme.foreground2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(MacDelegationSemanticInk.warning.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(MacDelegationSemanticInk.warning.opacity(0.35), lineWidth: 0.85)
+        }
+    }
+
     private var macLocalRedlineBanner: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "lock.desktopcomputer")
@@ -313,7 +348,6 @@ struct MacReadOnlyDiffApprovalSheet: View {
                 .accessibilityIdentifier("mac.approval.modifyButton")
             }
 
-            // Mac 本机红线：requiresLocalApproval == true 或 403 时隐藏远程「接受」按钮。
             if !isLocalApprovalRequired {
                 Button {
                     submitDecision(allow: true)
@@ -322,7 +356,7 @@ struct MacReadOnlyDiffApprovalSheet: View {
                         if isBusy {
                             ProgressView().tint(AmberTheme.accentInk)
                         } else {
-                            Text(verbatim: macGatewayL("接受"))
+                            Text(verbatim: macGatewayL(requiresBiometricConfirmation ? "验证并接受" : "接受"))
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(AmberTheme.accentInk)
                                 .lineLimit(1)
@@ -1011,7 +1045,7 @@ private struct MacPendingApprovalTimelineBanner: View {
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(approval.requiresLocalApproval
-                         ? LocalizedStringKey("此高危操作请在 \(approval.endpointRole.displayName) 上批准 · 点按查看只读差异")
+                         ? LocalizedStringKey("高风险操作 · 点按查看差异并验证批准")
                          : "点按打开半屏只读 Diff 审批卡")
                         .font(.caption2)
                         .foregroundStyle(approval.requiresLocalApproval ? iconTint : AmberTheme.muted)

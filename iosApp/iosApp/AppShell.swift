@@ -314,6 +314,13 @@ struct AppShell: View {
             }
         }
         router.onLoadFile = { card in await Self.resolveCrossDeviceFileURL(for: card) }
+        router.onLoadVideo = { card in await Self.resolveCrossDeviceMediaURL(ref: card.payload.videoRef, preferredName: "\(card.title).mp4", defaultMimeType: "video/mp4") }
+        router.onLoadPoster = { card in
+            guard let url = await Self.resolveCrossDeviceMediaURL(ref: card.payload.posterRef, preferredName: "\(card.title)-poster.jpg", defaultMimeType: "image/jpeg") else {
+                return nil
+            }
+            return UIImage(contentsOfFile: url.path)
+        }
         router.onOpenFile = { card in
             Task { @MainActor in
                 let localURL = await Self.resolveCrossDeviceFileURL(for: card)
@@ -376,6 +383,45 @@ struct AppShell: View {
             store.composerExecutionTarget = .local
             rootRouter.reset()
         }
+        router.onReturnHandoffResult = { [chatViewModel] card in
+            let store = MacGatewayStore.shared
+            guard let currentConvId = chatViewModel.currentConversationId?.toHexDashString() else { return }
+            let origin = IOSHandoffOriginStore.origin(for: currentConvId)
+            let targetDeviceId = (origin?.sourceDeviceId.isEmpty == false ? origin?.sourceDeviceId : nil)
+                ?? (card.sourceDeviceId.isEmpty ? nil : card.sourceDeviceId)
+            let targetConversationId = origin?.sourceConversationId.isEmpty == false ? origin?.sourceConversationId : nil
+            let sourceName = origin?.sourceDeviceName ?? card.sourceDeviceName
+            guard var req = await store.activeConversationFullHandoffProvider?(targetDeviceId, nil, currentConvId) else {
+                store.notice = .init(text: "当前对话暂无可带回的结果", isError: true)
+                return
+            }
+            req.kind = "return_result"
+            req.targetDeviceId = targetDeviceId
+            req.targetConversationId = targetConversationId
+            if await store.createUnifiedConversationHandoff(req) != nil {
+                store.notice = .init(text: "已把处理结果带回 \(sourceName)", isError: false)
+            }
+        }
+    }
+
+    private static func resolveCrossDeviceMediaURL(ref: String?, preferredName: String, defaultMimeType: String) async -> URL? {
+        guard let ref = ref?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty else { return nil }
+        if FileManager.default.fileExists(atPath: ref) {
+            return URL(fileURLWithPath: ref)
+        }
+        guard let client = MacGatewayStore.shared.client ?? MacGatewayStore.shared.mac.client,
+              let full = try? await client.getRelayItem(id: ref),
+              let b64 = full.dataBase64,
+              let data = Data(base64Encoded: b64),
+              !data.isEmpty else {
+            return nil
+        }
+        let path = MacGatewayStore.persistCrossDeviceMedia(
+            data: data,
+            mimeType: full.mimeType.isEmpty ? defaultMimeType : full.mimeType,
+            preferredName: full.filename ?? preferredName
+        )
+        return path.isEmpty ? nil : URL(fileURLWithPath: path)
     }
 
     private static func resolveCrossDeviceFileURL(for card: CrossDeviceCard) async -> URL? {
@@ -462,7 +508,9 @@ struct AppShell: View {
                 await startAgentVoiceCall(conversationID: id)
             }
             bindWave2HandoffProvider()
-            if scenePhase == .active { MacGatewayStore.shared.startForegroundCrossDeviceInboxPolling() }
+            if scenePhase == .active {
+                MacGatewayStore.shared.startForegroundCrossDeviceEventStream()
+            }
         }
         .onDisappear {
             IOSDeepLinkInbox.shared.removeHandler()
@@ -494,8 +542,10 @@ struct AppShell: View {
         .onChange(of: scenePhase, initial: true) { _, phase in
             MacGatewayStore.shared.setDeviceToolAppActive(phase == .active)
             if phase == .active {
-                MacGatewayStore.shared.startForegroundCrossDeviceInboxPolling()
+                MacGatewayStore.shared.startForegroundCrossDeviceEventStream()
+                Task { await MacGatewayStore.shared.triggerCrossDeviceFallbackSync(includeCloudDialogue: false) }
             } else {
+                MacGatewayStore.shared.stopForegroundCrossDeviceEventStream()
                 MacGatewayStore.shared.stopForegroundCrossDeviceInboxPolling()
             }
             if phase == .active || phase == .background {
@@ -1158,6 +1208,43 @@ struct AppShell: View {
                 gatewayStore: MacGatewayStore.shared,
                 proactiveStore: CloudProactiveStore.shared
             )
+        case .crossDeviceApproval:
+            let gateway = MacGatewayStore.shared
+            gateway.restorePairingIfNeeded()
+            rootRouter.path = [.chat]
+            Task { @MainActor in
+                await gateway.triggerCrossDeviceFallbackSync(includeCloudDialogue: false)
+                await gateway.refreshPendingCrossDeviceApprovals()
+            }
+        case .crossDeviceHandoff:
+            let gateway = MacGatewayStore.shared
+            gateway.restorePairingIfNeeded()
+            rootRouter.path = [.chat]
+            Task { @MainActor in
+                await gateway.triggerCrossDeviceFallbackSync(includeCloudDialogue: false)
+                await gateway.refreshIncomingHandoffs()
+            }
+        case .crossDeviceRelay:
+            let gateway = MacGatewayStore.shared
+            gateway.restorePairingIfNeeded()
+            rootRouter.path = [.chat]
+            Task { @MainActor in
+                await gateway.triggerCrossDeviceFallbackSync(includeCloudDialogue: false)
+                await gateway.refreshRelayInbox(targetSelf: true)
+            }
+        case .cloudDialogue:
+            let gateway = MacGatewayStore.shared
+            gateway.restorePairingIfNeeded()
+            if gateway.hasCloudConnection {
+                gateway.setCloudMainDialogueSelected(true)
+                rootRouter.path = [.chat]
+                Task { @MainActor in
+                    await gateway.triggerCrossDeviceFallbackSync(includeCloudDialogue: true)
+                }
+            } else {
+                gateway.preferredMultiDeviceTab = .cloud
+                rootRouter.path = [.settings, .macGateway]
+            }
         case .shareInbox(let handoffID):
             if let payload = AmberShareHandoffStore.shared?.consume(id: handoffID),
                let prefill = payload.formattedPrefillText {

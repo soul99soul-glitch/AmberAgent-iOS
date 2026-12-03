@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import UIKit
 @preconcurrency import Shared
@@ -69,6 +70,8 @@ struct IOSPairedDeviceCapabilitiesSnapshot: Codable, Equatable, Sendable, Identi
     var consent: [String: Bool]
     var live: Bool
     var updatedAtMs: Int64
+    var toolSpecs: [CrossDeviceToolSpec]? = nil
+    var lanAccel: CrossDeviceLanAccelInfo? = nil
 
     var id: String { deviceId }
 }
@@ -276,10 +279,11 @@ enum IOSDialogueAttachmentUploader {
 // MARK: - Unified §3 Cross-Device Agent Tools + Legacy `relay_*` Aliases
 
 enum IOSRelayToolCatalog {
-    // Frozen §3 unified tool names
+    // Frozen §3 unified tool names + Phase 2 F-lite `device_screen_record`
     nonisolated static let deviceListToolName = CrossDeviceToolNames.deviceList
     nonisolated static let deviceCallToolName = CrossDeviceToolNames.deviceCall
     nonisolated static let deviceScreenSnapshotToolName = CrossDeviceToolNames.deviceScreenSnapshot
+    nonisolated static let deviceScreenRecordToolName = CrossDeviceToolNames.deviceScreenRecord
     nonisolated static let deviceSendFileToolName = CrossDeviceToolNames.deviceSendFile
     nonisolated static let handoffToDeviceToolName = CrossDeviceToolNames.handoffToDevice
     nonisolated static let delegateToToolName = CrossDeviceToolNames.delegateTo
@@ -292,10 +296,16 @@ enum IOSRelayToolCatalog {
     nonisolated static let toolNames: Set<String> = CrossDeviceToolNames.allToolNames
 
     nonisolated static var declarations: [Tool] {
+        declarations(onlineDevices: [])
+    }
+
+    /// D-lite: Constructs cross-device tool declarations with each online device's `toolSpecs` embedded in `device_call`.
+    nonisolated static func declarations(onlineDevices: [IOSPairedDeviceCapabilitiesSnapshot]) -> [Tool] {
         [
             deviceListDeclaration,
-            deviceCallDeclaration,
+            deviceCallDeclaration(onlineDevices: onlineDevices),
             deviceScreenSnapshotDeclaration,
+            deviceScreenRecordDeclaration,
             deviceSendFileDeclaration,
             handoffToDeviceDeclaration,
             delegateToDeclaration,
@@ -308,7 +318,7 @@ enum IOSRelayToolCatalog {
     nonisolated static var deviceListDeclaration: Tool {
         makeTool(
             name: deviceListToolName,
-            description: "列出当前账号下已配对的所有设备、在线状态、最近活跃时间以及可调用的能力清单。",
+            description: "列出当前账号下已配对的所有设备、在线状态、最近活跃时间以及可调用的能力清单（含各设备声明的 toolSpecs）。",
             schema: """
             {
               "type": "object",
@@ -323,16 +333,44 @@ enum IOSRelayToolCatalog {
     }
 
     nonisolated static var deviceCallDeclaration: Tool {
-        makeTool(
+        deviceCallDeclaration(onlineDevices: [])
+    }
+
+    nonisolated static func deviceCallDeclaration(onlineDevices: [IOSPairedDeviceCapabilitiesSnapshot]) -> Tool {
+        let baseDescription = "调用另一台在线已配对设备声明的能力工具（如远程读取邮件、日历、剪贴板或执行目标设备专属能力）。当需要多步跨设备编排时，可传相同的 orchestrationTaskId 与 plannedSteps/stepTitle，本机会在当前对话原地更新单张编排进度卡片。"
+        let specsSection = formattedOnlineToolSpecs(onlineDevices: onlineDevices)
+        let fullDescription = specsSection.isEmpty ? baseDescription : "\(baseDescription)\n\n\(specsSection)"
+        return makeTool(
             name: deviceCallToolName,
-            description: "调用另一台在线已配对设备声明的能力工具（如远程读取邮件、日历、剪贴板或执行目标设备专属能力）。",
+            description: fullDescription,
             schema: """
             {
               "type": "object",
               "properties": {
                 "deviceId": { "type": "string", "description": "目标设备 ID（来自 device_list）" },
                 "tool": { "type": "string", "description": "目标设备能力列表中的工具名" },
-                "arguments": { "type": "object", "description": "传递给目标工具的参数对象" }
+                "arguments": { "type": "object", "description": "传递给目标工具的参数对象" },
+                "orchestrationTaskId": { "type": "string", "description": "可选：多步跨设备编排的任务 ID，相同 ID 会原地更新同一张编排进度卡片" },
+                "orchestrationTitle": { "type": "string", "description": "可选：编排任务卡片标题" },
+                "stepId": { "type": "string", "description": "可选：当前步骤 ID" },
+                "stepTitle": { "type": "string", "description": "可选：当前步骤名称" },
+                "plannedSteps": {
+                  "type": "array",
+                  "description": "可选：完整步骤列表（首次调用时传入）",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "stepId": { "type": "string" },
+                      "title": { "type": "string" },
+                      "targetDeviceId": { "type": "string" },
+                      "targetDeviceName": { "type": "string" },
+                      "tool": { "type": "string" }
+                    },
+                    "required": ["title"]
+                  }
+                },
+                "isFinalStep": { "type": "boolean", "description": "可选：是否为编排最后一步" },
+                "finalSummary": { "type": "string", "description": "可选：编排最终结论摘要" }
               },
               "required": ["deviceId", "tool", "arguments"],
               "additionalProperties": false
@@ -344,10 +382,40 @@ enum IOSRelayToolCatalog {
         )
     }
 
+    nonisolated static func formattedOnlineToolSpecs(onlineDevices: [IOSPairedDeviceCapabilitiesSnapshot]) -> String {
+        let onlineWithSpecs = onlineDevices.filter { $0.live && ($0.toolSpecs?.isEmpty == false) }
+        guard !onlineWithSpecs.isEmpty else { return "" }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+        var lines: [String] = ["当前在线设备声明的工具说明："]
+        var budget = 5_500
+        for device in onlineWithSpecs {
+            let header = "- \(device.deviceName) (deviceId=\(device.deviceId), platform=\(device.platform)):"
+            guard header.count < budget else { break }
+            lines.append(header)
+            budget -= header.count
+            for spec in device.toolSpecs ?? [] {
+                var line = "  * \(spec.name): \(spec.description)"
+                if let params = spec.parameters,
+                   let data = try? encoder.encode(params),
+                   let schemaText = String(data: data, encoding: .utf8),
+                   !schemaText.isEmpty,
+                   schemaText != "{}" {
+                    let clipped = schemaText.count > 360 ? String(schemaText.prefix(360)) + "…" : schemaText
+                    line += " | 参数: \(clipped)"
+                }
+                guard line.count < budget else { break }
+                lines.append(line)
+                budget -= line.count
+            }
+        }
+        return lines.count > 1 ? lines.joined(separator: "\n") : ""
+    }
+
     nonisolated static var deviceScreenSnapshotDeclaration: Tool {
         makeTool(
             name: deviceScreenSnapshotToolName,
-            description: "获取指定在线设备的屏幕画面（如 Android 虚拟屏），并在当前对话中插入一张屏幕画面卡片。",
+            description: "获取指定在线设备的屏幕画面（如 Mac 或 Android 虚拟屏），并在当前对话中插入一张屏幕画面卡片。",
             schema: """
             {
               "type": "object",
@@ -358,6 +426,26 @@ enum IOSRelayToolCatalog {
             }
             """,
             effectClass: "pure",
+            needsApproval: true,
+            allowsAutoApproval: false
+        )
+    }
+
+    nonisolated static var deviceScreenRecordDeclaration: Tool {
+        makeTool(
+            name: deviceScreenRecordToolName,
+            description: "请求指定在线设备（Mac 或 Android 虚拟屏）录制 1–30 秒短视频（H.264 MP4，≤ 8 MB），并在当前对话插入视频卡片。需用户单次确认。",
+            schema: """
+            {
+              "type": "object",
+              "properties": {
+                "deviceId": { "type": "string", "description": "可选：目标设备 ID（iOS 不作为录屏执行端，请指定 Mac 或 Android）" },
+                "seconds": { "type": "integer", "minimum": 1, "maximum": 30, "description": "录屏时长（秒），范围 1–30，默认 10" }
+              },
+              "additionalProperties": false
+            }
+            """,
+            effectClass: "side_effect",
             needsApproval: true,
             allowsAutoApproval: false
         )
@@ -388,13 +476,15 @@ enum IOSRelayToolCatalog {
     nonisolated static var handoffToDeviceDeclaration: Tool {
         makeTool(
             name: handoffToDeviceToolName,
-            description: "将当前对话的完整上下文和摘要接力到另一台设备继续处理，并在对话中插入接力卡片。",
+            description: "将当前对话的完整上下文和摘要接力到另一台设备继续处理（kind=continue），或把接力会话的结果带回原设备原对话（kind=return_result），并在对话中插入接力卡片。",
             schema: """
             {
               "type": "object",
               "properties": {
-                "deviceId": { "type": "string", "description": "可选：目标设备 ID；为空表示任意已配对设备均可接收" },
-                "pendingTask": { "type": "string", "description": "可选：希望目标设备接着处理的未完成事项" }
+                "deviceId": { "type": "string", "description": "可选：目标设备 ID；仅 1 台在线设备时自动预选，return_result 时自动填原来源设备" },
+                "kind": { "type": "string", "enum": ["continue", "return_result"], "description": "可选：continue（默认，发起接力）或 return_result（把结果带回原设备）" },
+                "targetConversationId": { "type": "string", "description": "可选：kind=return_result 时填原来源会话 ID" },
+                "pendingTask": { "type": "string", "description": "可选：希望目标设备接着处理的未完成事项或结果总结" }
               },
               "additionalProperties": false
             }
@@ -525,6 +615,166 @@ enum IOSRelayToolCatalog {
 }
 
 @MainActor
+final class IOSCrossDeviceOrchestrationTracker {
+    static let shared = IOSCrossDeviceOrchestrationTracker()
+
+    private var activeCards: [String: CrossDeviceCard] = [:]
+
+    func reset() {
+        activeCards.removeAll()
+    }
+
+    func card(for taskId: String) -> CrossDeviceCard? {
+        activeCards[taskId]
+    }
+
+    func beginStep(
+        taskId: String,
+        orchestrationTitle: String?,
+        stepId: String,
+        stepTitle: String,
+        targetDeviceId: String,
+        targetDeviceName: String,
+        tool: String,
+        plannedSteps: [[String: Any]]?
+    ) -> CrossDeviceCard {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        var card = activeCards[taskId] ?? CrossDeviceCard(
+            kind: .orchestration,
+            cardId: "orch:\(taskId)",
+            sourceDeviceId: targetDeviceId,
+            sourceDeviceName: targetDeviceName,
+            title: (orchestrationTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? orchestrationTitle!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : stepTitle,
+            status: .running,
+            createdAt: nowMs,
+            payload: CrossDeviceCardPayload(
+                taskId: taskId,
+                currentStepIndex: 0,
+                steps: [],
+                finalResult: nil
+            )
+        )
+
+        var steps = card.payload.steps ?? []
+        if steps.isEmpty, let plannedSteps, !plannedSteps.isEmpty {
+            steps = plannedSteps.enumerated().map { idx, raw in
+                let sid = (raw["stepId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = (raw["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "步骤 \(idx + 1)"
+                return CrossDeviceOrchestrationStep(
+                    stepId: (sid?.isEmpty == false) ? sid! : "s\(idx + 1)",
+                    title: title,
+                    targetDeviceId: raw["targetDeviceId"] as? String,
+                    targetDeviceName: raw["targetDeviceName"] as? String,
+                    tool: raw["tool"] as? String,
+                    status: "pending"
+                )
+            }
+        }
+
+        if let index = steps.firstIndex(where: { $0.stepId == stepId || ($0.title == stepTitle && $0.status == "pending") }) {
+            steps[index].targetDeviceId = targetDeviceId
+            steps[index].targetDeviceName = targetDeviceName
+            steps[index].tool = tool
+            steps[index].status = "running"
+            card.payload.currentStepIndex = index
+        } else {
+            let step = CrossDeviceOrchestrationStep(
+                stepId: stepId,
+                title: stepTitle,
+                targetDeviceId: targetDeviceId,
+                targetDeviceName: targetDeviceName,
+                tool: tool,
+                status: "running"
+            )
+            steps.append(step)
+            card.payload.currentStepIndex = steps.count - 1
+        }
+        card.status = .running
+        card.payload.taskId = taskId
+        card.payload.steps = steps
+        activeCards[taskId] = card
+        return card
+    }
+
+    func finishStep(
+        taskId: String,
+        stepId: String,
+        response: CrossDeviceCallResponse?,
+        errorMessage: String?,
+        isFinalStep: Bool,
+        finalSummary: String?
+    ) -> CrossDeviceCard? {
+        guard var card = activeCards[taskId] else { return nil }
+        var steps = card.payload.steps ?? []
+        let stepIndex = steps.firstIndex(where: { $0.stepId == stepId })
+            ?? steps.lastIndex(where: { $0.status == "running" })
+            ?? (steps.isEmpty ? nil : steps.count - 1)
+
+        var stepRelayId: String? = nil
+        var stepOutputSummary: String? = errorMessage
+        var stepStatus = "failed"
+        var callId: String? = response?.callId
+
+        if let response {
+            callId = response.callId.isEmpty ? nil : response.callId
+            switch response.status.lowercased() {
+            case "completed", "ok":
+                stepStatus = "done"
+            case "pending", "running":
+                stepStatus = "running"
+            case "waiting_approval":
+                stepStatus = "waiting_approval"
+            default:
+                stepStatus = "failed"
+            }
+            stepRelayId = response.result?.objectValue?["relayId"]?.stringValue
+            stepOutputSummary = response.error?.message
+                ?? ["output", "summary", "text", "message"]
+                    .lazy
+                    .compactMap { response.result?.objectValue?[$0]?.stringValue }
+                    .first
+                ?? (stepStatus == "done" ? "已完成" : (stepStatus == "running" ? "执行中" : "执行失败"))
+        }
+
+        if let stepIndex {
+            steps[stepIndex].status = stepStatus
+            steps[stepIndex].callId = callId
+            steps[stepIndex].outputSummary = stepOutputSummary.map { String($0.prefix(200)) }
+            steps[stepIndex].relayId = stepRelayId
+        }
+        card.payload.steps = steps
+
+        let hasPendingOrRunning = steps.contains { $0.status == "pending" || $0.status == "running" || $0.status == "waiting_approval" }
+        let anyFailed = steps.contains { $0.status == "failed" }
+        if isFinalStep || !hasPendingOrRunning {
+            card.status = anyFailed ? .failed : .done
+            let attachments: [CrossDeviceCardAttachment] = steps.compactMap { step in
+                guard let relayId = step.relayId, !relayId.isEmpty else { return nil }
+                return CrossDeviceCardAttachment(
+                    name: "\(step.title) 产出",
+                    mimeType: "application/octet-stream",
+                    relayId: relayId
+                )
+            }
+            let summaryText = finalSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? finalSummary!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : stepOutputSummary
+            card.payload.finalResult = CrossDeviceOrchestrationFinalResult(
+                summary: summaryText,
+                attachments: attachments.isEmpty ? nil : attachments
+            )
+            activeCards.removeValue(forKey: taskId)
+        } else {
+            card.status = .running
+            activeCards[taskId] = card
+        }
+        return card
+    }
+}
+
+@MainActor
 enum IOSRelayToolService {
     struct DelegateExecutionOutcome: Sendable {
         let status: CrossDeviceCard.Status
@@ -569,7 +819,8 @@ enum IOSRelayToolService {
                         platform: item.platform,
                         online: item.live,
                         lastActiveAt: item.updatedAtMs,
-                        capabilities: item.tools
+                        capabilities: item.tools,
+                        toolSpecs: (item.toolSpecs?.isEmpty == false) ? item.toolSpecs : nil
                     )
                 }
                 guard let data = try? encoder.encode(entries), let text = String(data: data, encoding: .utf8) else {
@@ -584,6 +835,36 @@ enum IOSRelayToolService {
                 }
                 let rawArgs = (args["arguments"] as? [String: Any]) ?? [:]
                 let jsonArgs = rawArgs.mapValues(CrossDeviceJSONValue.fromAny)
+
+                // Phase 2 §4: Optional in-place orchestration card updates when local Agent executes multi-step device_call.
+                let rawOrchId = (args["orchestrationTaskId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let plannedSteps = args["plannedSteps"] as? [[String: Any]]
+                let orchTaskId: String? = (rawOrchId?.isEmpty == false)
+                    ? rawOrchId
+                    : ((plannedSteps?.isEmpty == false) ? "orch_\(UUID().uuidString.lowercased().prefix(8))" : nil)
+                let stepTitle = ((args["stepTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? CrossDeviceCapabilityDisplay.humanLabel(for: tool)
+                let stepId = ((args["stepId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? "step_\(UUID().uuidString.lowercased().prefix(6))"
+                let orchTitle = args["orchestrationTitle"] as? String
+                let isFinalStep = (args["isFinalStep"] as? Bool) ?? false
+                let finalSummary = args["finalSummary"] as? String
+                let targetName = store.pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName ?? "目标设备"
+
+                if let orchTaskId, let resolvedInserter {
+                    let runningCard = IOSCrossDeviceOrchestrationTracker.shared.beginStep(
+                        taskId: orchTaskId,
+                        orchestrationTitle: orchTitle,
+                        stepId: stepId,
+                        stepTitle: stepTitle,
+                        targetDeviceId: deviceId,
+                        targetDeviceName: targetName,
+                        tool: tool,
+                        plannedSteps: plannedSteps
+                    )
+                    _ = await resolvedInserter(runningCard, conversationId)
+                }
+
                 let response: CrossDeviceCallResponse
                 if let customClient = clientProvider?() {
                     response = try await customClient.invokeDeviceCall(
@@ -607,15 +888,177 @@ enum IOSRelayToolService {
                     case .success(let callResponse):
                         response = callResponse
                     case .failure(MacGatewayError.notFound):
+                        if let orchTaskId, let resolvedInserter,
+                           let failedCard = IOSCrossDeviceOrchestrationTracker.shared.finishStep(
+                            taskId: orchTaskId, stepId: stepId, response: nil,
+                            errorMessage: "当前云端版本暂不支持直接调用其他设备", isFinalStep: true, finalSummary: nil
+                           ) {
+                            _ = await resolvedInserter(failedCard, conversationId)
+                        }
                         return encodeJSON(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "unsupported", "message": "当前云端版本暂不支持直接调用其他设备"]])
                     case .failure(let err):
+                        if let orchTaskId, let resolvedInserter,
+                           let failedCard = IOSCrossDeviceOrchestrationTracker.shared.finishStep(
+                            taskId: orchTaskId, stepId: stepId, response: nil,
+                            errorMessage: err.localizedDescription, isFinalStep: isFinalStep, finalSummary: finalSummary
+                           ) {
+                            _ = await resolvedInserter(failedCard, conversationId)
+                        }
                         return encodeJSON(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "call_failed", "message": err.localizedDescription]])
                     }
+                }
+                if let orchTaskId, let resolvedInserter,
+                   let updatedCard = IOSCrossDeviceOrchestrationTracker.shared.finishStep(
+                    taskId: orchTaskId,
+                    stepId: stepId,
+                    response: response,
+                    errorMessage: response.error?.message,
+                    isFinalStep: isFinalStep,
+                    finalSummary: finalSummary
+                   ) {
+                    _ = await resolvedInserter(updatedCard, conversationId)
                 }
                 guard let data = try? encoder.encode(response), let text = String(data: data, encoding: .utf8) else {
                     return encodeJSON(["callId": response.callId, "status": response.status])
                 }
                 return text
+
+            case IOSRelayToolCatalog.deviceScreenRecordToolName:
+                // Phase 2 F-lite: iOS does NOT execute local screen recording; it requests another online device (Mac/Android)
+                // to record a 1–30s H.264 MP4 clip and inserts a playable `crossDeviceCard(kind: .screen)` video card.
+                let requestedDeviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let normalizedDeviceId = (requestedDeviceId?.isEmpty == false) ? requestedDeviceId : nil
+                guard let targetDeviceId = normalizedDeviceId,
+                      targetDeviceId != store.connection?.deviceId else {
+                    return encodeJSON([
+                        "ok": false,
+                        "error": "screen_record_unsupported",
+                        "message": "iOS 设备暂不作为录屏执行端，请指定在线的 Mac 或 Android 设备"
+                    ])
+                }
+                let rawSeconds = (args["seconds"] as? NSNumber)?.intValue ?? 10
+                let clampedSeconds = min(30, max(1, rawSeconds))
+                let client = clientProvider?() ?? store.client
+                guard let client else {
+                    return encodeJSON(["ok": false, "error": "not_paired", "message": "请先连接 Amber 云端后再发起录屏"])
+                }
+                let callResponse: CrossDeviceCallResponse
+                do {
+                    var current = try await client.invokeDeviceCall(
+                        targetDeviceId: targetDeviceId,
+                        request: CrossDeviceCallRequest(
+                            tool: "screen.record",
+                            arguments: ["seconds": .int(Int64(clampedSeconds))],
+                            waitSeconds: 25,
+                            conversationId: conversationId
+                        )
+                    )
+                    if current.status == "pending", !current.callId.isEmpty {
+                        let pollDeadline = Date().addingTimeInterval(TimeInterval(clampedSeconds + 15))
+                        while current.status == "pending" && Date() < pollDeadline && !Task.isCancelled {
+                            try? await Task.sleep(for: .milliseconds(800))
+                            if let updated = try? await client.fetchDeviceCall(callId: current.callId) {
+                                current = updated
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    callResponse = current
+                } catch MacGatewayError.notFound {
+                    if clientProvider == nil {
+                        store.cloudFeatureAvailability.screenRecordSupported = false
+                    }
+                    return encodeJSON(["ok": false, "error": "unsupported", "message": "当前云端版本暂不支持远程录屏"])
+                }
+                guard callResponse.status == "completed" || callResponse.status == "ok",
+                      let resultObj = callResponse.result?.objectValue else {
+                    let message = callResponse.error?.message ?? "远程录屏未完成，请确认目标设备已授权录屏后重试"
+                    return encodeJSON(["ok": false, "error": callResponse.error?.code ?? "screen_record_failed", "message": message])
+                }
+
+                let relayId = resultObj["relayId"]?.stringValue
+                let remoteLocalPath = resultObj["localPath"]?.stringValue
+                let rawPosterRef = resultObj["posterRef"]?.stringValue
+                let durationMs: Int = {
+                    if case .int(let i) = resultObj["durationMs"] { return Int(i) }
+                    if case .double(let d) = resultObj["durationMs"] { return Int(d) }
+                    return clampedSeconds * 1_000
+                }()
+                var sizeBytes: Int64 = {
+                    if case .int(let i) = resultObj["sizeBytes"] { return i }
+                    if case .double(let d) = resultObj["sizeBytes"] { return Int64(d) }
+                    return 0
+                }()
+
+                var localVideoPath: String? = nil
+                if let relayId, !relayId.isEmpty,
+                   let full = try? await client.getRelayItem(id: relayId),
+                   let b64 = full.dataBase64,
+                   let videoData = Data(base64Encoded: b64),
+                   !videoData.isEmpty {
+                    let saved = MacGatewayStore.persistCrossDeviceMedia(
+                        data: videoData,
+                        mimeType: full.mimeType.isEmpty ? "video/mp4" : full.mimeType,
+                        preferredName: full.filename ?? "screen-record-\(targetDeviceId.prefix(8)).mp4"
+                    )
+                    if !saved.isEmpty { localVideoPath = saved }
+                    if sizeBytes <= 0 { sizeBytes = Int64(videoData.count) }
+                }
+
+                var localPosterPath: String? = nil
+                if let rawPosterRef, !rawPosterRef.isEmpty {
+                    if FileManager.default.fileExists(atPath: rawPosterRef) {
+                        localPosterPath = rawPosterRef
+                    } else if let posterItem = try? await client.getRelayItem(id: rawPosterRef),
+                              let b64 = posterItem.dataBase64,
+                              let posterData = Data(base64Encoded: b64),
+                              !posterData.isEmpty {
+                        let saved = MacGatewayStore.persistCrossDeviceMedia(
+                            data: posterData,
+                            mimeType: posterItem.mimeType.isEmpty ? "image/jpeg" : posterItem.mimeType,
+                            preferredName: posterItem.filename ?? "screen-poster-\(targetDeviceId.prefix(8)).jpg"
+                        )
+                        if !saved.isEmpty { localPosterPath = saved }
+                    }
+                }
+                if localPosterPath == nil, let localVideoPath {
+                    localPosterPath = await Self.extractAndPersistFirstFrame(videoPath: localVideoPath)
+                }
+
+                let deviceName = store.pairedDevicesCapabilities.first(where: { $0.deviceId == targetDeviceId })?.deviceName ?? "远程设备"
+                let videoRefForCard = localVideoPath ?? relayId ?? remoteLocalPath
+                let posterRefForCard = localPosterPath ?? rawPosterRef
+                let card = CrossDeviceCard(
+                    kind: .screen,
+                    cardId: "screen:record:\(callResponse.callId.isEmpty ? UUID().uuidString.lowercased() : callResponse.callId)",
+                    sourceDeviceId: targetDeviceId,
+                    sourceDeviceName: deviceName,
+                    title: "\(deviceName) 屏幕录制",
+                    status: .done,
+                    createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
+                    payload: CrossDeviceCardPayload(
+                        videoRef: videoRefForCard,
+                        durationMs: durationMs,
+                        posterRef: posterRefForCard
+                    )
+                )
+                if let resolvedInserter {
+                    _ = await resolvedInserter(card, conversationId)
+                }
+                var out: [String: Any] = [
+                    "durationMs": durationMs,
+                    "sizeBytes": sizeBytes
+                ]
+                if let relayId, !relayId.isEmpty {
+                    out["relayId"] = relayId
+                } else if let path = localVideoPath ?? remoteLocalPath, !path.isEmpty {
+                    out["localPath"] = path
+                }
+                if let posterRefForCard, !posterRefForCard.isEmpty {
+                    out["posterRef"] = posterRefForCard
+                }
+                return encodeJSON(out)
 
             case IOSRelayToolCatalog.deviceScreenSnapshotToolName:
                 let requestedDeviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -694,15 +1137,52 @@ enum IOSRelayToolService {
                 let localPath: String?
                 if let path, !path.isEmpty {
                     let url = URL(fileURLWithPath: path)
+                    let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+                    guard fileSize > 0 else {
+                        return encodeJSON(["ok": false, "error": "file_not_found", "message": "找不到要发送的文件：\(url.lastPathComponent)"])
+                    }
+                    fileName = url.lastPathComponent
+                    mimeType = Self.mimeTypeForFilename(fileName)
+                    if clientProvider == nil, fileSize > Int64(MacGatewayClient.relayMaxDecodedBytes) {
+                        do {
+                            let outcome = try await store.sendFileWithLanFallback(
+                                deviceId: deviceId,
+                                fileURL: url,
+                                filename: fileName,
+                                mimeType: mimeType
+                            )
+                            let targetName = store.pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName ?? "目标设备"
+                            let card = CrossDeviceCard(
+                                kind: .file,
+                                cardId: "file:out:\(outcome.ticketId ?? UUID().uuidString.lowercased())",
+                                sourceDeviceId: deviceId,
+                                sourceDeviceName: targetName,
+                                title: fileName,
+                                status: .done,
+                                createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
+                                payload: CrossDeviceCardPayload(
+                                    name: fileName,
+                                    mimeType: mimeType,
+                                    sizeBytes: outcome.byteSize,
+                                    relayId: outcome.relayId,
+                                    localPath: path
+                                )
+                            )
+                            if let resolvedInserter {
+                                _ = await resolvedInserter(card, conversationId)
+                            }
+                            return encodeJSON(["lanTransfer": true, "ticketId": outcome.ticketId ?? "", "sizeBytes": outcome.byteSize])
+                        } catch {
+                            return encodeJSON(["ok": false, "error": "file_too_large", "message": error.localizedDescription])
+                        }
+                    }
                     guard let loaded = try? Data(contentsOf: url), !loaded.isEmpty else {
                         return encodeJSON(["ok": false, "error": "file_not_found", "message": "找不到要发送的文件：\(url.lastPathComponent)"])
                     }
                     guard loaded.count <= MacGatewayClient.relayMaxDecodedBytes else {
-                        return encodeJSON(["ok": false, "error": "file_too_large", "message": "文件超过 8 MB 发送上限"])
+                        return encodeJSON(["ok": false, "error": "file_too_large", "message": CrossDeviceLanAccelError.fileTooLargeForCloud.localizedDescription])
                     }
                     fileData = loaded
-                    fileName = url.lastPathComponent
-                    mimeType = Self.mimeTypeForFilename(fileName)
                     localPath = path
                 } else if let attachmentId, !attachmentId.isEmpty {
                     // Resolve an existing relay item or local attachment by id
@@ -752,14 +1232,48 @@ enum IOSRelayToolService {
                 return encodeJSON(["relayId": meta.id])
 
             case IOSRelayToolCatalog.handoffToDeviceToolName:
+                let rawKind = (args["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let kind = (rawKind == "return_result") ? "return_result" : "continue"
                 let rawDeviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let targetDeviceId = (rawDeviceId?.isEmpty == false) ? rawDeviceId : nil
+                var targetDeviceId = (rawDeviceId?.isEmpty == false) ? rawDeviceId : nil
+                let rawTargetConvId = (args["targetConversationId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                var targetConversationId = (rawTargetConvId?.isEmpty == false) ? rawTargetConvId : nil
                 let rawPendingTask = (args["pendingTask"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let pendingTask = (rawPendingTask?.isEmpty == false) ? rawPendingTask : nil
-                let request = if let handoffProvider {
+
+                // Phase 2 §1.3: Auto-fill origin pointer for `return_result`, or pre-select the sole online peer for `continue`.
+                if kind == "return_result",
+                   let convId = conversationId,
+                   let origin = IOSHandoffOriginStore.origin(for: convId) {
+                    if targetDeviceId == nil && !origin.sourceDeviceId.isEmpty {
+                        targetDeviceId = origin.sourceDeviceId
+                    }
+                    if targetConversationId == nil && !origin.sourceConversationId.isEmpty {
+                        targetConversationId = origin.sourceConversationId
+                    }
+                } else if kind == "continue" && targetDeviceId == nil {
+                    let selfId = store.connection?.deviceId
+                    let onlinePeers = store.pairedDevicesCapabilities.filter { $0.live && $0.deviceId != selfId }
+                    if onlinePeers.count == 1 {
+                        targetDeviceId = onlinePeers[0].deviceId
+                    }
+                }
+
+                var request = if let handoffProvider {
                     await handoffProvider(targetDeviceId, pendingTask)
                 } else {
                     await store.activeConversationFullHandoffProvider?(targetDeviceId, pendingTask, conversationId)
+                }
+                if var built = request {
+                    if kind == "return_result" {
+                        built.kind = "return_result"
+                        if let targetDeviceId { built.targetDeviceId = targetDeviceId }
+                        if let targetConversationId { built.targetConversationId = targetConversationId }
+                    } else {
+                        built.kind = "continue"
+                        if let targetDeviceId { built.targetDeviceId = targetDeviceId }
+                    }
+                    request = built
                 }
                 guard let request else {
                     return encodeJSON(["ok": false, "error": "handoff_failed", "message": "暂时无法准备对话接力内容，请重试"])
@@ -781,7 +1295,7 @@ enum IOSRelayToolService {
                     cardId: "handoff:out:\(created.id)",
                     sourceDeviceId: targetDeviceId ?? "",
                     sourceDeviceName: targetName,
-                    title: request.title,
+                    title: kind == "return_result" ? "已把结果带回 \(targetName)" : request.title,
                     status: .done,
                     createdAt: created.createdAtMs,
                     payload: CrossDeviceCardPayload(
@@ -795,7 +1309,7 @@ enum IOSRelayToolService {
                 if let resolvedInserter {
                     _ = await resolvedInserter(card, conversationId)
                 }
-                return encodeJSON(["handoffId": created.id])
+                return encodeJSON(["handoffId": created.id, "kind": kind])
 
             case IOSRelayToolCatalog.delegateToToolName:
                 guard let rawTarget = (args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -999,6 +1513,56 @@ enum IOSRelayToolService {
         conversationId: String,
         store: MacGatewayStore
     ) async -> Result<DelegateExecutionOutcome, Error> {
+        // Phase 2 §3.2 / §3.4: When delegating to Mac and Cloud has an online Mac device,
+        // automatically route via Cloud `device_call(mac, "mac_run_task")`.
+        if target == "mac", store.shouldRouteMacThroughCloud, let cloudMac = store.onlineCloudMacDevice {
+            let result = await store.invokeRemoteDeviceCall(
+                deviceId: cloudMac.deviceId,
+                tool: "mac_run_task",
+                arguments: [
+                    "task": .string(task),
+                    "conversationId": .string(conversationId)
+                ],
+                waitSeconds: 20,
+                conversationId: conversationId
+            )
+            switch result {
+            case .failure(let error):
+                return .failure(error)
+            case .success(let response):
+                let status: CrossDeviceCard.Status = switch response.status {
+                case "completed", "ok": .done
+                case "pending", "running": .running
+                default: .failed
+                }
+                let detail = response.error?.message
+                    ?? ["output", "summary", "text", "message"]
+                        .lazy
+                        .compactMap { response.result?.objectValue?[$0]?.stringValue }
+                        .first
+                    ?? (status == .running ? "已交给 Mac 执行，完成后结果会自动回到当前对话。" : "已完成")
+                var attachments: [CrossDeviceCardAttachment] = []
+                if let relayId = response.result?.objectValue?["relayId"]?.stringValue, !relayId.isEmpty {
+                    attachments.append(
+                        CrossDeviceCardAttachment(
+                            name: response.result?.objectValue?["filename"]?.stringValue ?? "附件",
+                            mimeType: response.result?.objectValue?["mimeType"]?.stringValue ?? "application/octet-stream",
+                            relayId: relayId
+                        )
+                    )
+                }
+                return .success(
+                    DelegateExecutionOutcome(
+                        status: status,
+                        summary: String(detail.prefix(160)),
+                        detailText: detail,
+                        attachments: attachments,
+                        workItemId: response.callId,
+                        requestId: response.callId
+                    )
+                )
+            }
+        }
         let role: MacGatewayEndpointRole = (target == "mac") ? .mac : .cloud
         let slot = store.slot(for: role)
         guard slot.connection != nil else {
@@ -1076,10 +1640,31 @@ enum IOSRelayToolService {
         case "png": return "image/png"
         case "jpg", "jpeg": return "image/jpeg"
         case "webp": return "image/webp"
+        case "mp4": return "video/mp4"
+        case "mov": return "video/quicktime"
         case "txt", "md": return "text/plain"
         case "json": return "application/json"
         default: return "application/octet-stream"
         }
+    }
+
+    private static func extractAndPersistFirstFrame(videoPath: String) async -> String? {
+        let asset = AVURLAsset(url: URL(fileURLWithPath: videoPath))
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 960, height: 960)
+        let cgImage: CGImage? = await withCheckedContinuation { continuation in
+            generator.generateCGImageAsynchronously(for: .zero) { image, _, _ in
+                continuation.resume(returning: image)
+            }
+        }
+        guard let cgImage,
+              let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.75),
+              !jpeg.isEmpty else {
+            return nil
+        }
+        let saved = MacGatewayStore.persistCrossDeviceMedia(data: jpeg, mimeType: "image/jpeg", preferredName: "video-poster.jpg")
+        return saved.isEmpty ? nil : saved
     }
 
     private static func encodeJSON(_ object: [String: Any]) -> String {

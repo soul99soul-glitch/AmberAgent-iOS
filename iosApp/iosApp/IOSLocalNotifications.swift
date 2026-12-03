@@ -882,6 +882,12 @@ final class AmberAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency U
             }
             return [.list]
         }
+        if let pushType = userInfo["type"] as? String,
+           ["approval", "handoff", "relay", "cloud_reply"].contains(pushType) {
+            Task { @MainActor in
+                await MacGatewayStore.shared.triggerCrossDeviceFallbackSync(includeCloudDialogue: pushType == "cloud_reply")
+            }
+        }
         return IOSTaskCompletionNotificationFeedback.presentationOptions(
             identifier: identifier,
             userInfo: userInfo
@@ -1066,12 +1072,30 @@ final class AmberAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency U
         ) {
             return
         }
-        guard let value = content.userInfo["deepLink"] as? String,
-              let url = URL(string: value),
+        guard let url = Self.resolveCrossDeviceDeepLink(from: content.userInfo),
               IOSAppDeepLink.parse(url) != nil else { return }
         await MainActor.run {
             IOSDeepLinkInbox.shared.submit(url)
         }
+    }
+
+    static func resolveCrossDeviceDeepLink(from userInfo: [AnyHashable: Any]) -> URL? {
+        if let value = userInfo["deepLink"] as? String, let url = URL(string: value) {
+            return url
+        }
+        if let approvalId = userInfo["approvalId"] as? String, !approvalId.isEmpty {
+            return IOSAppDeepLink.url(for: .crossDeviceApproval(id: approvalId))
+        }
+        if let handoffId = userInfo["handoffId"] as? String, !handoffId.isEmpty {
+            return IOSAppDeepLink.url(for: .crossDeviceHandoff(id: handoffId))
+        }
+        if let relayId = userInfo["relayId"] as? String, !relayId.isEmpty {
+            return IOSAppDeepLink.url(for: .crossDeviceRelay(id: relayId))
+        }
+        if let type = userInfo["type"] as? String, type == "cloud_reply" {
+            return IOSAppDeepLink.url(for: .cloudDialogue)
+        }
+        return nil
     }
 
     func application(

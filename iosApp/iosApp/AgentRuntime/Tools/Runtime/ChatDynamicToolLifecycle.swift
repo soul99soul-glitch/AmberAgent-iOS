@@ -56,7 +56,7 @@ final class ChatDynamicToolLifecycle {
 
         if CrossDeviceToolNames.requiresSingleApproval(toolName, arguments: pending.toolCall.input),
            let request = ChatToolApprovalRequestBuilder.extensionMutation(
-               for: pending.toolCall, reason: "请确认这一次跨设备看屏或发送文件的操作。"
+               for: pending.toolCall, reason: "请确认这一次跨设备看屏、录屏或发送文件的操作。"
            ) {
             return .waitingForApproval(.mcp(request))
         }

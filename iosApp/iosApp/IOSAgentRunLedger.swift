@@ -946,6 +946,7 @@ enum IOSToolEffectClassMapping {
             || toolName == LeaveNoteToolCatalog.toolName
             || toolName == IOSRelayToolCatalog.deviceCallToolName
             || toolName == IOSRelayToolCatalog.deviceScreenSnapshotToolName
+            || toolName == IOSRelayToolCatalog.deviceScreenRecordToolName
             || toolName == IOSRelayToolCatalog.deviceSendFileToolName
             || toolName == IOSRelayToolCatalog.handoffToDeviceToolName
             || toolName == IOSRelayToolCatalog.delegateToToolName

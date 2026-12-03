@@ -172,13 +172,71 @@ struct CrossDeviceHandoffMessage: Codable, Equatable, Hashable, Sendable {
 }
 
 struct CrossDeviceHandoffCreateRequest: Codable, Equatable, Sendable {
+    var kind: String? = nil
     var targetDeviceId: String? = nil
+    var targetConversationId: String? = nil
     var sourceDeviceName: String
     var sourceConversationId: String
     var title: String
     var summary: String
     var messages: [CrossDeviceHandoffMessage]
     var pendingTask: String? = nil
+}
+
+/// Persisted origin pointer for conversations created by accepting an incoming handoff.
+/// Enables one-tap "把结果带回 {sourceDeviceName}" (`kind = "return_result"`).
+struct CrossDeviceHandoffOriginPointer: Codable, Equatable, Hashable, Sendable {
+    var handoffId: String
+    var sourceDeviceId: String
+    var sourceDeviceName: String
+    var sourceConversationId: String
+}
+
+enum IOSHandoffOriginStore {
+    private static let storageKey = "crossDevice.handoffOrigins.v1"
+
+    static func loadAll(defaults: UserDefaults = .standard) -> [String: CrossDeviceHandoffOriginPointer] {
+        guard let data = defaults.data(forKey: storageKey),
+              let decoded = try? JSONDecoder().decode([String: CrossDeviceHandoffOriginPointer].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    static func origin(for conversationIdHex: String, defaults: UserDefaults = .standard) -> CrossDeviceHandoffOriginPointer? {
+        let key = conversationIdHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return nil }
+        return loadAll(defaults: defaults)[key]
+    }
+
+    static func save(
+        _ origin: CrossDeviceHandoffOriginPointer,
+        for conversationIdHex: String,
+        defaults: UserDefaults = .standard
+    ) {
+        let key = conversationIdHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return }
+        var map = loadAll(defaults: defaults)
+        map[key] = origin
+        if map.count > 100 {
+            let excess = map.count - 100
+            for k in map.keys.sorted().prefix(excess) {
+                map.removeValue(forKey: k)
+            }
+        }
+        if let data = try? JSONEncoder().encode(map) {
+            defaults.set(data, forKey: storageKey)
+        }
+    }
+
+    static func remove(for conversationIdHex: String, defaults: UserDefaults = .standard) {
+        let key = conversationIdHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return }
+        var map = loadAll(defaults: defaults)
+        if map.removeValue(forKey: key) != nil, let data = try? JSONEncoder().encode(map) {
+            defaults.set(data, forKey: storageKey)
+        }
+    }
 }
 
 struct CrossDeviceHandoffFile {
@@ -231,7 +289,9 @@ enum CrossDeviceHandoffBuilder {
 
     /// Builds a contract-compliant handoff request (≤800 char summary, ≤30 messages newest-to-oldest, ≤256 KiB JSON).
     static func buildRequest(
+        kind: String? = nil,
         targetDeviceId: String? = nil,
+        targetConversationId: String? = nil,
         sourceDeviceName: String,
         sourceConversationId: String,
         title: String?,
@@ -239,8 +299,12 @@ enum CrossDeviceHandoffBuilder {
         messages: [CrossDeviceHandoffMessage],
         pendingTask: String? = nil
     ) -> CrossDeviceHandoffCreateRequest {
+        let trimmedKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedKind = (trimmedKind == "continue" || trimmedKind == "return_result") ? trimmedKind : nil
         let trimmedTarget = targetDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTarget = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
+        let trimmedTargetConv = targetConversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTargetConv = (trimmedTargetConv?.isEmpty == false) ? trimmedTargetConv : nil
         let resolvedSourceName = sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "Amber"
             : sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -285,7 +349,9 @@ enum CrossDeviceHandoffBuilder {
 
         func makeCandidate(_ msgs: [CrossDeviceHandoffMessage]) -> CrossDeviceHandoffCreateRequest {
             CrossDeviceHandoffCreateRequest(
+                kind: resolvedKind,
                 targetDeviceId: resolvedTarget,
+                targetConversationId: resolvedTargetConv,
                 sourceDeviceName: resolvedSourceName,
                 sourceConversationId: sourceConversationId,
                 title: resolvedTitle,
@@ -454,6 +520,7 @@ enum CrossDeviceToolNames {
     static let deviceList = "device_list"
     static let deviceCall = "device_call"
     static let deviceScreenSnapshot = "device_screen_snapshot"
+    static let deviceScreenRecord = "device_screen_record"
     static let deviceSendFile = "device_send_file"
     static let handoffToDevice = "handoff_to_device"
     static let delegateTo = "delegate_to"
@@ -467,6 +534,7 @@ enum CrossDeviceToolNames {
         deviceList,
         deviceCall,
         deviceScreenSnapshot,
+        deviceScreenRecord,
         deviceSendFile,
         handoffToDevice,
         delegateTo
@@ -492,18 +560,66 @@ enum CrossDeviceToolNames {
     }
 
     static func requiresSingleApproval(_ name: String, arguments: String) -> Bool {
-        if name == deviceScreenSnapshot || name == deviceSendFile { return true }
+        if name == deviceScreenSnapshot || name == deviceScreenRecord || name == deviceSendFile { return true }
         guard name == deviceCall || name == relaySendToDevice,
               let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] else {
             return false
         }
         if name == deviceCall {
-            return ["screen.snapshot", "android_virtual_screen_screenshot"].contains((args["tool"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+            return ["screen.snapshot", "screen.record", "android_virtual_screen_screenshot"].contains((args["tool"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
         }
         return args["path"] != nil || args["dataBase64"] != nil || args["data_base64"] != nil
             || args["data_base_64"] != nil || ["file", "image"].contains((args["kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
+}
+
+/// D-lite: machine-readable tool specification declared by an execution device in `PUT /v2/devices/self/capabilities`.
+struct CrossDeviceToolSpec: Codable, Equatable, Hashable, Sendable {
+    var name: String
+    var description: String
+    var parameters: CrossDeviceJSONValue? = nil
+}
+
+/// Phase 2 §3.3: LAN acceleration advertisement & one-time ticket DTOs (data plane only).
+struct CrossDeviceLanAccelInfo: Codable, Equatable, Hashable, Sendable {
+    var enabled: Bool = true
+    var addresses: [String]
+    var port: Int
+    var spkiFingerprint: String
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, addresses, port, spkiFingerprint
+    }
+
+    init(enabled: Bool = true, addresses: [String], port: Int, spkiFingerprint: String) {
+        self.enabled = enabled
+        self.addresses = addresses
+        self.port = port
+        self.spkiFingerprint = spkiFingerprint
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        addresses = try c.decodeIfPresent([String].self, forKey: .addresses) ?? []
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 47823
+        spkiFingerprint = try c.decodeIfPresent(String.self, forKey: .spkiFingerprint) ?? ""
+    }
+}
+
+struct CrossDeviceLanTicketRequest: Codable, Equatable, Sendable {
+    var scope: String
+    var sizeBytes: Int64? = nil
+    var mimeType: String? = nil
+    var filename: String? = nil
+}
+
+struct CrossDeviceLanTicketResponse: Codable, Equatable, Sendable {
+    var ticketId: String
+    var secret: String
+    var expiresAtMs: Int64
+    var lanAccel: CrossDeviceLanAccelInfo
 }
 
 struct CrossDeviceListEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
@@ -513,11 +629,16 @@ struct CrossDeviceListEntry: Codable, Equatable, Hashable, Identifiable, Sendabl
     var online: Bool
     var lastActiveAt: Int64
     var capabilities: [String]
+    var toolSpecs: [CrossDeviceToolSpec]? = nil
 
     var id: String { deviceId }
 
     var supportsScreenSnapshot: Bool {
         CrossDeviceCapabilityDisplay.supportsScreenSnapshot(capabilities)
+    }
+
+    var supportsScreenRecord: Bool {
+        CrossDeviceCapabilityDisplay.supportsScreenRecord(capabilities)
     }
 
     var platformDisplayName: String {
@@ -533,6 +654,10 @@ enum CrossDeviceCapabilityDisplay {
     static func supportsScreenSnapshot(_ capabilities: [String]) -> Bool {
         capabilities.contains("screen.snapshot")
             || capabilities.contains("android_virtual_screen_screenshot")
+    }
+
+    static func supportsScreenRecord(_ capabilities: [String]) -> Bool {
+        capabilities.contains("screen.record")
     }
 
     static func platformName(_ platform: String) -> String {
@@ -561,6 +686,10 @@ enum CrossDeviceCapabilityDisplay {
         switch capability {
         case "screen.snapshot", "android_virtual_screen_screenshot":
             return "查看屏幕"
+        case "screen.record":
+            return "录制屏幕"
+        case "mac_schedule_control":
+            return "定时任务"
         case "android_virtual_screen_run":
             return "控制虚拟屏"
         case "device_status":
@@ -638,10 +767,44 @@ struct CrossDeviceCardAttachment: Codable, Equatable, Hashable, Identifiable, Se
     var id: String { "\(name):\(relayId ?? localPath ?? mimeType)" }
 }
 
+struct CrossDeviceOrchestrationStep: Codable, Equatable, Hashable, Identifiable, Sendable {
+    var stepId: String
+    var title: String
+    var targetDeviceId: String? = nil
+    var targetDeviceName: String? = nil
+    var tool: String? = nil
+    var status: String
+    var callId: String? = nil
+    var outputSummary: String? = nil
+    var relayId: String? = nil
+
+    var id: String { stepId }
+
+    var statusDisplayText: String {
+        switch status {
+        case "pending": return "排队中"
+        case "running": return "进行中"
+        case "waiting_approval": return "等你确认"
+        case "done": return "已完成"
+        case "failed": return "未完成"
+        case "skipped": return "已跳过"
+        default: return "处理中"
+        }
+    }
+}
+
+struct CrossDeviceOrchestrationFinalResult: Codable, Equatable, Hashable, Sendable {
+    var summary: String? = nil
+    var attachments: [CrossDeviceCardAttachment]? = nil
+}
+
 struct CrossDeviceCardPayload: Codable, Equatable, Hashable, Sendable {
-    // screen
+    // screen (image + F-lite short video)
     var imageRef: String? = nil
     var liveSessionId: String? = nil
+    var videoRef: String? = nil
+    var durationMs: Int? = nil
+    var posterRef: String? = nil
 
     // result
     var targetLabel: String? = nil
@@ -668,6 +831,12 @@ struct CrossDeviceCardPayload: Codable, Equatable, Hashable, Sendable {
     var direction: String? = nil
     var messageCount: Int? = nil
     var pendingTask: String? = nil
+
+    // orchestration (§4)
+    var taskId: String? = nil
+    var currentStepIndex: Int? = nil
+    var steps: [CrossDeviceOrchestrationStep]? = nil
+    var finalResult: CrossDeviceOrchestrationFinalResult? = nil
 }
 
 struct CrossDeviceCard: Codable, Equatable, Hashable, Identifiable, Sendable {
@@ -680,6 +849,7 @@ struct CrossDeviceCard: Codable, Equatable, Hashable, Identifiable, Sendable {
         case file
         case approval
         case handoff
+        case orchestration
     }
 
     enum Status: String, Codable, Equatable, Hashable, Sendable {
@@ -714,9 +884,18 @@ struct CrossDeviceCard: Codable, Equatable, Hashable, Identifiable, Sendable {
     func agentReadableText() -> String {
         switch kind {
         case .screen:
-            var parts = ["[跨设备屏幕画面 · \(sourceDeviceName)] \(title)"]
+            let hasVideo = payload.videoRef?.isEmpty == false
+            var parts = [hasVideo ? "[跨设备录屏 · \(sourceDeviceName)] \(title)" : "[跨设备屏幕画面 · \(sourceDeviceName)] \(title)"]
+            if let videoRef = payload.videoRef, !videoRef.isEmpty {
+                parts.append("录屏文件：\(videoRef)")
+            }
+            if let durationMs = payload.durationMs, durationMs > 0 {
+                parts.append("时长：\(max(1, Int((Double(durationMs) / 1000.0).rounded()))) 秒")
+            }
             if let ref = payload.imageRef, !ref.isEmpty {
                 parts.append("画面文件：\(ref)")
+            } else if let poster = payload.posterRef, !poster.isEmpty {
+                parts.append("首帧图：\(poster)")
             }
             return parts.joined(separator: "\n")
 
@@ -771,6 +950,35 @@ struct CrossDeviceCard: Codable, Equatable, Hashable, Identifiable, Sendable {
             }
             if let count = payload.messageCount, count > 0 {
                 lines.append("包含 \(count) 条近期消息")
+            }
+            return lines.joined(separator: "\n")
+
+        case .orchestration:
+            var lines = ["[跨设备编排 · \(statusDisplayText)] \(title)"]
+            if let steps = payload.steps, !steps.isEmpty {
+                for (index, step) in steps.enumerated() {
+                    let target = step.targetDeviceName.map { "（\($0)）" } ?? ""
+                    var line = "\(index + 1). \(step.title)\(target) · \(step.statusDisplayText)"
+                    if let output = step.outputSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !output.isEmpty {
+                        line += "：\(output)"
+                    }
+                    lines.append(line)
+                }
+            }
+            if let finalSummary = payload.finalResult?.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !finalSummary.isEmpty {
+                lines.append("结论：\(finalSummary)")
+            }
+            if let attachments = payload.finalResult?.attachments, !attachments.isEmpty {
+                let attLines = attachments.map { item -> String in
+                    var desc = "- \(item.name) (\(item.mimeType))"
+                    if let path = item.localPath, !path.isEmpty {
+                        desc += " [本地路径: \(path)]"
+                    } else if let relayId = item.relayId, !relayId.isEmpty {
+                        desc += " [中转编号: \(relayId)]"
+                    }
+                    return desc
+                }
+                lines.append("产出附件：\n" + attLines.joined(separator: "\n"))
             }
             return lines.joined(separator: "\n")
         }
@@ -848,6 +1056,9 @@ struct CrossDeviceCloudFeatureAvailability: Equatable, Sendable {
     var screenPeekSupported: Bool = true
     var handoffSupported: Bool = true
     var relaySupported: Bool = true
+    var eventStreamSupported: Bool = true
+    var lanTicketSupported: Bool = true
+    var screenRecordSupported: Bool = true
 
     mutating func reset() {
         deviceCallsSupported = true
@@ -855,5 +1066,8 @@ struct CrossDeviceCloudFeatureAvailability: Equatable, Sendable {
         screenPeekSupported = true
         handoffSupported = true
         relaySupported = true
+        eventStreamSupported = true
+        lanTicketSupported = true
+        screenRecordSupported = true
     }
 }

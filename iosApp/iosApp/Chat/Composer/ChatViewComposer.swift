@@ -964,6 +964,12 @@ extension ChatView {
     private func delegateToMacFromUnifiedTimeline(text: String) {
         let store = MacGatewayStore.shared
         guard let targetRole = activeUnifiedDelegationRole else { return }
+        if targetRole == .mac, store.shouldRouteMacThroughCloud, let cloudMac = store.onlineCloudMacDevice,
+           let conversationId = currentConversationIdString, store.client != nil,
+           composerState.unifiedMacFollowupWorkItemId == nil {
+            delegateToMacViaCloudDeviceCall(text: text, macDevice: cloudMac, conversationId: conversationId)
+            return
+        }
         let targetSlot = store.slot(for: targetRole)
         guard let conversationId = currentConversationIdString, let targetClient = targetSlot.client else {
             composerState.cloudDialogueErrorMessage = macGatewayL("会话或 \(targetRole.displayName) 配对尚未就绪，草稿已保留")
@@ -1069,6 +1075,122 @@ extension ChatView {
         let ids = Set(images.map(\.id))
         if !ids.isEmpty { viewModel.pendingImages.removeAll { ids.contains($0.id) } }
         if let file, viewModel.pendingSelectedFilePreview == file { viewModel.pendingSelectedFilePreview = nil }
+    }
+
+    /// Phase 2 §3.2 / §3.4: When Cloud has an online Mac device, routes "交给 Mac" through Cloud `device_call(mac, "mac_run_task")`
+    /// and writes the result back to the local conversation as a `crossDeviceCard(kind: .result)`.
+    private func delegateToMacViaCloudDeviceCall(
+        text: String,
+        macDevice: IOSPairedDeviceCapabilitiesSnapshot,
+        conversationId: String
+    ) {
+        let store = MacGatewayStore.shared
+        guard let cloudClient = store.client else {
+            composerState.cloudDialogueErrorMessage = macGatewayL("云端连接尚未就绪，草稿已保留")
+            return
+        }
+        let pendingImages = viewModel.pendingImages
+        let pendingFile = viewModel.pendingSelectedFilePreview
+        composerState.isSubmittingCloudDialogue = true
+        composerState.cloudDialogueErrorMessage = nil
+        dismissKeyboard()
+        scrollToBottomSource = .button
+        scrollToBottomTrigger &+= 1
+
+        Task { @MainActor in
+            defer { composerState.isSubmittingCloudDialogue = false }
+            var inputRelayIds: [CrossDeviceJSONValue] = []
+            do {
+                if !pendingImages.isEmpty || pendingFile != nil {
+                    let prepared = try await IOSDialogueAttachmentUploader.prepareAttachments(
+                        imageDataURLs: pendingImages.map(\.dataUrl),
+                        selectedFile: pendingFile,
+                        client: cloudClient
+                    )
+                    for item in prepared {
+                        if let relayId = item.relayId, !relayId.isEmpty {
+                            inputRelayIds.append(.string(relayId))
+                        } else if let b64 = item.dataBase64, !b64.isEmpty {
+                            let kind = item.mimeType.hasPrefix("image/") ? "image" : "file"
+                            let meta = try await cloudClient.createRelayItem(
+                                IOSRelayItemCreateRequest(
+                                    kind: kind,
+                                    targetDeviceId: macDevice.deviceId,
+                                    mimeType: item.mimeType,
+                                    filename: item.filename,
+                                    dataBase64: b64,
+                                    ttlSeconds: 900
+                                )
+                            )
+                            inputRelayIds.append(.string(meta.id))
+                        }
+                    }
+                }
+            } catch {
+                composerState.cloudDialogueErrorMessage = error.localizedDescription
+                return
+            }
+
+            var callArgs: [String: CrossDeviceJSONValue] = [
+                "task": .string(text),
+                "conversationId": .string(conversationId)
+            ]
+            if !inputRelayIds.isEmpty {
+                callArgs["inputRelayIds"] = .array(inputRelayIds)
+            }
+            let result = await store.invokeRemoteDeviceCall(
+                deviceId: macDevice.deviceId,
+                tool: "mac_run_task",
+                arguments: callArgs,
+                waitSeconds: 20,
+                conversationId: conversationId
+            )
+            switch result {
+            case .success(let response):
+                viewModel.inputText = ""
+                clearSentDialogueAttachments(images: pendingImages, file: pendingFile)
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+                let status: CrossDeviceCard.Status = switch response.status {
+                case "completed", "ok": .done
+                case "pending", "running": .running
+                default: .failed
+                }
+                let output = response.error?.message
+                    ?? ["output", "summary", "text", "message"]
+                        .lazy
+                        .compactMap { response.result?.objectValue?[$0]?.stringValue }
+                        .first
+                    ?? (status == .running ? "已交给 \(macDevice.deviceName) 执行，完成后结果会自动回到当前对话。" : "Mac 已完成任务")
+                var attachments: [CrossDeviceCardAttachment]? = nil
+                if let relayId = response.result?.objectValue?["relayId"]?.stringValue, !relayId.isEmpty {
+                    attachments = [
+                        CrossDeviceCardAttachment(
+                            name: response.result?.objectValue?["filename"]?.stringValue ?? "返回的文件",
+                            mimeType: response.result?.objectValue?["mimeType"]?.stringValue ?? "application/octet-stream",
+                            relayId: relayId
+                        )
+                    ]
+                }
+                let card = CrossDeviceCard(
+                    kind: .result,
+                    cardId: "device-call:\(response.callId)",
+                    sourceDeviceId: macDevice.deviceId,
+                    sourceDeviceName: macDevice.deviceName,
+                    title: String(text.prefix(60)),
+                    status: status,
+                    createdAt: nowMs,
+                    payload: CrossDeviceCardPayload(
+                        targetLabel: macDevice.deviceName,
+                        summary: String(output.prefix(160)),
+                        detailText: output,
+                        attachments: attachments
+                    )
+                )
+                _ = await viewModel.appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: conversationId)
+            case .failure(let error):
+                composerState.cloudDialogueErrorMessage = error.localizedDescription
+            }
+        }
     }
 
     func beginMacModificationFromApproval(_ approval: MacGatewayApprovalCardItem) {

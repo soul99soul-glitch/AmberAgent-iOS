@@ -566,6 +566,15 @@ extension ChatViewModel {
             bumpMessageRevision(reason: .assistantStreamClosed)
         }
         let persisted = await persistMessages(state: owner)
+        if persisted, let convId = owner.conversationId {
+            let origin = CrossDeviceHandoffOriginPointer(
+                handoffId: handoff.id,
+                sourceDeviceId: handoff.sourceDeviceId,
+                sourceDeviceName: sourceName,
+                sourceConversationId: handoff.resolvedConversationId ?? ""
+            )
+            IOSHandoffOriginStore.save(origin, for: convId.toHexDashString())
+        }
         if let convId = owner.conversationId, let store = conversationStore {
             await store.renameConversation(id: convId, title: conversationTitle)
         }

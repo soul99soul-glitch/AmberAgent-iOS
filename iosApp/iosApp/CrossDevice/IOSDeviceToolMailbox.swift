@@ -13,10 +13,11 @@ struct IOSDeviceCapabilitiesPayload: Codable, Equatable, Sendable {
     var platform: String = "ios"
     var tools: [String]
     var consent: [String: Bool]
+    var toolSpecs: [CrossDeviceToolSpec]? = nil
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol"
-        case appVersion, platform, tools, consent
+        case appVersion, platform, tools, consent, toolSpecs
     }
 }
 
@@ -308,13 +309,66 @@ final class IOSDeviceToolExecutor {
         if consentStore.screenSnapshot {
             tools.insert("screen.snapshot")
         }
+        let sortedTools = tools.sorted()
         return IOSDeviceCapabilitiesPayload(
             protocolVersion: "device-tool/1",
             appVersion: appVersion,
             platform: "ios",
-            tools: tools.sorted(),
-            consent: consentStore.consentMap
+            tools: sortedTools,
+            consent: consentStore.consentMap,
+            toolSpecs: Self.toolSpecs(for: sortedTools)
         )
+    }
+
+    static func toolSpecs(for tools: [String]) -> [CrossDeviceToolSpec] {
+        let all: [String: CrossDeviceToolSpec] = [
+            "device_status": CrossDeviceToolSpec(
+                name: "device_status",
+                description: "读取 iPhone 电量、充电状态、系统版本与前台活跃状态",
+                parameters: .object(["type": .string("object"), "properties": .object([:])])
+            ),
+            "device_clipboard_read": CrossDeviceToolSpec(
+                name: "device_clipboard_read",
+                description: "读取 iPhone 当前剪贴板文本",
+                parameters: .object(["type": .string("object"), "properties": .object(["maxChars": .object(["type": .string("integer")])])])
+            ),
+            "device_clipboard_write": CrossDeviceToolSpec(
+                name: "device_clipboard_write",
+                description: "向 iPhone 剪贴板写入文本",
+                parameters: .object(["type": .string("object"), "properties": .object(["text": .object(["type": .string("string")])]), "required": .array([.string("text")])])
+            ),
+            "device_media_latest": CrossDeviceToolSpec(
+                name: "device_media_latest",
+                description: "列出 iPhone 相册最近的照片或视频",
+                parameters: .object(["type": .string("object"), "properties": .object(["limit": .object(["type": .string("integer")]), "mediaType": .object(["type": .string("string")]), "uploadToRelay": .object(["type": .string("boolean")])])])
+            ),
+            "device_media_search": CrossDeviceToolSpec(
+                name: "device_media_search",
+                description: "按文件名关键词查找 iPhone 相册资源",
+                parameters: .object(["type": .string("object"), "properties": .object(["query": .object(["type": .string("string")]), "limit": .object(["type": .string("integer")])])])
+            ),
+            "device_media_read": CrossDeviceToolSpec(
+                name: "device_media_read",
+                description: "读取指定 mediaId 的照片预览并上传中转",
+                parameters: .object(["type": .string("object"), "properties": .object(["mediaId": .object(["type": .string("string")]), "maxEdgePx": .object(["type": .string("integer")])]), "required": .array([.string("mediaId")])])
+            ),
+            "local_calendar_list": CrossDeviceToolSpec(
+                name: "local_calendar_list",
+                description: "读取指定时间范围内的 iPhone 日历日程",
+                parameters: .object(["type": .string("object"), "properties": .object(["fromMs": .object(["type": .string("integer")]), "toMs": .object(["type": .string("integer")])]), "required": .array([.string("fromMs"), .string("toMs")])])
+            ),
+            "local_reminders_list": CrossDeviceToolSpec(
+                name: "local_reminders_list",
+                description: "读取 iPhone 提醒事项列表",
+                parameters: .object(["type": .string("object"), "properties": .object(["includeCompleted": .object(["type": .string("boolean")]), "limit": .object(["type": .string("integer")])])])
+            ),
+            "screen.snapshot": CrossDeviceToolSpec(
+                name: "screen.snapshot",
+                description: "截取当前前台 Amber 界面画面",
+                parameters: .object(["type": .string("object"), "properties": .object(["maxEdgePx": .object(["type": .string("integer")])])])
+            ),
+        ]
+        return tools.compactMap { all[$0] }
     }
 
     func execute(_ call: IOSDeviceCallItem, relayTransport: (any IOSDeviceToolTransport)? = nil) async -> IOSDeviceCallResultPayload {
@@ -715,10 +769,12 @@ final class IOSDeviceToolLoop {
     private(set) var state: ConnectionState = .stopped
     private(set) var handledCallsCount = 0
     private(set) var isAppActive: Bool
+    private(set) var isLongPollPaused: Bool = false
 
     let executor: IOSDeviceToolExecutor
     @ObservationIgnored private var transport: (any IOSDeviceToolTransport)?
     @ObservationIgnored private var loopTask: Task<Void, Never>?
+    @ObservationIgnored private var announcementTask: Task<Void, Never>?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var needsAnnouncement = true
     @ObservationIgnored private var needsConsentAnnouncement = false
@@ -768,9 +824,81 @@ final class IOSDeviceToolLoop {
         reconcileLifecycle()
     }
 
+    /// Phase 2 §2.2: While SSE `/v2/events/stream` is connected, pause the redundant `/v2/devices/self/calls?wait=25`
+    /// long-poll connection while still announcing capabilities on attach / consent changes.
+    func setLongPollPaused(_ paused: Bool) {
+        guard isLongPollPaused != paused else { return }
+        isLongPollPaused = paused
+        if paused {
+            stop()
+            if transport != nil, isAppActive, executor.consentStore.anyEnabled || needsConsentAnnouncement {
+                state = .live
+                announceCapabilitiesIfNeeded()
+            }
+        } else {
+            reconcileLifecycle()
+        }
+    }
+
+    func announceCapabilitiesIfNeeded() {
+        guard let transport, isAppActive, needsAnnouncement || needsConsentAnnouncement else { return }
+        announcementTask?.cancel()
+        let generation = self.generation
+        announcementTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await transport.putDeviceCapabilities(executor.buildCapabilitiesPayload(appVersion: appVersion))
+                guard generation == self.generation, !Task.isCancelled else { return }
+                needsAnnouncement = false
+                needsConsentAnnouncement = false
+                if isLongPollPaused {
+                    state = executor.consentStore.anyEnabled ? .live : .stopped
+                }
+            } catch MacGatewayError.unauthorized {
+                guard generation == self.generation else { return }
+                detach()
+                onRevoked?(transport)
+                state = .revoked
+            } catch {
+                // Keep needsAnnouncement true for retry on next event/reconnect
+            }
+        }
+    }
+
+    /// Phase 2 §2.2: Executes a `device_call.queued` item delivered over SSE and posts the result back.
+    func handleStreamedCall(_ item: IOSDeviceCallItem) async {
+        guard let transport, isAppActive else { return }
+        guard !seenCallIds.contains(item.callId) else { return }
+        seenCallIds.append(item.callId)
+        if seenCallIds.count > 256 { seenCallIds.removeFirst() }
+        let result = await executor.execute(item, relayTransport: transport)
+        guard !Task.isCancelled else { return }
+        handledCallsCount += 1
+        do {
+            let status = try await transport.submitDeviceCallResult(callId: item.callId, payload: result)
+            if status >= 500 { throw MacGatewayError.server("HTTP \(status)") }
+        } catch MacGatewayError.unauthorized {
+            detach()
+            onRevoked?(transport)
+            state = .revoked
+        } catch {
+            guard !Task.isCancelled,
+                  item.deadlineAt <= 0 || Int64(Date().timeIntervalSince1970 * 1_000) < item.deadlineAt else { return }
+            _ = try? await transport.submitDeviceCallResult(callId: item.callId, payload: result)
+        }
+    }
+
     func reconcileLifecycle() {
         guard transport != nil, isAppActive, executor.consentStore.anyEnabled || needsConsentAnnouncement else {
             if isRunning { stop() }
+            announcementTask?.cancel()
+            announcementTask = nil
+            return
+        }
+        if isLongPollPaused {
+            if isRunning { stop() }
+            state = executor.consentStore.anyEnabled ? .live : .stopped
+            announceCapabilitiesIfNeeded()
             return
         }
         startIfNeeded()
@@ -783,7 +911,7 @@ final class IOSDeviceToolLoop {
     }
 
     private func startIfNeeded() {
-        guard loopTask == nil, transport != nil else { return }
+        guard loopTask == nil, transport != nil, !isLongPollPaused else { return }
         state = .connecting
         let generation = self.generation
         loopTask = Task { @MainActor [weak self] in
@@ -798,6 +926,8 @@ final class IOSDeviceToolLoop {
     func stop() {
         generation = UUID()
         loopTask?.cancel()
+        announcementTask?.cancel()
+        announcementTask = nil
         needsAnnouncement = true
         state = .stopped
     }

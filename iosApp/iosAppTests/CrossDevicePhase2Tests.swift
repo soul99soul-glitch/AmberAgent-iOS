@@ -1,0 +1,828 @@
+import Foundation
+import XCTest
+@preconcurrency import Shared
+@testable import iosApp
+
+@MainActor
+final class CrossDevicePhase2Tests: XCTestCase {
+
+    private struct FixedBiometricAuth: MacGatewayBiometricAuthenticating {
+        let shouldApprove: Bool
+        func verifyForegroundApproval(reason: String) async -> Bool { shouldApprove }
+    }
+
+    private func makeStubClient(
+        handler: @escaping @Sendable (URLRequest) throws -> (Int, Data),
+        sseHandler: MacGatewayClient.SSETransport? = nil
+    ) -> MacGatewayClient {
+        MacGatewayClient(
+            addrs: ["127.0.0.1"],
+            port: 47821,
+            fingerprint: "test-fp",
+            token: "test-token",
+            transport: { request, _ in
+                let (status, data) = try handler(request)
+                let response = HTTPURLResponse(
+                    url: request.url ?? URL(string: "https://127.0.0.1:47821")!,
+                    statusCode: status,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: nil
+                )!
+                return (data, response)
+            },
+            sseTransport: sseHandler
+        )
+    }
+
+    private func makeStore(
+        defaults: UserDefaults,
+        biometric: Bool = true,
+        foreground: Bool = true
+    ) -> MacGatewayStore {
+        MacGatewayStore(
+            defaults: defaults,
+            biometricAuthenticator: FixedBiometricAuth(shouldApprove: biometric),
+            isApplicationForeground: { foreground },
+            endpointRole: .cloud,
+            loadToken: { _ in nil },
+            saveToken: { _, _ in true },
+            deleteToken: { _ in }
+        )
+    }
+
+    // MARK: - 1. §1 Handoff Completion (Target Selection, Origin Pointer & `return_result` Write-Back)
+
+    func testHandoffV2FieldsOriginStoreAndReturnResultWriteBack() async throws {
+        let suite = "test.xdev2.handoff.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // Builder encodes `kind` and `targetConversationId`
+        let req = CrossDeviceHandoffBuilder.buildRequest(
+            kind: "return_result",
+            targetDeviceId: "ios-origin",
+            targetConversationId: "conv-origin-1",
+            sourceDeviceName: "MacBook Pro",
+            sourceConversationId: "conv-mac-2",
+            title: "整理结果",
+            summary: "合同要点已整理完毕",
+            messages: [CrossDeviceHandoffMessage(role: "assistant", text: "共 3 条核心条款")],
+            pendingTask: nil
+        )
+        XCTAssertEqual(req.kind, "return_result")
+        XCTAssertEqual(req.targetDeviceId, "ios-origin")
+        XCTAssertEqual(req.targetConversationId, "conv-origin-1")
+
+        // Origin pointer persistence
+        let localConvId = UUID().uuidString.lowercased()
+        let pointer = CrossDeviceHandoffOriginPointer(
+            handoffId: "h-1",
+            sourceDeviceId: "mac-1",
+            sourceDeviceName: "Mac Studio",
+            sourceConversationId: "mac-conv-9"
+        )
+        IOSHandoffOriginStore.save(pointer, for: localConvId, defaults: defaults)
+        XCTAssertEqual(IOSHandoffOriginStore.origin(for: localConvId, defaults: defaults), pointer)
+
+        // Incoming `kind = "return_result"` downloads attachment, writes `.result` card to original conversation, and deletes handoff ONLY after persistence.
+        final class Recorder: @unchecked Sendable {
+            var deletedIds: [String] = []
+        }
+        let recorder = Recorder()
+        let pdfBytes = Data("%PDF-1.7\nresult".utf8)
+        let client = makeStubClient { request in
+            let path = request.url?.path ?? ""
+            if path == "/v2/relay/items/rly-out-1" && request.httpMethod == "GET" {
+                let json = """
+                {
+                  "id": "rly-out-1",
+                  "kind": "file",
+                  "sourceDeviceId": "mac-1",
+                  "sourceDeviceName": "Mac Studio",
+                  "sourcePlatform": "macos",
+                  "mimeType": "application/pdf",
+                  "filename": "summary.pdf",
+                  "byteSize": \(pdfBytes.count),
+                  "createdAtMs": 1765000010000,
+                  "expiresAtMs": 9999999999000,
+                  "dataBase64": "\(pdfBytes.base64EncodedString())"
+                }
+                """
+                return (200, Data(json.utf8))
+            }
+            if path == "/v2/handoff/hoff-ret-1" && request.httpMethod == "DELETE" {
+                recorder.deletedIds.append("hoff-ret-1")
+                return (200, Data(#"{"deleted":true,"id":"hoff-ret-1"}"#.utf8))
+            }
+            return (404, Data())
+        }
+
+        let store = makeStore(defaults: defaults)
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios-self"),
+            client: client
+        )
+
+        var inserted: [(CrossDeviceCard, String?)] = []
+        store.activeCrossDeviceCardInserter = { card, targetConv in
+            inserted.append((card, targetConv))
+            return true
+        }
+
+        let returnItem = IOSHandoffItem(
+            id: "hoff-ret-1",
+            kind: "return_result",
+            sourceConversationId: "mac-conv-9",
+            targetConversationId: "conv-ios-orig",
+            title: "合同重点清单",
+            summary: "Mac 已整理完成",
+            messages: [
+                CrossDeviceHandoffMessage(
+                    role: "assistant",
+                    text: "已输出重点清单 PDF。",
+                    attachments: [CrossDeviceHandoffAttachment(relayId: "rly-out-1", mimeType: "application/pdf", name: "summary.pdf")]
+                )
+            ],
+            sourceDeviceId: "mac-1",
+            sourceDeviceName: "Mac Studio",
+            sourcePlatform: "macos",
+            targetDeviceId: "ios-self",
+            createdAtMs: 1_765_000_020_000,
+            expiresAtMs: 9_999_999_999_000
+        )
+
+        let ok = await store.applyReturnResultHandoff(returnItem)
+        XCTAssertTrue(ok)
+        XCTAssertEqual(inserted.count, 1)
+        XCTAssertEqual(inserted[0].1, "conv-ios-orig")
+        XCTAssertEqual(inserted[0].0.kind, .result)
+        XCTAssertEqual(inserted[0].0.payload.targetLabel, "Mac Studio")
+        let savedPath = try XCTUnwrap(inserted[0].0.payload.attachments?.first?.localPath)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedPath))
+        XCTAssertEqual(recorder.deletedIds, ["hoff-ret-1"])
+    }
+
+    func testHandoffToolAutoSelectsSingleOnlinePeer() async throws {
+        let suite = "test.xdev2.handoff.single.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        final class Recorder: @unchecked Sendable {
+            var targetDeviceId: String?
+            var kind: String?
+        }
+        let recorder = Recorder()
+        let client = makeStubClient { request in
+            if request.url?.path == "/v2/handoff",
+               let body = request.httpBody,
+               let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                recorder.targetDeviceId = obj["targetDeviceId"] as? String
+                recorder.kind = obj["kind"] as? String
+                let json = """
+                {
+                  "id": "hoff-auto-1",
+                  "kind": "continue",
+                  "sourceConversationId": "conv-1",
+                  "title": "T",
+                  "summary": "S",
+                  "messages": [{"role":"user","text":"继续"}],
+                  "sourceDeviceId": "ios-self",
+                  "sourceDeviceName": "iPhone",
+                  "sourcePlatform": "ios",
+                  "targetDeviceId": "mac-only",
+                  "createdAtMs": 1765000030000,
+                  "expiresAtMs": 9999999999000
+                }
+                """
+                return (201, Data(json.utf8))
+            }
+            return (404, Data())
+        }
+
+        let store = makeStore(defaults: defaults)
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios-self"),
+            client: client
+        )
+        store.pairedDevicesCapabilities = [
+            IOSPairedDeviceCapabilitiesSnapshot(
+                deviceId: "mac-only", deviceName: "Mac Studio", platform: "macos",
+                protocol: "device-tool/1", appVersion: "2.9.0", tools: ["mac_run_task"],
+                consent: [:], live: true, updatedAtMs: 100
+            )
+        ]
+
+        _ = await IOSRelayToolService.execute(
+            name: "handoff_to_device",
+            arguments: "{}",
+            conversationId: "conv-1",
+            store: store,
+            clientProvider: { client },
+            cardInserter: { _, _ in true },
+            handoffProvider: { targetId, pending in
+                CrossDeviceHandoffBuilder.buildRequest(
+                    targetDeviceId: targetId,
+                    sourceDeviceName: "iPhone",
+                    sourceConversationId: "conv-1",
+                    title: "T",
+                    summary: "S",
+                    messages: [CrossDeviceHandoffMessage(role: "user", text: "继续")],
+                    pendingTask: pending
+                )
+            }
+        )
+        XCTAssertEqual(recorder.targetDeviceId, "mac-only")
+        XCTAssertEqual(recorder.kind, "continue")
+    }
+
+    // MARK: - 2. §2 B Real-Time SSE Event Stream, 404 Fallback & APNs Push/Deep Links
+
+    func testSSEFrameParserEnvelopeAndBackoffSchedule() throws {
+        var parser = CrossDeviceSSEFrameParser()
+        XCTAssertEqual(parser.feed(line: ": ping 1733238020123"), .heartbeat("ping 1733238020123"))
+        XCTAssertEqual(parser.feed(line: "id: 1042"), .none)
+        XCTAssertEqual(parser.feed(line: "event: approval.created"), .none)
+        let dataLine = #"data: {"eventSeq":1042,"eventId":"evt_1","type":"approval.created","occurredAtMs":1733238000123,"conversationId":"conv-9","payload":{"id":"apr-1"}}"#
+        XCTAssertEqual(parser.feed(line: dataLine), .none)
+
+        guard case .frame(let frame) = parser.feed(line: "") else {
+            return XCTFail("Expected complete SSE frame on blank line")
+        }
+        let envelope = try XCTUnwrap(CrossDeviceEventEnvelope.decode(from: frame))
+        XCTAssertEqual(envelope.eventSeq, 1042)
+        XCTAssertEqual(envelope.eventId, "evt_1")
+        XCTAssertEqual(envelope.type, "approval.created")
+        XCTAssertEqual(envelope.conversationId, "conv-9")
+
+        // Backoff: 1 -> 2 -> 4 -> 8 -> 15s (±20% jitter)
+        XCTAssertEqual(CrossDeviceSSEBackoff.delaySeconds(attempt: 0, jitterUnit: 0), 1.0, accuracy: 0.001)
+        XCTAssertEqual(CrossDeviceSSEBackoff.delaySeconds(attempt: 1, jitterUnit: 0), 2.0, accuracy: 0.001)
+        XCTAssertEqual(CrossDeviceSSEBackoff.delaySeconds(attempt: 2, jitterUnit: 0), 4.0, accuracy: 0.001)
+        XCTAssertEqual(CrossDeviceSSEBackoff.delaySeconds(attempt: 3, jitterUnit: 0), 8.0, accuracy: 0.001)
+        XCTAssertEqual(CrossDeviceSSEBackoff.delaySeconds(attempt: 4, jitterUnit: 0), 15.0, accuracy: 0.001)
+        XCTAssertEqual(CrossDeviceSSEBackoff.delaySeconds(attempt: 9, jitterUnit: 1.0), 18.0, accuracy: 0.001)
+        XCTAssertEqual(CrossDeviceSSEBackoff.delaySeconds(attempt: 0, jitterUnit: -1.0), 0.8, accuracy: 0.001)
+    }
+
+    func testSSEConnectedDispatchesEventsAndPausesPollingThen404FallsBackSilently() async throws {
+        let suite = "test.xdev2.sse.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = makeStore(defaults: defaults)
+        var insertedCards: [CrossDeviceCard] = []
+        var statusUpdates: [(String, CrossDeviceCard.Status)] = []
+        store.activeCrossDeviceCardInserter = { card, _ in
+            insertedCards.append(card)
+            return true
+        }
+        store.activeCrossDeviceCardStatusUpdater = { cardId, status in
+            statusUpdates.append((cardId, status))
+        }
+
+        // 1) Connected SSE stream delivers approval.created -> approval.resolved -> orchestration.step_updated -> device.presence
+        let streamHolder = AsyncThrowingStream<String, Error>.makeStream()
+        let sseClient = makeStubClient(
+            handler: { _ in (200, Data(#"{"now":1,"approvals":[],"handoffs":[],"relayItems":[],"callReceipts":[]}"#.utf8)) },
+            sseHandler: { request in
+                XCTAssertEqual(request.url?.path, "/v2/events/stream")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "text/event-stream")
+                return (200, streamHolder.stream)
+            }
+        )
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios-self"),
+            client: sseClient
+        )
+        store.startForegroundCrossDeviceEventStream()
+
+        for _ in 0..<40 where store.crossDeviceEventStreamState != .connected {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(store.crossDeviceEventStreamState, .connected)
+        XCTAssertNil(store.crossDeviceInboxPollingTask, "10s inbox polling must stop while SSE is connected")
+        XCTAssertTrue(store.deviceToolLoop.isLongPollPaused, "Redundant device-tool long poll must pause while SSE is connected")
+
+        streamHolder.continuation.yield(": ping 100")
+        streamHolder.continuation.yield("id: 11")
+        streamHolder.continuation.yield("event: approval.created")
+        streamHolder.continuation.yield(#"data: {"eventSeq":11,"eventId":"e11","type":"approval.created","occurredAtMs":1765000000000,"payload":{"id":"apr-sse-1","kind":"tool_approval","toolCallId":"tc-1","toolName":"shell","detail":"rm -rf tmp","highRisk":true,"riskLevel":"L3","requiresLocalApproval":true,"sourceDeviceId":"mac-1","sourcePlatform":"macos","createdAtMs":1765000000000,"expiresAtMs":9999999999000}}"#)
+        streamHolder.continuation.yield("")
+
+        streamHolder.continuation.yield("id: 12")
+        streamHolder.continuation.yield("event: approval.resolved")
+        streamHolder.continuation.yield(#"data: {"eventSeq":12,"eventId":"e12","type":"approval.resolved","occurredAtMs":1765000001000,"payload":{"id":"apr-sse-1","status":"approved"}}"#)
+        streamHolder.continuation.yield("")
+
+        streamHolder.continuation.yield("id: 13")
+        streamHolder.continuation.yield("event: orchestration.step_updated")
+        streamHolder.continuation.yield(#"data: {"eventSeq":13,"eventId":"e13","type":"orchestration.step_updated","occurredAtMs":1765000002000,"conversationId":"conv-orch","payload":{"kind":"orchestration","cardId":"orch:1","sourceDeviceId":"cloud","sourceDeviceName":"云端","title":"拍合同整理清单","status":"running","createdAt":1765000002000,"payload":{"taskId":"orch_1","currentStepIndex":0,"steps":[{"stepId":"s1","title":"手机拍照","targetDeviceId":"ios-self","targetDeviceName":"iPhone","tool":"device_media_latest","status":"done"}]}}}"#)
+        streamHolder.continuation.yield("")
+
+        for _ in 0..<40 where store.lastCrossDeviceEventSeq < 13 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(store.lastCrossDeviceEventSeq, 13)
+        XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty, "approval.resolved must clear pending approval")
+        XCTAssertEqual(statusUpdates.last?.0, "approval:apr-sse-1")
+        XCTAssertEqual(statusUpdates.last?.1, .done)
+        XCTAssertTrue(insertedCards.contains { $0.kind == .orchestration && $0.cardId == "orch:1" })
+
+        store.stopForegroundCrossDeviceEventStream()
+        streamHolder.continuation.finish()
+
+        // 2) HTTP 404 on /v2/events/stream silently degrades to 10s inbox polling without error notice
+        let legacy404Client = makeStubClient { _ in (404, Data(#"{"error":"not_found"}"#.utf8)) }
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw-old", name: "Old Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios-self"),
+            client: legacy404Client
+        )
+        store.startForegroundCrossDeviceEventStream()
+        for _ in 0..<40 where store.cloudFeatureAvailability.eventStreamSupported {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(store.cloudFeatureAvailability.eventStreamSupported)
+        XCTAssertEqual(store.crossDeviceEventStreamState, .fallbackPolling)
+        XCTAssertNil(store.notice, "404 SSE degradation must be silent")
+        XCTAssertFalse(store.deviceToolLoop.isLongPollPaused)
+        XCTAssertNotNil(store.crossDeviceInboxPollingTask)
+        store.stopForegroundCrossDeviceInboxPolling()
+    }
+
+    func testAPNsDeepLinksAndPushTokenUnregister() async throws {
+        // New §2.3 APNs deep links round-trip cleanly
+        let cases: [(String, IOSAppDeepLink.Destination)] = [
+            ("amber://approval/apr_123", .crossDeviceApproval(id: "apr_123")),
+            ("amber://handoff/hnd_456", .crossDeviceHandoff(id: "hnd_456")),
+            ("amber://relay/rly_789", .crossDeviceRelay(id: "rly_789")),
+            ("amber://cloud-dialogue", .cloudDialogue),
+        ]
+        for (raw, expected) in cases {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertEqual(IOSAppDeepLink.parse(url), expected)
+            XCTAssertEqual(IOSAppDeepLink.url(for: expected)?.absoluteString, raw)
+        }
+
+        // Fallback userInfo resolution without explicit deepLink
+        XCTAssertEqual(
+            AmberAppDelegate.resolveCrossDeviceDeepLink(from: ["approvalId": "apr_99"])?.absoluteString,
+            "amber://approval/apr_99"
+        )
+        XCTAssertEqual(
+            AmberAppDelegate.resolveCrossDeviceDeepLink(from: ["type": "cloud_reply"])?.absoluteString,
+            "amber://cloud-dialogue"
+        )
+
+        // POST /v1/push-token sends provider="apns"; DELETE /v1/push-token unregisters; 503 maps to plain Chinese message
+        final class Recorder: @unchecked Sendable {
+            var registerBody: [String: Any]?
+            var didDelete = false
+        }
+        let recorder = Recorder()
+        let client = makeStubClient { request in
+            let path = request.url?.path ?? ""
+            if path == "/v1/push-token" && request.httpMethod == "POST" {
+                recorder.registerBody = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                return (200, Data("{}".utf8))
+            }
+            if path == "/v1/push-token" && request.httpMethod == "DELETE" {
+                recorder.didDelete = true
+                return (200, Data("{}".utf8))
+            }
+            if path == "/v1/test-push" {
+                return (503, Data(#"{"error":"push_provider_not_configured"}"#.utf8))
+            }
+            return (404, Data())
+        }
+        try await client.registerPushToken("deadbeef", environment: "sandbox")
+        XCTAssertEqual(recorder.registerBody?["provider"] as? String, "apns")
+        XCTAssertEqual(recorder.registerBody?["platform"] as? String, "ios")
+        try await client.unregisterPushToken()
+        XCTAssertTrue(recorder.didDelete)
+
+        do {
+            try await client.testPush()
+            XCTFail("Expected 503 error")
+        } catch let err as MacGatewayError {
+            XCTAssertEqual(err.localizedDescription, "云端尚未配置该平台推送凭据")
+        }
+    }
+
+    // MARK: - 3. §3 C — D6 Biometric L3 Approval, Cloud-Routed Mac & LAN Acceleration
+
+    func testD6AllowsForegroundBiometricApprovalOfMacL3RequiresLocalApproval() async throws {
+        let suite = "test.xdev2.d6.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        final class HeaderRecorder: @unchecked Sendable {
+            var lastHeaders: [String: String] = [:]
+            var lastBody: [String: Any]?
+        }
+        let recorder = HeaderRecorder()
+        let client = makeStubClient { request in
+            if request.url?.path.hasSuffix("/resolve") == true {
+                recorder.lastHeaders = request.allHTTPHeaderFields ?? [:]
+                recorder.lastBody = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                return (200, Data(#"{"resolved":true,"id":"apr-l3-mac","status":"approved"}"#.utf8))
+            }
+            return (404, Data())
+        }
+
+        let l3Item = IOSPendingApprovalItem(
+            id: "apr-l3-mac",
+            kind: "tool_approval",
+            toolCallId: "tc-rm",
+            toolName: "shell_exec",
+            detail: "rm -rf ./build",
+            highRisk: true,
+            riskLevel: "L3",
+            requiresLocalApproval: true,
+            sourceDeviceId: "mac-1",
+            sourcePlatform: "macos",
+            createdAtMs: 1_765_000_000_000,
+            expiresAtMs: 9_999_999_999_000,
+            endpointRole: .cloud,
+            pairingDeviceId: "ios-self"
+        )
+
+        // 1) Foreground + biometric verified -> succeeds with both trust headers
+        let store = makeStore(defaults: defaults, biometric: true, foreground: true)
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios-self"),
+            client: client
+        )
+        store.pendingCrossDeviceApprovals = [l3Item]
+        let approved = await store.resolveCrossDeviceApproval(item: l3Item, decision: "approve")
+        XCTAssertTrue(approved)
+        XCTAssertEqual(recorder.lastHeaders["X-Amber-Trusted-Foreground"], "true")
+        XCTAssertEqual(recorder.lastHeaders["X-Amber-Biometric-Verified"], "true")
+        XCTAssertEqual(recorder.lastBody?["biometricVerified"] as? Bool, true)
+
+        // 2) Failed biometric -> blocked locally
+        let deniedBioStore = makeStore(defaults: defaults, biometric: false, foreground: true)
+        deniedBioStore.configureForTesting(
+            connection: .init(gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios-self"),
+            client: client
+        )
+        deniedBioStore.pendingCrossDeviceApprovals = [l3Item]
+        let rejected = await deniedBioStore.resolveCrossDeviceApproval(item: l3Item, decision: "approve")
+        XCTAssertFalse(rejected)
+    }
+
+    func testLanAccelSuccessFallbackAndOver8MBError() async throws {
+        let suite = "test.xdev2.lan.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        final class Recorder: @unchecked Sendable {
+            var lanTicketHeader: String?
+            var relayUploadCount = 0
+        }
+        let recorder = Recorder()
+
+        let cloudClient = makeStubClient { request in
+            let path = request.url?.path ?? ""
+            if path == "/v2/devices/mac-1/lan-ticket" {
+                let json = """
+                {
+                  "ticketId": "lan_t1",
+                  "secret": "sec_abc",
+                  "expiresAtMs": 9999999999000,
+                  "lanAccel": {
+                    "enabled": true,
+                    "addresses": ["192.168.1.24"],
+                    "port": 47823,
+                    "spkiFingerprint": "mac-spki"
+                  }
+                }
+                """
+                return (200, Data(json.utf8))
+            }
+            if path == "/v2/relay/items" && request.httpMethod == "POST" {
+                recorder.relayUploadCount += 1
+                let json = """
+                {
+                  "id": "rly-fallback-1",
+                  "kind": "file",
+                  "sourceDeviceId": "ios-self",
+                  "sourceDeviceName": "iPhone",
+                  "sourcePlatform": "ios",
+                  "targetDeviceId": "mac-1",
+                  "mimeType": "application/pdf",
+                  "filename": "small.pdf",
+                  "byteSize": 100,
+                  "createdAtMs": 1,
+                  "expiresAtMs": 9999999999000
+                }
+                """
+                return (200, Data(json.utf8))
+            }
+            return (404, Data())
+        }
+
+        let store = makeStore(defaults: defaults)
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios-self"),
+            client: cloudClient
+        )
+        store.pairedDevicesCapabilities = [
+            IOSPairedDeviceCapabilitiesSnapshot(
+                deviceId: "mac-1", deviceName: "MacBook Pro", platform: "macos",
+                protocol: "device-tool/1", appVersion: "2.9.0", tools: ["mac_run_task", "screen.snapshot"],
+                consent: ["screen.snapshot": true], live: true, updatedAtMs: 100,
+                lanAccel: CrossDeviceLanAccelInfo(enabled: true, addresses: ["192.168.1.24"], port: 47823, spkiFingerprint: "mac-spki")
+            )
+        ]
+
+        // 1) LAN fast-path succeeds and sends `X-Amber-Lan-Ticket: <ticketId>.<secret>`
+        let okAccel = IOSCrossDeviceLanAccelerator(rawTransport: { request in
+            recorder.lanTicketHeader = request.value(forHTTPHeaderField: "X-Amber-Lan-Ticket")
+            return (Data(), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+        let lanOutcome = try await store.sendFileWithLanFallback(
+            deviceId: "mac-1",
+            data: Data(repeating: 0x01, count: 1024),
+            filename: "deck.pdf",
+            mimeType: "application/pdf",
+            accelerator: okAccel
+        )
+        XCTAssertTrue(lanOutcome.usedLanAccel)
+        XCTAssertEqual(recorder.lanTicketHeader, "lan_t1.sec_abc")
+
+        // 2) Unreachable LAN + file ≤ 8 MiB falls back silently to Cloud relay
+        let failingAccel = IOSCrossDeviceLanAccelerator(rawTransport: { _ in throw URLError(.timedOut) })
+        let fallbackOutcome = try await store.sendFileWithLanFallback(
+            deviceId: "mac-1",
+            data: Data(repeating: 0x02, count: 100),
+            filename: "small.pdf",
+            mimeType: "application/pdf",
+            accelerator: failingAccel
+        )
+        XCTAssertFalse(fallbackOutcome.usedLanAccel)
+        XCTAssertEqual(fallbackOutcome.relayId, "rly-fallback-1")
+        XCTAssertEqual(recorder.relayUploadCount, 1)
+
+        // 3) Unreachable LAN + file > 8 MiB returns plain Chinese retry guidance
+        let bigData = Data(repeating: 0x03, count: (8 * 1024 * 1024) + 128)
+        do {
+            _ = try await store.sendFileWithLanFallback(
+                deviceId: "mac-1",
+                data: bigData,
+                filename: "video.mov",
+                mimeType: "video/quicktime",
+                accelerator: failingAccel
+            )
+            XCTFail("Expected fileTooLargeForCloud error")
+        } catch let error as CrossDeviceLanAccelError {
+            XCTAssertEqual(error, .fileTooLargeForCloud)
+            XCTAssertEqual(error.localizedDescription, "文件超过 8 MB，请在与 Mac 处于同一局域网时重试")
+        }
+
+        // 4) Cloud-routed Mac target becomes available even without legacy direct macSlot
+        XCTAssertTrue(store.shouldRouteMacThroughCloud)
+        XCTAssertTrue(store.hasEffectiveMacTarget)
+    }
+
+    // MARK: - 4. §4 Orchestration Card & Local Agent Sequential In-Place Updates
+
+    func testOrchestrationCardInPlaceUpdatesAndPersistence() async throws {
+        IOSCrossDeviceOrchestrationTracker.shared.reset()
+        defer { IOSCrossDeviceOrchestrationTracker.shared.reset() }
+
+        let client = makeStubClient { request in
+            if request.url?.path == "/v2/devices/mac-1/calls" {
+                let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let tool = body?["tool"] as? String ?? ""
+                if tool == "step_one" {
+                    return (200, Data(#"{"callId":"c1","status":"completed","result":{"summary":"已拍照","relayId":"rly_photo"},"error":null}"#.utf8))
+                }
+                return (200, Data(#"{"callId":"c2","status":"completed","result":{"summary":"已整理 3 条重点"},"error":null}"#.utf8))
+            }
+            return (404, Data())
+        }
+
+        var emitted: [CrossDeviceCard] = []
+        let step1Args = """
+        {
+          "deviceId": "mac-1",
+          "tool": "step_one",
+          "arguments": {},
+          "orchestrationTaskId": "orch-99",
+          "orchestrationTitle": "拍合同并整理重点",
+          "stepId": "s1",
+          "stepTitle": "获取合同照片",
+          "plannedSteps": [
+            {"stepId": "s1", "title": "获取合同照片", "targetDeviceName": "iPhone", "tool": "step_one"},
+            {"stepId": "s2", "title": "Mac 整理重点", "targetDeviceName": "Mac", "tool": "step_two"}
+          ]
+        }
+        """
+        _ = await IOSRelayToolService.execute(
+            name: "device_call",
+            arguments: step1Args,
+            conversationId: "conv-orch",
+            clientProvider: { client },
+            cardInserter: { card, _ in emitted.append(card); return true }
+        )
+
+        let step2Args = """
+        {
+          "deviceId": "mac-1",
+          "tool": "step_two",
+          "arguments": {"inputRelayIds": ["rly_photo"]},
+          "orchestrationTaskId": "orch-99",
+          "stepId": "s2",
+          "stepTitle": "Mac 整理重点",
+          "isFinalStep": true,
+          "finalSummary": "合同重点已全部整理完毕"
+        }
+        """
+        _ = await IOSRelayToolService.execute(
+            name: "device_call",
+            arguments: step2Args,
+            conversationId: "conv-orch",
+            clientProvider: { client },
+            cardInserter: { card, _ in emitted.append(card); return true }
+        )
+
+        XCTAssertEqual(emitted.count, 4)
+        XCTAssertEqual(Set(emitted.map(\.cardId)), ["orch:orch-99"], "All updates must target the same cardId in place")
+        let finalCard = try XCTUnwrap(emitted.last)
+        XCTAssertEqual(finalCard.kind, .orchestration)
+        XCTAssertEqual(finalCard.status, .done)
+        XCTAssertEqual(finalCard.payload.steps?.map(\.status), ["done", "done"])
+        XCTAssertEqual(finalCard.payload.finalResult?.summary, "合同重点已全部整理完毕")
+        XCTAssertTrue(finalCard.agentReadableText().contains("拍合同并整理重点"))
+        XCTAssertTrue(finalCard.agentReadableText().contains("合同重点已全部整理完毕"))
+    }
+
+    // MARK: - 5. D-lite: `toolSpecs` in `device_call` Description & iOS Capabilities Payload
+
+    func testDLiteEmbedsOnlineDeviceToolSpecsIntoDeviceCallDescription() throws {
+        let suite = "test.xdev2.dlite.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // 1) iOS capabilities payload publishes compact `toolSpecs` (≤ 16 KiB)
+        let consent = IOSDeviceToolConsentStore(defaults: defaults)
+        let executor = IOSDeviceToolExecutor(consentStore: consent)
+        let payload = executor.buildCapabilitiesPayload(appVersion: "2.9.0")
+        XCTAssertFalse(payload.toolSpecs?.isEmpty ?? true)
+        let encodedPayload = try JSONEncoder().encode(payload)
+        XCTAssertLessThan(encodedPayload.count, 16 * 1024)
+
+        // 2) `device_call` description embeds online devices' toolSpecs and omits offline devices
+        let onlineMac = IOSPairedDeviceCapabilitiesSnapshot(
+            deviceId: "mac-1",
+            deviceName: "Mac Studio",
+            platform: "macos",
+            protocol: "device-tool/1",
+            appVersion: "2.9.0",
+            tools: ["mac_run_task", "custom_ocr"],
+            consent: [:],
+            live: true,
+            updatedAtMs: 100,
+            toolSpecs: [
+                CrossDeviceToolSpec(
+                    name: "custom_ocr",
+                    description: "识别指定文件里的文字内容",
+                    parameters: .object(["type": .string("object"), "properties": .object(["path": .object(["type": .string("string")])])])
+                )
+            ]
+        )
+        let offlineAndroid = IOSPairedDeviceCapabilitiesSnapshot(
+            deviceId: "and-off",
+            deviceName: "Offline Phone",
+            platform: "android",
+            protocol: "device-tool/1",
+            appVersion: "2.9.0",
+            tools: ["hidden_tool"],
+            consent: [:],
+            live: false,
+            updatedAtMs: 50,
+            toolSpecs: [CrossDeviceToolSpec(name: "hidden_tool", description: "不应暴露")]
+        )
+        let decl = IOSRelayToolCatalog.deviceCallDeclaration(onlineDevices: [onlineMac, offlineAndroid])
+        XCTAssertTrue(decl.description_.contains("Mac Studio"))
+        XCTAssertTrue(decl.description_.contains("custom_ocr"))
+        XCTAssertTrue(decl.description_.contains("识别指定文件里的文字内容"))
+        XCTAssertFalse(decl.description_.contains("hidden_tool"))
+    }
+
+    // MARK: - 6. F-lite: `device_screen_record` & Video / Poster Fallback Screen Cards
+
+    func testFLiteScreenRecordApprovalToolExecutionAndPosterFallback() async throws {
+        // 1) Mandatory single-use approval gate
+        let decl = IOSRelayToolCatalog.deviceScreenRecordDeclaration
+        XCTAssertEqual(decl.name, "device_screen_record")
+        XCTAssertTrue(decl.needsApproval)
+        XCTAssertFalse(decl.allowsAutoApproval)
+        XCTAssertTrue(CrossDeviceToolNames.requiresSingleApproval("device_screen_record", arguments: #"{"deviceId":"mac-1","seconds":5}"#))
+        XCTAssertTrue(CrossDeviceToolNames.requiresSingleApproval("device_call", arguments: #"{"deviceId":"mac-1","tool":"screen.record","arguments":{}}"#))
+
+        // 2) Empty deviceId on iOS returns friendly unsupported error (iOS is not a recording executor)
+        let localReject = await IOSRelayToolService.execute(
+            name: "device_screen_record",
+            arguments: #"{"seconds":5}"#
+        )
+        XCTAssertTrue(localReject.contains("screen_record_unsupported"))
+
+        // 3) Remote recording clamps seconds (1..30), downloads video & poster, inserts video card without base64 in tool output
+        final class Recorder: @unchecked Sendable {
+            var sentSeconds: Int?
+        }
+        let recorder = Recorder()
+        let fakeVideo = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]) // minimal ftyp header bytes
+        let fakePoster = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let client = makeStubClient { request in
+            let path = request.url?.path ?? ""
+            if path == "/v2/devices/mac-1/calls" {
+                let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let args = body?["arguments"] as? [String: Any]
+                recorder.sentSeconds = args?["seconds"] as? Int
+                let json = """
+                {
+                  "callId": "rec-call-1",
+                  "status": "completed",
+                  "result": {
+                    "relayId": "rly-vid-1",
+                    "posterRef": "rly-poster-1",
+                    "durationMs": 30000,
+                    "sizeBytes": \(fakeVideo.count)
+                  },
+                  "error": null
+                }
+                """
+                return (200, Data(json.utf8))
+            }
+            if path == "/v2/relay/items/rly-vid-1" {
+                let json = """
+                {
+                  "id": "rly-vid-1", "kind": "file", "sourceDeviceId": "mac-1", "sourceDeviceName": "Mac",
+                  "sourcePlatform": "macos", "mimeType": "video/mp4", "filename": "clip.mp4",
+                  "byteSize": \(fakeVideo.count), "createdAtMs": 1, "expiresAtMs": 9999999999000,
+                  "dataBase64": "\(fakeVideo.base64EncodedString())"
+                }
+                """
+                return (200, Data(json.utf8))
+            }
+            if path == "/v2/relay/items/rly-poster-1" {
+                let json = """
+                {
+                  "id": "rly-poster-1", "kind": "image", "sourceDeviceId": "mac-1", "sourceDeviceName": "Mac",
+                  "sourcePlatform": "macos", "mimeType": "image/jpeg", "filename": "poster.jpg",
+                  "byteSize": \(fakePoster.count), "createdAtMs": 1, "expiresAtMs": 9999999999000,
+                  "dataBase64": "\(fakePoster.base64EncodedString())"
+                }
+                """
+                return (200, Data(json.utf8))
+            }
+            return (404, Data())
+        }
+
+        var cards: [CrossDeviceCard] = []
+        let out = await IOSRelayToolService.execute(
+            name: "device_screen_record",
+            arguments: #"{"deviceId":"mac-1","seconds":99}"#,
+            conversationId: "conv-1",
+            clientProvider: { client },
+            cardInserter: { card, _ in cards.append(card); return true }
+        )
+        XCTAssertEqual(recorder.sentSeconds, 30, "seconds must clamp to 1..30")
+        XCTAssertFalse(out.contains("dataBase64"))
+        let outObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any])
+        XCTAssertEqual(outObj["relayId"] as? String, "rly-vid-1")
+        XCTAssertEqual(outObj["durationMs"] as? Int, 30_000)
+
+        let videoCard = try XCTUnwrap(cards.first)
+        XCTAssertEqual(videoCard.kind, .screen)
+        XCTAssertEqual(videoCard.payload.durationMs, 30_000)
+        let savedVideoPath = try XCTUnwrap(videoCard.payload.videoRef)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedVideoPath))
+        let savedPosterPath = try XCTUnwrap(videoCard.payload.posterRef)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedPosterPath))
+
+        // 4) Poster-only fallback card (no videoRef, no imageRef -> keeps posterRef)
+        let posterOnlyJSON = """
+        {
+          "kind": "screen",
+          "cardId": "scr-poster-only",
+          "sourceDeviceId": "and-1",
+          "sourceDeviceName": "Android",
+          "title": "Android 录屏首帧",
+          "status": "done",
+          "createdAt": 1765000000000,
+          "payload": {
+            "posterRef": "\(savedPosterPath)",
+            "durationMs": 8000
+          }
+        }
+        """
+        let decodedPosterOnly = try XCTUnwrap(CrossDeviceCard.decode(fromJSONString: posterOnlyJSON))
+        XCTAssertNil(decodedPosterOnly.payload.videoRef)
+        XCTAssertNil(decodedPosterOnly.payload.imageRef)
+        XCTAssertEqual(decodedPosterOnly.payload.posterRef, savedPosterPath)
+        XCTAssertTrue(decodedPosterOnly.agentReadableText().contains(savedPosterPath))
+    }
+}

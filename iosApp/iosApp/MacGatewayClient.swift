@@ -581,6 +581,7 @@ struct MacGatewayDecisionTrustContext: Equatable, Sendable {
 /// remembered for the next call.
 actor MacGatewayClient {
     typealias Transport = @Sendable (URLRequest, Bool) async throws -> (Data, URLResponse)
+    typealias SSETransport = @Sendable (URLRequest) async throws -> (Int, AsyncThrowingStream<String, Error>)
 
     private let addrs: [String]
     private let port: Int
@@ -589,27 +590,43 @@ actor MacGatewayClient {
     /// test-push waits on APNs inside the request; the Mac answers within 20 s, so a short timeout would
     /// retry the next address and send the push twice.
     private let slowSession: URLSession
+    /// Phase 2 §2.2: SSE long-lived session with 45s half-open read timeout, reusing SPKI pinning.
+    private let streamSession: URLSession
     private let transport: Transport?
+    private let sseTransport: SSETransport?
     private var preferredAddress: String?
 
-    init(addrs: [String], port: Int, fingerprint: String, token: String?, transport: Transport? = nil) {
+    init(
+        addrs: [String],
+        port: Int,
+        fingerprint: String,
+        token: String?,
+        transport: Transport? = nil,
+        sseTransport: SSETransport? = nil
+    ) {
         self.addrs = addrs
         self.port = port
         self.token = token
         self.transport = transport
-        func makeSession(timeout: TimeInterval) -> URLSession {
+        self.sseTransport = sseTransport
+        func makeSession(timeout: TimeInterval, resourceTimeout: TimeInterval? = nil) -> URLSession {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.timeoutIntervalForRequest = timeout
+            if let resourceTimeout {
+                configuration.timeoutIntervalForResource = resourceTimeout
+            }
             configuration.waitsForConnectivity = false
             return URLSession(configuration: configuration, delegate: MacGatewayPinningDelegate(fingerprint: fingerprint), delegateQueue: nil)
         }
         session = makeSession(timeout: 5)
         slowSession = makeSession(timeout: 25)
+        streamSession = makeSession(timeout: 45, resourceTimeout: 86_400)
     }
 
     deinit {
         session.invalidateAndCancel()
         slowSession.invalidateAndCancel()
+        streamSession.invalidateAndCancel()
     }
 
     struct PairResponse: Decodable, Sendable {
@@ -702,11 +719,44 @@ actor MacGatewayClient {
     }
 
     func registerPushToken(_ token: String, environment: String) async throws {
-        _ = try await send("POST", "/v1/push-token", body: ["token": token, "platform": "ios", "environment": environment])
+        var body: [String: Any] = [
+            "token": token,
+            "platform": "ios",
+            "provider": "apns",
+            "environment": environment,
+        ]
+        if let appId = Bundle.main.bundleIdentifier, !appId.isEmpty {
+            body["appId"] = appId
+        }
+        _ = try await send("POST", "/v1/push-token", body: body)
+    }
+
+    func unregisterPushToken() async throws {
+        let response = try await requestData("DELETE", "/v1/push-token")
+        switch response.status {
+        case 200..<300, 404:
+            return
+        case 401:
+            throw MacGatewayError.unauthorized
+        default:
+            let message = Self.extractErrorMessage(from: response.data) ?? "暂时无法关闭推送通知，请重试"
+            throw MacGatewayError.server(message)
+        }
     }
 
     func testPush() async throws {
-        _ = try await send("POST", "/v1/test-push", slow: true)
+        let response = try await requestData("POST", "/v1/test-push", slow: true)
+        switch response.status {
+        case 200..<300:
+            return
+        case 401:
+            throw MacGatewayError.unauthorized
+        case 503 where response.errorCode == "push_provider_not_configured":
+            throw MacGatewayError.server("云端尚未配置该平台推送凭据")
+        default:
+            let message = Self.extractErrorMessage(from: response.data) ?? "测试推送发送失败，请稍后重试"
+            throw MacGatewayError.server(message)
+        }
     }
 
     /// Approve or deny the tool call an Amber scheduled run is waiting on. The Mac answers within ~5 s (it reports
@@ -882,6 +932,129 @@ actor MacGatewayClient {
                 data: data,
                 headers: responseHeaders
             )
+        }
+        throw sawPinMismatch ? MacGatewayError.certificateMismatch : MacGatewayError.unreachable
+    }
+
+    /// Phase 2 §2.2: Opens a pinned SSE line stream against `GET /v2/events/stream`.
+    func openEventStream(
+        after: Int64? = nil,
+        topics: [String]? = nil,
+        deviceState: String = "active"
+    ) async throws -> AsyncThrowingStream<String, Error> {
+        var queryItems: [String] = ["deviceState=\(deviceState)"]
+        if let after, after > 0 {
+            queryItems.append("after=\(after)")
+        }
+        if let topics, !topics.isEmpty {
+            let joined = topics.joined(separator: ",")
+            let encoded = joined.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? joined
+            queryItems.append("topics=\(encoded)")
+        }
+        let path = "/v2/events/stream?\(queryItems.joined(separator: "&"))"
+        let ordered = preferredAddress.map { [$0] + addrs.filter { $0 != preferredAddress } } ?? addrs
+        var sawPinMismatch = false
+
+        for address in ordered {
+            try Task.checkCancellation()
+            guard let url = URL(string: "https://\(Self.hostLiteral(address)):\(port)\(path)") else { continue }
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            if let token {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+            if let after, after > 0 {
+                request.setValue("\(after)", forHTTPHeaderField: "Last-Event-ID")
+            }
+
+            if let sseTransport {
+                let (status, lineStream) = try await sseTransport(request)
+                preferredAddress = address
+                switch status {
+                case 200..<300:
+                    return lineStream
+                case 401:
+                    throw MacGatewayError.unauthorized
+                case 404:
+                    throw MacGatewayError.notFound
+                default:
+                    throw MacGatewayError.server("实时通道暂不可用")
+                }
+            }
+
+            if let transport {
+                // Fallback for unit-test stub clients that only inject `transport` (e.g. returning 404).
+                let (data, response) = try await transport(request, false)
+                preferredAddress = address
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                switch status {
+                case 200..<300:
+                    let text = String(decoding: data, as: UTF8.self)
+                    return AsyncThrowingStream { continuation in
+                        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+                            continuation.yield(String(line).trimmingCharacters(in: CharacterSet(charactersIn: "\r")))
+                        }
+                        continuation.finish()
+                    }
+                case 401:
+                    throw MacGatewayError.unauthorized
+                case 404:
+                    throw MacGatewayError.notFound
+                default:
+                    throw MacGatewayError.server("实时通道暂不可用")
+                }
+            }
+
+            do {
+                let (bytes, response) = try await streamSession.bytes(for: request)
+                try Task.checkCancellation()
+                preferredAddress = address
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                switch status {
+                case 200..<300:
+                    return AsyncThrowingStream { continuation in
+                        let task = Task {
+                            do {
+                                var buffer = Data()
+                                for try await byte in bytes {
+                                    if Task.isCancelled { break }
+                                    if byte == 0x0A { // '\n'
+                                        if buffer.last == 0x0D { buffer.removeLast() }
+                                        continuation.yield(String(decoding: buffer, as: UTF8.self))
+                                        buffer.removeAll(keepingCapacity: true)
+                                    } else {
+                                        buffer.append(byte)
+                                    }
+                                }
+                                if !buffer.isEmpty {
+                                    if buffer.last == 0x0D { buffer.removeLast() }
+                                    continuation.yield(String(decoding: buffer, as: UTF8.self))
+                                }
+                                continuation.finish()
+                            } catch {
+                                continuation.finish(throwing: error)
+                            }
+                        }
+                        continuation.onTermination = { _ in
+                            task.cancel()
+                        }
+                    }
+                case 401:
+                    throw MacGatewayError.unauthorized
+                case 404:
+                    throw MacGatewayError.notFound
+                default:
+                    throw MacGatewayError.server("实时通道暂不可用")
+                }
+            } catch let error as MacGatewayError {
+                throw error
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                if (error as? URLError)?.code == .cancelled { sawPinMismatch = true }
+                continue
+            }
         }
         throw sawPinMismatch ? MacGatewayError.certificateMismatch : MacGatewayError.unreachable
     }

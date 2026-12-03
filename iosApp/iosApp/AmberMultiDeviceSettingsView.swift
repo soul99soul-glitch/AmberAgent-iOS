@@ -152,16 +152,21 @@ private struct AmberMacSlotSettingsContent: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                if !cloudStore.hasCloudConnection {
+                if !cloudStore.hasCloudConnection && macStore.connection != nil {
+                    legacyMacMigrationBanner
+                } else if cloudStore.hasCloudConnection && macStore.connection != nil && cloudStore.anyCloudMacDevice != nil {
+                    dualPairedCloudRoutingBanner
+                } else if !cloudStore.hasCloudConnection {
                     cloudRequiredBanner
                 }
+
                 if let pending = macStore.pendingPairing {
                     confirmSection(pending)
                 } else if let connection = macStore.connection {
                     IOSCrossDeviceStatusCard(
                         icon: "desktopcomputer",
                         title: connection.name,
-                        statusText: macStore.isReachable == false ? "暂时无法连接" : "已连接",
+                        statusText: macStore.isReachable == false ? "暂时无法连接" : "已连接（旧版直连）",
                         isConnected: true,
                         isReachable: macStore.isReachable != false,
                         primaryActionTitle: macStore.isReachable == false ? "重新连接" : "断开",
@@ -256,25 +261,60 @@ private struct AmberMacSlotSettingsContent: View {
                                 detail: "\(connection.addrs.joined(separator: " · ")):\(connection.port)"
                             ) { EmptyView() }
                             MacGatewayRowDivider()
-                            actionRow(macGatewayL("取消 Mac 配对"), color: MacDelegationSemanticInk.danger, isBusy: macStore.isBusy) {
+                            actionRow(macGatewayL("停用旧版 Mac 直连"), color: MacDelegationSemanticInk.danger, isBusy: macStore.isBusy) {
                                 confirmsUnpair = true
                             }
                         }
                     }
+                } else if cloudStore.hasCloudConnection {
+                    let cloudMac = cloudStore.onlineCloudMacDevice ?? cloudStore.anyCloudMacDevice
+                    IOSCrossDeviceStatusCard(
+                        icon: "desktopcomputer",
+                        title: cloudMac?.deviceName ?? "Mac",
+                        statusText: cloudMac?.live == true ? "已通过 Amber 云端在线" : (cloudMac != nil ? "Mac 当前离线" : "等待 Mac 接入云端"),
+                        isConnected: cloudMac != nil,
+                        isReachable: cloudMac?.live == true,
+                        primaryActionTitle: "刷新",
+                        isDestructiveAction: false,
+                        isBusy: cloudStore.isBusy
+                    ) {
+                        Task { await cloudStore.refresh(role: .cloud) }
+                    }
+
+                    IOSCrossDeviceOnlineDevicesSection(
+                        store: cloudStore,
+                        platformFilter: "macos",
+                        onPeekScreen: { device in
+                            screenPeekDeviceId = device.deviceId
+                            presentingScreenPeek = true
+                        },
+                        onHandoff: { device in
+                            Task {
+                                if let draft = await cloudStore.activeConversationFullHandoffProvider?(device.deviceId, nil, nil) {
+                                    _ = await cloudStore.createUnifiedConversationHandoff(draft)
+                                }
+                            }
+                        }
+                    )
+
+                    IOSCrossDeviceRecentActivitySection(activities: cloudStore.recentCrossDeviceActivities)
+
+                    MacGatewaySectionFooter(text: macGatewayL("Mac 现已统一通过 Amber 云端协同。在 Mac 端「设置 › 云端」连接同一云端后，即可在此查看状态、看屏与发起接力。"))
                 } else {
+                    // Phase 2 D4: New pure-Mac direct pairing entry is closed; guide users to connect via Amber Cloud.
                     IOSCrossDeviceStatusCard(
                         icon: "desktopcomputer",
                         title: "Mac",
-                        statusText: "未连接",
+                        statusText: "需先连接 Amber 云端",
                         isConnected: false,
                         isReachable: false,
-                        primaryActionTitle: "连接",
+                        primaryActionTitle: "连接云端",
                         isDestructiveAction: false,
-                        isBusy: macStore.isBusy
+                        isBusy: cloudStore.isBusy
                     ) {
-                        macStore.pasteLinkFromClipboard(for: .mac)
+                        onSwitchToCloud?()
                     }
-                    pairSection
+                    cloudMacOnboardingSection
                 }
             }
             .padding(.bottom, 36)
@@ -320,7 +360,78 @@ private struct AmberMacSlotSettingsContent: View {
         }
     }
 
-    // MARK: - Cloud Required Banner & Unpaired
+    // MARK: - Cloud Required Banner, D4 Migration & Onboarding
+
+    private var legacyMacMigrationBanner: some View {
+        AmberFormGroup {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 12) {
+                    MacGatewayIconPlate(icon: "icloud.and.arrow.up")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: macGatewayL("升级到 Amber 云端"))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(AmberTheme.foreground)
+                        Text(verbatim: macGatewayL("先在 Mac 端「设置 › 云端」完成接入并出码，手机扫码或粘贴云端配对链接后，Mac 的审批、定时任务与实时通知将自动并入云端，外出也能随时协同。"))
+                            .font(.footnote)
+                            .foregroundStyle(AmberTheme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        onSwitchToCloud?()
+                    } label: {
+                        Text(verbatim: macGatewayL("去连接 Amber 云端"))
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(AmberTheme.accentInk)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 32)
+                            .background(AmberTheme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 40)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+        }
+        .padding(.top, 8)
+    }
+
+    private var dualPairedCloudRoutingBanner: some View {
+        AmberFormGroup {
+            HStack(spacing: 12) {
+                MacGatewayIconPlate(icon: "checkmark.icloud", tint: MacDelegationSemanticInk.success)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: macGatewayL("已通过 Amber 云端协同"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(AmberTheme.foreground)
+                    Text(verbatim: macGatewayL("交给 Mac、看屏与审批已自动走云端通道，可停用旧版 Mac 本机网关。"))
+                        .font(.caption)
+                        .foregroundStyle(AmberTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    confirmsUnpair = true
+                } label: {
+                    Text(verbatim: macGatewayL("停用旧版"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(MacDelegationSemanticInk.danger)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 30)
+                        .background(MacDelegationSemanticInk.danger.opacity(colorScheme == .dark ? 0.18 : 0.10), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+        .padding(.top, 8)
+    }
 
     private var cloudRequiredBanner: some View {
         AmberFormGroup {
@@ -352,28 +463,20 @@ private struct AmberMacSlotSettingsContent: View {
         .padding(.top, 8)
     }
 
-    private var pairSection: some View {
+    private var cloudMacOnboardingSection: some View {
         VStack(spacing: 0) {
-            AmberSectionLabel(text: "配对 Mac")
+            AmberSectionLabel(text: "通过 Amber 云端连接 Mac")
             AmberFormGroup {
                 MacGatewayRow(
-                    icon: "qrcode.viewfinder",
-                    title: macGatewayL("扫码配对 Mac"),
-                    detail: macGatewayL("在 Mac 端打开 Amber 生成配对二维码，用系统相机扫描")
-                ) {
-                    EmptyView()
-                }
-                MacGatewayRowDivider()
-                MacGatewayRow(
-                    icon: "doc.on.clipboard",
-                    title: macGatewayL("粘贴 Mac 配对链接"),
-                    detail: macGatewayL("粘贴从 Mac 复制的配对链接（与云端独立保存）"),
-                    action: { macStore.pasteLinkFromClipboard(for: .mac) }
+                    icon: "icloud",
+                    title: macGatewayL("前往「云端」完成连接"),
+                    detail: macGatewayL("连接 Amber 云端后，登录同一云端的 Mac 会自动加入在线设备列表"),
+                    action: { onSwitchToCloud?() }
                 ) {
                     MacGatewayChevron()
                 }
             }
-            noticeFooter(fallback: macGatewayL("Mac 配对与云端相互独立，可同时在线，用于查看 Mac 任务与处理审批。"))
+            MacGatewaySectionFooter(text: macGatewayL("二期起不再新建独立 Mac 直连配对；同局域网下大文件与看屏会自动启用局域网加速。"))
         }
     }
 
@@ -556,15 +659,14 @@ private struct AmberMacSlotSettingsContent: View {
                 AmberFormGroup {
                     ForEach(Array(approvals.enumerated()), id: \.element.id) { index, card in
                         if index > 0 { MacGatewayRowDivider() }
-                        let localOnly = card.requiresLocalApproval
-                            || macStore.requiresLocalApprovalOnly(sessionKey: card.sessionKey, toolCallId: card.toolCallId)
+                        let serverLocked = macStore.localApprovalOnlyCallIds.contains(card.toolCallId)
                         MacGatewayRow(
-                            icon: localOnly ? "lock.shield" : "hand.raised",
-                            title: localOnly ? macGatewayL("请到 Mac 上处理") : card.summary,
-                            detail: localOnly ? "" : macGatewayL("需要你确认"),
-                            action: localOnly ? nil : { activeApprovalCard = card }
+                            icon: serverLocked ? "lock.shield" : "hand.raised",
+                            title: card.summary,
+                            detail: serverLocked ? macGatewayL("该操作需在目标设备确认") : macGatewayL(card.requiresLocalApproval ? "高风险操作 · 需验证批准" : "需要你确认"),
+                            action: { activeApprovalCard = card }
                         ) {
-                            if !localOnly { MacGatewayChevron() }
+                            MacGatewayChevron()
                         }
                     }
                 }

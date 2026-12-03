@@ -35,6 +35,7 @@ struct MacGatewaySettingsView: View {
     @State private var presentingSiwcProviderId: String?
     @State private var presentingScreenPeek = false
     @State private var screenPeekTargetDeviceId: String? = nil
+    @State private var presentingHandoffTargetPicker = false
     @State private var showAdvanced = false
     @State private var siwcCheckNonce = 0
 
@@ -101,6 +102,20 @@ struct MacGatewaySettingsView: View {
         }
         .sheet(isPresented: $presentingScreenPeek) {
             IOSRemoteScreenPeekSheet(store: store, targetDeviceId: screenPeekTargetDeviceId)
+        }
+        .confirmationDialog(L("选择接力目标设备"), isPresented: $presentingHandoffTargetPicker, titleVisibility: .visible) {
+            let peers = otherOnlineDevices
+            ForEach(peers) { device in
+                Button("\(device.name)（\(device.platformDisplayName)）") {
+                    initiateConversationHandoff(targetDeviceId: device.deviceId)
+                }
+            }
+            Button(L("任意已配对设备")) {
+                initiateConversationHandoff(targetDeviceId: nil)
+            }
+            Button(L("取消"), role: .cancel) {}
+        } message: {
+            Text(verbatim: L("15 分钟内可在所选设备上完整继续当前对话。"))
         }
         .sheet(
             isPresented: Binding(
@@ -222,6 +237,20 @@ struct MacGatewaySettingsView: View {
                                 action: { router.navigate(to: .proceduralRules) }
                             ) { MacGatewayChevron() }
                             MacGatewayRowDivider()
+                            if store.cloudFeatureAvailability.handoffSupported {
+                                MacGatewayRow(
+                                    icon: "arrow.triangle.branch",
+                                    title: L("将当前对话接力到其他设备"),
+                                    detail: otherOnlineDevices.count == 1
+                                        ? L("默认接力到 \(otherOnlineDevices[0].name)")
+                                        : L("选择在线设备，完整延续当前对话与附件")
+                                ) {
+                                    MacGatewayCapsuleButton(title: L("接力")) {
+                                        handleHandoffButtonTap()
+                                    }
+                                }
+                                MacGatewayRowDivider()
+                            }
                             MacGatewayRow(
                                 icon: "paperplane",
                                 title: L("发送当前剪贴板"),
@@ -229,6 +258,29 @@ struct MacGatewaySettingsView: View {
                             ) {
                                 MacGatewayCapsuleButton(title: L("发送")) {
                                     Task { await store.sendClipboardToRelay() }
+                                }
+                            }
+                            MacGatewayRowDivider()
+                            MacGatewayRow(
+                                icon: "bell.badge",
+                                title: L("推送通知"),
+                                detail: pushDetail
+                            ) {
+                                HStack(spacing: 6) {
+                                    if store.isSendingTestPush {
+                                        ProgressView().frame(width: 44, height: 44)
+                                    } else if store.status?.device.pushRegistered == true {
+                                        MacGatewayCapsuleButton(title: L("测试")) {
+                                            Task { await store.sendTestPush() }
+                                        }
+                                        MacGatewayCapsuleButton(title: L("关闭")) {
+                                            Task { _ = await store.unregisterPushToken() }
+                                        }
+                                    } else {
+                                        MacGatewayCapsuleButton(title: L("开启")) {
+                                            Task { await store.enablePush() }
+                                        }
+                                    }
                                 }
                             }
                             MacGatewayRowDivider()
@@ -1078,6 +1130,32 @@ struct MacGatewaySettingsView: View {
     }
 
     // MARK: - Helpers
+
+    private var otherOnlineDevices: [CrossDeviceListEntry] {
+        let selfId = store.connection?.deviceId
+        return store.pairedDeviceListEntries.filter { $0.online && $0.deviceId != selfId }
+    }
+
+    private func handleHandoffButtonTap() {
+        let peers = otherOnlineDevices
+        if peers.count == 1 {
+            initiateConversationHandoff(targetDeviceId: peers[0].deviceId)
+        } else if peers.count > 1 {
+            presentingHandoffTargetPicker = true
+        } else {
+            initiateConversationHandoff(targetDeviceId: nil)
+        }
+    }
+
+    private func initiateConversationHandoff(targetDeviceId: String?) {
+        Task {
+            if let draft = await store.activeConversationFullHandoffProvider?(targetDeviceId, nil, nil) {
+                _ = await store.createUnifiedConversationHandoff(draft)
+            } else {
+                store.notice = MacGatewayStore.Notice(text: L("当前对话暂无可接力内容"), isError: true)
+            }
+        }
+    }
 
     private func copyFingerprint(_ fingerprint: String) {
         UIPasteboard.general.string = fingerprint

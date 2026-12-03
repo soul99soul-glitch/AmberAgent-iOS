@@ -4800,6 +4800,9 @@ extension MacGatewayStore {
 
     func startCloudDialoguePollingIfNeeded() {
         guard cloudDialoguePollTask == nil, client != nil, shouldPollCloudDialogue else { return }
+        if endpointRole == .cloud && crossDeviceEventStreamState == .connected {
+            return
+        }
         cloudDialoguePollTask = Task { @MainActor [weak self] in
             defer {
                 // stopCloudDialoguePolling already releases a cancelled handle. Its old

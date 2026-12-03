@@ -468,6 +468,7 @@ struct ChatToolStepModel: Identifiable {
         IOSRelayToolCatalog.deviceListToolName: "查看已配对设备",
         IOSRelayToolCatalog.deviceCallToolName: "调用其他设备能力",
         IOSRelayToolCatalog.deviceScreenSnapshotToolName: "查看其他设备屏幕",
+        IOSRelayToolCatalog.deviceScreenRecordToolName: "录制其他设备屏幕",
         IOSRelayToolCatalog.deviceSendFileToolName: "发送文件到其他设备",
         IOSRelayToolCatalog.handoffToDeviceToolName: "接力对话到其他设备",
         IOSRelayToolCatalog.delegateToToolName: "委派其他终端执行",
@@ -592,6 +593,8 @@ struct ChatToolStepModel: Identifiable {
             return Self.localized("正在调用其他设备")
         case IOSRelayToolCatalog.deviceScreenSnapshotToolName:
             return Self.localized("正在查看设备屏幕")
+        case IOSRelayToolCatalog.deviceScreenRecordToolName:
+            return Self.localized("正在录制设备屏幕")
         case IOSRelayToolCatalog.deviceSendFileToolName:
             return Self.localized("正在发送文件")
         case IOSRelayToolCatalog.handoffToDeviceToolName:

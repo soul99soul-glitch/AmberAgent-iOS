@@ -163,7 +163,7 @@ final class MacGatewayStore {
     }
 
     var effectiveComposerTarget: AmberComposerExecutionTarget {
-        AmberHostSwitcherPillPolicy.normalizedTarget(composerExecutionTarget, cloudPaired: hasCloudConnection, macPaired: hasMacConnection)
+        AmberHostSwitcherPillPolicy.normalizedTarget(composerExecutionTarget, cloudPaired: hasCloudConnection, macPaired: hasEffectiveMacTarget)
     }
 
     /// Preferred tab when opening the unified "Amber 多终端" settings page (e.g. after scanning a QR link).
@@ -334,6 +334,15 @@ final class MacGatewayStore {
     @ObservationIgnored var lastCrossDeviceInboxCursorMs: Int64 = 0
     @ObservationIgnored var crossDeviceInboxPollingTask: Task<Void, Never>?
     @ObservationIgnored var crossDeviceInboxPollInFlight = false
+    /// Phase 2 §2.2: SSE real-time event stream state & reconnect bookkeeping.
+    var crossDeviceEventStreamState: CrossDeviceEventStreamState = .stopped
+    @ObservationIgnored var lastCrossDeviceEventSeq: Int64 = 0
+    @ObservationIgnored var crossDeviceEventStreamTask: Task<Void, Never>?
+    @ObservationIgnored var crossDeviceEventStreamFallbackTimerTask: Task<Void, Never>?
+    @ObservationIgnored var crossDeviceEventStreamGeneration: UInt64 = 0
+    @ObservationIgnored var crossDeviceEventStreamReconnectBaseSeconds: [Double] = [1, 2, 4, 8, 15]
+    @ObservationIgnored var crossDeviceEventStreamFallbackDelaySeconds: Double = 5.0
+    @ObservationIgnored var crossDeviceEventStreamHalfOpenTimeoutSeconds: Double = 45.0
     @ObservationIgnored var writtenBackDelegationKeys: Set<String> = []
     @ObservationIgnored var retryDelegatedResults: [String: MacGatewayCloudDialogueEvent] = [:]
     @ObservationIgnored var activeCrossDeviceCardInserter: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil
@@ -386,6 +395,16 @@ final class MacGatewayStore {
             lastCrossDeviceInboxCursorMs = 0
             crossDeviceInboxPollingTask?.cancel()
             crossDeviceInboxPollingTask = nil
+            crossDeviceEventStreamGeneration &+= 1
+            crossDeviceEventStreamTask?.cancel()
+            crossDeviceEventStreamTask = nil
+            crossDeviceEventStreamFallbackTimerTask?.cancel()
+            crossDeviceEventStreamFallbackTimerTask = nil
+            crossDeviceEventStreamState = .stopped
+            lastCrossDeviceEventSeq = 0
+            if endpointRole == .cloud {
+                deviceToolLoop.setLongPollPaused(false)
+            }
         }
     }
     @ObservationIgnored private var apnsToken: String?
@@ -1105,9 +1124,10 @@ final class MacGatewayStore {
                 return delivered
             }
         }
-        if allow, requiresLocalApprovalOnly(sessionKey: sessionKey, toolCallId: toolCallId) {
-            localApprovalOnlyCallIds.insert(toolCallId)
-            notice = Notice(text: localized("此高危操作请在 Mac 上批准"), isError: true)
+        // Phase 2 D6: Foreground App with biometric verification may remotely approve Mac L3 (`requiresLocalApproval`).
+        // Only block upfront if the server explicitly rejected this callId with HTTP 403 or if triggered from a notification.
+        if allow, localApprovalOnlyCallIds.contains(toolCallId) {
+            notice = Notice(text: localized("该操作需在目标设备确认"), isError: true)
             return false
         }
         if allow, source == .notification, isKnownHighRiskApproval(sessionKey: sessionKey, toolCallId: toolCallId) {
@@ -1141,8 +1161,8 @@ final class MacGatewayStore {
                     notice = Notice(text: localized("前台或配对状态已变化，请重新核对批准"), isError: true)
                     return false
                 }
-                guard !requiresLocalApprovalOnly(sessionKey: sessionKey, toolCallId: toolCallId) else {
-                    notice = Notice(text: localized("此高危操作请在 Mac 上批准"), isError: true)
+                guard !localApprovalOnlyCallIds.contains(toolCallId) else {
+                    notice = Notice(text: localized("该操作需在目标设备确认"), isError: true)
                     return false
                 }
                 trustContext = .verifiedForegroundApp()
@@ -1371,6 +1391,27 @@ final class MacGatewayStore {
         pushError = nil
         UIApplication.shared.registerForRemoteNotifications()
         if let apnsToken { await uploadPushToken(apnsToken) }
+    }
+
+    /// Phase 2 §2.3: Actively unregister this device's push token via `DELETE /v1/push-token`.
+    @discardableResult
+    func unregisterPushToken() async -> Bool {
+        guard let client else { return false }
+        do {
+            try await client.unregisterPushToken()
+            guard self.client === client else { return false }
+            pushError = nil
+            if status?.device.pushRegistered == true {
+                status?.device.pushRegistered = false
+            }
+            return true
+        } catch {
+            guard self.client === client else { return false }
+            if !forgetIfRevoked(error, for: client) {
+                pushError = error.localizedDescription
+            }
+            return false
+        }
     }
 
     // MARK: - Private

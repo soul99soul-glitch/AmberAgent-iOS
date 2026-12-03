@@ -568,7 +568,7 @@ extension ChatViewModel {
             toolDeclarations.append(IOSMessageReactionToolCatalog.declaration)
             toolDeclarations.append(contentsOf: PersonalTodoToolCatalog.declarations)
             toolDeclarations.append(LeaveNoteToolCatalog.declaration)
-            toolDeclarations.append(contentsOf: IOSRelayToolCatalog.declarations)
+            toolDeclarations.append(contentsOf: IOSRelayToolCatalog.declarations(onlineDevices: MacGatewayStore.shared.pairedDevicesCapabilities))
             if !isSpecialistBot { toolDeclarations.append(VoiceCallSession.toolDeclaration) }
         }
         // Agent 自配置 provider/model：非常驻 deferred；写密钥仅前台 + 审批。
@@ -647,6 +647,7 @@ extension ChatViewModel {
                 IOSRelayToolCatalog.deviceListToolName,
                 IOSRelayToolCatalog.deviceCallToolName,
                 IOSRelayToolCatalog.deviceScreenSnapshotToolName,
+                IOSRelayToolCatalog.deviceScreenRecordToolName,
                 IOSRelayToolCatalog.deviceSendFileToolName,
                 IOSRelayToolCatalog.handoffToDeviceToolName,
                 IOSRelayToolCatalog.delegateToToolName,

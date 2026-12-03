@@ -27,6 +27,14 @@ enum IOSAppDeepLink {
         case cloudTask(workItemId: String)
         /// Cloud proactive signal card detail (`amber://proactive/<signalId>`).
         case proactiveSignal(id: String)
+        /// Phase 2 §2.3: Cross-device approval deep link (`amber://approval/<approvalId>`).
+        case crossDeviceApproval(id: String)
+        /// Phase 2 §2.3: Cross-device handoff deep link (`amber://handoff/<handoffId>`).
+        case crossDeviceHandoff(id: String)
+        /// Phase 2 §2.3: Cross-device relay item deep link (`amber://relay/<relayId>`).
+        case crossDeviceRelay(id: String)
+        /// Phase 2 §2.3: Cloud main dialogue deep link (`amber://cloud-dialogue`).
+        case cloudDialogue
         /// iOS Share Sheet prefill handoff (`amber://share/<handoffID>`).
         case shareInbox(handoffID: String)
     }
@@ -91,6 +99,17 @@ enum IOSAppDeepLink {
             guard components.path == "/\(id)",
                   isSafeProactiveSignalID(id) else { return nil }
             return .proactiveSignal(id: id)
+        case ("approval", let parts) where parts.count == 1 && queryItems.isEmpty:
+            guard isSafeWorkItemIdentifier(parts[0]) else { return nil }
+            return .crossDeviceApproval(id: parts[0])
+        case ("handoff", let parts) where parts.count == 1 && queryItems.isEmpty:
+            guard isSafeWorkItemIdentifier(parts[0]) else { return nil }
+            return .crossDeviceHandoff(id: parts[0])
+        case ("relay", let parts) where parts.count == 1 && queryItems.isEmpty:
+            guard isSafeWorkItemIdentifier(parts[0]) else { return nil }
+            return .crossDeviceRelay(id: parts[0])
+        case ("cloud-dialogue", []) where queryItems.isEmpty:
+            return .cloudDialogue
         case ("share", let parts) where parts.count == 1 && queryItems.isEmpty:
             guard isSafeIdentifier(parts[0], maxLength: 64) else { return nil }
             return .shareInbox(handoffID: parts[0])
@@ -162,6 +181,20 @@ enum IOSAppDeepLink {
             guard isSafeProactiveSignalID(id) else { return nil }
             components.host = "proactive"
             components.path = "/\(id)"
+        case .crossDeviceApproval(let id):
+            guard isSafeWorkItemIdentifier(id) else { return nil }
+            components.host = "approval"
+            components.path = "/\(id)"
+        case .crossDeviceHandoff(let id):
+            guard isSafeWorkItemIdentifier(id) else { return nil }
+            components.host = "handoff"
+            components.path = "/\(id)"
+        case .crossDeviceRelay(let id):
+            guard isSafeWorkItemIdentifier(id) else { return nil }
+            components.host = "relay"
+            components.path = "/\(id)"
+        case .cloudDialogue:
+            components.host = "cloud-dialogue"
         case .shareInbox(let handoffID):
             guard isSafeIdentifier(handoffID, maxLength: 64) else { return nil }
             components.host = "share"

@@ -102,8 +102,10 @@ struct IOSHandoffCreateRequest: Codable, Equatable, Sendable {
 
 struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
     var id: String
+    var kind: String? = nil
     var conversationId: String? = nil
     var sourceConversationId: String? = nil
+    var targetConversationId: String? = nil
     var workItemId: String? = nil
     var host: String = "cloud"
     var title: String? = nil
@@ -122,15 +124,17 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
     var pairingDeviceId: String? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case id, conversationId, sourceConversationId, workItemId, host, title, summary
+        case id, kind, conversationId, sourceConversationId, targetConversationId, workItemId, host, title, summary
         case recentMessages, messages, pendingTask, sourceDeviceId, sourceDeviceName
         case sourcePlatform, targetDeviceId, targetPlatform, createdAtMs, expiresAtMs
     }
 
     init(
         id: String,
+        kind: String? = nil,
         conversationId: String? = nil,
         sourceConversationId: String? = nil,
+        targetConversationId: String? = nil,
         workItemId: String? = nil,
         host: String = "cloud",
         title: String? = nil,
@@ -149,8 +153,10 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
         pairingDeviceId: String? = nil
     ) {
         self.id = id
+        self.kind = kind
         self.conversationId = conversationId
         self.sourceConversationId = sourceConversationId
+        self.targetConversationId = targetConversationId
         self.workItemId = workItemId
         self.host = host
         self.title = title
@@ -172,8 +178,10 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind)
         conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId)
         sourceConversationId = try c.decodeIfPresent(String.self, forKey: .sourceConversationId)
+        targetConversationId = try c.decodeIfPresent(String.self, forKey: .targetConversationId)
         workItemId = try c.decodeIfPresent(String.self, forKey: .workItemId)
         host = try c.decodeIfPresent(String.self, forKey: .host) ?? "cloud"
         title = try c.decodeIfPresent(String.self, forKey: .title)
@@ -188,6 +196,10 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
         targetPlatform = try c.decodeIfPresent(String.self, forKey: .targetPlatform)
         createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? Int64(Date().timeIntervalSince1970 * 1_000)
         expiresAtMs = try c.decodeIfPresent(Int64.self, forKey: .expiresAtMs) ?? (createdAtMs + 15 * 60 * 1_000)
+    }
+
+    var isReturnResult: Bool {
+        kind?.lowercased() == "return_result"
     }
 
     var resolvedMessages: [CrossDeviceHandoffMessage] {
@@ -540,16 +552,14 @@ extension MacGatewayStore {
         }
         guard let client, let connection, connection.deviceId == item.pairingDeviceId,
               pendingCrossDeviceApprovals.contains(item) else { return false }
-        if item.requiresLocalApproval {
-            notice = Notice(text: localized("该高风险操作需在目标设备本机核对后批准"), isError: true)
-            return false
-        }
         guard !busyCrossDeviceApprovalIds.contains(item.id) else { return false }
         busyCrossDeviceApprovalIds.insert(item.id)
         defer { if self.client === client { busyCrossDeviceApprovalIds.remove(item.id) } }
 
         var biometricVerified = false
-        if decision == "approve" && item.isHighRiskOrL3 {
+        // Phase 2 D6: Mac L3 (`requiresLocalApproval`) and high-risk approvals can be remotely approved
+        // when paired native App + foreground unlocked + biometric verification all hold.
+        if decision == "approve" && (item.isHighRiskOrL3 || item.requiresLocalApproval) {
             guard isApplicationForeground(), allowBiometricPrompt else {
                 notice = Notice(text: localized("高风险审批需在前台完成面容或触控 ID 验证"), isError: true)
                 return false
@@ -932,6 +942,31 @@ extension MacGatewayStore {
         remoteScreenPeekStatus = localized("正在获取屏幕画面…")
         defer { if self.client === client { isPeekingRemoteScreen = false } }
 
+        // Phase 2 §3.3: Try fast LAN data-plane screen peek first (1.5s cap), silently fall back to Cloud.
+        if let lanFrame = await tryLanAcceleratedScreenPeek(deviceId: deviceId, maxEdgePx: 1280),
+           let source = CGImageSourceCreateWithData(lanFrame.data as CFData, nil),
+           CGImageSourceGetCount(source) >= 1 {
+            let savedPath = Self.persistCrossDeviceMedia(
+                data: lanFrame.data,
+                mimeType: "image/jpeg",
+                preferredName: "screen-\(lanFrame.deviceId.prefix(8))"
+            )
+            if !savedPath.isEmpty {
+                remoteScreenPeekDeviceName = lanFrame.deviceName
+                remoteScreenPeekImageData = lanFrame.data
+                remoteScreenPeekStatus = localized("已更新 \(lanFrame.deviceName) 画面")
+                return .success(
+                    RemoteScreenSnapshotResult(
+                        imageData: lanFrame.data,
+                        mimeType: "image/jpeg",
+                        deviceId: lanFrame.deviceId,
+                        deviceName: lanFrame.deviceName,
+                        savedPath: savedPath
+                    )
+                )
+            }
+        }
+
         do {
             let response = try await client.requestRemoteScreenPeek(
                 deviceId: deviceId,
@@ -1051,8 +1086,15 @@ extension MacGatewayStore {
                 scoped.pairingDeviceId = connection.deviceId
                 return scoped
             }
+            let returnResultHandoffs = scopedHandoffs.filter(\.isReturnResult)
+            let continueHandoffs = scopedHandoffs.filter { !$0.isReturnResult }
+            for item in returnResultHandoffs {
+                if !(await applyReturnResultHandoff(item)) {
+                    cardsSaved = false
+                }
+            }
             incomingHandoffs = CrossDeviceInboxDeduplicator.mergeByID(
-                incoming: scopedHandoffs,
+                incoming: continueHandoffs,
                 existing: incomingHandoffs,
                 isRetained: { $0.expiresAtMs > response.now },
                 orderBy: { $0.createdAtMs > $1.createdAtMs }
@@ -1101,7 +1143,7 @@ extension MacGatewayStore {
                         cardsSaved = false
                     }
                 }
-                for item in scopedHandoffs where resetVisibleHandoffs {
+                for item in continueHandoffs where resetVisibleHandoffs {
                     let cardId = "handoff:in:\(item.id)"
                     guard cardHistory[cardId] == nil else { continue }
                     let card = CrossDeviceCard(
@@ -1127,24 +1169,39 @@ extension MacGatewayStore {
                         cardsSaved = false
                     }
                 }
-                for item in response.relayItems where item.kind == "file" || item.kind == "image" {
+                for item in response.relayItems where item.kind == "file" || item.kind == "image" || item.mimeType.lowercased().hasPrefix("video/") {
                     let cardId = "file:in:\(item.id)"
                     guard cardHistory[cardId] == nil else { continue }
-                    let card = CrossDeviceCard(
-                        kind: .file,
-                        cardId: cardId,
-                        sourceDeviceId: item.sourceDeviceId,
-                        sourceDeviceName: item.sourceDeviceName,
-                        title: item.filename ?? "跨设备文件",
-                        status: .done,
-                        createdAt: item.createdAtMs,
-                        payload: CrossDeviceCardPayload(
-                            name: item.filename ?? "未命名文件",
-                            mimeType: item.mimeType,
-                            sizeBytes: item.byteSize,
-                            relayId: item.id
+                    let isVideo = item.mimeType.lowercased().hasPrefix("video/")
+                    let card: CrossDeviceCard
+                    if isVideo {
+                        card = CrossDeviceCard(
+                            kind: .screen,
+                            cardId: cardId,
+                            sourceDeviceId: item.sourceDeviceId,
+                            sourceDeviceName: item.sourceDeviceName,
+                            title: item.filename ?? "\(item.sourceDeviceName) 录屏",
+                            status: .done,
+                            createdAt: item.createdAtMs,
+                            payload: CrossDeviceCardPayload(videoRef: item.id)
                         )
-                    )
+                    } else {
+                        card = CrossDeviceCard(
+                            kind: .file,
+                            cardId: cardId,
+                            sourceDeviceId: item.sourceDeviceId,
+                            sourceDeviceName: item.sourceDeviceName,
+                            title: item.filename ?? "跨设备文件",
+                            status: .done,
+                            createdAt: item.createdAtMs,
+                            payload: CrossDeviceCardPayload(
+                                name: item.filename ?? "未命名文件",
+                                mimeType: item.mimeType,
+                                sizeBytes: item.byteSize,
+                                relayId: item.id
+                            )
+                        )
+                    }
                     if await inserter(card, nil) {
                         guard self.client === client, !Task.isCancelled else { return false }
                         cardHistory[cardId] = item.expiresAtMs
@@ -1229,6 +1286,8 @@ extension MacGatewayStore {
             case let m where m.contains("png"): ext = "png"
             case let m where m.contains("jpeg"), let m where m.contains("jpg"): ext = "jpg"
             case let m where m.contains("webp"): ext = "webp"
+            case let m where m.contains("mp4"): ext = "mp4"
+            case let m where m.contains("quicktime"): ext = "mov"
             case let m where m.contains("pdf"): ext = "pdf"
             case let m where m.contains("wordprocessingml"): ext = "docx"
             case let m where m.contains("plain"): ext = "txt"
@@ -1343,24 +1402,18 @@ struct IOSCrossDeviceApprovalsBanner: View {
                 }
             } else {
                 HStack(spacing: 8) {
-                    if item.requiresLocalApproval {
-                        Label("请到 Mac 上处理", systemImage: "lock.shield")
-                            .font(.caption)
-                            .foregroundStyle(AmberTheme.muted)
-                    } else {
-                        Button(item.isHighRiskOrL3 ? "验证并批准" : "批准") {
-                            Task { _ = await store.resolveCrossDeviceApproval(item: item, decision: "approve") }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(busy)
-                        Button("拒绝", role: .destructive) {
-                            Task { _ = await store.resolveCrossDeviceApproval(item: item, decision: "deny") }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(busy)
+                    Button((item.isHighRiskOrL3 || item.requiresLocalApproval) ? "验证并批准" : "批准") {
+                        Task { _ = await store.resolveCrossDeviceApproval(item: item, decision: "approve") }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(busy)
+                    Button("拒绝", role: .destructive) {
+                        Task { _ = await store.resolveCrossDeviceApproval(item: item, decision: "deny") }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(busy)
                     Spacer()
                 }
             }

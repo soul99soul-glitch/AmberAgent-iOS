@@ -1,3 +1,5 @@
+import AVFoundation
+import AVKit
 import Foundation
 import SwiftUI
 import UIKit
@@ -62,10 +64,13 @@ final class IOSCrossDeviceCardActionRouter {
 
     var onRefreshScreen: ((CrossDeviceCard) async -> Void)?
     var onLoadFile: ((CrossDeviceCard) async -> URL?)?
+    var onLoadVideo: ((CrossDeviceCard) async -> URL?)?
+    var onLoadPoster: ((CrossDeviceCard) async -> UIImage?)?
     var onOpenFile: ((CrossDeviceCard) -> Void)?
     var onSendFileToAgent: ((CrossDeviceCard) async -> Void)?
     var onResolveApproval: ((CrossDeviceCard, String) async -> Void)?
     var onContinueHandoff: ((CrossDeviceCard) async -> Void)?
+    var onReturnHandoffResult: ((CrossDeviceCard) async -> Void)?
 }
 
 // MARK: - Unified Interactive `crossDeviceCard` SwiftUI View (iOS)
@@ -79,6 +84,11 @@ struct IOSCrossDeviceCardView: View {
     @State private var isBusy = false
     @State private var presentingFullScreenImage = false
     @State private var loadedScreenImage: UIImage?
+    @State private var loadedPosterImage: UIImage?
+    @State private var resolvedVideoURL: URL?
+    @State private var activeVideoPlayer: AVPlayer?
+    @State private var presentingVideoPlayer = false
+    @State private var isLoadingVideo = false
     @State private var resultImages: [String: UIImage] = [:]
 
     private var baseAgentName: String {
@@ -134,11 +144,11 @@ struct IOSCrossDeviceCardView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.crossDeviceCard.\(card.kind.rawValue)")
-        .task(id: card.payload.imageRef) {
-            loadedScreenImage = card.payload.imageRef.flatMap { UIImage(contentsOfFile: $0) }
+        .task(id: screenAssetTaskKey) {
+            await loadScreenMediaAssets()
         }
         .sheet(isPresented: $presentingFullScreenImage) {
-            if let image = loadedScreenImage {
+            if let image = loadedScreenImage ?? loadedPosterImage {
                 NavigationStack {
                     ZStack {
                         Color.black.ignoresSafeArea()
@@ -154,6 +164,80 @@ struct IOSCrossDeviceCardView: View {
                             Button("完成") { presentingFullScreenImage = false }
                         }
                     }
+                }
+            }
+        }
+        .sheet(isPresented: $presentingVideoPlayer, onDismiss: {
+            activeVideoPlayer?.pause()
+            activeVideoPlayer = nil
+        }) {
+            if let player = activeVideoPlayer {
+                NavigationStack {
+                    VideoPlayer(player: player)
+                        .ignoresSafeArea(edges: .bottom)
+                        .onAppear { player.play() }
+                        .onDisappear { player.pause() }
+                        .navigationTitle(card.title)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("完成") { presentingVideoPlayer = false }
+                            }
+                        }
+                }
+            }
+        }
+    }
+
+    private var screenAssetTaskKey: String {
+        "\(card.cardId)|\(card.payload.imageRef ?? "")|\(card.payload.videoRef ?? "")|\(card.payload.posterRef ?? "")"
+    }
+
+    private func loadScreenMediaAssets() async {
+        guard card.kind == .screen else { return }
+        if let imageRef = card.payload.imageRef, !imageRef.isEmpty,
+           FileManager.default.fileExists(atPath: imageRef) {
+            loadedScreenImage = UIImage(contentsOfFile: imageRef)
+        } else {
+            loadedScreenImage = nil
+        }
+
+        if let posterRef = card.payload.posterRef, !posterRef.isEmpty {
+            if FileManager.default.fileExists(atPath: posterRef) {
+                loadedPosterImage = UIImage(contentsOfFile: posterRef)
+            } else {
+                loadedPosterImage = await IOSCrossDeviceCardActionRouter.shared.onLoadPoster?(card)
+            }
+        } else {
+            loadedPosterImage = nil
+        }
+
+        if let videoRef = card.payload.videoRef, !videoRef.isEmpty {
+            if FileManager.default.fileExists(atPath: videoRef) {
+                let url = URL(fileURLWithPath: videoRef)
+                resolvedVideoURL = url
+                if loadedPosterImage == nil {
+                    loadedPosterImage = await Self.extractVideoFirstFrame(from: url)
+                }
+            } else {
+                resolvedVideoURL = nil
+            }
+        } else {
+            resolvedVideoURL = nil
+        }
+    }
+
+    private static func extractVideoFirstFrame(from url: URL) async -> UIImage? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 960, height: 960)
+        return try? await withCheckedThrowingContinuation { continuation in
+            generator.generateCGImageAsynchronously(for: .zero) { cgImage, _, error in
+                if let cgImage {
+                    continuation.resume(returning: UIImage(cgImage: cgImage))
+                } else {
+                    continuation.resume(returning: nil)
                 }
             }
         }
@@ -179,11 +263,12 @@ struct IOSCrossDeviceCardView: View {
 
     private var kindSymbol: String {
         switch card.kind {
-        case .screen: return "display"
+        case .screen: return card.payload.videoRef?.isEmpty == false ? "video" : "display"
         case .result: return "checkmark.circle"
         case .file: return "doc.fill"
         case .approval: return "checkmark.shield"
         case .handoff: return "arrow.triangle.branch"
+        case .orchestration: return "point.3.connected.trianglepath.dotted"
         }
     }
 
@@ -277,12 +362,111 @@ struct IOSCrossDeviceCardView: View {
             approvalBody
         case .handoff:
             handoffBody
+        case .orchestration:
+            orchestrationBody
+        }
+    }
+
+    private var hasVideoRef: Bool {
+        card.payload.videoRef?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    private var formattedVideoDuration: String? {
+        guard let ms = card.payload.durationMs, ms > 0 else { return nil }
+        let totalSeconds = max(1, Int((Double(ms) / 1000.0).rounded()))
+        let mins = totalSeconds / 60
+        let secs = totalSeconds % 60
+        return String(format: "%d:%02d", mins, secs)
+    }
+
+    private func openVideoPlayer() {
+        guard !isLoadingVideo else { return }
+        if let url = resolvedVideoURL, FileManager.default.fileExists(atPath: url.path) {
+            activeVideoPlayer = AVPlayer(url: url)
+            presentingVideoPlayer = true
+            return
+        }
+        isLoadingVideo = true
+        Task {
+            defer { isLoadingVideo = false }
+            guard let url = await IOSCrossDeviceCardActionRouter.shared.onLoadVideo?(card) else { return }
+            resolvedVideoURL = url
+            if loadedPosterImage == nil {
+                loadedPosterImage = await Self.extractVideoFirstFrame(from: url)
+            }
+            activeVideoPlayer = AVPlayer(url: url)
+            presentingVideoPlayer = true
         }
     }
 
     @ViewBuilder
     private var screenBody: some View {
-        if let image = loadedScreenImage {
+        if hasVideoRef {
+            Button {
+                openVideoPlayer()
+            } label: {
+                ZStack {
+                    if let poster = loadedPosterImage ?? loadedScreenImage {
+                        Image(uiImage: poster)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: 240, alignment: .center)
+                    } else {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(AmberTheme.surface2)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 168)
+                    }
+
+                    Color.black.opacity(0.22)
+
+                    if isLoadingVideo {
+                        ProgressView()
+                            .tint(.white)
+                            .padding(14)
+                            .background(.ultraThinMaterial, in: Circle())
+                    } else {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 46, height: 46)
+                            .background(.black.opacity(0.55), in: Circle())
+                            .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 0.75))
+                    }
+
+                    if let durationText = formattedVideoDuration {
+                        VStack {
+                            Spacer()
+                            HStack {
+                                Spacer()
+                                Text(verbatim: durationText)
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(.black.opacity(0.65), in: Capsule())
+                                    .padding(8)
+                            }
+                        }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5)
+                )
+            }
+            .buttonStyle(.plain)
+
+            HStack(spacing: 8) {
+                primaryCapsuleButton(isLoadingVideo ? "加载中…" : "播放视频", disabled: isLoadingVideo) {
+                    openVideoPlayer()
+                }
+                if loadedPosterImage != nil || loadedScreenImage != nil {
+                    secondaryCapsuleButton("查看首帧") { presentingFullScreenImage = true }
+                }
+            }
+        } else if let image = loadedScreenImage ?? loadedPosterImage {
             Button {
                 presentingFullScreenImage = true
             } label: {
@@ -297,6 +481,21 @@ struct IOSCrossDeviceCardView: View {
                     .frame(maxWidth: .infinity, maxHeight: 240, alignment: .leading)
             }
             .buttonStyle(.plain)
+
+            HStack(spacing: 8) {
+                secondaryCapsuleButton("查看大图") { presentingFullScreenImage = true }
+                if card.payload.imageRef?.isEmpty == false,
+                   MacGatewayStore.shared.cloudFeatureAvailability.screenPeekSupported {
+                    primaryCapsuleButton(isBusy ? "刷新中…" : "再看一次", disabled: isBusy) {
+                        guard !isBusy else { return }
+                        isBusy = true
+                        Task {
+                            await IOSCrossDeviceCardActionRouter.shared.onRefreshScreen?(card)
+                            isBusy = false
+                        }
+                    }
+                }
+            }
         } else {
             HStack(spacing: 8) {
                 Image(systemName: "photo")
@@ -310,18 +509,16 @@ struct IOSCrossDeviceCardView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 12)
             .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        HStack(spacing: 8) {
-            if loadedScreenImage != nil {
-                secondaryCapsuleButton("查看大图") { presentingFullScreenImage = true }
-            }
+
             if MacGatewayStore.shared.cloudFeatureAvailability.screenPeekSupported {
-                primaryCapsuleButton(isBusy ? "刷新中…" : "再看一次", disabled: isBusy) {
-                    guard !isBusy else { return }
-                    isBusy = true
-                    Task {
-                        await IOSCrossDeviceCardActionRouter.shared.onRefreshScreen?(card)
-                        isBusy = false
+                HStack(spacing: 8) {
+                    primaryCapsuleButton(isBusy ? "刷新中…" : "再看一次", disabled: isBusy) {
+                        guard !isBusy else { return }
+                        isBusy = true
+                        Task {
+                            await IOSCrossDeviceCardActionRouter.shared.onRefreshScreen?(card)
+                            isBusy = false
+                        }
                     }
                 }
             }
@@ -460,37 +657,24 @@ struct IOSCrossDeviceCardView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         if effectiveStatus == .pending {
-            if card.payload.requiresLocalApproval == true {
-                HStack(spacing: 6) {
-                    Image(systemName: "laptopcomputer")
-                        .font(.caption.weight(.semibold))
-                    Text(verbatim: "请到 Mac 上处理")
-                        .font(.footnote.weight(.medium))
-                }
-                .foregroundStyle(MacDelegationSemanticInk.warning)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    MacDelegationSemanticInk.warning.opacity(colorScheme == .dark ? 0.16 : 0.10),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
-            } else {
-                HStack(spacing: 8) {
-                    primaryCapsuleButton("批准", disabled: isBusy) {
-                        guard !isBusy else { return }
-                        isBusy = true
-                        Task {
-                            await IOSCrossDeviceCardActionRouter.shared.onResolveApproval?(card, "approve")
-                            isBusy = false
-                        }
+            // Phase 2 D6: Remote biometric approval is allowed in foreground for L3 / requiresLocalApproval items.
+            let needsBiometric = (card.payload.requiresLocalApproval == true)
+                || (card.payload.riskLevel?.uppercased() == "L3")
+            HStack(spacing: 8) {
+                primaryCapsuleButton(needsBiometric ? "验证并批准" : "批准", disabled: isBusy) {
+                    guard !isBusy else { return }
+                    isBusy = true
+                    Task {
+                        await IOSCrossDeviceCardActionRouter.shared.onResolveApproval?(card, "approve")
+                        isBusy = false
                     }
-                    destructiveCapsuleButton("拒绝", disabled: isBusy) {
-                        guard !isBusy else { return }
-                        isBusy = true
-                        Task {
-                            await IOSCrossDeviceCardActionRouter.shared.onResolveApproval?(card, "deny")
-                            isBusy = false
-                        }
+                }
+                destructiveCapsuleButton("拒绝", disabled: isBusy) {
+                    guard !isBusy else { return }
+                    isBusy = true
+                    Task {
+                        await IOSCrossDeviceCardActionRouter.shared.onResolveApproval?(card, "deny")
+                        isBusy = false
                     }
                 }
             }
@@ -500,6 +684,7 @@ struct IOSCrossDeviceCardView: View {
     @ViewBuilder
     private var handoffBody: some View {
         let isIncoming = card.payload.direction == "in"
+        let isAcceptedHandoff = isIncoming && effectiveStatus == .done && card.cardId.hasPrefix("handoff:accepted:")
         if let summary = card.payload.summary, !summary.isEmpty {
             Text(verbatim: summary)
                 .font(.footnote)
@@ -524,10 +709,171 @@ struct IOSCrossDeviceCardView: View {
                     }
                 }
             }
+        } else if isAcceptedHandoff && MacGatewayStore.shared.cloudFeatureAvailability.handoffSupported {
+            HStack(spacing: 8) {
+                Text(verbatim: "来自 \(card.sourceDeviceName)")
+                    .font(.caption)
+                    .foregroundStyle(AmberTheme.muted)
+                Spacer(minLength: 4)
+                secondaryCapsuleButton(isBusy ? "带回中…" : "把结果带回 \(card.sourceDeviceName)", disabled: isBusy) {
+                    guard !isBusy else { return }
+                    isBusy = true
+                    Task {
+                        await IOSCrossDeviceCardActionRouter.shared.onReturnHandoffResult?(card)
+                        isBusy = false
+                    }
+                }
+            }
         } else if !isIncoming {
             Text(verbatim: "已交给 \(card.sourceDeviceName)")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(AmberTheme.muted)
+        }
+    }
+
+    @ViewBuilder
+    private var orchestrationBody: some View {
+        let steps = card.payload.steps ?? []
+        if !steps.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(steps.enumerated()), id: \.element.id) { index, step in
+                    if index > 0 {
+                        Divider().overlay(AmberTheme.borderSoft)
+                    }
+                    HStack(alignment: .top, spacing: 10) {
+                        orchestrationStepIcon(for: step.status)
+                            .frame(width: 18, height: 18)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(verbatim: step.title)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(AmberTheme.foreground)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if let deviceName = step.targetDeviceName, !deviceName.isEmpty {
+                                    Text(verbatim: deviceName)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(AmberTheme.muted)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(AmberTheme.surface, in: Capsule())
+                                }
+                                Spacer(minLength: 4)
+                                Text(verbatim: step.statusDisplayText)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(orchestrationStepColor(for: step.status))
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            if let summary = step.outputSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !summary.isEmpty {
+                                Text(verbatim: summary)
+                                    .font(.caption)
+                                    .foregroundStyle(AmberTheme.foreground2)
+                                    .lineLimit(3)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(10)
+            .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+
+        if let finalResult = card.payload.finalResult {
+            if let summary = finalResult.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                Text(verbatim: summary)
+                    .font(.footnote)
+                    .foregroundStyle(AmberTheme.foreground)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if let attachments = finalResult.attachments, !attachments.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(attachments) { item in
+                        if let preview = resultImages[item.id] {
+                            Image(uiImage: preview)
+                                .resizable()
+                                .scaledToFit()
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5)
+                                )
+                                .frame(maxWidth: .infinity, maxHeight: 180, alignment: .leading)
+                        }
+                        Button {
+                            IOSCrossDeviceCardActionRouter.shared.onOpenFile?(card.fileCard(for: item))
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: item.mimeType.hasPrefix("image/") ? "photo" : "doc.text")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(AmberTheme.accent)
+                                Text(verbatim: item.name)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(AmberTheme.foreground)
+                                    .lineLimit(1)
+                                Spacer(minLength: 6)
+                                if let size = item.sizeBytes, size > 0 {
+                                    Text(verbatim: CrossDeviceCard.formatByteSize(size))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(AmberTheme.muted)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .task(id: item.id) {
+                            guard item.mimeType.hasPrefix("image/"), resultImages[item.id] == nil,
+                                  let url = await IOSCrossDeviceCardActionRouter.shared.onLoadFile?(card.fileCard(for: item)) else { return }
+                            resultImages[item.id] = UIImage(contentsOfFile: url.path)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func orchestrationStepIcon(for status: String) -> some View {
+        switch status {
+        case "running":
+            ProgressView()
+                .controlSize(.mini)
+                .tint(AmberTheme.accent)
+        case "done":
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(MacDelegationSemanticInk.success)
+        case "failed":
+            Image(systemName: "xmark.circle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(MacDelegationSemanticInk.danger)
+        case "waiting_approval":
+            Image(systemName: "exclamationmark.shield.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(MacDelegationSemanticInk.warning)
+        case "skipped":
+            Image(systemName: "minus.circle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AmberTheme.muted)
+        default:
+            Image(systemName: "circle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AmberTheme.muted)
+        }
+    }
+
+    private func orchestrationStepColor(for status: String) -> Color {
+        switch status {
+        case "done": return MacDelegationSemanticInk.success
+        case "running": return AmberTheme.accent
+        case "waiting_approval": return MacDelegationSemanticInk.warning
+        case "failed": return MacDelegationSemanticInk.danger
+        default: return AmberTheme.muted
         }
     }
 }

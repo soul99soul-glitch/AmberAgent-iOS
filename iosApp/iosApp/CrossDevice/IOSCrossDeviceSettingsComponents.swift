@@ -365,52 +365,54 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
             defer { isSendingFile = false }
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+            let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+            guard fileSize > 0 else {
                 store.notice = MacGatewayStore.Notice(text: "无法读取所选文件，请重试", isError: true)
                 return
             }
-            guard data.count <= MacGatewayClient.relayMaxDecodedBytes else {
-                store.notice = MacGatewayStore.Notice(text: "文件超过 8 MB 限制，暂不支持发送", isError: true)
-                return
-            }
-            guard let client = store.client else {
+            guard store.client != nil else {
                 store.notice = MacGatewayStore.Notice(text: "请先连接 Amber 云端后再发送文件", isError: true)
                 return
             }
             let mime = UTType(filenameExtension: url.pathExtension.lowercased())?.preferredMIMEType ?? "application/octet-stream"
-            let kind = mime.hasPrefix("image/") ? "image" : "file"
             do {
-                let meta = try await client.createRelayItem(
-                    IOSRelayItemCreateRequest(
-                        kind: kind,
-                        targetDeviceId: device.deviceId,
-                        mimeType: mime,
-                        filename: url.lastPathComponent,
-                        dataBase64: data.base64EncodedString(),
-                        ttlSeconds: 900
-                    )
+                let outcome = try await store.sendFileWithLanFallback(
+                    deviceId: device.deviceId,
+                    fileURL: url,
+                    filename: url.lastPathComponent,
+                    mimeType: mime
                 )
-                let saved = MacGatewayStore.persistCrossDeviceMedia(data: data, mimeType: mime, preferredName: url.lastPathComponent)
+                let saved: String?
+                if fileSize <= Int64(MacGatewayClient.relayMaxDecodedBytes), let data = try? Data(contentsOf: url) {
+                    let path = MacGatewayStore.persistCrossDeviceMedia(data: data, mimeType: mime, preferredName: url.lastPathComponent)
+                    saved = path.isEmpty ? nil : path
+                } else {
+                    saved = nil
+                }
+                let cardIdSuffix = outcome.relayId ?? outcome.ticketId ?? UUID().uuidString.lowercased()
                 let card = CrossDeviceCard(
                     kind: .file,
-                    cardId: "file:out:\(meta.id)",
+                    cardId: "file:out:\(cardIdSuffix)",
                     sourceDeviceId: device.deviceId,
                     sourceDeviceName: device.name,
                     title: url.lastPathComponent,
                     status: .done,
-                    createdAt: meta.createdAtMs,
+                    createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
                     payload: CrossDeviceCardPayload(
                         name: url.lastPathComponent,
                         mimeType: mime,
-                        sizeBytes: Int64(data.count),
-                        relayId: meta.id,
+                        sizeBytes: outcome.byteSize,
+                        relayId: outcome.relayId,
                         localPath: saved
                     )
                 )
                 _ = await store.activeCrossDeviceCardInserter?(card, nil)
-                store.notice = MacGatewayStore.Notice(text: "已发送「\(url.lastPathComponent)」到 \(device.name)", isError: false)
+                let suffix = outcome.usedLanAccel ? "（局域网加速）" : ""
+                store.notice = MacGatewayStore.Notice(text: "已发送「\(url.lastPathComponent)」到 \(device.name)\(suffix)", isError: false)
             } catch MacGatewayError.notFound {
                 store.cloudFeatureAvailability.relaySupported = false
+            } catch let lanError as CrossDeviceLanAccelError {
+                store.notice = MacGatewayStore.Notice(text: lanError.localizedDescription, isError: true)
             } catch {
                 store.notice = MacGatewayStore.Notice(text: "发送文件失败，请重试", isError: true)
             }

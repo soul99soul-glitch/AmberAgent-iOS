@@ -1,0 +1,424 @@
+import Foundation
+
+// MARK: - Phase 2 §3.3 LAN Acceleration Data-Plane Client (Files > 8 MiB & Low-Latency Screen Peek)
+
+enum CrossDeviceLanAccelError: LocalizedError, Equatable, Sendable {
+    case unavailable
+    case fileTooLargeForCloud
+    case fileExceedsLanLimit
+    case unauthorized
+    case expired
+    case failed
+
+    var errorDescription: String? {
+        switch self {
+        case .fileTooLargeForCloud:
+            return "文件超过 8 MB，请在与 Mac 处于同一局域网时重试"
+        case .fileExceedsLanLimit:
+            return "单文件大小超过 512 MB 上限"
+        case .unavailable, .unauthorized, .expired, .failed:
+            return "局域网直连暂不可用"
+        }
+    }
+}
+
+extension MacGatewayClient {
+    /// Phase 2 §3.3: Requests a short-lived one-time LAN data-plane ticket from the cloud control plane.
+    func requestLanTicket(
+        targetDeviceId: String,
+        request: CrossDeviceLanTicketRequest
+    ) async throws -> CrossDeviceLanTicketResponse {
+        let encodedId = targetDeviceId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? targetDeviceId
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let body = try encoder.encode(request)
+        let response = try await requestData("POST", "/v2/devices/\(encodedId)/lan-ticket", bodyData: body, slow: false)
+        switch response.status {
+        case 200..<300:
+            return try JSONDecoder().decode(CrossDeviceLanTicketResponse.self, from: response.data)
+        case 401:
+            throw MacGatewayError.unauthorized
+        case 404:
+            throw MacGatewayError.notFound
+        default:
+            let message = Self.extractErrorMessage(from: response.data) ?? "暂时无法建立局域网加速通道"
+            throw MacGatewayError.server(message)
+        }
+    }
+}
+
+/// Strictly data-plane-only LAN client (port 47823 self-signed HTTPS with SPKI pinning & 1.5s connect timeout).
+/// Never performs pairing, device token validation, approvals, or control-plane RPCs.
+struct IOSCrossDeviceLanAccelerator: Sendable {
+    typealias RawTransport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    typealias UploadFileTransport = @Sendable (URLRequest, URL) async throws -> (Data, URLResponse)
+
+    static let maxLanFileBytes: Int64 = 512 * 1024 * 1024
+    static let connectTimeoutSeconds: TimeInterval = 1.5
+
+    let rawTransport: RawTransport?
+    let uploadFileTransport: UploadFileTransport?
+
+    init(
+        rawTransport: RawTransport? = nil,
+        uploadFileTransport: UploadFileTransport? = nil
+    ) {
+        self.rawTransport = rawTransport
+        self.uploadFileTransport = uploadFileTransport
+    }
+
+    func fetchScreenFrame(
+        ticket: CrossDeviceLanTicketResponse,
+        maxEdgePx: Int = 1280
+    ) async throws -> Data {
+        guard ticket.lanAccel.enabled, !ticket.lanAccel.addresses.isEmpty else {
+            throw CrossDeviceLanAccelError.unavailable
+        }
+        let encodedTicket = ticket.ticketId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ticket.ticketId
+        let path = "/lan/v1/screen/\(encodedTicket)?maxEdgePx=\(min(max(256, maxEdgePx), 2048))"
+        let (data, status) = try await performRequest(
+            method: "GET",
+            path: path,
+            ticket: ticket,
+            headers: ["Accept": "image/jpeg"],
+            body: nil,
+            uploadFileURL: nil
+        )
+        try validateStatus(status)
+        guard !data.isEmpty else { throw CrossDeviceLanAccelError.failed }
+        return data
+    }
+
+    func uploadFile(
+        ticket: CrossDeviceLanTicketResponse,
+        fileURL: URL,
+        mimeType: String,
+        filename: String
+    ) async throws {
+        guard ticket.lanAccel.enabled, !ticket.lanAccel.addresses.isEmpty else {
+            throw CrossDeviceLanAccelError.unavailable
+        }
+        let fileSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        guard fileSize > 0, fileSize <= Self.maxLanFileBytes else {
+            throw CrossDeviceLanAccelError.fileExceedsLanLimit
+        }
+        let encodedTicket = ticket.ticketId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ticket.ticketId
+        let (_, status) = try await performRequest(
+            method: "PUT",
+            path: "/lan/v1/transfers/\(encodedTicket)",
+            ticket: ticket,
+            headers: [
+                "Content-Type": mimeType,
+                "X-Amber-Filename": filename
+            ],
+            body: nil,
+            uploadFileURL: fileURL
+        )
+        try validateStatus(status)
+    }
+
+    func uploadData(
+        ticket: CrossDeviceLanTicketResponse,
+        data: Data,
+        mimeType: String,
+        filename: String
+    ) async throws {
+        guard ticket.lanAccel.enabled, !ticket.lanAccel.addresses.isEmpty else {
+            throw CrossDeviceLanAccelError.unavailable
+        }
+        guard !data.isEmpty, Int64(data.count) <= Self.maxLanFileBytes else {
+            throw CrossDeviceLanAccelError.fileExceedsLanLimit
+        }
+        let encodedTicket = ticket.ticketId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ticket.ticketId
+        let (_, status) = try await performRequest(
+            method: "PUT",
+            path: "/lan/v1/transfers/\(encodedTicket)",
+            ticket: ticket,
+            headers: [
+                "Content-Type": mimeType,
+                "X-Amber-Filename": filename
+            ],
+            body: data,
+            uploadFileURL: nil
+        )
+        try validateStatus(status)
+    }
+
+    func downloadData(ticket: CrossDeviceLanTicketResponse) async throws -> Data {
+        guard ticket.lanAccel.enabled, !ticket.lanAccel.addresses.isEmpty else {
+            throw CrossDeviceLanAccelError.unavailable
+        }
+        let encodedTicket = ticket.ticketId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ticket.ticketId
+        let (data, status) = try await performRequest(
+            method: "GET",
+            path: "/lan/v1/transfers/\(encodedTicket)",
+            ticket: ticket,
+            headers: [:],
+            body: nil,
+            uploadFileURL: nil
+        )
+        try validateStatus(status)
+        guard !data.isEmpty else { throw CrossDeviceLanAccelError.failed }
+        return data
+    }
+
+    private func validateStatus(_ status: Int) throws {
+        switch status {
+        case 200..<300:
+            return
+        case 401:
+            throw CrossDeviceLanAccelError.unauthorized
+        case 410:
+            throw CrossDeviceLanAccelError.expired
+        default:
+            throw CrossDeviceLanAccelError.failed
+        }
+    }
+
+    private func performRequest(
+        method: String,
+        path: String,
+        ticket: CrossDeviceLanTicketResponse,
+        headers: [String: String],
+        body: Data?,
+        uploadFileURL: URL?
+    ) async throws -> (Data, Int) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        if ticket.expiresAtMs > 0 && nowMs >= ticket.expiresAtMs {
+            throw CrossDeviceLanAccelError.expired
+        }
+        let session: URLSession? = (rawTransport == nil && uploadFileTransport == nil)
+            ? Self.makePinnedSession(fingerprint: ticket.lanAccel.spkiFingerprint)
+            : nil
+        defer { session?.invalidateAndCancel() }
+
+        var lastError: Error = CrossDeviceLanAccelError.unavailable
+        for rawAddress in ticket.lanAccel.addresses {
+            try Task.checkCancellation()
+            let address = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !address.isEmpty else { continue }
+            let host = address.contains(":") ? "[\(address)]" : address
+            guard let url = URL(string: "https://\(host):\(ticket.lanAccel.port)\(path)") else { continue }
+
+            var request = URLRequest(url: url)
+            request.httpMethod = method
+            request.timeoutInterval = Self.connectTimeoutSeconds
+            request.setValue("\(ticket.ticketId).\(ticket.secret)", forHTTPHeaderField: "X-Amber-Lan-Ticket")
+            for (k, v) in headers {
+                request.setValue(v, forHTTPHeaderField: k)
+            }
+            if let body {
+                request.httpBody = body
+            }
+
+            do {
+                let data: Data
+                let response: URLResponse
+                if let uploadFileURL {
+                    if let uploadFileTransport {
+                        (data, response) = try await uploadFileTransport(request, uploadFileURL)
+                    } else if let rawTransport {
+                        let loaded = try Data(contentsOf: uploadFileURL)
+                        var reqWithBody = request
+                        reqWithBody.httpBody = loaded
+                        (data, response) = try await rawTransport(reqWithBody)
+                    } else if let session {
+                        (data, response) = try await session.upload(for: request, fromFile: uploadFileURL)
+                    } else {
+                        throw CrossDeviceLanAccelError.unavailable
+                    }
+                } else if let rawTransport {
+                    (data, response) = try await rawTransport(request)
+                } else if let session {
+                    (data, response) = try await session.data(for: request)
+                } else {
+                    throw CrossDeviceLanAccelError.unavailable
+                }
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if status == 401 || status == 410 || (200..<300).contains(status) {
+                    return (data, status)
+                }
+                lastError = CrossDeviceLanAccelError.failed
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                lastError = error
+                continue
+            }
+        }
+        throw lastError
+    }
+
+    private static func makePinnedSession(fingerprint: String) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = connectTimeoutSeconds
+        config.timeoutIntervalForResource = 120
+        config.waitsForConnectivity = false
+        return URLSession(
+            configuration: config,
+            delegate: MacGatewayPinningDelegate(fingerprint: fingerprint),
+            delegateQueue: nil
+        )
+    }
+}
+
+// MARK: - MacGatewayStore LAN Acceleration & Cloud-Routed Mac Helpers
+
+extension MacGatewayStore {
+    /// An online macOS device connected to the paired Amber Cloud (Phase 2 C).
+    var onlineCloudMacDevice: IOSPairedDeviceCapabilitiesSnapshot? {
+        pairedDevicesCapabilities.first { $0.platform.lowercased() == "macos" && $0.live }
+    }
+
+    /// Any macOS device visible under the paired Amber Cloud (online or recently seen).
+    var anyCloudMacDevice: IOSPairedDeviceCapabilitiesSnapshot? {
+        pairedDevicesCapabilities.first { $0.platform.lowercased() == "macos" }
+    }
+
+    /// Phase 2 §3.4: Dual-paired users or Cloud-only users with an online Mac automatically route Mac actions through Cloud.
+    var shouldRouteMacThroughCloud: Bool {
+        hasCloudConnection && cloudFeatureAvailability.deviceCallsSupported && onlineCloudMacDevice != nil
+    }
+
+    /// Whether the composer & delegation surfaces can target Mac (either via Cloud Mac device or legacy direct Mac slot).
+    var hasEffectiveMacTarget: Bool {
+        hasMacConnection || shouldRouteMacThroughCloud
+    }
+
+    /// Attempts a fast (1.5s cap) LAN direct screen peek before falling back to Cloud `/v2/devices/screen-peek`.
+    func tryLanAcceleratedScreenPeek(
+        deviceId: String?,
+        maxEdgePx: Int = 1280,
+        accelerator: IOSCrossDeviceLanAccelerator = IOSCrossDeviceLanAccelerator()
+    ) async -> (data: Data, deviceId: String, deviceName: String)? {
+        guard endpointRole == .cloud,
+              cloudFeatureAvailability.lanTicketSupported,
+              let client else { return nil }
+        let target: IOSPairedDeviceCapabilitiesSnapshot?
+        if let deviceId, !deviceId.isEmpty {
+            target = pairedDevicesCapabilities.first { $0.deviceId == deviceId }
+        } else {
+            target = pairedDevicesCapabilities.first { $0.live && $0.lanAccel?.enabled == true && CrossDeviceCapabilityDisplay.supportsScreenSnapshot($0.tools) }
+        }
+        guard let target, target.lanAccel?.enabled == true else { return nil }
+        do {
+            let ticket = try await client.requestLanTicket(
+                targetDeviceId: target.deviceId,
+                request: CrossDeviceLanTicketRequest(scope: "screen_peek")
+            )
+            guard self.client === client else { return nil }
+            let jpeg = try await accelerator.fetchScreenFrame(ticket: ticket, maxEdgePx: maxEdgePx)
+            return (jpeg, target.deviceId, target.deviceName)
+        } catch MacGatewayError.notFound {
+            if self.client === client {
+                cloudFeatureAvailability.lanTicketSupported = false
+            }
+            return nil
+        } catch {
+            // Silent fallback to cloud channel per §3.3.
+            return nil
+        }
+    }
+
+    struct CrossDeviceFileTransferOutcome: Equatable, Sendable {
+        var usedLanAccel: Bool
+        var relayId: String?
+        var ticketId: String?
+        var byteSize: Int64
+    }
+
+    /// Phase 2 §3.3: Sends a file to `deviceId` using LAN accel when eligible (required for > 8 MiB,
+    /// fast-path with automatic 1.5s fallback to Cloud `/v2/relay/items` for ≤ 8 MiB).
+    func sendFileWithLanFallback(
+        deviceId: String,
+        fileURL: URL? = nil,
+        data: Data? = nil,
+        filename: String,
+        mimeType: String,
+        accelerator: IOSCrossDeviceLanAccelerator = IOSCrossDeviceLanAccelerator()
+    ) async throws -> CrossDeviceFileTransferOutcome {
+        guard endpointRole == .cloud, let client else {
+            throw MacGatewayError.server(localized("请先连接 Amber 云端后再发送文件"))
+        }
+        let byteSize: Int64
+        if let fileURL, let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 {
+            byteSize = Int64(size)
+        } else if let data {
+            byteSize = Int64(data.count)
+        } else {
+            throw MacGatewayError.server(localized("无法读取所选文件，请重试"))
+        }
+        guard byteSize <= IOSCrossDeviceLanAccelerator.maxLanFileBytes else {
+            throw CrossDeviceLanAccelError.fileExceedsLanLimit
+        }
+
+        let requiresLan = byteSize > Int64(MacGatewayClient.relayMaxDecodedBytes)
+        let targetDevice = pairedDevicesCapabilities.first { $0.deviceId == deviceId }
+        let canAttemptLan = cloudFeatureAvailability.lanTicketSupported
+            && (requiresLan || targetDevice?.lanAccel?.enabled == true)
+
+        if canAttemptLan {
+            do {
+                let ticket = try await client.requestLanTicket(
+                    targetDeviceId: deviceId,
+                    request: CrossDeviceLanTicketRequest(
+                        scope: "file_upload",
+                        sizeBytes: byteSize,
+                        mimeType: mimeType,
+                        filename: filename
+                    )
+                )
+                if let fileURL {
+                    try await accelerator.uploadFile(ticket: ticket, fileURL: fileURL, mimeType: mimeType, filename: filename)
+                } else if let data {
+                    try await accelerator.uploadData(ticket: ticket, data: data, mimeType: mimeType, filename: filename)
+                }
+                return CrossDeviceFileTransferOutcome(
+                    usedLanAccel: true,
+                    relayId: nil,
+                    ticketId: ticket.ticketId,
+                    byteSize: byteSize
+                )
+            } catch MacGatewayError.notFound {
+                if self.client === client {
+                    cloudFeatureAvailability.lanTicketSupported = false
+                }
+                if requiresLan {
+                    throw CrossDeviceLanAccelError.fileTooLargeForCloud
+                }
+            } catch {
+                if requiresLan {
+                    throw CrossDeviceLanAccelError.fileTooLargeForCloud
+                }
+                // ≤ 8 MiB falls back silently to cloud relay below.
+            }
+        } else if requiresLan {
+            throw CrossDeviceLanAccelError.fileTooLargeForCloud
+        }
+
+        let payloadData: Data
+        if let data {
+            payloadData = data
+        } else if let fileURL, let loaded = try? Data(contentsOf: fileURL), !loaded.isEmpty {
+            payloadData = loaded
+        } else {
+            throw MacGatewayError.server(localized("无法读取所选文件，请重试"))
+        }
+        let kind = mimeType.lowercased().hasPrefix("image/") ? "image" : "file"
+        let meta = try await client.createRelayItem(
+            IOSRelayItemCreateRequest(
+                kind: kind,
+                targetDeviceId: deviceId,
+                mimeType: mimeType,
+                filename: filename,
+                dataBase64: payloadData.base64EncodedString(),
+                ttlSeconds: 900
+            )
+        )
+        return CrossDeviceFileTransferOutcome(
+            usedLanAccel: false,
+            relayId: meta.id,
+            ticketId: nil,
+            byteSize: Int64(payloadData.count)
+        )
+    }
+}

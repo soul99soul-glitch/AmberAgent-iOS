@@ -124,7 +124,7 @@ struct AmberHostSwitcherPill: View {
     @State private var didTriggerLongPress = false
 
     private var cloudPaired: Bool { gateway.hasCloudConnection }
-    private var macPaired: Bool { gateway.hasMacConnection }
+    private var macPaired: Bool { gateway.hasEffectiveMacTarget }
     private var hasAnyPaired: Bool { cloudPaired || macPaired }
 
     private var isInCloudMainDialogue: Bool {
@@ -288,6 +288,9 @@ struct AmberHostSwitcherPill: View {
         case .cloud:
             return gateway.endpointHealth(for: .cloud).semanticDotColor
         case .mac:
+            if gateway.shouldRouteMacThroughCloud {
+                return AmberTheme.accentGreen.opacity(0.85)
+            }
             return gateway.endpointHealth(for: .mac).semanticDotColor
         case .local:
             let cloudHealth = cloudPaired ? gateway.endpointHealth(for: .cloud) : nil
