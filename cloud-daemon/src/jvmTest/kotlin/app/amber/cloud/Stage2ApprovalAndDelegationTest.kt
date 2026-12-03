@@ -205,11 +205,11 @@ class Stage2ApprovalAndDelegationTest {
         assertEquals(true, approvalObj["requiresLocalApproval"]?.jsonPrimitive?.booleanOrNull)
         assertEquals("ssh_profile_create: prod.internal", approvalObj["targetSummary"]?.jsonPrimitive?.contentOrNull)
 
-        // Local-only requests stay pending even for a biometrically verified foreground client.
+        // D6 frozen rule: L3 Mac-local approval returns 403 when missing biometric/foreground proof,
+        // and succeeds (200) once paired native App + foreground + biometric are all satisfied.
         val deny403 = client.post("/v1/amber/decision") {
             bearerAuth(token)
             header("X-Amber-Trusted-Foreground", "true")
-            header("X-Amber-Biometric-Verified", "true")
             contentType(ContentType.Application.Json)
             setBody("""{"sessionKey":"${card.sessionKey}","toolCallId":"${card.toolCallId}","allow":true}""")
         }
@@ -221,6 +221,15 @@ class Stage2ApprovalAndDelegationTest {
         assertEquals("mac-studio", errJson["targetDevice"]?.jsonPrimitive?.contentOrNull)
         assertEquals(card.diffPreview, errJson["diffPreview"]?.jsonPrimitive?.contentOrNull)
         assertTrue(errJson["error"]?.jsonPrimitive?.contentOrNull.orEmpty().contains("L3"))
+
+        val allow200 = client.post("/v1/amber/decision") {
+            bearerAuth(token)
+            header("X-Amber-Trusted-Foreground", "true")
+            header("X-Amber-Biometric-Verified", "true")
+            contentType(ContentType.Application.Json)
+            setBody("""{"sessionKey":"${card.sessionKey}","toolCallId":"${card.toolCallId}","allow":true}""")
+        }
+        assertEquals(200, allow200.status.value)
     }
 
     @Test

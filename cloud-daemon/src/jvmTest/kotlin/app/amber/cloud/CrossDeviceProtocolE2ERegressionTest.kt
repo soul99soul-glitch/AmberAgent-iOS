@@ -1,56 +1,119 @@
 package app.amber.cloud
 
+import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.UIMessagePart
+import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
+import app.amber.cloud.gateway.ApnsConfig
+import app.amber.cloud.gateway.ApnsPushSender
 import app.amber.cloud.gateway.ApprovalResolveRequest
 import app.amber.cloud.gateway.ApprovalResolveResponse
+import app.amber.cloud.gateway.BoardItemDto
+import app.amber.cloud.gateway.BoardResponseDto
 import app.amber.cloud.gateway.ClientDeviceCallResponse
 import app.amber.cloud.gateway.CloudGatewayState
+import app.amber.cloud.gateway.CompositePushSender
+import app.amber.cloud.gateway.CrossDeviceEventBus
+import app.amber.cloud.gateway.CrossDeviceEventEnvelope
 import app.amber.cloud.gateway.CrossDeviceInboxResponse
+import app.amber.cloud.gateway.CrossDeviceOrchestrationCard
+import app.amber.cloud.gateway.DeviceApprovalReportRequest
+import app.amber.cloud.gateway.DeviceApprovalReportResponse
 import app.amber.cloud.gateway.DeviceCallPollItem
 import app.amber.cloud.gateway.DeviceCapabilitiesRequest
 import app.amber.cloud.gateway.DeviceCapabilitiesSnapshot
+import app.amber.cloud.gateway.DeviceExternalSessionsRequest
+import app.amber.cloud.gateway.DeviceTasksSnapshotRequest
 import app.amber.cloud.gateway.DeviceToolMailbox
+import app.amber.cloud.gateway.FcmConfig
+import app.amber.cloud.gateway.FcmPushSender
 import app.amber.cloud.gateway.HandoffCreateRequest
 import app.amber.cloud.gateway.HandoffDeleteResponse
 import app.amber.cloud.gateway.HandoffItem
 import app.amber.cloud.gateway.HandoffListResponse
 import app.amber.cloud.gateway.HandoffMessageAttachment
 import app.amber.cloud.gateway.HandoffRecentMessage
+import app.amber.cloud.gateway.HmsConfig
+import app.amber.cloud.gateway.HmsPushSender
+import app.amber.cloud.gateway.LanAccelConfig
+import app.amber.cloud.gateway.LanTicketIssueResponse
 import app.amber.cloud.gateway.PendingApprovalDto
 import app.amber.cloud.gateway.RelayItemCreateRequest
 import app.amber.cloud.gateway.RelayItemDeleteResponse
 import app.amber.cloud.gateway.RelayItemFull
 import app.amber.cloud.gateway.RelayItemMetadata
+import app.amber.cloud.gateway.ScheduleListResponseDto
+import app.amber.cloud.gateway.ScheduleSummaryDto
 import app.amber.cloud.gateway.SessionDto
+import app.amber.cloud.gateway.StatusResponseDto
 import app.amber.cloud.gateway.configureCloudGateway
+import app.amber.cloud.gateway.configureDialogueRoutes
+import app.amber.cloud.orchestration.CloudPrincipal
+import app.amber.cloud.orchestration.WorkItemState
+import app.amber.cloud.runtime.CloudAgentKernel
+import app.amber.cloud.runtime.CloudModelClient
+import com.sun.net.httpserver.HttpServer
 import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.client.request.HttpRequestData
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
+import io.ktor.client.request.prepareGet
 import io.ktor.client.request.put
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.Headers
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.TextContent
 import io.ktor.http.contentType
+import io.ktor.http.headersOf
+import io.ktor.server.application.call
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.get
+import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
+import io.ktor.utils.io.readLine
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.URI
 import java.nio.file.Files
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.spec.ECGenParameterSpec
 import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -1414,6 +1477,1652 @@ class CrossDeviceProtocolE2ERegressionTest {
             assertTrue(inbox3.relayItems.isEmpty())
             assertTrue(inbox3.callReceipts.isEmpty())
         } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // =========================================================================
+    // Phase 2 Protocol E2E Helpers & Scenarios S1–S11 (§7)
+    // =========================================================================
+
+    private data class SseFrame(
+        val id: String?,
+        val event: String?,
+        val data: String,
+    )
+
+    private class SseSubscription(
+        val headers: Headers,
+        val frames: Channel<SseFrame>,
+        val pings: Channel<String>,
+        private val job: Job,
+        private val parser: Json,
+    ) {
+        suspend fun nextEvent(expectedType: String? = null, timeoutMs: Long = 2_000L): CrossDeviceEventEnvelope =
+            withTimeout(timeoutMs) {
+                while (true) {
+                    val frame = frames.receive()
+                    val envelope = parser.decodeFromString<CrossDeviceEventEnvelope>(frame.data)
+                    assertEquals(envelope.eventSeq.toString(), frame.id)
+                    assertEquals(envelope.type, frame.event)
+                    if (expectedType == null || envelope.type == expectedType) {
+                        return@withTimeout envelope
+                    }
+                }
+                error("unreachable")
+            }
+
+        suspend fun close() {
+            job.cancel()
+            frames.close()
+            pings.close()
+            runCatching { job.join() }
+        }
+    }
+
+    private suspend fun CoroutineScope.openSse(
+        client: HttpClient,
+        state: CloudGatewayState,
+        device: SimDevice,
+        after: Long? = null,
+        lastEventId: Long? = null,
+        topics: String? = null,
+        deviceState: String = "active",
+    ): SseSubscription {
+        val queryParts = buildList {
+            if (after != null) add("after=$after")
+            if (topics != null) add("topics=$topics")
+            add("deviceState=$deviceState")
+        }
+        val url = "/v2/events/stream?${queryParts.joinToString("&")}"
+        val frames = Channel<SseFrame>(capacity = Channel.UNLIMITED)
+        val pings = Channel<String>(capacity = Channel.UNLIMITED)
+        val headersDeferred = CompletableDeferred<Headers>()
+
+        val job = launch {
+            try {
+                client.prepareGet(url) {
+                    bearerAuth(device.token)
+                    header(HttpHeaders.Accept, ContentType.Text.EventStream.toString())
+                    if (lastEventId != null) {
+                        header("Last-Event-ID", lastEventId.toString())
+                    }
+                }.execute { response ->
+                    assertEquals(HttpStatusCode.OK, response.status, "SSE connect failed: ${response.status}")
+                    headersDeferred.complete(response.headers)
+                    val ch = response.bodyAsChannel()
+                    var currentId: String? = null
+                    var currentEvent: String? = null
+                    val dataLines = StringBuilder()
+                    while (!ch.isClosedForRead) {
+                        val line = ch.readLine() ?: break
+                        when {
+                            line.startsWith(": ") -> {
+                                pings.trySend(line.removePrefix(": ").trim())
+                            }
+                            line.startsWith("id:") -> {
+                                currentId = line.removePrefix("id:").trim()
+                            }
+                            line.startsWith("event:") -> {
+                                currentEvent = line.removePrefix("event:").trim()
+                            }
+                            line.startsWith("data:") -> {
+                                if (dataLines.isNotEmpty()) dataLines.append('\n')
+                                dataLines.append(line.removePrefix("data:").trim())
+                            }
+                            line.isEmpty() -> {
+                                if (dataLines.isNotEmpty()) {
+                                    frames.trySend(SseFrame(currentId, currentEvent, dataLines.toString()))
+                                    currentId = null
+                                    currentEvent = null
+                                    dataLines.setLength(0)
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                if (!headersDeferred.isCompleted) {
+                    headersDeferred.completeExceptionally(IllegalStateException("SSE failed before headers"))
+                }
+            }
+        }
+
+        val headers = withTimeout(3_000L) { headersDeferred.await() }
+        // Wait briefly until server registers SSE liveness & flow collector.
+        repeat(40) {
+            if (state.deviceToolMailbox.isLive(device.deviceId)) return@repeat
+            delay(10)
+        }
+        delay(25)
+        return SseSubscription(headers, frames, pings, job, json)
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private suspend fun closeKernel(kernel: CloudAgentKernel) {
+        kernel.router.awaitIdle(includeWorkers = true)
+        kernel.nativeDialogue.closeAndJoin()
+        kernel.conversationTagger.closeAndJoin()
+        kernel.commitmentExtractor.closeAndJoin()
+        kernel.supertagStore.close()
+        kernel.agentRegistry.close()
+        kernel.orchestrationStore.close()
+        kernel.gatewayState.eventBus.close()
+        kernel.gatewayState.macMergeStore.close()
+    }
+
+    private fun generateEcPem(): String {
+        val kp = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair()
+        return buildString {
+            appendLine("-----BEGIN PRIVATE KEY-----")
+            appendLine(Base64.getMimeEncoder(64, "\n".toByteArray()).encodeToString(kp.private.encoded))
+            appendLine("-----END PRIVATE KEY-----")
+        }
+    }
+
+    private fun generateRsaPem(): String {
+        val kp = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+        return buildString {
+            appendLine("-----BEGIN PRIVATE KEY-----")
+            appendLine(Base64.getMimeEncoder(64, "\n".toByteArray()).encodeToString(kp.private.encoded))
+            appendLine("-----END PRIVATE KEY-----")
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 §7.1 S1: 选目标 Mac 接力（SSE <1s 送达）+ 完整附件 + return_result 带回原对话
+    // -------------------------------------------------------------------------
+    @Test
+    fun `phase2 S1 - phone selects Mac handoff via SSE with attachment and return_result back to origin conversation`() = testApplication {
+        val dir = tempDir("xdev-p2-s1")
+        val nowSec = AtomicLong(1_765_100_000L)
+        val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec.get().toDouble() })
+        application { configureCloudGateway(state) }
+
+        try {
+            val iphone = pairViaHttp(client, state, "ios", "iPhone 18 Pro")
+            val mac = pairViaHttp(client, state, "macos", "Studio Mac")
+            val android = pairViaHttp(client, state, "android", "Xiaomi 16")
+
+            // Data boundary: local-only conversation on iPhone writes zero data to cloud before explicit handoff
+            assertTrue(pollInbox(client, mac).handoffs.isEmpty())
+            assertTrue(pollInbox(client, mac).relayItems.isEmpty())
+
+            coroutineScope {
+                val iosSse = openSse(client, state, iphone)
+                val macSse = openSse(client, state, mac)
+                val androidSse = openSse(client, state, android)
+                try {
+                    val pdfBytes = "%PDF-1.7\n%Phase2-S1-Contract\n".toByteArray() + ByteArray(8_192) { (it * 13 and 0xFF).toByte() }
+                    val relay1 = uploadRelay(
+                        client = client,
+                        sender = iphone,
+                        kind = "file",
+                        mimeType = "application/pdf",
+                        targetDeviceId = mac.deviceId,
+                        filename = "contract.pdf",
+                        bytes = pdfBytes,
+                    )
+                    val convIos = "conv-ios-s1"
+                    val createResp = client.post("/v2/handoff") {
+                        bearerAuth(iphone.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                HandoffCreateRequest(
+                                    kind = "continue",
+                                    targetDeviceId = mac.deviceId,
+                                    sourceDeviceName = iphone.name,
+                                    sourceConversationId = convIos,
+                                    title = "合同审核接力",
+                                    summary = "手机端已完成初读，请 Mac 继续整理重点条款",
+                                    messages = listOf(
+                                        HandoffRecentMessage(role = "user", text = "帮我看这份合同"),
+                                        HandoffRecentMessage(
+                                            role = "assistant",
+                                            text = "已定位到关键条款，建议在 Mac 上继续整理",
+                                            attachments = listOf(HandoffMessageAttachment(relay1.id, "application/pdf", "contract.pdf")),
+                                        ),
+                                    ),
+                                    pendingTask = "输出重点清单并带回手机",
+                                ),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.Created, createResp.status)
+                    val handoff1 = json.decodeFromString<HandoffItem>(createResp.bodyAsText())
+                    assertEquals("continue", handoff1.kind)
+
+                    // Mac receives handoff.created over SSE in <1s; Android must NOT receive targeted handoff
+                    val macEvent = macSse.nextEvent(CrossDeviceEventBus.EVENT_HANDOFF_CREATED, timeoutMs = 1_000L)
+                    val receivedHandoff = json.decodeFromString<HandoffItem>(macEvent.payload.toString())
+                    assertEquals(handoff1.id, receivedHandoff.id)
+                    assertEquals("continue", receivedHandoff.kind)
+                    assertEquals(convIos, receivedHandoff.sourceConversationId)
+                    assertNull(withTimeoutOrNull(150L) { androidSse.frames.receive() })
+
+                    // Mac downloads attachment and verifies exact SHA-256 before deleting handoff
+                    val dl1 = json.decodeFromString<RelayItemFull>(
+                        client.get("/v2/relay/items/${relay1.id}") { bearerAuth(mac.token) }.bodyAsText(),
+                    )
+                    assertEquals(sha256Hex(pdfBytes), sha256Hex(Base64.getDecoder().decode(assertNotNull(dl1.dataBase64))))
+                    assertEquals(HttpStatusCode.OK, client.delete("/v2/handoff/${handoff1.id}") { bearerAuth(mac.token) }.status)
+                    val deletedEvt = iosSse.nextEvent(CrossDeviceEventBus.EVENT_HANDOFF_DELETED, timeoutMs = 1_000L)
+                    assertEquals(handoff1.id, deletedEvt.payload.jsonObject["id"]?.jsonPrimitive?.content)
+
+                    // Mac returns result via kind="return_result" + targetConversationId=convIos + output attachment
+                    val resultBytes = "# 合同重点清单\n1. 交付周期\n2. 违约条款\n".toByteArray()
+                    val relay2 = uploadRelay(
+                        client = client,
+                        sender = mac,
+                        kind = "file",
+                        mimeType = "text/markdown",
+                        targetDeviceId = iphone.deviceId,
+                        filename = "summary.md",
+                        bytes = resultBytes,
+                    )
+                    val returnResp = client.post("/v2/handoff") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                HandoffCreateRequest(
+                                    kind = "return_result",
+                                    targetDeviceId = iphone.deviceId,
+                                    targetConversationId = convIos,
+                                    sourceDeviceName = mac.name,
+                                    sourceConversationId = "conv-mac-s1",
+                                    summary = "Mac 已整理完成",
+                                    messages = listOf(
+                                        HandoffRecentMessage(
+                                            role = "assistant",
+                                            text = "合同重点已整理为 summary.md",
+                                            attachments = listOf(HandoffMessageAttachment(relay2.id, "text/markdown", "summary.md")),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.Created, returnResp.status)
+
+                    val iosReturnEvt = iosSse.nextEvent(CrossDeviceEventBus.EVENT_HANDOFF_CREATED, timeoutMs = 1_000L)
+                    val returned = json.decodeFromString<HandoffItem>(iosReturnEvt.payload.toString())
+                    assertEquals("return_result", returned.kind)
+                    assertEquals(convIos, returned.targetConversationId)
+                    assertEquals("Mac 已整理完成", returned.summary)
+
+                    val dl2 = json.decodeFromString<RelayItemFull>(
+                        client.get("/v2/relay/items/${relay2.id}") { bearerAuth(iphone.token) }.bodyAsText(),
+                    )
+                    assertEquals(sha256Hex(resultBytes), sha256Hex(Base64.getDecoder().decode(assertNotNull(dl2.dataBase64))))
+                } finally {
+                    iosSse.close()
+                    macSse.close()
+                    androidSse.close()
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 §7.1 S2: 手机经云端 SSE 让 Mac 执行任务（不启 47821，不挂 /calls 轮询）
+    // -------------------------------------------------------------------------
+    @Test
+    fun `phase2 S2 - phone delegates mac_run_task via cloud SSE only and receives device_call completed`() = testApplication {
+        val dir = tempDir("xdev-p2-s2")
+        val nowSec = AtomicLong(1_765_100_000L)
+        val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec.get().toDouble() })
+        application { configureCloudGateway(state) }
+
+        try {
+            val iphone = pairViaHttp(client, state, "ios", "iPhone 18 Pro")
+            val mac = pairViaHttp(client, state, "macos", "Studio Mac")
+
+            // Mac declares capabilities WITHOUT calling /v2/devices/self/calls — SSE alone makes Mac live!
+            announceCapabilities(
+                client = client,
+                device = mac,
+                tools = listOf("mac_run_task"),
+                consent = mapOf("mac_run_task" to true),
+                bringOnline = false,
+            )
+            assertFalse(state.deviceToolMailbox.isLive(mac.deviceId))
+
+            coroutineScope {
+                val macSse = openSse(client, state, mac)
+                val iosSse = openSse(client, state, iphone)
+                try {
+                    assertTrue(state.deviceToolMailbox.isLive(mac.deviceId))
+
+                    val callResp = client.post("/v2/devices/${mac.deviceId}/calls") {
+                        bearerAuth(iphone.token)
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"tool":"mac_run_task","arguments":{"task":"截图当前桌面"},"waitSeconds":0,"conversationId":"conv-ios-s2"}""")
+                    }
+                    assertEquals(HttpStatusCode.OK, callResp.status)
+                    val pending = json.decodeFromString<ClientDeviceCallResponse>(callResp.bodyAsText())
+                    assertEquals("pending", pending.status)
+
+                    // Mac receives device_call.queued via SSE (<1s)
+                    val queuedEvt = macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED, timeoutMs = 1_000L)
+                    val queuedCall = json.decodeFromString<DeviceCallPollItem>(queuedEvt.payload.toString())
+                    assertEquals(pending.callId, queuedCall.callId)
+                    assertEquals("mac_run_task", queuedCall.tool)
+
+                    // Mac uploads >64KiB screenshot to relay targeting iPhone and submits result
+                    val shotBytes = ByteArray(75_000) { (it * 19 and 0xFF).toByte() }
+                    val shotRelay = uploadRelay(client, mac, "image", "image/png", targetDeviceId = iphone.deviceId, filename = "desk.png", bytes = shotBytes)
+                    val submitResp = client.post("/v2/devices/self/calls/${queuedCall.callId}/result") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"status":"ok","result":{"summary":"桌面截图已完成","attachments":[{"relayId":"${shotRelay.id}","mimeType":"image/png","name":"desk.png"}]}}""")
+                    }
+                    assertEquals(HttpStatusCode.OK, submitResp.status)
+
+                    // iPhone receives device_call.completed via SSE (<1s)
+                    val completedEvt = iosSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_COMPLETED, timeoutMs = 1_000L)
+                    assertEquals("conv-ios-s2", completedEvt.conversationId)
+                    val receipt = json.decodeFromString<ClientDeviceCallResponse>(completedEvt.payload.toString())
+                    assertEquals(pending.callId, receipt.callId)
+                    assertEquals("completed", receipt.status)
+
+                    val dl = json.decodeFromString<RelayItemFull>(
+                        client.get("/v2/relay/items/${shotRelay.id}") { bearerAuth(iphone.token) }.bodyAsText(),
+                    )
+                    assertEquals(sha256Hex(shotBytes), sha256Hex(Base64.getDecoder().decode(assertNotNull(dl.dataBase64))))
+                } finally {
+                    macSse.close()
+                    iosSse.close()
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 §7.1 S3: 经 SSE 看屏 Mac 与 Android + 私密 relay + 撤回授权返回 device_denied
+    // -------------------------------------------------------------------------
+    @Test
+    fun `phase2 S3 - screen-peek Mac and Android via SSE with private relay and consent revocation`() = testApplication {
+        val dir = tempDir("xdev-p2-s3")
+        val nowSec = AtomicLong(1_765_100_000L)
+        val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec.get().toDouble() })
+        application { configureCloudGateway(state) }
+
+        try {
+            val iphone = pairViaHttp(client, state, "ios", "iPhone 18 Pro")
+            val mac = pairViaHttp(client, state, "macos", "Studio Mac")
+            val android = pairViaHttp(client, state, "android", "Xiaomi 16")
+            val harmony = pairViaHttp(client, state, "harmony", "Huawei Pura")
+
+            announceCapabilities(client, mac, listOf("screen.snapshot"), mapOf("screen.snapshot" to true), bringOnline = false)
+            announceCapabilities(client, android, listOf("screen.snapshot"), mapOf("screen.snapshot" to true), bringOnline = false)
+
+            coroutineScope {
+                val macSse = openSse(client, state, mac)
+                val androidSse = openSse(client, state, android)
+                try {
+                    for ((target, sse) in listOf(mac to macSse, android to androidSse)) {
+                        val shot = ByteArray(4_096) { ((it + target.name.length) and 0xFF).toByte() }
+                        val peekJob = async {
+                            client.post("/v2/devices/screen-peek") {
+                                bearerAuth(iphone.token)
+                                contentType(ContentType.Application.Json)
+                                setBody("""{"deviceId":"${target.deviceId}","uploadToRelay":true}""")
+                            }
+                        }
+                        val queued = json.decodeFromString<DeviceCallPollItem>(
+                            sse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED, timeoutMs = 1_500L).payload.toString(),
+                        )
+                        assertEquals("screen.snapshot", queued.tool)
+                        val rel = uploadRelay(client, target, "image", "image/jpeg", targetDeviceId = iphone.deviceId, bytes = shot)
+                        assertEquals(
+                            HttpStatusCode.OK,
+                            client.post("/v2/devices/self/calls/${queued.callId}/result") {
+                                bearerAuth(target.token)
+                                contentType(ContentType.Application.Json)
+                                setBody("""{"status":"ok","result":{"relayId":"${rel.id}","mimeType":"image/jpeg"}}""")
+                            }.status,
+                        )
+                        val peekJson = json.parseToJsonElement(withTimeout(2_000L) { peekJob.await().bodyAsText() }).jsonObject
+                        assertEquals("ok", peekJson["status"]?.jsonPrimitive?.content)
+                        val relayId = assertNotNull(peekJson["relayId"]?.jsonPrimitive?.content)
+                        assertEquals(HttpStatusCode.OK, client.get("/v2/relay/items/$relayId") { bearerAuth(iphone.token) }.status)
+                        assertEquals(HttpStatusCode.NotFound, client.get("/v2/relay/items/$relayId") { bearerAuth(harmony.token) }.status)
+                    }
+
+                    // Revoke screen.snapshot consent -> in-flight call cancelled and screen-peek returns device_denied
+                    val inflightJob = async {
+                        client.post("/v2/devices/screen-peek") {
+                            bearerAuth(iphone.token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"deviceId":"${mac.deviceId}","uploadToRelay":true}""")
+                        }
+                    }
+                    macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED, timeoutMs = 1_500L)
+                    announceCapabilities(client, mac, listOf("screen.snapshot"), mapOf("screen.snapshot" to false), bringOnline = false)
+                    val cancelledPeek = json.parseToJsonElement(withTimeout(2_000L) { inflightJob.await().bodyAsText() }).jsonObject
+                    assertEquals("call_cancelled", cancelledPeek["code"]?.jsonPrimitive?.content)
+
+                    val deniedPeek = json.parseToJsonElement(
+                        client.post("/v2/devices/screen-peek") {
+                            bearerAuth(iphone.token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"deviceId":"${mac.deviceId}","uploadToRelay":true}""")
+                        }.bodyAsText(),
+                    ).jsonObject
+                    assertEquals("device_denied", deniedPeek["status"]?.jsonPrimitive?.content)
+                } finally {
+                    macSse.close()
+                    androidSse.close()
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 §7.1 S4: 跨设备发 1.2 MiB PDF 经 SSE 实时送达并保留原始字节
+    // -------------------------------------------------------------------------
+    @Test
+    fun `phase2 S4 - cross-device 1_2MiB PDF relay notifies target via SSE and preserves exact bytes`() = testApplication {
+        val dir = tempDir("xdev-p2-s4")
+        val nowSec = AtomicLong(1_765_100_000L)
+        val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec.get().toDouble() })
+        application { configureCloudGateway(state) }
+
+        try {
+            val mac = pairViaHttp(client, state, "macos", "Studio Mac")
+            val iphone = pairViaHttp(client, state, "ios", "iPhone 18 Pro")
+            val harmony = pairViaHttp(client, state, "harmony", "Huawei Pura")
+
+            val pdfBytes = "%PDF-1.7\n".toByteArray() + ByteArray(1_200_000) { ((it * 29 + 3) and 0xFF).toByte() }
+            coroutineScope {
+                val iosSse = openSse(client, state, iphone)
+                try {
+                    val created = uploadRelay(
+                        client = client,
+                        sender = mac,
+                        kind = "file",
+                        mimeType = "application/pdf",
+                        targetDeviceId = iphone.deviceId,
+                        filename = "spec-1.2mb.pdf",
+                        bytes = pdfBytes,
+                    )
+                    val relayEvt = iosSse.nextEvent(CrossDeviceEventBus.EVENT_RELAY_CREATED, timeoutMs = 1_000L)
+                    val meta = json.decodeFromString<RelayItemMetadata>(relayEvt.payload.toString())
+                    assertEquals(created.id, meta.id)
+                    assertEquals("application/pdf", meta.mimeType)
+
+                    val full = json.decodeFromString<RelayItemFull>(
+                        client.get("/v2/relay/items/${created.id}") { bearerAuth(iphone.token) }.bodyAsText(),
+                    )
+                    assertEquals("application/pdf", full.mimeType)
+                    assertEquals(sha256Hex(pdfBytes), sha256Hex(Base64.getDecoder().decode(assertNotNull(full.dataBase64))))
+                    assertEquals(HttpStatusCode.NotFound, client.get("/v2/relay/items/${created.id}") { bearerAuth(harmony.token) }.status)
+                } finally {
+                    iosSse.close()
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 §7.1 S5 (按 D6 拍板改写): Mac 上报待审批 + SSE 回传 + D6 三条件远程 L3 批准
+    // -------------------------------------------------------------------------
+    @Test
+    fun `phase2 S5 - Mac reports L2 and L3 approvals via cloud SSE with D6 remote L3 biometric foreground rules`() = testApplication {
+        val dir = tempDir("xdev-p2-s5")
+        val nowSec = AtomicLong(1_765_100_000L)
+        val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec.get().toDouble() })
+        application { configureCloudGateway(state) }
+
+        try {
+            val mac = pairViaHttp(client, state, "macos", "Studio Mac")
+            val iphone = pairViaHttp(client, state, "ios", "iPhone 18 Pro")
+            val android = pairViaHttp(client, state, "android", "Xiaomi 16")
+            val harmony = pairViaHttp(client, state, "harmony", "Huawei Pura")
+            // Also pair a non-native / untrusted surface client to verify the 3rd D6 condition
+            val untrustedPair = state.pairDevice(
+                secret = state.issuePairingTicket(),
+                platform = "linux",
+                deviceName = "CLI Viewer",
+                trustedApprovalSurface = false,
+            ) as CloudGatewayState.PairResult.Success
+
+            coroutineScope {
+                val macSse = openSse(client, state, mac)
+                val iosSse = openSse(client, state, iphone)
+                val androidSse = openSse(client, state, android)
+                val harmonySse = openSse(client, state, harmony)
+                try {
+                    // Mac reports 1 L2 approval and 2 L3 (requiresLocalApproval=true) approvals
+                    val l2Resp = client.post("/v2/devices/self/approvals") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                DeviceApprovalReportRequest(
+                                    id = "mac_run1_l2",
+                                    kind = "tool_approval",
+                                    conversationId = "conv-s5",
+                                    toolCallId = "tc-l2",
+                                    toolName = "workspace_file_write",
+                                    detail = "写入 notes.md",
+                                    riskLevel = "L2",
+                                    highRisk = false,
+                                    requiresLocalApproval = false,
+                                ),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.Created, l2Resp.status)
+                    val l2 = json.decodeFromString<DeviceApprovalReportResponse>(l2Resp.bodyAsText())
+
+                    val l3ApproveResp = client.post("/v2/devices/self/approvals") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                DeviceApprovalReportRequest(
+                                    id = "mac_run1_l3_approve",
+                                    kind = "tool_approval",
+                                    conversationId = "conv-s5",
+                                    toolCallId = "tc-l3-a",
+                                    toolName = "terminal_exec",
+                                    detail = "rm -rf /tmp/demo-build",
+                                    riskLevel = "L3",
+                                    highRisk = true,
+                                    requiresLocalApproval = true,
+                                    diffPreview = "$ rm -rf /tmp/demo-build",
+                                ),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.Created, l3ApproveResp.status)
+
+                    val l3DenyResp = client.post("/v2/devices/self/approvals") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                DeviceApprovalReportRequest(
+                                    id = "mac_run1_l3_deny",
+                                    kind = "tool_approval",
+                                    conversationId = "conv-s5",
+                                    toolCallId = "tc-l3-d",
+                                    toolName = "terminal_exec",
+                                    detail = "rm -rf ~/important",
+                                    riskLevel = "L3",
+                                    highRisk = true,
+                                    requiresLocalApproval = true,
+                                ),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.Created, l3DenyResp.status)
+
+                    // iOS / Android / Harmony all receive approval.created via SSE (<1s)
+                    for (sub in listOf(iosSse, androidSse, harmonySse)) {
+                        val e1 = sub.nextEvent(CrossDeviceEventBus.EVENT_APPROVAL_CREATED, timeoutMs = 1_000L)
+                        val e2 = sub.nextEvent(CrossDeviceEventBus.EVENT_APPROVAL_CREATED, timeoutMs = 1_000L)
+                        val e3 = sub.nextEvent(CrossDeviceEventBus.EVENT_APPROVAL_CREATED, timeoutMs = 1_000L)
+                        assertEquals(setOf("mac_run1_l2", "mac_run1_l3_approve", "mac_run1_l3_deny"), setOf(e1, e2, e3).map { it.payload.jsonObject["id"]?.jsonPrimitive?.content }.toSet())
+                    }
+
+                    // L2 remote approve -> 200 & Mac receives approval.resolved(approved)
+                    val l2Resolve = client.post("/v2/approvals/${l2.id}/resolve") {
+                        bearerAuth(iphone.token)
+                        header("X-Amber-Trusted-Foreground", "true")
+                        header("X-Amber-Biometric-Verified", "true")
+                        contentType(ContentType.Application.Json)
+                        setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+                    }
+                    assertEquals(HttpStatusCode.OK, l2Resolve.status)
+                    val macResL2 = macSse.nextEvent(CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED, timeoutMs = 1_000L)
+                    assertEquals("approved", macResL2.payload.jsonObject["status"]?.jsonPrimitive?.content)
+                    assertEquals("mac_run1_l2", macResL2.payload.jsonObject["id"]?.jsonPrimitive?.content)
+
+                    // D6: L3 missing biometric -> 403
+                    assertEquals(
+                        HttpStatusCode.Forbidden,
+                        client.post("/v2/approvals/mac_run1_l3_approve/resolve") {
+                            bearerAuth(iphone.token)
+                            header("X-Amber-Trusted-Foreground", "true")
+                            contentType(ContentType.Application.Json)
+                            setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+                        }.status,
+                    )
+                    // D6: L3 missing foreground -> 403
+                    assertEquals(
+                        HttpStatusCode.Forbidden,
+                        client.post("/v2/approvals/mac_run1_l3_approve/resolve") {
+                            bearerAuth(iphone.token)
+                            header("X-Amber-Biometric-Verified", "true")
+                            contentType(ContentType.Application.Json)
+                            setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+                        }.status,
+                    )
+                    // D6: L3 from lockscreen surface -> 403
+                    assertEquals(
+                        HttpStatusCode.Forbidden,
+                        client.post("/v2/approvals/mac_run1_l3_approve/resolve") {
+                            bearerAuth(iphone.token)
+                            header("X-Amber-Surface", "lockscreen")
+                            header("X-Amber-Trusted-Foreground", "true")
+                            header("X-Amber-Biometric-Verified", "true")
+                            contentType(ContentType.Application.Json)
+                            setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+                        }.status,
+                    )
+                    // D6: L3 from non-native/untrusted device -> 403
+                    assertEquals(
+                        HttpStatusCode.Forbidden,
+                        client.post("/v2/approvals/mac_run1_l3_approve/resolve") {
+                            bearerAuth(untrustedPair.token)
+                            header("X-Amber-Trusted-Foreground", "true")
+                            header("X-Amber-Biometric-Verified", "true")
+                            contentType(ContentType.Application.Json)
+                            setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+                        }.status,
+                    )
+
+                    // D6: All 3 conditions satisfied (paired native App + foreground + biometric) -> 200!
+                    val l3Ok = client.post("/v2/approvals/mac_run1_l3_approve/resolve") {
+                        bearerAuth(iphone.token)
+                        header("X-Amber-Trusted-Foreground", "true")
+                        header("X-Amber-Biometric-Verified", "true")
+                        contentType(ContentType.Application.Json)
+                        setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+                    }
+                    assertEquals(HttpStatusCode.OK, l3Ok.status)
+                    assertEquals("approved", json.decodeFromString<ApprovalResolveResponse>(l3Ok.bodyAsText()).status)
+                    val macResL3Ok = macSse.nextEvent(CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED, timeoutMs = 1_000L)
+                    assertEquals("approved", macResL3Ok.payload.jsonObject["status"]?.jsonPrimitive?.content)
+                    assertEquals("mac_run1_l3_approve", macResL3Ok.payload.jsonObject["id"]?.jsonPrimitive?.content)
+
+                    // Remote deny of L3 works without biometric -> 200 & Mac receives denied
+                    val l3Deny = client.post("/v2/approvals/mac_run1_l3_deny/resolve") {
+                        bearerAuth(iphone.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(json.encodeToString(ApprovalResolveRequest(decision = "deny")))
+                    }
+                    assertEquals(HttpStatusCode.OK, l3Deny.status)
+                    val macResL3Deny = macSse.nextEvent(CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED, timeoutMs = 1_000L)
+                    assertEquals("denied", macResL3Deny.payload.jsonObject["status"]?.jsonPrimitive?.content)
+                    assertEquals("mac_run1_l3_deny", macResL3Deny.payload.jsonObject["id"]?.jsonPrimitive?.content)
+                } finally {
+                    macSse.close()
+                    iosSse.close()
+                    androidSse.close()
+                    harmonySse.close()
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 §7.2 S6: SSE 响应头、心跳、dialogue.event、Last-Event-ID 续传与 stream.reset
+    // -------------------------------------------------------------------------
+    @Test
+    fun `phase2 S6 - SSE headers, heartbeat ping, dialogue event, Last-Event-ID replay, and stream reset`() = testApplication {
+        assertEquals(20_000L, CrossDeviceEventBus.DEFAULT_HEARTBEAT_INTERVAL_MS)
+        val dir = tempDir("xdev-p2-s6")
+        val nowMs = AtomicLong(1_765_100_000_000L)
+        val kernel = CloudAgentKernel(
+            dataDir = dir,
+            modelClient = CloudModelClient { _, _ -> UIMessage.assistant("云端已收到") },
+            masterSecretOverride = "s6-secret",
+            clockMs = { nowMs.get() },
+        )
+        // Use a dedicated fast-heartbeat gateway state backed by the same orchestration.db for deterministic ping testing
+        val state = CloudGatewayState(
+            dataDir = dir,
+            clockEpochSeconds = { nowMs.get() / 1_000.0 },
+            sseHeartbeatIntervalMs = 200L,
+        )
+        kernel.orchestrationStore.dialogue.onEventAppended = { event ->
+            val targetId = if (event.privateAudienceOnly) event.audienceOwnerId else null
+            if (!event.privateAudienceOnly || targetId != null) {
+                state.eventBus.publish(
+                    type = CrossDeviceEventBus.EVENT_DIALOGUE_EVENT,
+                    payload = json.encodeToJsonElement(app.amber.cloud.orchestration.DialogueEvent.serializer(), event.copy(mailConsentReceipt = null)),
+                    targetDeviceId = targetId,
+                    conversationId = event.conversationId,
+                    eventId = "dialogue_event:${event.id}:${event.seq}",
+                    occurredAtMs = nowMs.get(),
+                )
+            }
+        }
+        application {
+            configureCloudGateway(state)
+            configureDialogueRoutes(state, kernel)
+        }
+
+        try {
+            val iphone = pairViaHttp(client, state, "ios", "iPhone 18 Pro")
+            val android = pairViaHttp(client, state, "android", "Xiaomi 16")
+            val mac = pairViaHttp(client, state, "macos", "Studio Mac")
+
+            coroutineScope {
+                val sse1 = openSse(client, state, android)
+                // 1. Verify SSE headers and : ping heartbeat
+                assertTrue(sse1.headers[HttpHeaders.ContentType].orEmpty().startsWith("text/event-stream"))
+                assertEquals("no", sse1.headers["X-Accel-Buffering"])
+                assertEquals("no-cache, no-transform", sse1.headers[HttpHeaders.CacheControl])
+                val ping = withTimeout(2_000L) { sse1.pings.receive() }
+                assertTrue(ping.startsWith("ping "))
+
+                // 2. Verify POST /v2/dialogue/messages emits dialogue.event over SSE
+                val msgResp = client.post("/v2/dialogue/messages") {
+                    bearerAuth(iphone.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"requestId":"req-s6-1","text":"云端对话 SSE 验证","conversationId":"$PRIMARY_CONVERSATION_ID"}""")
+                }
+                assertTrue(msgResp.status == HttpStatusCode.Accepted || msgResp.status == HttpStatusCode.OK)
+                val dlgEvt = sse1.nextEvent(CrossDeviceEventBus.EVENT_DIALOGUE_EVENT, timeoutMs = 2_000L)
+                val e1 = dlgEvt.eventSeq
+                assertTrue(e1 > 0L)
+                sse1.close()
+
+                // 3. While Android is disconnected, emit 1 handoff + 1 relay + 1 approval (E2, E3, E4)
+                val hResp = client.post("/v2/handoff") {
+                    bearerAuth(iphone.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"targetDeviceId":"${android.deviceId}","summary":"断线期间接力"}""")
+                }
+                assertEquals(HttpStatusCode.Created, hResp.status)
+                val rMeta = uploadRelay(client, iphone, "clipboard", "text/plain", targetDeviceId = android.deviceId, text = "断线期间剪贴板")
+                val aResp = client.post("/v2/devices/self/approvals") {
+                    bearerAuth(mac.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"id":"apr_s6_1","kind":"tool_approval","toolCallId":"tc-s6","toolName":"workspace_file_write","detail":"写入配置","riskLevel":"L2","highRisk":false}""")
+                }
+                assertEquals(HttpStatusCode.Created, aResp.status)
+
+                // 4. Reconnect with Last-Event-ID: E1 -> ordered replay of E2, E3, E4 with zero duplicates
+                val sse2 = openSse(client, state, android, lastEventId = e1)
+                val replayed = mutableListOf<CrossDeviceEventEnvelope>()
+                repeat(3) {
+                    val evt = sse2.nextEvent(timeoutMs = 2_000L)
+                    if (evt.type in setOf(
+                            CrossDeviceEventBus.EVENT_HANDOFF_CREATED,
+                            CrossDeviceEventBus.EVENT_RELAY_CREATED,
+                            CrossDeviceEventBus.EVENT_APPROVAL_CREATED,
+                        )
+                    ) {
+                        replayed.add(evt)
+                    } else {
+                        // Consume any extra dialogue event from worker response and keep reading
+                        var next = evt
+                        while (next.type !in setOf(
+                                CrossDeviceEventBus.EVENT_HANDOFF_CREATED,
+                                CrossDeviceEventBus.EVENT_RELAY_CREATED,
+                                CrossDeviceEventBus.EVENT_APPROVAL_CREATED,
+                            )
+                        ) {
+                            next = sse2.nextEvent(timeoutMs = 2_000L)
+                        }
+                        replayed.add(next)
+                    }
+                }
+                assertEquals(
+                    listOf(
+                        CrossDeviceEventBus.EVENT_HANDOFF_CREATED,
+                        CrossDeviceEventBus.EVENT_RELAY_CREATED,
+                        CrossDeviceEventBus.EVENT_APPROVAL_CREATED,
+                    ),
+                    replayed.map { it.type },
+                )
+                assertEquals(3, replayed.map { it.eventSeq }.distinct().size)
+                assertTrue(replayed[0].eventSeq < replayed[1].eventSeq && replayed[1].eventSeq < replayed[2].eventSeq)
+                assertEquals(rMeta.id, replayed[1].payload.jsonObject["id"]?.jsonPrimitive?.content)
+                sse2.close()
+
+                // 5. Advance clock > 24h so old events are pruned, reconnect with expired cursor E1 -> stream.reset
+                nowMs.addAndGet(25L * 60L * 60L * 1_000L)
+                val sse3 = openSse(client, state, android, lastEventId = e1)
+                val resetEvt = sse3.nextEvent(CrossDeviceEventBus.EVENT_STREAM_RESET, timeoutMs = 2_000L)
+                assertEquals("cursor_expired", resetEvt.payload.jsonObject["reason"]?.jsonPrimitive?.content)
+                assertTrue((resetEvt.payload.jsonObject["latestEventSeq"]?.jsonPrimitive?.longOrNull ?: 0L) >= replayed.last().eventSeq)
+                sse3.close()
+
+                // Fallback reconciliation via Phase 1 inbox succeeds
+                val fallbackInbox = pollInbox(client, android, since = 0L)
+                assertTrue(fallbackInbox.approvals.any { it.id == "apr_s6_1" })
+            }
+        } finally {
+            closeKernel(kernel)
+            state.eventBus.close()
+            state.macMergeStore.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 §7.2 S7: CompositePushSender (APNs/FCM/HMS) + 零正文红线 + 前台免扰 + 失效清理 + DELETE push-token
+    // -------------------------------------------------------------------------
+    @Test
+    fun `phase2 S7 - CompositePushSender routes APNs FCM HMS with zero-body privacy, foreground DND, invalid token cleanup, and DELETE push-token`() = testApplication {
+        val dir = tempDir("xdev-p2-s7")
+        val nowSec = AtomicLong(1_765_100_000L)
+        val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec.get().toDouble() })
+
+        val apnsRequests = CopyOnWriteArrayList<HttpRequestData>()
+        val fcmRequests = CopyOnWriteArrayList<HttpRequestData>()
+        val hmsRequests = CopyOnWriteArrayList<HttpRequestData>()
+        val failInvalidTokens = AtomicBoolean(false)
+
+        val apnsHttp = HttpClient(
+            MockEngine { req ->
+                apnsRequests.add(req)
+                if (failInvalidTokens.get()) {
+                    respond("""{"reason":"Unregistered"}""", HttpStatusCode.Gone, headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()))
+                } else {
+                    respond("", HttpStatusCode.OK)
+                }
+            },
+        )
+        val fcmHttp = HttpClient(
+            MockEngine { req ->
+                if (req.url.toString().contains("oauth2.googleapis.com")) {
+                    respond("""{"access_token":"mock-fcm-access-token","expires_in":3600}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()))
+                } else {
+                    fcmRequests.add(req)
+                    if (failInvalidTokens.get()) {
+                        respond(
+                            """{"error":{"code":404,"status":"NOT_FOUND","details":[{"errorCode":"UNREGISTERED"}]}}""",
+                            HttpStatusCode.NotFound,
+                            headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                        )
+                    } else {
+                        respond("""{"name":"projects/demo/messages/1"}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()))
+                    }
+                }
+            },
+        )
+        val hmsHttp = HttpClient(
+            MockEngine { req ->
+                hmsRequests.add(req)
+                if (failInvalidTokens.get()) {
+                    respond("""{"code":"80300007","msg":"All the tokens are invalid"}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()))
+                } else {
+                    respond("""{"code":"80000000","msg":"Success"}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()))
+                }
+            },
+        )
+
+        val rsaPem = generateRsaPem()
+        val apnsSender = ApnsPushSender(
+            config = ApnsConfig("KID123", "TEAM123", "app.amber.ios", generateEcPem()),
+            deviceLookup = state::findDeviceById,
+            onInvalidToken = { id, tok, reason -> state.clearPushToken(id, tok, reason) },
+            httpClient = apnsHttp,
+        )
+        val fcmSender = FcmPushSender(
+            config = FcmConfig("demo-proj", "bot@demo-proj.iam.gserviceaccount.com", rsaPem),
+            gatewayId = state.identity.id,
+            onInvalidToken = { id, tok, reason -> state.clearPushToken(id, tok, reason) },
+            httpClient = fcmHttp,
+        )
+        val hmsSender = HmsPushSender(
+            config = HmsConfig("hms-proj", "hms-key-1", "hms-sub-1", rsaPem),
+            onInvalidToken = { id, tok, reason -> state.clearPushToken(id, tok, reason) },
+            httpClient = hmsHttp,
+        )
+
+        // First verify partial credentials silently skip unconfigured channels on normal push and return 503 on test-push
+        val partialComposite = CompositePushSender(apns = apnsSender, fcm = null, hms = null)
+        assertTrue(partialComposite.send(app.amber.cloud.gateway.PushMessagePayload("d", "android", "tok", "t", "b")).isSuccess)
+        assertTrue(partialComposite.send(app.amber.cloud.gateway.PushMessagePayload("d", "harmony", "tok", "t", "b")).isSuccess)
+
+        state.pushSender = CompositePushSender(apns = apnsSender, fcm = fcmSender, hms = hmsSender)
+        application { configureCloudGateway(state) }
+
+        try {
+            val iphone = pairViaHttp(client, state, "ios", "iPhone 18 Pro")
+            val android = pairViaHttp(client, state, "android", "Xiaomi 16")
+            val harmony = pairViaHttp(client, state, "harmony", "Huawei Pura")
+            val mac = pairViaHttp(client, state, "macos", "Studio Mac")
+
+            // Register tokens on all 3 mobile platforms
+            assertEquals(HttpStatusCode.OK, client.post("/v1/push-token") {
+                bearerAuth(iphone.token); contentType(ContentType.Application.Json)
+                setBody("""{"token":"ios-tok-01","platform":"ios","provider":"apns","environment":"sandbox"}""")
+            }.status)
+            assertEquals(HttpStatusCode.OK, client.post("/v1/push-token") {
+                bearerAuth(android.token); contentType(ContentType.Application.Json)
+                setBody("""{"token":"fcm-tok-01","platform":"android","provider":"fcm"}""")
+            }.status)
+            assertEquals(HttpStatusCode.OK, client.post("/v1/push-token") {
+                bearerAuth(harmony.token); contentType(ContentType.Application.Json)
+                setBody("""{"token":"hms-tok-01","platform":"harmony","provider":"hms"}""")
+            }.status)
+
+            // Test-push on all 3 platforms succeeds with 200 delivered=true
+            for (dev in listOf(iphone, android, harmony)) {
+                val tp = client.post("/v1/test-push") { bearerAuth(dev.token) }
+                assertEquals(HttpStatusCode.OK, tp.status, "test-push failed for ${dev.platform}: ${tp.bodyAsText()}")
+                assertEquals("true", json.parseToJsonElement(tp.bodyAsText()).jsonObject["delivered"]?.jsonPrimitive?.content)
+            }
+            // Verify HMS test push includes testMessage=true
+            val hmsTestBody = (hmsRequests.last().body as TextContent).text
+            assertTrue(hmsTestBody.contains("\"testMessage\":true"))
+
+            // Verify missing provider on test-push returns 503 push_provider_not_configured
+            state.pushSender = partialComposite
+            val unconfResp = client.post("/v1/test-push") { bearerAuth(android.token) }
+            assertEquals(HttpStatusCode.ServiceUnavailable, unconfResp.status)
+            assertTrue(unconfResp.bodyAsText().contains("push_provider_not_configured"))
+            state.pushSender = CompositePushSender(apns = apnsSender, fcm = fcmSender, hms = hmsSender)
+
+            apnsRequests.clear()
+            fcmRequests.clear()
+            hmsRequests.clear()
+
+            // iPhone holds active foreground SSE; Android & Harmony are offline
+            coroutineScope {
+                val iosSse = openSse(client, state, iphone, deviceState = "active")
+                try {
+                    // Trigger sensitive handoff + high-risk L3 approval
+                    val hResp = client.post("/v2/handoff") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"summary":"机密密码 sk-123456 请勿泄露","messages":[{"role":"user","text":"我的密码是 sk-123456"}]}""")
+                    }
+                    assertEquals(HttpStatusCode.Created, hResp.status)
+
+                    val aResp = client.post("/v2/devices/self/approvals") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                DeviceApprovalReportRequest(
+                                    id = "apr_s7_l3",
+                                    kind = "tool_approval",
+                                    toolCallId = "tc-s7-secret",
+                                    toolName = "terminal_exec",
+                                    detail = "export TOKEN=sk-123456 && rm -rf /prod",
+                                    riskLevel = "L3",
+                                    highRisk = true,
+                                    requiresLocalApproval = true,
+                                    diffPreview = "- secret=sk-123456",
+                                ),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.Created, aResp.status)
+
+                    // Foreground iPhone must NOT receive duplicate system pushes!
+                    assertEquals(0, apnsRequests.size, "Foreground SSE device must not receive system push")
+                    // Offline Android & Harmony must each receive 2 pushes (handoff + L3 approval)
+                    assertEquals(2, fcmRequests.size)
+                    assertEquals(2, hmsRequests.size)
+
+                    // Inspect EVERY mock push payload: zero plaintext leakage & zero quick-approve for L3
+                    val allBodies = (fcmRequests + hmsRequests).map { (it.body as TextContent).text }
+                    for (body in allBodies) {
+                        assertFalse(body.contains("机密密码"), "Push leaked Chinese secret: $body")
+                        assertFalse(body.contains("sk-123456"), "Push leaked token secret: $body")
+                        assertFalse(body.contains("rm -rf"), "Push leaked command detail: $body")
+                        assertFalse(body.contains("/prod"), "Push leaked path: $body")
+                    }
+                    // Verify FCM data-only structure & HMS push-type: 0 + foregroundShow: false
+                    val fcmL3Body = json.parseToJsonElement((fcmRequests.last().body as TextContent).text).jsonObject
+                    val fcmData = fcmL3Body["message"]!!.jsonObject["data"]!!.jsonObject
+                    assertEquals("1", fcmData["amber_v"]?.jsonPrimitive?.content)
+                    assertEquals("approval", fcmData["type"]?.jsonPrimitive?.content)
+                    assertEquals("true", fcmData["high_risk"]?.jsonPrimitive?.content)
+                    assertNull(fcmL3Body["message"]!!.jsonObject["notification"])
+                    assertNull(fcmData["category"])
+                    assertNull(fcmData["toolCallId"])
+
+                    assertEquals("0", hmsRequests.last().headers["push-type"])
+                    val hmsL3Body = json.parseToJsonElement((hmsRequests.last().body as TextContent).text).jsonObject
+                    assertEquals("false", hmsL3Body["payload"]!!.jsonObject["notification"]!!.jsonObject["foregroundShow"]?.jsonPrimitive?.content)
+                } finally {
+                    iosSse.close()
+                }
+            }
+
+            // Invalid token responses (APNs 410, FCM UNREGISTERED, HMS 80300007) automatically clear push tokens
+            failInvalidTokens.set(true)
+            for (dev in listOf(iphone, android, harmony)) {
+                client.post("/v1/test-push") { bearerAuth(dev.token) }
+                val statusDto = json.decodeFromString<StatusResponseDto>(
+                    client.get("/v1/status") { bearerAuth(dev.token) }.bodyAsText(),
+                )
+                assertFalse(statusDto.device.pushRegistered, "Expected pushToken cleared for ${dev.platform}")
+            }
+
+            // Re-register and verify DELETE /v1/push-token actively unregisters token
+            assertEquals(HttpStatusCode.OK, client.post("/v1/push-token") {
+                bearerAuth(android.token); contentType(ContentType.Application.Json)
+                setBody("""{"token":"fcm-tok-02","platform":"android"}""")
+            }.status)
+            assertTrue(json.decodeFromString<StatusResponseDto>(client.get("/v1/status") { bearerAuth(android.token) }.bodyAsText()).device.pushRegistered)
+            assertEquals(HttpStatusCode.OK, client.delete("/v1/push-token") { bearerAuth(android.token) }.status)
+            assertFalse(json.decodeFromString<StatusResponseDto>(client.get("/v1/status") { bearerAuth(android.token) }.bodyAsText()).device.pushRegistered)
+        } finally {
+            apnsHttp.close()
+            fcmHttp.close()
+            hmsHttp.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 §7.2 S8: Mac 看板/定时任务/Hooks 并入云端统一视图 + mac_schedule_control 经 SSE 下发
+    // -------------------------------------------------------------------------
+    @Test
+    fun `phase2 S8 - Mac tasks-snapshot and external-sessions merge into cloud board and schedules with mac_schedule_control via SSE`() = testApplication {
+        val dir = tempDir("xdev-p2-s8")
+        val nowSec = AtomicLong(1_765_100_000L)
+        val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec.get().toDouble() })
+        application { configureCloudGateway(state) }
+
+        try {
+            val mac = pairViaHttp(client, state, "macos", "Studio Mac")
+            val iphone = pairViaHttp(client, state, "ios", "iPhone 18 Pro")
+
+            // Mac declares mac_schedule_control (reusing consent["mac_run_task"] == true)
+            announceCapabilities(
+                client = client,
+                device = mac,
+                tools = listOf("mac_run_task", "mac_schedule_control"),
+                consent = mapOf("mac_run_task" to true),
+                bringOnline = false,
+            )
+
+            // Create 1 cloud schedule to verify unified view merges cloud + Mac
+            assertEquals(
+                HttpStatusCode.OK,
+                client.post("/v1/amber/schedules") {
+                    bearerAuth(iphone.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"name":"云端晨报","prompt":"整理每日要点","rule":"daily"}""")
+                }.status,
+            )
+
+            // Mac uploads tasks-snapshot (1 Mac schedule + 1 running Mac task) and 1 Claude Code waiting external session
+            val snapResp = client.put("/v2/devices/self/tasks-snapshot") {
+                bearerAuth(mac.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    json.encodeToString(
+                        DeviceTasksSnapshotRequest(
+                            schedules = listOf(
+                                ScheduleSummaryDto(
+                                    id = "mac-sched-1",
+                                    name = "Mac 本地代码备份",
+                                    prompt = "备份工程",
+                                    rule = "daily",
+                                    enabled = true,
+                                    executionHost = "mac",
+                                ),
+                            ),
+                            runs = listOf(
+                                BoardItemDto(
+                                    id = "mac-run-1",
+                                    kind = "run",
+                                    column = "running",
+                                    title = "Mac 正在编译测试",
+                                    detail = "运行中",
+                                    updatedAt = nowSec.get().toDouble(),
+                                    executionHost = "mac",
+                                ),
+                            ),
+                            sampledAtMs = nowSec.get() * 1_000L,
+                        ),
+                    ),
+                )
+            }
+            assertEquals(HttpStatusCode.OK, snapResp.status)
+
+            val extResp = client.post("/v2/devices/self/external-sessions") {
+                bearerAuth(mac.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    json.encodeToString(
+                        DeviceExternalSessionsRequest(
+                            sessions = listOf(
+                                SessionDto(
+                                    key = "claude:repo-amber",
+                                    agent = "claude",
+                                    subject = "Claude Code 重构登录模块",
+                                    summary = "等待你确认迁移方案",
+                                    state = "waiting",
+                                    waitReason = "input",
+                                    monitored = true,
+                                    updatedAt = nowSec.get().toDouble(),
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+            }
+            assertEquals(HttpStatusCode.OK, extResp.status)
+
+            // iPhone fetches unified board and schedules
+            val schedulesDto = json.decodeFromString<ScheduleListResponseDto>(
+                client.get("/v1/amber/schedules") { bearerAuth(iphone.token) }.bodyAsText(),
+            )
+            assertTrue(schedulesDto.schedules.any { it.name == "云端晨报" })
+            val macSched = assertNotNull(schedulesDto.schedules.firstOrNull { it.id == "mac-sched-1" })
+            assertEquals("mac", macSched.executionHost)
+
+            val boardDto = json.decodeFromString<BoardResponseDto>(
+                client.get("/v1/amber/board") { bearerAuth(iphone.token) }.bodyAsText(),
+            )
+            assertTrue(boardDto.board.any { it.id == "mac-run-1" && it.executionHost == "mac" && it.column == "running" })
+            assertTrue(boardDto.board.any { it.scheduleId == "mac-sched-1" && it.executionHost == "mac" })
+            assertTrue(boardDto.board.any { it.kind == "agentSession" && it.title == "Claude Code 重构登录模块" && it.column == "needsYou" && it.executionHost == "mac" })
+
+            // iPhone triggers POST /v1/amber/schedules/mac-sched-1/run -> Mac receives device_call.queued(mac_schedule_control) via SSE
+            coroutineScope {
+                val macSse = openSse(client, state, mac)
+                try {
+                    val runResp = client.post("/v1/amber/schedules/mac-sched-1/run") { bearerAuth(iphone.token) }
+                    assertEquals(HttpStatusCode.OK, runResp.status, runResp.bodyAsText())
+                    val queuedEvt = macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED, timeoutMs = 1_000L)
+                    val callItem = json.decodeFromString<DeviceCallPollItem>(queuedEvt.payload.toString())
+                    assertEquals("mac_schedule_control", callItem.tool)
+                    assertEquals("run", callItem.args["action"]?.jsonPrimitive?.content)
+                    assertEquals("mac-sched-1", callItem.args["scheduleId"]?.jsonPrimitive?.content)
+                } finally {
+                    macSse.close()
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 §7.2 S9: 局域网加速票据 (SSE lan_ticket.issued)、mock 12MiB 直传/401/410 与 1.5s 回退云端
+    // -------------------------------------------------------------------------
+    @Test
+    fun `phase2 S9 - LAN ticket issuance via SSE, mock 12MiB LAN upload with 401 and 410 checks, and 1_5s fallback to cloud`() = testApplication {
+        val dir = tempDir("xdev-p2-s9")
+        val nowSec = AtomicLong(1_765_100_000L)
+        val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec.get().toDouble() })
+        application { configureCloudGateway(state) }
+
+        // Lightweight mock LAN data-plane server verifying X-Amber-Lan-Ticket against secretHash & expiresAtMs
+        val validTickets = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+        val receivedBytes = AtomicLong(0L)
+        val lanServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        lanServer.createContext("/lan/v1/transfers/") { exchange ->
+            val ticketId = exchange.requestURI.path.substringAfterLast('/')
+            val headerVal = exchange.requestHeaders.getFirst("X-Amber-Lan-Ticket").orEmpty()
+            val parts = headerVal.split('.', limit = 2)
+            val entry = validTickets[ticketId]
+            val nowMs = nowSec.get() * 1_000L
+            when {
+                entry == null || parts.size != 2 || parts[0] != ticketId -> {
+                    exchange.sendResponseHeaders(401, -1)
+                }
+                CloudGatewayState.sha256Hex(parts[1]) != entry.first -> {
+                    exchange.sendResponseHeaders(401, -1)
+                }
+                nowMs >= entry.second -> {
+                    exchange.sendResponseHeaders(410, -1)
+                }
+                else -> {
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0L
+                    exchange.requestBody.use { input ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                        }
+                    }
+                    receivedBytes.set(total)
+                    val ok = """{"received":$total}""".toByteArray()
+                    exchange.sendResponseHeaders(200, ok.size.toLong())
+                    exchange.responseBody.use { it.write(ok) }
+                }
+            }
+            exchange.close()
+        }
+        lanServer.start()
+        val lanPort = lanServer.address.port
+
+        try {
+            val mac = pairViaHttp(client, state, "macos", "Studio Mac")
+            val iphone = pairViaHttp(client, state, "ios", "iPhone 18 Pro")
+
+            // Mac announces lanAccel + screen.snapshot
+            val capResp = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(mac.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    json.encodeToString(
+                        DeviceCapabilitiesRequest(
+                            protocol = DeviceToolMailbox.PROTOCOL_VERSION,
+                            appVersion = "2.10.0",
+                            platform = "macos",
+                            tools = listOf("screen.snapshot"),
+                            consent = mapOf("screen.snapshot" to true),
+                            lanAccel = LanAccelConfig(
+                                enabled = true,
+                                addresses = listOf("127.0.0.1"),
+                                port = lanPort,
+                                spkiFingerprint = "mock-spki-sha256-base64",
+                            ),
+                        ),
+                    ),
+                )
+            }
+            assertEquals(HttpStatusCode.OK, capResp.status)
+
+            coroutineScope {
+                val macSse = openSse(client, state, mac)
+                try {
+                    val twelveMiB = 12L * 1024L * 1024L
+                    val ticketResp = client.post("/v2/devices/${mac.deviceId}/lan-ticket") {
+                        bearerAuth(iphone.token)
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"scope":"file_upload","sizeBytes":$twelveMiB,"mimeType":"application/octet-stream","filename":"recording.bin"}""")
+                    }
+                    assertEquals(HttpStatusCode.OK, ticketResp.status, ticketResp.bodyAsText())
+                    val issued = json.decodeFromString<LanTicketIssueResponse>(ticketResp.bodyAsText())
+                    assertEquals(lanPort, issued.lanAccel.port)
+
+                    // Mac receives lan_ticket.issued via SSE before client uploads
+                    val ticketEvt = macSse.nextEvent(CrossDeviceEventBus.EVENT_LAN_TICKET_ISSUED, timeoutMs = 1_000L)
+                    val evtObj = ticketEvt.payload.jsonObject
+                    assertEquals(issued.ticketId, evtObj["ticketId"]?.jsonPrimitive?.content)
+                    val secretHash = assertNotNull(evtObj["secretHash"]?.jsonPrimitive?.content)
+                    assertEquals(CloudGatewayState.sha256Hex(issued.secret), secretHash)
+                    val expiresAtMs = assertNotNull(evtObj["expiresAtMs"]?.jsonPrimitive?.longOrNull)
+                    validTickets[issued.ticketId] = secretHash to expiresAtMs
+
+                    // 1. Valid 12 MiB streaming upload succeeds with 200
+                    val uploadStatus = withContext(Dispatchers.IO) {
+                        val conn = URI("http://127.0.0.1:$lanPort/lan/v1/transfers/${issued.ticketId}").toURL().openConnection() as HttpURLConnection
+                        conn.requestMethod = "PUT"
+                        conn.doOutput = true
+                        conn.setRequestProperty("X-Amber-Lan-Ticket", "${issued.ticketId}.${issued.secret}")
+                        conn.setFixedLengthStreamingMode(twelveMiB)
+                        conn.outputStream.use { out ->
+                            val chunk = ByteArray(64 * 1024) { 0x5A }
+                            var remaining = twelveMiB
+                            while (remaining > 0) {
+                                val toWrite = minOf(remaining, chunk.size.toLong()).toInt()
+                                out.write(chunk, 0, toWrite)
+                                remaining -= toWrite
+                            }
+                        }
+                        conn.responseCode.also { conn.disconnect() }
+                    }
+                    assertEquals(200, uploadStatus)
+                    assertEquals(twelveMiB, receivedBytes.get())
+
+                    // 2. Wrong secret -> 401
+                    val badSecretCode = withContext(Dispatchers.IO) {
+                        val conn = URI("http://127.0.0.1:$lanPort/lan/v1/transfers/${issued.ticketId}").toURL().openConnection() as HttpURLConnection
+                        conn.requestMethod = "PUT"
+                        conn.doOutput = true
+                        conn.setRequestProperty("X-Amber-Lan-Ticket", "${issued.ticketId}.wrong-secret")
+                        conn.outputStream.use { it.write(byteArrayOf(1, 2, 3)) }
+                        conn.responseCode.also { conn.disconnect() }
+                    }
+                    assertEquals(401, badSecretCode)
+
+                    // 3. Expired ticket (> 60s) -> 410
+                    nowSec.addAndGet(61)
+                    val expiredCode = withContext(Dispatchers.IO) {
+                        val conn = URI("http://127.0.0.1:$lanPort/lan/v1/transfers/${issued.ticketId}").toURL().openConnection() as HttpURLConnection
+                        conn.requestMethod = "PUT"
+                        conn.doOutput = true
+                        conn.setRequestProperty("X-Amber-Lan-Ticket", "${issued.ticketId}.${issued.secret}")
+                        conn.outputStream.use { it.write(byteArrayOf(1, 2, 3)) }
+                        conn.responseCode.also { conn.disconnect() }
+                    }
+                    assertEquals(410, expiredCode)
+
+                    // 4. Unreachable LAN address -> fails within 1.5s and seamlessly falls back to cloud /v2/relay/items
+                    val closedPort = ServerSocket(0).use { it.localPort }
+                    assertEquals(
+                        HttpStatusCode.OK,
+                        client.put("/v2/devices/self/capabilities") {
+                            bearerAuth(mac.token)
+                            contentType(ContentType.Application.Json)
+                            setBody(
+                                json.encodeToString(
+                                    DeviceCapabilitiesRequest(
+                                        protocol = DeviceToolMailbox.PROTOCOL_VERSION,
+                                        appVersion = "2.10.0",
+                                        platform = "macos",
+                                        tools = listOf("screen.snapshot"),
+                                        consent = mapOf("screen.snapshot" to true),
+                                        lanAccel = LanAccelConfig(
+                                            enabled = true,
+                                            addresses = listOf("127.0.0.1"),
+                                            port = closedPort,
+                                            spkiFingerprint = "mock-spki-sha256-base64",
+                                        ),
+                                    ),
+                                ),
+                            )
+                        }.status,
+                    )
+                    val ticket2 = json.decodeFromString<LanTicketIssueResponse>(
+                        client.post("/v2/devices/${mac.deviceId}/lan-ticket") {
+                            bearerAuth(iphone.token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"scope":"file_upload","sizeBytes":1048576,"mimeType":"image/jpeg","filename":"photo.jpg"}""")
+                        }.bodyAsText(),
+                    )
+                    val oneMiBImage = ByteArray(1_048_576) { (it and 0xFF).toByte() }
+                    val tStart = System.currentTimeMillis()
+                    val lanSucceeded = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val conn = URI("http://127.0.0.1:${ticket2.lanAccel.port}/lan/v1/transfers/${ticket2.ticketId}").toURL().openConnection() as HttpURLConnection
+                            conn.connectTimeout = 1_500
+                            conn.readTimeout = 1_500
+                            conn.requestMethod = "PUT"
+                            conn.doOutput = true
+                            conn.outputStream.use { it.write(oneMiBImage) }
+                            conn.responseCode == 200
+                        }.getOrDefault(false)
+                    }
+                    val elapsedMs = System.currentTimeMillis() - tStart
+                    assertFalse(lanSucceeded)
+                    assertTrue(elapsedMs < 1_500L, "LAN probe must fail within 1.5s (took ${elapsedMs}ms)")
+
+                    // Automatic fallback to cloud /v2/relay/items succeeds
+                    val fallbackRelay = uploadRelay(client, iphone, "image", "image/jpeg", targetDeviceId = mac.deviceId, filename = "photo.jpg", bytes = oneMiBImage)
+                    val dlFallback = json.decodeFromString<RelayItemFull>(
+                        client.get("/v2/relay/items/${fallbackRelay.id}") { bearerAuth(mac.token) }.bodyAsText(),
+                    )
+                    assertEquals(sha256Hex(oneMiBImage), sha256Hex(Base64.getDecoder().decode(assertNotNull(dlFallback.dataBase64))))
+                } finally {
+                    macSse.close()
+                }
+            }
+        } finally {
+            lanServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 §7.2 S10: 新旧兼容与降级（一期客户端调二期云端 + 二期客户端遇 SSE 404 降级轮询）
+    // -------------------------------------------------------------------------
+    @Test
+    fun `phase2 S10 - Phase 1 client works with Phase 2 cloud and Phase 2 client degrades gracefully on SSE 404`() = testApplication {
+        val dir = tempDir("xdev-p2-s10")
+        val nowSec = AtomicLong(1_765_100_000L)
+        val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec.get().toDouble() })
+        application {
+            configureCloudGateway(state)
+            // Simulated Phase 1 legacy route prefix where SSE returns 404 while inbox remains 200
+            routing {
+                get("/legacy-p1/v2/events/stream") {
+                    call.respondText("""{"error":"not_found"}""", ContentType.Application.Json, HttpStatusCode.NotFound)
+                }
+            }
+        }
+
+        try {
+            val iphone = pairViaHttp(client, state, "ios", "iPhone P1")
+            val mac = pairViaHttp(client, state, "macos", "Mac P2")
+
+            // 1. Phase 1 client posts handoff WITHOUT Phase 2 kind/targetConversationId and polls inbox
+            val p1Create = client.post("/v2/handoff") {
+                bearerAuth(iphone.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"sourceConversationId":"p1-conv","summary":"一期客户端接力","messages":[{"role":"user","text":"hello"}]}""")
+            }
+            assertEquals(HttpStatusCode.Created, p1Create.status)
+            val created = json.decodeFromString<HandoffItem>(p1Create.bodyAsText())
+            assertEquals("continue", created.kind)
+            assertNull(created.targetConversationId)
+
+            val macInbox = pollInbox(client, mac, since = 0L)
+            assertEquals(listOf(created.id), macInbox.handoffs.map { it.id })
+
+            // 2. Phase 2 client encounters 404 on SSE -> silently falls back to Phase 1 GET /v2/cross-device/inbox
+            val sseProbe = client.get("/legacy-p1/v2/events/stream") { bearerAuth(mac.token) }
+            assertEquals(HttpStatusCode.NotFound, sseProbe.status)
+            val degradedInbox = pollInbox(client, mac, since = 0L)
+            assertEquals(listOf(created.id), degradedInbox.handoffs.map { it.id })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 §7.2 S11 (D7): 云端 Worker 授权调用 device_call + SSE orchestration.step_updated 单卡片进度
+    // -------------------------------------------------------------------------
+    @Test
+    fun `phase2 S11 - Cloud Worker cross-device orchestration calls iOS then Mac via device_call and streams orchestration step_updated`() = testApplication {
+        val dir = tempDir("xdev-p2-s11")
+        val nowMs = AtomicLong(1_765_100_000_000L)
+        val stepCounter = AtomicInteger(0)
+        var iphoneIdHolder = ""
+        var macIdHolder = ""
+        var photoRelayIdHolder = ""
+
+        val model = CloudModelClient { _, tools ->
+            val names = tools.map { it.name }.toSet()
+            if ("task_finish" !in names) {
+                return@CloudModelClient UIMessage.assistant("ok")
+            }
+            // Verify Cloud Worker sees device_list and device_call (unlocked by D7) while NOT seeing personal mail device_tool_invoke
+            assertTrue("device_call" in names, "Worker must be authorized to call device_call")
+            assertTrue("device_list" in names, "Worker must be authorized to call device_list")
+            assertFalse("device_tool_invoke" in names, "Worker must NOT get owner-only personal mail device_tool_invoke")
+            when (stepCounter.getAndIncrement()) {
+                0 -> UIMessage.assistant("").copy(
+                    parts = listOf(
+                        UIMessagePart.Tool(
+                            toolCallId = "tc-orch-1",
+                            toolName = "device_call",
+                            input = """{"deviceId":"$iphoneIdHolder","tool":"device_media_latest","arguments":{"kind":"image"},"stepId":"s1","stepTitle":"手机拍照","taskTitle":"拍合同并由 Mac 整理重点清单"}""",
+                        ),
+                    ),
+                )
+                1 -> UIMessage.assistant("").copy(
+                    parts = listOf(
+                        UIMessagePart.Tool(
+                            toolCallId = "tc-orch-2",
+                            toolName = "device_call",
+                            input = """{"deviceId":"$macIdHolder","tool":"mac_run_task","arguments":{"task":"整理合同重点清单","inputRelayIds":["$photoRelayIdHolder"]},"stepId":"s2","stepTitle":"Mac 整理重点清单"}""",
+                        ),
+                    ),
+                )
+                else -> UIMessage.assistant("").copy(
+                    parts = listOf(
+                        UIMessagePart.Tool(
+                            toolCallId = "tc-orch-finish",
+                            toolName = "task_finish",
+                            input = """{"outcome":"completed","summary":"已完成合同拍照并由 Mac 整理出重点清单"}""",
+                        ),
+                    ),
+                )
+            }
+        }
+
+        val kernel = CloudAgentKernel(
+            dataDir = dir,
+            modelClient = model,
+            masterSecretOverride = "s11-secret",
+            clockMs = { nowMs.get() },
+        )
+        // Drive the Worker explicitly in-test so we can deterministically check security boundaries first.
+        kernel.orchestrationKernel.autoExecuteWorkersInBackground = false
+        val state = kernel.gatewayState
+        application { configureCloudGateway(state) }
+
+        try {
+            val iphone = pairViaHttp(client, state, "ios", "iPhone 18 Pro")
+            val mac = pairViaHttp(client, state, "macos", "Studio Mac")
+            iphoneIdHolder = iphone.deviceId
+            macIdHolder = mac.deviceId
+
+            announceCapabilities(client, iphone, listOf("device_media_latest"), mapOf("mediaBridge" to true), bringOnline = false)
+            announceCapabilities(client, mac, listOf("mac_run_task"), mapOf("mac_run_task" to true), bringOnline = false)
+
+            coroutineScope {
+                val iosSse = openSse(client, state, iphone)
+                val macSse = openSse(client, state, mac)
+                val capturedOrchCards = CopyOnWriteArrayList<CrossDeviceOrchestrationCard>()
+
+                try {
+                    // Record owner source message & dispatch Worker work item
+                    val ownerSource = app.amber.cloud.orchestration.SourceMessageProvenance(
+                        sessionId = PRIMARY_CONVERSATION_ID.toString(),
+                        messageId = "native:msg-s11",
+                        senderId = iphone.deviceId,
+                        channelId = "app",
+                        senderRole = app.amber.cloud.channel.SenderRole.OWNER,
+                        origin = app.amber.cloud.orchestration.MessageProvenanceOrigin.OWNER_HUMAN,
+                        rawTextHash = CloudGatewayState.sha256Hex("拍合同并由 Mac 整理重点清单"),
+                        createdAtEpochMs = nowMs.get(),
+                    )
+                    kernel.orchestrationStore.recordSourceMessage(ownerSource, "拍合同并由 Mac 整理重点清单")
+                    val coordinator = CloudPrincipal.CloudCoordinator(
+                        activeSessionId = PRIMARY_CONVERSATION_ID.toString(),
+                        activeTurnId = "turn-s11",
+                    )
+                    val dispatch = kernel.orchestrationKernel.submitWorkBatch(
+                        principal = coordinator,
+                        requestId = "req-s11-orch",
+                        contextMessageIds = listOf(ownerSource.messageId),
+                        items = listOf(
+                            app.amber.cloud.orchestration.WorkItemSubmissionSpec(
+                                taskKey = "photo-to-mac-summary",
+                                title = "拍合同并由 Mac 整理重点清单",
+                                brief = "先从手机获取最新合同照片，再交给 Mac 整理重点清单",
+                                targetNode = app.amber.cloud.orchestration.ExecutionTargetNode.CloudSubagent(rolePrompt = "cross-device-worker"),
+                                conversationId = PRIMARY_CONVERSATION_ID.toString(),
+                            ),
+                        ),
+                        nowEpochMs = nowMs.get(),
+                    )
+                    val workItem = dispatch.items.single()
+                    val workerPrincipal = kernel.orchestrationKernel.workerPrincipalFor(workItem)
+
+                    // Security boundary: Worker CANNOT call personal mail via device_call
+                    val mailBlocked = kernel.orchestrationKernel.executeWorkerTool(
+                        principal = workerPrincipal,
+                        toolName = "device_call",
+                        args = buildJsonObject {
+                            put("deviceId", mac.deviceId)
+                            put("tool", "local_mail_search")
+                        },
+                    ).jsonObject
+                    assertEquals("device_tool_forbidden", mailBlocked["error"]?.jsonPrimitive?.content)
+
+                    // Launch Worker execution & respond to both device calls over SSE
+                    val workerJob = async {
+                        val report = kernel.workerTurnRunner.run(workItem, workerPrincipal)
+                        kernel.orchestrationKernel.reportWorkerSettlement(workerPrincipal, report, nowMs.get())
+                    }
+
+                    // Drain iOS SSE: respond to Step 1 (device_media_latest) while collecting orchestration.step_updated cards
+                    val iosResponder = launch {
+                        while (true) {
+                            val evt = iosSse.nextEvent(timeoutMs = 5_000L)
+                            when (evt.type) {
+                                CrossDeviceEventBus.EVENT_ORCHESTRATION_STEP_UPDATED -> {
+                                    val card = json.decodeFromString<CrossDeviceOrchestrationCard>(evt.payload.toString())
+                                    capturedOrchCards.add(card)
+                                    if (card.status == "done") break
+                                }
+                                CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED -> {
+                                    val callItem = json.decodeFromString<DeviceCallPollItem>(evt.payload.toString())
+                                    if (callItem.tool == "device_media_latest") {
+                                        val photoRelay = uploadRelay(
+                                            client = client,
+                                            sender = iphone,
+                                            kind = "image",
+                                            mimeType = "image/jpeg",
+                                            targetDeviceId = mac.deviceId,
+                                            filename = "contract-photo.jpg",
+                                            bytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0x02),
+                                        )
+                                        photoRelayIdHolder = photoRelay.id
+                                        client.post("/v2/devices/self/calls/${callItem.callId}/result") {
+                                            bearerAuth(iphone.token)
+                                            contentType(ContentType.Application.Json)
+                                            setBody("""{"status":"ok","result":{"summary":"已获取最新合同照片","relayId":"${photoRelay.id}","mimeType":"image/jpeg","name":"contract-photo.jpg"}}""")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Mac handles Step 2 (mac_run_task) over SSE
+                    val macResponder = launch {
+                        val evt = macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED, timeoutMs = 5_000L)
+                        val callItem = json.decodeFromString<DeviceCallPollItem>(evt.payload.toString())
+                        assertEquals("mac_run_task", callItem.tool)
+                        val summaryRelay = uploadRelay(
+                            client = client,
+                            sender = mac,
+                            kind = "file",
+                            mimeType = "text/markdown",
+                            targetDeviceId = iphone.deviceId,
+                            filename = "checklist.md",
+                            bytes = "# 重点清单\n- 条款A".toByteArray(),
+                        )
+                        client.post("/v2/devices/self/calls/${callItem.callId}/result") {
+                            bearerAuth(mac.token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"status":"ok","result":{"summary":"Mac 已整理出重点清单","attachments":[{"relayId":"${summaryRelay.id}","mimeType":"text/markdown","name":"checklist.md"}]}}""")
+                        }
+                    }
+
+                    val settled = withTimeout(5_000L) { workerJob.await() }
+                    assertEquals(WorkItemState.COMPLETED, settled.state)
+                    withTimeout(3_000L) { iosResponder.join() }
+                    withTimeout(3_000L) { macResponder.join() }
+
+                    // Assert single-card orchestration progression: s1 running -> s1 done -> s2 running -> s2 done -> card done
+                    assertTrue(capturedOrchCards.size >= 5, "Expected >=5 orchestration.step_updated events, got ${capturedOrchCards.size}")
+                    assertTrue(capturedOrchCards.all { it.kind == "orchestration" })
+                    assertEquals(1, capturedOrchCards.map { it.cardId }.distinct().size)
+
+                    val step1Running = capturedOrchCards.first()
+                    assertEquals("running", step1Running.status)
+                    assertEquals("running", step1Running.payload.steps[0].status)
+
+                    val finalCard = capturedOrchCards.last()
+                    assertEquals("done", finalCard.status)
+                    assertEquals(2, finalCard.payload.steps.size)
+                    assertEquals(listOf("done", "done"), finalCard.payload.steps.map { it.status })
+                    assertEquals("手机拍照", finalCard.payload.steps[0].title)
+                    assertEquals("Mac 整理重点清单", finalCard.payload.steps[1].title)
+                    assertNotNull(finalCard.payload.steps[0].relayId)
+                    assertNotNull(finalCard.payload.steps[1].relayId)
+                    assertEquals("已完成合同拍照并由 Mac 整理出重点清单", finalCard.payload.finalResult?.summary)
+                    assertTrue((finalCard.payload.finalResult?.attachments?.size ?: 0) >= 2)
+                } finally {
+                    iosSse.close()
+                    macSse.close()
+                }
+            }
+        } finally {
+            closeKernel(kernel)
             dir.deleteRecursively()
         }
     }
