@@ -5,19 +5,31 @@ import kotlinx.serialization.Serializable
 import java.security.SecureRandom
 
 @Serializable
+data class HandoffMessageAttachment(
+    val relayId: String,
+    val mimeType: String,
+    val name: String? = null,
+)
+
+@Serializable
 data class HandoffRecentMessage(
     val role: String,
-    val text: String,
+    val text: String = "",
+    val attachments: List<HandoffMessageAttachment> = emptyList(),
 )
 
 @Serializable
 data class HandoffCreateRequest(
     val conversationId: String? = null,
+    val sourceConversationId: String? = null,
+    val sourceDeviceName: String? = null,
     val workItemId: String? = null,
     val host: String = "cloud",
     val title: String? = null,
     val summary: String = "",
     val recentMessages: List<HandoffRecentMessage>? = null,
+    val messages: List<HandoffRecentMessage>? = null,
+    val pendingTask: String? = null,
     val targetDeviceId: String? = null,
     val targetPlatform: String? = null,
 )
@@ -26,11 +38,14 @@ data class HandoffCreateRequest(
 data class HandoffItem(
     val id: String,
     val conversationId: String? = null,
+    val sourceConversationId: String? = null,
     val workItemId: String? = null,
     val host: String,
     val title: String? = null,
     val summary: String,
     val recentMessages: List<HandoffRecentMessage> = emptyList(),
+    val messages: List<HandoffRecentMessage> = emptyList(),
+    val pendingTask: String? = null,
     val sourceDeviceId: String,
     val sourceDeviceName: String,
     val sourcePlatform: String,
@@ -90,7 +105,15 @@ class HandoffStore(
         if (targetPlatform != null && targetPlatform !in DeviceToolMailbox.ALLOWED_PLATFORMS) {
             return HandoffCreateOutcome.Invalid(400, "invalid_target_platform")
         }
-        val conversationId = request.conversationId?.trim()?.takeIf { it.isNotEmpty() }?.take(128)
+        val conversationId = request.sourceConversationId?.trim()?.takeIf { it.isNotEmpty() }?.take(128)
+            ?: request.conversationId?.trim()?.takeIf { it.isNotEmpty() }?.take(128)
+        val sourceDeviceName = request.sourceDeviceName?.let { CredentialRedactor.redact(it) }
+            ?.replace('\r', ' ')
+            ?.replace('\n', ' ')
+            ?.trim()
+            ?.take(64)
+            ?.takeIf { it.isNotEmpty() }
+            ?: CredentialRedactor.redact(device.name).take(64)
         val workItemId = request.workItemId?.trim()?.takeIf { it.isNotEmpty() }?.take(128)
         val title = request.title?.let { CredentialRedactor.redact(it) }
             ?.replace('\r', ' ')
@@ -98,8 +121,12 @@ class HandoffStore(
             ?.trim()
             ?.take(MAX_TITLE_CHARS)
             ?.takeIf { it.isNotEmpty() }
+        val pendingTask = request.pendingTask?.let { CredentialRedactor.redact(it) }
+            ?.trim()
+            ?.take(MAX_PENDING_TASK_CHARS)
+            ?.takeIf { it.isNotEmpty() }
 
-        val rawMessages = request.recentMessages.orEmpty()
+        val rawMessages = request.messages ?: request.recentMessages.orEmpty()
         if (rawMessages.size > MAX_RECENT_MESSAGES) {
             return HandoffCreateOutcome.Invalid(400, "too_many_recent_messages")
         }
@@ -108,21 +135,52 @@ class HandoffStore(
             if (role !in ALLOWED_MESSAGE_ROLES) {
                 return HandoffCreateOutcome.Invalid(400, "invalid_message_role")
             }
+            if (msg.attachments.size > MAX_ATTACHMENTS_PER_MESSAGE) {
+                return HandoffCreateOutcome.Invalid(400, "too_many_attachments")
+            }
+            val cleanAttachments = msg.attachments.map { att ->
+                val relayId = att.relayId.trim()
+                if (relayId.isEmpty() || relayId.length > 128 || relayId.any(Char::isISOControl)) {
+                    return HandoffCreateOutcome.Invalid(400, "invalid_attachment_relay_id")
+                }
+                val mimeType = att.mimeType.trim()
+                if (!RelayStore.isValidMimeType(mimeType)) {
+                    return HandoffCreateOutcome.Invalid(400, "invalid_attachment_mime_type")
+                }
+                val cleanName = att.name?.let { CredentialRedactor.redact(it) }
+                    ?.replace('\r', ' ')
+                    ?.replace('\n', ' ')
+                    ?.trim()
+                    ?.take(200)
+                    ?.takeIf { it.isNotEmpty() }
+                HandoffMessageAttachment(
+                    relayId = relayId,
+                    mimeType = mimeType,
+                    name = cleanName,
+                )
+            }
             val text = CredentialRedactor.redact(msg.text).trim().take(MAX_MESSAGE_TEXT_CHARS)
-            if (text.isEmpty()) null else HandoffRecentMessage(role = role, text = text)
+            if (text.isEmpty() && cleanAttachments.isEmpty()) {
+                null
+            } else {
+                HandoffRecentMessage(role = role, text = text, attachments = cleanAttachments)
+            }
         }
 
         val now = clockMs()
         val item = HandoffItem(
             id = generateId(),
             conversationId = conversationId,
+            sourceConversationId = conversationId,
             workItemId = workItemId,
             host = host,
             title = title,
             summary = summary,
             recentMessages = cleanMessages,
+            messages = cleanMessages,
+            pendingTask = pendingTask,
             sourceDeviceId = device.id,
-            sourceDeviceName = CredentialRedactor.redact(device.name).take(64),
+            sourceDeviceName = sourceDeviceName,
             sourcePlatform = device.platform.trim().lowercase().ifEmpty { "ios" },
             targetDeviceId = targetDeviceId,
             targetPlatform = targetPlatform,
@@ -190,11 +248,13 @@ class HandoffStore(
     companion object {
         const val TTL_SECONDS: Long = 900L
         const val MAX_ITEMS: Int = 32
-        const val MAX_HTTP_BODY_BYTES: Int = 128 * 1024
+        const val MAX_HTTP_BODY_BYTES: Int = 256 * 1024
         const val MAX_TITLE_CHARS: Int = 160
         const val MAX_SUMMARY_CHARS: Int = 2_000
-        const val MAX_RECENT_MESSAGES: Int = 12
-        const val MAX_MESSAGE_TEXT_CHARS: Int = 1_000
+        const val MAX_PENDING_TASK_CHARS: Int = 1_000
+        const val MAX_RECENT_MESSAGES: Int = 30
+        const val MAX_MESSAGE_TEXT_CHARS: Int = 4_000
+        const val MAX_ATTACHMENTS_PER_MESSAGE: Int = 10
 
         val ALLOWED_HOSTS: Set<String> = setOf("cloud", "mac", "local")
         val ALLOWED_MESSAGE_ROLES: Set<String> = setOf("user", "assistant", "system")

@@ -16,17 +16,23 @@ import io.ktor.server.routing.put
 import io.ktor.server.routing.routing
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
 /**
- * P3 device self-service endpoints:
+ * P3 device self-service & cross-device call endpoints:
+ * - `GET /v2/devices/capabilities`
  * - `PUT /v2/devices/self/capabilities`
  * - `GET /v2/devices/self/calls?wait=0..25`
  * - `POST /v2/devices/self/calls/{callId}/result`
+ * - `POST /v2/devices/{targetDeviceId}/calls`
+ * - `GET /v2/devices/calls/{callId}`
+ * - `POST /v2/devices/screen-peek`
  *
  * Device identity is derived exclusively from the Bearer token.
  */
@@ -39,6 +45,11 @@ internal fun Application.configureDeviceToolRoutes(
         ignoreUnknownKeys = true
         encodeDefaults = true
         explicitNulls = false
+    }
+    val clientCallJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = true
     }
 
     suspend fun ApplicationCall.respondError(code: Int, error: String) {
@@ -178,7 +189,100 @@ internal fun Application.configureDeviceToolRoutes(
             }
         }
 
-        // #7 Remote Screen Peek: invoke Wave 1 `android_virtual_screen_screenshot` on a live paired Android device.
+        // §2.1 Client-initiated cross-device tool call.
+        post("/v2/devices/{targetDeviceId}/calls") {
+            val requester = call.authenticateDevice() ?: return@post
+            val targetDeviceId = call.parameters["targetDeviceId"].orEmpty().trim()
+            if (targetDeviceId.isEmpty() || targetDeviceId.length > 128 || targetDeviceId.any(Char::isISOControl)) {
+                return@post call.respondError(400, "invalid_device_id")
+            }
+            val raw = try {
+                call.receiveChannel().readBoundedBody(DeviceToolMailbox.MAX_CLIENT_CALL_BODY_BYTES)
+                    ?.decodeToString(throwOnInvalidSequence = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@post call.respondError(400, "invalid_call_request")
+            } ?: return@post call.respondError(413, "call_payload_too_large")
+
+            val body = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                ?: return@post call.respondError(400, "invalid_call_request")
+
+            val tool = (body["tool"] as? JsonPrimitive)
+                ?.takeIf { it.isString }
+                ?.content
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it.length <= 128 && it.none(Char::isISOControl) }
+                ?: return@post call.respondError(400, "invalid_tool")
+
+            val arguments = when (val argEl = body["arguments"]) {
+                null, JsonNull -> JsonObject(emptyMap())
+                is JsonObject -> argEl
+                else -> return@post call.respondError(400, "invalid_arguments")
+            }
+
+            val waitSeconds = when (val waitEl = body["waitSeconds"]) {
+                null, JsonNull -> 0
+                is JsonPrimitive -> waitEl.takeUnless { it.isString }?.intOrNull
+                    ?.takeIf { it in 0..DeviceToolMailbox.MAX_LONG_POLL_SECONDS }
+                    ?: return@post call.respondError(400, "invalid_wait_seconds")
+                else -> return@post call.respondError(400, "invalid_wait_seconds")
+            }
+
+            val conversationId = when (val convEl = body["conversationId"]) {
+                null, JsonNull -> null
+                is JsonPrimitive -> convEl.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+                    ?.also {
+                        if (it.length > 128 || it.any(Char::isISOControl)) {
+                            return@post call.respondError(400, "invalid_conversation_id")
+                        }
+                    }
+                else -> return@post call.respondError(400, "invalid_conversation_id")
+            }
+
+            val pairedDevices = runCatching { state.loadDevicesStrict() }
+                .getOrElse { return@post call.respondError(500, "device_store_unavailable") }
+
+            val response = mailbox.invokeFromClient(
+                requester = requester,
+                targetDeviceId = targetDeviceId,
+                tool = tool,
+                arguments = arguments,
+                waitSeconds = waitSeconds,
+                conversationId = conversationId,
+                pairedDevices = pairedDevices,
+            )
+            state.recordAudit(
+                "device-client-call",
+                mapOf(
+                    "requester" to requester.id,
+                    "target" to targetDeviceId,
+                    "tool" to tool,
+                    "callId" to response.callId,
+                    "status" to response.status,
+                ),
+            )
+            call.respondText(
+                clientCallJson.encodeToString(ClientDeviceCallResponse.serializer(), response),
+                ContentType.Application.Json,
+                HttpStatusCode.OK,
+            )
+        }
+
+        // §2.1 Initiator-only poll for a previously started client device call.
+        get("/v2/devices/calls/{callId}") {
+            val requester = call.authenticateDevice() ?: return@get
+            val callId = call.parameters["callId"].orEmpty().trim()
+            val response = mailbox.getClientCall(requester, callId)
+                ?: return@get call.respondError(404, "call_not_found")
+            call.respondText(
+                clientCallJson.encodeToString(ClientDeviceCallResponse.serializer(), response),
+                ContentType.Application.Json,
+                HttpStatusCode.OK,
+            )
+        }
+
+        // §2.2 Remote Screen Peek: invoke `screen.snapshot` (or legacy Android virtual screen) on any live capable device.
         post("/v2/devices/screen-peek") {
             val requester = call.authenticateDevice() ?: return@post
             val raw = try {
@@ -191,7 +295,7 @@ internal fun Application.configureDeviceToolRoutes(
             val body = if (raw.isEmpty()) JsonObject(emptyMap()) else
                 runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
                     ?: return@post call.respondError(400, "invalid_screen_peek_request")
-            if (body.keys.any { it != "deviceId" && it != "maxEdgePx" }) {
+            if (body.keys.any { it != "deviceId" && it != "maxEdgePx" && it != "uploadToRelay" }) {
                 return@post call.respondError(400, "invalid_screen_peek_request")
             }
             val requestedDeviceId = body["deviceId"]?.let {
@@ -203,20 +307,28 @@ internal fun Application.configureDeviceToolRoutes(
                 (it as? JsonPrimitive)?.takeUnless { value -> value.isString }?.intOrNull?.takeIf { edge -> edge in 256..2048 }
                     ?: return@post call.respondError(400, "invalid_max_edge_px")
             } ?: 1280
+            val uploadToRelay = body["uploadToRelay"]?.let {
+                (it as? JsonPrimitive)?.takeUnless { value -> value.isString }?.booleanOrNull
+                    ?: return@post call.respondError(400, "invalid_upload_to_relay")
+            } ?: false
 
             val paired = runCatching { state.loadDevicesStrict().associateBy { it.id } }
                 .getOrElse { return@post call.respondError(500, "device_store_unavailable") }
-            val target = mailbox.listCapabilities()
-                .filter { it.deviceId in paired && it.platform == "android" && it.live }
-                .filter { "android_virtual_screen_screenshot" in it.tools && it.consent["virtualScreen"] == true }
-                .firstOrNull { requestedDeviceId == null || it.deviceId == requestedDeviceId }
+            val candidates = mailbox.listCapabilities()
+                .filter { it.deviceId in paired && it.live }
+                .filter { DeviceToolMailbox.supportsScreenSnapshot(it) }
+            val target = if (requestedDeviceId != null) {
+                candidates.firstOrNull { it.deviceId == requestedDeviceId }
+            } else {
+                candidates.firstOrNull { it.deviceId != requester.id } ?: candidates.firstOrNull()
+            }
 
             if (target == null) {
                 call.respondText(
                     json.encodeToString(
                         buildJsonObject {
                             put("status", "offline")
-                            put("message", "当前没有在线且已授权虚拟屏截图的 Android 设备")
+                            put("message", "当前没有在线且支持看屏的设备")
                         },
                     ),
                     ContentType.Application.Json,
@@ -225,18 +337,25 @@ internal fun Application.configureDeviceToolRoutes(
                 return@post
             }
 
-            val invokeArgs = buildJsonObject {
-                // Android's legacy uploader broadcasts. The server publishes the bounded inline image to this requester.
-                put("uploadToRelay", false)
-                put("maxEdgePx", maxEdgePx)
+            val invokeTool = if (DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL in target.tools) {
+                DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL
+            } else {
+                "android_virtual_screen_screenshot"
             }
-            when (val outcome = mailbox.invoke(deviceId = target.deviceId, tool = "android_virtual_screen_screenshot", args = invokeArgs, timeoutMs = 20_000L)) {
+            val invokeArgs = buildJsonObject {
+                put("uploadToRelay", uploadToRelay)
+                put("maxEdgePx", maxEdgePx)
+                if (uploadToRelay) {
+                    put("targetDeviceId", requester.id)
+                }
+            }
+            when (val outcome = mailbox.invoke(deviceId = target.deviceId, tool = invokeTool, args = invokeArgs, timeoutMs = 20_000L)) {
                 is DeviceInvokeOutcome.Completed -> {
                     state.recordAudit("remote-screen-peek", mapOf("requester" to requester.id, "target" to target.deviceId, "status" to outcome.status))
                     val resultObj = outcome.result as? JsonObject
                     if (outcome.status != "ok") {
-                        val errMsg = (resultObj?.get("message") as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
-                            ?: (resultObj?.get("error") as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+                        val errMsg = (resultObj?.get("message") as? JsonPrimitive)?.takeIf { it.isString }?.content
+                            ?: (resultObj?.get("error") as? JsonPrimitive)?.takeIf { it.isString }?.content
                             ?: "远端截图未成功"
                         call.respondText(
                             json.encodeToString(
@@ -252,6 +371,28 @@ internal fun Application.configureDeviceToolRoutes(
                         )
                         return@post
                     }
+                    val returnedRelayId = (resultObj?.get("relayId") as? JsonPrimitive)
+                        ?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() && it.length <= 128 }
+                    val allowedImageMimes = setOf("image/jpeg", "image/png", "image/webp")
+                    val existingRelay = returnedRelayId?.let { state.relayStore.get(it, requester) }
+                        ?.takeIf { it.sourceDeviceId == target.deviceId && it.kind == "image" && it.mimeType in allowedImageMimes }
+                    if (existingRelay != null) {
+                        call.respondText(
+                            json.encodeToString(
+                                buildJsonObject {
+                                    put("status", "ok")
+                                    put("deviceId", target.deviceId)
+                                    put("deviceName", target.deviceName)
+                                    put("mimeType", existingRelay.mimeType)
+                                    put("relayId", existingRelay.id)
+                                },
+                            ),
+                            ContentType.Application.Json,
+                            HttpStatusCode.OK,
+                        )
+                        return@post
+                    }
+
                     val mimeType = (resultObj?.get("mimeType") as? JsonPrimitive)
                         ?.takeIf { it.isString && it.content in setOf("image/jpeg", "image/png", "image/webp") }?.content
                     val dataBase64 = (resultObj?.get("dataBase64") as? JsonPrimitive)

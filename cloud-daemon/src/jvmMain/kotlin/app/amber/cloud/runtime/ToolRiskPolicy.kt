@@ -43,6 +43,15 @@ object ToolRiskPolicy {
         "android_virtual_screen_run",
     )
 
+    val P3_CROSS_DEVICE_SCREEN_TOOLS = setOf(
+        "screen.snapshot",
+    )
+
+    val P3_MAC_DELEGATED_TOOLS = setOf(
+        "mac_run_task",
+        "mac_open_url",
+    )
+
     val P3_WAVE1_CROSS_DEVICE_TOOLS = setOf(
         "device_status",
         "device_clipboard_read",
@@ -58,6 +67,10 @@ object ToolRiskPolicy {
         "local_history_search",
         "local_memory_search",
     ) + P3_WAVE1_CROSS_DEVICE_TOOLS
+
+    val P3_CLIENT_CALLABLE_TOOLS = P3_DEVICE_L1_TOOLS +
+        P3_CROSS_DEVICE_SCREEN_TOOLS +
+        P3_MAC_DELEGATED_TOOLS
 
     val L1_READ_ONLY_TOOLS = setOf(
         "history_search",

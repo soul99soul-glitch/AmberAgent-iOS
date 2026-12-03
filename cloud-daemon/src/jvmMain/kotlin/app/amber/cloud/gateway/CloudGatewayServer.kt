@@ -106,6 +106,7 @@ fun Application.configureCloudGateway(
     configureApprovalsRoutes(state, agentApi)
     configureTodoSyncRoutes(state, state.todoSyncStore)
     configureHandoffRoutes(state, state.handoffStore)
+    configureCrossDeviceInboxRoutes(state)
 
     suspend fun ApplicationCall.respondJson(status: Int, payload: String) {
         respondText(

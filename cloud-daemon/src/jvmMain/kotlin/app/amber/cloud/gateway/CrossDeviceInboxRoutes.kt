@@ -1,0 +1,97 @@
+package app.amber.cloud.gateway
+
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCall
+import io.ktor.server.request.header
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.get
+import io.ktor.server.routing.routing
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+@Serializable
+data class CrossDeviceInboxResponse(
+    val now: Long,
+    val approvals: List<PendingApprovalItem>,
+    val handoffs: List<HandoffItem>,
+    val relayItems: List<RelayItemMetadata>,
+    val callReceipts: List<ClientDeviceCallResponse>,
+)
+
+/**
+ * Unified foreground-polling cross-device event inbox (§2.4):
+ * - `GET /v2/cross-device/inbox?since=<epochMs>`
+ */
+internal fun Application.configureCrossDeviceInboxRoutes(
+    state: CloudGatewayState,
+) {
+    val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = false
+    }
+
+    suspend fun ApplicationCall.respondError(code: Int, error: String) {
+        respondText(
+            json.encodeToString(buildJsonObject { put("error", error) }),
+            ContentType.Application.Json,
+            HttpStatusCode.fromValue(code),
+        )
+    }
+
+    suspend fun ApplicationCall.authenticateDevice(): PairedDevice? {
+        val token = request.header(HttpHeaders.Authorization)
+            ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
+            ?.substringAfter(' ')
+            ?.trim()
+        return when (val auth = state.authenticateBearer(token)) {
+            is CloudGatewayState.AuthResult.Authenticated -> auth.device
+            is CloudGatewayState.AuthResult.Unauthorized -> {
+                respondError(401, "unauthorized")
+                null
+            }
+            is CloudGatewayState.AuthResult.CorruptedStore -> {
+                respondError(500, auth.error)
+                null
+            }
+        }
+    }
+
+    routing {
+        get("/v2/cross-device/inbox") {
+            val device = call.authenticateDevice() ?: return@get
+            val sinceRaw = call.request.queryParameters["since"]
+            val sinceMs = if (sinceRaw == null || sinceRaw.isBlank()) {
+                0L
+            } else {
+                sinceRaw.toLongOrNull()?.takeIf { it >= 0L }
+                    ?: return@get call.respondError(400, "invalid_since")
+            }
+
+            val nowMs = (state.clockEpochSeconds() * 1_000.0).toLong()
+            val approvals = state.listPendingApprovals(nowMs = nowMs).items
+            val handoffs = state.handoffStore.listLatestForTarget(device = device, sinceMs = sinceMs).items
+            val relayItems = state.relayStore.list(device = device, sinceMs = sinceMs, targetSelf = true).items
+            val callReceipts = state.deviceToolMailbox.listClientCallReceipts(requester = device, sinceMs = sinceMs)
+
+            val response = CrossDeviceInboxResponse(
+                now = nowMs,
+                approvals = approvals,
+                handoffs = handoffs,
+                relayItems = relayItems,
+                callReceipts = callReceipts,
+            )
+            call.respondText(
+                json.encodeToString(CrossDeviceInboxResponse.serializer(), response),
+                ContentType.Application.Json,
+                HttpStatusCode.OK,
+            )
+        }
+    }
+}
