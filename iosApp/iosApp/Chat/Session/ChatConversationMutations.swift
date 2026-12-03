@@ -104,6 +104,11 @@ extension ChatViewModel {
         return true
     }
 
+    func sendCrossDeviceFileToAgent(_ file: SelectedDocumentReadResult, workspacePath: String) -> Bool {
+        sendInboxSuggestion(Self.promptText(userText: "请处理这个文件。原始文件位于工作区：\(workspacePath)",
+            selectedFilePreview: file))
+    }
+
     /// Sends a committed voice-call utterance directly through the active conversation's
     /// real Agent pipeline without touching or clearing any text composer draft.
     func sendVoiceCallMessage(_ text: String, delegationItemId: String? = nil, voiceCallId: String? = nil) -> ChatAsyncTaskSlot? {
@@ -410,9 +415,15 @@ extension ChatViewModel {
         let normalizedTarget = targetConversationIdHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let currentHex = currentRun.state.conversationId?.toHexDashString().lowercased()
 
-        if normalizedTarget == nil || normalizedTarget?.isEmpty == true || normalizedTarget == currentHex {
-            let owner = currentRun.state
+        let targetUUID = normalizedTarget.flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0) }
+        let liveOwner = normalizedTarget == nil || normalizedTarget == currentHex
+            ? currentRun.state : targetUUID.flatMap { runRegistry.run(for: $0)?.state }
+        if let owner = liveOwner {
+            guard owner.conversationId != nil else { return false }
             if let existingIndex = owner.messages.lastIndex(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == card.cardId }) {
+                if card.status == .running, ChatCrossDeviceCardMetadata.card(for: owner.messages[existingIndex])?.status != .running {
+                    return true
+                }
                 let existingId = owner.messages[existingIndex].id
                 owner.messages[existingIndex] = ChatCrossDeviceCardMetadata.makeMessage(for: card, id: existingId)
             } else {
@@ -425,46 +436,69 @@ extension ChatViewModel {
         }
 
         guard let store = conversationStore,
-              let targetHex = normalizedTarget,
-              let targetUUID = KotlinUuid.companion.parseOrNull(uuidString: targetHex),
-              let conversation = try? await store.loadConversationForOrchestration(targetUUID) else {
+              let targetUUID else { return false }
+        let baseline = store.writeBaseline(for: targetUUID)
+        guard let conversation = try? await store.loadConversationForOrchestration(targetUUID) else {
             return false
         }
         var updatedMessages = conversation.currentMessages
         if let existingIndex = updatedMessages.lastIndex(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == card.cardId }) {
+            if card.status == .running, ChatCrossDeviceCardMetadata.card(for: updatedMessages[existingIndex])?.status != .running {
+                return true
+            }
             let existingId = updatedMessages[existingIndex].id
             updatedMessages[existingIndex] = ChatCrossDeviceCardMetadata.makeMessage(for: card, id: existingId)
         } else {
             updatedMessages.append(ChatCrossDeviceCardMetadata.makeMessage(for: card))
         }
-        return await store.save(messages: updatedMessages, to: targetUUID)
+        return await store.save(messages: updatedMessages, to: targetUUID, ifUnchangedSince: baseline)
     }
 
     /// Updates an existing `crossDeviceCard` status in place (e.g. approval resolved or handoff continued).
-    func updateCrossDeviceCardStatus(cardId: String, status: CrossDeviceCard.Status) async {
-        let owner = currentRun.state
-        guard let index = owner.messages.lastIndex(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == cardId }),
-              var card = ChatCrossDeviceCardMetadata.card(for: owner.messages[index]) else {
+    func updateCrossDeviceCardStatus(cardId: String, status: CrossDeviceCard.Status, targetConversationIdHex: String? = nil) async {
+        let target = targetConversationIdHex.flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0) }
+        let messages: [UIMessage]
+        if target == nil || target == currentConversationId {
+            messages = currentRun.state.messages
+        } else if let target, let owner = runRegistry.run(for: target)?.state {
+            messages = owner.messages
+        } else if let target, let saved = try? await conversationStore?.loadConversationForOrchestration(target) {
+            messages = saved.currentMessages
+        } else {
             return
         }
-        guard card.status != status else { return }
+        guard var card = messages.reversed().lazy.compactMap(ChatCrossDeviceCardMetadata.card(for:))
+            .first(where: { $0.cardId == cardId }), card.status != status else { return }
         card.status = status
-        let existingId = owner.messages[index].id
-        let updated = ChatCrossDeviceCardMetadata.makeMessage(for: card, id: existingId)
-        owner.messages[index] = updated
-        if isCurrentConversation(owner.conversationId) {
-            bumpMessageRevision(reason: .assistantStreamClosed)
-        }
-        if let store = conversationStore, let conversationId = owner.conversationId {
-            _ = await store.replaceBackgroundMessage(updated, in: conversationId)
-        }
+        _ = await appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: targetConversationIdHex)
     }
 
     /// §0.4 / §4: Accepting an incoming handoff creates a new local conversation annotated with the source device
     /// and injects the summary + recent messages as persisted conversation context (instead of pasting into draft).
     @discardableResult
     func startConversationFromHandoff(_ handoff: IOSHandoffItem) async -> Bool {
-        guard await startNewConversation() else { return false }
+        guard handoff.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return false }
+        let client = MacGatewayStore.shared.slot(for: handoff.endpointRole).client
+        var imported: [(CrossDeviceHandoffMessage, [UIMessagePart])] = []
+        for msg in handoff.resolvedMessages.suffix(CrossDeviceHandoffBuilder.maxMessageCount) {
+            var parts: [UIMessagePart] = []
+            for reference in msg.attachments ?? [] {
+                guard let client, let item = try? await client.getRelayItem(id: reference.relayId) else { return false }
+                let data = item.dataBase64.flatMap { Data(base64Encoded: $0) } ?? item.text.map { Data($0.utf8) }
+                guard let data else { return false }
+                if item.mimeType.hasPrefix("image/") {
+                    parts.append(UIMessagePart.Image(url: "data:\(item.mimeType);base64,\(data.base64EncodedString())", metadata: nil))
+                } else {
+                    let path = MacGatewayStore.persistCrossDeviceMedia(data: data, mimeType: item.mimeType, preferredName: reference.name)
+                    guard !path.isEmpty, let file = try? await workspaceStore.importFile(url: URL(fileURLWithPath: path),
+                        source: "cross_device_handoff") else { return false }
+                    parts.append(UIMessagePart.Text(text: "[附带文件：\(reference.name)，工作区：\(file.workspacePath)]", metadata: nil))
+                }
+            }
+            imported.append((msg, parts))
+        }
+        guard handoff.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return false }
+        guard await startNewConversation(reuseEmpty: false) else { return false }
         let owner = currentRun.state
         let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "另一台设备"
@@ -493,18 +527,16 @@ extension ChatViewModel {
         owner.messages.append(ChatCrossDeviceCardMetadata.makeMessage(for: handoffCard))
 
         let now = chatNowLocalDateTime()
-        for msg in handoff.resolvedMessages.suffix(CrossDeviceHandoffBuilder.maxMessageCount) {
-            let role: MessageRole = msg.role.lowercased() == "user" ? .user : .assistant
-            var body = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let attachments = msg.attachments, !attachments.isEmpty {
-                let names = attachments.map { "\($0.name) (\($0.mimeType))" }.joined(separator: "、")
-                body = body.isEmpty ? "[附带文件：\(names)]" : "\(body)\n[附带文件：\(names)]"
-            }
-            guard !body.isEmpty else { continue }
+        for (msg, attachments) in imported {
+            guard msg.role == "user" || msg.role == "assistant" else { continue }
+            let role: MessageRole = msg.role == "user" ? .user : .assistant
+            let body = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty || !attachments.isEmpty else { continue }
+            let parts = body.isEmpty ? attachments : [UIMessagePart.Text(text: body, metadata: nil)] + attachments
             let message = UIMessage(
                 id: KotlinUuid.companion.random(),
                 role: role,
-                parts: [IosToolOutputJsonBridge.shared.textPart(text: body, metadata: [:])],
+                parts: parts,
                 annotations: [],
                 createdAt: now,
                 finishedAt: now,
@@ -1147,7 +1179,7 @@ extension ChatViewModel {
     /// the Store still sees an empty current document; force a new ID instead of
     /// reusing the conversation that already has a visible, unsaved message.
     @discardableResult
-    func startNewConversation(automationLines: IOSPhoneAutomationLines = .shared, commitIf: () -> Bool = { true }) async -> Bool {
+    func startNewConversation(automationLines: IOSPhoneAutomationLines = .shared, reuseEmpty: Bool = true, commitIf: () -> Bool = { true }) async -> Bool {
         guard let store = conversationStore, commitIf() else { return false }
         startDeferredGenerationNow()
         guard !store.isImportingConversationDocuments else {
@@ -1160,7 +1192,7 @@ extension ChatViewModel {
         }
         let sourceConversationId = currentConversationId
         let sourceIsAutomation = sourceConversationId.map { automationLines.isDedicated(conversationID: $0.toHexDashString()) } ?? false
-        let mustCreateNewConversation = sourceIsAutomation || (sourceConversationId == store.currentConversation?.id &&
+        let mustCreateNewConversation = !reuseEmpty || sourceIsAutomation || (sourceConversationId == store.currentConversation?.id &&
             !messages.isEmpty && store.currentMessages.isEmpty)
         guard prepareForConversationChange() else { return false }
         if mustCreateNewConversation {

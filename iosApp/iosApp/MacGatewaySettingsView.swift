@@ -166,7 +166,7 @@ struct MacGatewaySettingsView: View {
                         },
                         onHandoff: { device in
                             Task {
-                                if let draft = await store.activeConversationFullHandoffProvider?(device.deviceId, nil) {
+                                if let draft = await store.activeConversationFullHandoffProvider?(device.deviceId, nil, nil) {
                                     _ = await store.createUnifiedConversationHandoff(draft)
                                 } else {
                                     store.notice = MacGatewayStore.Notice(text: L("当前对话暂无可接力内容"), isError: true)

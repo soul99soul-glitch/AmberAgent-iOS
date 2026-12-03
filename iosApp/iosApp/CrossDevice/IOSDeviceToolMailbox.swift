@@ -324,7 +324,7 @@ final class IOSDeviceToolExecutor {
             return Self.boundedPayload(status: status, result: result, durationMs: elapsed)
         }
 
-        guard Self.supportedTools.contains(call.tool) else {
+        guard Self.supportedTools.contains(call.tool) || call.tool == "screen.snapshot" else {
             return finish("unsupported", ["reason": "unsupported_tool"])
         }
         guard let key = Self.consentKey(for: call.tool),
@@ -337,6 +337,36 @@ final class IOSDeviceToolExecutor {
         guard canContinue() else { return finish("error", ["reason": "call_expired"]) }
 
         switch call.tool {
+        case "screen.snapshot":
+            guard UIApplication.shared.applicationState == .active,
+                  let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                    .first(where: { $0.activationState == .foregroundActive })?.windows.first(where: \.isKeyWindow),
+                  !window.bounds.isEmpty else {
+                return finish("denied", ["message": "请在目标设备前台打开 Amber"])
+            }
+            let edge = min(1280, max(256, call.args["maxEdgePx"]?.intValue ?? 1280))
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = min(1, CGFloat(edge) / max(window.bounds.width, window.bounds.height))
+            let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: false)
+            }
+            guard let data = image.jpegData(compressionQuality: 0.72) else {
+                return finish("error", ["message": "暂时无法获取 Amber 画面"])
+            }
+            if let target = call.args["targetDeviceId"]?.stringValue, !target.isEmpty, let relayTransport {
+                guard canContinue(), consentStore.screenSnapshot,
+                      let item = try? await relayTransport.createRelayItem(.init(
+                        kind: "image", targetDeviceId: target, targetPlatform: nil, mimeType: "image/jpeg",
+                        filename: "amber-screen.jpg", text: nil, dataBase64: data.base64EncodedString(), ttlSeconds: 900
+                      )) else { return finish("error", ["message": "暂时无法返回 Amber 画面"]) }
+                return finish("ok", ["relayId": item.id, "mimeType": item.mimeType])
+            }
+            let encoded = data.base64EncodedString()
+            guard encoded.utf8.count <= 60_000 else {
+                return finish("error", ["message": "请通过跨设备中转查看这张画面"])
+            }
+            return finish("ok", ["dataBase64": encoded, "mimeType": "image/jpeg"])
+
         case "device_status":
             var payload = statusProvider()
             payload["platform"] = "ios"

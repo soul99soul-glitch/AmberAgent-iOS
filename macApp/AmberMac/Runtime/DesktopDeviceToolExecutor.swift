@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import IOKit.ps
 import Observation
+import ScreenCaptureKit
 
 /// Wire DTOs for P3 `/v2/devices/self/*` endpoints.
 struct DesktopDeviceCapabilitiesPayload: Codable, Equatable, Sendable {
@@ -335,6 +336,9 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         "device_clipboard_write",
     ]
 
+    var uploadScreen: (@MainActor (String, Data) async throws -> String)?
+    var runMacTask: (@MainActor (String, String) throws -> String?)?
+
     let consentStore: DesktopDeviceToolConsentStore
     private let calendarService: (any DesktopCalendarService)?
     private let conversationStorage: (any DesktopConversationStorage)?
@@ -497,6 +501,41 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             return executeClipboardRead(args: call.args, startedMs: startedMs, finish: finish)
         case "device_clipboard_write":
             return executeClipboardWrite(args: call.args, startedMs: startedMs, finish: finish)
+        case "screen.snapshot":
+            guard CGPreflightScreenCaptureAccess() else {
+                return finish("denied", ["message": "请在 Mac 上允许 Amber 录制屏幕"])
+            }
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
+                    return finish("error", ["message": "Mac 的主显示器暂不可用"])
+                }
+                let configuration = SCStreamConfiguration()
+                let edge = min(1280, max(256, call.args["maxEdgePx"]?.intValue ?? 1280))
+                let scale = min(1, Double(edge) / Double(max(display.width, display.height)))
+                configuration.width = max(1, Int(Double(display.width) * scale))
+                configuration.height = max(1, Int(Double(display.height) * scale))
+                let filter = SCContentFilter(display: display, excludingWindows: [])
+                let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+                guard consentStore.screenSnapshot, !Task.isCancelled,
+                      Int64(nowProvider().timeIntervalSince1970 * 1_000) < call.deadlineAt,
+                      let data = NSBitmapImageRep(cgImage: image).representation(using: .jpeg,
+                        properties: [.compressionFactor: 0.72]) else {
+                    return finish("denied", ["message": "本次看屏已结束或权限已撤回"])
+                }
+                if let targetDeviceId = call.args["targetDeviceId"]?.stringValue,
+                   !targetDeviceId.isEmpty, let uploadScreen {
+                    let relayId = try await uploadScreen(targetDeviceId, data)
+                    return finish("ok", ["relayId": relayId, "mimeType": "image/jpeg"])
+                }
+                let encoded = data.base64EncodedString()
+                guard encoded.utf8.count <= 60_000 else {
+                    return finish("error", ["message": "请通过跨设备中转查看这张画面"])
+                }
+                return finish("ok", ["dataBase64": encoded, "mimeType": "image/jpeg"])
+            } catch {
+                return finish("error", ["message": "暂时无法获取 Mac 屏幕画面"])
+            }
         case "mac_open_url":
             guard let raw = call.args["url"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                   let url = URL(string: raw),
@@ -511,7 +550,14 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             guard !task.isEmpty else {
                 return finish("error", ["reason": "invalid_args", "message": "缺少任务内容"])
             }
-            return finish("ok", ["accepted": true, "task": String(task.prefix(500))])
+            do {
+                guard let workItemId = try runMacTask?(call.callId, task) else {
+                    return finish("error", ["message": "Mac 暂时无法接手任务"])
+                }
+                return finish("ok", ["accepted": true, "workItemId": workItemId])
+            } catch {
+                return finish("error", ["message": "Mac 暂时无法接手任务"])
+            }
         default:
             return finish("unsupported", ["reason": "not_in_local_l1_table"])
         }

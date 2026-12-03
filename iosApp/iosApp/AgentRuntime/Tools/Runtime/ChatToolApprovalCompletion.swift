@@ -563,8 +563,11 @@ extension ChatToolRuntime {
             outputText: outputText,
             conversationId: conversationId
         )
-        let outputPart = UIMessagePart.Text(text: outputText, metadata: nil)
-        return messagesByFinishingToolCall(targetToolCall, outputParts: [outputPart], in: messages)
+        var outputParts: [UIMessagePart] = [UIMessagePart.Text(text: outputText, metadata: nil)]
+        if let image = CrossDeviceToolNames.imageOutputURL(targetToolCall.toolName, output: outputText) {
+            outputParts.append(UIMessagePart.Image(url: image, metadata: nil))
+        }
+        return messagesByFinishingToolCall(targetToolCall, outputParts: outputParts, in: messages)
     }
 
     /// P2-a: 判定并触发记忆污染置位。只标「外部上下文」工具（web 搜索/网页读取/

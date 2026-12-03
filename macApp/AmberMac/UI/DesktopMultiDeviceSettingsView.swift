@@ -538,7 +538,7 @@ struct DesktopMultiDeviceSettingsView: View {
                                     if showHandoff {
                                         Button("接力到这台") {
                                             Task {
-                                                if let req = await store.activeConversationFullHandoffProvider?(device.deviceId, nil) {
+                                                if let req = await store.activeConversationFullHandoffProvider?(device.deviceId, nil, nil) {
                                                     _ = await store.createUnifiedConversationHandoff(req)
                                                 }
                                             }

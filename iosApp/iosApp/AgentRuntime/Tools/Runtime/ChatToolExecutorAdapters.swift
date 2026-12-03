@@ -369,6 +369,9 @@ extension ChatToolRuntime {
             .union([LeaveNoteToolCatalog.toolName])
             .union(IOSRelayToolCatalog.toolNames) where availableToolNames.contains(name) {
             executors[name] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] toolName, arguments, _ in
+                guard !CrossDeviceToolNames.requiresSingleApproval(toolName, arguments: arguments) else {
+                    return .denied("请回到 App 前台确认这一次跨设备操作。")
+                }
                 guard let self else { return .failed("Chat runtime is unavailable.") }
                 let result = await self.dispatchAdvancedToolCall(
                     self.toolCall(name: toolName, input: arguments),
@@ -378,6 +381,9 @@ extension ChatToolRuntime {
                     conversationId: conversationId,
                     baseMessages: messages
                 )
+                if let image = CrossDeviceToolNames.imageOutputURL(toolName, output: result) {
+                    return .filledParts([UIMessagePart.Text(text: result, metadata: nil), UIMessagePart.Image(url: image, metadata: nil)])
+                }
                 return .filled(result)
             }
         }

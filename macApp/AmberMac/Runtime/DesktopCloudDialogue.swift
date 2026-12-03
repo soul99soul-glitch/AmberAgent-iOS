@@ -20,6 +20,8 @@ struct DesktopCloudDialogueEvent: Codable, Equatable, Sendable {
     /// Local projection timestamp resolved during `apply`: prefers `createdAtMs` (> 0) over arrival time.
     var receivedAtMs: Int64? = nil
     var workItemId: String?
+    var causedByRequestId: String? = nil
+    var outcome: String? = nil
     struct Proactive: Codable, Equatable, Sendable {
         let signalId: String
         var topicKey: String? = nil
@@ -120,6 +122,7 @@ struct DesktopCloudDialogueSubmission: Encodable, Equatable, Sendable {
 struct DesktopCloudDialogueReceipt: Decodable, Sendable {
     let eventId: String
     let requestId: String
+    var workItemIds: [String]? = nil
 }
 
 extension DesktopCloudClient {

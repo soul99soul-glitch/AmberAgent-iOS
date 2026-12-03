@@ -190,7 +190,7 @@ private struct AmberMacSlotSettingsContent: View {
                         },
                         onHandoff: { device in
                             Task {
-                                if let draft = await cloudStore.activeConversationFullHandoffProvider?(device.deviceId, nil) {
+                                if let draft = await cloudStore.activeConversationFullHandoffProvider?(device.deviceId, nil, nil) {
                                     _ = await cloudStore.createUnifiedConversationHandoff(draft)
                                 }
                             }
@@ -553,25 +553,13 @@ private struct AmberMacSlotSettingsContent: View {
                         if index > 0 { MacGatewayRowDivider() }
                         let localOnly = card.requiresLocalApproval
                             || macStore.requiresLocalApprovalOnly(sessionKey: card.sessionKey, toolCallId: card.toolCallId)
-                        VStack(alignment: .leading, spacing: 6) {
-                            MacGatewayRow(
-                                icon: localOnly ? "lock.shield" : "hand.raised",
-                                title: card.summary,
-                                detail: localOnly
-                                    ? macGatewayL("仅限 Mac 本机审批（HTTP 403 / L3）· \(card.tool)")
-                                    : "\(card.riskTier.badgeText) · \(card.tool)",
-                                action: { activeApprovalCard = card }
-                            ) {
-                                MacGatewayChevron()
-                            }
-                            if localOnly {
-                                Text(verbatim: macGatewayL("此高危操作请在 Mac 上批准，手机端仅可查看详情或拒绝。"))
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(MacDelegationSemanticInk.danger)
-                                    .padding(.leading, 54)
-                                    .padding(.trailing, 14)
-                                    .padding(.bottom, 10)
-                            }
+                        MacGatewayRow(
+                            icon: localOnly ? "lock.shield" : "hand.raised",
+                            title: localOnly ? macGatewayL("请到 Mac 上处理") : card.summary,
+                            detail: localOnly ? "" : macGatewayL("需要你确认"),
+                            action: localOnly ? nil : { activeApprovalCard = card }
+                        ) {
+                            if !localOnly { MacGatewayChevron() }
                         }
                     }
                 }

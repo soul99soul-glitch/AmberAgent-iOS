@@ -248,6 +248,12 @@ extension DesktopCloudClient {
         try decode(await send("GET", "/v2/handoff/latest?since=\(max(0, since))"))
     }
 
+    func fetchUnifiedHandoffs() async throws -> [DesktopUnifiedHandoffItem] {
+        struct Response: Decodable { let items: [DesktopUnifiedHandoffItem] }
+        let response: Response = try decode(await send("GET", "/v2/handoff/latest?since=0"))
+        return response.items
+    }
+
     func deleteHandoff(id: String) async throws -> HandoffDeleteResponse {
         let encodedId = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id
         return try decode(await send("DELETE", "/v2/handoff/\(encodedId)"))
@@ -495,7 +501,7 @@ extension DesktopCloudSelfStore {
         reason: String? = nil
     ) async -> Bool {
         guard let client = activeCloudClient, let connection, pendingCrossDeviceApprovals.contains(item) else { return false }
-        if decision == "approve" && item.requiresLocalApproval {
+        if item.requiresLocalApproval {
             notice = .init(text: "该高风险操作需在目标设备本机核对后批准", isError: true)
             return false
         }
@@ -764,6 +770,12 @@ extension DesktopCloudSelfStore {
             guard activeCloudClient === client else { return .failure(DesktopCloudError.unauthorized) }
             cloudFeatureAvailability.deviceCallsSupported = true
             let deviceName = pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName
+            if let conversationId, !response.callId.isEmpty, response.status == "pending", let connection {
+                var calls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
+                calls[response.callId] = CrossDevicePendingCall(conversationId: conversationId,
+                    deviceId: deviceId, deviceName: deviceName ?? "其他设备", tool: tool)
+                CrossDevicePendingCall.save(calls, to: defaults, deviceId: connection.deviceId)
+            }
             recentCallReceipts.insert(
                 CrossDeviceInboxCallReceipt(
                     callId: response.callId,
@@ -798,6 +810,7 @@ extension DesktopCloudSelfStore {
         do {
             let created = try await client.createUnifiedHandoff(request)
             guard activeCloudClient === client else { return nil }
+            guard created.messages != nil else { cloudFeatureAvailability.handoffSupported = false; return nil }
             cloudFeatureAvailability.handoffSupported = true
             notice = .init(text: "已发起对话接力，15 分钟内可在目标设备继续", isError: false)
             return created
@@ -899,6 +912,7 @@ extension DesktopCloudSelfStore {
                 ?? pairedDevicesCapabilities.first(where: { $0.deviceId == sender })?.deviceName
                 ?? "远程设备"
             let saved = Self.persistCrossDeviceMedia(data: data, mimeType: resolvedMime, preferredName: "screen-\(sender.prefix(8))")
+            guard !saved.isEmpty else { throw DesktopCloudError.invalidResponse }
             remoteScreenPeekDeviceName = name
             remoteScreenPeekImageData = data
             remoteScreenPeekStatus = "已更新 \(name) 画面"
@@ -924,20 +938,30 @@ extension DesktopCloudSelfStore {
     /// §2.4 Poll `/v2/cross-device/inbox?since=...` once; handles 404 silently.
     @discardableResult
     func pollCrossDeviceInboxOnce() async -> Bool {
-        guard let client = activeCloudClient else { return false }
-        guard cloudFeatureAvailability.crossDeviceInboxSupported else { return false }
+        guard let client = activeCloudClient, let connection else { return false }
+        guard cloudFeatureAvailability.crossDeviceInboxSupported, !crossDeviceInboxPollInFlight else { return false }
+        crossDeviceInboxPollInFlight = true
+        defer { crossDeviceInboxPollInFlight = false }
+        let approvalGeneration = approvalRefreshGeneration
+        let handoffGeneration = handoffRefreshGeneration
         do {
             let response = try await client.fetchCrossDeviceInbox(since: lastCrossDeviceInboxCursorMs)
-            guard activeCloudClient === client else { return false }
+            guard activeCloudClient === client, !Task.isCancelled else { return false }
             cloudFeatureAvailability.crossDeviceInboxSupported = true
-            lastCrossDeviceInboxCursorMs = max(lastCrossDeviceInboxCursorMs, response.now)
+            guard let inserter = activeCrossDeviceCardInserter else { return false }
+            var cardsSaved = true
+            var cardHistory = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: response.now)
+            let resetVisibleApprovals = approvalRefreshGeneration == approvalGeneration
+            let resetVisibleHandoffs = handoffRefreshGeneration == handoffGeneration
 
-            pendingCrossDeviceApprovals = CrossDeviceInboxDeduplicator.mergeByID(
-                incoming: response.approvals,
-                existing: pendingCrossDeviceApprovals,
-                isRetained: { ($0.expiresAtMs ?? .max) > response.now },
-                orderBy: { $0.createdAtMs > $1.createdAtMs }
-            )
+            if resetVisibleApprovals {
+                pendingCrossDeviceApprovals = CrossDeviceInboxDeduplicator.mergeByID(
+                    incoming: response.approvals,
+                    existing: [],
+                    isRetained: { ($0.expiresAtMs ?? .max) > response.now },
+                    orderBy: { $0.createdAtMs > $1.createdAtMs }
+                )
+            }
             unifiedIncomingHandoffs = CrossDeviceInboxDeduplicator.mergeByID(
                 incoming: response.handoffs,
                 existing: unifiedIncomingHandoffs,
@@ -959,16 +983,16 @@ extension DesktopCloudSelfStore {
                 ).prefix(20)
             )
 
-            if let inserter = activeCrossDeviceCardInserter {
-                for item in response.approvals {
+            do {
+                for item in response.approvals where resetVisibleApprovals && !item.isAskUser {
                     let cardId = "approval:\(item.id)"
-                    guard seenInboxCardIds.insert(cardId).inserted else { continue }
+                    guard cardHistory[cardId] == nil else { continue }
                     let card = CrossDeviceCard(
                         kind: .approval,
                         cardId: cardId,
                         sourceDeviceId: item.sourceDeviceId ?? "",
                         sourceDeviceName: item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName) ?? "其他设备",
-                        title: item.isAskUser ? "需要你回答" : "待你确认 · \(item.toolName)",
+                        title: "待你确认",
                         status: .pending,
                         createdAt: item.createdAtMs,
                         payload: CrossDeviceCardPayload(
@@ -979,11 +1003,16 @@ extension DesktopCloudSelfStore {
                             requiresLocalApproval: item.requiresLocalApproval
                         )
                     )
-                    await inserter(card, nil)
+                    if await inserter(card, nil) {
+                        guard activeCloudClient === client, !Task.isCancelled else { return false }
+                        cardHistory[cardId] = item.expiresAtMs ?? (response.now + 900_000)
+                    } else {
+                        cardsSaved = false
+                    }
                 }
-                for item in response.handoffs {
+                for item in response.handoffs where resetVisibleHandoffs {
                     let cardId = "handoff:in:\(item.id)"
-                    guard seenInboxCardIds.insert(cardId).inserted else { continue }
+                    guard cardHistory[cardId] == nil else { continue }
                     let card = CrossDeviceCard(
                         kind: .handoff,
                         cardId: cardId,
@@ -1000,11 +1029,16 @@ extension DesktopCloudSelfStore {
                             pendingTask: item.pendingTask
                         )
                     )
-                    await inserter(card, nil)
+                    if await inserter(card, nil) {
+                        guard activeCloudClient === client, !Task.isCancelled else { return false }
+                        cardHistory[cardId] = item.expiresAtMs
+                    } else {
+                        cardsSaved = false
+                    }
                 }
                 for item in response.relayItems where item.kind == "file" || item.kind == "image" {
                     let cardId = "file:in:\(item.id)"
-                    guard seenInboxCardIds.insert(cardId).inserted else { continue }
+                    guard cardHistory[cardId] == nil else { continue }
                     let card = CrossDeviceCard(
                         kind: .file,
                         cardId: cardId,
@@ -1020,10 +1054,33 @@ extension DesktopCloudSelfStore {
                             relayId: item.id
                         )
                     )
-                    await inserter(card, nil)
+                    if await inserter(card, nil) {
+                        guard activeCloudClient === client, !Task.isCancelled else { return false }
+                        cardHistory[cardId] = item.expiresAtMs
+                    } else {
+                        cardsSaved = false
+                    }
                 }
             }
-            return true
+            var processedCallIds = Set<String>()
+            for receipt in response.callReceipts + recentCallReceipts where processedCallIds.insert(receipt.callId).inserted {
+                let calls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
+                guard let owner = calls[receipt.callId] else { continue }
+                let card = owner.card(for: receipt, now: response.now)
+                if await inserter(card, owner.conversationId) {
+                    guard activeCloudClient === client, !Task.isCancelled else { return false }
+                    var updated = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
+                    updated.removeValue(forKey: receipt.callId)
+                    CrossDevicePendingCall.save(updated, to: defaults, deviceId: connection.deviceId)
+                } else {
+                    cardsSaved = false
+                }
+            }
+            CrossDeviceInboxCardHistory.save(cardHistory, defaults: defaults, deviceId: connection.deviceId)
+            if cardsSaved {
+                lastCrossDeviceInboxCursorMs = max(lastCrossDeviceInboxCursorMs, response.now)
+            }
+            return cardsSaved
         } catch DesktopCloudError.notFound {
             guard activeCloudClient === client else { return false }
             cloudFeatureAvailability.crossDeviceInboxSupported = false
@@ -1036,10 +1093,10 @@ extension DesktopCloudSelfStore {
     }
 
     func startForegroundCrossDeviceInboxPolling() {
-        guard activeCloudClient != nil else { return }
-        crossDeviceInboxPollingTask?.cancel()
+        guard crossDeviceInboxPollingTask == nil else { return }
         crossDeviceInboxPollingTask = Task { @MainActor [weak self] in
             while let self, !Task.isCancelled {
+                await self.pollDelegatedResults()
                 if self.activeCloudClient != nil {
                     if self.cloudFeatureAvailability.crossDeviceInboxSupported {
                         _ = await self.pollCrossDeviceInboxOnce()
@@ -1086,10 +1143,14 @@ extension DesktopCloudSelfStore {
         let dir = baseDir
             .appendingPathComponent("AmberMacCrossDeviceMedia", isDirectory: true)
             .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let target = dir.appendingPathComponent(finalName)
-        try? data.write(to: target, options: .atomic)
-        return target.path
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try data.write(to: target, options: .atomic)
+            return target.path
+        } catch {
+            return ""
+        }
     }
 }
 
@@ -1118,7 +1179,7 @@ struct DesktopCrossDeviceApprovalsBanner: View {
             HStack(spacing: 6) {
                 Image(systemName: item.isAskUser ? "questionmark.circle.fill" : (item.isHighRiskOrL3 ? "exclamationmark.shield.fill" : "checkmark.shield.fill"))
                     .foregroundStyle(item.isHighRiskOrL3 ? Color.orange : DesktopTheme.accent)
-                Text(item.isAskUser ? "跨端待你回答" : "跨端待你确认 · \(item.toolName)")
+                Text(item.isAskUser ? "跨端待你回答" : "跨端待你确认")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(DesktopTheme.ink)
                 Spacer()
@@ -1172,7 +1233,7 @@ struct DesktopCrossDeviceApprovalsBanner: View {
             } else {
                 HStack(spacing: 8) {
                     if item.requiresLocalApproval {
-                        Text("需在目标设备本机批准")
+                        Text("请到 Mac 上处理")
                             .font(.system(size: 11))
                             .foregroundStyle(DesktopTheme.inkTertiary)
                     } else {
@@ -1182,12 +1243,12 @@ struct DesktopCrossDeviceApprovalsBanner: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(busy)
+                        Button("拒绝") {
+                            Task { _ = await store.resolveCrossDeviceApproval(item: item, decision: "deny") }
+                        }
+                        .controlSize(.small)
+                        .disabled(busy)
                     }
-                    Button("拒绝") {
-                        Task { _ = await store.resolveCrossDeviceApproval(item: item, decision: "deny") }
-                    }
-                    .controlSize(.small)
-                    .disabled(busy)
                 }
             }
         }
@@ -1271,7 +1332,7 @@ struct DesktopRemoteScreenPeekSheet: View {
                             payload: CrossDeviceCardPayload(imageRef: saved)
                         )
                         Task {
-                            await store.activeCrossDeviceCardInserter?(card, nil)
+                            _ = await store.activeCrossDeviceCardInserter?(card, nil)
                             dismiss()
                         }
                     }

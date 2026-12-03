@@ -8,6 +8,7 @@ final class DesktopCrossDeviceCardActionRouter {
     static let shared = DesktopCrossDeviceCardActionRouter()
 
     var onRefreshScreen: ((CrossDeviceCard) async -> Void)?
+    var onLoadFile: ((CrossDeviceCard) async -> URL?)?
     var onOpenFile: ((CrossDeviceCard) -> Void)?
     var onSendFileToAgent: ((CrossDeviceCard) async -> Void)?
     var onResolveApproval: ((CrossDeviceCard, String) async -> Void)?
@@ -24,6 +25,8 @@ struct DesktopCrossDeviceCardView: View, Equatable {
     @State private var isExpanded = false
     @State private var isBusy = false
     @State private var showingFullImage = false
+    @State private var loadedScreenImage: NSImage?
+    @State private var resultImages: [String: NSImage] = [:]
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.card == rhs.card
@@ -50,6 +53,9 @@ struct DesktopCrossDeviceCardView: View, Equatable {
             )
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .task(id: card.payload.imageRef) {
+            loadedScreenImage = card.payload.imageRef.flatMap { NSImage(contentsOfFile: $0) }
+        }
         .sheet(isPresented: $showingFullImage) {
             if let nsImage = loadedScreenImage {
                 VStack(spacing: 12) {
@@ -108,10 +114,7 @@ struct DesktopCrossDeviceCardView: View, Equatable {
         }
     }
 
-    private var loadedScreenImage: NSImage? {
-        guard let ref = card.payload.imageRef, !ref.isEmpty else { return nil }
-        return NSImage(contentsOfFile: ref)
-    }
+
 
     @ViewBuilder
     private var cardBody: some View {
@@ -167,24 +170,37 @@ struct DesktopCrossDeviceCardView: View, Equatable {
             if let attachments = card.payload.attachments, !attachments.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(attachments) { att in
-                        HStack(spacing: 6) {
-                            Image(systemName: att.mimeType.hasPrefix("image/") ? "photo" : "doc")
-                                .font(.system(size: 11))
-                                .foregroundStyle(DesktopTheme.accent)
-                            Text(att.name)
-                                .font(.system(size: 12))
-                                .foregroundStyle(DesktopTheme.ink)
-                                .lineLimit(1)
-                            Spacer()
-                            if let size = att.sizeBytes, size > 0 {
-                                Text(CrossDeviceCard.formatByteSize(size))
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(DesktopTheme.inkTertiary)
-                            }
+                        if let preview = resultImages[att.id] {
+                            Image(nsImage: preview).resizable().scaledToFit().frame(maxHeight: 180)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 6))
+                        Button {
+                            DesktopCrossDeviceCardActionRouter.shared.onOpenFile?(card.fileCard(for: att))
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: att.mimeType.hasPrefix("image/") ? "photo" : "doc")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(DesktopTheme.accent)
+                                Text(att.name)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(DesktopTheme.ink)
+                                    .lineLimit(1)
+                                Spacer()
+                                if let size = att.sizeBytes, size > 0 {
+                                    Text(CrossDeviceCard.formatByteSize(size))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(DesktopTheme.inkTertiary)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                        .task(id: att.id) {
+                            guard att.mimeType.hasPrefix("image/"), resultImages[att.id] == nil,
+                                  let url = await DesktopCrossDeviceCardActionRouter.shared.onLoadFile?(card.fileCard(for: att)) else { return }
+                            resultImages[att.id] = NSImage(contentsOfFile: url.path)
+                        }
                     }
                 }
             }
@@ -238,7 +254,7 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                     .foregroundStyle(DesktopTheme.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if card.status == .pending {
+            if card.status == .pending, (card.payload.expiresAt ?? .max) > Int64(Date().timeIntervalSince1970 * 1_000) {
                 if card.payload.requiresLocalApproval == true {
                     Label("请到 Mac 上处理", systemImage: "laptopcomputer")
                         .font(.system(size: 12, weight: .medium))
@@ -279,7 +295,8 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                     .foregroundStyle(DesktopTheme.inkSecondary)
                     .lineLimit(4)
             }
-            if isIncoming {
+            if isIncoming && card.status == .pending
+                && (card.createdAt + 900_000) > Int64(Date().timeIntervalSince1970 * 1_000) {
                 HStack(spacing: 8) {
                     if let count = card.payload.messageCount, count > 0 {
                         Text("已附带 \(count) 条近期对话")
@@ -299,7 +316,7 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                     .controlSize(.small)
                     .disabled(isBusy)
                 }
-            } else {
+            } else if !isIncoming {
                 Text("已交给 \(card.sourceDeviceName)")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(DesktopTheme.inkTertiary)

@@ -781,6 +781,10 @@ final class DesktopMacDialogueCoordinator {
         state.workItems[workItemId]
     }
 
+    func terminalResult(workItemId: String) -> DesktopDialogueEvent? {
+        state.events.last { $0.workItemId == workItemId && $0.kind == "task_result" }
+    }
+
     func isStopping(_ workItemId: String) -> Bool {
         state.workItems[workItemId]?.lifecycle == .stopping
     }

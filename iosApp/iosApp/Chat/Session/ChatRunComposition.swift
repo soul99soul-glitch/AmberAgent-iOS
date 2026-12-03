@@ -57,7 +57,9 @@ extension ChatViewModel {
                         guard !taskSlot.isTerminal else { return }
                         self.spliceTaskTranscript(messages, for: taskSlot, into: state)
                     } else {
-                        state.messages = messages
+                        let messageIds = Set(messages.map(\.id))
+                        let cards = state.messages.filter { !messageIds.contains($0.id) && ChatCrossDeviceCardMetadata.isCrossDeviceCard($0) }
+                        state.messages = messages + cards
                     }
                 },
                 bumpMessageRevision: { [weak self] reason, lagAllowance in

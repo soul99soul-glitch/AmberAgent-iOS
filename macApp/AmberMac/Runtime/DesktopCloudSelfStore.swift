@@ -257,15 +257,18 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
     var lastUnifiedSyncSummary: String? = nil
     @ObservationIgnored weak var boundPersonalTodoStore: DesktopPersonalTodoStore?
     @ObservationIgnored var activeConversationHandoffProvider: (@MainActor () -> HandoffCreateRequest?)? = nil
-    @ObservationIgnored var activeConversationFullHandoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?) async -> CrossDeviceHandoffCreateRequest?)? = nil
+    @ObservationIgnored var activeConversationFullHandoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?, _ conversationId: String?) async -> CrossDeviceHandoffCreateRequest?)? = nil
     /// P0 Cross-Device Unified Contract state (404 degradation, inbox polling, recent activities, card insertion).
     var cloudFeatureAvailability = CrossDeviceCloudFeatureAvailability()
     var unifiedIncomingHandoffs: [DesktopUnifiedHandoffItem] = []
     var recentCallReceipts: [CrossDeviceInboxCallReceipt] = []
     @ObservationIgnored var lastCrossDeviceInboxCursorMs: Int64 = 0
     @ObservationIgnored var crossDeviceInboxPollingTask: Task<Void, Never>?
-    @ObservationIgnored var seenInboxCardIds: Set<String> = []
-    @ObservationIgnored var activeCrossDeviceCardInserter: (@MainActor (CrossDeviceCard, String?) async -> Void)? = nil
+    @ObservationIgnored var crossDeviceInboxPollInFlight = false
+    @ObservationIgnored weak var localDialogueCoordinator: DesktopMacDialogueCoordinator?
+    @ObservationIgnored private var delegatedResultsPollInFlight = false
+
+    @ObservationIgnored var activeCrossDeviceCardInserter: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil
     @ObservationIgnored var activeCrossDeviceCardStatusUpdater: (@MainActor (String, CrossDeviceCard.Status) async -> Void)? = nil
     var pendingPairing: DesktopCloudPairingPayload?
     var notice: Notice?
@@ -375,6 +378,13 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
             self?.forget()
             self?.notice = Notice(text: DesktopCloudError.unauthorized.localizedDescription, isError: true)
         })
+        executor.uploadScreen = { [weak self] targetDeviceId, data in
+            guard let client = self?.activeCloudClient else { throw DesktopCloudError.invalidResponse }
+            let item = try await client.createRelayItem(.init(kind: "image", targetDeviceId: targetDeviceId,
+                targetPlatform: nil, mimeType: "image/jpeg", filename: "mac-screen.jpg", text: nil,
+                dataBase64: data.base64EncodedString(), ttlSeconds: 900))
+            return item.id
+        }
         if let data = defaults.data(forKey: Self.connectionKey),
            let saved = try? JSONDecoder().decode(DesktopCloudConnection.self, from: data),
            let token = tokens.load(key: Self.tokenKey) {
@@ -1216,7 +1226,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         name: String,
         argumentsJSON: String,
         conversationId: String? = nil,
-        cardInserter: (@MainActor (CrossDeviceCard, String?) async -> Void)? = nil,
+        cardInserter: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil,
         handoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?) async -> CrossDeviceHandoffCreateRequest?)? = nil,
         delegateExecutor: (@MainActor (_ target: String, _ task: String, _ conversationId: String?) async -> Result<(status: CrossDeviceCard.Status, summary: String, detailText: String, attachments: [CrossDeviceCardAttachment]), Error>)? = nil
     ) async -> String {
@@ -1274,6 +1284,9 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
             case CrossDeviceToolNames.deviceScreenSnapshot:
                 let requested = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let normalizedDeviceId = (requested?.isEmpty == false) ? requested : nil
+                guard let normalizedDeviceId else {
+                    return encodeResult(["ok": false, "error": "screen_unavailable", "message": "此设备没有虚拟屏，请指定要查看的设备"])
+                }
                 let snapResult = await requestRemoteScreenSnapshot(deviceId: normalizedDeviceId)
                 switch snapResult {
                 case .success(let snap):
@@ -1287,7 +1300,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                         createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
                         payload: CrossDeviceCardPayload(imageRef: snap.savedPath)
                     )
-                    await resolvedInserter?(card, conversationId)
+                    _ = await resolvedInserter?(card, conversationId)
                     return encodeResult([
                         "ok": true,
                         "cardId": card.cardId,
@@ -1369,7 +1382,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                         localPath: localPath
                     )
                 )
-                await resolvedInserter?(card, conversationId)
+                _ = await resolvedInserter?(card, conversationId)
                 return encodeResult(["relayId": meta.id])
 
             case CrossDeviceToolNames.handoffToDevice:
@@ -1377,20 +1390,13 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                 let targetDeviceId = (rawDeviceId?.isEmpty == false) ? rawDeviceId : nil
                 let rawPending = (args["pendingTask"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let pendingTask = (rawPending?.isEmpty == false) ? rawPending : nil
-                let provider = handoffProvider ?? activeConversationFullHandoffProvider
-                let request: CrossDeviceHandoffCreateRequest
-                if let built = await provider?(targetDeviceId, pendingTask) {
-                    request = built
+                let request = if let handoffProvider {
+                    await handoffProvider(targetDeviceId, pendingTask)
                 } else {
-                    request = CrossDeviceHandoffBuilder.buildRequest(
-                        targetDeviceId: targetDeviceId,
-                        sourceDeviceName: Self.deviceName,
-                        sourceConversationId: conversationId ?? UUID().uuidString.lowercased(),
-                        title: "对话接力",
-                        summary: pendingTask ?? "继续当前对话",
-                        messages: [],
-                        pendingTask: pendingTask
-                    )
+                    await activeConversationFullHandoffProvider?(targetDeviceId, pendingTask, conversationId)
+                }
+                guard let request else {
+                    return encodeResult(["ok": false, "error": "handoff_failed", "message": "暂时无法准备对话接力内容，请重试"])
                 }
                 guard let created = await createUnifiedConversationHandoff(request) else {
                     return encodeResult(["ok": false, "error": "handoff_failed", "message": "暂时无法发起对话接力，请确认已连接 Amber 云端"])
@@ -1414,7 +1420,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                         pendingTask: request.pendingTask
                     )
                 )
-                await resolvedInserter?(card, conversationId)
+                _ = await resolvedInserter?(card, conversationId)
                 return encodeResult(["handoffId": created.id])
 
             case CrossDeviceToolNames.delegateTo:
@@ -1425,19 +1431,22 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                     return encodeResult(["ok": false, "error": "invalid_args", "message": "请提供 target（mac 或 cloud）和 task"])
                 }
                 let targetLabel = rawTarget == "mac" ? "Mac" : "云端"
+                guard let conversationId, !conversationId.isEmpty else {
+                    return encodeResult(["ok": false, "error": "missing_conversation", "message": "请先打开一个对话再委派任务"])
+                }
+                let requestId = UUID().uuidString.lowercased()
                 let execOutcome: Result<(status: CrossDeviceCard.Status, summary: String, detailText: String, attachments: [CrossDeviceCardAttachment]), Error>
                 if let delegateExecutor {
                     execOutcome = await delegateExecutor(rawTarget, task, conversationId)
-                } else if rawTarget == "mac" {
-                    execOutcome = .success((.done, "当前已在 Mac 本机运行，已保留任务上下文。", task, []))
                 } else {
-                    execOutcome = await delegateTaskToCloud(task: task)
+                    execOutcome = await submitDelegatedTask(target: rawTarget, task: task,
+                        conversationId: conversationId, requestId: requestId)
                 }
                 switch execOutcome {
                 case .success(let outcome):
                     let card = CrossDeviceCard(
                         kind: .result,
-                        cardId: "result:\(UUID().uuidString.lowercased())",
+                        cardId: "result:\(rawTarget):\(requestId)",
                         sourceDeviceId: rawTarget,
                         sourceDeviceName: targetLabel,
                         title: String(task.prefix(60)),
@@ -1450,13 +1459,14 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                             attachments: outcome.attachments.isEmpty ? nil : outcome.attachments
                         )
                     )
-                    await resolvedInserter?(card, conversationId)
+                    _ = await resolvedInserter?(card, conversationId)
                     return encodeResult([
                         "ok": outcome.status != .failed,
                         "target": rawTarget,
                         "status": outcome.status.rawValue,
                         "summary": outcome.summary,
                         "detailText": outcome.detailText,
+                        "workItemId": "",
                         "cardId": card.cardId
                     ])
                 case .failure(let err):
@@ -1529,7 +1539,9 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                 }
                 let isImage = full.kind == "image" || full.mimeType.lowercased().hasPrefix("image/")
                 var savedLocalPath: String? = nil
-                if let b64 = full.dataBase64, !b64.isEmpty, let decoded = Data(base64Encoded: b64) {
+                let binary = full.dataBase64.flatMap { Data(base64Encoded: $0) }
+                    ?? (full.kind == "file" ? full.text.map { Data($0.utf8) } : nil)
+                if let decoded = binary, !decoded.isEmpty {
                     let preferredName = full.filename ?? (isImage ? "relay-image-\(full.id.prefix(8))" : "relay-file-\(full.id.prefix(8))")
                     savedLocalPath = Self.persistCrossDeviceMedia(data: decoded, mimeType: full.mimeType, preferredName: preferredName)
                     let card: CrossDeviceCard
@@ -1562,7 +1574,13 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                             )
                         )
                     }
-                    await resolvedInserter?(card, conversationId)
+                    _ = await resolvedInserter?(card, conversationId)
+                }
+                if full.kind == "file", !isImage {
+                    return encodeResult(["ok": true, "item": [
+                        "filename": full.filename ?? "未命名文件",
+                        "summary": full.textPreview ?? "原始文件已保存到对话卡片"
+                    ]])
                 }
                 var safeItem: [String: Any] = [
                     "id": full.id,
@@ -1593,51 +1611,106 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         }
     }
 
-    private func delegateTaskToCloud(
-        task: String
-    ) async -> Result<(status: CrossDeviceCard.Status, summary: String, detailText: String, attachments: [CrossDeviceCardAttachment]), Error> {
-        guard let client else {
-            return .failure(DesktopCloudError.server("尚未连接 Amber 云端，请先在「设置 › Amber 多终端」中配对。"))
-        }
-        let targetConversationId = dialogueSession?.conversationID.isEmpty == false
-            ? dialogueSession!.conversationID
-            : "cloud-main"
-        let requestId = UUID().uuidString.lowercased()
+    private struct PendingDelegation: Codable {
+        var requestId: String
+        var conversationId: String
+        var target: String
+        var title: String
+        var workItemIds: [String]
+        var cursor: Int64 = 0
+    }
+
+    private var pendingDelegationsKey: String {
+        "crossDevice.desktopDelegations.\(connection?.deviceId ?? "local")"
+    }
+
+    private func pendingDelegations(key: String) -> [String: PendingDelegation] {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode([String: PendingDelegation].self, from: $0) } ?? [:]
+    }
+
+    private func storeDelegation(_ value: PendingDelegation?, requestId: String, key: String) {
+        var pending = pendingDelegations(key: key)
+        pending[requestId] = value
+        defaults.set(try? JSONEncoder().encode(pending), forKey: key)
+    }
+
+    private func submitDelegatedTask(target: String, task: String, conversationId: String, requestId: String)
+        async -> Result<(status: CrossDeviceCard.Status, summary: String, detailText: String, attachments: [CrossDeviceCardAttachment]), Error> {
+        let key = pendingDelegationsKey
         do {
-            let (beforePage, _) = try await client.dialoguePage(conversationID: targetConversationId, after: 0, limit: 100)
-            var cursor: Int64 = beforePage.nextCursor
-            _ = try await client.submitDialogue(
-                DesktopCloudDialogueSubmission(
-                    requestId: requestId,
-                    conversationId: targetConversationId,
-                    text: task,
-                    replyTo: nil
-                )
-            )
-            let deadline = Date().addingTimeInterval(45)
-            while Date() < deadline && !Task.isCancelled {
-                let (page, _) = try await client.dialoguePage(conversationID: targetConversationId, after: cursor, limit: 50)
-                cursor = max(cursor, page.nextCursor)
-                if let reply = page.items.last(where: { ev in
-                    ev.kind == "task_result" || ev.kind == "assistant_reply"
-                }) {
-                    let detail = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let summary = detail.isEmpty ? "已完成" : String(detail.prefix(160))
-                    let attachments = (reply.attachments ?? []).map { att in
-                        CrossDeviceCardAttachment(
-                            name: att.filename ?? "附件",
-                            mimeType: att.mimeType,
-                            sizeBytes: att.byteSize,
-                            relayId: att.relayId
-                        )
-                    }
-                    return .success((.done, summary, detail, attachments))
+            let workItemIds: [String]
+            if target == "mac" {
+                guard let localDialogueCoordinator else {
+                    throw DesktopCloudError.server("Mac 执行服务暂不可用，请重试")
                 }
-                try? await Task.sleep(for: .milliseconds(800))
+                let (_, receipt) = try localDialogueCoordinator.submit(deviceId: "local", requestId: requestId,
+                    text: task, kind: "message", conversationId: requestId)
+                workItemIds = receipt.workItemIds
+            } else {
+                guard let client = activeCloudClient else {
+                    throw DesktopCloudError.server("请先连接 Amber 云端")
+                }
+                let receipt = try await client.submitDialogue(.init(requestId: requestId, conversationId: requestId,
+                    text: task, replyTo: nil))
+                workItemIds = receipt.workItemIds ?? []
             }
-            return .success((.running, "已交给云端执行，完成后结果会回到对话。", task, []))
+            storeDelegation(.init(requestId: requestId, conversationId: conversationId, target: target,
+                title: String(task.prefix(60)), workItemIds: workItemIds), requestId: requestId, key: key)
+            let label = target == "mac" ? "Mac" : "云端"
+            return .success((.running, "已交给\(label)执行，结果会回到这条对话。", task, []))
         } catch {
             return .failure(error)
+        }
+    }
+
+    func pollDelegatedResults() async {
+        guard !delegatedResultsPollInFlight, let inserter = activeCrossDeviceCardInserter else { return }
+        delegatedResultsPollInFlight = true
+        defer { delegatedResultsPollInFlight = false }
+        let key = pendingDelegationsKey
+        for var pending in pendingDelegations(key: key).values {
+            let label = pending.target == "mac" ? "Mac" : "云端"
+            let detail: String
+            let outcome: String?
+            let attachments: [CrossDeviceCardAttachment]
+            if pending.target == "mac" {
+                guard let coordinator = localDialogueCoordinator, let workItemId = pending.workItemIds.first,
+                      let event = coordinator.terminalResult(workItemId: workItemId) else { continue }
+                detail = event.text
+                outcome = event.outcome
+                attachments = (event.attachments ?? []).map {
+                    .init(name: $0.filename ?? "附件", mimeType: $0.mimeType, sizeBytes: $0.byteSize, relayId: $0.relayId)
+                }
+            } else {
+                guard let client = activeCloudClient,
+                      let (page, _) = try? await client.dialoguePage(conversationID: pending.requestId, after: pending.cursor),
+                      activeCloudClient === client, !Task.isCancelled else { continue }
+                guard let event = page.items.last(where: { event in
+                    let matches = event.causedByRequestId == pending.requestId
+                        || (event.workItemId.map { pending.workItemIds.contains($0) } == true)
+                    return matches && (event.kind == "task_result"
+                        || (event.kind == "assistant_reply" && event.workItemId == nil && !event.id.hasPrefix("ack:")))
+                }) else {
+                    pending.cursor = max(pending.cursor, page.nextCursor)
+                    storeDelegation(pending, requestId: pending.requestId, key: key)
+                    continue
+                }
+                detail = event.text
+                outcome = event.outcome
+                attachments = (event.attachments ?? []).map {
+                    .init(name: $0.filename ?? "附件", mimeType: $0.mimeType, sizeBytes: $0.byteSize, relayId: $0.relayId)
+                }
+            }
+            let summary = detail.isEmpty ? (attachments.isEmpty ? "执行已结束" : "已返回附件") : String(detail.prefix(160))
+            let card = CrossDeviceCard(kind: .result, cardId: "result:\(pending.target):\(pending.requestId)",
+                sourceDeviceId: pending.target, sourceDeviceName: label, title: pending.title,
+                status: outcome == nil || outcome == "completed" ? .done : .failed,
+                createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
+                payload: .init(targetLabel: label, summary: summary, detailText: detail,
+                    attachments: attachments.isEmpty ? nil : attachments))
+            if await inserter(card, pending.conversationId) {
+                storeDelegation(nil, requestId: pending.requestId, key: key)
+            }
         }
     }
 
@@ -1692,7 +1765,6 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         recentCallReceipts = []
         cloudFeatureAvailability.reset()
         lastCrossDeviceInboxCursorMs = 0
-        seenInboxCardIds.removeAll()
         crossDeviceInboxPollingTask?.cancel()
         crossDeviceInboxPollingTask = nil
         todoSyncTask?.cancel()

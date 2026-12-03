@@ -1052,6 +1052,10 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         return suffix.isEmpty ? nil : suffix
     }
 
+    var isUnifiedDelegationTerminal: Bool {
+        kind == .taskResult || (kind == .assistantReply && workItemId == nil && !isUpfrontAcknowledgement)
+    }
+
     var isSuccessfulReplyCompletion: Bool {
         guard role == "assistant", !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               outcomeUnknown != true,
@@ -3032,6 +3036,8 @@ extension MacGatewayStore {
         cloudDialogueFollowups = []
         cloudDialogueProgressByWorkItem = [:]
         cloudDialogueSubmissions = []
+        writtenBackDelegationKeys.removeAll()
+        retryDelegatedResults.removeAll()
         cloudDialogueInitialHistoryThroughSeq = nil
         cloudDialogueFirstSeenAtByEventId = [:]
         cloudDialogueFeatureSupport = MacGatewayDialogueFeatureSupport()
@@ -3914,9 +3920,7 @@ extension MacGatewayStore {
                 cloudCompletionFeedback.complete(runID: event.completionFeedbackID,
                     messageID: event.id, textParts: [0: event.text])
             }
-            if event.kind == .taskResult || (event.kind == .assistantReply && !event.isUpfrontAcknowledgement) {
-                writeBackUnifiedDelegatedResultIfNeeded(for: event)
-            }
+            writeBackUnifiedDelegatedResultIfNeeded(for: event)
         }
         if newlyAcceptedEvents.contains(where: { $0.approvalId != nil && $0.id.hasPrefix("approval-pending:") }), let client {
             Task { @MainActor in
@@ -3939,33 +3943,30 @@ extension MacGatewayStore {
     @discardableResult
     func writeBackUnifiedDelegatedResultIfNeeded(
         for event: MacGatewayCloudDialogueEvent,
-        inserterOverride: (@MainActor (CrossDeviceCard, String?) async -> Void)? = nil
+        inserterOverride: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil
     ) -> Bool {
-        guard event.kind == .taskResult || (event.kind == .assistantReply && !event.isUpfrontAcknowledgement) else {
-            return false
-        }
+        guard event.isUnifiedDelegationTerminal else { return false }
         let matchingSubmission = cloudDialogueSubmissions.first { sub in
             guard sub.isUnifiedDelegation, let convId = sub.conversationId, !convId.isEmpty else { return false }
             if let reqId = event.causedByRequestId, sub.requestId == reqId { return true }
             if let wid = event.workItemId, sub.workItemId == wid || (sub.receipt?.workItemIds.contains(wid) == true) {
                 return true
             }
-            if !event.topicId.isEmpty, sub.receipt?.topicId == event.topicId { return true }
+            if event.causedByRequestId == nil, event.workItemId == nil,
+               !event.topicId.isEmpty, sub.receipt?.topicId == event.topicId { return true }
             return false
         }
-        guard let conversationId = matchingSubmission?.conversationId, !conversationId.isEmpty else {
+        guard let matchingSubmission, let conversationId = matchingSubmission.conversationId, !conversationId.isEmpty,
+              let inserter = inserterOverride ?? activeCrossDeviceCardInserter ?? MacGatewayStore.shared.activeCrossDeviceCardInserter else {
             return false
         }
-        let dedupeKey = "\(endpointRole.rawValue):\(event.workItemId ?? event.id)"
-        guard writtenBackDelegationKeys.insert(dedupeKey).inserted else {
-            return false
-        }
+        let dedupeKey = "\(endpointRole.rawValue):\(matchingSubmission.requestId)"
+        guard writtenBackDelegationKeys.insert(dedupeKey).inserted else { return false }
         let detail = event.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !detail.isEmpty || !(event.attachments ?? []).isEmpty else { return false }
         let targetLabel = (endpointRole == .mac) ? "Mac" : "云端"
-        let titleSource = matchingSubmission?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let titleSource = matchingSubmission.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = titleSource.isEmpty ? "\(targetLabel)执行结果" : String(titleSource.prefix(48))
-        let summary = detail.isEmpty ? "已返回附件结果" : String(detail.prefix(160))
+        let summary = detail.isEmpty ? ((event.attachments ?? []).isEmpty ? "执行已结束" : "已返回附件结果") : String(detail.prefix(160))
         let rawAttachments: [MacGatewayDialogueAttachmentMeta] = event.attachments ?? []
         let attachments: [CrossDeviceCardAttachment] = rawAttachments.map { att in
             CrossDeviceCardAttachment(
@@ -3975,7 +3976,7 @@ extension MacGatewayStore {
                 relayId: att.relayId
             )
         }
-        let status: CrossDeviceCard.Status = (event.outcome == MacGatewayCloudDialogueOutcome.failed) ? .failed : .done
+        let status: CrossDeviceCard.Status = event.outcome == nil || event.outcome == .completed ? .done : .failed
         let card = CrossDeviceCard(
             kind: .result,
             cardId: "result:\(dedupeKey)",
@@ -3991,10 +3992,16 @@ extension MacGatewayStore {
                 attachments: attachments.isEmpty ? nil : attachments
             )
         )
-        let inserter = inserterOverride ?? activeCrossDeviceCardInserter ?? MacGatewayStore.shared.activeCrossDeviceCardInserter
-        guard let inserter else { return false }
+        let currentClient = client
         Task { @MainActor in
-            await inserter(card, conversationId)
+            let saved = await inserter(card, conversationId)
+            guard client === currentClient else { return }
+            if saved {
+                retryDelegatedResults.removeValue(forKey: dedupeKey)
+            } else {
+                writtenBackDelegationKeys.remove(dedupeKey)
+                retryDelegatedResults[dedupeKey] = event
+            }
         }
         return true
     }

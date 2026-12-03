@@ -489,7 +489,7 @@ extension DesktopWorkspace {
             let isSpecialistBotSession = specialistBots.find(conversationID: conversationID) != nil
             let executeVoiceCall = isSpecialistBotSession ? nil : voiceCallExecutor(for: conversationID)
             let executeRelayTool: (@MainActor @Sendable (String, String) async -> String)?
-            if cloudSelf?.connection != nil {
+            if cloudSelf != nil {
                 let ownerHex = conversationID.uuidString.lowercased()
                 executeRelayTool = { [weak self] toolName, argsJSON in
                     guard let store = self?.cloudSelf else {
@@ -800,7 +800,8 @@ extension DesktopWorkspace {
            firstOwned <= lastOwned {
             let previous = messages[firstOwned...lastOwned]
             mergePreservedInteractionMetadata(&incoming, from: previous)
-            messages.replaceSubrange(firstOwned...lastOwned, with: incoming)
+            let cards = previous.filter { !ownedSet.contains($0.id) && $0.crossDeviceCard != nil }
+            messages.replaceSubrange(firstOwned...lastOwned, with: incoming + cards)
             active.ownedMessageIDs = incoming.map(\.id)
             active.assistantID = incoming.last?.role == .assistant ? incoming.last?.id : nil
             return
@@ -809,7 +810,8 @@ extension DesktopWorkspace {
         guard prefix.map(\.id) == active.prefixIDs else { return }
         let previous = messages.dropFirst(prefix.count)
         mergePreservedInteractionMetadata(&incoming, from: previous)
-        messages = prefix + incoming
+        let cards = previous.filter { !ownedSet.contains($0.id) && $0.crossDeviceCard != nil }
+        messages = prefix + incoming + cards
         active.ownedMessageIDs = incoming.map(\.id)
         active.assistantID = incoming.last?.role == .assistant ? incoming.last?.id : nil
     }
@@ -1089,6 +1091,7 @@ extension DesktopWorkspace {
         }
         if let existingIndex = conversations[index].messages.lastIndex(where: { $0.crossDeviceCard?.cardId == card.cardId }) {
             var updated = conversations[index].messages[existingIndex]
+            if card.status == .running, let existing = updated.crossDeviceCard, existing.status != .running { return true }
             updated.applyCrossDeviceCard(card)
             conversations[index].messages[existingIndex] = updated
         } else {
@@ -1099,8 +1102,20 @@ extension DesktopWorkspace {
         return true
     }
 
-    func updateCrossDeviceCardStatus(cardId: String, status: CrossDeviceCard.Status) {
-        guard let selectedID,
+    func persistCrossDeviceCard(_ card: CrossDeviceCard, conversationIdHex: String?) async -> Bool {
+        let targetID = conversationIdHex == nil ? selectedID : conversationIdHex.flatMap(UUID.init(uuidString:))
+        guard let targetID else { return false }
+        if !conversations.contains(where: { $0.id == targetID }) {
+            guard let loaded = try? await storage.load(targetID) else { return false }
+            if !conversations.contains(where: { $0.id == targetID }) { conversations.append(loaded) }
+        }
+        guard appendOrUpdateCrossDeviceCard(card, conversationIdHex: targetID.uuidString) else { return false }
+        await persistence?.value
+        return !unsavedConversationIDs.contains(targetID)
+    }
+
+    func updateCrossDeviceCardStatus(cardId: String, status: CrossDeviceCard.Status, conversationID: UUID? = nil) {
+        guard let selectedID = conversationID ?? selectedID,
               let index = conversations.firstIndex(where: { $0.id == selectedID }),
               let msgIndex = conversations[index].messages.lastIndex(where: { $0.crossDeviceCard?.cardId == cardId }),
               var card = conversations[index].messages[msgIndex].crossDeviceCard else {
@@ -1116,7 +1131,8 @@ extension DesktopWorkspace {
     /// §0.4 / §4: Accepting an incoming handoff creates a new local conversation annotated with the source device
     /// and injects the summary + up to 30 recent messages as persisted conversation context (instead of pasting into draft).
     @discardableResult
-    func startConversationFromHandoff(_ handoff: DesktopUnifiedHandoffItem) -> UUID? {
+    func startConversationFromHandoff(_ handoff: DesktopUnifiedHandoffItem) async -> UUID? {
+        guard handoff.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return nil }
         let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "另一台设备"
             : handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1145,15 +1161,33 @@ extension DesktopWorkspace {
         messages.append(DesktopMessage.crossDeviceCardMessage(card: handoffCard))
 
         for msg in handoff.resolvedMessages.suffix(CrossDeviceHandoffBuilder.maxMessageCount) {
-            let role: DesktopMessageRole = msg.role.lowercased() == "user" ? .user : .assistant
-            var body = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let attachments = msg.attachments, !attachments.isEmpty {
-                let names = attachments.map { "\($0.name) (\($0.mimeType))" }.joined(separator: "、")
-                body = body.isEmpty ? "[附带文件：\(names)]" : "\(body)\n[附带文件：\(names)]"
+            guard msg.role == "user" || msg.role == "assistant" else { continue }
+            var attachments: [DesktopMessageAttachment] = []
+            for reference in msg.attachments ?? [] {
+                guard let client = cloudSelf?.activeCloudClient,
+                      let item = try? await client.getRelayItem(id: reference.relayId) else { return nil }
+                let data = item.dataBase64.flatMap { Data(base64Encoded: $0) } ?? item.text.map { Data($0.utf8) }
+                guard let data else { return nil }
+                if item.mimeType.hasPrefix("image/") {
+                    attachments.append(.init(name: reference.name, mimeType: item.mimeType, kind: .image,
+                        dataURL: "data:\(item.mimeType);base64,\(data.base64EncodedString())"))
+                } else {
+                    let path = DesktopCloudSelfStore.persistCrossDeviceMedia(data: data, mimeType: item.mimeType,
+                        preferredName: reference.name)
+                    guard !path.isEmpty else { return nil }
+                    attachments.append(.init(name: reference.name, mimeType: item.mimeType, kind: .file, localPath: path,
+                        byteCount: data.count))
+                }
             }
-            guard !body.isEmpty else { continue }
-            messages.append(DesktopMessage(role: role, text: body, state: .complete))
+            let body = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty || !attachments.isEmpty else { continue }
+            guard var imported = try? provider.userMessage(id: UUID(), text: body, attachments: attachments) else {
+                return nil
+            }
+            imported.role = msg.role == "user" ? .user : .assistant
+            messages.append(imported)
         }
+        guard handoff.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return nil }
 
         if let pending = handoff.pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
             messages.append(DesktopMessage(role: .assistant, text: "待继续事项：\(pending)", state: .complete))
@@ -1161,9 +1195,12 @@ extension DesktopWorkspace {
 
         let conversation = DesktopConversation(title: conversationTitle, messages: messages)
         conversations.insert(conversation, at: 0)
-        selectedID = conversation.id
-        activeSurface = .chat
         persist(conversation)
+        await persistence?.value
+        guard !unsavedConversationIDs.contains(conversation.id) else { return nil }
+        select(conversation.id)
+        activeSurface = .chat
+        cloudDialoguePresented = false
         return conversation.id
     }
 }

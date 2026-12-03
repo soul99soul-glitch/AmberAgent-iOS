@@ -61,6 +61,7 @@ final class IOSCrossDeviceCardActionRouter {
     static let shared = IOSCrossDeviceCardActionRouter()
 
     var onRefreshScreen: ((CrossDeviceCard) async -> Void)?
+    var onLoadFile: ((CrossDeviceCard) async -> URL?)?
     var onOpenFile: ((CrossDeviceCard) -> Void)?
     var onSendFileToAgent: ((CrossDeviceCard) async -> Void)?
     var onResolveApproval: ((CrossDeviceCard, String) async -> Void)?
@@ -75,6 +76,8 @@ struct IOSCrossDeviceCardView: View {
     @State private var isExpanded = false
     @State private var isBusy = false
     @State private var presentingFullScreenImage = false
+    @State private var loadedScreenImage: UIImage?
+    @State private var resultImages: [String: UIImage] = [:]
 
     private var baseAgentName: String {
         AgentSoulStore.shared.displayName
@@ -101,6 +104,9 @@ struct IOSCrossDeviceCardView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.crossDeviceCard.\(card.kind.rawValue)")
+        .task(id: card.payload.imageRef) {
+            loadedScreenImage = card.payload.imageRef.flatMap { UIImage(contentsOfFile: $0) }
+        }
         .sheet(isPresented: $presentingFullScreenImage) {
             if let image = loadedScreenImage {
                 NavigationStack {
@@ -165,10 +171,7 @@ struct IOSCrossDeviceCardView: View {
         }
     }
 
-    private var loadedScreenImage: UIImage? {
-        guard let ref = card.payload.imageRef, !ref.isEmpty else { return nil }
-        return UIImage(contentsOfFile: ref)
-    }
+
 
     @ViewBuilder
     private var cardBody: some View {
@@ -245,24 +248,37 @@ struct IOSCrossDeviceCardView: View {
         if let attachments = card.payload.attachments, !attachments.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(attachments) { item in
-                    HStack(spacing: 6) {
-                        Image(systemName: item.mimeType.hasPrefix("image/") ? "photo" : "doc")
-                            .font(.caption)
-                            .foregroundStyle(AmberTheme.accent)
-                        Text(verbatim: item.name)
-                            .font(.caption)
-                            .foregroundStyle(AmberTheme.foreground)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        if let size = item.sizeBytes, size > 0 {
-                            Text(verbatim: CrossDeviceCard.formatByteSize(size))
-                                .font(.caption2)
-                                .foregroundStyle(AmberTheme.muted)
-                        }
+                    if let preview = resultImages[item.id] {
+                        Image(uiImage: preview).resizable().scaledToFit().frame(maxHeight: 180)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(AmberTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    Button {
+                        IOSCrossDeviceCardActionRouter.shared.onOpenFile?(card.fileCard(for: item))
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: item.mimeType.hasPrefix("image/") ? "photo" : "doc")
+                                .font(.caption)
+                                .foregroundStyle(AmberTheme.accent)
+                            Text(verbatim: item.name)
+                                .font(.caption)
+                                .foregroundStyle(AmberTheme.foreground)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if let size = item.sizeBytes, size > 0 {
+                                Text(verbatim: CrossDeviceCard.formatByteSize(size))
+                                    .font(.caption2)
+                                    .foregroundStyle(AmberTheme.muted)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(AmberTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .task(id: item.id) {
+                        guard item.mimeType.hasPrefix("image/"), resultImages[item.id] == nil,
+                              let url = await IOSCrossDeviceCardActionRouter.shared.onLoadFile?(card.fileCard(for: item)) else { return }
+                        resultImages[item.id] = UIImage(contentsOfFile: url.path)
+                    }
                 }
             }
         }
@@ -322,7 +338,7 @@ struct IOSCrossDeviceCardView: View {
                 .foregroundStyle(AmberTheme.foreground)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        if card.status == .pending {
+        if card.status == .pending, (card.payload.expiresAt ?? .max) > Int64(Date().timeIntervalSince1970 * 1_000) {
             if card.payload.requiresLocalApproval == true {
                 Label("请到 Mac 上处理", systemImage: "laptopcomputer")
                     .font(.footnote.weight(.medium))
@@ -366,7 +382,8 @@ struct IOSCrossDeviceCardView: View {
                 .foregroundStyle(AmberTheme.foreground)
                 .lineLimit(4)
         }
-        if isIncoming {
+        if isIncoming && card.status == .pending
+            && (card.createdAt + 900_000) > Int64(Date().timeIntervalSince1970 * 1_000) {
             HStack(spacing: 10) {
                 if let count = card.payload.messageCount, count > 0 {
                     Text(verbatim: "已附带 \(count) 条近期对话")
@@ -386,7 +403,7 @@ struct IOSCrossDeviceCardView: View {
                 .controlSize(.small)
                 .disabled(isBusy)
             }
-        } else {
+        } else if !isIncoming {
             Text(verbatim: "已交给 \(card.sourceDeviceName)")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(AmberTheme.muted)

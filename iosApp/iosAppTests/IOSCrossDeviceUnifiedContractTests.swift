@@ -141,8 +141,10 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         let callDecoded = try JSONDecoder().decode(CrossDeviceCallResponse.self, from: Data(callRaw.utf8))
         XCTAssertEqual(callDecoded.callId, "call-42")
         XCTAssertEqual(callDecoded.status, "completed")
-        XCTAssertEqual(callDecoded.result?["output"]?.stringValue, "ok")
+        XCTAssertEqual(callDecoded.result?.objectValue?["output"]?.stringValue, "ok")
         XCTAssertNil(callDecoded.error)
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(callRaw.utf8)) as? [String: Any])
+        XCTAssertTrue(wire["error"] is NSNull)
     }
 
     func testDeviceSendFileHandoffAndRelayReceiveNeverInjectsBase64() async throws {
@@ -222,7 +224,7 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
             name: "device_send_file",
             arguments: sendArgs,
             clientProvider: { client },
-            cardInserter: { card, _ in insertedCards.append(card) }
+            cardInserter: { card, _ in insertedCards.append(card); return true }
         )
         let sendObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(sendResult.utf8)) as? [String: Any])
         XCTAssertEqual(sendObj["relayId"] as? String, "relay-pdf-1")
@@ -234,24 +236,25 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
             name: "relay_receive_item",
             arguments: #"{"id":"relay-big-bin"}"#,
             clientProvider: { client },
-            cardInserter: { card, _ in insertedCards.append(card) }
+            cardInserter: { card, _ in insertedCards.append(card); return true }
         )
         XCTAssertFalse(receiveResult.contains("dataBase64"), "relay_receive_item must never inject raw base64 into model context")
         XCTAssertFalse(receiveResult.contains(secretBase64), "raw base64 payload must not appear in tool return")
         let receiveObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(receiveResult.utf8)) as? [String: Any])
         let itemDict = try XCTUnwrap(receiveObj["item"] as? [String: Any])
         XCTAssertEqual(itemDict["filename"] as? String, "contract.pdf")
-        let localPath = try XCTUnwrap(itemDict["localPath"] as? String)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: localPath))
+        XCTAssertEqual(itemDict["summary"] as? String, "合同摘要")
+        XCTAssertNil(itemDict["localPath"])
         XCTAssertEqual(insertedCards.last?.kind, .file)
-        XCTAssertEqual(insertedCards.last?.payload.localPath, localPath)
+        let localPath = try XCTUnwrap(insertedCards.last?.payload.localPath)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: localPath))
 
         // 3) handoff_to_device returns {handoffId} and inserts an outgoing .handoff card
         let handoffResult = await IOSRelayToolService.execute(
             name: "handoff_to_device",
             arguments: #"{"deviceId":"mac-1","pendingTask":"继续跑测试"}"#,
             clientProvider: { client },
-            cardInserter: { card, _ in insertedCards.append(card) },
+            cardInserter: { card, _ in insertedCards.append(card); return true },
             handoffProvider: { targetId, pending in
                 CrossDeviceHandoffBuilder.buildRequest(
                     targetDeviceId: targetId,
@@ -379,6 +382,7 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         let didTrigger = store.writeBackUnifiedDelegatedResultIfNeeded(for: event) { card, targetConvId in
             captured.append((card, targetConvId))
             expectation.fulfill()
+            return true
         }
         XCTAssertTrue(didTrigger)
         await fulfillment(of: [expectation], timeout: 2.0)
@@ -386,6 +390,7 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         // Deduplicated on second call
         let secondTrigger = store.writeBackUnifiedDelegatedResultIfNeeded(for: event) { _, _ in
             XCTFail("Should not write back the same delegation twice")
+            return false
         }
         XCTAssertFalse(secondTrigger)
 
@@ -435,7 +440,15 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
 
         let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
         store.loadBoardFixture()
-        store.client = makeStubClient { _ in (404, Data(#"{"error":"not_found"}"#.utf8)) }
+        store.client = makeStubClient { request in
+            if request.url?.path == "/v2/devices/screen-peek" {
+                let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+                XCTAssertEqual(Set(body?.keys.map { $0 } ?? []), ["deviceId", "maxEdgePx", "uploadToRelay"])
+                XCTAssertEqual(body?["deviceId"] as? String, "mac-1")
+                XCTAssertEqual(body?["uploadToRelay"] as? Bool, true)
+            }
+            return (404, Data(#"{"error":"not_found"}"#.utf8))
+        }
 
         // Inbox 404 -> flips crossDeviceInboxSupported = false, no error notice
         let inboxOK = await store.pollCrossDeviceInboxOnce()
@@ -508,7 +521,7 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertFalse(revokedPayload.tools.contains("screen.snapshot"))
     }
 
-    func testInboxBoundaryMillisecondReplayDeduplicatesAllEventTypesAndCards() async {
+    func testInboxBoundaryMillisecondReplayDeduplicatesAllEventTypesAndCards() async throws {
         let suite = "test.xdev.inbox.dedupe.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -545,20 +558,36 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         store.loadBoardFixture()
         store.client = makeStubClient { _ in (200, Data(inboxJSON.utf8)) }
 
+        let deviceId = try XCTUnwrap(store.connection?.deviceId)
+        let origin = UUID().uuidString.lowercased()
+        CrossDevicePendingCall.save(["call-dup-1": .init(conversationId: origin,
+            deviceId: "mac-1", deviceName: "Mac Studio", tool: "device_status")], to: defaults, deviceId: deviceId)
         var insertedCards: [CrossDeviceCard] = []
-        store.activeCrossDeviceCardInserter = { card, _ in insertedCards.append(card) }
+        var receiptOwners: [String] = []
+        var failFirstWrite = true
+        store.activeCrossDeviceCardInserter = { card, owner in
+            if card.kind == .result, failFirstWrite { return false }
+            insertedCards.append(card)
+            if let owner { receiptOwners.append(owner) }
+            return true
+        }
 
-        // First poll + boundary-millisecond replay poll returning identical IDs
         let firstOK = await store.pollCrossDeviceInboxOnce()
+        XCTAssertFalse(firstOK)
+        XCTAssertEqual(store.lastCrossDeviceInboxCursorMs, 0)
+        failFirstWrite = false
+        let retryOK = await store.pollCrossDeviceInboxOnce()
         let replayOK = await store.pollCrossDeviceInboxOnce()
-        XCTAssertTrue(firstOK)
+        XCTAssertTrue(retryOK)
         XCTAssertTrue(replayOK)
+        XCTAssertEqual(store.lastCrossDeviceInboxCursorMs, 1765000100000)
+        XCTAssertEqual(receiptOwners, [origin])
 
         XCTAssertEqual(store.pendingCrossDeviceApprovals.count, 1)
         XCTAssertEqual(store.incomingHandoffs.count, 1)
         XCTAssertEqual(store.relayInboxItems.count, 1)
         XCTAssertEqual(store.recentCallReceipts.count, 1)
-        XCTAssertEqual(insertedCards.count, 3, "Approval, handoff, and file cards must each be inserted only once across replay")
+        XCTAssertEqual(insertedCards.count, 4, "Each card is written once across retries and boundary replay")
     }
 
     func testHandoffBuilderDropsNonUserAssistantRolesAndEnforcesLimits() {

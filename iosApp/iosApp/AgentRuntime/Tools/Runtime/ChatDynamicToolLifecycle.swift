@@ -54,6 +54,13 @@ final class ChatDynamicToolLifecycle {
     ) async -> ChatToolRuntimeResult {
         let toolName = pending.toolCall.toolName
 
+        if CrossDeviceToolNames.requiresSingleApproval(toolName, arguments: pending.toolCall.input),
+           let request = ChatToolApprovalRequestBuilder.extensionMutation(
+               for: pending.toolCall, reason: "请确认这一次跨设备看屏或发送文件的操作。"
+           ) {
+            return .waitingForApproval(.mcp(request))
+        }
+
         if IOSAppleAgentToolCatalog.pickerToolNames.contains(toolName) {
             guard runtime.isAdvancedToolEnabled(toolName) else {
                 let output = IOSWorkspaceStore.json([

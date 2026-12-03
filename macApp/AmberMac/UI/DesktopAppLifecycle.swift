@@ -13,14 +13,16 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
     func applicationDidBecomeActive(_ notification: Notification) {
         Task { @MainActor [weak self] in
             guard let store = self?.workspace?.cloudSelf else { return }
-            _ = await store.reportLiveDevicePresence(foregroundState: "active")
+            guard NSApp.isActive else { return }
             store.startForegroundCrossDeviceInboxPolling()
+            _ = await store.reportLiveDevicePresence(foregroundState: "active")
         }
     }
 
     func applicationDidResignActive(_ notification: Notification) {
         Task { @MainActor [weak self] in
             guard let store = self?.workspace?.cloudSelf else { return }
+            guard !NSApp.isActive else { return }
             store.stopForegroundCrossDeviceInboxPolling()
             _ = await store.reportLiveDevicePresence(foregroundState: "background")
         }

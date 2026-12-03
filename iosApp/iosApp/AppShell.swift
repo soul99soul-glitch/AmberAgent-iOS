@@ -183,14 +183,14 @@ struct AppShell: View {
 
     private func acceptIncomingHandoff(_ handoff: IOSHandoffItem) {
         Task {
-            guard await chatViewModel.startConversationFromHandoff(handoff) else { return }
-            _ = await MacGatewayStore.shared.dismissIncomingHandoff(handoff)
-            await chatViewModel.updateCrossDeviceCardStatus(cardId: "handoff:in:\(handoff.id)", status: .done)
-            if handoff.host == "cloud", MacGatewayStore.shared.hasCloudConnection {
-                MacGatewayStore.shared.composerExecutionTarget = .cloud
-            } else if handoff.host == "mac", MacGatewayStore.shared.hasMacConnection {
-                MacGatewayStore.shared.composerExecutionTarget = .mac
+            let sourceId = chatViewModel.currentConversationId?.toHexDashString()
+            guard await chatViewModel.startConversationFromHandoff(handoff) else {
+                MacGatewayStore.shared.notice = .init(text: "暂时无法载入接力内容，请重试", isError: true)
+                return
             }
+            _ = await MacGatewayStore.shared.dismissIncomingHandoff(handoff)
+            await chatViewModel.updateCrossDeviceCardStatus(cardId: "handoff:in:\(handoff.id)", status: .done, targetConversationIdHex: sourceId)
+            MacGatewayStore.shared.composerExecutionTarget = .local
             rootRouter.reset()
         }
     }
@@ -198,23 +198,48 @@ struct AppShell: View {
     private func bindWave2HandoffProvider() {
         let store = MacGatewayStore.shared
         store.activeCrossDeviceCardInserter = { [chatViewModel] card, conversationId in
-            _ = await chatViewModel.appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: conversationId)
+            await chatViewModel.appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: conversationId)
+        }
+        for slot in [store, store.mac] {
+            for event in slot.cloudDialogueEvents {
+                slot.writeBackUnifiedDelegatedResultIfNeeded(for: event)
+            }
         }
         store.activeCrossDeviceCardStatusUpdater = { [chatViewModel] cardId, status in
             await chatViewModel.updateCrossDeviceCardStatus(cardId: cardId, status: status)
         }
-        store.activeConversationFullHandoffProvider = { [chatViewModel, conversationStore] targetDeviceId, pendingTask in
-            let messages: [CrossDeviceHandoffMessage] = chatViewModel.messages
-                .suffix(CrossDeviceHandoffBuilder.maxMessageCount)
-                .compactMap { msg in
-                    guard msg.role == MessageRole.user || msg.role == MessageRole.assistant else { return nil }
-                    let role = msg.role == MessageRole.user ? "user" : "assistant"
-                    let text = msg.toText().trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { return nil }
-                    return CrossDeviceHandoffMessage(role: role, text: text)
+        store.activeConversationFullHandoffProvider = { [chatViewModel, conversationStore] targetDeviceId, pendingTask, sourceId in
+            let convId = sourceId.flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0) } ?? chatViewModel.currentConversationId
+            let source: [UIMessage]
+            if let convId, convId != chatViewModel.currentConversationId {
+                guard let saved = try? await conversationStore.loadConversationForOrchestration(convId) else { return nil }
+                source = saved.currentMessages
+            } else {
+                source = chatViewModel.messages
+            }
+            var messages: [CrossDeviceHandoffMessage] = []
+            for msg in source.filter({ $0.role == .user || $0.role == .assistant }).suffix(CrossDeviceHandoffBuilder.maxMessageCount) {
+                let text = msg.toText().trimmingCharacters(in: .whitespacesAndNewlines)
+                let images = msg.parts.compactMap { ($0 as? UIMessagePart.Image)?.url }
+                    .compactMap { CrossDeviceHandoffFile(dataURL: $0, name: "对话图片") }
+                let files = msg.role == .user
+                    ? CrossDeviceHandoffFile.preservedFiles(in: text, directory: "AmberSelectedAttachments") : []
+                var attachments: [CrossDeviceHandoffAttachment] = []
+                for file in (images + files).prefix(6) {
+                    guard let client = MacGatewayStore.shared.client,
+                          let item = try? await client.createRelayItem(IOSRelayItemCreateRequest(
+                            kind: file.mimeType.hasPrefix("image/") ? "image" : "file",
+                            targetDeviceId: targetDeviceId, targetPlatform: nil, mimeType: file.mimeType,
+                            filename: file.name, text: nil, dataBase64: file.data.base64EncodedString(), ttlSeconds: 900
+                          )) else { return nil }
+                    attachments.append(.init(relayId: item.id, mimeType: item.mimeType, name: file.name))
                 }
-            let convId = chatViewModel.currentConversationId
-            let currentTitle = conversationStore.currentConversation?.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty || !attachments.isEmpty {
+                    messages.append(.init(role: msg.role == .user ? "user" : "assistant", text: text, attachments: attachments))
+                }
+            }
+            let currentTitle = conversationStore.currentConversation
+                .flatMap { $0.id == convId ? $0.title.trimmingCharacters(in: .whitespacesAndNewlines) : nil }
             let summaryTitle = convId.flatMap { id in
                 conversationStore.summaries.first(where: { $0.id == id })?.title.trimmingCharacters(in: .whitespacesAndNewlines)
             }
@@ -278,15 +303,17 @@ struct AppShell: View {
 
         let router = IOSCrossDeviceCardActionRouter.shared
         router.onRefreshScreen = { [chatViewModel] card in
+            let owner = chatViewModel.currentConversationId?.toHexDashString()
             let targetId = card.sourceDeviceId.isEmpty ? nil : card.sourceDeviceId
             if case .success(let snap) = await MacGatewayStore.shared.requestRemoteScreenSnapshot(deviceId: targetId) {
                 var refreshed = card
                 refreshed.status = .done
                 refreshed.createdAt = Int64(Date().timeIntervalSince1970 * 1_000)
                 refreshed.payload.imageRef = snap.savedPath
-                _ = await chatViewModel.appendOrUpdateCrossDeviceCard(refreshed)
+                _ = await chatViewModel.appendOrUpdateCrossDeviceCard(refreshed, targetConversationIdHex: owner)
             }
         }
+        router.onLoadFile = { card in await Self.resolveCrossDeviceFileURL(for: card) }
         router.onOpenFile = { card in
             Task { @MainActor in
                 let localURL = await Self.resolveCrossDeviceFileURL(for: card)
@@ -298,55 +325,55 @@ struct AppShell: View {
                 }
             }
         }
-        router.onSendFileToAgent = { [chatViewModel, documentAccessStore] card in
-            guard let localURL = await Self.resolveCrossDeviceFileURL(for: card) else { return }
-            let mime = card.payload.mimeType ?? "application/octet-stream"
+        router.onSendFileToAgent = { [chatViewModel, documentAccessStore, workspaceStore] card in
+            let owner = chatViewModel.currentConversationId
+            let store = MacGatewayStore.shared
+            guard let localURL = await Self.resolveCrossDeviceFileURL(for: card) else {
+                store.notice = .init(text: "暂时无法读取这个文件，请重试", isError: true)
+                return
+            }
             let result = await DocumentAccessStore.previewFileForWorkspace(
                 url: localURL,
-                fileType: mime,
+                fileType: card.payload.mimeType ?? "application/octet-stream",
                 maxReadableBytes: documentAccessStore.maxReadableBytes,
                 maxPreviewBytes: documentAccessStore.maxPreviewBytes,
                 maxPreviewCharacters: documentAccessStore.maxPreviewCharacters
             )
-            if case .success(let doc) = result {
-                chatViewModel.pendingSelectedFilePreview = doc
+            guard let original = try? await workspaceStore.importFile(url: localURL, source: "cross_device"),
+                  chatViewModel.currentConversationId == owner,
+                  case .success(let doc) = result,
+                  chatViewModel.sendCrossDeviceFileToAgent(doc, workspacePath: original.workspacePath) else {
+                store.notice = .init(text: "请回到原对话，等当前回复结束后重试", isError: true)
+                return
             }
         }
         router.onResolveApproval = { [chatViewModel] card, decision in
+            let owner = chatViewModel.currentConversationId?.toHexDashString()
             guard let requestId = card.payload.requestId else { return }
             if let item = MacGatewayStore.shared.allPendingCrossDeviceApprovals.first(where: { $0.id == requestId }) {
                 let resolved = await MacGatewayStore.shared.resolveCrossDeviceApproval(item: item, decision: decision)
                 if resolved {
-                    await chatViewModel.updateCrossDeviceCardStatus(cardId: card.cardId, status: decision == "approve" ? .done : .failed)
+                    await chatViewModel.updateCrossDeviceCardStatus(cardId: card.cardId,
+                        status: decision == "approve" ? .done : .failed, targetConversationIdHex: owner)
                 }
             }
         }
         router.onContinueHandoff = { [chatViewModel, rootRouter] card in
-            let resolvedItem: IOSHandoffItem
-            if let handoffId = card.payload.handoffId,
-               let liveItem = MacGatewayStore.shared.allIncomingHandoffs.first(where: { $0.id == handoffId }) {
-                resolvedItem = liveItem
-            } else {
-                resolvedItem = IOSHandoffItem(
-                    id: card.payload.handoffId ?? card.cardId,
-                    title: card.title,
-                    summary: card.payload.summary ?? card.title,
-                    pendingTask: card.payload.pendingTask,
-                    sourceDeviceId: card.sourceDeviceId,
-                    sourceDeviceName: card.sourceDeviceName,
-                    sourcePlatform: "",
-                    createdAtMs: card.createdAt,
-                    expiresAtMs: card.createdAt + 15 * 60 * 1_000
-                )
+            guard let id = card.payload.handoffId else { return }
+            let store = MacGatewayStore.shared
+            let sourceId = chatViewModel.currentConversationId?.toHexDashString()
+            await store.refreshIncomingHandoffs()
+            guard let item = store.incomingHandoffs.first(where: { $0.id == id }) else {
+                store.notice = .init(text: "暂时找不到这条接力，请重试", isError: true)
+                return
             }
-            guard await chatViewModel.startConversationFromHandoff(resolvedItem) else { return }
-            _ = await MacGatewayStore.shared.dismissIncomingHandoff(resolvedItem)
-            await chatViewModel.updateCrossDeviceCardStatus(cardId: card.cardId, status: .done)
-            if resolvedItem.host == "cloud", MacGatewayStore.shared.hasCloudConnection {
-                MacGatewayStore.shared.composerExecutionTarget = .cloud
-            } else if resolvedItem.host == "mac", MacGatewayStore.shared.hasMacConnection {
-                MacGatewayStore.shared.composerExecutionTarget = .mac
+            guard await chatViewModel.startConversationFromHandoff(item) else {
+                store.notice = .init(text: "暂时无法载入接力内容，请重试", isError: true)
+                return
             }
+            _ = await store.dismissIncomingHandoff(item)
+            await chatViewModel.updateCrossDeviceCardStatus(cardId: card.cardId, status: .done, targetConversationIdHex: sourceId)
+            store.composerExecutionTarget = .local
             rootRouter.reset()
         }
     }
@@ -356,7 +383,8 @@ struct AppShell: View {
             return URL(fileURLWithPath: path)
         }
         guard let relayId = card.payload.relayId, !relayId.isEmpty,
-              let client = MacGatewayStore.shared.client ?? MacGatewayStore.shared.mac.client,
+              let client = (card.payload.targetLabel == "Mac" ? MacGatewayStore.shared.mac.client
+                  : MacGatewayStore.shared.client ?? MacGatewayStore.shared.mac.client),
               let full = try? await client.getRelayItem(id: relayId) else {
             return nil
         }
@@ -374,7 +402,7 @@ struct AppShell: View {
             mimeType: full.mimeType,
             preferredName: full.filename ?? card.payload.name ?? "cross-device-file"
         )
-        return URL(fileURLWithPath: path)
+        return path.isEmpty ? nil : URL(fileURLWithPath: path)
     }
 
     var body: some View {
@@ -434,6 +462,7 @@ struct AppShell: View {
                 await startAgentVoiceCall(conversationID: id)
             }
             bindWave2HandoffProvider()
+            if scenePhase == .active { MacGatewayStore.shared.startForegroundCrossDeviceInboxPolling() }
         }
         .onDisappear {
             IOSDeepLinkInbox.shared.removeHandler()

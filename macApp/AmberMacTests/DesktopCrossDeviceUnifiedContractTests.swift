@@ -141,7 +141,14 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
             createdAtMs: 4000,
             expiresAtMs: 9_999_999_999_000
         )
-        let newConvID = try XCTUnwrap(workspace.startConversationFromHandoff(handoff))
+        var expired = handoff
+        expired.expiresAtMs = 1
+        let expiredID = await workspace.startConversationFromHandoff(expired)
+        XCTAssertNil(expiredID)
+        XCTAssertEqual(workspace.selectedID, mainID)
+
+        let acceptedID = await workspace.startConversationFromHandoff(handoff)
+        let newConvID = try XCTUnwrap(acceptedID)
         XCTAssertNotEqual(newConvID, mainID)
         XCTAssertEqual(workspace.selectedID, newConvID)
         XCTAssertTrue(workspace.draft.isEmpty, "Handoff must create a real context conversation rather than pasting into draft")
@@ -152,6 +159,15 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertTrue(handedOff.messages.contains(where: { $0.role == .user && $0.text == "先把四个端对齐" }))
         XCTAssertTrue(handedOff.messages.contains(where: { $0.role == .assistant && $0.text == "好的，已按合同拆出 P0 清单" }))
         XCTAssertTrue(handedOff.messages.contains(where: { $0.text.contains("跑完单测并提交") }))
+    }
+
+    func testCrossDevicePrivacyGatesCoverAliasesAndRemoteScreenArguments() {
+        XCTAssertTrue(CrossDeviceToolNames.requiresSingleApproval("device_screen_snapshot", arguments: "{}"))
+        XCTAssertTrue(CrossDeviceToolNames.requiresSingleApproval("device_send_file", arguments: "{}"))
+        XCTAssertTrue(CrossDeviceToolNames.requiresSingleApproval("relay_send_to_device", arguments: #"{"kind":" IMAGE "}"#))
+        XCTAssertTrue(CrossDeviceToolNames.requiresSingleApproval("device_call", arguments: #"{"tool":" screen.snapshot "}"#))
+        XCTAssertFalse(CrossDeviceToolNames.requiresSingleApproval("device_call", arguments: #"{"tool":"device_status"}"#))
+        XCTAssertFalse(CrossDeviceToolNames.requiresSingleApproval("relay_send_to_device", arguments: #"{"kind":"clipboard","text":"hello"}"#))
     }
 
     // MARK: - 4. §2.3 Handoff Context Limits (≤800 summary, ≤30 messages newest-to-oldest, ≤256 KiB)

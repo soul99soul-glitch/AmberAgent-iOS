@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 // MARK: - Frozen Cross-Device Unified Contract Models (2026-12-03 P0)
 
@@ -96,6 +97,11 @@ enum CrossDeviceJSONValue: Codable, Equatable, Hashable, Sendable {
         }
     }
 
+    var objectValue: [String: CrossDeviceJSONValue]? {
+        if case .object(let value) = self { return value }
+        return nil
+    }
+
     var stringValue: String? {
         if case .string(let value) = self { return value }
         return nil
@@ -131,8 +137,18 @@ struct CrossDeviceCallError: Codable, Equatable, Hashable, Sendable {
 struct CrossDeviceCallResponse: Codable, Equatable, Sendable {
     var callId: String
     var status: String
-    var result: [String: CrossDeviceJSONValue]? = nil
+    var result: CrossDeviceJSONValue? = nil
     var error: CrossDeviceCallError? = nil
+
+    private enum CodingKeys: String, CodingKey { case callId, status, result, error }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(callId, forKey: .callId)
+        try container.encode(status, forKey: .status)
+        try container.encode(result, forKey: .result)
+        try container.encode(error, forKey: .error)
+    }
 }
 
 // MARK: - §2.3 Frozen Handoff Request & Builder
@@ -163,6 +179,49 @@ struct CrossDeviceHandoffCreateRequest: Codable, Equatable, Sendable {
     var summary: String
     var messages: [CrossDeviceHandoffMessage]
     var pendingTask: String? = nil
+}
+
+struct CrossDeviceHandoffFile {
+    let name: String
+    let mimeType: String
+    let data: Data
+
+    init?(dataURL: String, name: String) {
+        guard dataURL.hasPrefix("data:image/"),
+              let separator = dataURL.firstIndex(of: ","),
+              dataURL[..<separator].hasSuffix(";base64"),
+              let data = Data(base64Encoded: String(dataURL[dataURL.index(after: separator)...])),
+              data.count <= 8 * 1024 * 1024 else { return nil }
+        self.data = data
+        mimeType = String(dataURL.dropFirst(5).prefix(while: { $0 != ";" }))
+        self.name = name
+    }
+
+    static func preservedFiles(in text: String, directory: String) -> [Self] {
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return []
+        }
+        let root = support.appendingPathComponent(directory).resolvingSymlinksInPath().path
+        let marker = root + "/"
+        return text.components(separatedBy: .newlines).compactMap { line in
+            guard let start = line.range(of: marker) else { return nil }
+            let tail = String(line[start.lowerBound...])
+            let path = tail.components(separatedBy: " (").first?.components(separatedBy: "）]").first ?? tail
+            let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            guard url.path.hasPrefix(marker),
+                  let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  size > 0, size <= 8 * 1024 * 1024,
+                  let data = try? Data(contentsOf: url) else { return nil }
+            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+            return Self(name: url.lastPathComponent, mimeType: mime, data: data)
+        }
+    }
+
+    private init(name: String, mimeType: String, data: Data) {
+        self.name = name
+        self.mimeType = mimeType
+        self.data = data
+    }
 }
 
 enum CrossDeviceHandoffBuilder {
@@ -265,10 +324,58 @@ struct CrossDeviceInboxCallReceipt: Codable, Equatable, Hashable, Identifiable, 
     var summary: String? = nil
     var errorMessage: String? = nil
     var error: CrossDeviceCallError? = nil
+    var result: CrossDeviceJSONValue? = nil
     var createdAtMs: Int64? = nil
 
     var id: String { callId }
     var resolvedErrorMessage: String? { errorMessage ?? error?.message }
+}
+
+/// The cloud receipt does not echo the requester’s conversation or target.
+struct CrossDevicePendingCall: Codable {
+    let conversationId: String
+    let deviceId: String
+    let deviceName: String
+    let tool: String
+
+    private static func storageKey(deviceId: String) -> String {
+        "crossDevice.pendingCalls.\(deviceId)"
+    }
+
+    static func load(from defaults: UserDefaults, deviceId: String) -> [String: Self] {
+        defaults.data(forKey: storageKey(deviceId: deviceId))
+            .flatMap { try? JSONDecoder().decode([String: Self].self, from: $0) } ?? [:]
+    }
+
+    static func save(_ calls: [String: Self], to defaults: UserDefaults, deviceId: String) {
+        defaults.set(try? JSONEncoder().encode(calls), forKey: storageKey(deviceId: deviceId))
+    }
+
+    func card(for receipt: CrossDeviceInboxCallReceipt, now: Int64) -> CrossDeviceCard {
+        let detail = receipt.error?.message ?? ["output", "summary", "text", "message"]
+            .lazy.compactMap { receipt.result?.objectValue?[$0]?.stringValue }.first ?? (receipt.status == "completed" ? "设备已完成调用" : "设备未能完成调用")
+        let attachments = receipt.result?.objectValue?["relayId"]?.stringValue.map {
+            [CrossDeviceCardAttachment(name: "返回的文件",
+                mimeType: receipt.result?.objectValue?["mimeType"]?.stringValue ?? "application/octet-stream", relayId: $0)]
+        }
+        return CrossDeviceCard(kind: .result, cardId: "device-call:\(receipt.callId)",
+            sourceDeviceId: deviceId, sourceDeviceName: deviceName, title: CrossDeviceCapabilityDisplay.humanLabel(for: tool),
+            status: receipt.status == "completed" ? .done : .failed, createdAt: now,
+            payload: CrossDeviceCardPayload(targetLabel: deviceName, summary: String(detail.prefix(160)),
+                detailText: detail, attachments: attachments))
+    }
+}
+
+enum CrossDeviceInboxCardHistory {
+    static func load(defaults: UserDefaults, deviceId: String, now: Int64) -> [String: Int64] {
+        let key = "crossDevice.inboxCards.\(deviceId)"
+        let history = defaults.dictionary(forKey: key) as? [String: Int64] ?? [:]
+        return history.filter { $0.value > now }
+    }
+
+    static func save(_ history: [String: Int64], defaults: UserDefaults, deviceId: String) {
+        defaults.set(history, forKey: "crossDevice.inboxCards.\(deviceId)")
+    }
 }
 
 /// Deduplicates inbox events by stable ID when cloud replays the cursor millisecond (`since - 1`).
@@ -285,7 +392,7 @@ enum CrossDeviceInboxDeduplicator {
             byKey[key(item)] = item
         }
         // Incoming items win over older copies with the same ID (e.g. pending -> completed receipt).
-        for item in incoming {
+        for item in incoming where isRetained(item) {
             byKey[key(item)] = item
         }
         return byKey.values.sorted(by: orderBy)
@@ -372,6 +479,31 @@ enum CrossDeviceToolNames {
     ]
 
     static let allToolNames: Set<String> = unifiedToolNames.union(legacyAliasToolNames)
+
+    static func imageOutputURL(_ name: String, output: String) -> String? {
+        guard name == deviceScreenSnapshot || name == relayReceiveItem,
+              let response = (try? JSONSerialization.jsonObject(with: Data(output.utf8))) as? [String: Any],
+              response["ok"] as? Bool == true else { return nil }
+        let image = name == relayReceiveItem ? response["item"] as? [String: Any] : response
+        guard let path = image?["imageRef"] as? String, !path.isEmpty,
+              let mime = image?["mimeType"] as? String, mime.hasPrefix("image/"),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+        return "data:\(mime);base64,\(data.base64EncodedString())"
+    }
+
+    static func requiresSingleApproval(_ name: String, arguments: String) -> Bool {
+        if name == deviceScreenSnapshot || name == deviceSendFile { return true }
+        guard name == deviceCall || name == relaySendToDevice,
+              let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] else {
+            return false
+        }
+        if name == deviceCall {
+            return ["screen.snapshot", "android_virtual_screen_screenshot"].contains((args["tool"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return args["path"] != nil || args["dataBase64"] != nil || args["data_base64"] != nil
+            || args["data_base_64"] != nil || ["file", "image"].contains((args["kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
 }
 
 struct CrossDeviceListEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
@@ -452,7 +584,7 @@ enum CrossDeviceCapabilityDisplay {
         case "mac_open_url":
             return "打开链接"
         default:
-            return capability
+            return "其他能力"
         }
     }
 
@@ -626,6 +758,13 @@ struct CrossDeviceCard: Codable, Equatable, Hashable, Identifiable, Sendable {
             }
             return lines.joined(separator: "\n")
         }
+    }
+
+    func fileCard(for attachment: CrossDeviceCardAttachment) -> CrossDeviceCard {
+        CrossDeviceCard(kind: .file, cardId: attachment.id, sourceDeviceId: sourceDeviceId,
+            sourceDeviceName: sourceDeviceName, title: attachment.name, status: .done, createdAt: createdAt,
+            payload: .init(targetLabel: payload.targetLabel, name: attachment.name, mimeType: attachment.mimeType,
+                sizeBytes: attachment.sizeBytes, relayId: attachment.relayId, localPath: attachment.localPath))
     }
 
     var statusDisplayText: String {

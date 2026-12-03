@@ -285,7 +285,7 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
                         localPath: saved
                     )
                 )
-                await store.activeCrossDeviceCardInserter?(card, nil)
+                _ = await store.activeCrossDeviceCardInserter?(card, nil)
                 store.notice = MacGatewayStore.Notice(text: "已发送「\(url.lastPathComponent)」到 \(device.name)", isError: false)
             } catch MacGatewayError.notFound {
                 store.cloudFeatureAvailability.relaySupported = false

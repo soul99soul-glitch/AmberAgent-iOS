@@ -106,6 +106,13 @@ import Foundation
             knowledgeStore: knowledge,
             autoStartDeviceToolLoop: !isTestHost
         )
+        cloudSelf?.localDialogueCoordinator = dialogueCoordinator
+        cloudSelf?.deviceToolLoop?.executor.runMacTask = { [weak dialogueCoordinator] callId, task in
+            guard let dialogueCoordinator else { throw DesktopDialogueError.storageUnavailable }
+            let (_, receipt) = try dialogueCoordinator.submit(deviceId: "cloud", requestId: callId,
+                text: task, kind: "message", conversationId: callId)
+            return receipt.workItemIds.first
+        }
         // Not as a test host: the title model's key is a Keychain read, which prompts an unsigned test build.
         if !isTestHost {
             Task { @MainActor [weak self] in

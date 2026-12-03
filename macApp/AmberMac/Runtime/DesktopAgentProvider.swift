@@ -694,8 +694,11 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             arguments: tool.input,
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
         )
-        let approval = (effect == .sideEffect || effect == .idempotent) && !Self.approvalFreeResidentTools.contains(tool.toolName)
-        let autoApproved = approval ? await MainActor.run { tasks.autoApproves(tool.toolName, policy: policy) } : false
+        let singleApproval = CrossDeviceToolNames.requiresSingleApproval(tool.toolName, arguments: tool.input)
+        let approval = singleApproval || ((effect == .sideEffect || effect == .idempotent)
+            && !Self.approvalFreeResidentTools.contains(tool.toolName))
+        let autoApproved = approval && !singleApproval
+            ? await MainActor.run { tasks.autoApproves(tool.toolName, policy: policy) } : false
         if approval, autoApproved, policy != nil {
             let callID = tool.toolCallId
             if let record = try? await tasks.journal.change(runID, {
@@ -805,6 +808,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             case let name where CrossDeviceToolNames.allToolNames.contains(name):
                 guard let executeRelayTool else { return .failed("当前未配对云端，无法使用跨设备能力。") }
                 output = await executeRelayTool(name, tool.input)
+                if let image = CrossDeviceToolNames.imageOutputURL(name, output: output) {
+                    return .filledParts([UIMessagePart.Text(text: output, metadata: nil), UIMessagePart.Image(url: image, metadata: nil)])
+                }
             case DesktopMessageReactionTool.toolName:
                 guard let applyLocalReaction else {
                     return .failed("当前会话不支持本机表情回应。")
