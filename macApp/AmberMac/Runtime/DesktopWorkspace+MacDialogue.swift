@@ -1,5 +1,6 @@
 import Foundation
 @preconcurrency import GatewayCore
+import UniformTypeIdentifiers
 
 // MARK: - Mac Local Dialogue Bridge (/v2/dialogue/* -> DesktopWorkspace + DesktopAgentTasks)
 
@@ -122,6 +123,7 @@ extension DesktopWorkspace {
         let taskTitle = Self.shortTaskTitle(from: item.prompt)
         let runUUID = UUID()
         let startedAt = Date()
+        let initialMessageCount = conversations.first(where: { $0.id == conversationID })?.messages.count ?? 0
 
         dialogueRunConversationIDs.insert(conversationID)
         dialogueWorkItemByConversation[conversationID] = workItemId
@@ -336,12 +338,18 @@ extension DesktopWorkspace {
             )
         } else if lastOutcome.state == .complete {
             succeeded = true
+            let outputArtifacts = await collectMacTaskOutputArtifacts(
+                conversationID: conversationID,
+                since: startedAt,
+                initialMessageCount: initialMessageCount
+            )
             coordinator.settle(
                 workItemId: workItemId,
                 outcome: "completed",
                 text: finalAssistantText.isEmpty ? "任务已完成。" : finalAssistantText,
                 sourceRefs: sources.refs,
-                sourcePaths: sources.paths
+                sourcePaths: sources.paths,
+                artifacts: outputArtifacts
             )
         } else {
             let reason = lastOutcome.error ?? "Mac 端执行未完成。"
@@ -353,6 +361,43 @@ extension DesktopWorkspace {
                 sourcePaths: sources.paths
             )
         }
+    }
+
+    private func collectMacTaskOutputArtifacts(
+        conversationID: UUID,
+        since startedAt: Date,
+        initialMessageCount: Int
+    ) async -> [DesktopMacTaskOutputArtifact] {
+        var collected: [DesktopMacTaskOutputArtifact] = []
+        var seenNames = Set<String>()
+
+        if let listing = try? await files.listing(conversationID: conversationID) {
+            let createdOrUpdated = listing.files
+                .filter { $0.byteCount > 0 && $0.byteCount <= DesktopDeviceToolExecutor.maxRelayArtifactBytes && $0.modifiedAt.timeIntervalSince(startedAt) >= -1.0 }
+                .sorted { $0.modifiedAt.timeIntervalSince($1.modifiedAt) > 0 }
+            for entry in createdOrUpdated.prefix(6) {
+                guard let data = try? await files.read(conversationID: conversationID, path: entry.id),
+                      !data.isEmpty, data.count <= DesktopDeviceToolExecutor.maxRelayArtifactBytes else { continue }
+                let ext = URL(fileURLWithPath: entry.name).pathExtension
+                let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
+                if seenNames.insert(entry.name).inserted {
+                    collected.append(DesktopMacTaskOutputArtifact(name: entry.name, mimeType: mime, data: data))
+                }
+            }
+        }
+
+        if collected.count < 6, let conv = conversations.first(where: { $0.id == conversationID }) {
+            for message in conv.messages.dropFirst(min(initialMessageCount, conv.messages.count)) where message.role == .assistant {
+                for image in message.images {
+                    guard collected.count < 6 else { break }
+                    if let file = CrossDeviceHandoffFile(dataURL: image.url, name: image.displayTitle),
+                       seenNames.insert(file.name).inserted {
+                        collected.append(DesktopMacTaskOutputArtifact(name: file.name, mimeType: file.mimeType, data: file.data))
+                    }
+                }
+            }
+        }
+        return collected
     }
 
     private func drainDialogueFollowupsForEngine(

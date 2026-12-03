@@ -420,6 +420,128 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         loop.detach()
     }
 
+    // MARK: - 8. `mac_run_task` Two-Phase Result Callback (Accepted -> Terminal Completed/Failed + Inline/Relay Artifacts)
+
+    func testMacRunTaskSubmitsAcceptanceThenFinalResultWithInlineAndRelayArtifacts() async throws {
+        let suite = "amber.xdev2.macruntask.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let consent = DesktopDeviceToolConsentStore(defaults: defaults)
+        consent.macRunTask = true
+        let executor = DesktopDeviceToolExecutor(consentStore: consent)
+        executor.runMacTask = { callId, _ in "wk-\(callId)" }
+
+        var uploadedRelayCalls: [(targetDeviceId: String?, kind: String, mimeType: String, filename: String, size: Int)] = []
+        executor.uploadRelayMedia = { targetDeviceId, kind, mimeType, filename, data in
+            uploadedRelayCalls.append((targetDeviceId, kind, mimeType, filename, data.count))
+            return "rly_big_artifact_1"
+        }
+
+        let loop = DesktopCloudDeviceToolLoop(executor: executor, pollWaitSeconds: 1, backoffSeconds: 0.05)
+        let transport = MockDeviceToolLoopTransport()
+        loop.attach(transport: transport)
+        loop.setSSEConnected(true)
+
+        // 1) Enqueue `mac_run_task` -> Stage 1 acceptance receipt is posted immediately
+        let call = DesktopDeviceCallItem(
+            callId: "call-mac-42",
+            tool: "mac_run_task",
+            args: [
+                "task": .string("整理合同并生成 PDF 摘要"),
+                "targetDeviceId": .string("ios-1"),
+            ],
+            deadlineAt: Int64(Date().timeIntervalSince1970 * 1_000) + 60_000
+        )
+        loop.enqueueFromSSE(call)
+        try? await Task.sleep(for: .milliseconds(150))
+
+        let afterAccept = await transport.submissions
+        XCTAssertEqual(afterAccept.count, 1)
+        XCTAssertEqual(afterAccept[0].callId, "call-mac-42")
+        XCTAssertEqual(afterAccept[0].payload.status, "accepted")
+        XCTAssertEqual(afterAccept[0].payload.result.objectValue?["accepted"]?.boolValue, true)
+        XCTAssertEqual(afterAccept[0].payload.result.objectValue?["workItemId"]?.stringValue, "wk-call-mac-42")
+
+        // 2) Settle task with one small artifact (<= 64 KiB -> inline) and one large artifact (> 64 KiB -> uploaded to /v2/relay/items)
+        let smallBytes = Data("合同要点：1. 付款周期 30 天\n2. 违约金上限 10%".utf8)
+        let largeBytes = Data(repeating: 0x25, count: 80 * 1024)
+        let posted = await loop.completeMacRunTask(
+            workItemId: "wk-call-mac-42",
+            succeeded: true,
+            summary: "已整理完 2 条核心合同条款并输出报告。",
+            detailText: "已整理完 2 条核心合同条款并输出报告，附件含摘要文本和完整 PDF。",
+            artifacts: [
+                DesktopMacTaskOutputArtifact(name: "summary.txt", mimeType: "text/plain", data: smallBytes),
+                DesktopMacTaskOutputArtifact(name: "full-report.pdf", mimeType: "application/pdf", data: largeBytes),
+            ]
+        )
+        XCTAssertTrue(posted)
+
+        let allSubmissions = await transport.submissions
+        XCTAssertEqual(allSubmissions.count, 2)
+        let finalSubmission = allSubmissions[1]
+        XCTAssertEqual(finalSubmission.callId, "call-mac-42")
+        XCTAssertEqual(finalSubmission.payload.status, "completed")
+        let encodedBytes = try finalSubmission.payload.encodeJSONData().count
+        XCTAssertLessThanOrEqual(encodedBytes, DesktopDeviceToolExecutor.maxPayloadBytes)
+
+        let resultObj = try XCTUnwrap(finalSubmission.payload.result.objectValue)
+        XCTAssertEqual(resultObj["summary"]?.stringValue, "已整理完 2 条核心合同条款并输出报告。")
+        XCTAssertEqual(resultObj["relayId"]?.stringValue, "rly_big_artifact_1")
+
+        // Verify relay upload happened ONLY for the > 64 KiB artifact
+        XCTAssertEqual(uploadedRelayCalls.count, 1)
+        XCTAssertEqual(uploadedRelayCalls[0].targetDeviceId, "ios-1")
+        XCTAssertEqual(uploadedRelayCalls[0].filename, "full-report.pdf")
+        XCTAssertEqual(uploadedRelayCalls[0].mimeType, "application/pdf")
+        XCTAssertEqual(uploadedRelayCalls[0].size, 80 * 1024)
+
+        guard case .array(let attachments) = resultObj["attachments"] else {
+            return XCTFail("Expected attachments array in final result")
+        }
+        XCTAssertEqual(attachments.count, 2)
+
+        // Small artifact is inlined with dataBase64
+        let firstAtt = try XCTUnwrap(attachments[0].objectValue)
+        XCTAssertEqual(firstAtt["name"]?.stringValue, "summary.txt")
+        XCTAssertEqual(firstAtt["mimeType"]?.stringValue, "text/plain")
+        XCTAssertEqual(firstAtt["sizeBytes"]?.intValue, smallBytes.count)
+        let decodedInline = try XCTUnwrap(firstAtt["dataBase64"]?.stringValue.flatMap { Data(base64Encoded: $0) })
+        XCTAssertEqual(decodedInline, smallBytes)
+        XCTAssertNil(firstAtt["relayId"])
+
+        // Large artifact references relayId (no inline dataBase64)
+        let secondAtt = try XCTUnwrap(attachments[1].objectValue)
+        XCTAssertEqual(secondAtt["name"]?.stringValue, "full-report.pdf")
+        XCTAssertEqual(secondAtt["mimeType"]?.stringValue, "application/pdf")
+        XCTAssertEqual(secondAtt["relayId"]?.stringValue, "rly_big_artifact_1")
+        XCTAssertEqual(secondAtt["sizeBytes"]?.intValue, largeBytes.count)
+        XCTAssertNil(secondAtt["dataBase64"])
+
+        // 3) Verify failure path posts status = "failed" with summary
+        let failCall = DesktopDeviceCallItem(
+            callId: "call-mac-fail",
+            tool: "mac_run_task",
+            args: ["task": .string("编译工程")],
+            deadlineAt: Int64(Date().timeIntervalSince1970 * 1_000) + 60_000
+        )
+        loop.enqueueFromSSE(failCall)
+        try? await Task.sleep(for: .milliseconds(150))
+        let postedFail = await loop.completeMacRunTask(
+            workItemId: "wk-call-mac-fail",
+            succeeded: false,
+            summary: "编译失败：缺少依赖"
+        )
+        XCTAssertTrue(postedFail)
+        let afterFail = await transport.submissions
+        XCTAssertEqual(afterFail.last?.callId, "call-mac-fail")
+        XCTAssertEqual(afterFail.last?.payload.status, "failed")
+        XCTAssertEqual(afterFail.last?.payload.result.objectValue?["summary"]?.stringValue, "编译失败：缺少依赖")
+
+        loop.detach()
+    }
+
     // MARK: - 5. §4 Orchestration Card Persistence & In-Place Multi-Step Updates
 
     func testOrchestrationCardPersistsAndUpdatesInPlaceAcrossSequentialDeviceCalls() async throws {
@@ -708,14 +830,19 @@ private struct FakeScreenRecordingBackend: DesktopScreenRecordingBackend {
 }
 
 private actor MockDeviceToolLoopTransport: DesktopCloudDeviceToolTransport {
-    var submittedCallIds: [String] = []
+    struct Submission: Sendable {
+        let callId: String
+        let payload: DesktopDeviceCallResultPayload
+    }
+    var submissions: [Submission] = []
+    var submittedCallIds: [String] { submissions.map(\.callId) }
     func putDeviceCapabilities(_ payload: DesktopDeviceCapabilitiesPayload) async throws {}
     func pollDeviceCalls(waitSeconds: Int) async throws -> [DesktopDeviceCallItem] {
         try? await Task.sleep(for: .milliseconds(200))
         return []
     }
     func submitDeviceCallResult(callId: String, payload: DesktopDeviceCallResultPayload) async throws -> Int {
-        submittedCallIds.append(callId)
+        submissions.append(Submission(callId: callId, payload: payload))
         return 200
     }
 }

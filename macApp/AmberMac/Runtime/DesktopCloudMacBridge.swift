@@ -359,13 +359,13 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         }
         for (k, v) in localRegistry.sessions where v.agent == .claude || v.agent == .codex {
             if let existing = combined[k] {
-                if v.updatedAt >= existing.updatedAt { combined[k] = v }
+                if v.updatedAt.timeIntervalSince(existing.updatedAt) >= 0 { combined[k] = v }
             } else {
                 combined[k] = v
             }
         }
         return combined.values
-            .sorted { $0.updatedAt > $1.updatedAt }
+            .sorted { $0.updatedAt.timeIntervalSince($1.updatedAt) > 0 }
             .map { rec in
                 let subject = rec.generatedTitle ?? rec.title ?? rec.cwd.map { URL(fileURLWithPath: $0).lastPathComponent } ?? rec.key
                 return DesktopMacExternalSessionItem(

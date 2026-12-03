@@ -102,6 +102,13 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
     }
 }
 
+/// Output artifact collected from a finished `mac_run_task` run for final result reporting.
+struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
+    var name: String
+    var mimeType: String
+    var data: Data
+}
+
 /// Independent opt-in consent switches and non-sensitive diagnostic status for Mac P3 L1 connectors.
 /// All switches default to `false`.
 @MainActor @Observable final class DesktopDeviceToolConsentStore {
@@ -523,7 +530,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         let response = await DesktopGWSGmailAdapter.$callDeadline.withValue(deadline) {
             await executeAuthorized(call, startedMs: startedMs, remainingSec: remainingSec, finish: finish)
         }
-        guard response.status == "ok" else { return response }
+        guard response.status == "ok" || response.status == "accepted" else { return response }
         guard !Task.isCancelled, ContinuousClock.now < deadline else {
             return finish(status: "error", result: ["reason": "timeout"])
         }
@@ -618,7 +625,9 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
                 guard let workItemId = try runMacTask?(call.callId, task) else {
                     return finish("error", ["message": "Mac 暂时无法接手任务"])
                 }
-                return finish("ok", ["accepted": true, "workItemId": workItemId])
+                // Stage 1 receipt: accepted. Final result (`completed` / `failed` + summary + attachments)
+                // is posted via `POST /v2/devices/self/calls/{callId}/result` once `workItemId` settles.
+                return finish("accepted", ["accepted": true, "workItemId": workItemId])
             } catch {
                 return finish("error", ["message": "Mac 暂时无法接手任务"])
             }
@@ -1174,6 +1183,113 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             parameters: .object(["type": .string("object"), "properties": .object(["action": .object(["type": .string("string"), "enum": .array([.string("create"), .string("set_enabled"), .string("run")])]), "scheduleId": .object(["type": .string("string")]), "enabled": .object(["type": .string("boolean")]), "draft": .object(["type": .string("object")])]), "required": .array([.string("action")])])
         ),
     ]
+
+    static let maxInlineArtifactBytes = 65_536
+    static let maxRelayArtifactBytes = 8 * 1024 * 1024
+
+    /// Builds the terminal `POST /v2/devices/self/calls/{callId}/result` payload for a settled `mac_run_task`.
+    /// - `status`: `"completed"` or `"failed"`
+    /// - `result`: always contains `summary` (and optional `detailText`, `workItemId`, `attachments`)
+    /// - Artifacts `<= 64 KiB` that fit within the 64 KiB total body budget are inlined with `dataBase64`;
+    ///   larger artifacts (or those whose inline base64 would push the total payload over 64 KiB) are uploaded
+    ///   to `/v2/relay/items` first and referenced by `relayId` in `attachments` (per Phase 1 §2.1 & Phase 2 §4.2).
+    func buildMacTaskFinalResultPayload(
+        workItemId: String,
+        succeeded: Bool,
+        summary: String,
+        detailText: String? = nil,
+        artifacts: [DesktopMacTaskOutputArtifact] = [],
+        targetDeviceId: String? = nil,
+        durationMs: Int64
+    ) async -> DesktopDeviceCallResultPayload {
+        let terminalStatus = succeeded ? "completed" : "failed"
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let boundedSummary = String((trimmedSummary.isEmpty ? (succeeded ? "任务已完成。" : "Mac 端执行未完成。") : trimmedSummary).prefix(800))
+        let trimmedDetail = detailText?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func makePayload(detail: String?, attachmentObjects: [[String: Any]]) -> DesktopDeviceCallResultPayload {
+            var resultObj: [String: Any] = [
+                "workItemId": workItemId,
+                "summary": boundedSummary,
+            ]
+            if let detail, !detail.isEmpty, detail != boundedSummary {
+                resultObj["detailText"] = detail
+            }
+            if !attachmentObjects.isEmpty {
+                resultObj["attachments"] = attachmentObjects
+                if let firstRelay = attachmentObjects.first(where: { ($0["relayId"] as? String)?.isEmpty == false }),
+                   let relayId = firstRelay["relayId"] as? String {
+                    resultObj["relayId"] = relayId
+                    if let mime = firstRelay["mimeType"] as? String {
+                        resultObj["mimeType"] = mime
+                    }
+                }
+            }
+            return DesktopDeviceCallResultPayload(
+                status: terminalStatus,
+                result: .from(jsonObject: resultObj),
+                durationMs: max(0, durationMs)
+            )
+        }
+
+        func fitsIn64KiB(_ payload: DesktopDeviceCallResultPayload) -> Bool {
+            (try? payload.encodeJSONData().count).map { $0 <= Self.maxPayloadBytes } ?? false
+        }
+
+        var resolvedDetail: String? = trimmedDetail.map { String($0.prefix(12_000)) }
+        var attachmentObjects: [[String: Any]] = []
+
+        for artifact in artifacts.prefix(6) {
+            guard !artifact.data.isEmpty, artifact.data.count <= Self.maxRelayArtifactBytes else { continue }
+            let mime = artifact.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "application/octet-stream"
+                : artifact.mimeType
+            let name = artifact.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "artifact"
+                : artifact.name
+
+            var inlined = false
+            if artifact.data.count <= Self.maxInlineArtifactBytes {
+                let inlineEntry: [String: Any] = [
+                    "name": name,
+                    "mimeType": mime,
+                    "sizeBytes": artifact.data.count,
+                    "dataBase64": artifact.data.base64EncodedString(),
+                ]
+                var candidateAttachments = attachmentObjects
+                candidateAttachments.append(inlineEntry)
+                if fitsIn64KiB(makePayload(detail: resolvedDetail, attachmentObjects: candidateAttachments)) {
+                    attachmentObjects = candidateAttachments
+                    inlined = true
+                }
+            }
+
+            if !inlined, let uploadRelayMedia {
+                let relayKind = mime.lowercased().hasPrefix("image/") ? "image" : "file"
+                if let relayId = try? await uploadRelayMedia(targetDeviceId, relayKind, mime, name, artifact.data),
+                   !relayId.isEmpty {
+                    let relayEntry: [String: Any] = [
+                        "relayId": relayId,
+                        "mimeType": mime,
+                        "name": name,
+                        "sizeBytes": artifact.data.count,
+                    ]
+                    var candidateAttachments = attachmentObjects
+                    candidateAttachments.append(relayEntry)
+                    if fitsIn64KiB(makePayload(detail: resolvedDetail, attachmentObjects: candidateAttachments)) {
+                        attachmentObjects = candidateAttachments
+                    }
+                }
+            }
+        }
+
+        var payload = makePayload(detail: resolvedDetail, attachmentObjects: attachmentObjects)
+        while !fitsIn64KiB(payload), let currentDetail = resolvedDetail, !currentDetail.isEmpty {
+            resolvedDetail = currentDetail.count > 256 ? String(currentDetail.prefix(currentDetail.count / 2)) : nil
+            payload = makePayload(detail: resolvedDetail, attachmentObjects: attachmentObjects)
+        }
+        return payload
+    }
 
     private static func boundedPayload(
         status: String,

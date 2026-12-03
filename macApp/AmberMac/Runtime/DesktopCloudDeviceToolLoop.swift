@@ -38,7 +38,15 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
     @ObservationIgnored private var lastAnnouncement: Task<Void, Error>?
     @ObservationIgnored private var announcementId = UUID()
     @ObservationIgnored private var needsAnnouncement = true
+    private struct PendingMacRunTask: Sendable {
+        let callId: String
+        let workItemId: String
+        let targetDeviceId: String?
+        let startedAtMs: Int64
+    }
+
     @ObservationIgnored private var seenCallIds: [String] = []
+    @ObservationIgnored private var pendingMacRunTasks: [String: PendingMacRunTask] = [:]
     @ObservationIgnored private let appVersion: String
     @ObservationIgnored private let pollWaitSeconds: Int
     @ObservationIgnored private let backoffSeconds: TimeInterval
@@ -76,6 +84,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         stop()
         transport = nil
         seenCallIds.removeAll()
+        pendingMacRunTasks.removeAll()
     }
 
     func start() {
@@ -206,12 +215,26 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         let destination = executor.consentStore.state.mailModelDestination
         let wasPaused = executor.consentStore.state.mailPausedReason
         let payload: DesktopDeviceCallResultPayload
+        let startedAtMs = Int64(Date().timeIntervalSince1970 * 1_000)
         if backgroundBusy {
             payload = .init(status: "error", result: .object(["reason": .string("device_busy")]), durationMs: 0)
         } else {
             payload = await executor.execute(item)
         }
         guard generation == self.generation, !Task.isCancelled else { return }
+        // Track accepted `mac_run_task` work items so we post the terminal `completed`/`failed` result when settled.
+        if item.tool == "mac_run_task",
+           payload.status == "accepted",
+           let workItemId = payload.result.objectValue?["workItemId"]?.stringValue,
+           !workItemId.isEmpty {
+            let requesterId = item.args["targetDeviceId"]?.stringValue ?? item.args["requesterDeviceId"]?.stringValue
+            pendingMacRunTasks[workItemId] = PendingMacRunTask(
+                callId: item.callId,
+                workItemId: workItemId,
+                targetDeviceId: requesterId,
+                startedAtMs: startedAtMs
+            )
+        }
         handledCallsCount += 1
         do {
             _ = try await transport.submitDeviceCallResult(callId: item.callId, payload: payload)
@@ -234,6 +257,53 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         }
         if generation == self.generation, wasPaused != executor.consentStore.state.mailPausedReason {
             await announceCapabilities()
+        }
+    }
+
+    /// Stage 2 terminal callback for an accepted `mac_run_task`: posts `status: "completed" | "failed"`,
+    /// `result.summary`, and inline (<= 64 KiB) or relay-uploaded (> 64 KiB) `attachments` to
+    /// `POST /v2/devices/self/calls/{callId}/result`.
+    @discardableResult
+    func completeMacRunTask(
+        workItemId: String,
+        succeeded: Bool,
+        summary: String,
+        detailText: String? = nil,
+        artifacts: [DesktopMacTaskOutputArtifact] = []
+    ) async -> Bool {
+        guard let pending = pendingMacRunTasks.removeValue(forKey: workItemId),
+              let transport else {
+            return false
+        }
+        let gen = generation
+        let elapsedMs = max(0, Int64(Date().timeIntervalSince1970 * 1_000) - pending.startedAtMs)
+        let finalPayload = await executor.buildMacTaskFinalResultPayload(
+            workItemId: pending.workItemId,
+            succeeded: succeeded,
+            summary: summary,
+            detailText: detailText,
+            artifacts: artifacts,
+            targetDeviceId: pending.targetDeviceId,
+            durationMs: elapsedMs
+        )
+        guard generation == gen, !Task.isCancelled else { return false }
+        do {
+            let status = try await transport.submitDeviceCallResult(callId: pending.callId, payload: finalPayload)
+            return status == 200
+        } catch DesktopCloudError.unauthorized {
+            handleRevoked(generation: gen)
+            return false
+        } catch {
+            guard generation == gen, !Task.isCancelled else { return false }
+            do {
+                let status = try await transport.submitDeviceCallResult(callId: pending.callId, payload: finalPayload)
+                return status == 200
+            } catch DesktopCloudError.unauthorized {
+                handleRevoked(generation: gen)
+                return false
+            } catch {
+                return false
+            }
         }
     }
 

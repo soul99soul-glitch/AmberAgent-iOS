@@ -325,6 +325,7 @@ final class DesktopMacDialogueCoordinator {
     var onStartWorkItem: (@MainActor (DesktopDialogueWorkItem) -> Void)?
     var onFollowupAccepted: (@MainActor (String) -> Void)?
     var onStopWorkItem: (@MainActor (String) -> Void)?
+    var onWorkItemSettled: (@MainActor (_ workItemId: String, _ outcome: String, _ text: String, _ artifacts: [DesktopMacTaskOutputArtifact]) -> Void)?
 
     private var writerLock: FileHandle?
     private var loadFailed = false
@@ -984,7 +985,8 @@ final class DesktopMacDialogueCoordinator {
         text: String,
         outcomeUnknown: Bool = false,
         sourceRefs: [String]? = nil,
-        sourcePaths: [String]? = nil
+        sourcePaths: [String]? = nil,
+        artifacts: [DesktopMacTaskOutputArtifact] = []
     ) {
         guard var item = state.workItems[workItemId] else { return }
         let normalizedOutcome = outcome.lowercased()
@@ -1089,6 +1091,7 @@ final class DesktopMacDialogueCoordinator {
             )
         )
         persist()
+        onWorkItemSettled?(workItemId, nextLifecycle.rawValue, resolvedText, artifacts)
     }
 
     /// Called once on live app launch: marks any orphaned active/stopping work items from a previous process

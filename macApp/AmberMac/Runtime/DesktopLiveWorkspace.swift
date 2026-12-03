@@ -140,6 +140,17 @@ import Foundation
                 text: task, kind: "message", conversationId: callId)
             return receipt.workItemIds.first
         }
+        dialogueCoordinator.onWorkItemSettled = { [weak self] workItemId, outcome, text, artifacts in
+            Task { @MainActor [weak self] in
+                _ = await self?.cloudSelf?.deviceToolLoop?.completeMacRunTask(
+                    workItemId: workItemId,
+                    succeeded: outcome == "completed",
+                    summary: text,
+                    detailText: text,
+                    artifacts: artifacts
+                )
+            }
+        }
         // Not as a test host: the title model's key is a Keychain read, which prompts an unsigned test build.
         if !isTestHost {
             Task { @MainActor [weak self] in
