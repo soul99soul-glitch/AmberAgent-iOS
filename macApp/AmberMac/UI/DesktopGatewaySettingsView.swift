@@ -9,6 +9,7 @@ import ServiceManagement
 /// 设置 › Mac Gateway: run the embedded gateway, pair phones, manage push credentials.
 struct DesktopGatewaySettingsView: View {
     @Bindable var gateway: DesktopGateway
+    var embeddedInAdvanced: Bool = false
     @State private var confirmsDisable = false
     @State private var revoking: PairedDevice?
     @State private var importingAPNs = false
@@ -16,23 +17,15 @@ struct DesktopGatewaySettingsView: View {
     @State private var removingCredential: CredentialKind?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("让 iPhone 接收 Mac 上 Claude Code、Codex 与定时任务的状态，并在手机上批准定时任务的工具调用。推送只含任务名与状态，不含代码和对话内容。")
-                    .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).fixedSize(horizontal: false, vertical: true)
-                serviceCard
-                if let message = gateway.message {
-                    Label(message, systemImage: "info.circle")
-                        .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkSecondary).fixedSize(horizontal: false, vertical: true)
-                }
-                if gateway.isEnabled {
-                    devicesCard
-                    credentialsCard
-                    codexCard
+        Group {
+            if embeddedInAdvanced {
+                gatewayInnerContent
+            } else {
+                ScrollView {
+                    gatewayInnerContent
+                        .padding(20)
                 }
             }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onAppear { gateway.startPolling() }
         .onDisappear { gateway.stopPolling() }
@@ -40,22 +33,42 @@ struct DesktopGatewaySettingsView: View {
             DesktopGatewayPairingSheet(gateway: gateway)
         }
         .sheet(isPresented: $importingAPNs) { DesktopAPNsImportSheet(gateway: gateway) }
-        .confirmationDialog("停用 Mac Gateway？", isPresented: $confirmsDisable, titleVisibility: .visible) {
+        .confirmationDialog("停用本地手机配对服务？", isPresented: $confirmsDisable, titleVisibility: .visible) {
             Button("停用", role: .destructive) { gateway.disable() }
             Button("取消", role: .cancel) {}
-        } message: { Text("后台服务会停止，Claude Code / Codex 的 hooks 会移除。已配对的手机和推送凭据保留，重新启用后继续可用。") }
+        } message: { Text("后台服务会停止；已配对的手机和推送凭据会保留，重新启用后可继续使用。") }
         .confirmationDialog("吊销这台设备？", isPresented: Binding(get: { revoking != nil }, set: { if !$0 { revoking = nil } }), titleVisibility: .visible) {
             Button("吊销", role: .destructive) { if let revoking { gateway.revoke(revoking) }; revoking = nil }
             Button("取消", role: .cancel) { revoking = nil }
-        } message: { Text("它的访问令牌立即失效，不再收到推送；需要时重新扫码配对。") }
+        } message: { Text("它的访问凭据会立即失效，不再收到推送；需要时重新扫码配对。") }
         .confirmationDialog("移除推送凭据？", isPresented: Binding(get: { removingCredential != nil }, set: { if !$0 { removingCredential = nil } }),
             titleVisibility: .visible) {
             Button("移除", role: .destructive) { if let removingCredential { gateway.deleteCredentials(removingCredential) }; removingCredential = nil }
             Button("取消", role: .cancel) { removingCredential = nil }
-        } message: { Text("移除后这类手机收不到推送。APNs 的 .p8 只能从 Apple 下载一次，请确认已备份原文件。") }
+        } message: { Text("移除后这类手机将收不到推送通知。请确认已备份原凭据文件。") }
         .alert("导入未完成", isPresented: Binding(get: { credentialError != nil }, set: { if !$0 { credentialError = nil } })) {
             Button("知道了") { credentialError = nil }
         } message: { Text(credentialError ?? "") }
+    }
+
+    private var gatewayInnerContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if !embeddedInAdvanced {
+                Text("让手机接收这台 Mac 上任务的状态通知，并在手机上确认关键操作。推送只含任务名与状态，不含代码和对话内容。")
+                    .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).fixedSize(horizontal: false, vertical: true)
+            }
+            serviceCard
+            if let message = gateway.message {
+                Label(message, systemImage: "info.circle")
+                    .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkSecondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if gateway.isEnabled {
+                devicesCard
+                credentialsCard
+                codexCard
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: cards

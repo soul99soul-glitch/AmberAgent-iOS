@@ -73,7 +73,7 @@ struct DesktopCloudSelfSettingsView: View {
         .confirmationDialog("取消与云端的配对？", isPresented: $confirmsUnpair, titleVisibility: .visible) {
             Button("取消配对", role: .destructive) { Task { await store.unpair() } }
             Button("保留", role: .cancel) {}
-        } message: { Text("本机保存的配对凭据会移除；云端设备列表里的此设备同时吊销。本机 Mac Gateway 与已配对手机不受影响。") }
+        } message: { Text("本机保存的配对凭据会移除；云端设备列表里的此设备同时吊销。本机与已配对手机的本地连接不受影响。") }
         .confirmationDialog(
             "移除这条习惯？",
             isPresented: Binding(
@@ -270,7 +270,7 @@ struct DesktopCloudSelfSettingsView: View {
         switch raw {
         case "baseline_pending": "等待本机建立起始检查点"
         case "waiting_device_offline": "等待 Mac 上线"
-        case "consent_disabled": "本机未开启 mailWatch"
+        case "consent_disabled": "本机未开启邮件后台跟进"
         case "mail_destination_unconfirmed": "请在 Mac 确认新的主模型接收地址"
         case "history_gap": "存在未覆盖缺口"
         case "paginating": "分页续读中"
@@ -572,9 +572,9 @@ struct DesktopCloudSelfSettingsView: View {
 
     private var deviceLoopStatusLabel: String {
         switch store.deviceToolLoop?.state {
-        case .live: "长轮询在线 (live)"
+        case .live: "在线"
         case .connecting: "连接中…"
-        case .offline: "离线 (offline)"
+        case .offline: "离线"
         case .revoked: "已吊销"
         case .stopped, .none: "未启动"
         }

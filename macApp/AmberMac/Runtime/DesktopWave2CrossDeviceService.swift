@@ -697,7 +697,7 @@ extension DesktopCloudSelfStore {
                 CrossDeviceRecentActivityItem(
                     id: "approval:\(item.id)",
                     kind: .approval,
-                    title: item.isAskUser ? "跨设备待回答" : "待确认 · \(item.toolName)",
+                    title: item.isAskUser ? "跨设备待回答" : "待确认 · \(CrossDeviceCapabilityDisplay.humanLabel(for: item.toolName))",
                     detail: item.question ?? item.detail,
                     sourceDeviceName: item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName) ?? "另一台设备",
                     timestampMs: item.createdAtMs,
@@ -1313,6 +1313,7 @@ struct DesktopRemoteScreenPeekSheet: View {
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
                 Button("再看一次") { Task { _ = await store.requestRemoteScreenSnapshot(deviceId: targetDeviceId) } }
+                    .buttonStyle(.desktopActionPill)
                     .disabled(store.isPeekingRemoteScreen)
                 if let data = store.remoteScreenPeekImageData {
                     Button("发到对话") {
@@ -1336,9 +1337,10 @@ struct DesktopRemoteScreenPeekSheet: View {
                             dismiss()
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.desktopProminent)
                 }
                 Button("关闭") { dismiss() }
+                    .buttonStyle(.desktopActionPill)
             }
             if let data = store.remoteScreenPeekImageData, let image = NSImage(data: data) {
                 Image(nsImage: image)
@@ -1346,6 +1348,7 @@ struct DesktopRemoteScreenPeekSheet: View {
                     .scaledToFit()
                     .frame(maxWidth: 420, maxHeight: 540)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(DesktopTheme.hairline))
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: "display")
@@ -1358,7 +1361,7 @@ struct DesktopRemoteScreenPeekSheet: View {
                 }
                 .frame(width: 340, height: 240)
             }
-            if let status = store.remoteScreenPeekStatus {
+            if let status = store.remoteScreenPeekStatus, store.remoteScreenPeekImageData != nil {
                 Text(status)
                     .font(.system(size: 11))
                     .foregroundStyle(DesktopTheme.inkTertiary)

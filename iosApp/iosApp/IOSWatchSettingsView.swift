@@ -194,18 +194,34 @@ struct IOSWatchSettingsView: View {
                 }
                 IOSCrossDeviceRecentActivitySection(activities: MacGatewayStore.shared.recentCrossDeviceActivities)
                 AmberFormGroup {
-                    DisclosureGroup("高级", isExpanded: $showAdvanced) {
-                        VStack(spacing: 0) {
-                            deviceSection
-                            quickActionsSection
-                            captureSection
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showAdvanced.toggle()
                         }
-                        .padding(.top, 8)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(verbatim: "高级")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(AmberTheme.foreground)
+                            Spacer(minLength: 8)
+                            Image(systemName: showAdvanced ? "chevron.up" : "chevron.down")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(AmberTheme.muted)
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 50)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
+                    .buttonStyle(.plain)
                 }
                 .padding(.top, 12)
+                if showAdvanced {
+                    VStack(spacing: 0) {
+                        deviceSection
+                        quickActionsSection
+                        captureSection
+                    }
+                }
             }
             .padding(.bottom, 36)
         }

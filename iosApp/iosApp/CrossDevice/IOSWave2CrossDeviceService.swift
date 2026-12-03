@@ -778,7 +778,7 @@ extension MacGatewayStore {
                 CrossDeviceRecentActivityItem(
                     id: "approval:\(item.id)",
                     kind: .approval,
-                    title: item.isAskUser ? "跨设备待回答" : "待确认 · \(item.toolName)",
+                    title: item.isAskUser ? "跨设备待回答" : "待确认 · \(CrossDeviceCapabilityDisplay.humanLabel(for: item.toolName))",
                     detail: item.question ?? item.detail,
                     sourceDeviceName: item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName) ?? "另一台设备",
                     timestampMs: item.createdAtMs,
@@ -1445,7 +1445,7 @@ struct IOSRemoteScreenPeekSheet: View {
                         description: Text(store.remoteScreenPeekStatus ?? "点击刷新查看在线设备的实时画面")
                     )
                 }
-                if let status = store.remoteScreenPeekStatus {
+                if let status = store.remoteScreenPeekStatus, store.remoteScreenPeekImageData != nil {
                     Text(status)
                         .font(.footnote)
                         .foregroundStyle(AmberTheme.muted)

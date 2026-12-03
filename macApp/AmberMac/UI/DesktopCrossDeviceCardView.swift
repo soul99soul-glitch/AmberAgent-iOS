@@ -17,6 +17,35 @@ final class DesktopCrossDeviceCardActionRouter {
 
 // MARK: - Unified Interactive `crossDeviceCard` View (macOS)
 
+struct DesktopCrossDeviceDestructivePillStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Label(configuration: configuration) }
+    private struct Label: View {
+        let configuration: Configuration
+        @Environment(\.isEnabled) private var enabled
+        @State private var hovering = false
+        var body: some View {
+            configuration.label
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(DesktopTheme.danger)
+                .padding(.horizontal, 10)
+                .frame(height: 25)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(hovering && enabled ? DesktopTheme.danger.opacity(0.14) : DesktopTheme.danger.opacity(0.07))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(DesktopTheme.danger.opacity(hovering && enabled ? 0.42 : 0.25), lineWidth: 0.75)
+                )
+                .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.42)
+                .scaleEffect(configuration.isPressed && enabled ? 0.97 : 1)
+                .animation(.easeOut(duration: 0.14), value: hovering)
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .onHover { hovering = $0 }
+        }
+    }
+}
+
 struct DesktopCrossDeviceCardView: View, Equatable {
     let card: CrossDeviceCard
     let assistantDisplayName: String
@@ -34,11 +63,53 @@ struct DesktopCrossDeviceCardView: View, Equatable {
             && lhs.highlighted == rhs.highlighted
     }
 
+    private var effectiveStatus: CrossDeviceCard.Status {
+        guard card.status == .pending else { return card.status }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        switch card.kind {
+        case .approval:
+            if let expiresAt = card.payload.expiresAt, expiresAt <= nowMs {
+                return .expired
+            }
+        case .handoff:
+            if card.payload.direction == "in", (card.createdAt + 900_000) <= nowMs {
+                return .expired
+            }
+        default:
+            break
+        }
+        return card.status
+    }
+
+    private var effectiveStatusDisplayText: String {
+        switch effectiveStatus {
+        case .pending: return "等待处理"
+        case .running: return "进行中"
+        case .done: return "已完成"
+        case .failed: return "未完成"
+        case .expired: return "已过期"
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(card.attributedAuthorName(baseName: assistantDisplayName))
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(DesktopTheme.inkTertiary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 7) {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [DesktopTheme.accent, DesktopTheme.honeyEdge],
+                            center: .topLeading,
+                            startRadius: 0,
+                            endRadius: 8
+                        )
+                    )
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(card.attributedAuthorName(baseName: assistantDisplayName))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+                    .lineLimit(1)
+            }
 
             VStack(alignment: .leading, spacing: 10) {
                 headerRow
@@ -63,6 +134,7 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                         Text(card.title).font(.system(size: 14, weight: .semibold))
                         Spacer()
                         Button("关闭") { showingFullImage = false }
+                            .buttonStyle(.desktopActionPill)
                     }
                     Image(nsImage: nsImage)
                         .resizable()
@@ -72,26 +144,32 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                 }
                 .padding(18)
                 .frame(minWidth: 520, minHeight: 420)
+                .background(DesktopTheme.paper)
             }
         }
     }
 
     private var headerRow: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .center, spacing: 9) {
             Image(systemName: kindSymbol)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(DesktopTheme.accent)
+                .frame(width: 24, height: 24)
+                .background(DesktopTheme.honeySoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .accessibilityHidden(true)
             Text(card.title)
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(DesktopTheme.ink)
                 .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
-            Text(card.statusDisplayText)
-                .font(.system(size: 11, weight: .medium))
+            Text(effectiveStatusDisplayText)
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(statusColor)
                 .padding(.horizontal, 8)
-                .padding(.vertical, 2)
+                .padding(.vertical, 2.5)
                 .background(statusColor.opacity(0.12), in: Capsule())
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -106,15 +184,13 @@ struct DesktopCrossDeviceCardView: View, Equatable {
     }
 
     private var statusColor: Color {
-        switch card.status {
-        case .done: return .green
+        switch effectiveStatus {
+        case .done: return DesktopTheme.success
         case .pending, .running: return DesktopTheme.accent
         case .failed: return DesktopTheme.danger
         case .expired: return DesktopTheme.inkTertiary
         }
     }
-
-
 
     @ViewBuilder
     private var cardBody: some View {
@@ -125,21 +201,34 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                     Image(nsImage: nsImage)
                         .resizable()
                         .scaledToFit()
-                        .frame(maxHeight: 260)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(DesktopTheme.hairline, lineWidth: 1)
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: 260, alignment: .leading)
                 }
                 .buttonStyle(.plain)
             } else {
-                Text("屏幕画面已保存")
-                    .font(.system(size: 12))
-                    .foregroundStyle(DesktopTheme.inkTertiary)
+                HStack(spacing: 8) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                    Text("屏幕画面已保存")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             HStack(spacing: 8) {
                 if loadedScreenImage != nil {
                     Button("查看大图") { showingFullImage = true }
-                        .controlSize(.small)
+                        .buttonStyle(.desktopActionPill)
                 }
-                Button("再看一次") {
+                Button(isBusy ? "刷新中…" : "再看一次") {
                     guard !isBusy else { return }
                     isBusy = true
                     Task {
@@ -147,53 +236,63 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                         isBusy = false
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(.desktopProminent)
                 .disabled(isBusy)
             }
 
         case .result:
             let summary = card.payload.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let detail = card.payload.detailText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let hasMore = !detail.isEmpty && detail != summary
+            let hasMore = (!detail.isEmpty && detail != summary) || (summary.isEmpty && detail.count > 120)
             if !summary.isEmpty && !isExpanded {
                 Text(summary)
                     .font(.system(size: 12.5))
                     .foregroundStyle(DesktopTheme.inkSecondary)
                     .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
             } else if !detail.isEmpty {
                 Text(detail)
                     .font(.system(size: 12.5))
                     .foregroundStyle(DesktopTheme.ink)
+                    .lineLimit(isExpanded ? nil : 3)
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
             if let attachments = card.payload.attachments, !attachments.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     ForEach(attachments) { att in
                         if let preview = resultImages[att.id] {
-                            Image(nsImage: preview).resizable().scaledToFit().frame(maxHeight: 180)
+                            Image(nsImage: preview)
+                                .resizable()
+                                .scaledToFit()
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(DesktopTheme.hairline, lineWidth: 1)
+                                )
+                                .frame(maxWidth: .infinity, maxHeight: 180, alignment: .leading)
                         }
                         Button {
                             DesktopCrossDeviceCardActionRouter.shared.onOpenFile?(card.fileCard(for: att))
                         } label: {
                             HStack(spacing: 6) {
-                                Image(systemName: att.mimeType.hasPrefix("image/") ? "photo" : "doc")
-                                    .font(.system(size: 11))
+                                Image(systemName: att.mimeType.hasPrefix("image/") ? "photo" : "doc.text")
+                                    .font(.system(size: 11.5))
                                     .foregroundStyle(DesktopTheme.accent)
                                 Text(att.name)
-                                    .font(.system(size: 12))
+                                    .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(DesktopTheme.ink)
                                     .lineLimit(1)
-                                Spacer()
+                                Spacer(minLength: 8)
                                 if let size = att.sizeBytes, size > 0 {
                                     Text(CrossDeviceCard.formatByteSize(size))
-                                        .font(.system(size: 11))
+                                        .font(.system(size: 11).monospacedDigit())
                                         .foregroundStyle(DesktopTheme.inkTertiary)
                                 }
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 6))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .task(id: att.id) {
@@ -205,36 +304,48 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                 }
             }
             if hasMore {
-                Button(isExpanded ? "收起全文" : "展开全文") {
+                Button {
                     withAnimation(.easeInOut(duration: 0.18)) { isExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(isExpanded ? "收起全文" : "展开全文")
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(DesktopTheme.accent)
                 }
-                .buttonStyle(.borderless)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(DesktopTheme.accent)
+                .buttonStyle(.plain)
             }
 
         case .file:
-            let name = card.payload.name ?? card.title
+            let name = (card.payload.name ?? card.title).trimmingCharacters(in: .whitespacesAndNewlines)
+            let titleTrimmed = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let sizeText = card.payload.sizeBytes.map(CrossDeviceCard.formatByteSize) ?? ""
-            let mime = card.payload.mimeType ?? ""
-            VStack(alignment: .leading, spacing: 3) {
-                Text(name)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(DesktopTheme.ink)
-                let meta = [sizeText, mime].filter { !$0.isEmpty }.joined(separator: " · ")
-                if !meta.isEmpty {
-                    Text(meta)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(DesktopTheme.inkTertiary)
+            let typeText = CrossDeviceCapabilityDisplay.humanFileType(mimeType: card.payload.mimeType, filename: name)
+            let meta = [sizeText, typeText].filter { !$0.isEmpty }.joined(separator: " · ")
+
+            if (!name.isEmpty && name != titleTrimmed) || !meta.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    if !name.isEmpty && name != titleTrimmed {
+                        Text(name)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(DesktopTheme.ink)
+                    }
+                    if !meta.isEmpty {
+                        Text(meta)
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                    }
                 }
             }
             HStack(spacing: 8) {
                 Button("打开") {
                     DesktopCrossDeviceCardActionRouter.shared.onOpenFile?(card)
                 }
-                .controlSize(.small)
+                .buttonStyle(.desktopActionPill)
 
-                Button("交给 Agent 处理") {
+                Button(isBusy ? "处理中…" : "交给 Agent 处理") {
                     guard !isBusy else { return }
                     isBusy = true
                     Task {
@@ -242,8 +353,7 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                         isBusy = false
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(.desktopProminent)
                 .disabled(isBusy)
             }
 
@@ -254,11 +364,19 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                     .foregroundStyle(DesktopTheme.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if card.status == .pending, (card.payload.expiresAt ?? .max) > Int64(Date().timeIntervalSince1970 * 1_000) {
+            if effectiveStatus == .pending {
                 if card.payload.requiresLocalApproval == true {
-                    Label("请到 Mac 上处理", systemImage: "laptopcomputer")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.orange)
+                    HStack(spacing: 6) {
+                        Image(systemName: "laptopcomputer")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text("请到 Mac 上处理")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(DesktopTheme.accentInk)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(DesktopTheme.honeySoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(DesktopTheme.honeyEdge, lineWidth: 0.75))
                 } else {
                     HStack(spacing: 8) {
                         Button("批准") {
@@ -269,8 +387,7 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                                 isBusy = false
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(.desktopProminent)
                         .disabled(isBusy)
 
                         Button("拒绝", role: .destructive) {
@@ -281,7 +398,7 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                                 isBusy = false
                             }
                         }
-                        .controlSize(.small)
+                        .buttonStyle(DesktopCrossDeviceDestructivePillStyle())
                         .disabled(isBusy)
                     }
                 }
@@ -294,9 +411,9 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                     .font(.system(size: 12.5))
                     .foregroundStyle(DesktopTheme.inkSecondary)
                     .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            if isIncoming && card.status == .pending
-                && (card.createdAt + 900_000) > Int64(Date().timeIntervalSince1970 * 1_000) {
+            if isIncoming && effectiveStatus == .pending {
                 HStack(spacing: 8) {
                     if let count = card.payload.messageCount, count > 0 {
                         Text("已附带 \(count) 条近期对话")
@@ -312,8 +429,7 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                             isBusy = false
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(.desktopProminent)
                     .disabled(isBusy)
                 }
             } else if !isIncoming {

@@ -51,7 +51,7 @@ struct DesktopMultiDeviceSettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: 320)
+                .fixedSize()
                 Spacer()
             }
             .padding(.horizontal, 20)
@@ -75,6 +75,7 @@ struct DesktopMultiDeviceSettingsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+        .background(DesktopTheme.paper)
         .onAppear {
             cloudStore?.startPolling()
             gateway?.startPolling()
@@ -139,12 +140,22 @@ struct DesktopMultiDeviceSettingsView: View {
                 recentActivityCard(activities: store.recentCrossDeviceActivities, isExpanded: $showRecentCloud)
 
                 // 4. 高级（默认折叠：所有原有云端设置、配置、同步、规则、心跳、诊断等）
-                card {
-                    DisclosureGroup("高级", isExpanded: $showAdvancedCloud) {
+                advancedDisclosureCard(isExpanded: $showAdvancedCloud)
+                if showAdvancedCloud {
+                    if store.connection != nil {
                         DesktopCloudSelfSettingsView(store: store, embeddedInAdvanced: true)
-                            .padding(.top, 8)
+                    } else {
+                        card {
+                            HStack(spacing: 12) {
+                                Text("连接 Amber 云端后可在此管理云端配置、同步、定时检查与习惯规则。")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(DesktopTheme.inkTertiary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button("粘贴配对链接") { store.pasteLinkFromClipboard() }
+                                    .buttonStyle(.desktopActionPill)
+                            }
+                        }
                     }
-                    .font(.system(size: 13, weight: .semibold))
                 }
             }
         } else {
@@ -164,15 +175,16 @@ struct DesktopMultiDeviceSettingsView: View {
             card {
                 HStack(spacing: 12) {
                     Image(systemName: "icloud")
-                        .font(.system(size: 18))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(DesktopTheme.accent)
+                        .frame(width: 28, height: 28)
+                        .background(DesktopTheme.honeySoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     Text("跨设备接力、看屏、快传需要连接 Amber 云端")
                         .font(.system(size: 12.5))
                         .foregroundStyle(DesktopTheme.ink)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Button("去连接") { selectedTab = .cloud }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(.desktopProminent)
                 }
             }
         }
@@ -207,7 +219,7 @@ struct DesktopMultiDeviceSettingsView: View {
                     Spacer()
                     if gateway.status == .running {
                         Button("配对手机…") { gateway.startPairing() }
-                            .controlSize(.small)
+                            .buttonStyle(.desktopActionPill)
                     }
                 }
                 if gateway.devices.isEmpty {
@@ -233,15 +245,11 @@ struct DesktopMultiDeviceSettingsView: View {
         // 3. 最近跨设备活动（默认折叠）
         recentActivityCard(activities: cloudStore?.recentCrossDeviceActivities ?? [], isExpanded: $showRecentPhones)
 
-        // 4. 高级（默认折叠：本地手机网关、推送凭据、Codex 配置等）
+        // 4. 高级（默认折叠：本地手机配对、推送凭据与诊断）
         if let gateway {
-            card {
-                DisclosureGroup("高级", isExpanded: $showAdvancedPhones) {
-                    DesktopGatewaySettingsView(gateway: gateway)
-                        .frame(minHeight: 360)
-                        .padding(.top, 8)
-                }
-                .font(.system(size: 13, weight: .semibold))
+            advancedDisclosureCard(isExpanded: $showAdvancedPhones)
+            if showAdvancedPhones {
+                DesktopGatewaySettingsView(gateway: gateway, embeddedInAdvanced: true)
             }
         }
     }
@@ -370,8 +378,8 @@ struct DesktopMultiDeviceSettingsView: View {
             if let localPermissionNotice {
                 card {
                     HStack(spacing: 8) {
-                        Image(systemName: "lock.shield")
-                            .foregroundStyle(.orange)
+                        Image(systemName: "lock.shield.fill")
+                            .foregroundStyle(DesktopTheme.accent)
                         Text(localPermissionNotice)
                             .font(.system(size: 12))
                             .foregroundStyle(DesktopTheme.ink)
@@ -404,27 +412,32 @@ struct DesktopMultiDeviceSettingsView: View {
         card {
             HStack(spacing: 12) {
                 Image(systemName: icon)
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(DesktopTheme.accent)
-                    .frame(width: 28)
+                    .frame(width: 30, height: 30)
+                    .background(DesktopTheme.honeySoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.system(size: 14, weight: .semibold))
+                    Text(title)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.ink)
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(isConnected ? (isReachable ? Color.green : Color.orange) : DesktopTheme.inkTertiary.opacity(0.4))
+                            .fill(isConnected ? (isReachable ? DesktopTheme.success : DesktopTheme.accent) : DesktopTheme.inkTertiary.opacity(0.45))
                             .frame(width: 7, height: 7)
                         Text(statusText)
                             .font(.system(size: 12))
                             .foregroundStyle(DesktopTheme.inkSecondary)
                     }
                 }
-                Spacer()
+                Spacer(minLength: 12)
                 if isBusy {
                     ProgressView().controlSize(.small)
+                } else if isDestructive {
+                    Button(primaryTitle, role: .destructive, action: onAction)
+                        .buttonStyle(DesktopCrossDeviceDestructivePillStyle())
                 } else {
-                    Button(primaryTitle, role: isDestructive ? .destructive : nil, action: onAction)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                    Button(primaryTitle, action: onAction)
+                        .buttonStyle(.desktopProminent)
                 }
             }
         }
@@ -433,12 +446,15 @@ struct DesktopMultiDeviceSettingsView: View {
     private func errorRetryCard(message: String, onRetry: @escaping () -> Void) -> some View {
         card {
             HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(DesktopTheme.accent)
                 Text(message)
-                    .font(.system(size: 12))
+                    .font(.system(size: 12.5))
                     .foregroundStyle(DesktopTheme.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Button("重试", action: onRetry).controlSize(.small)
+                Button("重试", action: onRetry)
+                    .buttonStyle(.desktopTintedPill)
             }
         }
     }
@@ -451,9 +467,10 @@ struct DesktopMultiDeviceSettingsView: View {
                 .foregroundStyle(DesktopTheme.inkSecondary)
             HStack(spacing: 10) {
                 Button("确认连接") { Task { await store.confirmPairing() } }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.desktopProminent)
                     .disabled(store.isBusy)
                 Button("取消") { store.pendingPairing = nil }
+                    .buttonStyle(.desktopActionPill)
                     .disabled(store.isBusy)
             }
         }
@@ -466,7 +483,9 @@ struct DesktopMultiDeviceSettingsView: View {
             return platformFilter.contains(entry.platform.lowercased())
         }
         card {
-            Text("在线设备").font(.system(size: 13.5, weight: .semibold))
+            Text("在线设备")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(DesktopTheme.ink)
             if devices.isEmpty {
                 Text(store.connection == nil ? "连接 Amber 云端后可查看所有在线设备。" : "暂无其他已配对设备在线。")
                     .font(.system(size: 12))
@@ -484,70 +503,76 @@ struct DesktopMultiDeviceSettingsView: View {
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: device.platformSymbolName)
-                                    .font(.system(size: 15))
+                                    .font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(DesktopTheme.accent)
-                                    .frame(width: 22)
+                                    .frame(width: 26, height: 26)
+                                    .background(DesktopTheme.honeySoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(device.name).font(.system(size: 13, weight: .medium)).foregroundStyle(DesktopTheme.ink)
+                                    Text(device.name)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(DesktopTheme.ink)
                                     HStack(spacing: 6) {
                                         Circle()
-                                            .fill(device.online ? Color.green : DesktopTheme.inkTertiary.opacity(0.4))
+                                            .fill(device.online ? DesktopTheme.success : DesktopTheme.inkTertiary.opacity(0.45))
                                             .frame(width: 6, height: 6)
                                         Text(device.online ? "在线" : "离线")
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(device.online ? Color.green : DesktopTheme.inkTertiary)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(device.online ? DesktopTheme.success : DesktopTheme.inkTertiary)
                                         Text("·").foregroundStyle(DesktopTheme.inkTertiary)
                                         Text(CrossDeviceCapabilityDisplay.relativeActiveText(epochMs: device.lastActiveAt))
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(DesktopTheme.inkTertiary)
                                     }
                                 }
-                                Spacer()
+                                Spacer(minLength: 8)
                                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(DesktopTheme.inkTertiary)
                             }
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
 
                         if isExpanded {
-                            let labels = CrossDeviceCapabilityDisplay.deduplicatedHumanLabels(for: device.capabilities)
-                            if !labels.isEmpty {
-                                Text("支持能力：\(labels.joined(separator: "、"))")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(DesktopTheme.inkTertiary)
-                            }
-                            let showScreen = device.online && device.supportsScreenSnapshot && store.cloudFeatureAvailability.screenPeekSupported
-                            let showFile = device.online && store.cloudFeatureAvailability.relaySupported
-                            let showHandoff = store.cloudFeatureAvailability.handoffSupported
-                            if showScreen || showFile || showHandoff {
-                                HStack(spacing: 8) {
-                                    if showScreen {
-                                        Button("看屏幕") {
-                                            screenPeekDeviceId = device.deviceId
-                                            screenPeekPresented = true
+                            VStack(alignment: .leading, spacing: 8) {
+                                let labels = CrossDeviceCapabilityDisplay.deduplicatedHumanLabels(for: device.capabilities)
+                                if !labels.isEmpty {
+                                    Text("支持能力：\(labels.joined(separator: "、"))")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(DesktopTheme.inkTertiary)
+                                }
+                                let showScreen = device.online && device.supportsScreenSnapshot && store.cloudFeatureAvailability.screenPeekSupported
+                                let showFile = device.online && store.cloudFeatureAvailability.relaySupported
+                                let showHandoff = store.cloudFeatureAvailability.handoffSupported
+                                if showScreen || showFile || showHandoff {
+                                    HStack(spacing: 8) {
+                                        if showScreen {
+                                            Button("看屏幕") {
+                                                screenPeekDeviceId = device.deviceId
+                                                screenPeekPresented = true
+                                            }
+                                            .buttonStyle(.desktopActionPill)
                                         }
-                                        .controlSize(.small)
-                                    }
-                                    if showFile {
-                                        Button("发文件") {
-                                            pickAndSendFile(to: device, store: store)
+                                        if showFile {
+                                            Button("发文件") {
+                                                pickAndSendFile(to: device, store: store)
+                                            }
+                                            .buttonStyle(.desktopActionPill)
                                         }
-                                        .controlSize(.small)
-                                    }
-                                    if showHandoff {
-                                        Button("接力到这台") {
-                                            Task {
-                                                if let req = await store.activeConversationFullHandoffProvider?(device.deviceId, nil, nil) {
-                                                    _ = await store.createUnifiedConversationHandoff(req)
+                                        if showHandoff {
+                                            Button("接力到这台") {
+                                                Task {
+                                                    if let req = await store.activeConversationFullHandoffProvider?(device.deviceId, nil, nil) {
+                                                        _ = await store.createUnifiedConversationHandoff(req)
+                                                    }
                                                 }
                                             }
+                                            .buttonStyle(.desktopTintedPill)
                                         }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.small)
                                     }
                                 }
                             }
+                            .padding(.leading, 36)
                         }
                     }
                 }
@@ -557,12 +582,35 @@ struct DesktopMultiDeviceSettingsView: View {
 
     private func recentActivityCard(activities: [CrossDeviceRecentActivityItem], isExpanded: Binding<Bool>) -> some View {
         card {
-            DisclosureGroup(isExpanded: isExpanded) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isExpanded.wrappedValue.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Text("最近跨设备活动")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.ink)
+                    Spacer()
+                    if !activities.isEmpty {
+                        Text("\(min(activities.count, 5))")
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                    }
+                    Image(systemName: isExpanded.wrappedValue ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded.wrappedValue {
+                Divider()
                 if activities.isEmpty {
                     Text("暂无最近跨设备活动。")
                         .font(.system(size: 12))
                         .foregroundStyle(DesktopTheme.inkTertiary)
-                        .padding(.top, 6)
                 } else {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(Array(activities.prefix(5).enumerated()), id: \.element.id) { idx, item in
@@ -572,7 +620,9 @@ struct DesktopMultiDeviceSettingsView: View {
                                     .foregroundStyle(DesktopTheme.accent)
                                     .frame(width: 18)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.title).font(.system(size: 12.5, weight: .medium))
+                                    Text(item.title)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(DesktopTheme.ink)
                                     if !item.detail.isEmpty {
                                         Text(item.detail)
                                             .font(.system(size: 11.5))
@@ -587,30 +637,53 @@ struct DesktopMultiDeviceSettingsView: View {
                             }
                         }
                     }
-                    .padding(.top, 8)
-                }
-            } label: {
-                HStack {
-                    Text("最近跨设备活动").font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    if !activities.isEmpty {
-                        Text("\(min(activities.count, 5))")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                    }
                 }
             }
         }
     }
 
-    private func localToggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
-        Toggle(isOn: isOn) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 13, weight: .medium))
-                Text(subtitle).font(.system(size: 11.5)).foregroundStyle(DesktopTheme.inkTertiary)
+    private func advancedDisclosureCard(isExpanded: Binding<Bool>) -> some View {
+        card {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isExpanded.wrappedValue.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Text("高级")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.ink)
+                    Spacer()
+                    Image(systemName: isExpanded.wrappedValue ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
         }
-        .toggleStyle(.switch)
+    }
+
+    private func localToggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(DesktopTheme.ink)
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .accessibilityLabel(title)
+        }
+        .padding(.vertical, 2)
     }
 
     private func handleScreenSnapshotToggle(_ enabled: Bool, store: DesktopCloudSelfStore) {

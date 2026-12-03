@@ -73,6 +73,8 @@ final class IOSCrossDeviceCardActionRouter {
 struct IOSCrossDeviceCardView: View {
     let card: CrossDeviceCard
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.chatAgentDisplayNameOverride) private var displayNameOverride
     @State private var isExpanded = false
     @State private var isBusy = false
     @State private var presentingFullScreenImage = false
@@ -80,13 +82,41 @@ struct IOSCrossDeviceCardView: View {
     @State private var resultImages: [String: UIImage] = [:]
 
     private var baseAgentName: String {
-        AgentSoulStore.shared.displayName
+        displayNameOverride ?? AgentSoulStore.shared.displayName
+    }
+
+    private var effectiveStatus: CrossDeviceCard.Status {
+        guard card.status == .pending else { return card.status }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        switch card.kind {
+        case .approval:
+            if let expiresAt = card.payload.expiresAt, expiresAt <= nowMs {
+                return .expired
+            }
+        case .handoff:
+            if card.payload.direction == "in", (card.createdAt + 900_000) <= nowMs {
+                return .expired
+            }
+        default:
+            break
+        }
+        return card.status
+    }
+
+    private var effectiveStatusDisplayText: String {
+        switch effectiveStatus {
+        case .pending: return "等待处理"
+        case .running: return "进行中"
+        case .done: return "已完成"
+        case .failed: return "未完成"
+        case .expired: return "已过期"
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: card.attributedAuthorName(baseName: baseAgentName))
-                .font(.caption.weight(.semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(AmberTheme.muted)
                 .padding(.leading, 4)
 
@@ -99,7 +129,7 @@ struct IOSCrossDeviceCardView: View {
             .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(AmberTheme.border.opacity(0.65), lineWidth: 0.75)
+                    .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.75)
             )
         }
         .accessibilityElement(children: .contain)
@@ -130,15 +160,19 @@ struct IOSCrossDeviceCardView: View {
     }
 
     private var headerRow: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .center, spacing: 10) {
             Image(systemName: kindSymbol)
-                .font(.subheadline.weight(.semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(AmberTheme.accent)
+                .frame(width: 26, height: 26)
+                .background(AmberTheme.accentTint, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .accessibilityHidden(true)
             Text(verbatim: card.title)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(AmberTheme.foreground)
                 .lineLimit(2)
-            Spacer(minLength: 4)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 6)
             statusBadge
         }
     }
@@ -154,24 +188,81 @@ struct IOSCrossDeviceCardView: View {
     }
 
     private var statusBadge: some View {
-        Text(verbatim: card.statusDisplayText)
-            .font(.caption2.weight(.medium))
+        Text(verbatim: effectiveStatusDisplayText)
+            .font(.caption2.weight(.semibold))
             .foregroundStyle(statusColor)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(statusColor.opacity(0.12), in: Capsule())
+            .background(statusColor.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
     }
 
     private var statusColor: Color {
-        switch card.status {
-        case .done: return .green
+        switch effectiveStatus {
+        case .done: return MacDelegationSemanticInk.success
         case .running, .pending: return AmberTheme.accent
-        case .failed: return .red
+        case .failed: return MacDelegationSemanticInk.danger
         case .expired: return AmberTheme.muted
         }
     }
 
+    private func primaryCapsuleButton(_ title: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(verbatim: title)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(AmberTheme.accentInk)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 32)
+                .background(AmberTheme.accent, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .opacity(disabled ? 0.5 : 1)
+        .disabled(disabled)
+    }
 
+    private func secondaryCapsuleButton(_ title: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(verbatim: title)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(AmberTheme.foreground)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 32)
+                .background(AmberTheme.surface2, in: Capsule())
+                .overlay(Capsule().strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .opacity(disabled ? 0.5 : 1)
+        .disabled(disabled)
+    }
+
+    private func destructiveCapsuleButton(_ title: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(role: .destructive, action: action) {
+            Text(verbatim: title)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(MacDelegationSemanticInk.danger)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 32)
+                .background(
+                    MacDelegationSemanticInk.danger.opacity(colorScheme == .dark ? 0.18 : 0.10),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().strokeBorder(
+                        MacDelegationSemanticInk.danger.opacity(colorScheme == .dark ? 0.34 : 0.22),
+                        lineWidth: 0.5
+                    )
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .opacity(disabled ? 0.5 : 1)
+        .disabled(disabled)
+    }
 
     @ViewBuilder
     private var cardBody: some View {
@@ -198,23 +289,34 @@ struct IOSCrossDeviceCardView: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
-                    .frame(maxHeight: 240)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5)
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: 240, alignment: .leading)
             }
             .buttonStyle(.plain)
         } else {
-            Text(verbatim: "屏幕画面已保存")
-                .font(.footnote)
-                .foregroundStyle(AmberTheme.muted)
+            HStack(spacing: 8) {
+                Image(systemName: "photo")
+                    .font(.subheadline)
+                    .foregroundStyle(AmberTheme.muted)
+                Text(verbatim: "屏幕画面已保存")
+                    .font(.footnote)
+                    .foregroundStyle(AmberTheme.muted)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 12)
+            .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             if loadedScreenImage != nil {
-                Button("查看大图") { presentingFullScreenImage = true }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                secondaryCapsuleButton("查看大图") { presentingFullScreenImage = true }
             }
             if MacGatewayStore.shared.cloudFeatureAvailability.screenPeekSupported {
-                Button("再看一次") {
+                primaryCapsuleButton(isBusy ? "刷新中…" : "再看一次", disabled: isBusy) {
                     guard !isBusy else { return }
                     isBusy = true
                     Task {
@@ -222,9 +324,6 @@ struct IOSCrossDeviceCardView: View {
                         isBusy = false
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(isBusy)
             }
         }
     }
@@ -233,45 +332,57 @@ struct IOSCrossDeviceCardView: View {
     private var resultBody: some View {
         let summary = card.payload.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let detail = card.payload.detailText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let hasMoreDetail = !detail.isEmpty && detail != summary
+        let hasMoreDetail = (!detail.isEmpty && detail != summary) || (summary.isEmpty && detail.count > 120)
         if !summary.isEmpty && !isExpanded {
             Text(verbatim: summary)
                 .font(.footnote)
-                .foregroundStyle(AmberTheme.foreground)
+                .foregroundStyle(AmberTheme.foreground2)
                 .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
         } else if !detail.isEmpty {
             Text(verbatim: detail)
                 .font(.footnote)
                 .foregroundStyle(AmberTheme.foreground)
+                .lineLimit(isExpanded ? nil : 3)
+                .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
         }
         if let attachments = card.payload.attachments, !attachments.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(attachments) { item in
                     if let preview = resultImages[item.id] {
-                        Image(uiImage: preview).resizable().scaledToFit().frame(maxHeight: 180)
+                        Image(uiImage: preview)
+                            .resizable()
+                            .scaledToFit()
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5)
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: 180, alignment: .leading)
                     }
                     Button {
                         IOSCrossDeviceCardActionRouter.shared.onOpenFile?(card.fileCard(for: item))
                     } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: item.mimeType.hasPrefix("image/") ? "photo" : "doc")
-                                .font(.caption)
+                        HStack(spacing: 8) {
+                            Image(systemName: item.mimeType.hasPrefix("image/") ? "photo" : "doc.text")
+                                .font(.caption.weight(.medium))
                                 .foregroundStyle(AmberTheme.accent)
                             Text(verbatim: item.name)
-                                .font(.caption)
+                                .font(.caption.weight(.medium))
                                 .foregroundStyle(AmberTheme.foreground)
                                 .lineLimit(1)
-                            Spacer(minLength: 4)
+                            Spacer(minLength: 6)
                             if let size = item.sizeBytes, size > 0 {
                                 Text(verbatim: CrossDeviceCard.formatByteSize(size))
-                                    .font(.caption2)
+                                    .font(.caption2.monospacedDigit())
                                     .foregroundStyle(AmberTheme.muted)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                         }
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(AmberTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .padding(.vertical, 8)
+                        .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .task(id: item.id) {
@@ -283,40 +394,53 @@ struct IOSCrossDeviceCardView: View {
             }
         }
         if hasMoreDetail {
-            Button(isExpanded ? "收起全文" : "展开全文") {
+            Button {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     isExpanded.toggle()
                 }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(verbatim: isExpanded ? "收起全文" : "展开全文")
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AmberTheme.accent)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
             }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(AmberTheme.accent)
             .buttonStyle(.plain)
         }
     }
 
     @ViewBuilder
     private var fileBody: some View {
-        let name = card.payload.name ?? card.title
-        let mime = card.payload.mimeType ?? ""
+        let name = (card.payload.name ?? card.title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleTrimmed = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let sizeText = card.payload.sizeBytes.map(CrossDeviceCard.formatByteSize) ?? ""
-        VStack(alignment: .leading, spacing: 4) {
-            Text(verbatim: name)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(AmberTheme.foreground)
-            if !sizeText.isEmpty || !mime.isEmpty {
-                Text(verbatim: [sizeText, mime].filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.caption)
-                    .foregroundStyle(AmberTheme.muted)
+        let typeText = CrossDeviceCapabilityDisplay.humanFileType(mimeType: card.payload.mimeType, filename: name)
+        let meta = [sizeText, typeText].filter { !$0.isEmpty }.joined(separator: " · ")
+
+        if (!name.isEmpty && name != titleTrimmed) || !meta.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                if !name.isEmpty && name != titleTrimmed {
+                    Text(verbatim: name)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(AmberTheme.foreground)
+                        .lineLimit(2)
+                }
+                if !meta.isEmpty {
+                    Text(verbatim: meta)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(AmberTheme.muted)
+                }
             }
         }
-        HStack(spacing: 10) {
-            Button("打开") {
+        HStack(spacing: 8) {
+            secondaryCapsuleButton("打开") {
                 IOSCrossDeviceCardActionRouter.shared.onOpenFile?(card)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button("交给 Agent 处理") {
+            primaryCapsuleButton(isBusy ? "处理中…" : "交给 Agent 处理", disabled: isBusy) {
                 guard !isBusy else { return }
                 isBusy = true
                 Task {
@@ -324,9 +448,6 @@ struct IOSCrossDeviceCardView: View {
                     isBusy = false
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(isBusy)
         }
     }
 
@@ -335,17 +456,27 @@ struct IOSCrossDeviceCardView: View {
         if let summary = card.payload.actionSummary, !summary.isEmpty {
             Text(verbatim: summary)
                 .font(.footnote)
-                .foregroundStyle(AmberTheme.foreground)
+                .foregroundStyle(AmberTheme.foreground2)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        if card.status == .pending, (card.payload.expiresAt ?? .max) > Int64(Date().timeIntervalSince1970 * 1_000) {
+        if effectiveStatus == .pending {
             if card.payload.requiresLocalApproval == true {
-                Label("请到 Mac 上处理", systemImage: "laptopcomputer")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.orange)
+                HStack(spacing: 6) {
+                    Image(systemName: "laptopcomputer")
+                        .font(.caption.weight(.semibold))
+                    Text(verbatim: "请到 Mac 上处理")
+                        .font(.footnote.weight(.medium))
+                }
+                .foregroundStyle(MacDelegationSemanticInk.warning)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    MacDelegationSemanticInk.warning.opacity(colorScheme == .dark ? 0.16 : 0.10),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
             } else {
-                HStack(spacing: 10) {
-                    Button("批准") {
+                HStack(spacing: 8) {
+                    primaryCapsuleButton("批准", disabled: isBusy) {
                         guard !isBusy else { return }
                         isBusy = true
                         Task {
@@ -353,11 +484,7 @@ struct IOSCrossDeviceCardView: View {
                             isBusy = false
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(isBusy)
-
-                    Button("拒绝", role: .destructive) {
+                    destructiveCapsuleButton("拒绝", disabled: isBusy) {
                         guard !isBusy else { return }
                         isBusy = true
                         Task {
@@ -365,9 +492,6 @@ struct IOSCrossDeviceCardView: View {
                             isBusy = false
                         }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(isBusy)
                 }
             }
         }
@@ -379,11 +503,11 @@ struct IOSCrossDeviceCardView: View {
         if let summary = card.payload.summary, !summary.isEmpty {
             Text(verbatim: summary)
                 .font(.footnote)
-                .foregroundStyle(AmberTheme.foreground)
+                .foregroundStyle(AmberTheme.foreground2)
                 .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        if isIncoming && card.status == .pending
-            && (card.createdAt + 900_000) > Int64(Date().timeIntervalSince1970 * 1_000) {
+        if isIncoming && effectiveStatus == .pending {
             HStack(spacing: 10) {
                 if let count = card.payload.messageCount, count > 0 {
                     Text(verbatim: "已附带 \(count) 条近期对话")
@@ -391,7 +515,7 @@ struct IOSCrossDeviceCardView: View {
                         .foregroundStyle(AmberTheme.muted)
                 }
                 Spacer(minLength: 4)
-                Button("继续") {
+                primaryCapsuleButton("继续", disabled: isBusy) {
                     guard !isBusy else { return }
                     isBusy = true
                     Task {
@@ -399,9 +523,6 @@ struct IOSCrossDeviceCardView: View {
                         isBusy = false
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(isBusy)
             }
         } else if !isIncoming {
             Text(verbatim: "已交给 \(card.sourceDeviceName)")

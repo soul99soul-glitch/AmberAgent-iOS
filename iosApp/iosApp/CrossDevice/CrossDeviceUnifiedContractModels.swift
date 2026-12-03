@@ -588,6 +588,22 @@ enum CrossDeviceCapabilityDisplay {
         }
     }
 
+    static func humanFileType(mimeType: String?, filename: String? = nil) -> String {
+        let mime = (mimeType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ext = (filename as NSString?)?.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if mime == "application/pdf" || ext == "pdf" { return "PDF 文档" }
+        if mime.hasPrefix("image/") || ["png", "jpg", "jpeg", "webp", "heic", "gif"].contains(ext) { return "图片" }
+        if mime.hasPrefix("video/") || ["mp4", "mov", "mkv"].contains(ext) { return "视频" }
+        if mime.hasPrefix("audio/") || ["mp3", "m4a", "wav", "aac"].contains(ext) { return "音频" }
+        if mime.contains("spreadsheet") || mime.contains("excel") || ["xls", "xlsx", "csv", "numbers"].contains(ext) { return "表格" }
+        if mime.contains("presentation") || mime.contains("powerpoint") || ["ppt", "pptx", "key"].contains(ext) { return "演示文稿" }
+        if mime.contains("wordprocessing") || mime.contains("msword") || ["doc", "docx", "pages"].contains(ext) { return "文档" }
+        if mime.contains("zip") || mime.contains("archive") || mime.contains("gzip") || ["zip", "tar", "gz", "7z", "rar"].contains(ext) { return "压缩包" }
+        if mime.hasPrefix("text/") || ["txt", "md", "markdown", "json", "csv", "log"].contains(ext) { return "文本文件" }
+        if !ext.isEmpty && ext.count <= 8 { return "\(ext.uppercased()) 文件" }
+        return "文件"
+    }
+
     static func deduplicatedHumanLabels(for capabilities: [String]) -> [String] {
         var seen = Set<String>()
         var labels: [String] = []

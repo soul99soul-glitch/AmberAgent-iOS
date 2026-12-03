@@ -199,70 +199,68 @@ private struct AmberMacSlotSettingsContent: View {
 
                     IOSCrossDeviceRecentActivitySection(activities: cloudStore.recentCrossDeviceActivities)
 
-                    AmberFormGroup {
-                        DisclosureGroup("高级", isExpanded: $showAdvanced) {
-                            VStack(spacing: 0) {
-                                MacGatewayRow(
-                                    icon: "arrow.clockwise",
-                                    title: macGatewayL("手动刷新状态"),
-                                    detail: macGatewayL("立即重新检查 Mac 连接与设备状态"),
-                                    action: { Task { await macStore.refresh(role: .mac) } }
-                                ) { MacGatewayChevron() }
-                                MacGatewayRowDivider()
-                                MacGatewayRow(
-                                    icon: "checklist",
-                                    title: macGatewayL("打开任务看板"),
-                                    detail: macGatewayL("查看 Mac 会话、定时任务与历史审批"),
-                                    action: { presentingBoardSheet = true }
-                                ) { MacGatewayChevron() }
-                                MacGatewayRowDivider()
-                                MacGatewayRow(
-                                    icon: "clock",
-                                    title: macGatewayL("新建 Mac 定时任务"),
-                                    detail: macGatewayL("定时在 Mac 上自动运行任务"),
-                                    action: { creatingSchedule = true }
-                                ) { MacGatewayChevron() }
-                                MacGatewayRowDivider()
-                                MacGatewayRow(
-                                    icon: "bell.badge",
-                                    title: macGatewayL("推送通知"),
-                                    detail: pushDetail
-                                ) {
-                                    if macStore.isSendingTestPush {
-                                        ProgressView().frame(width: 44, height: 44)
-                                    } else if macStore.status?.device.pushRegistered == true {
-                                        MacGatewayCapsuleButton(title: macGatewayL("测试")) {
-                                            Task { await macStore.sendTestPush() }
-                                        }
-                                    } else {
-                                        MacGatewayCapsuleButton(title: macGatewayL("开启")) {
-                                            Task { await macStore.enablePush() }
-                                        }
+                    IOSCrossDeviceDisclosureCard(
+                        title: "高级",
+                        isExpanded: $showAdvanced,
+                        insetContent: false
+                    ) {
+                        VStack(spacing: 0) {
+                            MacGatewayRow(
+                                icon: "arrow.clockwise",
+                                title: macGatewayL("手动刷新状态"),
+                                detail: macGatewayL("立即重新检查 Mac 连接与设备状态"),
+                                action: { Task { await macStore.refresh(role: .mac) } }
+                            ) { MacGatewayChevron() }
+                            MacGatewayRowDivider()
+                            MacGatewayRow(
+                                icon: "checklist",
+                                title: macGatewayL("打开任务看板"),
+                                detail: macGatewayL("查看 Mac 会话、定时任务与历史审批"),
+                                action: { presentingBoardSheet = true }
+                            ) { MacGatewayChevron() }
+                            MacGatewayRowDivider()
+                            MacGatewayRow(
+                                icon: "clock",
+                                title: macGatewayL("新建 Mac 定时任务"),
+                                detail: macGatewayL("定时在 Mac 上自动运行任务"),
+                                action: { creatingSchedule = true }
+                            ) { MacGatewayChevron() }
+                            MacGatewayRowDivider()
+                            MacGatewayRow(
+                                icon: "bell.badge",
+                                title: macGatewayL("推送通知"),
+                                detail: pushDetail
+                            ) {
+                                if macStore.isSendingTestPush {
+                                    ProgressView().frame(width: 44, height: 44)
+                                } else if macStore.status?.device.pushRegistered == true {
+                                    MacGatewayCapsuleButton(title: macGatewayL("测试")) {
+                                        Task { await macStore.sendTestPush() }
+                                    }
+                                } else {
+                                    MacGatewayCapsuleButton(title: macGatewayL("开启")) {
+                                        Task { await macStore.enablePush() }
                                     }
                                 }
-                                if let health = macStore.status?.health {
-                                    MacGatewayRowDivider()
-                                    valueRow(icon: "memorychip", title: macGatewayL("内存压力"), value: Self.levelLabel(health.memoryPressure))
-                                    MacGatewayRowDivider()
-                                    valueRow(icon: "thermometer.medium", title: macGatewayL("温度"), value: Self.levelLabel(health.thermal))
-                                }
-                                MacGatewayRowDivider()
-                                MacGatewayRow(
-                                    icon: "network",
-                                    title: macGatewayL("连接地址"),
-                                    detail: "\(connection.addrs.joined(separator: " · ")):\(connection.port)"
-                                ) { EmptyView() }
-                                MacGatewayRowDivider()
-                                actionRow(macGatewayL("取消 Mac 配对"), color: MacDelegationSemanticInk.danger, isBusy: macStore.isBusy) {
-                                    confirmsUnpair = true
-                                }
                             }
-                            .padding(.top, 8)
+                            if let health = macStore.status?.health {
+                                MacGatewayRowDivider()
+                                valueRow(icon: "memorychip", title: macGatewayL("内存压力"), value: Self.levelLabel(health.memoryPressure))
+                                MacGatewayRowDivider()
+                                valueRow(icon: "thermometer.medium", title: macGatewayL("温度"), value: Self.levelLabel(health.thermal))
+                            }
+                            MacGatewayRowDivider()
+                            MacGatewayRow(
+                                icon: "network",
+                                title: macGatewayL("连接地址"),
+                                detail: "\(connection.addrs.joined(separator: " · ")):\(connection.port)"
+                            ) { EmptyView() }
+                            MacGatewayRowDivider()
+                            actionRow(macGatewayL("取消 Mac 配对"), color: MacDelegationSemanticInk.danger, isBusy: macStore.isBusy) {
+                                confirmsUnpair = true
+                            }
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
                     }
-                    .padding(.top, 12)
                 } else {
                     IOSCrossDeviceStatusCard(
                         icon: "desktopcomputer",
@@ -327,22 +325,29 @@ private struct AmberMacSlotSettingsContent: View {
     private var cloudRequiredBanner: some View {
         AmberFormGroup {
             HStack(spacing: 12) {
-                Image(systemName: "icloud")
-                    .font(.title3)
-                    .foregroundStyle(AmberTheme.accent)
+                MacGatewayIconPlate(icon: "icloud")
                 Text(verbatim: "跨设备接力、看屏、快传需要连接 Amber 云端")
                     .font(.footnote)
                     .foregroundStyle(AmberTheme.foreground)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Button("去连接") {
+                Button {
                     onSwitchToCloud?()
+                } label: {
+                    Text(verbatim: "去连接")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(AmberTheme.accentInk)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 30)
+                        .background(AmberTheme.accent, in: Capsule())
+                        .frame(minHeight: 40)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 12)
+            .padding(.vertical, 8)
         }
         .padding(.top, 8)
     }
@@ -354,7 +359,7 @@ private struct AmberMacSlotSettingsContent: View {
                 MacGatewayRow(
                     icon: "qrcode.viewfinder",
                     title: macGatewayL("扫码配对 Mac"),
-                    detail: macGatewayL("在 Mac 终端运行 amber-gateway pair，用系统相机扫描二维码")
+                    detail: macGatewayL("在 Mac 端打开 Amber 生成配对二维码，用系统相机扫描")
                 ) {
                     EmptyView()
                 }
@@ -362,13 +367,13 @@ private struct AmberMacSlotSettingsContent: View {
                 MacGatewayRow(
                     icon: "doc.on.clipboard",
                     title: macGatewayL("粘贴 Mac 配对链接"),
-                    detail: macGatewayL("从 AirDrop 或消息复制的 amber:// 链接（与云端独立保存）"),
+                    detail: macGatewayL("粘贴从 Mac 复制的配对链接（与云端独立保存）"),
                     action: { macStore.pasteLinkFromClipboard(for: .mac) }
                 ) {
                     MacGatewayChevron()
                 }
             }
-            noticeFooter(fallback: macGatewayL("Mac 配对与云端完全独立，可同时在线。实时查看 Mac 任务看板、Claude Code / Codex 会话、定时任务与审批。"))
+            noticeFooter(fallback: macGatewayL("Mac 配对与云端相互独立，可同时在线，用于查看 Mac 任务与处理审批。"))
         }
     }
 
