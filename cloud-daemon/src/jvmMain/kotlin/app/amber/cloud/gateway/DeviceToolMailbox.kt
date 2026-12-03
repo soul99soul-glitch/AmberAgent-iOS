@@ -15,6 +15,14 @@ import java.security.SecureRandom
 import java.util.ArrayDeque
 
 @Serializable
+data class LanAccelConfig(
+    val enabled: Boolean = false,
+    val addresses: List<String> = emptyList(),
+    val port: Int = 47823,
+    val spkiFingerprint: String = "",
+)
+
+@Serializable
 data class DeviceCapabilitiesRequest(
     val protocol: String = "",
     val appVersion: String = "",
@@ -25,6 +33,7 @@ data class DeviceCapabilitiesRequest(
     val lastReadAtMs: Long? = null,
     val lastErrorCategory: String? = null,
     val mailModelDestination: String? = null,
+    val lanAccel: LanAccelConfig? = null,
 )
 
 @Serializable
@@ -40,6 +49,7 @@ data class DeviceCapabilitiesSnapshot(
     val lastReadAtMs: Long? = null,
     val lastErrorCategory: String? = null,
     val mailModelDestination: String? = null,
+    val lanAccel: LanAccelConfig? = null,
     val live: Boolean,
     val updatedAtMs: Long,
 )
@@ -142,6 +152,7 @@ class DeviceToolMailbox(
         val mailModelDestination: String?,
         val lastReadAtMs: Long?,
         val lastErrorCategory: String?,
+        val lanAccel: LanAccelConfig?,
         val updatedAtMs: Long,
     )
 
@@ -218,6 +229,27 @@ class DeviceToolMailbox(
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?.let { CredentialRedactor.redact(it).take(64) }
+        val normalizedLanAccel = request.lanAccel?.let { raw ->
+            if (!raw.enabled) {
+                LanAccelConfig(enabled = false, addresses = emptyList(), port = raw.port.coerceIn(1, 65535), spkiFingerprint = "")
+            } else {
+                val cleanAddrs = raw.addresses
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && it.length <= 255 && it.none(Char::isISOControl) }
+                    .distinct()
+                    .take(16)
+                val cleanFp = raw.spkiFingerprint.trim()
+                if (cleanAddrs.isEmpty() || raw.port !in 1..65535 || cleanFp.isEmpty() || cleanFp.length > 128 || cleanFp.any(Char::isISOControl)) {
+                    return Result.failure(IllegalArgumentException("invalid_lan_accel"))
+                }
+                LanAccelConfig(
+                    enabled = true,
+                    addresses = cleanAddrs,
+                    port = raw.port,
+                    spkiFingerprint = cleanFp,
+                )
+            }
+        }
 
         val now = clockMs()
         val stored = StoredCapabilities(
@@ -232,6 +264,7 @@ class DeviceToolMailbox(
             mailModelDestination = request.mailModelDestination?.takeIf { it.length in 1..2048 && it.none(Char::isISOControl) },
             lastReadAtMs = request.lastReadAtMs?.takeIf { it >= 0L },
             lastErrorCategory = safeErrorCategory,
+            lanAccel = normalizedLanAccel,
             updatedAtMs = now,
         )
         val snapshot = synchronized(lock) {
@@ -1050,6 +1083,7 @@ class DeviceToolMailbox(
             mailModelDestination = stored.mailModelDestination,
             lastReadAtMs = stored.lastReadAtMs,
             lastErrorCategory = stored.lastErrorCategory,
+            lanAccel = stored.lanAccel,
             live = isLiveLocked(stored.deviceId, now),
             updatedAtMs = stored.updatedAtMs,
         )
@@ -1155,6 +1189,7 @@ class DeviceToolMailbox(
             "device_media_search", "device_media_latest", "device_media_read" -> "mediaBridge"
             LEGACY_SCREEN_SNAPSHOT_TOOL, "android_virtual_screen_run" -> "virtualScreen"
             "mac_run_task", "mac_open_url" -> tool
+            "mac_schedule_control" -> "mac_run_task"
             else -> null
         }
 

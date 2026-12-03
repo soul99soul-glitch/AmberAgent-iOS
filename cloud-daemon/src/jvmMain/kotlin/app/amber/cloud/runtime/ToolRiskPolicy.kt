@@ -50,6 +50,7 @@ object ToolRiskPolicy {
     val P3_MAC_DELEGATED_TOOLS = setOf(
         "mac_run_task",
         "mac_open_url",
+        "mac_schedule_control",
     )
 
     val P3_WAVE1_CROSS_DEVICE_TOOLS = setOf(

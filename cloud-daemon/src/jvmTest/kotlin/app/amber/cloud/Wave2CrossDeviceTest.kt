@@ -224,16 +224,26 @@ class Wave2CrossDeviceTest {
         val localItem = pending.items.first { it.toolCallId == "tc-local" }
         assertTrue(pending.items.any { it.id == askItem.id && it.kind == "ask_user" && it.options == listOf("测试", "生产") })
 
-        // Local-only approval refuses remote approve with 403
-        val localApprove = client.post("/v2/approvals/${localItem.id}/resolve") {
+        // D6 frozen rule: Mac local L3 approval rejects remote approve when missing foreground/biometric proof (403),
+        // and succeeds (200) when paired native App + foreground + biometric are all satisfied.
+        val localApproveNoBio = client.post("/v2/approvals/${localItem.id}/resolve") {
+            header(HttpHeaders.Authorization, "Bearer $iosToken")
+            header("X-Amber-Trusted-Foreground", "true")
+            contentType(ContentType.Application.Json)
+            setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+        }
+        assertEquals(HttpStatusCode.Forbidden, localApproveNoBio.status)
+        assertEquals("true", json.parseToJsonElement(localApproveNoBio.bodyAsText()).jsonObject["requiresLocalApproval"]?.jsonPrimitive?.content)
+
+        val localApproveOk = client.post("/v2/approvals/${localItem.id}/resolve") {
             header(HttpHeaders.Authorization, "Bearer $iosToken")
             header("X-Amber-Trusted-Foreground", "true")
             header("X-Amber-Biometric-Verified", "true")
             contentType(ContentType.Application.Json)
             setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
         }
-        assertEquals(HttpStatusCode.Forbidden, localApprove.status)
-        assertEquals("true", json.parseToJsonElement(localApprove.bodyAsText()).jsonObject["requiresLocalApproval"]?.jsonPrimitive?.content)
+        assertEquals(HttpStatusCode.OK, localApproveOk.status)
+        assertEquals("approved", json.decodeFromString<ApprovalResolveResponse>(localApproveOk.bodyAsText()).status)
 
         // Ordinary tool approval succeeds and replay is idempotent (already_resolved)
         val okApprove = client.post("/v2/approvals/${toolItem.id}/resolve") {
@@ -245,7 +255,7 @@ class Wave2CrossDeviceTest {
         assertEquals(HttpStatusCode.OK, okApprove.status)
         val okBody = json.decodeFromString<ApprovalResolveResponse>(okApprove.bodyAsText())
         assertEquals("approved", okBody.status)
-        assertEquals(1, decidedCalls.size)
+        assertEquals(2, decidedCalls.size)
 
         val replay = client.post("/v2/approvals/${toolItem.id}/resolve") {
             header(HttpHeaders.Authorization, "Bearer $macToken")

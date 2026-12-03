@@ -844,19 +844,37 @@ class CrossDeviceProtocolE2ERegressionTest {
             assertEquals(HttpStatusCode.OK, okBioResp.status)
             assertEquals("approved", json.decodeFromString<ApprovalResolveResponse>(okBioResp.bodyAsText()).status)
 
-            // Local-only Mac approval is ALWAYS rejected remotely, even with trusted foreground + biometric headers
-            val localOnlyRemoteAttempt = client.post("/v2/approvals/${localOnlyApproval.id}/resolve") {
+            // D6 frozen rule: Mac local L3 approval requires all 3 conditions (paired native App + foreground + biometric).
+            // Missing biometric or foreground returns 403; providing all 3 returns 200.
+            val localMissingBio = client.post("/v2/approvals/${localOnlyApproval.id}/resolve") {
+                bearerAuth(iphone.token)
+                header("X-Amber-Trusted-Foreground", "true")
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+            }
+            assertEquals(HttpStatusCode.Forbidden, localMissingBio.status)
+            assertEquals(
+                "true",
+                json.parseToJsonElement(localMissingBio.bodyAsText()).jsonObject["requiresLocalApproval"]?.jsonPrimitive?.content,
+            )
+
+            val localMissingFg = client.post("/v2/approvals/${localOnlyApproval.id}/resolve") {
+                bearerAuth(iphone.token)
+                header("X-Amber-Biometric-Verified", "true")
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+            }
+            assertEquals(HttpStatusCode.Forbidden, localMissingFg.status)
+
+            val localRemoteApproved = client.post("/v2/approvals/${localOnlyApproval.id}/resolve") {
                 bearerAuth(iphone.token)
                 header("X-Amber-Trusted-Foreground", "true")
                 header("X-Amber-Biometric-Verified", "true")
                 contentType(ContentType.Application.Json)
                 setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
             }
-            assertEquals(HttpStatusCode.Forbidden, localOnlyRemoteAttempt.status)
-            assertEquals(
-                "true",
-                json.parseToJsonElement(localOnlyRemoteAttempt.bodyAsText()).jsonObject["requiresLocalApproval"]?.jsonPrimitive?.content,
-            )
+            assertEquals(HttpStatusCode.OK, localRemoteApproved.status)
+            assertEquals("approved", json.decodeFromString<ApprovalResolveResponse>(localRemoteApproved.bodyAsText()).status)
 
             // iPhone approves Mac's L2 operation; Mac resumes and submits result back to conversation
             val approveMacResp = client.post("/v2/approvals/${deployApproval.id}/resolve") {
@@ -886,9 +904,9 @@ class CrossDeviceProtocolE2ERegressionTest {
             }
             assertEquals(HttpStatusCode.OK, submitResp.status)
 
-            // Phone inbox now shows only the local-only approval left, plus the completed Mac call receipt
+            // Phone inbox now has all approvals resolved, plus the completed Mac call receipt
             val afterInbox = pollInbox(client, iphone, since = 0L)
-            assertEquals(listOf("tc-mac-local-l3"), afterInbox.approvals.map { it.toolCallId })
+            assertTrue(afterInbox.approvals.isEmpty())
             assertEquals(listOf(pendingCall.callId), afterInbox.callReceipts.map { it.callId })
             assertEquals("completed", afterInbox.callReceipts.single().status)
             assertEquals(

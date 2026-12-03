@@ -109,6 +109,7 @@ fun Application.configureCloudGateway(
     configureHandoffRoutes(state, state.handoffStore)
     configureCrossDeviceInboxRoutes(state)
     configureCrossDeviceEventsRoutes(state, state.eventBus)
+    configureMacGatewayMergeRoutes(state)
 
     suspend fun ApplicationCall.respondJson(status: Int, payload: String) {
         respondText(
@@ -445,7 +446,16 @@ fun Application.configureCloudGateway(
                 call.respondError(400, "需要 enabled 布尔值")
                 return@post
             }
-            val (status, result) = state.setScheduleEnabled(id, enabled, device.id)
+            val (status, result) = if (state.getSchedule(id) != null) {
+                state.setScheduleEnabled(id, enabled, device.id)
+            } else {
+                state.dispatchMacScheduleControlIfOwned(
+                    requester = device,
+                    scheduleId = id,
+                    action = "set_enabled",
+                    enabled = enabled,
+                ) ?: (404 to "找不到这个定时任务")
+            }
             if (status >= 300) {
                 call.respondError(status, result.toString())
             } else {
@@ -460,10 +470,18 @@ fun Application.configureCloudGateway(
         post("/v1/amber/schedules/{id}/run") {
             val device = call.authenticate() ?: return@post
             val id = call.parameters["id"]?.let { URLDecoder.decode(it, StandardCharsets.UTF_8) }.orEmpty()
-            val (status, result) = if (agentApi != null) {
-                agentApi.kernel.scheduleRunner.triggerManual(id, device)
+            val (status, result) = if (state.getSchedule(id) != null) {
+                if (agentApi != null) {
+                    agentApi.kernel.scheduleRunner.triggerManual(id, device)
+                } else {
+                    state.triggerScheduleNow(id, device.id)
+                }
             } else {
-                state.triggerScheduleNow(id, device.id)
+                state.dispatchMacScheduleControlIfOwned(
+                    requester = device,
+                    scheduleId = id,
+                    action = "run",
+                ) ?: (404 to "找不到这个定时任务")
             }
             if (status >= 300) {
                 call.respondError(status, result.toString())

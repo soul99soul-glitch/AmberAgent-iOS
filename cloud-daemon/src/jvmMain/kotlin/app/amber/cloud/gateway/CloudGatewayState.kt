@@ -176,6 +176,7 @@ data class BoardItemDto(
     val waitingForReply: Boolean = false,
     val failed: Boolean = false,
     val approval: BoardApprovalDto? = null,
+    val executionHost: String? = null,
 )
 
 @Serializable
@@ -202,6 +203,7 @@ data class ScheduleSummaryDto(
     val lastWorkItemId: String? = null,
     val lastSlotEpochSec: Long? = null,
     val lastError: String? = null,
+    val executionHost: String? = null,
 )
 
 @Serializable
@@ -305,6 +307,7 @@ class CloudGatewayState(
         maxRows = sseMaxRows,
         heartbeatIntervalMs = sseHeartbeatIntervalMs,
     )
+    val macMergeStore = MacGatewayMergeStore(dataDir = dataDir)
 
     val identity: GatewayIdentity
 
@@ -536,6 +539,7 @@ class CloudGatewayState(
         saveDevicesStrict(current.filterNot { it.id == deviceId })
         deviceToolMailbox.removeDevice(deviceId)
         deviceContextStore.delete(deviceId)
+        macMergeStore.removeDevice(deviceId)
         var scheduleChanged = false
         for ((schedId, schedule) in schedules.toMap()) {
             if (schedule.ownerDeviceId == deviceId) {
@@ -1105,19 +1109,29 @@ class CloudGatewayState(
 
     @Synchronized
     fun setMonitored(sessionKey: String, monitored: Boolean): Boolean {
-        val existing = sessions[sessionKey] ?: return false
-        sessions[sessionKey] = existing.copy(monitored = monitored)
-        persistSessions()
-        recordAudit("monitor", mapOf("task" to sessionKey, "monitored" to monitored.toString()))
-        return true
+        val existing = sessions[sessionKey]
+        if (existing != null) {
+            sessions[sessionKey] = existing.copy(monitored = monitored)
+            persistSessions()
+            recordAudit("monitor", mapOf("task" to sessionKey, "monitored" to monitored.toString()))
+            return true
+        }
+        if (macMergeStore.setExternalSessionMonitored(sessionKey, monitored)) {
+            recordAudit("monitor", mapOf("task" to sessionKey, "monitored" to monitored.toString()))
+            return true
+        }
+        return false
     }
 
     @Synchronized
     fun buildStatusResponse(device: PairedDevice, nowSeconds: Double = nowEpochSeconds()): StatusResponseDto {
-        val freshDevice = runCatching {
-            loadDevicesStrict().firstOrNull { it.id == device.id }
-        }.getOrNull() ?: device
-        val orderedSessions = sessions.values
+        val pairedDevices = runCatching { loadDevicesStrict() }.getOrDefault(emptyList())
+        val freshDevice = pairedDevices.firstOrNull { it.id == device.id } ?: device
+        val pairedIds = pairedDevices.mapTo(HashSet()) { it.id }
+        val combinedSessions = LinkedHashMap<String, SessionDto>()
+        sessions.values.forEach { combinedSessions[it.key] = it }
+        macMergeStore.listExternalSessions(pairedIds).forEach { combinedSessions.putIfAbsent(it.key, it) }
+        val orderedSessions = combinedSessions.values
             .sortedWith(
                 compareByDescending<SessionDto> { if (it.isOpen) 1 else 0 }
                     .thenByDescending { it.updatedAt }
@@ -1209,9 +1223,71 @@ class CloudGatewayState(
                         updatedAt = schedule.lastRunAt ?: nowSeconds,
                         scheduleId = schedule.id,
                         nextRunAt = if (schedule.paused) null else schedule.nextRunAt,
+                        executionHost = schedule.executionHost ?: "cloud",
                     )
                 )
             }
+        }
+
+        val pairedIds = runCatching { loadDevicesStrict().mapTo(HashSet()) { it.id } }.getOrDefault(emptySet())
+        val existingBoardIds = items.mapTo(HashSet()) { it.id }
+
+        for (macRun in macMergeStore.listSnapshotRuns(pairedIds)) {
+            if (existingBoardIds.add(macRun.id)) {
+                items.add(macRun)
+            }
+        }
+
+        for (macSchedule in macMergeStore.listSnapshotSchedules(pairedIds)) {
+            val boardId = "schedule:${macSchedule.id}"
+            if (macSchedule.enabled && !macSchedule.running && existingBoardIds.add(boardId)) {
+                items.add(
+                    BoardItemDto(
+                        id = boardId,
+                        kind = "schedule",
+                        column = "scheduled",
+                        title = macSchedule.name,
+                        detail = if (macSchedule.paused) "${macSchedule.rule} · 已暂停" else macSchedule.rule,
+                        updatedAt = macSchedule.lastRunAt ?: nowSeconds,
+                        scheduleId = macSchedule.id,
+                        nextRunAt = if (macSchedule.paused) null else macSchedule.nextRunAt,
+                        executionHost = macSchedule.executionHost ?: "mac",
+                    ),
+                )
+            }
+        }
+
+        for (ext in macMergeStore.listExternalSessions(pairedIds)) {
+            val column = when {
+                ext.state == "waiting" -> "needsYou"
+                ext.state == "running" || ext.state == "stalled" -> "running"
+                ext.state == "completed" || ext.state == "stopped" -> {
+                    if (ext.updatedAt < sevenDaysAgo) continue
+                    "done"
+                }
+                else -> continue
+            }
+            val boardId = "ext:${ext.key}"
+            if (!existingBoardIds.add(boardId)) continue
+            val detail = when {
+                ext.state == "waiting" -> ext.summary ?: ext.waitReason ?: "等待输入"
+                ext.state == "running" -> ext.summary ?: "正在运行"
+                ext.abnormal -> ext.summary ?: "执行异常"
+                else -> ext.summary ?: ext.subject
+            }
+            items.add(
+                BoardItemDto(
+                    id = boardId,
+                    kind = "agentSession",
+                    column = column,
+                    title = ext.subject,
+                    detail = detail,
+                    updatedAt = ext.updatedAt,
+                    waitingForReply = ext.state == "waiting" && ext.waitReason != "permission",
+                    failed = ext.abnormal,
+                    executionHost = ext.host ?: "mac",
+                ),
+            )
         }
 
         val columnOrder = mapOf("needsYou" to 0, "running" to 1, "scheduled" to 2, "done" to 3)
@@ -1276,7 +1352,7 @@ class CloudGatewayState(
         }
 
         val requiresLocal = pending.needsLocalDecision
-        if (allow && (requiresLocal || !trustedForegroundSource)) {
+        if (allow && !trustedForegroundSource) {
             val resolvedRiskLevel = pending.riskLevel ?: if (pending.highRisk) "L3" else "L2"
             recordAudit(
                 "amber-decision-result",
@@ -1295,8 +1371,7 @@ class CloudGatewayState(
             )
             return DecisionHttpResult(
                 status = 403,
-                error = if (requiresLocal) "操作（$resolvedRiskLevel）只能在目标设备本机核对后批准"
-                    else "操作（$resolvedRiskLevel）需要已配对、解锁且经过生物识别的原生 App 前台核对批准",
+                error = "操作（$resolvedRiskLevel）需要已配对、解锁且经过生物识别的原生 App 前台核对批准",
                 outcome = "rejected_high_risk",
                 riskLevel = resolvedRiskLevel,
                 targetDevice = pending.targetDevice,
@@ -1394,6 +1469,13 @@ class CloudGatewayState(
         for (ask in pendingAskUsers.values) {
             items += ask.toPendingApprovalItem()
         }
+        val pairedIds = runCatching { loadDevicesStrict().mapTo(HashSet()) { it.id } }.getOrDefault(emptySet())
+        val existingIds = items.mapTo(HashSet()) { it.id }
+        for (devApproval in macMergeStore.listPendingDeviceApprovals(pairedIds)) {
+            if (existingIds.add(devApproval.id)) {
+                items += devApproval
+            }
+        }
         items.sortByDescending { it.createdAtMs }
         return PendingApprovalsResponse(items = items, serverTimeMs = nowMs)
     }
@@ -1490,6 +1572,93 @@ class CloudGatewayState(
             )
         }
 
+        val deviceApproval = macMergeStore.getDeviceApproval(cleanId)
+        if (deviceApproval != null) {
+            if (deviceApproval.status != MacGatewayMergeStore.STATUS_PENDING) {
+                return UnifiedResolveResult(id = cleanId, status = "already_resolved", httpStatus = 200)
+            }
+            val resolvedStatus: String
+            if (deviceApproval.kind == "ask_user") {
+                if (normalizedDecision == "approve") {
+                    return UnifiedResolveResult(id = cleanId, httpStatus = 400, error = "ask_user_requires_answer_or_deny")
+                }
+                val cleanAnswer = answer?.let { CredentialRedactor.redact(it).trim().take(4_000) }?.takeIf { it.isNotEmpty() }
+                if (normalizedDecision == "answer" && cleanAnswer == null) {
+                    return UnifiedResolveResult(id = cleanId, httpStatus = 400, error = "empty_answer")
+                }
+                resolvedStatus = if (normalizedDecision == "answer") "answered" else "denied"
+            } else {
+                if (normalizedDecision == "answer") {
+                    return UnifiedResolveResult(id = cleanId, httpStatus = 400, error = "tool_approval_requires_approve_or_deny")
+                }
+                val allow = normalizedDecision == "approve"
+                val needsHighRiskProof = deviceApproval.highRisk || deviceApproval.riskLevel == "L3" || deviceApproval.requiresLocalApproval
+                val isOwnerLocalSync = actorDeviceId == deviceApproval.ownerDeviceId && trustedNativeSurface
+                if (allow) {
+                    val permitted = if (needsHighRiskProof) {
+                        trustedForegroundSource || isOwnerLocalSync
+                    } else {
+                        trustedForegroundSource || trustedNativeSurface
+                    }
+                    if (!permitted) {
+                        return UnifiedResolveResult(
+                            id = cleanId,
+                            httpStatus = 403,
+                            error = "操作（${deviceApproval.riskLevel}）需要已配对、解锁且经过生物识别的原生 App 前台核对批准",
+                            riskLevel = deviceApproval.riskLevel,
+                            targetDevice = deviceApproval.ownerDeviceId,
+                            targetSummary = deviceApproval.targetSummary,
+                            diffPreview = deviceApproval.diffPreview,
+                            requiresLocalApproval = deviceApproval.requiresLocalApproval,
+                        )
+                    }
+                }
+                resolvedStatus = if (allow) "approved" else "denied"
+            }
+
+            val resolvedPair = macMergeStore.resolveDeviceApproval(
+                id = cleanId,
+                status = resolvedStatus,
+                actorDeviceId = actorDeviceId,
+                answer = answer,
+                reason = reason,
+                nowMs = nowMs,
+            ) ?: return UnifiedResolveResult(id = cleanId, httpStatus = 404, error = "approval_not_found")
+            if (resolvedPair.second) {
+                return UnifiedResolveResult(id = cleanId, status = "already_resolved", httpStatus = 200)
+            }
+            recordResolvedApproval(cleanId, resolvedStatus)
+            recordAudit(
+                "amber-approval-resolve",
+                buildMap {
+                    put("id", cleanId)
+                    put("kind", deviceApproval.kind)
+                    put("decision", normalizedDecision)
+                    put("status", resolvedStatus)
+                    put("device", actorDeviceId)
+                    put("ownerDevice", deviceApproval.ownerDeviceId)
+                    actorPlatform?.let { put("platform", it) }
+                },
+            )
+            publishApprovalResolved(
+                id = cleanId,
+                status = resolvedStatus,
+                actorDeviceId = actorDeviceId,
+                conversationId = deviceApproval.conversationId,
+                toolCallId = deviceApproval.toolCallId,
+            )
+            return UnifiedResolveResult(
+                id = cleanId,
+                status = resolvedStatus,
+                httpStatus = 200,
+                toolName = deviceApproval.toolName,
+                conversationId = deviceApproval.conversationId,
+                workItemId = deviceApproval.workItemId,
+                approvalId = cleanId,
+                toolCallId = deviceApproval.toolCallId,
+            )
+        }
+
         val matchedSession: Pair<SessionDto, PendingApprovalDto>? = synchronized(this) {
             sessions.values.firstNotNullOfOrNull { s ->
                 val p = s.pendingApproval ?: return@firstNotNullOfOrNull null
@@ -1514,7 +1683,7 @@ class CloudGatewayState(
         val allow = normalizedDecision == "approve"
         val resolvedRisk = pending.riskLevel?.uppercase()?.takeIf { it in setOf("L1", "L2", "L3") }
             ?: if (pending.highRisk) "L3" else "L2"
-        val effectiveTrusted = if (pending.highRisk || resolvedRisk == "L3") {
+        val effectiveTrusted = if (pending.highRisk || resolvedRisk == "L3" || pending.needsLocalDecision) {
             trustedForegroundSource
         } else {
             trustedForegroundSource || trustedNativeSurface
@@ -1620,7 +1789,68 @@ class CloudGatewayState(
     )
 
     @Synchronized
-    fun listSchedules(): List<ScheduleSummaryDto> = schedules.values.toList()
+    fun listSchedules(): List<ScheduleSummaryDto> {
+        val out = LinkedHashMap<String, ScheduleSummaryDto>()
+        for (s in schedules.values) {
+            out[s.id] = s
+        }
+        val pairedIds = runCatching { loadDevicesStrict().mapTo(HashSet()) { it.id } }.getOrDefault(emptySet())
+        for (macSched in macMergeStore.listSnapshotSchedules(pairedIds)) {
+            out.putIfAbsent(macSched.id, macSched)
+        }
+        return out.values.toList()
+    }
+
+    suspend fun dispatchMacScheduleControlIfOwned(
+        requester: PairedDevice,
+        scheduleId: String,
+        action: String,
+        enabled: Boolean? = null,
+    ): Pair<Int, Any>? {
+        val pairedDevices = runCatching { loadDevicesStrict() }.getOrDefault(emptyList())
+        val pairedIds = pairedDevices.mapTo(HashSet()) { it.id }
+        val (ownerDeviceId, schedule) = macMergeStore.findSnapshotScheduleOwner(scheduleId, pairedIds) ?: return null
+        val args = buildJsonObject {
+            put("action", action)
+            put("scheduleId", scheduleId)
+            if (enabled != null) put("enabled", enabled)
+        }
+        val callResp = deviceToolMailbox.invokeFromClient(
+            requester = requester,
+            targetDeviceId = ownerDeviceId,
+            tool = "mac_schedule_control",
+            arguments = args,
+            waitSeconds = 0,
+            conversationId = null,
+            pairedDevices = pairedDevices,
+        )
+        if (callResp.status == "failed") {
+            val code = callResp.error?.code.orEmpty()
+            val statusCode = when (code) {
+                "device_offline" -> 503
+                "device_denied" -> 403
+                "rate_limited" -> 429
+                else -> 409
+            }
+            return statusCode to (callResp.error?.message ?: "Mac 定时任务调度失败")
+        }
+        val updated = when (action) {
+            "set_enabled" -> schedule.copy(enabled = enabled ?: schedule.enabled)
+            "run" -> schedule.copy(running = true, lastStatus = "submitting")
+            else -> schedule
+        }
+        recordAudit(
+            "mac-schedule-control",
+            mapOf(
+                "device" to requester.id,
+                "target" to ownerDeviceId,
+                "schedule" to scheduleId,
+                "action" to action,
+                "callId" to callResp.callId,
+            ),
+        )
+        return 200 to updated
+    }
 
     @Synchronized
     fun getSchedule(id: String): ScheduleSummaryDto? = schedules[id]
