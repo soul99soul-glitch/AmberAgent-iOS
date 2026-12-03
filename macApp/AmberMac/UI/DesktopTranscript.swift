@@ -89,7 +89,7 @@ struct DesktopTranscript: View {
                                     rowHeights.place(message.rowIdentity, $0)
                                 }
                                 .id(message.rowIdentity)
-                        } else if let crossDeviceCard = message.crossDeviceCard {
+                        } else if let crossDeviceCard = message.crossDeviceCard, crossDeviceCard.kind != .orchestration {
                             let specialistBot = workspace.specialistBots.find(conversationID: conversation.id)
                             let resolvedAssistantName = specialistBot?.name
                                 ?? (workspace.agentSoul.isDefault ? workspace.settings.assistantDisplayName : workspace.agentSoul.displayName)

@@ -214,6 +214,7 @@ struct DesktopCrossDeviceCardView: View, Equatable {
         case .file: return "doc.fill"
         case .approval: return "checkmark.shield"
         case .handoff: return "arrow.triangle.branch"
+        case .orchestration: return "point.3.connected.trianglepath.dotted"
         }
     }
 
@@ -363,7 +364,7 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                 }
             }
 
-        case .result:
+        case .result, .orchestration:
             let summary = card.payload.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let detail = card.payload.detailText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let hasMore = (!detail.isEmpty && detail != summary) || (summary.isEmpty && detail.count > 120)

@@ -794,7 +794,11 @@ struct CrossDeviceCardAttachment: Codable, Equatable, Hashable, Identifiable, Se
                 }
                 guard let base64 = fields["dataBase64"]?.stringValue,
                       let data = Data(base64Encoded: base64), !data.isEmpty else { return nil }
+                #if os(macOS)
+                let path = DesktopCloudSelfStore.persistCrossDeviceMedia(data: data, mimeType: mimeType, preferredName: name)
+                #else
                 let path = MacGatewayStore.persistCrossDeviceMedia(data: data, mimeType: mimeType, preferredName: name)
+                #endif
                 guard !path.isEmpty else { return nil }
                 return Self(name: name, mimeType: mimeType, sizeBytes: Int64(data.count), localPath: path)
             }
