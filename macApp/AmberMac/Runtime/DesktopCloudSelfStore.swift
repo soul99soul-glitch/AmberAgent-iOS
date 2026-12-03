@@ -233,7 +233,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
     /// Names of secret slots the cloud confirmed after the last upload.
     private(set) var lastConfiguredSecrets: Set<String>?
     /// Wave 1 Amber Drop inbox items & paired device capabilities snapshot.
-    private(set) var relayInboxItems: [RelayItemMetadata] = []
+    var relayInboxItems: [RelayItemMetadata] = []
     private(set) var isRefreshingRelay = false
     private(set) var relayError: String?
     private(set) var pairedDevicesCapabilities: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = []

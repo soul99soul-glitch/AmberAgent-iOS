@@ -424,6 +424,15 @@ struct IOSLocalDevicePermissionsTabView: View {
                     )
                     MacGatewayRowDivider()
                     permissionToggle(
+                        title: "屏幕画面",
+                        subtitle: "允许其他设备在应用处于前台时查看当前画面",
+                        isOn: Binding(
+                            get: { store.deviceToolConsent.screenSnapshot },
+                            set: { store.deviceToolConsent.screenSnapshot = $0 }
+                        )
+                    )
+                    MacGatewayRowDivider()
+                    permissionToggle(
                         title: "近期工作区文件目录",
                         subtitle: "允许共享最近产出的文件标题与简短摘要",
                         isOn: Binding(

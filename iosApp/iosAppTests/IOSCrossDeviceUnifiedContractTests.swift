@@ -477,4 +477,106 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertFalse(store.cloudFeatureAvailability.handoffSupported)
         XCTAssertNil(store.notice)
     }
+
+    // MARK: - 7. Addendum: Explicit capabilities.consent, Inbox Replay Deduplication & Handoff Strict Roles
+
+    func testCapabilitiesConsentBindsScreenSnapshotSwitchAndRevokesWhenTurnedOff() {
+        let suite = "test.xdev.consent.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let consent = IOSDeviceToolConsentStore(defaults: defaults)
+        let executor = IOSDeviceToolExecutor(consentStore: consent)
+
+        // Default OFF: explicitly reports false and omits screen.snapshot from tools
+        let offPayload = executor.buildCapabilitiesPayload(appVersion: "2.8.0")
+        XCTAssertEqual(offPayload.consent["screen.snapshot"], false)
+        XCTAssertFalse(offPayload.tools.contains("screen.snapshot"))
+        XCTAssertNil(offPayload.consent["mac_run_task"])
+        XCTAssertNil(offPayload.consent["mac_open_url"])
+
+        // Toggle ON: explicitly authorizes screen.snapshot
+        consent.screenSnapshot = true
+        let onPayload = executor.buildCapabilitiesPayload(appVersion: "2.8.0")
+        XCTAssertEqual(onPayload.consent["screen.snapshot"], true)
+        XCTAssertTrue(onPayload.tools.contains("screen.snapshot"))
+
+        // Toggle OFF: revokes authorization
+        consent.screenSnapshot = false
+        let revokedPayload = executor.buildCapabilitiesPayload(appVersion: "2.8.0")
+        XCTAssertEqual(revokedPayload.consent["screen.snapshot"], false)
+        XCTAssertFalse(revokedPayload.tools.contains("screen.snapshot"))
+    }
+
+    func testInboxBoundaryMillisecondReplayDeduplicatesAllEventTypesAndCards() async {
+        let suite = "test.xdev.inbox.dedupe.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let inboxJSON = """
+        {
+          "now": 1765000100000,
+          "approvals": [{
+            "id": "apr-dup-1", "kind": "tool_approval", "toolCallId": "tc-1",
+            "toolName": "mac_run_task", "detail": "运行测试", "highRisk": false,
+            "riskLevel": "L2", "requiresLocalApproval": false,
+            "sourceDeviceId": "mac-1", "sourcePlatform": "macos",
+            "createdAtMs": 1765000100000, "expiresAtMs": 9999999999000
+          }],
+          "handoffs": [{
+            "id": "hoff-dup-1", "title": "跨端话题", "summary": "继续处理",
+            "messages": [{"role": "user", "text": "继续"}],
+            "sourceDeviceId": "mac-1", "sourceDeviceName": "Mac Studio",
+            "sourcePlatform": "macos", "createdAtMs": 1765000100000, "expiresAtMs": 9999999999000
+          }],
+          "relayItems": [{
+            "id": "relay-dup-1", "kind": "file", "sourceDeviceId": "mac-1",
+            "sourceDeviceName": "Mac Studio", "sourcePlatform": "macos",
+            "mimeType": "application/pdf", "filename": "doc.pdf",
+            "byteSize": 1024, "createdAtMs": 1765000100000, "expiresAtMs": 9999999999000
+          }],
+          "callReceipts": [{
+            "callId": "call-dup-1", "status": "completed", "createdAtMs": 1765000100000
+          }]
+        }
+        """
+
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        store.loadBoardFixture()
+        store.client = makeStubClient { _ in (200, Data(inboxJSON.utf8)) }
+
+        var insertedCards: [CrossDeviceCard] = []
+        store.activeCrossDeviceCardInserter = { card, _ in insertedCards.append(card) }
+
+        // First poll + boundary-millisecond replay poll returning identical IDs
+        let firstOK = await store.pollCrossDeviceInboxOnce()
+        let replayOK = await store.pollCrossDeviceInboxOnce()
+        XCTAssertTrue(firstOK)
+        XCTAssertTrue(replayOK)
+
+        XCTAssertEqual(store.pendingCrossDeviceApprovals.count, 1)
+        XCTAssertEqual(store.incomingHandoffs.count, 1)
+        XCTAssertEqual(store.relayInboxItems.count, 1)
+        XCTAssertEqual(store.recentCallReceipts.count, 1)
+        XCTAssertEqual(insertedCards.count, 3, "Approval, handoff, and file cards must each be inserted only once across replay")
+    }
+
+    func testHandoffBuilderDropsNonUserAssistantRolesAndEnforcesLimits() {
+        let rawMessages: [CrossDeviceHandoffMessage] = [
+            CrossDeviceHandoffMessage(role: "system", text: "内部提示词不应出现在接力消息里"),
+            CrossDeviceHandoffMessage(role: "tool", text: "工具原始输出"),
+            CrossDeviceHandoffMessage(role: "user", text: "帮我继续改"),
+            CrossDeviceHandoffMessage(role: "assistant", text: "好的，收到")
+        ]
+        let req = CrossDeviceHandoffBuilder.buildRequest(
+            sourceDeviceName: "iPhone",
+            sourceConversationId: "conv-1",
+            title: "测试",
+            summary: String(repeating: "A", count: 950),
+            messages: rawMessages
+        )
+        XCTAssertEqual(req.summary.count, 800)
+        XCTAssertEqual(req.messages.count, 2)
+        XCTAssertEqual(req.messages.map(\.role), ["user", "assistant"])
+    }
 }

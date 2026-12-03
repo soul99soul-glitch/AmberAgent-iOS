@@ -123,7 +123,7 @@ struct CrossDeviceCallRequest: Codable, Equatable, Sendable {
     }
 }
 
-struct CrossDeviceCallError: Codable, Equatable, Sendable {
+struct CrossDeviceCallError: Codable, Equatable, Hashable, Sendable {
     var code: String
     var message: String
 }
@@ -200,16 +200,19 @@ enum CrossDeviceHandoffBuilder {
         let trimmedPending = pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedPending = (trimmedPending?.isEmpty == false) ? String(trimmedPending!.prefix(600)) : nil
 
-        // Keep only user/assistant messages, capped to the 30 most recent messages.
+        // Keep ONLY user/assistant messages (drop system/tool/unknown roles per §2.3), capped to the 30 most recent.
         var normalizedMessages: [CrossDeviceHandoffMessage] = messages.compactMap { message in
-            let role = message.role.lowercased() == "user" ? "user" : "assistant"
+            let loweredRole = message.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard loweredRole == "user" || loweredRole == "assistant" else {
+                return nil
+            }
             let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let attachments = message.attachments?.filter { !$0.relayId.isEmpty }
             if text.isEmpty && (attachments?.isEmpty ?? true) {
                 return nil
             }
             return CrossDeviceHandoffMessage(
-                role: role,
+                role: loweredRole,
                 text: text,
                 attachments: (attachments?.isEmpty == false) ? attachments : nil
             )
@@ -261,9 +264,41 @@ struct CrossDeviceInboxCallReceipt: Codable, Equatable, Hashable, Identifiable, 
     var status: String = "completed"
     var summary: String? = nil
     var errorMessage: String? = nil
+    var error: CrossDeviceCallError? = nil
     var createdAtMs: Int64? = nil
 
     var id: String { callId }
+    var resolvedErrorMessage: String? { errorMessage ?? error?.message }
+}
+
+/// Deduplicates inbox events by stable ID when cloud replays the cursor millisecond (`since - 1`).
+enum CrossDeviceInboxDeduplicator {
+    static func mergeByKey<T, Key: Hashable>(
+        incoming: [T],
+        existing: [T],
+        key: (T) -> Key,
+        isRetained: (T) -> Bool = { _ in true },
+        orderBy: (T, T) -> Bool
+    ) -> [T] {
+        var byKey: [Key: T] = [:]
+        for item in existing where isRetained(item) {
+            byKey[key(item)] = item
+        }
+        // Incoming items win over older copies with the same ID (e.g. pending -> completed receipt).
+        for item in incoming {
+            byKey[key(item)] = item
+        }
+        return byKey.values.sorted(by: orderBy)
+    }
+
+    static func mergeByID<T: Identifiable>(
+        incoming: [T],
+        existing: [T],
+        isRetained: (T) -> Bool = { _ in true },
+        orderBy: (T, T) -> Bool
+    ) -> [T] where T.ID: Hashable {
+        mergeByKey(incoming: incoming, existing: existing, key: \.id, isRetained: isRetained, orderBy: orderBy)
+    }
 }
 
 struct CrossDeviceInboxResponse<

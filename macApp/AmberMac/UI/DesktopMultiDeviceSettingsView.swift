@@ -334,6 +334,37 @@ struct DesktopMultiDeviceSettingsView: View {
                         }
                     )
                 )
+                Divider()
+                localToggleRow(
+                    title: "屏幕画面",
+                    subtitle: "允许其他已配对设备查看这台 Mac 的屏幕截图",
+                    isOn: Binding(
+                        get: { store.deviceToolConsent.screenSnapshot },
+                        set: { enabled in handleScreenSnapshotToggle(enabled, store: store) }
+                    )
+                )
+                Divider()
+                localToggleRow(
+                    title: "远程执行任务",
+                    subtitle: "允许其他设备把任务交给这台 Mac 执行",
+                    isOn: Binding(
+                        get: { store.deviceToolConsent.macRunTask },
+                        set: { enabled in
+                            store.deviceToolConsent.macRunTask = enabled
+                        }
+                    )
+                )
+                Divider()
+                localToggleRow(
+                    title: "远程打开链接",
+                    subtitle: "允许其他设备在这台 Mac 的浏览器中打开网页链接",
+                    isOn: Binding(
+                        get: { store.deviceToolConsent.macOpenUrl },
+                        set: { enabled in
+                            store.deviceToolConsent.macOpenUrl = enabled
+                        }
+                    )
+                )
             }
 
             if let localPermissionNotice {
@@ -580,6 +611,20 @@ struct DesktopMultiDeviceSettingsView: View {
             }
         }
         .toggleStyle(.switch)
+    }
+
+    private func handleScreenSnapshotToggle(_ enabled: Bool, store: DesktopCloudSelfStore) {
+        localPermissionNotice = nil
+        guard enabled else {
+            store.deviceToolConsent.screenSnapshot = false
+            return
+        }
+        if CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() {
+            store.deviceToolConsent.screenSnapshot = true
+        } else {
+            store.deviceToolConsent.screenSnapshot = false
+            localPermissionNotice = "未获得系统录屏权限，开关已关闭。请前往「系统设置 › 隐私与安全性 › 录屏与系统录音」允许 Amber 后再试。"
+        }
     }
 
     private func handleCalendarToggle(_ enabled: Bool, store: DesktopCloudSelfStore) {

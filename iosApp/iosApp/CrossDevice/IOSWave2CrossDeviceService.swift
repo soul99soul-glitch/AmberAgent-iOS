@@ -1021,11 +1021,12 @@ extension MacGatewayStore {
                 scoped.pairingDeviceId = connection.deviceId
                 return scoped
             }
-            if !scopedApprovals.isEmpty || pendingCrossDeviceApprovals.isEmpty {
-                let existingIds = Set(scopedApprovals.map(\.id))
-                let retained = pendingCrossDeviceApprovals.filter { !existingIds.contains($0.id) && ($0.expiresAtMs ?? .max) > response.now }
-                pendingCrossDeviceApprovals = (scopedApprovals + retained).sorted { $0.createdAtMs > $1.createdAtMs }
-            }
+            pendingCrossDeviceApprovals = CrossDeviceInboxDeduplicator.mergeByID(
+                incoming: scopedApprovals,
+                existing: pendingCrossDeviceApprovals,
+                isRetained: { ($0.expiresAtMs ?? .max) > response.now },
+                orderBy: { $0.createdAtMs > $1.createdAtMs }
+            )
 
             let scopedHandoffs = response.handoffs.map { item -> IOSHandoffItem in
                 var scoped = item
@@ -1033,23 +1034,27 @@ extension MacGatewayStore {
                 scoped.pairingDeviceId = connection.deviceId
                 return scoped
             }
-            if !scopedHandoffs.isEmpty {
-                let existingIds = Set(scopedHandoffs.map(\.id))
-                let retained = incomingHandoffs.filter { !existingIds.contains($0.id) && $0.expiresAtMs > response.now }
-                incomingHandoffs = (scopedHandoffs + retained).sorted { $0.createdAtMs > $1.createdAtMs }
-            }
+            incomingHandoffs = CrossDeviceInboxDeduplicator.mergeByID(
+                incoming: scopedHandoffs,
+                existing: incomingHandoffs,
+                isRetained: { $0.expiresAtMs > response.now },
+                orderBy: { $0.createdAtMs > $1.createdAtMs }
+            )
 
-            if !response.relayItems.isEmpty {
-                let existingIds = Set(response.relayItems.map(\.id))
-                let retained = relayInboxItems.filter { !existingIds.contains($0.id) && $0.expiresAtMs > response.now }
-                relayInboxItems = (response.relayItems + retained).sorted { $0.createdAtMs > $1.createdAtMs }
-            }
+            relayInboxItems = CrossDeviceInboxDeduplicator.mergeByID(
+                incoming: response.relayItems,
+                existing: relayInboxItems,
+                isRetained: { $0.expiresAtMs > response.now },
+                orderBy: { $0.createdAtMs > $1.createdAtMs }
+            )
 
-            if !response.callReceipts.isEmpty {
-                let existingIds = Set(response.callReceipts.map(\.callId))
-                let retained = recentCallReceipts.filter { !existingIds.contains($0.callId) }
-                recentCallReceipts = Array((response.callReceipts + retained).prefix(20))
-            }
+            recentCallReceipts = Array(
+                CrossDeviceInboxDeduplicator.mergeByID(
+                    incoming: response.callReceipts,
+                    existing: recentCallReceipts,
+                    orderBy: { ($0.createdAtMs ?? 0) > ($1.createdAtMs ?? 0) }
+                ).prefix(20)
+            )
 
             // Surface newly arrived approvals, handoffs, and relay files as crossDeviceCards in the active chat.
             if let inserter = activeCrossDeviceCardInserter {

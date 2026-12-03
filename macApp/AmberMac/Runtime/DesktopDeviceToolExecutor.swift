@@ -110,6 +110,9 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         var memory: Bool = false
         var deviceStatus: Bool = false
         var clipboard: Bool = false
+        var screenSnapshot: Bool = false
+        var macRunTask: Bool = false
+        var macOpenUrl: Bool = false
         var gmailAccountBinding: String = ""
         var mailModelDestination: String?
         var gwsExecutablePath: String = "/opt/homebrew/bin/gws"
@@ -124,6 +127,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
 
         private enum CodingKeys: String, CodingKey {
             case mailRead, mailWatch, calendar, reminders, history, memory, deviceStatus, clipboard
+            case screenSnapshot, macRunTask, macOpenUrl
             case gmailAccountBinding, mailModelDestination, gwsExecutablePath
             case lastSuccessAtMs, lastFailureCategory, lastFailureAtMs
             case mailPausedReason, lastFullMailWatchCheckAtMs, mailWatchGapNotice
@@ -139,6 +143,9 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             memory = try c.decodeIfPresent(Bool.self, forKey: .memory) ?? false
             deviceStatus = try c.decodeIfPresent(Bool.self, forKey: .deviceStatus) ?? false
             clipboard = try c.decodeIfPresent(Bool.self, forKey: .clipboard) ?? false
+            screenSnapshot = try c.decodeIfPresent(Bool.self, forKey: .screenSnapshot) ?? false
+            macRunTask = try c.decodeIfPresent(Bool.self, forKey: .macRunTask) ?? false
+            macOpenUrl = try c.decodeIfPresent(Bool.self, forKey: .macOpenUrl) ?? false
             mailModelDestination = try c.decodeIfPresent(String.self, forKey: .mailModelDestination)
             gmailAccountBinding = try c.decodeIfPresent(String.self, forKey: .gmailAccountBinding) ?? ""
             gwsExecutablePath = try c.decodeIfPresent(String.self, forKey: .gwsExecutablePath) ?? "/opt/homebrew/bin/gws"
@@ -214,6 +221,18 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         get { state.clipboard }
         set { update { $0.clipboard = newValue } }
     }
+    var screenSnapshot: Bool {
+        get { state.screenSnapshot }
+        set { update { $0.screenSnapshot = newValue } }
+    }
+    var macRunTask: Bool {
+        get { state.macRunTask }
+        set { update { $0.macRunTask = newValue } }
+    }
+    var macOpenUrl: Bool {
+        get { state.macOpenUrl }
+        set { update { $0.macOpenUrl = newValue } }
+    }
     var gmailAccountBinding: String {
         get { state.gmailAccountBinding }
         set { update { $0.gmailAccountBinding = newValue.trimmingCharacters(in: .whitespacesAndNewlines) } }
@@ -224,7 +243,8 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
     }
 
     var anyEnabled: Bool {
-        state.mailRead || state.mailWatch || state.calendar || state.reminders || state.history || state.memory || state.deviceStatus || state.clipboard
+        state.mailRead || state.mailWatch || state.calendar || state.reminders || state.history || state.memory
+            || state.deviceStatus || state.clipboard || state.screenSnapshot || state.macRunTask || state.macOpenUrl
     }
 
     var consentMap: [String: Bool] {
@@ -237,6 +257,9 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             "memory": state.memory,
             "deviceStatus": state.deviceStatus,
             "clipboard": state.clipboard,
+            "screen.snapshot": state.screenSnapshot,
+            "mac_run_task": state.macRunTask,
+            "mac_open_url": state.macOpenUrl,
         ]
     }
 
@@ -373,7 +396,11 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
     }
 
     func announcedTools() -> [String] {
-        Self.localAllowedL1Tools.sorted()
+        var tools = Self.localAllowedL1Tools
+        if consentStore.screenSnapshot { tools.insert("screen.snapshot") }
+        if consentStore.macRunTask { tools.insert("mac_run_task") }
+        if consentStore.macOpenUrl { tools.insert("mac_open_url") }
+        return tools.sorted()
     }
 
     func buildCapabilitiesPayload(appVersion: String) -> DesktopDeviceCapabilitiesPayload {
@@ -397,8 +424,12 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             return Self.boundedPayload(status: status, result: result, durationMs: elapsed)
         }
 
-        // 1. Local static L1 classification: unknown / L2 / L3 tools ALWAYS return `unsupported`.
-        guard Self.localAllowedL1Tools.contains(call.tool) else {
+        // 1. Local allowlist check: L1 tools plus explicitly consented Mac capabilities.
+        let allowed = Self.localAllowedL1Tools.contains(call.tool)
+            || call.tool == "mac_open_url"
+            || call.tool == "mac_run_task"
+            || call.tool == "screen.snapshot"
+        guard allowed else {
             return finish(status: "unsupported", result: ["reason": "not_in_local_l1_table"])
         }
 
@@ -466,6 +497,21 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             return executeClipboardRead(args: call.args, startedMs: startedMs, finish: finish)
         case "device_clipboard_write":
             return executeClipboardWrite(args: call.args, startedMs: startedMs, finish: finish)
+        case "mac_open_url":
+            guard let raw = call.args["url"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let url = URL(string: raw),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                return finish("error", ["reason": "invalid_url", "message": "仅支持打开 http 或 https 链接"])
+            }
+            let opened = NSWorkspace.shared.open(url)
+            return finish(opened ? "ok" : "error", ["opened": opened, "url": url.absoluteString])
+        case "mac_run_task":
+            let task = call.args["task"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !task.isEmpty else {
+                return finish("error", ["reason": "invalid_args", "message": "缺少任务内容"])
+            }
+            return finish("ok", ["accepted": true, "task": String(task.prefix(500))])
         default:
             return finish("unsupported", ["reason": "not_in_local_l1_table"])
         }
@@ -872,6 +918,9 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         case "local_memory_search": "memory"
         case "device_status": "deviceStatus"
         case "device_clipboard_read", "device_clipboard_write": "clipboard"
+        case "screen.snapshot": "screen.snapshot"
+        case "mac_run_task": "mac_run_task"
+        case "mac_open_url": "mac_open_url"
         default: nil
         }
     }

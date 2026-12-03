@@ -225,4 +225,80 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertTrue(availability.crossDeviceInboxSupported)
         XCTAssertTrue(availability.screenPeekSupported)
     }
+
+    // MARK: - 7. Addendum: Mac Explicit capabilities.consent, Inbox Deduplication & Handoff Roles
+
+    func testMacCapabilitiesConsentReportsAndRevokesScreenRunTaskAndOpenUrl() {
+        let suite = "amber.xdev.mac.consent.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let consent = DesktopDeviceToolConsentStore(defaults: defaults)
+        let executor = DesktopDeviceToolExecutor(consentStore: consent)
+
+        // Default OFF
+        let initial = executor.buildCapabilitiesPayload(appVersion: "2.8.0")
+        XCTAssertEqual(initial.consent["screen.snapshot"], false)
+        XCTAssertEqual(initial.consent["mac_run_task"], false)
+        XCTAssertEqual(initial.consent["mac_open_url"], false)
+        XCTAssertFalse(initial.tools.contains("screen.snapshot"))
+        XCTAssertFalse(initial.tools.contains("mac_run_task"))
+        XCTAssertFalse(initial.tools.contains("mac_open_url"))
+
+        // Toggle ON -> reported in both consent & tools
+        consent.screenSnapshot = true
+        consent.macRunTask = true
+        consent.macOpenUrl = true
+        let enabled = executor.buildCapabilitiesPayload(appVersion: "2.8.0")
+        XCTAssertEqual(enabled.consent["screen.snapshot"], true)
+        XCTAssertEqual(enabled.consent["mac_run_task"], true)
+        XCTAssertEqual(enabled.consent["mac_open_url"], true)
+        XCTAssertTrue(enabled.tools.contains("screen.snapshot"))
+        XCTAssertTrue(enabled.tools.contains("mac_run_task"))
+        XCTAssertTrue(enabled.tools.contains("mac_open_url"))
+
+        // Toggle OFF -> revoked in both consent & tools
+        consent.screenSnapshot = false
+        consent.macRunTask = false
+        consent.macOpenUrl = false
+        let revoked = executor.buildCapabilitiesPayload(appVersion: "2.8.0")
+        XCTAssertEqual(revoked.consent["screen.snapshot"], false)
+        XCTAssertEqual(revoked.consent["mac_run_task"], false)
+        XCTAssertEqual(revoked.consent["mac_open_url"], false)
+        XCTAssertFalse(revoked.tools.contains("screen.snapshot"))
+        XCTAssertFalse(revoked.tools.contains("mac_run_task"))
+        XCTAssertFalse(revoked.tools.contains("mac_open_url"))
+    }
+
+    func testInboxDeduplicatorPreventsDuplicatesOnBoundaryMillisecondReplay() {
+        let first = CrossDeviceInboxCallReceipt(callId: "call-1", status: "pending", createdAtMs: 1000)
+        let replayUpdated = CrossDeviceInboxCallReceipt(callId: "call-1", status: "completed", createdAtMs: 1000)
+        let second = CrossDeviceInboxCallReceipt(callId: "call-2", status: "completed", createdAtMs: 1001)
+
+        let merged = CrossDeviceInboxDeduplicator.mergeByID(
+            incoming: [replayUpdated, second],
+            existing: [first],
+            orderBy: { ($0.createdAtMs ?? 0) > ($1.createdAtMs ?? 0) }
+        )
+        XCTAssertEqual(merged.count, 2)
+        XCTAssertEqual(merged.first?.callId, "call-2")
+        XCTAssertEqual(merged.last?.callId, "call-1")
+        XCTAssertEqual(merged.last?.status, "completed")
+    }
+
+    func testHandoffBuilderOnlyAllowsUserAndAssistantRoles() {
+        let req = CrossDeviceHandoffBuilder.buildRequest(
+            sourceDeviceName: "Mac",
+            sourceConversationId: "c-mac",
+            title: "角色过滤测试",
+            summary: "摘要",
+            messages: [
+                CrossDeviceHandoffMessage(role: "system", text: "sys"),
+                CrossDeviceHandoffMessage(role: "tool", text: "tool-out"),
+                CrossDeviceHandoffMessage(role: "user", text: "你好"),
+                CrossDeviceHandoffMessage(role: "assistant", text: "在的")
+            ]
+        )
+        XCTAssertEqual(req.messages.map(\.role), ["user", "assistant"])
+    }
 }

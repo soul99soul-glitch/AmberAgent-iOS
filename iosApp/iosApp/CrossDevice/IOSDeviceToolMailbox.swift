@@ -146,6 +146,23 @@ final class IOSDeviceToolConsentStore {
         var mediaBridge: Bool = false
         var calendar: Bool = false
         var reminders: Bool = false
+        var screenSnapshot: Bool = false
+
+        init() {}
+
+        private enum CodingKeys: String, CodingKey {
+            case deviceStatus, clipboard, mediaBridge, calendar, reminders, screenSnapshot
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            deviceStatus = try c.decodeIfPresent(Bool.self, forKey: .deviceStatus) ?? false
+            clipboard = try c.decodeIfPresent(Bool.self, forKey: .clipboard) ?? false
+            mediaBridge = try c.decodeIfPresent(Bool.self, forKey: .mediaBridge) ?? false
+            calendar = try c.decodeIfPresent(Bool.self, forKey: .calendar) ?? false
+            reminders = try c.decodeIfPresent(Bool.self, forKey: .reminders) ?? false
+            screenSnapshot = try c.decodeIfPresent(Bool.self, forKey: .screenSnapshot) ?? false
+        }
     }
 
     private static let storageKey = "ios.cloud.deviceToolMailbox.consent.v1"
@@ -183,9 +200,13 @@ final class IOSDeviceToolConsentStore {
         get { state.reminders }
         set { update { $0.reminders = newValue } }
     }
+    var screenSnapshot: Bool {
+        get { state.screenSnapshot }
+        set { update { $0.screenSnapshot = newValue } }
+    }
 
     var anyEnabled: Bool {
-        state.deviceStatus || state.clipboard || state.mediaBridge || state.calendar || state.reminders
+        state.deviceStatus || state.clipboard || state.mediaBridge || state.calendar || state.reminders || state.screenSnapshot
     }
 
     var consentMap: [String: Bool] {
@@ -195,6 +216,7 @@ final class IOSDeviceToolConsentStore {
             "mediaBridge": state.mediaBridge,
             "calendar": state.calendar,
             "reminders": state.reminders,
+            "screen.snapshot": state.screenSnapshot,
         ]
     }
 
@@ -276,16 +298,21 @@ final class IOSDeviceToolExecutor {
         case "device_media_latest", "device_media_search", "device_media_read": "mediaBridge"
         case "local_calendar_list": "calendar"
         case "local_reminders_list": "reminders"
+        case "screen.snapshot": "screen.snapshot"
         default: nil
         }
     }
 
     func buildCapabilitiesPayload(appVersion: String) -> IOSDeviceCapabilitiesPayload {
-        IOSDeviceCapabilitiesPayload(
+        var tools = Self.supportedTools
+        if consentStore.screenSnapshot {
+            tools.insert("screen.snapshot")
+        }
+        return IOSDeviceCapabilitiesPayload(
             protocolVersion: "device-tool/1",
             appVersion: appVersion,
             platform: "ios",
-            tools: Self.supportedTools.sorted(),
+            tools: tools.sorted(),
             consent: consentStore.consentMap
         )
     }

@@ -932,21 +932,32 @@ extension DesktopCloudSelfStore {
             cloudFeatureAvailability.crossDeviceInboxSupported = true
             lastCrossDeviceInboxCursorMs = max(lastCrossDeviceInboxCursorMs, response.now)
 
-            if !response.approvals.isEmpty {
-                let ids = Set(response.approvals.map(\.id))
-                let retained = pendingCrossDeviceApprovals.filter { !ids.contains($0.id) && ($0.expiresAtMs ?? .max) > response.now }
-                pendingCrossDeviceApprovals = (response.approvals + retained).sorted { $0.createdAtMs > $1.createdAtMs }
-            }
-            if !response.handoffs.isEmpty {
-                let ids = Set(response.handoffs.map(\.id))
-                let retained = unifiedIncomingHandoffs.filter { !ids.contains($0.id) && $0.expiresAtMs > response.now }
-                unifiedIncomingHandoffs = (response.handoffs + retained).sorted { $0.createdAtMs > $1.createdAtMs }
-            }
-            if !response.callReceipts.isEmpty {
-                let ids = Set(response.callReceipts.map(\.callId))
-                let retained = recentCallReceipts.filter { !ids.contains($0.callId) }
-                recentCallReceipts = Array((response.callReceipts + retained).prefix(20))
-            }
+            pendingCrossDeviceApprovals = CrossDeviceInboxDeduplicator.mergeByID(
+                incoming: response.approvals,
+                existing: pendingCrossDeviceApprovals,
+                isRetained: { ($0.expiresAtMs ?? .max) > response.now },
+                orderBy: { $0.createdAtMs > $1.createdAtMs }
+            )
+            unifiedIncomingHandoffs = CrossDeviceInboxDeduplicator.mergeByID(
+                incoming: response.handoffs,
+                existing: unifiedIncomingHandoffs,
+                isRetained: { $0.expiresAtMs > response.now },
+                orderBy: { $0.createdAtMs > $1.createdAtMs }
+            )
+            relayInboxItems = CrossDeviceInboxDeduplicator.mergeByKey(
+                incoming: response.relayItems,
+                existing: relayInboxItems,
+                key: \.id,
+                isRetained: { $0.expiresAtMs > response.now },
+                orderBy: { $0.createdAtMs > $1.createdAtMs }
+            )
+            recentCallReceipts = Array(
+                CrossDeviceInboxDeduplicator.mergeByID(
+                    incoming: response.callReceipts,
+                    existing: recentCallReceipts,
+                    orderBy: { ($0.createdAtMs ?? 0) > ($1.createdAtMs ?? 0) }
+                ).prefix(20)
+            )
 
             if let inserter = activeCrossDeviceCardInserter {
                 for item in response.approvals {
