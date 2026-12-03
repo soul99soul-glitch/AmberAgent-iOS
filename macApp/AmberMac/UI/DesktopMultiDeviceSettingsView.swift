@@ -32,6 +32,7 @@ struct DesktopMultiDeviceSettingsView: View {
     @State private var showAdvancedPhones = false
     @State private var screenPeekPresented = false
     @State private var screenPeekDeviceId: String?
+    @State private var cloudPairingSheetPresented = false
     @State private var confirmsUnpairCloud = false
     @State private var localPermissionNotice: String?
 
@@ -87,6 +88,11 @@ struct DesktopMultiDeviceSettingsView: View {
         .sheet(isPresented: $screenPeekPresented) {
             if let cloudStore {
                 DesktopRemoteScreenPeekSheet(store: cloudStore, targetDeviceId: screenPeekDeviceId)
+            }
+        }
+        .sheet(isPresented: $cloudPairingSheetPresented) {
+            if let cloudStore {
+                DesktopCloudSingleScanPairingSheet(store: cloudStore)
             }
         }
         .confirmationDialog("断开与 Amber 云端的连接？", isPresented: $confirmsUnpairCloud, titleVisibility: .visible) {
@@ -171,72 +177,105 @@ struct DesktopMultiDeviceSettingsView: View {
 
     @ViewBuilder
     private var phonesTabContent: some View {
-        if cloudStore?.connection == nil {
+        // §3.4 Migration guidance: Mac gateway merges into Amber Cloud; no new pure-Mac pairing entry.
+        if let store = cloudStore, store.connection != nil {
+            if let gateway, gateway.isEnabled || !gateway.devices.isEmpty {
+                card {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(DesktopTheme.accent)
+                            .frame(width: 28, height: 28)
+                            .background(DesktopTheme.honeySoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("已通过 Amber 云端协同，可停用旧版本地网关")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(DesktopTheme.ink)
+                            Text("手机通过云端扫码即可接收这台 Mac 的审批、定时任务与接力，不再需要单独维护旧版直连服务。")
+                                .font(.system(size: 12))
+                                .foregroundStyle(DesktopTheme.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 8) {
+                                Button("生成云端配对码") {
+                                    cloudPairingSheetPresented = true
+                                    Task { await store.issueSingleScanPairing() }
+                                }
+                                .buttonStyle(.desktopProminent)
+                                if gateway.isEnabled {
+                                    Button("停用旧版网关", role: .destructive) {
+                                        gateway.disable()
+                                    }
+                                    .buttonStyle(DesktopCrossDeviceDestructivePillStyle())
+                                }
+                            }
+                            .padding(.top, 4)
+                        }
+                    }
+                }
+            }
+        } else {
             card {
-                HStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
                     Image(systemName: "icloud")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(DesktopTheme.accent)
                         .frame(width: 28, height: 28)
                         .background(DesktopTheme.honeySoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    Text("跨设备接力、看屏、快传需要连接 Amber 云端")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(DesktopTheme.ink)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(gateway?.isEnabled == true ? "升级到 Amber 云端" : "跨设备接力、看屏、快传需要连接 Amber 云端")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(DesktopTheme.ink)
+                        Text(gateway?.isEnabled == true
+                            ? "旧版直连网关即将退场。请先连接 Amber 云端，再一键生成云端配对码邀请手机迁移，Mac 的定时任务与审批会自动并入云端。"
+                            : "所有设备统一通过 Amber 云端连接与协同，请先完成云端接入。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(DesktopTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     Button("去连接") { selectedTab = .cloud }
                         .buttonStyle(.desktopProminent)
                 }
             }
         }
 
-        if let gateway {
-            // 1. 状态卡（单行）
-            statusCard(
-                icon: "iphone",
-                title: "本地手机配对",
-                statusText: gateway.isEnabled ? (gateway.status == .running ? "已开启 · \(gateway.devices.count) 台手机" : "正在准备") : "未连接",
-                isConnected: gateway.isEnabled,
-                isReachable: gateway.status == .running,
-                primaryTitle: gateway.isEnabled ? "断开" : "连接",
-                isDestructive: gateway.isEnabled,
-                isBusy: false
-            ) {
-                if gateway.isEnabled {
-                    gateway.disable()
-                } else {
-                    gateway.enable()
-                }
-            }
-        }
-
         // 2. 在线设备列表（手机）
         if let store = cloudStore, store.connection != nil {
-            onlineDevicesCard(store: store, platformFilter: ["ios", "android", "harmony", "harmonyos"])
-        } else if let gateway {
             card {
                 HStack {
-                    Text("已配对手机").font(.system(size: 13.5, weight: .semibold))
+                    Text("添加手机到 Amber 云端")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.ink)
                     Spacer()
-                    if gateway.status == .running {
-                        Button("配对手机…") { gateway.startPairing() }
-                            .buttonStyle(.desktopActionPill)
+                    Button("生成云端配对码…") {
+                        cloudPairingSheetPresented = true
+                        Task { await store.issueSingleScanPairing() }
                     }
+                    .buttonStyle(.desktopActionPill)
                 }
-                if gateway.devices.isEmpty {
-                    Text("暂无已配对手机。")
-                        .font(.system(size: 12))
+                Text("手机扫码后即可与这台 Mac 双向接力、远程审批、查看屏幕并共享定时任务。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+            }
+            onlineDevicesCard(store: store, platformFilter: ["ios", "android", "harmony", "harmonyos"])
+        } else if let gateway, !gateway.devices.isEmpty {
+            card {
+                HStack {
+                    Text("旧版已配对手机").font(.system(size: 13.5, weight: .semibold))
+                    Spacer()
+                    Text("仅兼容保留")
+                        .font(.system(size: 11))
                         .foregroundStyle(DesktopTheme.inkTertiary)
-                } else {
-                    ForEach(gateway.devices, id: \.id) { device in
-                        HStack(spacing: 10) {
-                            Image(systemName: device.platform == .ios ? "iphone" : "smartphone")
-                                .foregroundStyle(DesktopTheme.accent)
-                            Text(device.name).font(.system(size: 13, weight: .medium))
-                            Spacer()
-                            Text("本地已配对")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(DesktopTheme.inkTertiary)
-                        }
+                }
+                ForEach(gateway.devices, id: \.id) { device in
+                    HStack(spacing: 10) {
+                        Image(systemName: device.platform == .ios ? "iphone" : "smartphone")
+                            .foregroundStyle(DesktopTheme.accent)
+                        Text(device.name).font(.system(size: 13, weight: .medium))
+                        Spacer()
+                        Text("旧版直连")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(DesktopTheme.inkTertiary)
                     }
                 }
             }
@@ -245,7 +284,7 @@ struct DesktopMultiDeviceSettingsView: View {
         // 3. 最近跨设备活动（默认折叠）
         recentActivityCard(activities: cloudStore?.recentCrossDeviceActivities ?? [], isExpanded: $showRecentPhones)
 
-        // 4. 高级（默认折叠：本地手机配对、推送凭据与诊断）
+        // 4. 高级（默认折叠：旧版网关兼容状态与停用）
         if let gateway {
             advancedDisclosureCard(isExpanded: $showAdvancedPhones)
             if showAdvancedPhones {
@@ -349,6 +388,15 @@ struct DesktopMultiDeviceSettingsView: View {
                     isOn: Binding(
                         get: { store.deviceToolConsent.screenSnapshot },
                         set: { enabled in handleScreenSnapshotToggle(enabled, store: store) }
+                    )
+                )
+                Divider()
+                localToggleRow(
+                    title: "屏幕录制",
+                    subtitle: "允许录制这台 Mac 的短视频（1–30 秒，不超过 8 MB），每次仍需单次确认",
+                    isOn: Binding(
+                        get: { store.deviceToolConsent.screenRecord },
+                        set: { enabled in handleScreenRecordToggle(enabled, store: store) }
                     )
                 )
                 Divider()
@@ -696,6 +744,20 @@ struct DesktopMultiDeviceSettingsView: View {
             store.deviceToolConsent.screenSnapshot = true
         } else {
             store.deviceToolConsent.screenSnapshot = false
+            localPermissionNotice = "未获得系统录屏权限，开关已关闭。请前往「系统设置 › 隐私与安全性 › 录屏与系统录音」允许 Amber 后再试。"
+        }
+    }
+
+    private func handleScreenRecordToggle(_ enabled: Bool, store: DesktopCloudSelfStore) {
+        localPermissionNotice = nil
+        guard enabled else {
+            store.deviceToolConsent.screenRecord = false
+            return
+        }
+        if CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() {
+            store.deviceToolConsent.screenRecord = true
+        } else {
+            store.deviceToolConsent.screenRecord = false
             localPermissionNotice = "未获得系统录屏权限，开关已关闭。请前往「系统设置 › 隐私与安全性 › 录屏与系统录音」允许 Amber 后再试。"
         }
     }

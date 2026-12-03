@@ -14,7 +14,10 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
         Task { @MainActor [weak self] in
             guard let store = self?.workspace?.cloudSelf else { return }
             guard NSApp.isActive else { return }
-            store.startForegroundCrossDeviceInboxPolling()
+            store.updateSSEDeviceState(active: true)
+            if store.sseState != .connected {
+                store.startForegroundCrossDeviceInboxPolling()
+            }
             _ = await store.reportLiveDevicePresence(foregroundState: "active")
         }
     }
@@ -23,6 +26,8 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
         Task { @MainActor [weak self] in
             guard let store = self?.workspace?.cloudSelf else { return }
             guard !NSApp.isActive else { return }
+            // §2.2: Mac stays SSE-connected in background; stop redundant inbox polling only.
+            store.updateSSEDeviceState(active: false)
             store.stopForegroundCrossDeviceInboxPolling()
             _ = await store.reportLiveDevicePresence(foregroundState: "background")
         }

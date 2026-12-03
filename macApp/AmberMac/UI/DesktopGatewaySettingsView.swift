@@ -106,12 +106,14 @@ struct DesktopGatewaySettingsView: View {
     private var devicesCard: some View {
         card {
             HStack {
-                Text("已配对设备").font(.system(size: 14, weight: .semibold))
+                Text("已配对设备（旧版直连）").font(.system(size: 14, weight: .semibold))
                 Spacer()
-                Button("配对手机…") { gateway.startPairing() }.disabled(gateway.status != .running)
+                Text("新建配对请走 Amber 云端")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
             }
             if gateway.devices.isEmpty {
-                Text("还没有配对设备。点「配对手机」，用 iPhone 系统相机扫描二维码。")
+                Text("暂无旧版直连设备。新手机请通过「多终端 › 云端」扫码连接。")
                     .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
             }
             ForEach(Array(gateway.devices.enumerated()), id: \.element.id) { index, device in

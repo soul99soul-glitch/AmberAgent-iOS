@@ -344,6 +344,30 @@ extension DesktopCloudClient {
         }
     }
 
+    /// §2.2: Applies a single `dialogue.event` pushed over SSE `/v2/events/stream` without polling.
+    func applySSEDialogueEvent(_ event: DesktopCloudDialogueEvent) {
+        guard active else { return }
+        let targetConvId = event.conversationId ?? DesktopCloudDialogueProjection.primaryConversationID
+        let page = DesktopCloudDialoguePage(items: [event], nextCursor: max(event.seq, 0), soulRevision: nil)
+        if targetConvId == conversationID {
+            var next = projection
+            let beforeCursor = next.cursor
+            let beforeCount = next.messages.count
+            next.apply(page, conversationID: targetConvId)
+            if next.cursor != beforeCursor || next.messages.count != beforeCount {
+                try? persist(next, id: targetConvId)
+            }
+            verified = true
+        } else if targetConvId == DesktopCloudDialogueProjection.primaryConversationID {
+            var next = primaryNotesProjection
+            next.apply(page, conversationID: targetConvId)
+            try? persist(next, id: targetConvId)
+        }
+        if let approvalId = event.approvalId {
+            onApprovalEvent?(approvalId, event.id.hasPrefix("approval-resolved:"))
+        }
+    }
+
     func send() async {
         let id = conversationID, version = selectionVersion, text = draft
         guard active, verified, !submitting, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }

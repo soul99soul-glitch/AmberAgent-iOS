@@ -338,11 +338,19 @@ final class DesktopAgentTasks {
         await resolveRemoteDecision(runID: runID, toolID: toolID, allow: allow) == .applied
     }
 
-    func resolveRemoteDecision(runID: UUID, toolID: String, allow: Bool, answer: String? = nil) async -> DesktopApprovalDecisionResult {
+    func resolveRemoteDecision(
+        runID: UUID,
+        toolID: String,
+        allow: Bool,
+        answer: String? = nil,
+        allowBiometricVerifiedL3: Bool = false
+    ) async -> DesktopApprovalDecisionResult {
         await loading?.value
         guard let approval = records.first(where: { $0.id == runID && $0.status == .waiting })?.approval,
               approval.id == toolID else { return .stale }
-        if allow, DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3 { return .stale }
+        if allow, !allowBiometricVerifiedL3, DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3 {
+            return .stale
+        }
         if deciding.contains(runID) { return .busy }
         // Waits for the decision to be written, so a remote caller's next status read already reflects it.
         return await applyDecision(runID: runID, approval: approval, allow: allow, answer: answer)?.value ?? .stale

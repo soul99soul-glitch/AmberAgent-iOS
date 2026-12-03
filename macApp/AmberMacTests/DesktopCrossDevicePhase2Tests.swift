@@ -1,0 +1,721 @@
+import Foundation
+@preconcurrency import GatewayCore
+import XCTest
+@testable import AmberMac
+
+@MainActor
+final class DesktopCrossDevicePhase2Tests: XCTestCase {
+
+    // MARK: - 1. §1 Handoff Phase 2 (kind, targetConversationId, source pointer, return_result)
+
+    func testHandoffPhase2RequestEncodingSourcePointerAndReturnResultWriteBack() async throws {
+        let suite = "amber.xdev2.handoff.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let base = CrossDeviceHandoffBuilder.buildRequest(
+            targetDeviceId: "ios-1",
+            sourceDeviceName: "MacBook Pro",
+            sourceConversationId: "mac-conv-1",
+            title: "整理合同要点",
+            summary: "已输出 5 条关键风险点",
+            messages: [CrossDeviceHandoffMessage(role: "assistant", text: "合同风险清单如下")],
+            pendingTask: nil
+        )
+        let req = DesktopPhase2HandoffCreateRequest(
+            from: base,
+            kind: .returnResult,
+            targetConversationId: "ios-orig-conv-9"
+        )
+        let encoded = try JSONEncoder().encode(req)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(obj["kind"] as? String, "return_result")
+        XCTAssertEqual(obj["targetDeviceId"] as? String, "ios-1")
+        XCTAssertEqual(obj["targetConversationId"] as? String, "ios-orig-conv-9")
+
+        // Workspace handoff accept -> saves source pointer; return_result -> writes result card to original conversation.
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let origConv = DesktopConversation(title: "原对话", messages: [DesktopMessage(role: .user, text: "先在手机聊两句")])
+        let storage = DesktopMemoryConversationStorage([origConv])
+        final class NoopProvider: DesktopTextProvider {
+            func start(configuration: DesktopProviderConfiguration, apiKey: String, messages: [DesktopMessage], responseID: UUID) throws -> DesktopGeneration {
+                DesktopGeneration()
+            }
+        }
+        let workspace = DesktopWorkspace(settings: settings, storage: storage, provider: NoopProvider(), initialConversations: [origConv])
+        let cloudStore = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: MemoryCloudTokens()
+        )
+        workspace.cloudSelf = cloudStore
+
+        let incoming = DesktopUnifiedHandoffItem(
+            id: "hoff-cont-1",
+            kind: "continue",
+            sourceConversationId: origConv.id.uuidString.lowercased(),
+            title: "合同分析",
+            summary: "请 Mac 接手分析",
+            messages: [CrossDeviceHandoffMessage(role: "user", text: "帮我看合同")],
+            pendingTask: "整理要点",
+            sourceDeviceId: "ios-1",
+            sourceDeviceName: "iPhone 18 Pro",
+            sourcePlatform: "ios",
+            createdAtMs: 5_000,
+            expiresAtMs: 9_999_999_999_000
+        )
+        let startedConvID = await workspace.startConversationFromHandoff(incoming)
+        let newConvID = try XCTUnwrap(startedConvID)
+        let pointer = try XCTUnwrap(workspace.handoffSourcePointer(for: newConvID))
+        XCTAssertEqual(pointer.sourceDeviceId, "ios-1")
+        XCTAssertEqual(pointer.sourceDeviceName, "iPhone 18 Pro")
+        XCTAssertEqual(pointer.sourceConversationId, origConv.id.uuidString.lowercased())
+
+        // Incoming return_result writes CrossDeviceCard(kind: .result) into origConv
+        let returned = DesktopUnifiedHandoffItem(
+            id: "hoff-ret-1",
+            kind: "return_result",
+            sourceConversationId: newConvID.uuidString.lowercased(),
+            targetConversationId: origConv.id.uuidString.lowercased(),
+            title: "合同分析结果",
+            summary: "发现 3 处违约条款需修改",
+            messages: [CrossDeviceHandoffMessage(role: "assistant", text: "详细条款修改建议已整理完毕")],
+            sourceDeviceId: "mac-2",
+            sourceDeviceName: "Mac Studio",
+            sourcePlatform: "macos",
+            createdAtMs: 6_000,
+            expiresAtMs: 9_999_999_999_000
+        )
+        let applied = await workspace.applyReturnResultHandoff(returned)
+        XCTAssertTrue(applied)
+        let updatedOrig = try XCTUnwrap(workspace.conversations.first(where: { $0.id == origConv.id }))
+        let card = try XCTUnwrap(updatedOrig.messages.last?.crossDeviceCard)
+        XCTAssertEqual(card.kind, .result)
+        XCTAssertEqual(card.cardId, "handoff:return:hoff-ret-1")
+        XCTAssertEqual(card.payload.summary, "发现 3 处违约条款需修改")
+        XCTAssertTrue(updatedOrig.messages.last?.text.contains("详细条款修改建议已整理完毕") == true)
+    }
+
+    // MARK: - 2. §2 B SSE Parser, Backoff, Event Dispatch & Zero-Body Local Notifications
+
+    func testSSEParserAndExponentialBackoffSchedule() {
+        var parser = DesktopSSEParser()
+        XCTAssertNil(parser.feedLine(": ping 1733238020123"))
+        XCTAssertNil(parser.feedLine(""))
+        XCTAssertNil(parser.feedLine("id: 1042"))
+        XCTAssertNil(parser.feedLine("event: approval.created"))
+        XCTAssertNil(parser.feedLine(#"data: {"eventSeq":1042,"type":"approval.created"}"#))
+        let frame = parser.feedLine("")
+        XCTAssertEqual(frame?.id, "1042")
+        XCTAssertEqual(frame?.event, "approval.created")
+        XCTAssertEqual(frame?.data, #"{"eventSeq":1042,"type":"approval.created"}"#)
+
+        // Backoff: 1, 2, 4, 8, 15 (±20%)
+        XCTAssertEqual(DesktopSSEParser.backoffSeconds(attempt: 0, jitterUnit: 0), 1.0, accuracy: 0.001)
+        XCTAssertEqual(DesktopSSEParser.backoffSeconds(attempt: 1, jitterUnit: 0), 2.0, accuracy: 0.001)
+        XCTAssertEqual(DesktopSSEParser.backoffSeconds(attempt: 2, jitterUnit: 0), 4.0, accuracy: 0.001)
+        XCTAssertEqual(DesktopSSEParser.backoffSeconds(attempt: 3, jitterUnit: 0), 8.0, accuracy: 0.001)
+        XCTAssertEqual(DesktopSSEParser.backoffSeconds(attempt: 4, jitterUnit: 0), 15.0, accuracy: 0.001)
+        XCTAssertEqual(DesktopSSEParser.backoffSeconds(attempt: 10, jitterUnit: 1.0), 18.0, accuracy: 0.001)
+        XCTAssertEqual(DesktopSSEParser.backoffSeconds(attempt: 10, jitterUnit: -1.0), 12.0, accuracy: 0.001)
+    }
+
+    func testSSEFrameDispatchAndZeroBodyNotifications() async throws {
+        let suite = "amber.xdev2.sse.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        settings.notificationsEnabled = true
+        let fakeDelivery = RecordingNotificationDelivery()
+        let notifications = DesktopNotifications(settings: settings, delivery: fakeDelivery)
+
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: MemoryCloudTokens()
+        )
+        store.notifications = notifications
+
+        var insertedCards: [CrossDeviceCard] = []
+        var insertedOrchCards: [DesktopOrchestrationCard] = []
+        store.activeCrossDeviceCardInserter = { card, _ in
+            insertedCards.append(card)
+            return true
+        }
+        store.activeOrchestrationCardInserter = { card, _ in
+            insertedOrchCards.append(card)
+            return true
+        }
+
+        // 1) approval.created with sensitive detail -> card & pending list updated; local notification has zero body leak
+        let approvalData = #"{"eventSeq":1,"type":"approval.created","payload":{"id":"apr-sec","kind":"tool_approval","toolCallId":"tc-1","toolName":"terminal_exec","detail":"rm -rf sk-secret-12345","highRisk":true,"riskLevel":"L3","requiresLocalApproval":true,"sourceDeviceId":"mac-1","sourcePlatform":"macos","createdAtMs":1000}}"#
+        await store.handleSSEFrame(DesktopCloudSSEFrame(id: "1", event: "approval.created", data: approvalData))
+        XCTAssertEqual(store.pendingCrossDeviceApprovals.map(\.id), ["apr-sec"])
+        XCTAssertEqual(insertedCards.first?.kind, .approval)
+
+        // Direct check of zero-body notification templates (plus any background notification fired by SSE above)
+        let beforeDirectCount = fakeDelivery.sent.count
+        _ = await notifications.notifyCrossDeviceApproval(approvalId: "apr-sec", highRisk: true)
+        _ = await notifications.notifyCrossDeviceHandoff(handoffId: "h-1", sourceDeviceName: "iPhone", isReturnResult: false)
+        _ = await notifications.notifyCrossDeviceRelay(relayId: "r-1", sourceDeviceName: "iPhone")
+        XCTAssertEqual(fakeDelivery.sent.count, beforeDirectCount + 3)
+        for note in fakeDelivery.sent {
+            XCTAssertFalse(note.body.contains("sk-secret"))
+            XCTAssertFalse(note.title.contains("sk-secret"))
+        }
+
+        // 2) orchestration.step_updated -> inserts orchestration card
+        let orchData = #"{"eventSeq":2,"type":"orchestration.step_updated","payload":{"kind":"orchestration","cardId":"orch_9","sourceDeviceId":"ios-1","sourceDeviceName":"iPhone","title":"拍合同并整理","status":"running","createdAt":2000,"payload":{"taskId":"orch_9","currentStepIndex":1,"steps":[{"stepId":"s1","title":"手机拍照","targetDeviceId":"ios-1","targetDeviceName":"iPhone","tool":"device_media_latest","status":"done","outputSummary":"已获取照片"}]}}}"#
+        await store.handleSSEFrame(DesktopCloudSSEFrame(id: "2", event: "orchestration.step_updated", data: orchData))
+        XCTAssertEqual(insertedOrchCards.count, 1)
+        XCTAssertEqual(insertedOrchCards.first?.cardId, "orch_9")
+
+        // 3) approval.resolved removes from pending list
+        let resolvedData = #"{"eventSeq":3,"type":"approval.resolved","payload":{"id":"apr-sec","status":"approved","actorDeviceId":"ios-1"}}"#
+        await store.handleSSEFrame(DesktopCloudSSEFrame(id: "3", event: "approval.resolved", data: resolvedData))
+        XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty)
+    }
+
+    // MARK: - 3. §3 C Mac->Cloud Bridge (Approvals + D6 Remote L3, Tasks Snapshot, External Sessions, mac_schedule_control)
+
+    func testMacCloudBridgeReportsApprovalsHonorsD6RemoteL3AndDegradesOn404() async throws {
+        let suite = "amber.xdev2.bridge.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mac-bridge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tasks = DesktopAgentTasks(defaults: defaults)
+        await tasks.waitUntilLoaded()
+        let scheduler = DesktopScheduler(
+            store: DesktopScheduleStore(directory: nil),
+            defaults: defaults,
+            runner: { _, slot in DesktopScheduleRunRecord(scheduledFor: slot, startedAt: Date(), finishedAt: Date(), status: .completed) },
+            activity: NoopScheduleActivity(),
+            timerEnabled: false
+        )
+        let transport = MockMacReportingTransport()
+        var availability = DesktopCloudPhase2FeatureAvailability()
+
+        let bridge = DesktopCloudMacBridge(
+            paths: GatewayPaths(stateDir: dir),
+            tasks: tasks,
+            scheduler: scheduler,
+            boardProvider: { [] },
+            transportProvider: { transport },
+            availabilityProvider: { availability },
+            availabilityUpdater: { mutate in mutate(&availability) },
+            deviceIdProvider: { "mac-self" }
+        )
+
+        // 1) Report L3 terminal_exec approval to cloud
+        let convId = UUID()
+        let runId = try await tasks.begin(conversationID: convId, title: "整理脚本", cancel: {})
+        let approval = DesktopToolApproval(id: "tc-l3", name: "terminal_exec", arguments: #"{"command":"ls -la"}"#, reason: "执行命令")
+        try await tasks.requestApproval(runID: runId, approval: approval)
+        let decisionTask = Task { await tasks.awaitDecision(runID: runId, toolID: "tc-l3") }
+
+        let canonicalId = DesktopCloudMacBridge.canonicalApprovalId(runID: runId, toolCallId: "tc-l3")
+        await bridge.uploadApproval(DesktopMacApprovalReportRequest(
+            id: canonicalId,
+            kind: "tool_approval",
+            conversationId: convId.uuidString.lowercased(),
+            workItemId: runId.uuidString.lowercased(),
+            toolCallId: "tc-l3",
+            toolName: "terminal_exec",
+            detail: "ls -la",
+            riskLevel: "L3",
+            highRisk: true,
+            requiresLocalApproval: true
+        ))
+        let reported = await transport.reportedApprovals
+        XCTAssertEqual(reported.count, 1)
+        XCTAssertEqual(reported.first?.id, canonicalId)
+
+        // 2) D6: Phone approves Mac L3 remotely via cloud SSE `approval.resolved` -> Mac honors approval!
+        let applied = await bridge.applyCloudApprovalResolution(
+            DesktopSSEApprovalResolvedPayload(id: canonicalId, status: "approved", actorDeviceId: "ios-1", toolCallId: "tc-l3")
+        )
+        XCTAssertTrue(applied)
+        if applied {
+            let allowed = await decisionTask.value
+            XCTAssertTrue(allowed, "Per D6 final decision, cloud-verified remote L3 approval must unblock Mac task")
+        } else {
+            decisionTask.cancel()
+        }
+
+        // 3) `mac_schedule_control` creates & toggles a schedule and pushes tasks snapshot with executionHost = "mac"
+        let createOutcome = await bridge.executeScheduleControl(args: [
+            "action": .string("create"),
+            "draft": .object([
+                "name": .string("晨间汇总"),
+                "prompt": .string("汇总今日日程"),
+                "rule": .string("daily"),
+                "hour": .int(9),
+                "minute": .int(0),
+            ]),
+        ])
+        XCTAssertTrue(createOutcome.ok)
+        let createdId = try XCTUnwrap(createOutcome.result["scheduleId"] as? String)
+        let pushed = await bridge.pushTasksSnapshotNow()
+        XCTAssertTrue(pushed)
+        let lastSnap = await transport.lastTasksSnapshot
+        let snap = try XCTUnwrap(lastSnap)
+        XCTAssertEqual(snap.schedules.first?.id, createdId)
+        XCTAssertEqual(snap.schedules.first?.executionHost, "mac")
+
+        // 4) Hooks ingest + external sessions reporting
+        bridge.ingestHookEvent(GatewayEvent(agent: .claude, kind: .sessionStart, sessionId: "cc-1", cwd: "/tmp/demo"))
+        let sessionsOK = await bridge.pushExternalSessionsNow()
+        XCTAssertTrue(sessionsOK)
+        let lastExternal = await transport.lastExternalSessions
+        XCTAssertEqual(lastExternal?.sessions.first?.agent, "claude")
+
+        // 5) 404 silent degradation flips availability flags without throwing
+        await transport.setReturn404(true)
+        let snap404 = await bridge.pushTasksSnapshotNow()
+        XCTAssertFalse(snap404)
+        XCTAssertFalse(availability.tasksSnapshotSupported)
+    }
+
+    // MARK: - 4. §3.3 47823 LAN Data Plane Round-Trip, Security & 1.5s Fallback
+
+    func testLanAccelServerTLSUploadDownloadAuthAndFastTimeout() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mac-lan-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        final class TestClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Int64 = 1_000_000
+            func now() -> Int64 { lock.withLock { value } }
+            func advance(_ delta: Int64) { lock.withLock { value += delta } }
+        }
+        let clock = TestClock()
+        let ticketStore = DesktopLanTicketStore(nowMs: { clock.now() })
+        let server = DesktopLanAccelServer(
+            port: 0,
+            ticketStore: ticketStore,
+            transfersDirectory: dir.appendingPathComponent("transfers", isDirectory: true),
+            tlsIdentityURL: dir.appendingPathComponent("lan.p12")
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let port = try XCTUnwrap(server.currentPort)
+        let fp = try XCTUnwrap(server.currentFingerprint)
+        let secret = "super-random-secret-value-123456"
+        let hash = DesktopLanTicketStore.sha256Hex(secret)
+
+        // Register upload ticket
+        ticketStore.register(DesktopLanTicketIssuedEvent(
+            ticketId: "lan_up_1",
+            secretHash: hash,
+            requesterDeviceId: "ios-1",
+            scope: "file_upload",
+            expiresAtMs: clock.now() + 60_000,
+            filename: "sample.bin",
+            mimeType: "application/octet-stream",
+            sizeBytes: 4096
+        ))
+
+        let srcFile = dir.appendingPathComponent("source.bin")
+        let payloadBytes = Data((0..<4096).map { UInt8($0 & 0xFF) })
+        try payloadBytes.write(to: srcFile)
+
+        let uploadTicket = DesktopLanTicketResponse(
+            ticketId: "lan_up_1",
+            secret: secret,
+            expiresAtMs: clock.now() + 60_000,
+            lanAccel: DesktopLanAccelDescriptor(enabled: true, addresses: ["127.0.0.1"], port: Int(port), spkiFingerprint: fp)
+        )
+        let uploaded = await DesktopLanAccelClient.uploadFile(fileURL: srcFile, ticket: uploadTicket, mimeType: "application/octet-stream")
+        XCTAssertTrue(uploaded)
+
+        // Verify ticket validation edge cases: bad secret -> 401, wrong scope -> 403, expired -> 410
+        XCTAssertEqual(
+            ticketStore.validate(headerValue: "lan_up_1.wrong-secret", expectedTicketId: "lan_up_1", requiredScope: "file_upload"),
+            .unauthorized
+        )
+        XCTAssertEqual(
+            ticketStore.validate(headerValue: "lan_up_1.\(secret)", expectedTicketId: "lan_up_1", requiredScope: "screen_peek"),
+            .forbiddenScope
+        )
+        clock.advance(120_000)
+        XCTAssertEqual(
+            ticketStore.validate(headerValue: "lan_up_1.\(secret)", expectedTicketId: "lan_up_1", requiredScope: "file_upload"),
+            .expired
+        )
+
+        // Register download ticket pointing to saved file and download back
+        let savedPath = dir.appendingPathComponent("transfers/lan_up_1/sample.bin").path
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: savedPath)), payloadBytes)
+        ticketStore.register(DesktopLanTicketIssuedEvent(
+            ticketId: "lan_dl_1",
+            secretHash: hash,
+            requesterDeviceId: "ios-1",
+            scope: "file_download",
+            expiresAtMs: clock.now() + 60_000,
+            filename: "sample.bin",
+            mimeType: "application/octet-stream",
+            sizeBytes: Int64(payloadBytes.count)
+        ), storedFilePath: savedPath)
+
+        let dlDest = dir.appendingPathComponent("downloaded.bin")
+        let dlTicket = DesktopLanTicketResponse(
+            ticketId: "lan_dl_1",
+            secret: secret,
+            expiresAtMs: clock.now() + 60_000,
+            lanAccel: DesktopLanAccelDescriptor(enabled: true, addresses: ["127.0.0.1"], port: Int(port), spkiFingerprint: fp)
+        )
+        let downloaded = await DesktopLanAccelClient.downloadFile(ticket: dlTicket, destinationURL: dlDest)
+        XCTAssertTrue(downloaded)
+        XCTAssertEqual(try Data(contentsOf: dlDest), payloadBytes)
+
+        // Unreachable LAN address fails fast within <= 1.5s budget
+        let unreachableTicket = DesktopLanTicketResponse(
+            ticketId: "lan_dead",
+            secret: secret,
+            expiresAtMs: clock.now() + 60_000,
+            lanAccel: DesktopLanAccelDescriptor(enabled: true, addresses: ["127.0.0.1"], port: 1, spkiFingerprint: fp)
+        )
+        let t0 = Date()
+        let frame = await DesktopLanAccelClient.fetchScreenFrame(ticket: unreachableTicket, timeoutSeconds: 1.5)
+        XCTAssertNil(frame)
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 2.5)
+    }
+
+    func testSSEConnectedPausesLongPollAndDispatchesQueuedDeviceCall() async throws {
+        let suite = "amber.xdev2.loop.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let consent = DesktopDeviceToolConsentStore(defaults: defaults)
+        consent.deviceStatus = true
+        let executor = DesktopDeviceToolExecutor(consentStore: consent)
+        let loop = DesktopCloudDeviceToolLoop(executor: executor, pollWaitSeconds: 1, backoffSeconds: 0.05)
+        let transport = MockDeviceToolLoopTransport()
+
+        loop.attach(transport: transport)
+        loop.setSSEConnected(true)
+        XCTAssertTrue(loop.sseConnected)
+        XCTAssertEqual(loop.state, .live)
+
+        let call = DesktopDeviceCallItem(
+            callId: "sse-call-1",
+            tool: "device_status",
+            args: [:],
+            deadlineAt: Int64(Date().timeIntervalSince1970 * 1_000) + 30_000
+        )
+        loop.enqueueFromSSE(call)
+        // Duplicate callId must be ignored
+        loop.enqueueFromSSE(call)
+
+        try? await Task.sleep(for: .milliseconds(150))
+        let submitted = await transport.submittedCallIds
+        XCTAssertEqual(submitted, ["sse-call-1"])
+        loop.detach()
+    }
+
+    // MARK: - 5. §4 Orchestration Card Persistence & In-Place Multi-Step Updates
+
+    func testOrchestrationCardPersistsAndUpdatesInPlaceAcrossSequentialDeviceCalls() async throws {
+        let suite = "amber.xdev2.orch.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let conv = DesktopConversation(title: "编排测试", messages: [DesktopMessage(role: .user, text: "先拍照再让 Mac 整理")])
+        let storage = DesktopMemoryConversationStorage([conv])
+        final class NoopProvider: DesktopTextProvider {
+            func start(configuration: DesktopProviderConfiguration, apiKey: String, messages: [DesktopMessage], responseID: UUID) throws -> DesktopGeneration {
+                DesktopGeneration()
+            }
+        }
+        let workspace = DesktopWorkspace(settings: settings, storage: storage, provider: NoopProvider(), initialConversations: [conv])
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: MemoryCloudTokens()
+        )
+        store.activeOrchestrationCardInserter = { [weak workspace] card, convHex in
+            await workspace?.persistOrchestrationCard(card, conversationIdHex: convHex) ?? false
+        }
+
+        let convHex = conv.id.uuidString.lowercased()
+        // Step 1
+        let h1 = await store.beginLocalOrchestrationStep(
+            conversationId: convHex,
+            orchestrationId: "orch_demo",
+            orchestrationTitle: "拍合同并整理要点",
+            stepTitle: "手机拍照",
+            targetDeviceId: "ios-1",
+            targetDeviceName: "iPhone",
+            tool: "device_media_latest"
+        )
+        await store.finishLocalOrchestrationStep(
+            handle: h1,
+            response: CrossDeviceCallResponse(callId: "c1", status: "completed", result: .object(["summary": .string("已获取合同照"), "relayId": .string("rly_1")])),
+            errorMessage: nil
+        )
+        // Step 2 -> updates SAME card in-place!
+        let h2 = await store.beginLocalOrchestrationStep(
+            conversationId: convHex,
+            orchestrationId: "orch_demo",
+            orchestrationTitle: "拍合同并整理要点",
+            stepTitle: "Mac 整理重点清单",
+            targetDeviceId: "mac-1",
+            targetDeviceName: "MacBook Pro",
+            tool: "mac_run_task"
+        )
+        await store.finishLocalOrchestrationStep(
+            handle: h2,
+            response: CrossDeviceCallResponse(callId: "c2", status: "completed", result: .object(["summary": .string("已输出 5 条重点")])),
+            errorMessage: nil
+        )
+
+        let updatedConv = try XCTUnwrap(workspace.conversations.first(where: { $0.id == conv.id }))
+        let orchMessages = updatedConv.messages.filter(\.isOrchestrationCard)
+        XCTAssertEqual(orchMessages.count, 1, "Sequential device_call steps must update a single orchestration card in-place")
+        let card = try XCTUnwrap(orchMessages.first?.orchestrationCard)
+        XCTAssertEqual(card.kind, "orchestration")
+        XCTAssertEqual(card.status, .done)
+        XCTAssertEqual(card.payload.steps.count, 2)
+        XCTAssertEqual(card.payload.steps[0].status, .done)
+        XCTAssertEqual(card.payload.steps[0].relayId, "rly_1")
+        XCTAssertEqual(card.payload.steps[1].status, .done)
+        XCTAssertEqual(card.payload.finalResult?.summary, "已输出 5 条重点")
+
+        // Survives JSON round-trip
+        let roundTrip = try DesktopJSON.decode(DesktopConversation.self, from: DesktopJSON.encode(updatedConv))
+        XCTAssertEqual(roundTrip.messages.compactMap(\.orchestrationCard).first, card)
+    }
+
+    // MARK: - 6. D-lite ToolSpecs Announcement & `device_call` Dynamic Description
+
+    func testDLiteToolSpecsAdvertisedAndInjectedIntoDeviceCallDescription() throws {
+        let suite = "amber.xdev2.dlite.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let consent = DesktopDeviceToolConsentStore(defaults: defaults)
+        consent.screenSnapshot = true
+        consent.screenRecord = true
+        consent.macRunTask = true
+        let executor = DesktopDeviceToolExecutor(consentStore: consent)
+        let payload = executor.buildCapabilitiesPayload(appVersion: "2.9.0")
+
+        let specs = try XCTUnwrap(payload.toolSpecs)
+        XCTAssertTrue(specs.contains(where: { $0.name == "screen.record" }))
+        XCTAssertTrue(specs.contains(where: { $0.name == "mac_schedule_control" }))
+        let specsBytes = try JSONEncoder().encode(specs).count
+        XCTAssertLessThanOrEqual(specsBytes, DesktopDeviceToolExecutor.maxToolSpecsBytes)
+
+        let onlineAndroid = DesktopCloudClient.PairedDeviceCapabilitiesSnapshot(
+            deviceId: "and-1",
+            deviceName: "Xiaomi 15",
+            platform: "android",
+            protocol: "device-tool/1",
+            appVersion: "2.9.0",
+            tools: ["screen.record"],
+            consent: ["screen.record": true],
+            live: true,
+            updatedAtMs: 1000,
+            toolSpecs: [
+                DesktopDeviceToolSpec(
+                    name: "screen.record",
+                    description: "录制 Android 虚拟屏短视频",
+                    parameters: .object(["type": .string("object"), "properties": .object(["seconds": .object(["type": .string("integer")])])])
+                )
+            ]
+        )
+        let offlineIOS = DesktopCloudClient.PairedDeviceCapabilitiesSnapshot(
+            deviceId: "ios-off",
+            deviceName: "Offline iPhone",
+            platform: "ios",
+            protocol: "device-tool/1",
+            appVersion: "2.9.0",
+            tools: ["device_status"],
+            consent: ["deviceStatus": true],
+            live: false,
+            updatedAtMs: 1000,
+            toolSpecs: [DesktopDeviceToolSpec(name: "device_status", description: "不应出现在离线列表", parameters: .object([:]))]
+        )
+
+        let decl = DesktopToolRegistry.deviceCallDeclaration(onlineDevices: [onlineAndroid, offlineIOS])
+        XCTAssertTrue(decl.description.contains("Xiaomi 15"))
+        XCTAssertTrue(decl.description.contains("screen.record"))
+        XCTAssertTrue(decl.description.contains("录制 Android 虚拟屏短视频"))
+        XCTAssertFalse(decl.description.contains("Offline iPhone"))
+    }
+
+    // MARK: - 7. F-lite Screen Record Consent, Clamping, <= 8 MiB Gate & Video Card Persistence
+
+    func testFLiteScreenRecordConsentToolApprovalAndVideoCardPersistence() async throws {
+        let suite = "amber.xdev2.flite.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // 1) Consent default OFF, toggles screen.record
+        let consent = DesktopDeviceToolConsentStore(defaults: defaults)
+        let executor = DesktopDeviceToolExecutor(consentStore: consent)
+        XCTAssertEqual(executor.buildCapabilitiesPayload(appVersion: "2.9.0").consent["screen.record"], false)
+        XCTAssertFalse(executor.announcedTools().contains("screen.record"))
+        consent.screenRecord = true
+        XCTAssertEqual(executor.buildCapabilitiesPayload(appVersion: "2.9.0").consent["screen.record"], true)
+        XCTAssertTrue(executor.announcedTools().contains("screen.record"))
+
+        // 2) Single-use approval gate on device_screen_record & device_call(screen.record)
+        XCTAssertTrue(DesktopCrossDevicePhase2ToolNames.requiresSingleApproval("device_screen_record", arguments: "{}"))
+        XCTAssertTrue(DesktopCrossDevicePhase2ToolNames.requiresSingleApproval("device_call", arguments: #"{"tool":"screen.record"}"#))
+        let decl = try XCTUnwrap(DesktopToolRegistry.declarations.first(where: { $0.name == "device_screen_record" }))
+        XCTAssertTrue(decl.needsApproval)
+
+        // 3) Clamping & <= 8 MiB & permission gating via mock backend
+        XCTAssertEqual(DesktopScreenRecorder.clampedSeconds(nil), 10)
+        XCTAssertEqual(DesktopScreenRecorder.clampedSeconds(0), 1)
+        XCTAssertEqual(DesktopScreenRecorder.clampedSeconds(99), 30)
+
+        let deniedRecorder = DesktopScreenRecorder(backend: FakeScreenRecordingBackend(granted: false, requestResult: false, sizeBytes: 1024))
+        do {
+            _ = try await deniedRecorder.record(seconds: 5, promptPermissionOnSpot: true)
+            XCTFail("Expected permissionDenied")
+        } catch let err as DesktopScreenRecordError {
+            XCTAssertEqual(err, .permissionDenied)
+        }
+
+        let oversizedRecorder = DesktopScreenRecorder(backend: FakeScreenRecordingBackend(granted: true, requestResult: true, sizeBytes: DesktopScreenRecorder.maxBytes + 1))
+        do {
+            _ = try await oversizedRecorder.record(seconds: 10, promptPermissionOnSpot: true)
+            XCTFail("Expected exceedsSizeLimit")
+        } catch let err as DesktopScreenRecordError {
+            XCTAssertEqual(err, .exceedsSizeLimit)
+        }
+
+        // 4) Video card JSON matches frozen F-lite addendum schema and round-trips through DesktopMessage
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: MemoryCloudTokens()
+        )
+        store.localScreenRecorder = DesktopScreenRecorder(backend: FakeScreenRecordingBackend(granted: true, requestResult: true, sizeBytes: 1_234_567))
+
+        var capturedCard: CrossDeviceCard?
+        var capturedVideo: DesktopScreenCardVideoPayload?
+        store.activeScreenVideoCardInserter = { card, video, _ in
+            capturedCard = card
+            capturedVideo = video
+            return true
+        }
+        let toolOut = await store.executeRelayAgentTool(
+            name: DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
+            argumentsJSON: #"{"seconds":6}"#,
+            conversationId: UUID().uuidString.lowercased()
+        )
+        let outObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(toolOut.utf8)) as? [String: Any])
+        XCTAssertEqual(outObj["ok"] as? Bool, true)
+        XCTAssertEqual(outObj["localPath"] as? String, "/tmp/fake-screen.mp4")
+        XCTAssertEqual(outObj["sizeBytes"] as? Int, 1_234_567)
+
+        let card = try XCTUnwrap(capturedCard)
+        let video = try XCTUnwrap(capturedVideo)
+        let msg = DesktopMessage.crossDeviceScreenVideoMessage(card: card, video: video)
+        XCTAssertEqual(msg.crossDeviceCard?.kind, .screen)
+        XCTAssertEqual(msg.crossDeviceScreenVideoPayload?.videoRef, "/tmp/fake-screen.mp4")
+        XCTAssertEqual(msg.crossDeviceScreenVideoPayload?.posterRef, "/tmp/fake-poster.jpg")
+        XCTAssertEqual(msg.crossDeviceScreenVideoPayload?.durationMs, 6_000)
+    }
+}
+
+// MARK: - Test Doubles
+
+private final class MemoryCloudTokens: DesktopCloudTokenStore, @unchecked Sendable {
+    private var values: [String: String] = [:]
+    func load(key: String) -> String? { values[key] }
+    @discardableResult func store(key: String, value: String) -> Bool { values[key] = value; return true }
+    @discardableResult func delete(key: String) -> Bool { values.removeValue(forKey: key); return true }
+}
+
+@MainActor
+private final class RecordingNotificationDelivery: DesktopNotificationDelivery {
+    struct Entry { var id: String; var title: String; var body: String; var userInfo: [String: String] }
+    var sent: [Entry] = []
+    func requestAuthorization() async throws -> Bool { true }
+    func isAuthorized() async -> Bool { true }
+    func send(identifier: String, title: String, body: String, userInfo: [String: String]) async throws {
+        sent.append(Entry(id: identifier, title: title, body: body, userInfo: userInfo))
+    }
+}
+
+private final class NoopScheduleActivity: DesktopScheduleActivity {
+    func begin() {}
+    func end() {}
+}
+
+private actor MockMacReportingTransport: DesktopCloudMacReportingTransport {
+    var reportedApprovals: [DesktopMacApprovalReportRequest] = []
+    var lastTasksSnapshot: DesktopMacTasksSnapshotRequest?
+    var lastExternalSessions: DesktopMacExternalSessionsRequest?
+    var return404 = false
+
+    func setReturn404(_ value: Bool) { return404 = value }
+
+    func reportDeviceApproval(_ request: DesktopMacApprovalReportRequest) async throws -> DesktopMacApprovalReportResponse {
+        if return404 { throw DesktopCloudError.notFound }
+        reportedApprovals.append(request)
+        return DesktopMacApprovalReportResponse(id: request.id, status: "pending", createdAtMs: 1000)
+    }
+
+    func resolveApproval(id: String, request: DesktopApprovalResolveRequest, trustedForeground: Bool, biometricVerified: Bool) async throws -> DesktopApprovalResolveResponse {
+        if return404 { throw DesktopCloudError.notFound }
+        return DesktopApprovalResolveResponse(resolved: true, id: id, status: "approved")
+    }
+
+    func putDeviceTasksSnapshot(_ request: DesktopMacTasksSnapshotRequest) async throws -> DesktopMacTasksSnapshotResponse {
+        if return404 { throw DesktopCloudError.notFound }
+        lastTasksSnapshot = request
+        return DesktopMacTasksSnapshotResponse(accepted: true, updatedAtMs: request.sampledAtMs)
+    }
+
+    func postExternalSessions(_ request: DesktopMacExternalSessionsRequest) async throws -> DesktopMacExternalSessionsResponse {
+        if return404 { throw DesktopCloudError.notFound }
+        lastExternalSessions = request
+        return DesktopMacExternalSessionsResponse(accepted: true, count: request.sessions.count)
+    }
+}
+
+private struct FakeScreenRecordingBackend: DesktopScreenRecordingBackend {
+    var granted: Bool
+    var requestResult: Bool
+    var sizeBytes: Int64
+
+    func hasPermission() -> Bool { granted }
+    func requestPermission() -> Bool { requestResult }
+    func recordMainDisplay(seconds: Int, maxBytes: Int64) async throws -> DesktopScreenRecordOutput {
+        DesktopScreenRecordOutput(
+            videoPath: "/tmp/fake-screen.mp4",
+            posterPath: "/tmp/fake-poster.jpg",
+            durationMs: seconds * 1_000,
+            sizeBytes: sizeBytes
+        )
+    }
+}
+
+private actor MockDeviceToolLoopTransport: DesktopCloudDeviceToolTransport {
+    var submittedCallIds: [String] = []
+    func putDeviceCapabilities(_ payload: DesktopDeviceCapabilitiesPayload) async throws {}
+    func pollDeviceCalls(waitSeconds: Int) async throws -> [DesktopDeviceCallItem] {
+        try? await Task.sleep(for: .milliseconds(200))
+        return []
+    }
+    func submitDeviceCallResult(callId: String, payload: DesktopDeviceCallResultPayload) async throws -> Int {
+        submittedCallIds.append(callId)
+        return 200
+    }
+}

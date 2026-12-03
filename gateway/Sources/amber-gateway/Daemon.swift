@@ -62,17 +62,19 @@ final class Daemon {
         registry.prune(now: Date())
         identity = GatewayIdentity.loadOrCreate(at: paths.identity)
 
-        do {
-            // Anyone probing a public address can read the CN, so it carries no owner name. Trust is the SPKI pin.
-            let tls = try TLSIdentity.loadOrCreate(at: paths.tlsIdentity, commonName: "Amber Gateway")
-            let http = try HTTPServer(port: config.port, identity: tls.identity, queue: queue) { [weak self] request, respond in
-                guard let self else { return respond(.error(500, "shutting down")) }
-                handleAPI(request, respond: respond)
+        if config.controlPlaneEnabled {
+            do {
+                // Anyone probing a public address can read the CN, so it carries no owner name. Trust is the SPKI pin.
+                let tls = try TLSIdentity.loadOrCreate(at: paths.tlsIdentity, commonName: "Amber Gateway")
+                let http = try HTTPServer(port: config.port, identity: tls.identity, queue: queue) { [weak self] request, respond in
+                    guard let self else { return respond(.error(500, "shutting down")) }
+                    handleAPI(request, respond: respond)
+                }
+                try http.start()
+                httpServer = http
+            } catch {
+                fail("无法启动 HTTPS 服务（端口 \(config.port)）: \(error)")
             }
-            try http.start()
-            httpServer = http
-        } catch {
-            fail("无法启动 HTTPS 服务（端口 \(config.port)）: \(error)")
         }
 
         queue.sync {

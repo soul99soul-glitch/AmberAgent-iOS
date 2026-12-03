@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 
 // MARK: - Stable Action Router for macOS Cross-Device Cards
@@ -9,6 +10,7 @@ final class DesktopCrossDeviceCardActionRouter {
 
     var onRefreshScreen: ((CrossDeviceCard) async -> Void)?
     var onLoadFile: ((CrossDeviceCard) async -> URL?)?
+    var onLoadMediaRef: ((String, String) async -> URL?)?
     var onOpenFile: ((CrossDeviceCard) -> Void)?
     var onSendFileToAgent: ((CrossDeviceCard) async -> Void)?
     var onResolveApproval: ((CrossDeviceCard, String) async -> Void)?
@@ -50,17 +52,22 @@ struct DesktopCrossDeviceCardView: View, Equatable {
     let card: CrossDeviceCard
     let assistantDisplayName: String
     let highlighted: Bool
+    var videoPayload: DesktopScreenCardVideoPayload? = nil
 
     @State private var isExpanded = false
     @State private var isBusy = false
     @State private var showingFullImage = false
+    @State private var showingVideoSheet = false
     @State private var loadedScreenImage: NSImage?
+    @State private var resolvedVideoURL: URL?
+    @State private var inlineVideoPlayer: AVPlayer?
     @State private var resultImages: [String: NSImage] = [:]
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.card == rhs.card
             && lhs.assistantDisplayName == rhs.assistantDisplayName
             && lhs.highlighted == rhs.highlighted
+            && lhs.videoPayload == rhs.videoPayload
     }
 
     private var effectiveStatus: CrossDeviceCard.Status {
@@ -124,8 +131,35 @@ struct DesktopCrossDeviceCardView: View, Equatable {
             )
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .task(id: card.payload.imageRef) {
-            loadedScreenImage = card.payload.imageRef.flatMap { NSImage(contentsOfFile: $0) }
+        .task(id: "\(card.payload.imageRef ?? "")|\(videoPayload?.posterRef ?? "")|\(videoPayload?.videoRef ?? "")") {
+            let previewRef = card.payload.imageRef ?? videoPayload?.posterRef
+            if let previewRef, !previewRef.isEmpty {
+                if FileManager.default.fileExists(atPath: previewRef) {
+                    loadedScreenImage = NSImage(contentsOfFile: previewRef)
+                } else if let resolved = await DesktopCrossDeviceCardActionRouter.shared.onLoadMediaRef?(previewRef, "image/jpeg") {
+                    loadedScreenImage = NSImage(contentsOfFile: resolved.path)
+                }
+            }
+            if let vRef = videoPayload?.videoRef, !vRef.isEmpty {
+                if FileManager.default.fileExists(atPath: vRef) {
+                    resolvedVideoURL = URL(fileURLWithPath: vRef)
+                } else {
+                    resolvedVideoURL = await DesktopCrossDeviceCardActionRouter.shared.onLoadMediaRef?(vRef, "video/mp4")
+                }
+            }
+        }
+        .onDisappear {
+            inlineVideoPlayer?.pause()
+            inlineVideoPlayer = nil
+        }
+        .sheet(isPresented: $showingVideoSheet) {
+            if let url = resolvedVideoURL {
+                DesktopVideoPlayerSheet(video: DesktopVideoMedia(
+                    url: url.path,
+                    title: card.title,
+                    posterURL: videoPayload?.posterRef
+                ))
+            }
         }
         .sheet(isPresented: $showingFullImage) {
             if let nsImage = loadedScreenImage {
@@ -196,7 +230,94 @@ struct DesktopCrossDeviceCardView: View, Equatable {
     private var cardBody: some View {
         switch card.kind {
         case .screen:
-            if let nsImage = loadedScreenImage {
+            if videoPayload?.hasVideo == true {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.black.opacity(0.88))
+                    if let player = inlineVideoPlayer {
+                        DesktopAVPlayerView(player: player)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    } else {
+                        if let nsImage = loadedScreenImage {
+                            Image(nsImage: nsImage)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(maxWidth: .infinity, maxHeight: 240)
+                                .clipped()
+                        } else {
+                            Image(systemName: "video.fill")
+                                .font(.system(size: 28))
+                                .foregroundStyle(.white.opacity(0.35))
+                        }
+                        LinearGradient(colors: [.black.opacity(0.2), .black.opacity(0.45)], startPoint: .top, endPoint: .bottom)
+                        Button {
+                            Task { await startInlineScreenVideo() }
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(.black.opacity(0.6))
+                                    .frame(width: 48, height: 48)
+                                    .overlay(Circle().strokeBorder(.white.opacity(0.3), lineWidth: 1))
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .offset(x: 1.5)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("播放录屏视频")
+                        VStack {
+                            HStack {
+                                Spacer()
+                                if let ms = videoPayload?.durationMs, ms > 0 {
+                                    Text(DesktopMediaURLResolver.formatDuration(Double(ms) / 1_000.0))
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(.white.opacity(0.95))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(.black.opacity(0.55), in: Capsule())
+                                }
+                            }
+                            Spacer()
+                        }
+                        .padding(8)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 220)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(DesktopTheme.hairline, lineWidth: 1)
+                )
+                HStack(spacing: 8) {
+                    if inlineVideoPlayer != nil {
+                        Button("停止播放") {
+                            inlineVideoPlayer?.pause()
+                            inlineVideoPlayer = nil
+                        }
+                        .buttonStyle(.desktopActionPill)
+                    } else {
+                        Button(isBusy ? "加载中…" : "播放视频") {
+                            Task { await startInlineScreenVideo() }
+                        }
+                        .buttonStyle(.desktopProminent)
+                        .disabled(isBusy)
+                    }
+                    Button("大窗播放") {
+                        Task {
+                            await ensureVideoURLResolved()
+                            if resolvedVideoURL != nil {
+                                inlineVideoPlayer?.pause()
+                                inlineVideoPlayer = nil
+                                showingVideoSheet = true
+                            }
+                        }
+                    }
+                    .buttonStyle(.desktopActionPill)
+                    .disabled(isBusy)
+                }
+            } else if let nsImage = loadedScreenImage {
                 Button { showingFullImage = true } label: {
                     Image(nsImage: nsImage)
                         .resizable()
@@ -223,21 +344,23 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                 .padding(.vertical, 10)
                 .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            HStack(spacing: 8) {
-                if loadedScreenImage != nil {
-                    Button("查看大图") { showingFullImage = true }
-                        .buttonStyle(.desktopActionPill)
-                }
-                Button(isBusy ? "刷新中…" : "再看一次") {
-                    guard !isBusy else { return }
-                    isBusy = true
-                    Task {
-                        await DesktopCrossDeviceCardActionRouter.shared.onRefreshScreen?(card)
-                        isBusy = false
+            if videoPayload?.hasVideo != true {
+                HStack(spacing: 8) {
+                    if loadedScreenImage != nil {
+                        Button("查看大图") { showingFullImage = true }
+                            .buttonStyle(.desktopActionPill)
                     }
+                    Button(isBusy ? "刷新中…" : "再看一次") {
+                        guard !isBusy else { return }
+                        isBusy = true
+                        Task {
+                            await DesktopCrossDeviceCardActionRouter.shared.onRefreshScreen?(card)
+                            isBusy = false
+                        }
+                    }
+                    .buttonStyle(.desktopProminent)
+                    .disabled(isBusy)
                 }
-                .buttonStyle(.desktopProminent)
-                .disabled(isBusy)
             }
 
         case .result:
@@ -365,42 +488,28 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if effectiveStatus == .pending {
-                if card.payload.requiresLocalApproval == true {
-                    HStack(spacing: 6) {
-                        Image(systemName: "laptopcomputer")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Text("请到 Mac 上处理")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .foregroundStyle(DesktopTheme.accentInk)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(DesktopTheme.honeySoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(DesktopTheme.honeyEdge, lineWidth: 0.75))
-                } else {
-                    HStack(spacing: 8) {
-                        Button("批准") {
-                            guard !isBusy else { return }
-                            isBusy = true
-                            Task {
-                                await DesktopCrossDeviceCardActionRouter.shared.onResolveApproval?(card, "approve")
-                                isBusy = false
-                            }
+                HStack(spacing: 8) {
+                    Button("批准") {
+                        guard !isBusy else { return }
+                        isBusy = true
+                        Task {
+                            await DesktopCrossDeviceCardActionRouter.shared.onResolveApproval?(card, "approve")
+                            isBusy = false
                         }
-                        .buttonStyle(.desktopProminent)
-                        .disabled(isBusy)
+                    }
+                    .buttonStyle(.desktopProminent)
+                    .disabled(isBusy)
 
-                        Button("拒绝", role: .destructive) {
-                            guard !isBusy else { return }
-                            isBusy = true
-                            Task {
-                                await DesktopCrossDeviceCardActionRouter.shared.onResolveApproval?(card, "deny")
-                                isBusy = false
-                            }
+                    Button("拒绝", role: .destructive) {
+                        guard !isBusy else { return }
+                        isBusy = true
+                        Task {
+                            await DesktopCrossDeviceCardActionRouter.shared.onResolveApproval?(card, "deny")
+                            isBusy = false
                         }
-                        .buttonStyle(DesktopCrossDeviceDestructivePillStyle())
-                        .disabled(isBusy)
                     }
+                    .buttonStyle(DesktopCrossDeviceDestructivePillStyle())
+                    .disabled(isBusy)
                 }
             }
 
@@ -437,6 +546,226 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(DesktopTheme.inkTertiary)
             }
+        }
+    }
+
+    private func ensureVideoURLResolved() async {
+        if resolvedVideoURL != nil { return }
+        guard let vRef = videoPayload?.videoRef, !vRef.isEmpty else { return }
+        isBusy = true
+        defer { isBusy = false }
+        if FileManager.default.fileExists(atPath: vRef) {
+            resolvedVideoURL = URL(fileURLWithPath: vRef)
+        } else {
+            resolvedVideoURL = await DesktopCrossDeviceCardActionRouter.shared.onLoadMediaRef?(vRef, "video/mp4")
+        }
+    }
+
+    private func startInlineScreenVideo() async {
+        await ensureVideoURLResolved()
+        guard let url = resolvedVideoURL else { return }
+        inlineVideoPlayer?.pause()
+        let player = AVPlayer(url: url)
+        inlineVideoPlayer = player
+        player.play()
+    }
+}
+
+// MARK: - §4 Unified Cross-Device Orchestration Card View (`kind = "orchestration"`)
+
+struct DesktopOrchestrationCardView: View, Equatable {
+    let card: DesktopOrchestrationCard
+    let assistantDisplayName: String
+    let highlighted: Bool
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.card == rhs.card
+            && lhs.assistantDisplayName == rhs.assistantDisplayName
+            && lhs.highlighted == rhs.highlighted
+    }
+
+    private var statusColor: Color {
+        switch card.status {
+        case .done: DesktopTheme.success
+        case .pending, .running: DesktopTheme.accent
+        case .failed: DesktopTheme.danger
+        case .expired: DesktopTheme.inkTertiary
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 7) {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [DesktopTheme.accent, DesktopTheme.honeyEdge],
+                            center: .topLeading,
+                            startRadius: 0,
+                            endRadius: 8
+                        )
+                    )
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(card.attributedAuthorName(baseName: assistantDisplayName))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+                    .lineLimit(1)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 9) {
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.accent)
+                        .frame(width: 24, height: 24)
+                        .background(DesktopTheme.honeySoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .accessibilityHidden(true)
+                    Text(card.title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.ink)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Text(card.statusDisplayText)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(statusColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(statusColor.opacity(0.12), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(card.payload.steps.enumerated()), id: \.element.id) { idx, step in
+                        HStack(alignment: .top, spacing: 8) {
+                            stepStatusGlyph(step.status)
+                                .frame(width: 16, height: 16)
+                                .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("\(idx + 1). \(step.title)")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(DesktopTheme.ink)
+                                    Text("· \(step.targetDeviceName)")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(DesktopTheme.inkTertiary)
+                                    Spacer(minLength: 4)
+                                    Text(step.status.displayText)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(stepStatusColor(step.status))
+                                }
+                                if let summary = step.outputSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                                    Text(summary)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(DesktopTheme.inkSecondary)
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+
+                if let finalResult = card.payload.finalResult {
+                    let trimmed = finalResult.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        Divider()
+                        Text(trimmed)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(DesktopTheme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                    if let attachments = finalResult.attachments, !attachments.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(attachments, id: \.relayId) { att in
+                                Button {
+                                    let fileCard = CrossDeviceCard(
+                                        kind: .file,
+                                        cardId: "orch:att:\(att.relayId)",
+                                        sourceDeviceId: card.sourceDeviceId,
+                                        sourceDeviceName: card.sourceDeviceName,
+                                        title: att.name,
+                                        status: .done,
+                                        createdAt: card.createdAt,
+                                        payload: CrossDeviceCardPayload(
+                                            name: att.name,
+                                            mimeType: att.mimeType,
+                                            relayId: att.relayId
+                                        )
+                                    )
+                                    DesktopCrossDeviceCardActionRouter.shared.onOpenFile?(fileCard)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: att.mimeType.hasPrefix("image/") ? "photo" : "doc.text")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(DesktopTheme.accent)
+                                        Text(att.name)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(DesktopTheme.ink)
+                                            .lineLimit(1)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: 560, alignment: .leading)
+            .background(DesktopTheme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(highlighted ? DesktopTheme.accent : DesktopTheme.hairline, lineWidth: highlighted ? 1.5 : 1)
+            )
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func stepStatusGlyph(_ status: DesktopOrchestrationStepStatus) -> some View {
+        switch status {
+        case .pending:
+            Image(systemName: "circle")
+                .font(.system(size: 11.5))
+                .foregroundStyle(DesktopTheme.inkTertiary)
+        case .running:
+            ProgressView()
+                .controlSize(.mini)
+        case .waitingApproval:
+            Image(systemName: "hand.raised.fill")
+                .font(.system(size: 11.5))
+                .foregroundStyle(DesktopTheme.accent)
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 12.5))
+                .foregroundStyle(DesktopTheme.success)
+        case .failed:
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 12.5))
+                .foregroundStyle(DesktopTheme.danger)
+        case .skipped:
+            Image(systemName: "minus.circle")
+                .font(.system(size: 12))
+                .foregroundStyle(DesktopTheme.inkTertiary)
+        }
+    }
+
+    private func stepStatusColor(_ status: DesktopOrchestrationStepStatus) -> Color {
+        switch status {
+        case .done: DesktopTheme.success
+        case .running, .waitingApproval: DesktopTheme.accent
+        case .failed: DesktopTheme.danger
+        case .pending, .skipped: DesktopTheme.inkTertiary
         }
     }
 }

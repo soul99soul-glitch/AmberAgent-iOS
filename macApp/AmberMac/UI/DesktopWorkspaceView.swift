@@ -108,6 +108,12 @@ struct DesktopWorkspaceView: View {
                     .transition(.opacity)
                 } else {
                     VStack(spacing: 0) {
+                        if let pointer = workspace.handoffSourcePointer(for: workspace.selectedID),
+                           let store = workspace.cloudSelf,
+                           store.connection != nil,
+                           store.cloudFeatureAvailability.handoffSupported {
+                            handoffReturnResultBar(pointer: pointer, store: store)
+                        }
                         if workspace.isLoading {
                             ProgressView("正在读取会话…").frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else if workspace.isLoadingSelectedConversation {
@@ -572,6 +578,26 @@ struct DesktopWorkspaceView: View {
                 Spacer()
 
                 Menu {
+                    if let store = workspace.cloudSelf,
+                       store.connection != nil,
+                       store.cloudFeatureAvailability.handoffSupported,
+                       workspace.hasSelectedConversation {
+                        let otherDevices = store.pairedDeviceListEntries.filter { $0.deviceId != store.connection?.deviceId }
+                        if otherDevices.count == 1, let single = otherDevices.first {
+                            Button("接力到 \(single.name)", systemImage: "arrow.triangle.branch") {
+                                handoffCurrentConversation(to: single.deviceId, store: store)
+                            }
+                        } else if !otherDevices.isEmpty {
+                            Menu("接力当前对话到…", systemImage: "arrow.triangle.branch") {
+                                ForEach(otherDevices) { device in
+                                    Button("\(device.name)\(device.online ? " · 在线" : "")") {
+                                        handoffCurrentConversation(to: device.deviceId, store: store)
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                    }
                     Button("导入会话…", systemImage: "square.and.arrow.down") { DesktopFileActions.importConversation(workspace) }
                         .disabled(workspace.isLoading)
                     Menu("导出当前会话", systemImage: "square.and.arrow.up") { exportActions }
@@ -635,6 +661,15 @@ struct DesktopWorkspaceView: View {
         store.boundPersonalTodoStore = workspace.personalTodos
         store.activeCrossDeviceCardInserter = { [weak workspace] card, conversationId in
             await workspace?.persistCrossDeviceCard(card, conversationIdHex: conversationId) ?? false
+        }
+        store.activeScreenVideoCardInserter = { [weak workspace] card, video, conversationId in
+            await workspace?.persistScreenVideoCard(card, video: video, conversationIdHex: conversationId) ?? false
+        }
+        store.activeOrchestrationCardInserter = { [weak workspace] card, conversationId in
+            await workspace?.persistOrchestrationCard(card, conversationIdHex: conversationId) ?? false
+        }
+        store.activeReturnResultHandoffHandler = { [weak workspace] handoff in
+            await workspace?.applyReturnResultHandoff(handoff) ?? false
         }
         store.activeCrossDeviceCardStatusUpdater = { [weak workspace] cardId, status in
             workspace?.updateCrossDeviceCardStatus(cardId: cardId, status: status)
@@ -720,6 +755,9 @@ struct DesktopWorkspaceView: View {
         router.onLoadFile = { [weak store] card in
             await Self.resolveCrossDeviceFileURL(for: card, store: store)
         }
+        router.onLoadMediaRef = { [weak store] ref, mimeType in
+            await Self.resolveCrossDeviceMediaRef(ref: ref, fallbackMimeType: mimeType, store: store)
+        }
         router.onOpenFile = { [weak store] card in
             Task { @MainActor in
                 guard let url = await Self.resolveCrossDeviceFileURL(for: card, store: store) else { return }
@@ -794,6 +832,81 @@ struct DesktopWorkspaceView: View {
             preferredName: full.filename ?? card.payload.name ?? "cross-device-file"
         )
         return path.isEmpty ? nil : URL(fileURLWithPath: path)
+    }
+
+    private static func resolveCrossDeviceMediaRef(
+        ref: String,
+        fallbackMimeType: String,
+        store: DesktopCloudSelfStore?
+    ) async -> URL? {
+        let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if FileManager.default.fileExists(atPath: trimmed) {
+            return URL(fileURLWithPath: trimmed)
+        }
+        guard let client = store?.activeCloudClient,
+              let full = try? await client.getRelayItem(id: trimmed) else {
+            return nil
+        }
+        let data = full.dataBase64.flatMap { Data(base64Encoded: $0) }
+        guard let data, !data.isEmpty else { return nil }
+        let mime = full.mimeType.isEmpty ? fallbackMimeType : full.mimeType
+        let path = DesktopCloudSelfStore.persistCrossDeviceMedia(
+            data: data,
+            mimeType: mime,
+            preferredName: full.filename ?? "media-\(trimmed.prefix(8))"
+        )
+        return path.isEmpty ? nil : URL(fileURLWithPath: path)
+    }
+
+    private func handoffCurrentConversation(to targetDeviceId: String?, store: DesktopCloudSelfStore) {
+        Task {
+            guard let base = await store.activeConversationFullHandoffProvider?(targetDeviceId, nil, workspace.selectedID?.uuidString.lowercased()) else {
+                store.notice = .init(text: "暂时无法准备当前对话的接力内容", isError: true)
+                return
+            }
+            let req = DesktopPhase2HandoffCreateRequest(from: base, kind: .continue, targetConversationId: nil)
+            _ = await store.createPhase2ConversationHandoff(req)
+        }
+    }
+
+    @ViewBuilder
+    private func handoffReturnResultBar(pointer: DesktopHandoffSourcePointer, store: DesktopCloudSelfStore) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(DesktopTheme.accent)
+            Text("来自 \(pointer.sourceDeviceName)")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(DesktopTheme.inkSecondary)
+            Spacer()
+            Button("把结果带回 \(pointer.sourceDeviceName)") {
+                Task {
+                    guard let convId = workspace.selectedID?.uuidString.lowercased(),
+                          let base = await store.activeConversationFullHandoffProvider?(pointer.sourceDeviceId, nil, convId) else {
+                        store.notice = .init(text: "暂时无法整理结果，请重试", isError: true)
+                        return
+                    }
+                    let req = DesktopPhase2HandoffCreateRequest(
+                        from: base,
+                        kind: .returnResult,
+                        targetConversationId: pointer.sourceConversationId.isEmpty ? nil : pointer.sourceConversationId
+                    )
+                    _ = await store.createPhase2ConversationHandoff(req)
+                }
+            }
+            .buttonStyle(.desktopTintedPill)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(DesktopTheme.card.opacity(0.92), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(DesktopTheme.hairline, lineWidth: 1)
+        )
+        .frame(maxWidth: DesktopTheme.contentWidth)
+        .padding(.horizontal, 24)
+        .padding(.top, 8)
     }
 
     private var windowTitle: String {

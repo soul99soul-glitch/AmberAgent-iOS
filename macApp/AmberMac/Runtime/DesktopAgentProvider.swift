@@ -137,10 +137,15 @@ import CryptoKit
             }
             if declaration.name == DesktopMessageReactionTool.toolName { return context.applyLocalReaction != nil }
             if declaration.name == VoiceCallTool.name { return context.executeVoiceCall != nil }
-            if CrossDeviceToolNames.allToolNames.contains(declaration.name) {
+            if DesktopCrossDevicePhase2ToolNames.isCrossDeviceTool(declaration.name) {
                 return context.executeRelayTool != nil
             }
             return !context.isSpecialistBot || declaration.name != "agent_soul_update"
+        }
+        // D-lite: augment `device_call` description with every online device's toolSpecs.
+        if !context.onlineDevicesForToolSpecs.isEmpty,
+           let idx = declarations.firstIndex(where: { $0.name == CrossDeviceToolNames.deviceCall }) {
+            declarations[idx] = DesktopToolRegistry.deviceCallDeclaration(onlineDevices: context.onlineDevicesForToolSpecs)
         }
         if !context.toolsEnabled, context.executeVoiceCall != nil {
             declarations.append(DesktopToolRegistry.voiceCallDeclaration)
@@ -160,6 +165,7 @@ import CryptoKit
                                  CrossDeviceToolNames.deviceList,
                                  CrossDeviceToolNames.deviceCall,
                                  CrossDeviceToolNames.deviceScreenSnapshot,
+                                 DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
                                  CrossDeviceToolNames.deviceSendFile,
                                  CrossDeviceToolNames.handoffToDevice,
                                  CrossDeviceToolNames.delegateTo,
@@ -694,7 +700,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             arguments: tool.input,
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
         )
-        let singleApproval = CrossDeviceToolNames.requiresSingleApproval(tool.toolName, arguments: tool.input)
+        let singleApproval = DesktopCrossDevicePhase2ToolNames.requiresSingleApproval(tool.toolName, arguments: tool.input)
         let approval = singleApproval || ((effect == .sideEffect || effect == .idempotent)
             && !Self.approvalFreeResidentTools.contains(tool.toolName))
         let autoApproved = approval && !singleApproval
@@ -805,7 +811,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             case VoiceCallTool.name:
                 guard let executeVoiceCall else { return .failed("当前会话不支持语音通话控制。") }
                 output = await executeVoiceCall(tool.input)
-            case let name where CrossDeviceToolNames.allToolNames.contains(name):
+            case let name where DesktopCrossDevicePhase2ToolNames.isCrossDeviceTool(name):
                 guard let executeRelayTool else { return .failed("当前未配对云端，无法使用跨设备能力。") }
                 output = await executeRelayTool(name, tool.input)
                 if let image = CrossDeviceToolNames.imageOutputURL(name, output: output) {

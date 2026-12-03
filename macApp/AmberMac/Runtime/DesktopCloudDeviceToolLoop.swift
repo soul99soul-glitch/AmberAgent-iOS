@@ -28,6 +28,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
     private(set) var state: ConnectionState = .stopped
     private(set) var handledCallsCount = 0
     private(set) var lastPollAt: Date?
+    private(set) var sseConnected = false
 
     let executor: DesktopDeviceToolExecutor
     @ObservationIgnored private var transport: (any DesktopCloudDeviceToolTransport)?
@@ -62,7 +63,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         }
     }
 
-    var isRunning: Bool { loopTask != nil }
+    var isRunning: Bool { loopTask != nil || sseConnected }
 
     func attach(transport: any DesktopCloudDeviceToolTransport) {
         stop()
@@ -95,7 +96,41 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         lastAnnouncement?.cancel()
         lastAnnouncement = nil
         needsAnnouncement = true
+        sseConnected = false
         state = .stopped
+    }
+
+    /// §2.2: While SSE `/v2/events/stream` is connected, pause the redundant 25s long-poll
+    /// loop (`GET /v2/devices/self/calls?wait=25`) and receive calls directly via `enqueueFromSSE(_:)`.
+    func setSSEConnected(_ connected: Bool) {
+        guard sseConnected != connected else { return }
+        sseConnected = connected
+        guard transport != nil else { return }
+        if connected {
+            loopTask?.cancel()
+            loopTask = nil
+            state = .live
+            Task { @MainActor [weak self] in
+                await self?.announceCapabilities()
+            }
+        } else if state != .stopped && state != .revoked {
+            needsAnnouncement = true
+            start()
+        }
+    }
+
+    /// Dispatches a `device_call.queued` item delivered over SSE through the exact same executor & dedupe path.
+    func enqueueFromSSE(_ item: DesktopDeviceCallItem) {
+        guard let transport, state != .stopped, state != .revoked else { return }
+        guard !seenCallIds.contains(item.callId) else { return }
+        seenCallIds.append(item.callId)
+        if seenCallIds.count > 256 { seenCallIds.removeFirst() }
+        let gen = generation
+        lastPollAt = Date()
+        Task { @MainActor [weak self] in
+            guard let self, self.generation == gen else { return }
+            await self.handle(item, transport: transport, generation: gen)
+        }
     }
 
     func announceCapabilities() async {

@@ -299,8 +299,10 @@ extension DesktopCloudClient {
 /// and legacy `HandoffItem` (`recentMessages`, `conversationId`, `host`).
 struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
     var id: String
+    var kind: String? = nil
     var conversationId: String? = nil
     var sourceConversationId: String? = nil
+    var targetConversationId: String? = nil
     var host: String = "cloud"
     var title: String? = nil
     var summary: String
@@ -314,16 +316,22 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
     var createdAtMs: Int64
     var expiresAtMs: Int64
 
+    var isReturnResult: Bool {
+        kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == DesktopHandoffKind.returnResult.rawValue
+    }
+
     private enum CodingKeys: String, CodingKey {
-        case id, conversationId, sourceConversationId, host, title, summary
+        case id, kind, conversationId, sourceConversationId, targetConversationId, host, title, summary
         case recentMessages, messages, pendingTask, sourceDeviceId, sourceDeviceName
         case sourcePlatform, targetDeviceId, createdAtMs, expiresAtMs
     }
 
     init(
         id: String,
+        kind: String? = nil,
         conversationId: String? = nil,
         sourceConversationId: String? = nil,
+        targetConversationId: String? = nil,
         host: String = "cloud",
         title: String? = nil,
         summary: String,
@@ -338,8 +346,10 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
         expiresAtMs: Int64
     ) {
         self.id = id
+        self.kind = kind
         self.conversationId = conversationId
         self.sourceConversationId = sourceConversationId
+        self.targetConversationId = targetConversationId
         self.host = host
         self.title = title
         self.summary = summary
@@ -357,8 +367,10 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
     init(legacy: HandoffItem) {
         self.init(
             id: legacy.id,
+            kind: DesktopHandoffKind.continue.rawValue,
             conversationId: legacy.conversationId,
             sourceConversationId: legacy.conversationId,
+            targetConversationId: nil,
             host: legacy.host,
             title: legacy.title,
             summary: legacy.summary,
@@ -377,8 +389,10 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind)
         conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId)
         sourceConversationId = try c.decodeIfPresent(String.self, forKey: .sourceConversationId)
+        targetConversationId = try c.decodeIfPresent(String.self, forKey: .targetConversationId)
         host = try c.decodeIfPresent(String.self, forKey: .host) ?? "cloud"
         title = try c.decodeIfPresent(String.self, forKey: .title)
         summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
@@ -501,16 +515,13 @@ extension DesktopCloudSelfStore {
         reason: String? = nil
     ) async -> Bool {
         guard let client = activeCloudClient, let connection, pendingCrossDeviceApprovals.contains(item) else { return false }
-        if item.requiresLocalApproval {
-            notice = .init(text: "该高风险操作需在目标设备本机核对后批准", isError: true)
-            return false
-        }
         guard !busyCrossDeviceApprovalIds.contains(item.id) else { return false }
         busyCrossDeviceApprovalIds.insert(item.id)
         defer { if activeCloudClient === client { busyCrossDeviceApprovalIds.remove(item.id) } }
 
+        // D6 (2026-12-04 frozen): allow remote approval of L3 / requiresLocalApproval when foreground + biometric verified.
         var biometricVerified = false
-        if decision == "approve", item.isHighRiskOrL3 {
+        if decision == "approve", item.isHighRiskOrL3 || item.requiresLocalApproval {
             guard NSApp.isActive else { return false }
             let context = LAContext()
             biometricVerified = (try? await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
@@ -865,6 +876,41 @@ extension DesktopCloudSelfStore {
         remoteScreenPeekStatus = "正在获取屏幕画面…"
         defer { if activeCloudClient === client { isPeekingRemoteScreen = false } }
         do {
+            // §3.3: Prefer LAN direct acceleration (1.5s connect timeout) when peer advertises lanAccel; silently fallback to cloud.
+            if let requestedId = deviceId,
+               let peer = pairedDevicesCapabilities.first(where: { $0.deviceId == requestedId }),
+               let lan = peer.lanAccel, lan.enabled,
+               phase2FeatureAvailability.lanTicketSupported {
+                do {
+                    let ticket = try await client.issueLanTicket(
+                        targetDeviceId: requestedId,
+                        request: DesktopLanTicketRequest(scope: "screen_peek")
+                    )
+                    if let lanData = await DesktopLanAccelClient.fetchScreenFrame(ticket: ticket, maxEdgePx: 1280) {
+                        let saved = Self.persistCrossDeviceMedia(
+                            data: lanData,
+                            mimeType: "image/jpeg",
+                            preferredName: "screen-\(requestedId.prefix(8))"
+                        )
+                        if !saved.isEmpty {
+                            remoteScreenPeekDeviceName = peer.deviceName
+                            remoteScreenPeekImageData = lanData
+                            remoteScreenPeekStatus = "已更新 \(peer.deviceName) 画面"
+                            return .success(RemoteScreenSnapshotResult(
+                                imageData: lanData,
+                                mimeType: "image/jpeg",
+                                deviceId: requestedId,
+                                deviceName: peer.deviceName,
+                                savedPath: saved
+                            ))
+                        }
+                    }
+                } catch DesktopCloudError.notFound {
+                    phase2FeatureAvailability.lanTicketSupported = false
+                } catch {
+                    // Transparently fallback to cloud screen-peek.
+                }
+            }
             let response = try await client.requestRemoteScreenPeek(
                 deviceId: deviceId,
                 maxEdgePx: 1280,
@@ -1011,6 +1057,18 @@ extension DesktopCloudSelfStore {
                     }
                 }
                 for item in response.handoffs where resetVisibleHandoffs {
+                    if item.isReturnResult {
+                        let cardId = "handoff:return:\(item.id)"
+                        guard cardHistory[cardId] == nil else { continue }
+                        if let handler = activeReturnResultHandoffHandler, await handler(item) {
+                            guard activeCloudClient === client, !Task.isCancelled else { return false }
+                            cardHistory[cardId] = item.expiresAtMs
+                            _ = await dismissUnifiedIncomingHandoff(id: item.id)
+                        } else {
+                            cardsSaved = false
+                        }
+                        continue
+                    }
                     let cardId = "handoff:in:\(item.id)"
                     guard cardHistory[cardId] == nil else { continue }
                     let card = CrossDeviceCard(
@@ -1093,9 +1151,15 @@ extension DesktopCloudSelfStore {
     }
 
     func startForegroundCrossDeviceInboxPolling() {
+        // §2.2: When SSE is connected, stop redundant 10s inbox polling.
+        if sseState == .connected {
+            stopForegroundCrossDeviceInboxPolling()
+            return
+        }
         guard crossDeviceInboxPollingTask == nil else { return }
         crossDeviceInboxPollingTask = Task { @MainActor [weak self] in
             while let self, !Task.isCancelled {
+                if self.sseState == .connected { break }
                 await self.pollDelegatedResults()
                 if self.activeCloudClient != nil {
                     if self.cloudFeatureAvailability.crossDeviceInboxSupported {
@@ -1107,6 +1171,7 @@ extension DesktopCloudSelfStore {
                 }
                 try? await Task.sleep(for: .seconds(10))
             }
+            if let self { self.crossDeviceInboxPollingTask = nil }
         }
     }
 
@@ -1131,6 +1196,7 @@ extension DesktopCloudSelfStore {
             case let m where m.contains("png"): ext = "png"
             case let m where m.contains("jpeg"), let m where m.contains("jpg"): ext = "jpg"
             case let m where m.contains("webp"): ext = "webp"
+            case let m where m.contains("mp4"), let m where m.contains("video"): ext = "mp4"
             case let m where m.contains("pdf"): ext = "pdf"
             case let m where m.contains("wordprocessingml"): ext = "docx"
             case let m where m.contains("plain"): ext = "txt"
@@ -1232,23 +1298,17 @@ struct DesktopCrossDeviceApprovalsBanner: View {
                 }
             } else {
                 HStack(spacing: 8) {
-                    if item.requiresLocalApproval {
-                        Text("请到 Mac 上处理")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                    } else {
-                        Button("批准") {
-                            Task { _ = await store.resolveCrossDeviceApproval(item: item, decision: "approve") }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(busy)
-                        Button("拒绝") {
-                            Task { _ = await store.resolveCrossDeviceApproval(item: item, decision: "deny") }
-                        }
-                        .controlSize(.small)
-                        .disabled(busy)
+                    Button("批准") {
+                        Task { _ = await store.resolveCrossDeviceApproval(item: item, decision: "approve") }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(busy)
+                    Button("拒绝") {
+                        Task { _ = await store.resolveCrossDeviceApproval(item: item, decision: "deny") }
+                    }
+                    .controlSize(.small)
+                    .disabled(busy)
                 }
             }
         }

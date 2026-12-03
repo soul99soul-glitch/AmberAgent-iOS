@@ -15,10 +15,13 @@ struct DesktopDeviceCapabilitiesPayload: Codable, Equatable, Sendable {
     var accountBinding: String?
     var lastReadAtMs: Int64?
     var lastErrorCategory: String?
+    var toolSpecs: [DesktopDeviceToolSpec]? = nil
+    var lanAccel: DesktopLanAccelDescriptor? = nil
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol"
         case appVersion, platform, tools, consent, mailModelDestination, accountBinding, lastReadAtMs, lastErrorCategory
+        case toolSpecs, lanAccel
     }
 }
 
@@ -112,6 +115,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         var deviceStatus: Bool = false
         var clipboard: Bool = false
         var screenSnapshot: Bool = false
+        var screenRecord: Bool = false
         var macRunTask: Bool = false
         var macOpenUrl: Bool = false
         var gmailAccountBinding: String = ""
@@ -128,7 +132,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
 
         private enum CodingKeys: String, CodingKey {
             case mailRead, mailWatch, calendar, reminders, history, memory, deviceStatus, clipboard
-            case screenSnapshot, macRunTask, macOpenUrl
+            case screenSnapshot, screenRecord, macRunTask, macOpenUrl
             case gmailAccountBinding, mailModelDestination, gwsExecutablePath
             case lastSuccessAtMs, lastFailureCategory, lastFailureAtMs
             case mailPausedReason, lastFullMailWatchCheckAtMs, mailWatchGapNotice
@@ -145,6 +149,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             deviceStatus = try c.decodeIfPresent(Bool.self, forKey: .deviceStatus) ?? false
             clipboard = try c.decodeIfPresent(Bool.self, forKey: .clipboard) ?? false
             screenSnapshot = try c.decodeIfPresent(Bool.self, forKey: .screenSnapshot) ?? false
+            screenRecord = try c.decodeIfPresent(Bool.self, forKey: .screenRecord) ?? false
             macRunTask = try c.decodeIfPresent(Bool.self, forKey: .macRunTask) ?? false
             macOpenUrl = try c.decodeIfPresent(Bool.self, forKey: .macOpenUrl) ?? false
             mailModelDestination = try c.decodeIfPresent(String.self, forKey: .mailModelDestination)
@@ -226,6 +231,10 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         get { state.screenSnapshot }
         set { update { $0.screenSnapshot = newValue } }
     }
+    var screenRecord: Bool {
+        get { state.screenRecord }
+        set { update { $0.screenRecord = newValue } }
+    }
     var macRunTask: Bool {
         get { state.macRunTask }
         set { update { $0.macRunTask = newValue } }
@@ -245,7 +254,8 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
 
     var anyEnabled: Bool {
         state.mailRead || state.mailWatch || state.calendar || state.reminders || state.history || state.memory
-            || state.deviceStatus || state.clipboard || state.screenSnapshot || state.macRunTask || state.macOpenUrl
+            || state.deviceStatus || state.clipboard || state.screenSnapshot || state.screenRecord
+            || state.macRunTask || state.macOpenUrl
     }
 
     var consentMap: [String: Bool] {
@@ -259,6 +269,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             "deviceStatus": state.deviceStatus,
             "clipboard": state.clipboard,
             "screen.snapshot": state.screenSnapshot,
+            "screen.record": state.screenRecord,
             "mac_run_task": state.macRunTask,
             "mac_open_url": state.macOpenUrl,
         ]
@@ -337,7 +348,11 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
     ]
 
     var uploadScreen: (@MainActor (String, Data) async throws -> String)?
+    var uploadRelayMedia: (@MainActor (_ targetDeviceId: String?, _ kind: String, _ mimeType: String, _ filename: String, _ data: Data) async throws -> String)?
     var runMacTask: (@MainActor (String, String) throws -> String?)?
+    var scheduleControlHandler: (@MainActor ([String: AnySendableValue]) async -> (ok: Bool, result: [String: Any]))?
+    var lanAccelDescriptorProvider: (@MainActor () -> DesktopLanAccelDescriptor?)?
+    var screenRecorder: DesktopScreenRecorder = DesktopScreenRecorder()
 
     let consentStore: DesktopDeviceToolConsentStore
     private let calendarService: (any DesktopCalendarService)?
@@ -402,22 +417,69 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
     func announcedTools() -> [String] {
         var tools = Self.localAllowedL1Tools
         if consentStore.screenSnapshot { tools.insert("screen.snapshot") }
-        if consentStore.macRunTask { tools.insert("mac_run_task") }
+        if consentStore.screenRecord { tools.insert("screen.record") }
+        if consentStore.macRunTask {
+            tools.insert("mac_run_task")
+            tools.insert("mac_schedule_control")
+        }
         if consentStore.macOpenUrl { tools.insert("mac_open_url") }
         return tools.sorted()
     }
 
+    static let maxToolSpecsBytes = 16 * 1024
+
+    func buildToolSpecs(for tools: [String]) -> [DesktopDeviceToolSpec] {
+        let catalog = Self.macToolSpecCatalog
+        var specs: [DesktopDeviceToolSpec] = []
+        let encoder = JSONEncoder()
+        for tool in tools {
+            guard let spec = catalog[tool] else { continue }
+            var candidate = specs
+            candidate.append(spec)
+            if let data = try? encoder.encode(candidate), data.count <= Self.maxToolSpecsBytes {
+                specs = candidate
+            } else {
+                break
+            }
+        }
+        return specs
+    }
+
     func buildCapabilitiesPayload(appVersion: String) -> DesktopDeviceCapabilitiesPayload {
-        DesktopDeviceCapabilitiesPayload(
+        let tools = announcedTools()
+        let specs = buildToolSpecs(for: tools)
+        return DesktopDeviceCapabilitiesPayload(
             appVersion: appVersion,
             platform: "macos",
-            tools: announcedTools(),
+            tools: tools,
             consent: consentStore.consentMap,
             mailModelDestination: consentStore.consentMap["mailRead"] == true ? consentStore.state.mailModelDestination : nil,
             accountBinding: consentStore.consentMap["mailRead"] == true ? consentStore.gmailAccountBinding : nil,
             lastReadAtMs: consentStore.latestSuccessAtMs(),
-            lastErrorCategory: consentStore.latestFailureCategory()
+            lastErrorCategory: consentStore.latestFailureCategory(),
+            toolSpecs: specs.isEmpty ? nil : specs,
+            lanAccel: lanAccelDescriptorProvider?()
         )
+    }
+
+    /// Captures a main-display JPEG frame when `screen.snapshot` consent and macOS screen recording permission are granted.
+    func captureScreenJPEG(maxEdgePx: Int = 1280) async -> Data? {
+        guard consentStore.screenSnapshot, CGPreflightScreenCaptureAccess() else { return nil }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else { return nil }
+            let configuration = SCStreamConfiguration()
+            let edge = min(2048, max(256, maxEdgePx))
+            let scale = min(1, Double(edge) / Double(max(display.width, display.height)))
+            configuration.width = max(1, Int(Double(display.width) * scale))
+            configuration.height = max(1, Int(Double(display.height) * scale))
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+            guard consentStore.screenSnapshot else { return nil }
+            return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.72])
+        } catch {
+            return nil
+        }
     }
 
     func execute(_ call: DesktopDeviceCallItem) async -> DesktopDeviceCallResultPayload {
@@ -432,7 +494,9 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         let allowed = Self.localAllowedL1Tools.contains(call.tool)
             || call.tool == "mac_open_url"
             || call.tool == "mac_run_task"
+            || call.tool == "mac_schedule_control"
             || call.tool == "screen.snapshot"
+            || call.tool == "screen.record"
         guard allowed else {
             return finish(status: "unsupported", result: ["reason": "not_in_local_l1_table"])
         }
@@ -557,6 +621,66 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
                 return finish("ok", ["accepted": true, "workItemId": workItemId])
             } catch {
                 return finish("error", ["message": "Mac 暂时无法接手任务"])
+            }
+        case "mac_schedule_control":
+            guard let handler = scheduleControlHandler else {
+                return finish("unsupported", ["reason": "scheduler_unavailable", "message": "定时任务控制暂不可用"])
+            }
+            let outcome = await handler(call.args)
+            return finish(outcome.ok ? "ok" : "error", outcome.result)
+        case "screen.record":
+            let seconds = DesktopScreenRecorder.clampedSeconds(call.args["seconds"]?.intValue)
+            do {
+                let output = try await screenRecorder.record(seconds: seconds, promptPermissionOnSpot: true)
+                guard consentStore.screenRecord, !Task.isCancelled else {
+                    return finish("denied", ["message": "本次录屏已取消或权限已撤回"])
+                }
+                let targetDeviceId = call.args["targetDeviceId"]?.stringValue
+                if let uploadRelayMedia,
+                   let videoData = try? Data(contentsOf: URL(fileURLWithPath: output.videoPath)),
+                   !videoData.isEmpty, videoData.count <= Int(DesktopScreenRecorder.maxBytes) {
+                    let videoRelayId = try await uploadRelayMedia(
+                        targetDeviceId,
+                        "file",
+                        "video/mp4",
+                        URL(fileURLWithPath: output.videoPath).lastPathComponent,
+                        videoData
+                    )
+                    var posterRelayId: String? = nil
+                    if let posterPath = output.posterPath,
+                       let posterData = try? Data(contentsOf: URL(fileURLWithPath: posterPath)),
+                       !posterData.isEmpty {
+                        posterRelayId = try? await uploadRelayMedia(
+                            targetDeviceId,
+                            "image",
+                            "image/jpeg",
+                            "mac-screen-poster.jpg",
+                            posterData
+                        )
+                    }
+                    var res: [String: Any] = [
+                        "relayId": videoRelayId,
+                        "videoRef": videoRelayId,
+                        "mimeType": "video/mp4",
+                        "durationMs": output.durationMs,
+                        "sizeBytes": output.sizeBytes,
+                    ]
+                    if let posterRelayId { res["posterRef"] = posterRelayId }
+                    return finish("ok", res)
+                }
+                var res: [String: Any] = [
+                    "localPath": output.videoPath,
+                    "videoRef": output.videoPath,
+                    "mimeType": "video/mp4",
+                    "durationMs": output.durationMs,
+                    "sizeBytes": output.sizeBytes,
+                ]
+                if let posterPath = output.posterPath { res["posterRef"] = posterPath }
+                return finish("ok", res)
+            } catch DesktopScreenRecordError.permissionDenied {
+                return finish("denied", ["reason": "permission_denied", "message": DesktopScreenRecordError.permissionDenied.localizedDescription])
+            } catch {
+                return finish("error", ["reason": "screen_record_failed", "message": error.localizedDescription])
             }
         default:
             return finish("unsupported", ["reason": "not_in_local_l1_table"])
@@ -965,11 +1089,91 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         case "device_status": "deviceStatus"
         case "device_clipboard_read", "device_clipboard_write": "clipboard"
         case "screen.snapshot": "screen.snapshot"
-        case "mac_run_task": "mac_run_task"
+        case "screen.record": "screen.record"
+        case "mac_run_task", "mac_schedule_control": "mac_run_task"
         case "mac_open_url": "mac_open_url"
         default: nil
         }
     }
+
+    /// D-lite: canonical tool specifications advertised in `PUT /v2/devices/self/capabilities`.
+    static let macToolSpecCatalog: [String: DesktopDeviceToolSpec] = [
+        "device_status": DesktopDeviceToolSpec(
+            name: "device_status",
+            description: "查询这台 Mac 的电量、充电状态、系统版本与当前活跃状态。",
+            parameters: .object(["type": .string("object"), "properties": .object([:])])
+        ),
+        "device_clipboard_read": DesktopDeviceToolSpec(
+            name: "device_clipboard_read",
+            description: "读取这台 Mac 的当前剪贴板文本内容。",
+            parameters: .object(["type": .string("object"), "properties": .object(["maxChars": .object(["type": .string("integer")])])])
+        ),
+        "device_clipboard_write": DesktopDeviceToolSpec(
+            name: "device_clipboard_write",
+            description: "向这台 Mac 的剪贴板写入一段文本。",
+            parameters: .object(["type": .string("object"), "properties": .object(["text": .object(["type": .string("string")])]), "required": .array([.string("text")])])
+        ),
+        "local_calendar_list": DesktopDeviceToolSpec(
+            name: "local_calendar_list",
+            description: "按时间范围只读查询这台 Mac 的日历日程。",
+            parameters: .object(["type": .string("object"), "properties": .object(["fromMs": .object(["type": .string("integer")]), "toMs": .object(["type": .string("integer")])]), "required": .array([.string("fromMs"), .string("toMs")])])
+        ),
+        "local_reminders_list": DesktopDeviceToolSpec(
+            name: "local_reminders_list",
+            description: "只读查询这台 Mac 的提醒事项列表。",
+            parameters: .object(["type": .string("object"), "properties": .object(["includeCompleted": .object(["type": .string("boolean")]), "limit": .object(["type": .string("integer")])])])
+        ),
+        "local_history_search": DesktopDeviceToolSpec(
+            name: "local_history_search",
+            description: "按关键词检索这台 Mac 上的历史对话片段。",
+            parameters: .object(["type": .string("object"), "properties": .object(["query": .object(["type": .string("string")]), "limit": .object(["type": .string("integer")])]), "required": .array([.string("query")])])
+        ),
+        "local_memory_search": DesktopDeviceToolSpec(
+            name: "local_memory_search",
+            description: "按关键词检索这台 Mac 上的非敏感记忆条目。",
+            parameters: .object(["type": .string("object"), "properties": .object(["query": .object(["type": .string("string")]), "limit": .object(["type": .string("integer")])]), "required": .array([.string("query")])])
+        ),
+        "local_mail_search": DesktopDeviceToolSpec(
+            name: "local_mail_search",
+            description: "按条件搜索这台 Mac 已绑定邮箱的邮件列表。",
+            parameters: .object(["type": .string("object"), "properties": .object(["filter": .object(["type": .string("object")]), "limit": .object(["type": .string("integer")])])])
+        ),
+        "local_mail_read": DesktopDeviceToolSpec(
+            name: "local_mail_read",
+            description: "读取指定邮件引用（mailRef）的正文内容。",
+            parameters: .object(["type": .string("object"), "properties": .object(["mailRef": .object(["type": .string("string")])]), "required": .array([.string("mailRef")])])
+        ),
+        "local_mail_delta": DesktopDeviceToolSpec(
+            name: "local_mail_delta",
+            description: "检查绑定邮箱的增量新邮件变更。",
+            parameters: .object(["type": .string("object"), "properties": .object(["watchRef": .object(["type": .string("string")])]), "required": .array([.string("watchRef")])])
+        ),
+        "screen.snapshot": DesktopDeviceToolSpec(
+            name: "screen.snapshot",
+            description: "截取这台 Mac 主显示器的当前屏幕画面。",
+            parameters: .object(["type": .string("object"), "properties": .object(["maxEdgePx": .object(["type": .string("integer")])])])
+        ),
+        "screen.record": DesktopDeviceToolSpec(
+            name: "screen.record",
+            description: "录制这台 Mac 屏幕短视频（1-30 秒，H.264 MP4，不超过 8 MB）。",
+            parameters: .object(["type": .string("object"), "properties": .object(["seconds": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(30)])])])
+        ),
+        "mac_run_task": DesktopDeviceToolSpec(
+            name: "mac_run_task",
+            description: "把一项任务交给这台 Mac 的本地 Agent 执行，可附带输入中转文件 inputRelayIds。",
+            parameters: .object(["type": .string("object"), "properties": .object(["task": .object(["type": .string("string")]), "inputRelayIds": .object(["type": .string("array"), "items": .object(["type": .string("string")])])]), "required": .array([.string("task")])])
+        ),
+        "mac_open_url": DesktopDeviceToolSpec(
+            name: "mac_open_url",
+            description: "在这台 Mac 的默认浏览器中打开一个 http/https 链接。",
+            parameters: .object(["type": .string("object"), "properties": .object(["url": .object(["type": .string("string")])]), "required": .array([.string("url")])])
+        ),
+        "mac_schedule_control": DesktopDeviceToolSpec(
+            name: "mac_schedule_control",
+            description: "创建、启停或立即运行这台 Mac 上的定时任务。",
+            parameters: .object(["type": .string("object"), "properties": .object(["action": .object(["type": .string("string"), "enum": .array([.string("create"), .string("set_enabled"), .string("run")])]), "scheduleId": .object(["type": .string("string")]), "enabled": .object(["type": .string("boolean")]), "draft": .object(["type": .string("object")])]), "required": .array([.string("action")])])
+        ),
+    ]
 
     private static func boundedPayload(
         status: String,

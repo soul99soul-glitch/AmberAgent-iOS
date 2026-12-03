@@ -127,6 +127,8 @@ struct DesktopRunContext: Sendable {
     let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
     let executeVoiceCall: (@MainActor @Sendable (String) async -> String)?
     let executeRelayTool: (@MainActor @Sendable (String, String) async -> String)?
+    /// D-lite: snapshot of online paired devices with `toolSpecs` for augmenting `device_call` description.
+    let onlineDevicesForToolSpecs: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot]
 
     init(conversationID: UUID, toolsEnabled: Bool, subagentsEnabled: Bool = false, approvalPolicy: DesktopApprovalPolicy? = nil,
         toolRounds: Int? = nil, runMinutes: Int? = nil,
@@ -139,7 +141,8 @@ struct DesktopRunContext: Sendable {
         executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)? = nil,
         executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)? = nil,
         executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil,
-        executeRelayTool: (@MainActor @Sendable (String, String) async -> String)? = nil) {
+        executeRelayTool: (@MainActor @Sendable (String, String) async -> String)? = nil,
+        onlineDevicesForToolSpecs: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = []) {
         self.conversationID = conversationID; self.toolsEnabled = toolsEnabled
         self.subagentsEnabled = subagentsEnabled; self.approvalPolicy = approvalPolicy
         self.toolRounds = toolRounds; self.runMinutes = runMinutes
@@ -150,6 +153,7 @@ struct DesktopRunContext: Sendable {
         self.executeBotTool = executeBotTool; self.applyLocalReaction = applyLocalReaction
         self.executeTodoTool = executeTodoTool; self.executeNoteTool = executeNoteTool
         self.executeVoiceCall = executeVoiceCall; self.executeRelayTool = executeRelayTool
+        self.onlineDevicesForToolSpecs = onlineDevicesForToolSpecs
     }
 }
 

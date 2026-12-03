@@ -186,9 +186,13 @@ struct DesktopCloudDialogueView: View {
         .sheet(item: $watchAnchor) { DesktopCloudMailWatchSheet(store: store, anchor: $0) }
         .task(id: selectedID) {
             session.select(selectedID)
+            await session.refresh()
             while !Task.isCancelled {
-                await session.refresh()
                 do { try await Task.sleep(for: .seconds(3)) } catch { break }
+                // §2.2: Stop 3s dialogue polling while SSE is connected (`dialogue.event` pushes live).
+                if store.sseState != .connected {
+                    await session.refresh()
+                }
             }
         }
         .task(id: highlighted) {
