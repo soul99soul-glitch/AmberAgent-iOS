@@ -191,8 +191,7 @@ struct DesktopSettingsView: View {
         if mcp != nil { options.append((2, "MCP")) }
         if plugins != nil { options.append((5, "插件")) }
         if syncWorkspace != nil { options.append((3, "同步")) }
-        if gateway != nil { options.append((4, "Mac Gateway")) }
-        if cloudSelf != nil { options.append((6, "云端")) }
+        if gateway != nil || cloudSelf != nil { options.append((6, "Amber 多终端")) }
         return options
     }
 
@@ -236,9 +235,9 @@ struct DesktopSettingsView: View {
                 case 1: general.modifier(DesktopTabTransition(forward: tab > previousTab))
                 case 2: if let mcp { DesktopMCPSettingsView(manager: mcp).modifier(DesktopTabTransition(forward: tab > previousTab)) }
                 case 3: if let syncWorkspace { DesktopWebDAVSettingsView(workspace: syncWorkspace).modifier(DesktopTabTransition(forward: tab > previousTab)) }
-                case 4: if let gateway { DesktopGatewaySettingsView(gateway: gateway).modifier(DesktopTabTransition(forward: tab > previousTab)) }
+                case 4: DesktopMultiDeviceSettingsView(cloudStore: cloudSelf, gateway: gateway, initialTab: .phones).modifier(DesktopTabTransition(forward: tab > previousTab))
                 case 5: if let plugins { DesktopPluginsSettingsView(plugins: plugins, workspace: syncWorkspace).modifier(DesktopTabTransition(forward: tab > previousTab)) }
-                case 6: if let cloudSelf { DesktopCloudSelfSettingsView(store: cloudSelf).modifier(DesktopTabTransition(forward: tab > previousTab)) }
+                case 6: DesktopMultiDeviceSettingsView(cloudStore: cloudSelf, gateway: gateway, initialTab: .cloud).modifier(DesktopTabTransition(forward: tab > previousTab))
                 case 7: DesktopVoiceSettingsView(settings: settings, speech: speech).modifier(DesktopTabTransition(forward: tab > previousTab))
                 default: providers.modifier(DesktopTabTransition(forward: tab > previousTab))
                 }

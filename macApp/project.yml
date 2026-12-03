@@ -88,6 +88,7 @@ targets:
       - path: ../iosApp/iosApp/Voice/StreamingAudioPlayer.swift
       - path: ../iosApp/iosApp/Voice/VoiceCallState.swift
       - path: ../iosApp/iosApp/Voice/VoiceASRService.swift
+      - path: ../iosApp/iosApp/CrossDevice/CrossDeviceUnifiedContractModels.swift
     settings:
       base:
         PRODUCT_NAME: Amber
@@ -219,6 +220,7 @@ targets:
       - path: ../iosApp/iosApp/Voice/StreamingAudioPlayer.swift
       - path: ../iosApp/iosApp/Voice/VoiceCallState.swift
       - path: ../iosApp/iosApp/Voice/VoiceASRService.swift
+      - path: ../iosApp/iosApp/CrossDevice/CrossDeviceUnifiedContractModels.swift
     settings:
       base:
         PRODUCT_NAME: AmberPreview

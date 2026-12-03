@@ -5,6 +5,7 @@ import SwiftUI
 /// and import selected local provider/search keys over the paired, pinned channel.
 struct DesktopCloudSelfSettingsView: View {
     @Bindable var store: DesktopCloudSelfStore
+    var embeddedInAdvanced: Bool = false
     @State private var confirmsUnpair = false
     @State private var importPresented = false
     @State private var configEditorPresented = false
@@ -20,38 +21,29 @@ struct DesktopCloudSelfSettingsView: View {
     @State private var screenPeekPresented = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("让云端 Amber 使用你选择的模型与搜索配置。Key 只在这台 Mac 的钥匙串读取，经已配对的加密连接上传，不经聊天、不落明文盘。")
-                    .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).fixedSize(horizontal: false, vertical: true)
-                connectionCard
-                if let notice = store.notice {
-                    Label(notice.text, systemImage: notice.isError ? "exclamationmark.triangle" : "info.circle")
-                        .font(.system(size: 12))
-                        .foregroundStyle(notice.isError ? DesktopTheme.danger : DesktopTheme.inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if store.connection != nil {
-                    if !store.pendingCrossDeviceApprovals.isEmpty {
-                        crossDeviceApprovalsCard
+        Group {
+            if embeddedInAdvanced {
+                advancedInnerContent
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        Text("让云端 Amber 使用你选择的模型与搜索配置。Key 只在这台 Mac 的钥匙串读取，经已配对的加密连接上传，不经聊天、不落明文盘。")
+                            .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).fixedSize(horizontal: false, vertical: true)
+                        connectionCard
+                        if let notice = store.notice {
+                            Label(notice.text, systemImage: notice.isError ? "exclamationmark.triangle" : "info.circle")
+                                .font(.system(size: 12))
+                                .foregroundStyle(notice.isError ? DesktopTheme.danger : DesktopTheme.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if store.connection != nil {
+                            advancedInnerContent
+                        }
                     }
-                    remoteConfigCard
-                    unifiedSyncCard
-                    heartbeatCard
-                    deviceConnectorsCard
-                    amberDropCard
-                    importCard
-                    proceduralRulesCard
-                    DisclosureGroup("连接详情", isExpanded: $showTechnical) {
-                        technicalCard
-                            .padding(.top, 8)
-                    }
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(DesktopTheme.inkSecondary)
+                    .padding(20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onAppear { store.startPolling() }
         .onDisappear { store.stopPolling() }
@@ -104,7 +96,23 @@ struct DesktopCloudSelfSettingsView: View {
         }
     }
 
-    // MARK: heartbeat & mail watch (M2a/M2b)
+    private var advancedInnerContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            remoteConfigCard
+            unifiedSyncCard
+            heartbeatCard
+            importCard
+            proceduralRulesCard
+            DisclosureGroup("连接详情", isExpanded: $showTechnical) {
+                technicalCard
+                    .padding(.top, 8)
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(DesktopTheme.inkSecondary)
+        }
+    }
+
+    // MARK: heartbeat & mail watch
 
     private static let heartbeatPresetIntervals: [(label: String, minutes: Int)] = [
         ("关闭", 0),
@@ -121,7 +129,7 @@ struct DesktopCloudSelfSettingsView: View {
         return card {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("后台心跳与补挖（M2）")
+                    Text("后台定时检查")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(DesktopTheme.ink)
                     Spacer()
@@ -129,7 +137,7 @@ struct DesktopCloudSelfSettingsView: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(interval > 0 ? DesktopTheme.accent : DesktopTheme.inkTertiary)
                 }
-                Text("在非静默时段按检查资格间隔补查公开未完事项与已授权邮件跟进；所有变更经唯一 PATCH /v2/proactive/restraint 原子落盘。")
+                Text("在非静默时段按设定间隔自动检查未完事项与已授权邮件跟进。")
                     .font(.system(size: 11))
                     .foregroundStyle(DesktopTheme.inkTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -278,7 +286,7 @@ struct DesktopCloudSelfSettingsView: View {
         card {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("本机只读连接器（P3 L1）")
+                    Text("本机能力授权")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(DesktopTheme.ink)
                     Spacer()

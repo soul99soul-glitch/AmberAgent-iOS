@@ -3914,6 +3914,9 @@ extension MacGatewayStore {
                 cloudCompletionFeedback.complete(runID: event.completionFeedbackID,
                     messageID: event.id, textParts: [0: event.text])
             }
+            if event.kind == .taskResult || (event.kind == .assistantReply && !event.isUpfrontAcknowledgement) {
+                writeBackUnifiedDelegatedResultIfNeeded(for: event)
+            }
         }
         if newlyAcceptedEvents.contains(where: { $0.approvalId != nil && $0.id.hasPrefix("approval-pending:") }), let client {
             Task { @MainActor in
@@ -3929,6 +3932,71 @@ extension MacGatewayStore {
         }
         let didTrimWindow = trimCloudDialogueMemoryWindowIfNeeded()
         return prunedDismissed || eventsChanged || !newlyAcceptedEvents.isEmpty || didApplySyntheticProgress || didMutateReactions || cursorChanged || didTrimWindow
+    }
+
+    /// §0.5 / §4: Writes a completed Mac/Cloud unified-delegation result back into the local conversation store
+    /// as a persisted `crossDeviceCard(kind: .result)` so local Agent turns can read it after switching back to local.
+    @discardableResult
+    func writeBackUnifiedDelegatedResultIfNeeded(
+        for event: MacGatewayCloudDialogueEvent,
+        inserterOverride: (@MainActor (CrossDeviceCard, String?) async -> Void)? = nil
+    ) -> Bool {
+        guard event.kind == .taskResult || (event.kind == .assistantReply && !event.isUpfrontAcknowledgement) else {
+            return false
+        }
+        let matchingSubmission = cloudDialogueSubmissions.first { sub in
+            guard sub.isUnifiedDelegation, let convId = sub.conversationId, !convId.isEmpty else { return false }
+            if let reqId = event.causedByRequestId, sub.requestId == reqId { return true }
+            if let wid = event.workItemId, sub.workItemId == wid || (sub.receipt?.workItemIds.contains(wid) == true) {
+                return true
+            }
+            if !event.topicId.isEmpty, sub.receipt?.topicId == event.topicId { return true }
+            return false
+        }
+        guard let conversationId = matchingSubmission?.conversationId, !conversationId.isEmpty else {
+            return false
+        }
+        let dedupeKey = "\(endpointRole.rawValue):\(event.workItemId ?? event.id)"
+        guard writtenBackDelegationKeys.insert(dedupeKey).inserted else {
+            return false
+        }
+        let detail = event.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !detail.isEmpty || !(event.attachments ?? []).isEmpty else { return false }
+        let targetLabel = (endpointRole == .mac) ? "Mac" : "云端"
+        let titleSource = matchingSubmission?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = titleSource.isEmpty ? "\(targetLabel)执行结果" : String(titleSource.prefix(48))
+        let summary = detail.isEmpty ? "已返回附件结果" : String(detail.prefix(160))
+        let rawAttachments: [MacGatewayDialogueAttachmentMeta] = event.attachments ?? []
+        let attachments: [CrossDeviceCardAttachment] = rawAttachments.map { att in
+            CrossDeviceCardAttachment(
+                name: att.filename ?? "附件",
+                mimeType: att.mimeType,
+                sizeBytes: att.byteSize,
+                relayId: att.relayId
+            )
+        }
+        let status: CrossDeviceCard.Status = (event.outcome == MacGatewayCloudDialogueOutcome.failed) ? .failed : .done
+        let card = CrossDeviceCard(
+            kind: .result,
+            cardId: "result:\(dedupeKey)",
+            sourceDeviceId: connection?.deviceId ?? endpointRole.rawValue,
+            sourceDeviceName: connection?.name ?? targetLabel,
+            title: title,
+            status: status,
+            createdAt: event.createdAtMs ?? Int64(Date().timeIntervalSince1970 * 1_000),
+            payload: CrossDeviceCardPayload(
+                targetLabel: targetLabel,
+                summary: summary,
+                detailText: detail,
+                attachments: attachments.isEmpty ? nil : attachments
+            )
+        )
+        let inserter = inserterOverride ?? activeCrossDeviceCardInserter ?? MacGatewayStore.shared.activeCrossDeviceCardInserter
+        guard let inserter else { return false }
+        Task { @MainActor in
+            await inserter(card, conversationId)
+        }
+        return true
     }
 
     private func resolveWorkItemProgress(

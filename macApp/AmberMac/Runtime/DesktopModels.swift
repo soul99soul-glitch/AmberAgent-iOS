@@ -933,6 +933,48 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
 
     var isVoiceCallSummary: Bool { voiceCallSummary != nil }
 
+    static func crossDeviceCardMessage(
+        id: UUID = UUID(),
+        card: CrossDeviceCard
+    ) -> DesktopMessage {
+        var message = DesktopMessage(
+            id: id,
+            role: .assistant,
+            text: card.agentReadableText(),
+            state: .complete
+        )
+        message.applyCrossDeviceCard(card)
+        return message
+    }
+
+    mutating func applyCrossDeviceCard(_ card: CrossDeviceCard) {
+        text = card.agentReadableText()
+        parts = [.text(text)]
+        if let json = card.encodedJSONString() {
+            applyCanonicalTextMetadata([CrossDeviceCard.metadataKey: json])
+        }
+    }
+
+    var crossDeviceCard: CrossDeviceCard? {
+        guard let canonicalJSON,
+              canonicalJSON.contains(CrossDeviceCard.metadataKey),
+              let data = canonicalJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let parts = root["parts"] as? [[String: Any]] else {
+            return nil
+        }
+        for part in parts where part["type"] as? String == "text" {
+            if let metadata = part["metadata"] as? [String: Any],
+               let raw = metadata[CrossDeviceCard.metadataKey] as? String,
+               let card = CrossDeviceCard.decode(fromJSONString: raw) {
+                return card
+            }
+        }
+        return nil
+    }
+
+    var isCrossDeviceCard: Bool { crossDeviceCard != nil }
+
     private static func containsVoiceCallKey(_ json: String?) -> Bool {
         json?.contains(voiceCallIDKey) == true
     }

@@ -257,6 +257,16 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
     var lastUnifiedSyncSummary: String? = nil
     @ObservationIgnored weak var boundPersonalTodoStore: DesktopPersonalTodoStore?
     @ObservationIgnored var activeConversationHandoffProvider: (@MainActor () -> HandoffCreateRequest?)? = nil
+    @ObservationIgnored var activeConversationFullHandoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?) async -> CrossDeviceHandoffCreateRequest?)? = nil
+    /// P0 Cross-Device Unified Contract state (404 degradation, inbox polling, recent activities, card insertion).
+    var cloudFeatureAvailability = CrossDeviceCloudFeatureAvailability()
+    var unifiedIncomingHandoffs: [DesktopUnifiedHandoffItem] = []
+    var recentCallReceipts: [CrossDeviceInboxCallReceipt] = []
+    @ObservationIgnored var lastCrossDeviceInboxCursorMs: Int64 = 0
+    @ObservationIgnored var crossDeviceInboxPollingTask: Task<Void, Never>?
+    @ObservationIgnored var seenInboxCardIds: Set<String> = []
+    @ObservationIgnored var activeCrossDeviceCardInserter: (@MainActor (CrossDeviceCard, String?) async -> Void)? = nil
+    @ObservationIgnored var activeCrossDeviceCardStatusUpdater: (@MainActor (String, CrossDeviceCard.Status) async -> Void)? = nil
     var pendingPairing: DesktopCloudPairingPayload?
     var notice: Notice?
 
@@ -1202,12 +1212,18 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         }
     }
 
-    func executeRelayAgentTool(name: String, argumentsJSON: String) async -> String {
-        guard let client else {
-            return #"{"ok":false,"error":"cloud_not_paired","message":"当前未配对云端，无法使用跨端接力。"}"#
-        }
+    func executeRelayAgentTool(
+        name: String,
+        argumentsJSON: String,
+        conversationId: String? = nil,
+        cardInserter: (@MainActor (CrossDeviceCard, String?) async -> Void)? = nil,
+        handoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?) async -> CrossDeviceHandoffCreateRequest?)? = nil,
+        delegateExecutor: (@MainActor (_ target: String, _ task: String, _ conversationId: String?) async -> Result<(status: CrossDeviceCard.Status, summary: String, detailText: String, attachments: [CrossDeviceCardAttachment]), Error>)? = nil
+    ) async -> String {
         let args = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any]) ?? [:]
         let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+        let resolvedInserter = cardInserter ?? activeCrossDeviceCardInserter
         func encodeResult(_ object: [String: Any]) -> String {
             guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
                   let str = String(data: data, encoding: .utf8) else {
@@ -1217,12 +1233,257 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         }
         do {
             switch name {
-            case "relay_send_to_device":
+            case CrossDeviceToolNames.deviceList:
+                guard let client else {
+                    return encodeResult(["ok": false, "error": "cloud_not_paired", "message": "当前尚未连接 Amber 云端，无法获取设备列表。"])
+                }
+                let snapshots = try await client.fetchDeviceCapabilities()
+                pairedDevicesCapabilities = snapshots
+                let entries = pairedDeviceListEntries
+                guard let data = try? encoder.encode(entries), let text = String(data: data, encoding: .utf8) else {
+                    return "[]"
+                }
+                return text
+
+            case CrossDeviceToolNames.deviceCall:
+                guard let deviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceId.isEmpty,
+                      let tool = (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !tool.isEmpty else {
+                    return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "invalid_args", "message": "缺少 deviceId 或 tool 参数"]])
+                }
+                let rawArgs = (args["arguments"] as? [String: Any]) ?? [:]
+                let jsonArgs = rawArgs.mapValues(CrossDeviceJSONValue.fromAny)
+                let result = await invokeRemoteDeviceCall(
+                    deviceId: deviceId,
+                    tool: tool,
+                    arguments: jsonArgs,
+                    waitSeconds: 20,
+                    conversationId: conversationId
+                )
+                switch result {
+                case .success(let callResponse):
+                    guard let data = try? encoder.encode(callResponse), let text = String(data: data, encoding: .utf8) else {
+                        return encodeResult(["callId": callResponse.callId, "status": callResponse.status])
+                    }
+                    return text
+                case .failure(DesktopCloudError.notFound):
+                    return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "unsupported", "message": "当前云端版本暂不支持直接调用其他设备"]])
+                case .failure(let err):
+                    return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "call_failed", "message": err.localizedDescription]])
+                }
+
+            case CrossDeviceToolNames.deviceScreenSnapshot:
+                let requested = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let normalizedDeviceId = (requested?.isEmpty == false) ? requested : nil
+                let snapResult = await requestRemoteScreenSnapshot(deviceId: normalizedDeviceId)
+                switch snapResult {
+                case .success(let snap):
+                    let card = CrossDeviceCard(
+                        kind: .screen,
+                        cardId: "screen:\(UUID().uuidString.lowercased())",
+                        sourceDeviceId: snap.deviceId,
+                        sourceDeviceName: snap.deviceName,
+                        title: "\(snap.deviceName) 屏幕画面",
+                        status: .done,
+                        createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
+                        payload: CrossDeviceCardPayload(imageRef: snap.savedPath)
+                    )
+                    await resolvedInserter?(card, conversationId)
+                    return encodeResult([
+                        "ok": true,
+                        "cardId": card.cardId,
+                        "deviceId": snap.deviceId,
+                        "deviceName": snap.deviceName,
+                        "mimeType": snap.mimeType,
+                        "imageRef": snap.savedPath,
+                        "sizeBytes": snap.imageData.count
+                    ])
+                case .failure(DesktopCloudError.notFound):
+                    return encodeResult(["ok": false, "error": "unsupported", "message": "当前云端版本暂不支持远程看屏"])
+                case .failure(let err):
+                    return encodeResult(["ok": false, "error": "screen_failed", "message": err.localizedDescription])
+                }
+
+            case CrossDeviceToolNames.deviceSendFile:
+                guard let client else {
+                    return encodeResult(["ok": false, "error": "cloud_not_paired", "message": "当前尚未连接 Amber 云端，无法发送文件。"])
+                }
+                guard let deviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceId.isEmpty else {
+                    return encodeResult(["ok": false, "error": "invalid_args", "message": "缺少目标设备 deviceId"])
+                }
+                let path = (args["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let attachmentId = (args["attachmentId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fileData: Data
+                let fileName: String
+                let mimeType: String
+                let localPath: String?
+                if let path, !path.isEmpty {
+                    let expanded = (path as NSString).expandingTildeInPath
+                    let url = URL(fileURLWithPath: expanded)
+                    guard let loaded = try? Data(contentsOf: url), !loaded.isEmpty else {
+                        return encodeResult(["ok": false, "error": "file_not_found", "message": "找不到要发送的文件：\(url.lastPathComponent)"])
+                    }
+                    guard loaded.count <= RelayStore.maxItemBytes else {
+                        return encodeResult(["ok": false, "error": "file_too_large", "message": "文件超过 8 MB 发送上限"])
+                    }
+                    fileData = loaded
+                    fileName = url.lastPathComponent
+                    mimeType = Self.mimeTypeForFilename(fileName)
+                    localPath = expanded
+                } else if let attachmentId, !attachmentId.isEmpty {
+                    let existing = try await client.getRelayItem(id: attachmentId)
+                    guard let b64 = existing.dataBase64, let loaded = Data(base64Encoded: b64), !loaded.isEmpty else {
+                        return encodeResult(["ok": false, "error": "attachment_not_found", "message": "找不到对应附件"])
+                    }
+                    fileData = loaded
+                    fileName = existing.filename ?? "attachment"
+                    mimeType = existing.mimeType
+                    localPath = Self.persistCrossDeviceMedia(data: loaded, mimeType: mimeType, preferredName: fileName)
+                } else {
+                    return encodeResult(["ok": false, "error": "invalid_args", "message": "请提供 path 或 attachmentId"])
+                }
+                let kind = mimeType.lowercased().hasPrefix("image/") ? "image" : "file"
+                let meta = try await client.createRelayItem(
+                    RelayItemCreateRequest(
+                        kind: kind,
+                        targetDeviceId: deviceId,
+                        mimeType: mimeType,
+                        filename: fileName,
+                        dataBase64: fileData.base64EncodedString(),
+                        ttlSeconds: RelayStore.defaultTTLSeconds
+                    )
+                )
+                let targetName = pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName ?? "目标设备"
+                let card = CrossDeviceCard(
+                    kind: .file,
+                    cardId: "file:out:\(meta.id)",
+                    sourceDeviceId: deviceId,
+                    sourceDeviceName: targetName,
+                    title: fileName,
+                    status: .done,
+                    createdAt: meta.createdAtMs,
+                    payload: CrossDeviceCardPayload(
+                        name: fileName,
+                        mimeType: mimeType,
+                        sizeBytes: Int64(fileData.count),
+                        relayId: meta.id,
+                        localPath: localPath
+                    )
+                )
+                await resolvedInserter?(card, conversationId)
+                return encodeResult(["relayId": meta.id])
+
+            case CrossDeviceToolNames.handoffToDevice:
+                let rawDeviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let targetDeviceId = (rawDeviceId?.isEmpty == false) ? rawDeviceId : nil
+                let rawPending = (args["pendingTask"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let pendingTask = (rawPending?.isEmpty == false) ? rawPending : nil
+                let provider = handoffProvider ?? activeConversationFullHandoffProvider
+                let request: CrossDeviceHandoffCreateRequest
+                if let built = await provider?(targetDeviceId, pendingTask) {
+                    request = built
+                } else {
+                    request = CrossDeviceHandoffBuilder.buildRequest(
+                        targetDeviceId: targetDeviceId,
+                        sourceDeviceName: Self.deviceName,
+                        sourceConversationId: conversationId ?? UUID().uuidString.lowercased(),
+                        title: "对话接力",
+                        summary: pendingTask ?? "继续当前对话",
+                        messages: [],
+                        pendingTask: pendingTask
+                    )
+                }
+                guard let created = await createUnifiedConversationHandoff(request) else {
+                    return encodeResult(["ok": false, "error": "handoff_failed", "message": "暂时无法发起对话接力，请确认已连接 Amber 云端"])
+                }
+                let targetName = targetDeviceId.flatMap { id in
+                    pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
+                } ?? "其他设备"
+                let card = CrossDeviceCard(
+                    kind: .handoff,
+                    cardId: "handoff:out:\(created.id)",
+                    sourceDeviceId: targetDeviceId ?? "",
+                    sourceDeviceName: targetName,
+                    title: request.title,
+                    status: .done,
+                    createdAt: created.createdAtMs,
+                    payload: CrossDeviceCardPayload(
+                        summary: request.summary,
+                        handoffId: created.id,
+                        direction: "out",
+                        messageCount: request.messages.count,
+                        pendingTask: request.pendingTask
+                    )
+                )
+                await resolvedInserter?(card, conversationId)
+                return encodeResult(["handoffId": created.id])
+
+            case CrossDeviceToolNames.delegateTo:
+                guard let rawTarget = (args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                      rawTarget == "mac" || rawTarget == "cloud",
+                      let task = (args["task"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !task.isEmpty else {
+                    return encodeResult(["ok": false, "error": "invalid_args", "message": "请提供 target（mac 或 cloud）和 task"])
+                }
+                let targetLabel = rawTarget == "mac" ? "Mac" : "云端"
+                let execOutcome: Result<(status: CrossDeviceCard.Status, summary: String, detailText: String, attachments: [CrossDeviceCardAttachment]), Error>
+                if let delegateExecutor {
+                    execOutcome = await delegateExecutor(rawTarget, task, conversationId)
+                } else if rawTarget == "mac" {
+                    execOutcome = .success((.done, "当前已在 Mac 本机运行，已保留任务上下文。", task, []))
+                } else {
+                    execOutcome = await delegateTaskToCloud(task: task)
+                }
+                switch execOutcome {
+                case .success(let outcome):
+                    let card = CrossDeviceCard(
+                        kind: .result,
+                        cardId: "result:\(UUID().uuidString.lowercased())",
+                        sourceDeviceId: rawTarget,
+                        sourceDeviceName: targetLabel,
+                        title: String(task.prefix(60)),
+                        status: outcome.status,
+                        createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
+                        payload: CrossDeviceCardPayload(
+                            targetLabel: targetLabel,
+                            summary: outcome.summary,
+                            detailText: outcome.detailText,
+                            attachments: outcome.attachments.isEmpty ? nil : outcome.attachments
+                        )
+                    )
+                    await resolvedInserter?(card, conversationId)
+                    return encodeResult([
+                        "ok": outcome.status != .failed,
+                        "target": rawTarget,
+                        "status": outcome.status.rawValue,
+                        "summary": outcome.summary,
+                        "detailText": outcome.detailText,
+                        "cardId": card.cardId
+                    ])
+                case .failure(let err):
+                    return encodeResult(["ok": false, "error": "delegate_failed", "message": err.localizedDescription])
+                }
+
+            case CrossDeviceToolNames.relaySendToDevice:
+                guard let client else {
+                    return encodeResult(["ok": false, "error": "cloud_not_paired", "message": "当前未配对云端，无法使用跨端快传。"])
+                }
+                if let path = (args["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !path.isEmpty,
+                   let targetId = (args["deviceId"] as? String) ?? (args["targetDeviceId"] as? String),
+                   !targetId.isEmpty {
+                    let aliased = encodeResult(["deviceId": targetId, "path": path])
+                    return await executeRelayAgentTool(
+                        name: CrossDeviceToolNames.deviceSendFile,
+                        argumentsJSON: aliased,
+                        conversationId: conversationId,
+                        cardInserter: resolvedInserter
+                    )
+                }
                 let kind = ((args["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? "clipboard"
                 let mimeType = ((args["mimeType"] as? String) ?? (args["mime_type"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "text/plain"
                 let text = args["text"] as? String
-                let dataBase64 = (args["dataBase64"] as? String) ?? (args["data_base64"] as? String)
-                let targetDeviceId = (args["targetDeviceId"] as? String) ?? (args["target_device_id"] as? String)
+                let dataBase64 = (args["dataBase64"] as? String) ?? (args["data_base_64"] as? String) ?? (args["data_base64"] as? String)
+                let targetDeviceId = (args["deviceId"] as? String) ?? (args["targetDeviceId"] as? String) ?? (args["target_device_id"] as? String)
                 let targetPlatform = (args["targetPlatform"] as? String) ?? (args["target_platform"] as? String)
                 let filename = args["filename"] as? String
                 let ttlSeconds = (args["ttlSeconds"] as? Int) ?? (args["ttl_seconds"] as? Int)
@@ -1240,15 +1501,24 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                 )
                 let metaData = try encoder.encode(meta)
                 let metaObj = (try? JSONSerialization.jsonObject(with: metaData)) ?? [:]
-                return encodeResult(["ok": true, "item": metaObj])
-            case "relay_list_inbox":
+                return encodeResult(["ok": true, "relayId": meta.id, "item": metaObj])
+
+            case CrossDeviceToolNames.relayListInbox:
+                guard let client else {
+                    return encodeResult(["ok": false, "error": "cloud_not_paired", "message": "当前未配对云端，无法查看收件箱。"])
+                }
                 let since = (args["since"] as? NSNumber)?.int64Value ?? 0
                 let targetSelf = (args["targetSelf"] as? Bool) ?? (args["target_self"] as? Bool) ?? true
                 let list = try await client.listRelayItems(since: since, targetSelf: targetSelf)
                 let listData = try encoder.encode(list)
                 let listObj = (try? JSONSerialization.jsonObject(with: listData)) ?? [:]
                 return encodeResult(["ok": true, "inbox": listObj])
-            case "relay_receive_item":
+
+            case CrossDeviceToolNames.relayReceiveItem:
+                // §3: NEVER put raw dataBase64 into model context! Persist locally and insert a crossDeviceCard.
+                guard let client else {
+                    return encodeResult(["ok": false, "error": "cloud_not_paired", "message": "当前未配对云端，无法接收内容。"])
+                }
                 guard let id = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
                     return encodeResult(["ok": false, "error": "invalid_args", "message": "缺少接力条目 id"])
                 }
@@ -1257,14 +1527,134 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(text, forType: .string)
                 }
-                let fullData = try encoder.encode(full)
-                let fullObj = (try? JSONSerialization.jsonObject(with: fullData)) ?? [:]
-                return encodeResult(["ok": true, "item": fullObj])
+                let isImage = full.kind == "image" || full.mimeType.lowercased().hasPrefix("image/")
+                var savedLocalPath: String? = nil
+                if let b64 = full.dataBase64, !b64.isEmpty, let decoded = Data(base64Encoded: b64) {
+                    let preferredName = full.filename ?? (isImage ? "relay-image-\(full.id.prefix(8))" : "relay-file-\(full.id.prefix(8))")
+                    savedLocalPath = Self.persistCrossDeviceMedia(data: decoded, mimeType: full.mimeType, preferredName: preferredName)
+                    let card: CrossDeviceCard
+                    if isImage {
+                        card = CrossDeviceCard(
+                            kind: .screen,
+                            cardId: "screen:relay:\(full.id)",
+                            sourceDeviceId: full.sourceDeviceId,
+                            sourceDeviceName: full.sourceDeviceName,
+                            title: full.filename ?? "来自 \(full.sourceDeviceName) 的图片",
+                            status: .done,
+                            createdAt: full.createdAtMs,
+                            payload: CrossDeviceCardPayload(imageRef: savedLocalPath)
+                        )
+                    } else {
+                        card = CrossDeviceCard(
+                            kind: .file,
+                            cardId: "file:relay:\(full.id)",
+                            sourceDeviceId: full.sourceDeviceId,
+                            sourceDeviceName: full.sourceDeviceName,
+                            title: full.filename ?? "跨设备文件",
+                            status: .done,
+                            createdAt: full.createdAtMs,
+                            payload: CrossDeviceCardPayload(
+                                name: full.filename ?? "未命名文件",
+                                mimeType: full.mimeType,
+                                sizeBytes: full.byteSize,
+                                relayId: full.id,
+                                localPath: savedLocalPath
+                            )
+                        )
+                    }
+                    await resolvedInserter?(card, conversationId)
+                }
+                var safeItem: [String: Any] = [
+                    "id": full.id,
+                    "kind": full.kind,
+                    "sourceDeviceId": full.sourceDeviceId,
+                    "sourceDeviceName": full.sourceDeviceName,
+                    "sourcePlatform": full.sourcePlatform,
+                    "mimeType": full.mimeType,
+                    "byteSize": full.byteSize,
+                    "createdAtMs": full.createdAtMs
+                ]
+                if let filename = full.filename { safeItem["filename"] = filename }
+                if let textPreview = full.textPreview { safeItem["summary"] = textPreview }
+                if let text = full.text, !text.isEmpty, full.kind == "clipboard" || full.dataBase64 == nil {
+                    safeItem["text"] = String(text.prefix(8_000))
+                }
+                if let savedLocalPath {
+                    safeItem["localPath"] = savedLocalPath
+                    if isImage { safeItem["imageRef"] = savedLocalPath }
+                }
+                return encodeResult(["ok": true, "item": safeItem])
+
             default:
                 return encodeResult(["ok": false, "error": "unsupported_tool"])
             }
         } catch {
-            return encodeResult(["ok": false, "error": "relay_failed", "message": error.localizedDescription])
+            return encodeResult(["ok": false, "error": "cross_device_failed", "message": error.localizedDescription])
+        }
+    }
+
+    private func delegateTaskToCloud(
+        task: String
+    ) async -> Result<(status: CrossDeviceCard.Status, summary: String, detailText: String, attachments: [CrossDeviceCardAttachment]), Error> {
+        guard let client else {
+            return .failure(DesktopCloudError.server("尚未连接 Amber 云端，请先在「设置 › Amber 多终端」中配对。"))
+        }
+        let targetConversationId = dialogueSession?.conversationID.isEmpty == false
+            ? dialogueSession!.conversationID
+            : "cloud-main"
+        let requestId = UUID().uuidString.lowercased()
+        do {
+            let (beforePage, _) = try await client.dialoguePage(conversationID: targetConversationId, after: 0, limit: 100)
+            var cursor: Int64 = beforePage.nextCursor
+            _ = try await client.submitDialogue(
+                DesktopCloudDialogueSubmission(
+                    requestId: requestId,
+                    conversationId: targetConversationId,
+                    text: task,
+                    replyTo: nil
+                )
+            )
+            let deadline = Date().addingTimeInterval(45)
+            while Date() < deadline && !Task.isCancelled {
+                let (page, _) = try await client.dialoguePage(conversationID: targetConversationId, after: cursor, limit: 50)
+                cursor = max(cursor, page.nextCursor)
+                if let reply = page.items.last(where: { ev in
+                    ev.kind == "task_result" || ev.kind == "assistant_reply"
+                }) {
+                    let detail = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let summary = detail.isEmpty ? "已完成" : String(detail.prefix(160))
+                    let attachments = (reply.attachments ?? []).map { att in
+                        CrossDeviceCardAttachment(
+                            name: att.filename ?? "附件",
+                            mimeType: att.mimeType,
+                            sizeBytes: att.byteSize,
+                            relayId: att.relayId
+                        )
+                    }
+                    return .success((.done, summary, detail, attachments))
+                }
+                try? await Task.sleep(for: .milliseconds(800))
+            }
+            return .success((.running, "已交给云端执行，完成后结果会回到对话。", task, []))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private static func mimeTypeForFilename(_ filename: String) -> String {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        switch ext {
+        case "pdf": return "application/pdf"
+        case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case "doc": return "application/msword"
+        case "pptx": return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        case "txt", "md": return "text/plain"
+        case "json": return "application/json"
+        default: return "application/octet-stream"
         }
     }
 
@@ -1298,6 +1688,13 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         pendingCrossDeviceApprovals = []
         busyCrossDeviceApprovalIds = []
         incomingHandoffs = []
+        unifiedIncomingHandoffs = []
+        recentCallReceipts = []
+        cloudFeatureAvailability.reset()
+        lastCrossDeviceInboxCursorMs = 0
+        seenInboxCardIds.removeAll()
+        crossDeviceInboxPollingTask?.cancel()
+        crossDeviceInboxPollingTask = nil
         todoSyncTask?.cancel()
         todoSyncTask = nil
         remoteScreenPeekImageData = nil

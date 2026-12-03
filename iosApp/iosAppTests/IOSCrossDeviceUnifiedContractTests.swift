@@ -1,0 +1,480 @@
+import Foundation
+import XCTest
+@preconcurrency import Shared
+@testable import iosApp
+
+@MainActor
+final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
+
+    private func makeHTTPResponse(url: URL, status: Int) -> HTTPURLResponse {
+        HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+    }
+
+    private func makeStubClient(
+        handler: @escaping @Sendable (URLRequest) throws -> (Int, Data)
+    ) -> MacGatewayClient {
+        MacGatewayClient(
+            addrs: ["127.0.0.1"],
+            port: 47821,
+            fingerprint: "test-fp",
+            token: "test-token",
+            transport: { request, _ in
+                let (status, data) = try handler(request)
+                let response = HTTPURLResponse(
+                    url: request.url ?? URL(string: "https://127.0.0.1:47821")!,
+                    statusCode: status,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: nil
+                )!
+                return (data, response)
+            }
+        )
+    }
+
+    // MARK: - 1. §1 Settings Tab Structure
+
+    func testMultiDeviceTabsMatchFrozenContractOrder() {
+        XCTAssertEqual(AmberMultiDeviceTab.allCases, [.cloud, .mac, .local, .watch])
+        XCTAssertEqual(AmberMultiDeviceTab.allCases.map(\.title), ["云端", "Mac", "本机", "Watch"])
+    }
+
+    // MARK: - 2. §3 Unified Agent Tools (Declarations, Parameters, Return Schemas, Relay Aliases & No Base64)
+
+    func testUnifiedToolDeclarationsAndApprovalGates() {
+        let byName = Dictionary(uniqueKeysWithValues: IOSRelayToolCatalog.declarations.map { ($0.name, $0) })
+
+        // All 6 unified tools + 3 legacy relay_* aliases must exist
+        let expectedNames: [String] = [
+            "device_list",
+            "device_call",
+            "device_screen_snapshot",
+            "device_send_file",
+            "handoff_to_device",
+            "delegate_to",
+            "relay_send_to_device",
+            "relay_list_inbox",
+            "relay_receive_item"
+        ]
+        for name in expectedNames {
+            XCTAssertNotNil(byName[name], "Missing tool declaration: \(name)")
+        }
+
+        // §3 Approval gates
+        XCTAssertEqual(byName["device_list"]?.needsApproval, false)
+        XCTAssertEqual(byName["handoff_to_device"]?.needsApproval, false)
+        XCTAssertEqual(byName["device_screen_snapshot"]?.needsApproval, true)
+        XCTAssertEqual(byName["device_send_file"]?.needsApproval, true)
+    }
+
+    func testDeviceListAndDeviceCallParametersAndReturnValues() async throws {
+        final class RequestRecorder: @unchecked Sendable {
+            var lastPath: String?
+            var lastBody: [String: Any]?
+        }
+        let recorder = RequestRecorder()
+
+        let client = makeStubClient { request in
+            let path = request.url?.path ?? ""
+            recorder.lastPath = path
+            if let body = request.httpBody,
+               let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                recorder.lastBody = obj
+            }
+            if path == "/v2/devices/capabilities" {
+                let json = """
+                [
+                  {
+                    "deviceId": "mac-studio-1",
+                    "deviceName": "Mac Studio",
+                    "platform": "macos",
+                    "protocol": "device-tool/1",
+                    "appVersion": "2.8.0",
+                    "tools": ["screen.snapshot", "mac_run_task"],
+                    "consent": {"deviceStatus": true},
+                    "live": true,
+                    "updatedAtMs": 1765000001000
+                  }
+                ]
+                """
+                return (200, Data(json.utf8))
+            }
+            if path == "/v2/devices/mac-studio-1/calls" {
+                let json = """
+                {
+                  "callId": "call-42",
+                  "status": "completed",
+                  "result": {"output": "ok"},
+                  "error": null
+                }
+                """
+                return (200, Data(json.utf8))
+            }
+            return (404, Data())
+        }
+
+        // 1) device_list returns exact frozen array [{deviceId, name, platform, online, lastActiveAt, capabilities}]
+        let listRaw = await IOSRelayToolService.execute(
+            name: "device_list",
+            arguments: "{}",
+            clientProvider: { client }
+        )
+        let listEntries = try JSONDecoder().decode([CrossDeviceListEntry].self, from: Data(listRaw.utf8))
+        XCTAssertEqual(listEntries.count, 1)
+        XCTAssertEqual(listEntries[0].deviceId, "mac-studio-1")
+        XCTAssertEqual(listEntries[0].name, "Mac Studio")
+        XCTAssertEqual(listEntries[0].platform, "macos")
+        XCTAssertTrue(listEntries[0].online)
+        XCTAssertEqual(listEntries[0].lastActiveAt, 1_765_000_001_000)
+        XCTAssertEqual(listEntries[0].capabilities, ["screen.snapshot", "mac_run_task"])
+        XCTAssertTrue(listEntries[0].supportsScreenSnapshot)
+
+        // 2) device_call forwards frozen {tool, arguments, waitSeconds, conversationId} & returns {callId, status, result, error}
+        let callRaw = await IOSRelayToolService.execute(
+            name: "device_call",
+            arguments: #"{"deviceId":"mac-studio-1","tool":"mac_run_task","arguments":{"cmd":"ls"}}"#,
+            conversationId: "conv-123",
+            clientProvider: { client }
+        )
+        XCTAssertEqual(recorder.lastPath, "/v2/devices/mac-studio-1/calls")
+        XCTAssertEqual(recorder.lastBody?["tool"] as? String, "mac_run_task")
+        XCTAssertEqual(recorder.lastBody?["conversationId"] as? String, "conv-123")
+        let callDecoded = try JSONDecoder().decode(CrossDeviceCallResponse.self, from: Data(callRaw.utf8))
+        XCTAssertEqual(callDecoded.callId, "call-42")
+        XCTAssertEqual(callDecoded.status, "completed")
+        XCTAssertEqual(callDecoded.result?["output"]?.stringValue, "ok")
+        XCTAssertNil(callDecoded.error)
+    }
+
+    func testDeviceSendFileHandoffAndRelayReceiveNeverInjectsBase64() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-xdev-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let pdfFile = tmpDir.appendingPathComponent("report.pdf")
+        let pdfBytes = Data("%PDF-1.4\nhello world".utf8)
+        try pdfBytes.write(to: pdfFile)
+
+        var insertedCards: [CrossDeviceCard] = []
+        let secretBase64 = Data(repeating: 0xAB, count: 512).base64EncodedString()
+
+        let client = makeStubClient { request in
+            let path = request.url?.path ?? ""
+            if path == "/v2/relay/items" && request.httpMethod == "POST" {
+                let json = """
+                {
+                  "id": "relay-pdf-1",
+                  "kind": "file",
+                  "sourceDeviceId": "ios-self",
+                  "sourceDeviceName": "iPhone",
+                  "sourcePlatform": "ios",
+                  "targetDeviceId": "mac-1",
+                  "mimeType": "application/pdf",
+                  "filename": "report.pdf",
+                  "byteSize": \(pdfBytes.count),
+                  "createdAtMs": 1765000010000,
+                  "expiresAtMs": 1765000910000
+                }
+                """
+                return (200, Data(json.utf8))
+            }
+            if path == "/v2/relay/items/relay-big-bin" && request.httpMethod == "GET" {
+                let json = """
+                {
+                  "id": "relay-big-bin",
+                  "kind": "file",
+                  "sourceDeviceId": "mac-1",
+                  "sourceDeviceName": "MacBook Pro",
+                  "sourcePlatform": "macos",
+                  "mimeType": "application/pdf",
+                  "filename": "contract.pdf",
+                  "byteSize": 512,
+                  "textPreview": "合同摘要",
+                  "createdAtMs": 1765000020000,
+                  "expiresAtMs": 1765000920000,
+                  "dataBase64": "\(secretBase64)"
+                }
+                """
+                return (200, Data(json.utf8))
+            }
+            if path == "/v2/handoff" && request.httpMethod == "POST" {
+                let json = """
+                {
+                  "id": "hoff-99",
+                  "sourceConversationId": "conv-1",
+                  "title": "跨设备测试",
+                  "summary": "聊到了方案二",
+                  "messages": [{"role":"user","text":"继续帮我改"}],
+                  "sourceDeviceId": "ios-self",
+                  "sourceDeviceName": "iPhone",
+                  "sourcePlatform": "ios",
+                  "createdAtMs": 1765000030000,
+                  "expiresAtMs": 1765000930000
+                }
+                """
+                return (201, Data(json.utf8))
+            }
+            return (404, Data())
+        }
+
+        // 1) device_send_file returns {relayId} and inserts a .file crossDeviceCard
+        let sendArgs = String(data: try JSONSerialization.data(withJSONObject: ["deviceId": "mac-1", "path": pdfFile.path]), encoding: .utf8)!
+        let sendResult = await IOSRelayToolService.execute(
+            name: "device_send_file",
+            arguments: sendArgs,
+            clientProvider: { client },
+            cardInserter: { card, _ in insertedCards.append(card) }
+        )
+        let sendObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(sendResult.utf8)) as? [String: Any])
+        XCTAssertEqual(sendObj["relayId"] as? String, "relay-pdf-1")
+        XCTAssertEqual(insertedCards.last?.kind, .file)
+        XCTAssertEqual(insertedCards.last?.payload.mimeType, "application/pdf")
+
+        // 2) relay_receive_item MUST NOT include dataBase64 in model output, persists file, and inserts a .file card
+        let receiveResult = await IOSRelayToolService.execute(
+            name: "relay_receive_item",
+            arguments: #"{"id":"relay-big-bin"}"#,
+            clientProvider: { client },
+            cardInserter: { card, _ in insertedCards.append(card) }
+        )
+        XCTAssertFalse(receiveResult.contains("dataBase64"), "relay_receive_item must never inject raw base64 into model context")
+        XCTAssertFalse(receiveResult.contains(secretBase64), "raw base64 payload must not appear in tool return")
+        let receiveObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(receiveResult.utf8)) as? [String: Any])
+        let itemDict = try XCTUnwrap(receiveObj["item"] as? [String: Any])
+        XCTAssertEqual(itemDict["filename"] as? String, "contract.pdf")
+        let localPath = try XCTUnwrap(itemDict["localPath"] as? String)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: localPath))
+        XCTAssertEqual(insertedCards.last?.kind, .file)
+        XCTAssertEqual(insertedCards.last?.payload.localPath, localPath)
+
+        // 3) handoff_to_device returns {handoffId} and inserts an outgoing .handoff card
+        let handoffResult = await IOSRelayToolService.execute(
+            name: "handoff_to_device",
+            arguments: #"{"deviceId":"mac-1","pendingTask":"继续跑测试"}"#,
+            clientProvider: { client },
+            cardInserter: { card, _ in insertedCards.append(card) },
+            handoffProvider: { targetId, pending in
+                CrossDeviceHandoffBuilder.buildRequest(
+                    targetDeviceId: targetId,
+                    sourceDeviceName: "iPhone",
+                    sourceConversationId: "conv-1",
+                    title: "跨设备测试",
+                    summary: "聊到了方案二",
+                    messages: [CrossDeviceHandoffMessage(role: "user", text: "继续帮我改")],
+                    pendingTask: pending
+                )
+            }
+        )
+        let handoffObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(handoffResult.utf8)) as? [String: Any])
+        XCTAssertEqual(handoffObj["handoffId"] as? String, "hoff-99")
+        XCTAssertEqual(insertedCards.last?.kind, .handoff)
+        XCTAssertEqual(insertedCards.last?.payload.direction, "out")
+    }
+
+    // MARK: - 3. §4 Card Persistence & Restart Survival + Local Agent Readability
+
+    func testAllFiveCrossDeviceCardKindsPersistAndSurviveStoreRestart() async throws {
+        let storageDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ios-xdev-store-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: storageDir) }
+
+        let store1 = IOSConversationStore(baseDirectory: storageDir)
+        await store1.bootstrap()
+        let conversation = try XCTUnwrap(store1.currentConversation)
+
+        let cards: [CrossDeviceCard] = [
+            CrossDeviceCard(
+                kind: .screen, cardId: "c-screen", sourceDeviceId: "and-1", sourceDeviceName: "小米手机",
+                title: "小米手机 屏幕画面", status: .done, createdAt: 1001,
+                payload: CrossDeviceCardPayload(imageRef: "/tmp/screen.jpg")
+            ),
+            CrossDeviceCard(
+                kind: .result, cardId: "c-result", sourceDeviceId: "mac", sourceDeviceName: "Mac",
+                title: "桌面截图", status: .done, createdAt: 1002,
+                payload: CrossDeviceCardPayload(
+                    targetLabel: "Mac",
+                    summary: "已截取桌面画面",
+                    detailText: "桌面打开了 Xcode 和终端，编译状态正常。",
+                    attachments: [CrossDeviceCardAttachment(name: "desktop.png", mimeType: "image/png", sizeBytes: 42000, relayId: "r1")]
+                )
+            ),
+            CrossDeviceCard(
+                kind: .file, cardId: "c-file", sourceDeviceId: "mac", sourceDeviceName: "Mac",
+                title: "合同.pdf", status: .done, createdAt: 1003,
+                payload: CrossDeviceCardPayload(name: "合同.pdf", mimeType: "application/pdf", sizeBytes: 123456, relayId: "r2", localPath: "/tmp/contract.pdf")
+            ),
+            CrossDeviceCard(
+                kind: .approval, cardId: "c-approval", sourceDeviceId: "mac", sourceDeviceName: "Mac",
+                title: "待你确认 · terminal_exec", status: .pending, createdAt: 1004,
+                payload: CrossDeviceCardPayload(requestId: "apr-1", actionSummary: "运行部署脚本", riskLevel: "L3", expiresAt: 9999999999, requiresLocalApproval: true)
+            ),
+            CrossDeviceCard(
+                kind: .handoff, cardId: "c-handoff", sourceDeviceId: "mac", sourceDeviceName: "Mac",
+                title: "从 Mac 接力", status: .pending, createdAt: 1005,
+                payload: CrossDeviceCardPayload(summary: "讨论了架构调整", handoffId: "h-1", direction: "in", messageCount: 12)
+            )
+        ]
+
+        let messages = cards.map { ChatCrossDeviceCardMetadata.makeMessage(for: $0) }
+        let saved = await store1.save(messages: messages, to: conversation.id)
+        XCTAssertTrue(saved)
+
+        // Simulate app restart with a fresh IOSConversationStore pointing at the same directory
+        let store2 = IOSConversationStore(baseDirectory: storageDir)
+        await store2.bootstrap()
+        let reloadedOpt = try await store2.loadConversationForOrchestration(conversation.id)
+        let reloaded = try XCTUnwrap(reloadedOpt)
+        XCTAssertEqual(reloaded.currentMessages.count, 5)
+
+        let decodedCards = reloaded.currentMessages.compactMap { ChatCrossDeviceCardMetadata.card(for: $0) }
+        XCTAssertEqual(decodedCards, cards)
+
+        // Local Agent can read the delegated result content directly from persisted message text
+        let resultMsgText = reloaded.currentMessages[1].toText()
+        XCTAssertTrue(resultMsgText.contains("桌面打开了 Xcode 和终端"))
+        XCTAssertTrue(resultMsgText.contains("desktop.png"))
+        XCTAssertEqual(decodedCards[1].attributedAuthorName(baseName: "赵匡胤"), "赵匡胤·Mac")
+    }
+
+    // MARK: - 4. §0.5 Delegated Execution Result Write-Back to Local Conversation
+
+    func testDelegatedResultWritesBackOnceToLocalConversation() async throws {
+        let suite = "test.xdev.writeback.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .mac)
+        let convId = UUID().uuidString.lowercased()
+        let submissionJSON = Data("""
+        {
+          "gatewayId": "gw-mac",
+          "deviceId": "ios-self",
+          "kind": "mainMessage",
+          "requestId": "req-mac-1",
+          "text": "帮我把桌面截个图",
+          "conversationId": "\(convId)",
+          "isUnifiedDelegation": true,
+          "workItemId": "wi-mac-1",
+          "updatedAt": 100
+        }
+        """.utf8)
+        let submission = try JSONDecoder().decode(MacGatewayCloudDialoguePersistedSubmission.self, from: submissionJSON)
+        store.cloudDialogueSubmissions = [submission]
+
+        let event = MacGatewayCloudDialogueEvent(
+            seq: 10,
+            id: "ev-mac-result-1",
+            kind: .taskResult,
+            role: "assistant",
+            text: "已截好 Mac 桌面图，上面显示当前代码窗口。",
+            topicId: "topic-1",
+            workItemId: "wi-mac-1",
+            outcome: .completed,
+            causedByRequestId: "req-mac-1",
+            createdAtMs: Int64(Date().timeIntervalSince1970 * 1_000)
+        )
+
+        var captured: [(CrossDeviceCard, String?)] = []
+        let expectation = expectation(description: "write-back inserter called")
+        let didTrigger = store.writeBackUnifiedDelegatedResultIfNeeded(for: event) { card, targetConvId in
+            captured.append((card, targetConvId))
+            expectation.fulfill()
+        }
+        XCTAssertTrue(didTrigger)
+        await fulfillment(of: [expectation], timeout: 2.0)
+
+        // Deduplicated on second call
+        let secondTrigger = store.writeBackUnifiedDelegatedResultIfNeeded(for: event) { _, _ in
+            XCTFail("Should not write back the same delegation twice")
+        }
+        XCTAssertFalse(secondTrigger)
+
+        XCTAssertEqual(captured.count, 1)
+        XCTAssertEqual(captured[0].1, convId)
+        XCTAssertEqual(captured[0].0.kind, .result)
+        XCTAssertEqual(captured[0].0.payload.targetLabel, "Mac")
+        XCTAssertTrue(captured[0].0.payload.detailText?.contains("已截好 Mac 桌面图") == true)
+    }
+
+    // MARK: - 5. Original File Preservation (PDF/Word/Image/Binary NOT converted to text/plain)
+
+    func testOriginalFilePreservedInsteadOfPlainText() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-orig-file-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let binaryPDF = tmpDir.appendingPathComponent("scan.pdf")
+        let rawBytes = Data([0x25, 0x50, 0x44, 0x46, 0x2D, 0x31, 0x2E, 0x37, 0x0A, 0x01, 0x02, 0x03])
+        try rawBytes.write(to: binaryPDF)
+
+        let result = await DocumentAccessStore.previewFileForWorkspace(
+            url: binaryPDF,
+            fileType: "com.adobe.pdf",
+            maxReadableBytes: 20 * 1024 * 1024,
+            maxPreviewBytes: Int.max,
+            maxPreviewCharacters: Int.max
+        )
+        guard case .success(let doc) = result else {
+            return XCTFail("Expected scanned PDF to succeed and preserve original file")
+        }
+        XCTAssertEqual(doc.resolvedMimeType, "application/pdf")
+        XCTAssertNotNil(doc.originalFilePath)
+
+        let payload = try XCTUnwrap(IOSDialogueAttachmentUploader.resolveSelectedFilePayload(doc))
+        XCTAssertEqual(payload.mimeType, "application/pdf")
+        XCTAssertEqual(payload.data, rawBytes)
+        XCTAssertEqual(payload.kind, "file")
+    }
+
+    // MARK: - 6. HTTP 404 Graceful Degradation (Old Cloud Compatibility)
+
+    func testHTTP404DegradesSilentlyWithoutSurfacingErrors() async {
+        let suite = "test.xdev.404.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        store.loadBoardFixture()
+        store.client = makeStubClient { _ in (404, Data(#"{"error":"not_found"}"#.utf8)) }
+
+        // Inbox 404 -> flips crossDeviceInboxSupported = false, no error notice
+        let inboxOK = await store.pollCrossDeviceInboxOnce()
+        XCTAssertFalse(inboxOK)
+        XCTAssertFalse(store.cloudFeatureAvailability.crossDeviceInboxSupported)
+        XCTAssertNil(store.notice)
+
+        // Device call 404 -> flips deviceCallsSupported = false
+        let callRes = await store.invokeRemoteDeviceCall(deviceId: "mac-1", tool: "mac_run_task")
+        if case .failure(MacGatewayError.notFound) = callRes {
+            // expected
+        } else {
+            XCTFail("Expected MacGatewayError.notFound")
+        }
+        XCTAssertFalse(store.cloudFeatureAvailability.deviceCallsSupported)
+        XCTAssertNil(store.notice)
+
+        // Screen peek 404 -> flips screenPeekSupported = false, clears error status
+        let screenRes = await store.requestRemoteScreenSnapshot(deviceId: "mac-1")
+        if case .failure(MacGatewayError.notFound) = screenRes {
+            // expected
+        } else {
+            XCTFail("Expected MacGatewayError.notFound")
+        }
+        XCTAssertFalse(store.cloudFeatureAvailability.screenPeekSupported)
+        XCTAssertNil(store.remoteScreenPeekStatus)
+        XCTAssertNil(store.notice)
+
+        // Handoff 404 -> flips handoffSupported = false, no error notice
+        let req = CrossDeviceHandoffBuilder.buildRequest(
+            sourceDeviceName: "iPhone",
+            sourceConversationId: "c1",
+            title: "T",
+            summary: "S",
+            messages: []
+        )
+        let handoffRes = await store.createUnifiedConversationHandoff(req)
+        XCTAssertNil(handoffRes)
+        XCTAssertFalse(store.cloudFeatureAvailability.handoffSupported)
+        XCTAssertNil(store.notice)
+    }
+}

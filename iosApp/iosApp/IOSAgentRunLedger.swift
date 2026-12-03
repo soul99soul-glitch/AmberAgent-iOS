@@ -933,6 +933,7 @@ enum IOSToolEffectClassMapping {
             || toolName == BotCollaborationToolCatalog.listToolName
             || IOSCurrentTimeToolCatalog.supportedToolNames.contains(toolName)
             || toolName == PersonalTodoToolCatalog.listToolName
+            || toolName == IOSRelayToolCatalog.deviceListToolName
             || toolName == IOSRelayToolCatalog.listToolName {
             return .pure
         }
@@ -943,6 +944,11 @@ enum IOSToolEffectClassMapping {
             || toolName == PersonalTodoToolCatalog.addToolName
             || toolName == PersonalTodoToolCatalog.completeToolName
             || toolName == LeaveNoteToolCatalog.toolName
+            || toolName == IOSRelayToolCatalog.deviceCallToolName
+            || toolName == IOSRelayToolCatalog.deviceScreenSnapshotToolName
+            || toolName == IOSRelayToolCatalog.deviceSendFileToolName
+            || toolName == IOSRelayToolCatalog.handoffToDeviceToolName
+            || toolName == IOSRelayToolCatalog.delegateToToolName
             || toolName == IOSRelayToolCatalog.sendToolName
             || toolName == IOSRelayToolCatalog.receiveToolName {
             return .sideEffect

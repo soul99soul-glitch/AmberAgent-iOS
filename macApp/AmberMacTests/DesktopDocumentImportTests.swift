@@ -128,8 +128,12 @@ final class DesktopDocumentImportTests: XCTestCase {
         let context = try XCTUnwrap(CGContext(consumer: try XCTUnwrap(CGDataConsumer(data: blank)), mediaBox: &box, nil))
         context.beginPDFPage(nil); context.fill(box); context.endPDFPage(); context.closePDF()
         try (blank as Data).write(to: url)
-        do { _ = try await DesktopDocumentImport.read(url); XCTFail("Scans must not appear as extracted text") }
-        catch { XCTAssertTrue(error.localizedDescription.contains("扫描件")) }
+        let scanned = try await DesktopDocumentImport.read(url)
+        XCTAssertEqual(scanned.kind, .pdf)
+        XCTAssertEqual(scanned.mimeType, "application/pdf")
+        XCTAssertTrue(scanned.text.isEmpty)
+        XCTAssertNotNil(scanned.preservedFileURL)
+        XCTAssertTrue(scanned.note?.contains("原 PDF") == true)
     }
 
     func testReadableExportsKeepSelectedPathAndPaginateRealPDF() async throws {

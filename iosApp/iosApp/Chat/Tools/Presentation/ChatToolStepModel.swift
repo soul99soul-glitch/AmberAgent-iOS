@@ -465,6 +465,12 @@ struct ChatToolStepModel: Identifiable {
         PersonalTodoToolCatalog.completeToolName: "更新待办状态",
         PersonalTodoToolCatalog.listToolName: "查看待办列表",
         LeaveNoteToolCatalog.toolName: "留一条便签",
+        IOSRelayToolCatalog.deviceListToolName: "查看已配对设备",
+        IOSRelayToolCatalog.deviceCallToolName: "调用其他设备能力",
+        IOSRelayToolCatalog.deviceScreenSnapshotToolName: "查看其他设备屏幕",
+        IOSRelayToolCatalog.deviceSendFileToolName: "发送文件到其他设备",
+        IOSRelayToolCatalog.handoffToDeviceToolName: "接力对话到其他设备",
+        IOSRelayToolCatalog.delegateToToolName: "委派其他终端执行",
         IOSRelayToolCatalog.sendToolName: "发送到其他设备",
         IOSRelayToolCatalog.listToolName: "查看跨端接力收件箱",
         IOSRelayToolCatalog.receiveToolName: "接收跨端接力内容",
@@ -580,6 +586,18 @@ struct ChatToolStepModel: Identifiable {
             return Self.localized("正在查看待办列表")
         case LeaveNoteToolCatalog.toolName:
             return Self.localized("正在写便签")
+        case IOSRelayToolCatalog.deviceListToolName:
+            return Self.localized("正在查看已配对设备")
+        case IOSRelayToolCatalog.deviceCallToolName:
+            return Self.localized("正在调用其他设备")
+        case IOSRelayToolCatalog.deviceScreenSnapshotToolName:
+            return Self.localized("正在查看设备屏幕")
+        case IOSRelayToolCatalog.deviceSendFileToolName:
+            return Self.localized("正在发送文件")
+        case IOSRelayToolCatalog.handoffToDeviceToolName:
+            return Self.localized("正在接力对话")
+        case IOSRelayToolCatalog.delegateToToolName:
+            return Self.localized("正在交给其他终端处理")
         case IOSRelayToolCatalog.sendToolName:
             return Self.localized("正在发送到其他设备")
         case IOSRelayToolCatalog.listToolName:

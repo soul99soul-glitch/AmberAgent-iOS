@@ -79,6 +79,7 @@ struct DesktopTranscript: View {
                         // Lazy stacks virtualize themselves; image rows reload (and change height) when remounted.
                         if windowed, message.images.isEmpty, message.videos.isEmpty, message.audios.isEmpty,
                            message.voiceCallSummary == nil,
+                           message.crossDeviceCard == nil,
                            !IOSIntelligentUIPayloadDetector.mayContainTaskUI(in: message.text),
                            !highlighted, !(liveRows?.contains(index) ?? true),
                            let height = message.state == .streaming ? rowHeights.anyHeight(message.rowIdentity)
@@ -88,6 +89,22 @@ struct DesktopTranscript: View {
                                     rowHeights.place(message.rowIdentity, $0)
                                 }
                                 .id(message.rowIdentity)
+                        } else if let crossDeviceCard = message.crossDeviceCard {
+                            let specialistBot = workspace.specialistBots.find(conversationID: conversation.id)
+                            let resolvedAssistantName = specialistBot?.name
+                                ?? (workspace.agentSoul.isDefault ? workspace.settings.assistantDisplayName : workspace.agentSoul.displayName)
+                            DesktopCrossDeviceCardView(
+                                card: crossDeviceCard,
+                                assistantDisplayName: resolvedAssistantName,
+                                highlighted: highlighted
+                            )
+                            .equatable()
+                            .onGeometryChange(for: DesktopRowHeights.Measurement.self) {
+                                .init(layout: layout, frame: $0.frame(in: .named(Self.contentSpace)))
+                            } action: {
+                                if rowHeights.record(message.rowIdentity, $0) { repickLiveRows() }
+                            }
+                            .id(message.rowIdentity)
                         } else if let voiceCallSummary = message.voiceCallSummary {
                             let specialistBot = workspace.specialistBots.find(conversationID: conversation.id)
                             let resolvedAssistantName = specialistBot?.name

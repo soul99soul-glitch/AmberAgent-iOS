@@ -614,14 +614,12 @@ struct DesktopWorkspaceView: View {
                 DesktopCrossDeviceApprovalsBanner(store: store)
                 DesktopIncomingHandoffBanner(store: store) { handoff in
                     Task {
-                        guard !workspace.isLoading, await store.dismissIncomingHandoff(handoff) else { return }
-                        workspace.createConversation()
-                        let snippet = handoff.recentMessages.suffix(4).map {
-                            "\($0.role == "user" ? "我" : "Amber")：\($0.text)"
-                        }.joined(separator: "\n")
-                        workspace.draft = snippet.isEmpty
-                            ? "继续来自 \(handoff.sourceDeviceName) 的对话：\(handoff.summary)"
-                            : "继续来自 \(handoff.sourceDeviceName) 的对话（\(handoff.summary)）：\n\(snippet)"
+                        guard !workspace.isLoading else { return }
+                        let unified = store.unifiedIncomingHandoffs.first(where: { $0.id == handoff.id })
+                            ?? DesktopUnifiedHandoffItem(legacy: handoff)
+                        _ = workspace.startConversationFromHandoff(unified)
+                        _ = await store.dismissIncomingHandoff(handoff)
+                        workspace.updateCrossDeviceCardStatus(cardId: "handoff:in:\(handoff.id)", status: .done)
                     }
                 }
             }
@@ -631,23 +629,139 @@ struct DesktopWorkspaceView: View {
     private func bindWave2CrossDeviceHooks() {
         guard let store = workspace.cloudSelf else { return }
         store.boundPersonalTodoStore = workspace.personalTodos
+        store.activeCrossDeviceCardInserter = { [weak workspace] card, conversationId in
+            _ = workspace?.appendOrUpdateCrossDeviceCard(card, conversationIdHex: conversationId)
+        }
+        store.activeCrossDeviceCardStatusUpdater = { [weak workspace] cardId, status in
+            workspace?.updateCrossDeviceCardStatus(cardId: cardId, status: status)
+        }
+        store.activeConversationFullHandoffProvider = { [weak workspace] targetDeviceId, pendingTask in
+            guard let workspace, let conv = workspace.selectedConversation else { return nil }
+            let messages: [CrossDeviceHandoffMessage] = conv.messages
+                .suffix(CrossDeviceHandoffBuilder.maxMessageCount)
+                .compactMap { msg in
+                    guard msg.role == .user || msg.role == .assistant else { return nil }
+                    let role = msg.role == .user ? "user" : "assistant"
+                    let text = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { return nil }
+                    return CrossDeviceHandoffMessage(role: role, text: text)
+                }
+            let summaryLines = messages.suffix(3).map {
+                "\($0.role == "user" ? "用户" : "助手")：\($0.text.prefix(200))"
+            }.joined(separator: "\n")
+            let summary = summaryLines.isEmpty ? (pendingTask ?? conv.title) : summaryLines
+            return CrossDeviceHandoffBuilder.buildRequest(
+                targetDeviceId: targetDeviceId,
+                sourceDeviceName: DesktopCloudSelfStore.deviceName,
+                sourceConversationId: conv.id.uuidString.lowercased(),
+                title: conv.title,
+                summary: summary,
+                messages: messages,
+                pendingTask: pendingTask
+            )
+        }
         store.activeConversationHandoffProvider = { [weak workspace] in
             guard let workspace, let conv = workspace.selectedConversation else { return nil }
-            let recent: [HandoffRecentMessage] = conv.messages.suffix(6).compactMap { msg in
-                let role = msg.role == .user ? "user" : (msg.role == .assistant ? "assistant" : "system")
+            let recent: [HandoffRecentMessage] = conv.messages.suffix(CrossDeviceHandoffBuilder.maxMessageCount).compactMap { msg in
+                guard msg.role == .user || msg.role == .assistant else { return nil }
+                let role = msg.role == .user ? "user" : "assistant"
                 let text = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { return nil }
-                return HandoffRecentMessage(role: role, text: String(text.prefix(400)))
+                return HandoffRecentMessage(role: role, text: String(text.prefix(800)))
             }
             guard !recent.isEmpty else { return nil }
             return HandoffCreateRequest(
                 conversationId: conv.id.uuidString.lowercased(),
                 host: "mac",
                 title: conv.title,
-                summary: String((recent.last?.text ?? conv.title).prefix(300)),
+                summary: String((recent.last?.text ?? conv.title).prefix(CrossDeviceHandoffBuilder.maxSummaryCharacters)),
                 recentMessages: recent
             )
         }
+
+        let router = DesktopCrossDeviceCardActionRouter.shared
+        router.onRefreshScreen = { [weak workspace, weak store] card in
+            guard let store else { return }
+            let targetId = card.sourceDeviceId.isEmpty ? nil : card.sourceDeviceId
+            if case .success(let snap) = await store.requestRemoteScreenSnapshot(deviceId: targetId) {
+                var refreshed = card
+                refreshed.status = .done
+                refreshed.createdAt = Int64(Date().timeIntervalSince1970 * 1_000)
+                refreshed.payload.imageRef = snap.savedPath
+                _ = workspace?.appendOrUpdateCrossDeviceCard(refreshed)
+            }
+        }
+        router.onOpenFile = { [weak store] card in
+            Task { @MainActor in
+                guard let url = await Self.resolveCrossDeviceFileURL(for: card, store: store) else { return }
+                NSWorkspace.shared.open(url)
+            }
+        }
+        router.onSendFileToAgent = { [weak workspace, weak store] card in
+            guard let workspace, let url = await Self.resolveCrossDeviceFileURL(for: card, store: store) else { return }
+            _ = workspace.importAttachments { [try await DesktopDocumentImport.read(url)] }
+        }
+        router.onResolveApproval = { [weak workspace, weak store] card, decision in
+            guard let store, let requestId = card.payload.requestId else { return }
+            if let item = store.pendingCrossDeviceApprovals.first(where: { $0.id == requestId }) {
+                let resolved = await store.resolveCrossDeviceApproval(item: item, decision: decision)
+                if resolved {
+                    workspace?.updateCrossDeviceCardStatus(cardId: card.cardId, status: decision == "approve" ? .done : .failed)
+                }
+            }
+        }
+        router.onContinueHandoff = { [weak workspace, weak store] card in
+            guard let workspace else { return }
+            let handoffId = card.payload.handoffId ?? card.cardId
+            let item: DesktopUnifiedHandoffItem
+            if let existing = store?.unifiedIncomingHandoffs.first(where: { $0.id == handoffId }) {
+                item = existing
+            } else if let legacy = store?.incomingHandoffs.first(where: { $0.id == handoffId }) {
+                item = DesktopUnifiedHandoffItem(legacy: legacy)
+            } else {
+                item = DesktopUnifiedHandoffItem(
+                    id: handoffId,
+                    title: card.title,
+                    summary: card.payload.summary ?? card.title,
+                    pendingTask: card.payload.pendingTask,
+                    sourceDeviceId: card.sourceDeviceId,
+                    sourceDeviceName: card.sourceDeviceName,
+                    sourcePlatform: "",
+                    createdAtMs: card.createdAt,
+                    expiresAtMs: card.createdAt + 15 * 60 * 1_000
+                )
+            }
+            _ = workspace.startConversationFromHandoff(item)
+            _ = await store?.dismissUnifiedIncomingHandoff(id: handoffId)
+            workspace.updateCrossDeviceCardStatus(cardId: card.cardId, status: .done)
+        }
+        store.startForegroundCrossDeviceInboxPolling()
+    }
+
+    private static func resolveCrossDeviceFileURL(for card: CrossDeviceCard, store: DesktopCloudSelfStore?) async -> URL? {
+        if let path = card.payload.localPath, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        guard let relayId = card.payload.relayId, !relayId.isEmpty,
+              let client = store?.activeCloudClient,
+              let full = try? await client.getRelayItem(id: relayId) else {
+            return nil
+        }
+        let data: Data?
+        if let b64 = full.dataBase64, !b64.isEmpty {
+            data = Data(base64Encoded: b64)
+        } else if let text = full.text {
+            data = Data(text.utf8)
+        } else {
+            data = nil
+        }
+        guard let data else { return nil }
+        let path = DesktopCloudSelfStore.persistCrossDeviceMedia(
+            data: data,
+            mimeType: full.mimeType,
+            preferredName: full.filename ?? card.payload.name ?? "cross-device-file"
+        )
+        return URL(fileURLWithPath: path)
     }
 
     private var windowTitle: String {

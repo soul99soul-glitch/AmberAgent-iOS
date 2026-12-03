@@ -490,11 +490,16 @@ extension DesktopWorkspace {
             let executeVoiceCall = isSpecialistBotSession ? nil : voiceCallExecutor(for: conversationID)
             let executeRelayTool: (@MainActor @Sendable (String, String) async -> String)?
             if cloudSelf?.connection != nil {
+                let ownerHex = conversationID.uuidString.lowercased()
                 executeRelayTool = { [weak self] toolName, argsJSON in
                     guard let store = self?.cloudSelf else {
                         return #"{"ok":false,"error":"cloud_not_paired"}"#
                     }
-                    return await store.executeRelayAgentTool(name: toolName, argumentsJSON: argsJSON)
+                    return await store.executeRelayAgentTool(
+                        name: toolName,
+                        argumentsJSON: argsJSON,
+                        conversationId: ownerHex
+                    )
                 }
             } else {
                 executeRelayTool = nil
@@ -1064,5 +1069,101 @@ extension DesktopWorkspace {
         }
         conversations[index].updatedAt = Date()
         persist(conversations[index])
+    }
+
+    /// §4: Persists or updates a `crossDeviceCard` message in the target (or currently selected) local conversation
+    /// so it survives app restart and is directly readable by the local Mac Agent.
+    @discardableResult
+    func appendOrUpdateCrossDeviceCard(_ card: CrossDeviceCard, conversationIdHex: String? = nil) -> Bool {
+        let targetID: UUID? = {
+            if let hex = conversationIdHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !hex.isEmpty,
+               let parsed = UUID(uuidString: hex) {
+                return parsed
+            }
+            return selectedID
+        }()
+        guard let targetID,
+              let index = conversations.firstIndex(where: { $0.id == targetID }) else {
+            return false
+        }
+        if let existingIndex = conversations[index].messages.lastIndex(where: { $0.crossDeviceCard?.cardId == card.cardId }) {
+            var updated = conversations[index].messages[existingIndex]
+            updated.applyCrossDeviceCard(card)
+            conversations[index].messages[existingIndex] = updated
+        } else {
+            conversations[index].messages.append(DesktopMessage.crossDeviceCardMessage(card: card))
+        }
+        conversations[index].updatedAt = Date()
+        persist(conversations[index])
+        return true
+    }
+
+    func updateCrossDeviceCardStatus(cardId: String, status: CrossDeviceCard.Status) {
+        guard let selectedID,
+              let index = conversations.firstIndex(where: { $0.id == selectedID }),
+              let msgIndex = conversations[index].messages.lastIndex(where: { $0.crossDeviceCard?.cardId == cardId }),
+              var card = conversations[index].messages[msgIndex].crossDeviceCard else {
+            return
+        }
+        guard card.status != status else { return }
+        card.status = status
+        conversations[index].messages[msgIndex].applyCrossDeviceCard(card)
+        conversations[index].updatedAt = Date()
+        persist(conversations[index])
+    }
+
+    /// §0.4 / §4: Accepting an incoming handoff creates a new local conversation annotated with the source device
+    /// and injects the summary + up to 30 recent messages as persisted conversation context (instead of pasting into draft).
+    @discardableResult
+    func startConversationFromHandoff(_ handoff: DesktopUnifiedHandoffItem) -> UUID? {
+        let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "另一台设备"
+            : handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseTitle = (handoff.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let conversationTitle = baseTitle.isEmpty
+            ? "从 \(sourceName) 接力"
+            : "从 \(sourceName) 接力 · \(String(baseTitle.prefix(40)))"
+
+        var messages: [DesktopMessage] = []
+        let handoffCard = CrossDeviceCard(
+            kind: .handoff,
+            cardId: "handoff:accepted:\(handoff.id)",
+            sourceDeviceId: handoff.sourceDeviceId,
+            sourceDeviceName: sourceName,
+            title: conversationTitle,
+            status: .done,
+            createdAt: handoff.createdAtMs,
+            payload: CrossDeviceCardPayload(
+                summary: handoff.summary,
+                handoffId: handoff.id,
+                direction: "in",
+                messageCount: handoff.resolvedMessages.count,
+                pendingTask: handoff.pendingTask
+            )
+        )
+        messages.append(DesktopMessage.crossDeviceCardMessage(card: handoffCard))
+
+        for msg in handoff.resolvedMessages.suffix(CrossDeviceHandoffBuilder.maxMessageCount) {
+            let role: DesktopMessageRole = msg.role.lowercased() == "user" ? .user : .assistant
+            var body = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let attachments = msg.attachments, !attachments.isEmpty {
+                let names = attachments.map { "\($0.name) (\($0.mimeType))" }.joined(separator: "、")
+                body = body.isEmpty ? "[附带文件：\(names)]" : "\(body)\n[附带文件：\(names)]"
+            }
+            guard !body.isEmpty else { continue }
+            messages.append(DesktopMessage(role: role, text: body, state: .complete))
+        }
+
+        if let pending = handoff.pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+            messages.append(DesktopMessage(role: .assistant, text: "待继续事项：\(pending)", state: .complete))
+        }
+
+        let conversation = DesktopConversation(title: conversationTitle, messages: messages)
+        conversations.insert(conversation, at: 0)
+        selectedID = conversation.id
+        activeSurface = .chat
+        persist(conversation)
+        return conversation.id
     }
 }

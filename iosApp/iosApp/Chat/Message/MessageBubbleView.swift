@@ -97,6 +97,7 @@ struct MessageBubbleView: View {
     let message: UIMessage
     var displayTexts: [Int: String] = [:]
     var voiceCallCard: VoiceCallSummaryCardModel?
+    var crossDeviceCard: CrossDeviceCard? = nil
     var messageIndex: Int = 0
     var isAssistantContinuation: Bool = false
     var variantInfo: IOSConversationStore.VariantInfo? = nil
@@ -182,6 +183,7 @@ struct MessageBubbleView: View {
             message: message,
             displayTexts: displayTexts,
             voiceCallCard: voiceCallCard,
+            crossDeviceCard: crossDeviceCard,
             contentIdentity: ChatMessageContentIdentity(message, index: messageIndex),
             messageIndex: messageIndex,
             isAssistantContinuation: isAssistantContinuation,
@@ -299,6 +301,7 @@ private struct MessageBubbleEquatableContent: View, @MainActor Equatable {
     let message: UIMessage
     let displayTexts: [Int: String]
     let voiceCallCard: VoiceCallSummaryCardModel?
+    let crossDeviceCard: CrossDeviceCard?
     let contentIdentity: ChatMessageContentIdentity
     let messageIndex: Int
     let isAssistantContinuation: Bool
@@ -340,6 +343,7 @@ private struct MessageBubbleEquatableContent: View, @MainActor Equatable {
         // must never re-evaluate body text or Markdown subtrees.
         lhs.message === rhs.message &&
             lhs.displayTexts == rhs.displayTexts &&
+            lhs.crossDeviceCard == rhs.crossDeviceCard &&
             lhs.contentIdentity.matches(rhs.message) &&
             lhs.isAssistantContinuation == rhs.isAssistantContinuation &&
             lhs.variantInfo == rhs.variantInfo &&
@@ -372,6 +376,7 @@ private struct MessageBubbleEquatableContent: View, @MainActor Equatable {
             message: message,
             displayTexts: displayTexts,
             voiceCallCard: voiceCallCard,
+            crossDeviceCard: crossDeviceCard,
             contentIdentity: contentIdentity,
             messageIndex: messageIndex,
             isAssistantContinuation: isAssistantContinuation,
@@ -516,6 +521,7 @@ private struct MessageBubbleStatefulContent: View {
     let message: UIMessage
     let displayTexts: [Int: String]
     let voiceCallCard: VoiceCallSummaryCardModel?
+    let crossDeviceCard: CrossDeviceCard?
     let contentIdentity: ChatMessageContentIdentity
     let messageIndex: Int
     let isAssistantContinuation: Bool
@@ -708,6 +714,10 @@ private struct MessageBubbleStatefulContent: View {
                     displaySetting: displaySetting
                 )
                     .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let crossDeviceCard {
+                IOSCrossDeviceCardView(card: crossDeviceCard)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contextMenu { messageActions }
             } else if let voiceCallCard {
                 VoiceCallSummaryCardView(
                     card: voiceCallCard,

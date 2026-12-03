@@ -161,7 +161,24 @@ enum IOSDialogueAttachmentUploader {
         return ParsedDataURL(mimeType: resolvedMime, base64: payload, decodedByteCount: decoded.count)
     }
 
-    /// Converts pending iOS composer images and selected file preview into `attachments-v1` inputs.
+    /// Resolves the raw bytes, MIME type, and relay kind for a selected file.
+    /// Prefers the preserved original file on disk (PDF/DOCX/image/binary) instead of falling back to plain text preview.
+    static func resolveSelectedFilePayload(_ selectedFile: SelectedDocumentReadResult) -> (data: Data, mimeType: String, kind: String)? {
+        if let path = selectedFile.originalFilePath,
+           !path.isEmpty,
+           let rawData = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           !rawData.isEmpty {
+            let mime = selectedFile.resolvedMimeType
+            let kind = mime.lowercased().hasPrefix("image/") ? "image" : "file"
+            return (rawData, mime, kind)
+        }
+        let previewData = Data(selectedFile.preview.utf8)
+        guard !previewData.isEmpty else { return nil }
+        return (previewData, "text/plain", "file")
+    }
+
+    /// Converts pending iOS composer images and selected file into `attachments-v1` inputs.
+    /// Preserves original file bytes & MIME type for PDF, Word, images, and any other selected file.
     /// Payloads larger than 128 KiB are uploaded to `/v2/relay/items` first to obtain a `relayId`.
     static func prepareAttachments(
         imageDataURLs: [String],
@@ -177,15 +194,15 @@ enum IOSDialogueAttachmentUploader {
             }
             return parsed
         }
-        let fileData = selectedFile.map { Data($0.preview.utf8) }
-        guard fileData?.isEmpty != true else {
-            throw MacGatewayError.server(macGatewayL("文件没有可发送的文本，草稿已保留。"))
+        let resolvedFile = selectedFile.flatMap { resolveSelectedFilePayload($0) }
+        if selectedFile != nil && resolvedFile == nil {
+            throw MacGatewayError.server(macGatewayL("无法读取所选文件内容，草稿已保留。"))
         }
-        let totalBytes = images.reduce(fileData?.count ?? 0) { $0 + $1.decodedByteCount }
+        let totalBytes = images.reduce(resolvedFile?.data.count ?? 0) { $0 + $1.decodedByteCount }
         guard totalBytes <= MacGatewayClient.relayMaxDecodedBytes else {
             throw MacGatewayError.server(macGatewayL("附件总大小超过 8 MiB，草稿已保留。"))
         }
-        guard !images.isEmpty || fileData != nil else { return [] }
+        guard !images.isEmpty || resolvedFile != nil else { return [] }
         try await client.requireDialogueAttachments()
 
         var attachments: [MacGatewayDialogueAttachmentInput] = []
@@ -220,13 +237,13 @@ enum IOSDialogueAttachmentUploader {
             }
         }
 
-        if let file = selectedFile, let fileData {
-            let b64 = fileData.base64EncodedString()
-            if fileData.count > MacGatewayClient.relayInlineAttachmentThresholdBytes {
+        if let file = selectedFile, let resolvedFile {
+            let b64 = resolvedFile.data.base64EncodedString()
+            if resolvedFile.data.count > MacGatewayClient.relayInlineAttachmentThresholdBytes {
                 let meta = try await client.createRelayItem(
                     IOSRelayItemCreateRequest(
-                        kind: "file",
-                        mimeType: "text/plain",
+                        kind: resolvedFile.kind,
+                        mimeType: resolvedFile.mimeType,
                         filename: file.fileName,
                         dataBase64: b64,
                         ttlSeconds: 3600
@@ -235,7 +252,7 @@ enum IOSDialogueAttachmentUploader {
                 attachments.append(
                     MacGatewayDialogueAttachmentInput(
                         relayId: meta.id,
-                        mimeType: "text/plain",
+                        mimeType: resolvedFile.mimeType,
                         filename: file.fileName,
                         caption: file.note
                     )
@@ -243,7 +260,7 @@ enum IOSDialogueAttachmentUploader {
             } else {
                 attachments.append(
                     MacGatewayDialogueAttachmentInput(
-                        mimeType: "text/plain",
+                        mimeType: resolvedFile.mimeType,
                         filename: file.fileName,
                         dataBase64: b64,
                         caption: file.note
@@ -256,30 +273,173 @@ enum IOSDialogueAttachmentUploader {
     }
 }
 
-// MARK: - Local Agent Tools (relay_send_to_device / relay_list_inbox / relay_receive_item)
+// MARK: - Unified §3 Cross-Device Agent Tools + Legacy `relay_*` Aliases
 
 enum IOSRelayToolCatalog {
-    nonisolated static let sendToolName = "relay_send_to_device"
-    nonisolated static let listToolName = "relay_list_inbox"
-    nonisolated static let receiveToolName = "relay_receive_item"
-    nonisolated static let toolNames: Set<String> = [sendToolName, listToolName, receiveToolName]
+    // Frozen §3 unified tool names
+    nonisolated static let deviceListToolName = CrossDeviceToolNames.deviceList
+    nonisolated static let deviceCallToolName = CrossDeviceToolNames.deviceCall
+    nonisolated static let deviceScreenSnapshotToolName = CrossDeviceToolNames.deviceScreenSnapshot
+    nonisolated static let deviceSendFileToolName = CrossDeviceToolNames.deviceSendFile
+    nonisolated static let handoffToDeviceToolName = CrossDeviceToolNames.handoffToDevice
+    nonisolated static let delegateToToolName = CrossDeviceToolNames.delegateTo
+
+    // Legacy aliases preserved per §3
+    nonisolated static let sendToolName = CrossDeviceToolNames.relaySendToDevice
+    nonisolated static let listToolName = CrossDeviceToolNames.relayListInbox
+    nonisolated static let receiveToolName = CrossDeviceToolNames.relayReceiveItem
+
+    nonisolated static let toolNames: Set<String> = CrossDeviceToolNames.allToolNames
 
     nonisolated static var declarations: [Tool] {
-        [sendDeclaration, listDeclaration, receiveDeclaration]
+        [
+            deviceListDeclaration,
+            deviceCallDeclaration,
+            deviceScreenSnapshotDeclaration,
+            deviceSendFileDeclaration,
+            handoffToDeviceDeclaration,
+            delegateToDeclaration,
+            sendDeclaration,
+            listDeclaration,
+            receiveDeclaration
+        ]
+    }
+
+    nonisolated static var deviceListDeclaration: Tool {
+        makeTool(
+            name: deviceListToolName,
+            description: "列出当前账号下已配对的所有设备、在线状态、最近活跃时间以及可调用的能力清单。",
+            schema: """
+            {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            }
+            """,
+            effectClass: "pure",
+            needsApproval: false,
+            allowsAutoApproval: true
+        )
+    }
+
+    nonisolated static var deviceCallDeclaration: Tool {
+        makeTool(
+            name: deviceCallToolName,
+            description: "调用另一台在线已配对设备声明的能力工具（如远程读取邮件、日历、剪贴板或执行目标设备专属能力）。",
+            schema: """
+            {
+              "type": "object",
+              "properties": {
+                "deviceId": { "type": "string", "description": "目标设备 ID（来自 device_list）" },
+                "tool": { "type": "string", "description": "目标设备能力列表中的工具名" },
+                "arguments": { "type": "object", "description": "传递给目标工具的参数对象" }
+              },
+              "required": ["deviceId", "tool", "arguments"],
+              "additionalProperties": false
+            }
+            """,
+            effectClass: "side_effect",
+            needsApproval: false,
+            allowsAutoApproval: true
+        )
+    }
+
+    nonisolated static var deviceScreenSnapshotDeclaration: Tool {
+        makeTool(
+            name: deviceScreenSnapshotToolName,
+            description: "获取指定在线设备的屏幕画面（如 Android 虚拟屏），并在当前对话中插入一张屏幕画面卡片。",
+            schema: """
+            {
+              "type": "object",
+              "properties": {
+                "deviceId": { "type": "string", "description": "可选：目标设备 ID；为空时自动查找支持看屏的在线设备" }
+              },
+              "additionalProperties": false
+            }
+            """,
+            effectClass: "pure",
+            needsApproval: true,
+            allowsAutoApproval: false
+        )
+    }
+
+    nonisolated static var deviceSendFileDeclaration: Tool {
+        makeTool(
+            name: deviceSendFileToolName,
+            description: "将本地文件或当前对话附件发送到另一台已配对设备，并在对话中插入文件卡片。",
+            schema: """
+            {
+              "type": "object",
+              "properties": {
+                "deviceId": { "type": "string", "description": "目标设备 ID（来自 device_list）" },
+                "path": { "type": "string", "description": "本地文件路径（与 attachmentId 二选一）" },
+                "attachmentId": { "type": "string", "description": "已有附件或中转编号（与 path 二选一）" }
+              },
+              "required": ["deviceId"],
+              "additionalProperties": false
+            }
+            """,
+            effectClass: "side_effect",
+            needsApproval: true,
+            allowsAutoApproval: false
+        )
+    }
+
+    nonisolated static var handoffToDeviceDeclaration: Tool {
+        makeTool(
+            name: handoffToDeviceToolName,
+            description: "将当前对话的完整上下文和摘要接力到另一台设备继续处理，并在对话中插入接力卡片。",
+            schema: """
+            {
+              "type": "object",
+              "properties": {
+                "deviceId": { "type": "string", "description": "可选：目标设备 ID；为空表示任意已配对设备均可接收" },
+                "pendingTask": { "type": "string", "description": "可选：希望目标设备接着处理的未完成事项" }
+              },
+              "additionalProperties": false
+            }
+            """,
+            effectClass: "idempotent",
+            needsApproval: false,
+            allowsAutoApproval: true
+        )
+    }
+
+    nonisolated static var delegateToDeclaration: Tool {
+        makeTool(
+            name: delegateToToolName,
+            description: "将一项任务委派给 Mac 或云端执行，完成后把执行结果卡片写回当前本机对话。",
+            schema: """
+            {
+              "type": "object",
+              "properties": {
+                "target": { "type": "string", "enum": ["mac", "cloud"], "description": "目标执行端：mac 或 cloud" },
+                "task": { "type": "string", "description": "要交给目标端执行的完整任务描述" }
+              },
+              "required": ["target", "task"],
+              "additionalProperties": false
+            }
+            """,
+            effectClass: "side_effect",
+            needsApproval: false,
+            allowsAutoApproval: true
+        )
     }
 
     nonisolated static var sendDeclaration: Tool {
         makeTool(
             name: sendToolName,
-            description: "通过跨端接力（Amber Drop）将剪贴板文本、图片或文件短时加密发送到已配对的其他设备（Mac/Android/鸿蒙/iOS）。",
+            description: "（别名）通过跨端快传将文本、图片或文件发送到已配对的其他设备；文件发送推荐使用 device_send_file。",
             schema: """
             {
               "type": "object",
               "properties": {
                 "kind": { "type": "string", "enum": ["clipboard", "image", "file"], "description": "接力内容类型" },
-                "targetDeviceId": { "type": "string", "description": "可选：目标设备 ID" },
+                "deviceId": { "type": "string", "description": "可选：目标设备 ID" },
+                "targetDeviceId": { "type": "string", "description": "可选：目标设备 ID（兼容旧字段）" },
                 "targetPlatform": { "type": "string", "enum": ["ios", "macos", "android", "harmony"], "description": "可选：目标平台" },
-                "mimeType": { "type": "string", "description": "MIME 类型，默认 text/plain" },
+                "path": { "type": "string", "description": "可选：本地文件路径" },
+                "mimeType": { "type": "string", "description": "MIME 类型，默认自动识别或 text/plain" },
                 "filename": { "type": "string", "description": "可选文件名" },
                 "text": { "type": "string", "description": "文本内容" },
                 "dataBase64": { "type": "string", "description": "可选 Base64 二进制内容（解码后 ≤ 8 MB）" },
@@ -289,14 +449,16 @@ enum IOSRelayToolCatalog {
               "additionalProperties": false
             }
             """,
-            effectClass: "idempotent"
+            effectClass: "idempotent",
+            needsApproval: false,
+            allowsAutoApproval: true
         )
     }
 
     nonisolated static var listDeclaration: Tool {
         makeTool(
             name: listToolName,
-            description: "查看跨端接力（Amber Drop）收件箱中发给本机或全部已配对设备的短时接力条目列表（只读）。",
+            description: "（别名）查看跨端收件箱中发给本机或全部已配对设备的条目列表（只读）。",
             schema: """
             {
               "type": "object",
@@ -307,14 +469,16 @@ enum IOSRelayToolCatalog {
               "additionalProperties": false
             }
             """,
-            effectClass: "pure"
+            effectClass: "pure",
+            needsApproval: false,
+            allowsAutoApproval: true
         )
     }
 
     nonisolated static var receiveDeclaration: Tool {
         makeTool(
             name: receiveToolName,
-            description: "按 id 拉取一条跨端接力（Amber Drop）完整内容，可选自动写入本机剪贴板。",
+            description: "（别名）按 id 接收跨端文件或文本；图片与文件会落盘并插入对话卡片，不会把原始 base64 塞入上下文。",
             schema: """
             {
               "type": "object",
@@ -326,11 +490,20 @@ enum IOSRelayToolCatalog {
               "additionalProperties": false
             }
             """,
-            effectClass: "idempotent"
+            effectClass: "idempotent",
+            needsApproval: false,
+            allowsAutoApproval: true
         )
     }
 
-    nonisolated private static func makeTool(name: String, description: String, schema: String, effectClass: String) -> Tool {
+    nonisolated private static func makeTool(
+        name: String,
+        description: String,
+        schema: String,
+        effectClass: String,
+        needsApproval: Bool = false,
+        allowsAutoApproval: Bool = true
+    ) -> Tool {
         let base = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
             toolId: name,
             version: "1",
@@ -343,8 +516,8 @@ enum IOSRelayToolCatalog {
             description: base.description_,
             parameters: base.parameters,
             systemPrompt: base.systemPrompt,
-            needsApproval: false,
-            allowsAutoApproval: true,
+            needsApproval: needsApproval,
+            allowsAutoApproval: allowsAutoApproval,
             mandatoryApproval: false,
             execute: base.execute
         )
@@ -353,26 +526,358 @@ enum IOSRelayToolCatalog {
 
 @MainActor
 enum IOSRelayToolService {
+    struct DelegateExecutionOutcome: Sendable {
+        let status: CrossDeviceCard.Status
+        let summary: String
+        let detailText: String
+        let attachments: [CrossDeviceCardAttachment]
+        let workItemId: String?
+    }
+
     static func execute(
         name: String,
         arguments: String,
+        conversationId: String? = nil,
+        store: MacGatewayStore = .shared,
         clientProvider: (() -> MacGatewayClient?)? = nil,
+        cardInserter: (@MainActor (CrossDeviceCard, String?) async -> Void)? = nil,
+        handoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?) async -> CrossDeviceHandoffCreateRequest?)? = nil,
+        delegateExecutor: (@MainActor (_ target: String, _ task: String, _ conversationId: String?) async -> Result<DelegateExecutionOutcome, Error>)? = nil,
         clipboardWriter: ((String) -> Void)? = nil
     ) async -> String {
-        let client = clientProvider?() ?? MacGatewayStore.shared.client ?? MacGatewayStore.shared.mac.client
-        guard let client else {
-            return encodeJSON(["ok": false, "error": "not_paired", "message": "当前尚未配对云端或 Mac，无法使用跨端接力。"])
-        }
         let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any]) ?? [:]
+        let resolvedInserter = cardInserter ?? store.activeCrossDeviceCardInserter
         let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+
         do {
             switch name {
+            case IOSRelayToolCatalog.deviceListToolName:
+                let client = clientProvider?() ?? store.client
+                guard let client else {
+                    return encodeJSON(["ok": false, "error": "not_paired", "message": "当前尚未连接 Amber 云端，无法获取设备列表。"])
+                }
+                let snapshots = try await client.fetchDeviceCapabilities()
+                if clientProvider == nil {
+                    store.pairedDevicesCapabilities = snapshots
+                }
+                let entries = snapshots.map { item in
+                    CrossDeviceListEntry(
+                        deviceId: item.deviceId,
+                        name: item.deviceName,
+                        platform: item.platform,
+                        online: item.live,
+                        lastActiveAt: item.updatedAtMs,
+                        capabilities: item.tools
+                    )
+                }
+                guard let data = try? encoder.encode(entries), let text = String(data: data, encoding: .utf8) else {
+                    return "[]"
+                }
+                return text
+
+            case IOSRelayToolCatalog.deviceCallToolName:
+                guard let deviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceId.isEmpty,
+                      let tool = (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !tool.isEmpty else {
+                    return encodeJSON(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "invalid_args", "message": "缺少 deviceId 或 tool 参数"]])
+                }
+                let rawArgs = (args["arguments"] as? [String: Any]) ?? [:]
+                let jsonArgs = rawArgs.mapValues(CrossDeviceJSONValue.fromAny)
+                let response: CrossDeviceCallResponse
+                if let customClient = clientProvider?() {
+                    response = try await customClient.invokeDeviceCall(
+                        targetDeviceId: deviceId,
+                        request: CrossDeviceCallRequest(
+                            tool: tool,
+                            arguments: jsonArgs,
+                            waitSeconds: 20,
+                            conversationId: conversationId
+                        )
+                    )
+                } else {
+                    let result = await store.invokeRemoteDeviceCall(
+                        deviceId: deviceId,
+                        tool: tool,
+                        arguments: jsonArgs,
+                        waitSeconds: 20,
+                        conversationId: conversationId
+                    )
+                    switch result {
+                    case .success(let callResponse):
+                        response = callResponse
+                    case .failure(MacGatewayError.notFound):
+                        return encodeJSON(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "unsupported", "message": "当前云端版本暂不支持直接调用其他设备"]])
+                    case .failure(let err):
+                        return encodeJSON(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "call_failed", "message": err.localizedDescription]])
+                    }
+                }
+                guard let data = try? encoder.encode(response), let text = String(data: data, encoding: .utf8) else {
+                    return encodeJSON(["callId": response.callId, "status": response.status])
+                }
+                return text
+
+            case IOSRelayToolCatalog.deviceScreenSnapshotToolName:
+                let requestedDeviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let normalizedDeviceId = (requestedDeviceId?.isEmpty == false) ? requestedDeviceId : nil
+                let snapshotResult: Result<MacGatewayStore.RemoteScreenSnapshotResult, Error>
+                if let customClient = clientProvider?() {
+                    let resp = try await customClient.requestRemoteScreenPeek(deviceId: normalizedDeviceId, maxEdgePx: 1280, uploadToRelay: true)
+                    guard resp.status == "ok", let sender = resp.deviceId else {
+                        return encodeJSON(["ok": false, "error": "screen_unavailable", "message": resp.message ?? "当前没有支持看屏的在线设备"])
+                    }
+                    let b64: String?
+                    let mime: String
+                    if let relayId = resp.relayId {
+                        let full = try await customClient.getRelayItem(id: relayId)
+                        b64 = full.dataBase64
+                        mime = full.mimeType.isEmpty ? "image/jpeg" : full.mimeType
+                    } else {
+                        b64 = resp.dataBase64
+                        mime = resp.mimeType ?? "image/jpeg"
+                    }
+                    guard let b64, let data = Data(base64Encoded: b64), !data.isEmpty else {
+                        return encodeJSON(["ok": false, "error": "invalid_image", "message": "未能解析屏幕画面"])
+                    }
+                    let saved = MacGatewayStore.persistCrossDeviceMedia(data: data, mimeType: mime, preferredName: "screen-\(sender.prefix(8))")
+                    snapshotResult = .success(.init(imageData: data, mimeType: mime, deviceId: sender, deviceName: resp.deviceName ?? "远程设备", savedPath: saved))
+                } else {
+                    snapshotResult = await store.requestRemoteScreenSnapshot(deviceId: normalizedDeviceId)
+                }
+                switch snapshotResult {
+                case .success(let snap):
+                    let card = CrossDeviceCard(
+                        kind: .screen,
+                        cardId: "screen:\(UUID().uuidString.lowercased())",
+                        sourceDeviceId: snap.deviceId,
+                        sourceDeviceName: snap.deviceName,
+                        title: "\(snap.deviceName) 屏幕画面",
+                        status: .done,
+                        createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
+                        payload: CrossDeviceCardPayload(imageRef: snap.savedPath)
+                    )
+                    if let resolvedInserter {
+                        await resolvedInserter(card, conversationId)
+                    }
+                    return encodeJSON([
+                        "ok": true,
+                        "cardId": card.cardId,
+                        "deviceId": snap.deviceId,
+                        "deviceName": snap.deviceName,
+                        "mimeType": snap.mimeType,
+                        "imageRef": snap.savedPath,
+                        "sizeBytes": snap.imageData.count
+                    ])
+                case .failure(MacGatewayError.notFound):
+                    return encodeJSON(["ok": false, "error": "unsupported", "message": "当前云端版本暂不支持远程看屏"])
+                case .failure(let error):
+                    return encodeJSON(["ok": false, "error": "screen_failed", "message": error.localizedDescription])
+                }
+
+            case IOSRelayToolCatalog.deviceSendFileToolName:
+                let client = clientProvider?() ?? store.client ?? store.mac.client
+                guard let client else {
+                    return encodeJSON(["ok": false, "error": "not_paired", "message": "请先连接 Amber 云端后再发送文件。"])
+                }
+                guard let deviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceId.isEmpty else {
+                    return encodeJSON(["ok": false, "error": "invalid_args", "message": "缺少目标设备 deviceId"])
+                }
+                let path = (args["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let attachmentId = (args["attachmentId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                let fileData: Data
+                let fileName: String
+                let mimeType: String
+                let localPath: String?
+                if let path, !path.isEmpty {
+                    let url = URL(fileURLWithPath: path)
+                    guard let loaded = try? Data(contentsOf: url), !loaded.isEmpty else {
+                        return encodeJSON(["ok": false, "error": "file_not_found", "message": "找不到要发送的文件：\(url.lastPathComponent)"])
+                    }
+                    guard loaded.count <= MacGatewayClient.relayMaxDecodedBytes else {
+                        return encodeJSON(["ok": false, "error": "file_too_large", "message": "文件超过 8 MB 发送上限"])
+                    }
+                    fileData = loaded
+                    fileName = url.lastPathComponent
+                    mimeType = Self.mimeTypeForFilename(fileName)
+                    localPath = path
+                } else if let attachmentId, !attachmentId.isEmpty {
+                    // Resolve an existing relay item or local attachment by id
+                    let existing = try await client.getRelayItem(id: attachmentId)
+                    guard let b64 = existing.dataBase64, let loaded = Data(base64Encoded: b64), !loaded.isEmpty else {
+                        return encodeJSON(["ok": false, "error": "attachment_not_found", "message": "找不到对应附件"])
+                    }
+                    fileData = loaded
+                    fileName = existing.filename ?? "attachment"
+                    mimeType = existing.mimeType
+                    localPath = MacGatewayStore.persistCrossDeviceMedia(data: loaded, mimeType: mimeType, preferredName: fileName)
+                } else {
+                    return encodeJSON(["ok": false, "error": "invalid_args", "message": "请提供 path 或 attachmentId"])
+                }
+
+                let kind = mimeType.lowercased().hasPrefix("image/") ? "image" : "file"
+                let meta = try await client.createRelayItem(
+                    IOSRelayItemCreateRequest(
+                        kind: kind,
+                        targetDeviceId: deviceId,
+                        mimeType: mimeType,
+                        filename: fileName,
+                        dataBase64: fileData.base64EncodedString(),
+                        ttlSeconds: 900
+                    )
+                )
+                let targetName = store.pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName ?? "目标设备"
+                let card = CrossDeviceCard(
+                    kind: .file,
+                    cardId: "file:out:\(meta.id)",
+                    sourceDeviceId: deviceId,
+                    sourceDeviceName: targetName,
+                    title: fileName,
+                    status: .done,
+                    createdAt: meta.createdAtMs,
+                    payload: CrossDeviceCardPayload(
+                        name: fileName,
+                        mimeType: mimeType,
+                        sizeBytes: Int64(fileData.count),
+                        relayId: meta.id,
+                        localPath: localPath
+                    )
+                )
+                if let resolvedInserter {
+                    await resolvedInserter(card, conversationId)
+                }
+                return encodeJSON(["relayId": meta.id])
+
+            case IOSRelayToolCatalog.handoffToDeviceToolName:
+                let rawDeviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let targetDeviceId = (rawDeviceId?.isEmpty == false) ? rawDeviceId : nil
+                let rawPendingTask = (args["pendingTask"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let pendingTask = (rawPendingTask?.isEmpty == false) ? rawPendingTask : nil
+                let provider = handoffProvider ?? store.activeConversationFullHandoffProvider
+                let request: CrossDeviceHandoffCreateRequest
+                if let built = await provider?(targetDeviceId, pendingTask) {
+                    request = built
+                } else {
+                    request = CrossDeviceHandoffBuilder.buildRequest(
+                        targetDeviceId: targetDeviceId,
+                        sourceDeviceName: UIDevice.current.name,
+                        sourceConversationId: conversationId ?? UUID().uuidString.lowercased(),
+                        title: "对话接力",
+                        summary: pendingTask ?? "继续当前对话",
+                        messages: [],
+                        pendingTask: pendingTask
+                    )
+                }
+                let created: IOSHandoffItem?
+                if let customClient = clientProvider?() {
+                    created = try await customClient.createUnifiedHandoff(request)
+                } else {
+                    created = await store.createUnifiedConversationHandoff(request)
+                }
+                guard let created else {
+                    return encodeJSON(["ok": false, "error": "handoff_failed", "message": "暂时无法发起对话接力，请确认已连接 Amber 云端"])
+                }
+                let targetName = targetDeviceId.flatMap { id in
+                    store.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
+                } ?? "其他设备"
+                let card = CrossDeviceCard(
+                    kind: .handoff,
+                    cardId: "handoff:out:\(created.id)",
+                    sourceDeviceId: targetDeviceId ?? "",
+                    sourceDeviceName: targetName,
+                    title: request.title,
+                    status: .done,
+                    createdAt: created.createdAtMs,
+                    payload: CrossDeviceCardPayload(
+                        summary: request.summary,
+                        handoffId: created.id,
+                        direction: "out",
+                        messageCount: request.messages.count,
+                        pendingTask: request.pendingTask
+                    )
+                )
+                if let resolvedInserter {
+                    await resolvedInserter(card, conversationId)
+                }
+                return encodeJSON(["handoffId": created.id])
+
+            case IOSRelayToolCatalog.delegateToToolName:
+                guard let rawTarget = (args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                      rawTarget == "mac" || rawTarget == "cloud",
+                      let task = (args["task"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !task.isEmpty else {
+                    return encodeJSON(["ok": false, "error": "invalid_args", "message": "请提供 target（mac 或 cloud）和 task"])
+                }
+                let targetLabel = rawTarget == "mac" ? "Mac" : "云端"
+                let execResult: Result<DelegateExecutionOutcome, Error>
+                if let delegateExecutor {
+                    execResult = await delegateExecutor(rawTarget, task, conversationId)
+                } else {
+                    execResult = await executeLiveDelegation(
+                        target: rawTarget,
+                        task: task,
+                        conversationId: conversationId ?? UUID().uuidString.lowercased(),
+                        store: store
+                    )
+                }
+                switch execResult {
+                case .success(let outcome):
+                    let card = CrossDeviceCard(
+                        kind: .result,
+                        cardId: "result:\(outcome.workItemId ?? UUID().uuidString.lowercased())",
+                        sourceDeviceId: rawTarget,
+                        sourceDeviceName: targetLabel,
+                        title: String(task.prefix(60)),
+                        status: outcome.status,
+                        createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
+                        payload: CrossDeviceCardPayload(
+                            targetLabel: targetLabel,
+                            summary: outcome.summary,
+                            detailText: outcome.detailText,
+                            attachments: outcome.attachments.isEmpty ? nil : outcome.attachments
+                        )
+                    )
+                    if let resolvedInserter {
+                        await resolvedInserter(card, conversationId)
+                    }
+                    return encodeJSON([
+                        "ok": outcome.status != .failed,
+                        "target": rawTarget,
+                        "status": outcome.status.rawValue,
+                        "summary": outcome.summary,
+                        "detailText": outcome.detailText,
+                        "workItemId": outcome.workItemId ?? "",
+                        "cardId": card.cardId
+                    ])
+                case .failure(let error):
+                    return encodeJSON(["ok": false, "error": "delegate_failed", "message": error.localizedDescription])
+                }
+
             case IOSRelayToolCatalog.sendToolName:
+                // Legacy alias pointing to unified send behavior (supports path as well as text/dataBase64)
+                let client = clientProvider?() ?? store.client ?? store.mac.client
+                guard let client else {
+                    return encodeJSON(["ok": false, "error": "not_paired", "message": "当前尚未配对云端或 Mac，无法使用跨端快传。"])
+                }
+                if let path = (args["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+                    let targetId = ((args["deviceId"] as? String) ?? (args["targetDeviceId"] as? String)) ?? ""
+                    let aliasedArgs = encodeJSON(["deviceId": targetId, "path": path])
+                    if !targetId.isEmpty {
+                        return await execute(
+                            name: IOSRelayToolCatalog.deviceSendFileToolName,
+                            arguments: aliasedArgs,
+                            conversationId: conversationId,
+                            store: store,
+                            clientProvider: clientProvider,
+                            cardInserter: resolvedInserter,
+                            clipboardWriter: clipboardWriter
+                        )
+                    }
+                }
                 let kind = ((args["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? "clipboard"
                 let mimeType = ((args["mimeType"] as? String) ?? (args["mime_type"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "text/plain"
                 let request = IOSRelayItemCreateRequest(
                     kind: kind,
-                    targetDeviceId: (args["targetDeviceId"] as? String) ?? (args["target_device_id"] as? String),
+                    targetDeviceId: (args["deviceId"] as? String) ?? (args["targetDeviceId"] as? String) ?? (args["target_device_id"] as? String),
                     targetPlatform: (args["targetPlatform"] as? String) ?? (args["target_platform"] as? String),
                     mimeType: mimeType,
                     filename: args["filename"] as? String,
@@ -382,9 +887,13 @@ enum IOSRelayToolService {
                 )
                 let meta = try await client.createRelayItem(request)
                 let obj = (try? JSONSerialization.jsonObject(with: encoder.encode(meta))) ?? [:]
-                return encodeJSON(["ok": true, "item": obj])
+                return encodeJSON(["ok": true, "relayId": meta.id, "item": obj])
 
             case IOSRelayToolCatalog.listToolName:
+                let client = clientProvider?() ?? store.client ?? store.mac.client
+                guard let client else {
+                    return encodeJSON(["ok": false, "error": "not_paired", "message": "当前尚未配对云端或 Mac，无法查看收件箱。"])
+                }
                 let since = (args["since"] as? NSNumber)?.int64Value ?? 0
                 let targetSelf = (args["targetSelf"] as? Bool) ?? (args["target_self"] as? Bool) ?? true
                 let list = try await client.listRelayItems(since: since, targetSelf: targetSelf)
@@ -392,6 +901,11 @@ enum IOSRelayToolService {
                 return encodeJSON(["ok": true, "inbox": obj])
 
             case IOSRelayToolCatalog.receiveToolName:
+                // §3: NEVER put raw dataBase64 into model context! Persist file/image locally and emit a crossDeviceCard.
+                let client = clientProvider?() ?? store.client ?? store.mac.client
+                guard let client else {
+                    return encodeJSON(["ok": false, "error": "not_paired", "message": "当前尚未配对云端或 Mac，无法接收跨端内容。"])
+                }
                 guard let id = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
                     return encodeJSON(["ok": false, "error": "invalid_args", "message": "缺少接力条目 id"])
                 }
@@ -403,14 +917,164 @@ enum IOSRelayToolService {
                         UIPasteboard.general.string = text
                     }
                 }
-                let obj = (try? JSONSerialization.jsonObject(with: encoder.encode(full))) ?? [:]
-                return encodeJSON(["ok": true, "item": obj])
+                let isImage = full.kind == "image" || full.mimeType.lowercased().hasPrefix("image/")
+                var savedLocalPath: String? = nil
+                if let b64 = full.dataBase64, !b64.isEmpty, let decoded = Data(base64Encoded: b64) {
+                    let preferredName = full.filename ?? (isImage ? "relay-image-\(full.id.prefix(8))" : "relay-file-\(full.id.prefix(8))")
+                    savedLocalPath = MacGatewayStore.persistCrossDeviceMedia(data: decoded, mimeType: full.mimeType, preferredName: preferredName)
+                    let card: CrossDeviceCard
+                    if isImage {
+                        card = CrossDeviceCard(
+                            kind: .screen,
+                            cardId: "screen:relay:\(full.id)",
+                            sourceDeviceId: full.sourceDeviceId,
+                            sourceDeviceName: full.sourceDeviceName,
+                            title: full.filename ?? "来自 \(full.sourceDeviceName) 的图片",
+                            status: .done,
+                            createdAt: full.createdAtMs,
+                            payload: CrossDeviceCardPayload(imageRef: savedLocalPath)
+                        )
+                    } else {
+                        card = CrossDeviceCard(
+                            kind: .file,
+                            cardId: "file:relay:\(full.id)",
+                            sourceDeviceId: full.sourceDeviceId,
+                            sourceDeviceName: full.sourceDeviceName,
+                            title: full.filename ?? "跨设备文件",
+                            status: .done,
+                            createdAt: full.createdAtMs,
+                            payload: CrossDeviceCardPayload(
+                                name: full.filename ?? "未命名文件",
+                                mimeType: full.mimeType,
+                                sizeBytes: full.byteSize,
+                                relayId: full.id,
+                                localPath: savedLocalPath
+                            )
+                        )
+                    }
+                    if let resolvedInserter {
+                        await resolvedInserter(card, conversationId)
+                    }
+                }
+                // Intentionally omit `dataBase64` from model-visible output!
+                var safeItem: [String: Any] = [
+                    "id": full.id,
+                    "kind": full.kind,
+                    "sourceDeviceId": full.sourceDeviceId,
+                    "sourceDeviceName": full.sourceDeviceName,
+                    "sourcePlatform": full.sourcePlatform,
+                    "mimeType": full.mimeType,
+                    "byteSize": full.byteSize,
+                    "createdAtMs": full.createdAtMs
+                ]
+                if let filename = full.filename { safeItem["filename"] = filename }
+                if let textPreview = full.textPreview { safeItem["summary"] = textPreview }
+                if let text = full.text, !text.isEmpty, full.kind == "clipboard" || full.dataBase64 == nil {
+                    safeItem["text"] = String(text.prefix(8_000))
+                }
+                if let savedLocalPath {
+                    safeItem["localPath"] = savedLocalPath
+                    if isImage {
+                        safeItem["imageRef"] = savedLocalPath
+                    }
+                }
+                return encodeJSON(["ok": true, "item": safeItem])
 
             default:
                 return encodeJSON(["ok": false, "error": "unsupported_tool"])
             }
         } catch {
-            return encodeJSON(["ok": false, "error": "relay_failed", "message": error.localizedDescription])
+            return encodeJSON(["ok": false, "error": "cross_device_failed", "message": error.localizedDescription])
+        }
+    }
+
+    private static func executeLiveDelegation(
+        target: String,
+        task: String,
+        conversationId: String,
+        store: MacGatewayStore
+    ) async -> Result<DelegateExecutionOutcome, Error> {
+        let role: MacGatewayEndpointRole = (target == "mac") ? .mac : .cloud
+        let slot = store.slot(for: role)
+        guard slot.connection != nil else {
+            let label = (role == .mac) ? "Mac" : "云端"
+            return .failure(MacGatewayError.server("尚未连接 \(label)，请先在「设置 › Amber 多终端」中配对后再试。"))
+        }
+        let requestId = UUID().uuidString.lowercased()
+        let submitResult = await store.delegateInUnifiedTimeline(
+            to: role,
+            text: task,
+            conversationId: conversationId,
+            requestId: requestId
+        )
+        switch submitResult {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let receipt):
+            let workItemId = receipt.workItemIds.first
+            // Poll briefly (up to 45s) for synchronous completion; if still running, return running card and write back on completion.
+            let deadline = Date().addingTimeInterval(45)
+            while Date() < deadline && !Task.isCancelled {
+                _ = await slot.pollCloudDialogueEvents(reconcileSubmissions: false)
+                if let matched = slot.cloudDialogueEvents.last(where: { event in
+                    let matchesWork = (workItemId != nil && event.workItemId == workItemId)
+                        || (event.causedByRequestId == requestId)
+                    guard matchesWork else { return false }
+                    return event.kind == .taskResult || (event.kind == .assistantReply && !event.isUpfrontAcknowledgement)
+                }) {
+                    let detail = matched.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let summary = detail.isEmpty ? "已完成" : String(detail.prefix(160))
+                    let rawAttachments: [MacGatewayDialogueAttachmentMeta] = matched.attachments ?? []
+                    let attachments: [CrossDeviceCardAttachment] = rawAttachments.map { att in
+                        CrossDeviceCardAttachment(
+                            name: att.filename ?? "附件",
+                            mimeType: att.mimeType,
+                            sizeBytes: att.byteSize,
+                            relayId: att.relayId
+                        )
+                    }
+                    let status: CrossDeviceCard.Status = (matched.outcome == MacGatewayCloudDialogueOutcome.failed) ? .failed : .done
+                    if let wid = workItemId ?? matched.workItemId {
+                        slot.writtenBackDelegationKeys.insert("\(role.rawValue):\(wid)")
+                    }
+                    return .success(
+                        DelegateExecutionOutcome(
+                            status: status,
+                            summary: summary,
+                            detailText: detail,
+                            attachments: attachments,
+                            workItemId: workItemId ?? matched.workItemId
+                        )
+                    )
+                }
+                try? await Task.sleep(for: .milliseconds(800))
+            }
+            return .success(
+                DelegateExecutionOutcome(
+                    status: .running,
+                    summary: "已交给\(role == .mac ? " Mac " : "云端")执行，完成后结果会自动回到当前对话。",
+                    detailText: task,
+                    attachments: [],
+                    workItemId: workItemId
+                )
+            )
+        }
+    }
+
+    private static func mimeTypeForFilename(_ filename: String) -> String {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        switch ext {
+        case "pdf": return "application/pdf"
+        case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case "doc": return "application/msword"
+        case "pptx": return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        case "txt", "md": return "text/plain"
+        case "json": return "application/json"
+        default: return "application/octet-stream"
         }
     }
 

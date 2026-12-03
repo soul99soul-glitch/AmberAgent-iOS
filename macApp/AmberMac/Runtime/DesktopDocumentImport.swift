@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 import zlib
 
 struct DesktopImportedDocument: Identifiable, Equatable, Sendable {
-    enum Kind: String, Codable, Sendable { case text, pdf, document, presentation, image }
+    enum Kind: String, Codable, Sendable { case text, pdf, document, presentation, image, file }
     struct Image: Equatable, Sendable {
         let dataURL: String
         let thumbnailData: Data
@@ -23,6 +23,40 @@ struct DesktopImportedDocument: Identifiable, Equatable, Sendable {
     let image: Image?
     let pageCount: Int?
     let note: String?
+    let mimeType: String
+    let preservedFileURL: URL?
+
+    init(
+        id: UUID,
+        name: String,
+        sourceURL: URL?,
+        kind: Kind,
+        byteCount: Int,
+        text: String,
+        image: Image?,
+        pageCount: Int?,
+        note: String?,
+        mimeType: String? = nil,
+        preservedFileURL: URL? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.sourceURL = sourceURL
+        self.kind = kind
+        self.byteCount = byteCount
+        self.text = text
+        self.image = image
+        self.pageCount = pageCount
+        self.note = note
+        if let mimeType, !mimeType.isEmpty {
+            self.mimeType = mimeType
+        } else if let imageMime = image?.mimeType, !imageMime.isEmpty {
+            self.mimeType = imageMime
+        } else {
+            self.mimeType = DesktopDocumentImport.resolveMimeType(name: name, kind: kind)
+        }
+        self.preservedFileURL = preservedFileURL ?? sourceURL
+    }
 }
 
 enum DesktopDocumentImport {
@@ -82,76 +116,149 @@ enum DesktopDocumentImport {
         var image: DesktopImportedDocument.Image?
         var pages: Int?
         var note: String?
+        let preservedURL = persistOriginalFile(data: data, name: name)
+        let resolvedMime = resolveMimeType(name: name, remoteType: remoteType)
         if ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp"].contains(ext) ||
             type?.conforms(to: .image) == true || remoteType?.conforms(to: .image) == true {
             kind = .image
             image = try readImage(data, remote: remote).image
         } else if ext == "pdf" {
             kind = .pdf
-            guard let pdf = PDFDocument(data: data) else { throw failure("无法打开这个 PDF 文件。") }
-            guard !pdf.isLocked else { throw failure("PDF 已加密，请解锁后再导入。") }
-            pages = pdf.pageCount
-            var sections: [String] = []
-            var emptyPages = 0
-            var extracted = 0
-            for index in 0..<(remote ? min(pdf.pageCount, 128) : pdf.pageCount) {
-                try Task.checkCancellation()
-                let pageText = pdf.page(at: index)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if pageText.isEmpty { emptyPages += 1 }
-                else {
-                    let content = remote ? String(pageText.unicodeScalars.prefix(maxRemoteText - extracted)) : pageText
-                    sections.append("[第 \(index + 1) 页]\n\(content)")
-                    if remote {
-                        extracted += content.unicodeScalars.count
-                        if extracted >= maxRemoteText { break }
+            if let pdf = PDFDocument(data: data), !pdf.isLocked {
+                pages = pdf.pageCount
+                var sections: [String] = []
+                var emptyPages = 0
+                var extracted = 0
+                for index in 0..<(remote ? min(pdf.pageCount, 128) : pdf.pageCount) {
+                    try Task.checkCancellation()
+                    let pageText = pdf.page(at: index)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if pageText.isEmpty { emptyPages += 1 }
+                    else {
+                        let content = remote ? String(pageText.unicodeScalars.prefix(maxRemoteText - extracted)) : pageText
+                        sections.append("[第 \(index + 1) 页]\n\(content)")
+                        if remote {
+                            extracted += content.unicodeScalars.count
+                            if extracted >= maxRemoteText { break }
+                        }
                     }
                 }
+                text = sections.joined(separator: "\n\n")
+                if sections.isEmpty {
+                    note = "已保留原 PDF 文件"
+                } else if emptyPages > 0 {
+                    note = "已保留原 PDF 文件（\(emptyPages) 页无可选文字）"
+                }
+            } else {
+                note = "已保留原 PDF 文件"
             }
-            guard !sections.isEmpty else { throw failure("PDF 没有可提取文字，可能是扫描件；当前导入不会自动执行 OCR。") }
-            text = sections.joined(separator: "\n\n")
-            if emptyPages > 0 { note = "\(emptyPages) 页没有可提取文字；这些页面未进入文本上下文。" }
         } else if ext == "pptx" {
             kind = .presentation
             let result = try readPresentation(data, maxText: remote ? maxRemoteText : nil)
             text = result.text
             pages = result.pages
-            if result.emptyPages > 0 { note = "\(result.emptyPages) 张幻灯片没有可提取文字。" }
+            if result.emptyPages > 0 { note = "已保留原演示文稿（\(result.emptyPages) 张幻灯片无可选文字）" }
         } else if remote && ext == "docx" {
             kind = .document
-            let archive = try DesktopOfficeArchive(data)
-            guard let content = try archive.entry("word/document.xml", maximumBytes: 2 * 1024 * 1024) else {
-                throw failure("DOCX 缺少正文。")
+            if let archive = try? DesktopOfficeArchive(data),
+               let content = try? archive.entry("word/document.xml", maximumBytes: 2 * 1024 * 1024) {
+                let document = DesktopOfficeXML(mode: .text)
+                if (try? document.parse(content)) != nil {
+                    text = document.text
+                }
             }
-            let document = DesktopOfficeXML(mode: .text)
-            try document.parse(content)
-            text = document.text
+            if text.isEmpty { note = "已保留原 Word 文件" }
         } else if ["doc", "docx", "rtf"].contains(ext) {
             kind = .document
             let documentType: NSAttributedString.DocumentType = ext == "docx" ? .officeOpenXML : ext == "doc" ? .docFormat : .rtf
-            text = try NSAttributedString(data: data, options: [.documentType: documentType], documentAttributes: nil).string
+            text = (try? NSAttributedString(data: data, options: [.documentType: documentType], documentAttributes: nil).string) ?? ""
+            if text.isEmpty { note = "已保留原文档文件" }
         } else if ["html", "htm"].contains(ext) {
             kind = .document
-            guard let decoded = decodeText(data) else { throw failure("HTML 不是可识别的文本编码。") }
-            let html = try XMLDocument(xmlString: decoded, options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever])
-            text = html.rootElement().map(htmlText) ?? ""
-        } else {
-            guard remote || type?.conforms(to: .text) == true || ["txt", "text", "md", "markdown", "json", "jsonl", "csv", "log", "yaml", "yml", "toml", "swift", "kt", "py", "js", "ts", "tsx", "jsx", "sh", "sql", "xml"].contains(ext) else {
-                throw failure("暂不支持此格式。可导入文字、PDF、DOC/DOCX/RTF、PPTX 或图片。")
+            if let decoded = decodeText(data),
+               let html = try? XMLDocument(xmlString: decoded, options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]) {
+                text = html.rootElement().map(htmlText) ?? ""
             }
-            guard let decoded = decodeText(data),
-                  !decoded.unicodeScalars.contains(where: {
-                      remote ? CharacterSet.controlCharacters.contains($0) && !"\r\n\t".unicodeScalars.contains($0) : $0.value == 0
-                  }) else { throw failure("文件不是可识别的文本编码。") }
-            text = decoded
+        } else if type?.conforms(to: .text) == true || ["txt", "text", "md", "markdown", "json", "jsonl", "csv", "log", "yaml", "yml", "toml", "swift", "kt", "py", "js", "ts", "tsx", "jsx", "sh", "sql", "xml"].contains(ext) {
+            kind = .text
+            if let decoded = decodeText(data),
+               !decoded.unicodeScalars.contains(where: {
+                   remote ? CharacterSet.controlCharacters.contains($0) && !"\r\n\t".unicodeScalars.contains($0) : $0.value == 0
+               }) {
+                text = decoded
+            } else {
+                kind = .file
+                note = "已保留原文件"
+            }
+        } else {
+            kind = .file
+            note = "已保留原文件"
         }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if remote, text.unicodeScalars.count > maxRemoteText {
             text = String(text.unicodeScalars.prefix(maxRemoteText)) + "\n[附件内容已截断]"
         }
-        guard image != nil || !text.isEmpty else { throw failure("文件中没有可读取的文字。") }
         try Task.checkCancellation()
-        return DesktopImportedDocument(id: UUID(), name: name, sourceURL: sourceURL, kind: kind,
-            byteCount: data.count, text: text, image: image, pageCount: pages, note: note)
+        return DesktopImportedDocument(
+            id: UUID(),
+            name: name,
+            sourceURL: sourceURL,
+            kind: kind,
+            byteCount: data.count,
+            text: text,
+            image: image,
+            pageCount: pages,
+            note: note,
+            mimeType: image?.mimeType ?? resolvedMime,
+            preservedFileURL: preservedURL ?? sourceURL
+        )
+    }
+
+    static func resolveMimeType(name: String, kind: DesktopImportedDocument.Kind? = nil, remoteType: UTType? = nil) -> String {
+        let ext = (name as NSString).pathExtension.lowercased()
+        switch ext {
+        case "pdf": return "application/pdf"
+        case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case "doc": return "application/msword"
+        case "pptx": return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        case "gif": return "image/gif"
+        case "txt", "md", "markdown": return "text/plain"
+        case "json": return "application/json"
+        case "csv": return "text/csv"
+        default: break
+        }
+        if let preferred = UTType(filenameExtension: ext)?.preferredMIMEType, !preferred.isEmpty {
+            return preferred
+        }
+        if let preferred = remoteType?.preferredMIMEType, !preferred.isEmpty {
+            return preferred
+        }
+        if kind == .text { return "text/plain" }
+        return "application/octet-stream"
+    }
+
+    private static func persistOriginalFile(data: Data, name: String) -> URL? {
+        let sanitized = name
+            .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+            .last
+            .map(String.init)
+            .flatMap { $0 == "." || $0 == ".." || $0.isEmpty ? nil : $0 } ?? "attachment"
+        let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = baseDir
+            .appendingPathComponent("AmberMacAttachments", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let target = dir.appendingPathComponent(sanitized)
+            try data.write(to: target, options: .atomic)
+            return target
+        } catch {
+            return nil
+        }
     }
 
     private static func decodeText(_ data: Data) -> String? {

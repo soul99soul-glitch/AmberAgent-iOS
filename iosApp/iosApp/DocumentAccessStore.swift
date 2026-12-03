@@ -55,6 +55,58 @@ struct SelectedDocumentReadResult: Hashable {
     let preview: String
     let isTruncated: Bool
     let note: String?
+    let originalFilePath: String?
+    let mimeType: String?
+
+    init(
+        fileName: String,
+        fileType: String,
+        totalBytes: Int64,
+        bytesRead: Int,
+        characterCount: Int,
+        preview: String,
+        isTruncated: Bool,
+        note: String?,
+        originalFilePath: String? = nil,
+        mimeType: String? = nil
+    ) {
+        self.fileName = fileName
+        self.fileType = fileType
+        self.totalBytes = totalBytes
+        self.bytesRead = bytesRead
+        self.characterCount = characterCount
+        self.preview = preview
+        self.isTruncated = isTruncated
+        self.note = note
+        self.originalFilePath = originalFilePath
+        self.mimeType = mimeType
+    }
+
+    func withOriginalFile(path: String?, mimeType: String?) -> SelectedDocumentReadResult {
+        SelectedDocumentReadResult(
+            fileName: fileName,
+            fileType: fileType,
+            totalBytes: totalBytes,
+            bytesRead: bytesRead,
+            characterCount: characterCount,
+            preview: preview,
+            isTruncated: isTruncated,
+            note: note,
+            originalFilePath: path ?? originalFilePath,
+            mimeType: mimeType ?? self.mimeType
+        )
+    }
+
+    var resolvedMimeType: String {
+        if let mimeType, !mimeType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return mimeType
+        }
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        if let preferred = UTType(filenameExtension: ext)?.preferredMIMEType {
+            return preferred
+        }
+        return "application/octet-stream"
+    }
 
     var byteSummary: String {
         let read = DocumentAccessStore.formatBytes(Int64(bytesRead))
@@ -275,6 +327,8 @@ final class DocumentAccessStore {
                 guard fileSize <= maxReadableBytes else {
                     return Result<SelectedDocumentReadResult, Error>.failure(DocumentAccessError.fileTooLarge)
                 }
+                let preservedPath = preserveOriginalFile(url: url)
+                let resolvedMime = resolveMimeType(url: url, fileType: fileType)
                 let kind = selectedDocumentKind(url: url, fileType: fileType)
                 switch kind {
                 case .text:
@@ -286,40 +340,146 @@ final class DocumentAccessStore {
                         maxPreviewBytes: maxPreviewBytes,
                         maxPreviewCharacters: maxPreviewCharacters
                     )
-                    return .success(result)
+                    return .success(result.withOriginalFile(path: preservedPath, mimeType: resolvedMime))
                 case .pdf:
-                    let result = try readPDFPreview(
+                    if let result = try? readPDFPreview(
                         url: url,
                         fileType: fileType,
                         fileSize: fileSize,
                         maxPreviewCharacters: maxPreviewCharacters
+                    ) {
+                        return .success(result.withOriginalFile(path: preservedPath, mimeType: resolvedMime))
+                    }
+                    return .success(
+                        SelectedDocumentReadResult(
+                            fileName: url.lastPathComponent,
+                            fileType: fileType,
+                            totalBytes: fileSize,
+                            bytesRead: Int(min(fileSize, Int64(Int.max))),
+                            characterCount: 0,
+                            preview: "",
+                            isTruncated: false,
+                            note: "已保留原 PDF 文件",
+                            originalFilePath: preservedPath,
+                            mimeType: resolvedMime
+                        )
                     )
-                    return .success(result)
                 case .docx:
-                    let result = try readDocxPreview(
+                    if let result = try? readDocxPreview(
                         url: url,
                         fileType: fileType,
                         fileSize: fileSize,
                         maxPreviewCharacters: maxPreviewCharacters
+                    ) {
+                        return .success(result.withOriginalFile(path: preservedPath, mimeType: resolvedMime))
+                    }
+                    return .success(
+                        SelectedDocumentReadResult(
+                            fileName: url.lastPathComponent,
+                            fileType: fileType,
+                            totalBytes: fileSize,
+                            bytesRead: Int(min(fileSize, Int64(Int.max))),
+                            characterCount: 0,
+                            preview: "",
+                            isTruncated: false,
+                            note: "已保留原 Word 文件",
+                            originalFilePath: preservedPath,
+                            mimeType: resolvedMime
+                        )
                     )
-                    return .success(result)
                 case .pptx:
-                    let result = try readPptxPreview(
+                    if let result = try? readPptxPreview(
                         url: url,
                         fileType: fileType,
                         fileSize: fileSize,
                         maxPreviewCharacters: maxPreviewCharacters
+                    ) {
+                        return .success(result.withOriginalFile(path: preservedPath, mimeType: resolvedMime))
+                    }
+                    return .success(
+                        SelectedDocumentReadResult(
+                            fileName: url.lastPathComponent,
+                            fileType: fileType,
+                            totalBytes: fileSize,
+                            bytesRead: Int(min(fileSize, Int64(Int.max))),
+                            characterCount: 0,
+                            preview: "",
+                            isTruncated: false,
+                            note: "已保留原演示文稿文件",
+                            originalFilePath: preservedPath,
+                            mimeType: resolvedMime
+                        )
                     )
-                    return .success(result)
-                case .image:
-                    return .failure(DocumentAccessError.unsupportedFileType("图片文件暂不能作为文本上下文读取；iOS 端不会假装 OCR。"))
-                case .unsupported:
-                    return .failure(DocumentAccessError.unsupportedFileType("暂不支持此文件类型的文本上下文。支持 txt、md、json、csv、pdf、docx、pptx。"))
+                case .image, .unsupported:
+                    return .success(
+                        SelectedDocumentReadResult(
+                            fileName: url.lastPathComponent,
+                            fileType: fileType,
+                            totalBytes: fileSize,
+                            bytesRead: Int(min(fileSize, Int64(Int.max))),
+                            characterCount: 0,
+                            preview: "",
+                            isTruncated: false,
+                            note: kind == .image ? "已保留原图文件" : "已保留原文件",
+                            originalFilePath: preservedPath,
+                            mimeType: resolvedMime
+                        )
+                    )
                 }
             } catch {
                 return Result<SelectedDocumentReadResult, Error>.failure(error)
             }
         }.value
+    }
+
+    nonisolated private static func preserveOriginalFile(url: URL) -> String? {
+        let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = baseDir
+            .appendingPathComponent("AmberSelectedAttachments", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        let target = dir.appendingPathComponent(url.lastPathComponent)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: target.path) {
+                try FileManager.default.removeItem(at: target)
+            }
+            try FileManager.default.copyItem(at: url, to: target)
+            return target.path
+        } catch {
+            return url.path
+        }
+    }
+
+    nonisolated private static func resolveMimeType(url: URL, fileType: String) -> String {
+        let ext = url.pathExtension.lowercased()
+        switch ext {
+        case "pdf": return "application/pdf"
+        case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case "doc": return "application/msword"
+        case "pptx": return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        case "heic": return "image/heic"
+        case "gif": return "image/gif"
+        case "txt", "md", "markdown": return "text/plain"
+        case "json": return "application/json"
+        case "csv": return "text/csv"
+        default: break
+        }
+        if let preferred = UTType(filenameExtension: ext)?.preferredMIMEType, !preferred.isEmpty {
+            return preferred
+        }
+        let trimmedType = fileType.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedType.contains("/") {
+            return trimmedType
+        }
+        if let ut = UTType(trimmedType), let preferred = ut.preferredMIMEType, !preferred.isEmpty {
+            return preferred
+        }
+        return "application/octet-stream"
     }
 
     private enum SelectedDocumentKind {

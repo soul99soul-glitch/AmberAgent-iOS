@@ -328,7 +328,17 @@ final class MacGatewayStore {
     @ObservationIgnored var todoSyncTask: Task<Bool, Never>?
     var lastUnifiedSyncAt: Date? = nil
     var lastUnifiedSyncSummary: String? = nil
+    /// P0 Cross-Device Unified Contract state (inbox polling, 404 degradation, recent activities, card insertion).
+    var cloudFeatureAvailability = CrossDeviceCloudFeatureAvailability()
+    var recentCallReceipts: [CrossDeviceInboxCallReceipt] = []
+    @ObservationIgnored var lastCrossDeviceInboxCursorMs: Int64 = 0
+    @ObservationIgnored var crossDeviceInboxPollingTask: Task<Void, Never>?
+    @ObservationIgnored var seenInboxCardIds: Set<String> = []
+    @ObservationIgnored var writtenBackDelegationKeys: Set<String> = []
+    @ObservationIgnored var activeCrossDeviceCardInserter: (@MainActor (CrossDeviceCard, String?) async -> Void)? = nil
+    @ObservationIgnored var activeCrossDeviceCardStatusUpdater: (@MainActor (String, CrossDeviceCard.Status) async -> Void)? = nil
     @ObservationIgnored var activeConversationHandoffProvider: (@MainActor () -> IOSHandoffCreateRequest?)? = nil
+    @ObservationIgnored var activeConversationFullHandoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?) async -> CrossDeviceHandoffCreateRequest?)? = nil
     /// Cloud configuration (/v2 config API): non-secret remote view plus fetch/
     /// import state. Owned here so behavior extensions in CloudConfigStore.swift
     /// stay tracked by @Observable.
@@ -370,6 +380,12 @@ final class MacGatewayStore {
             lastDeviceContextPushAt = nil
             lastLivePresencePushAt = nil
             lastLivePresenceState = nil
+            cloudFeatureAvailability.reset()
+            recentCallReceipts = []
+            lastCrossDeviceInboxCursorMs = 0
+            seenInboxCardIds.removeAll()
+            crossDeviceInboxPollingTask?.cancel()
+            crossDeviceInboxPollingTask = nil
         }
     }
     @ObservationIgnored private var apnsToken: String?

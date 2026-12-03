@@ -234,6 +234,16 @@ extension DesktopCloudClient {
         throw DesktopCloudError.invalidResponse
     }
 
+    func createUnifiedHandoff(_ request: CrossDeviceHandoffCreateRequest) async throws -> DesktopUnifiedHandoffItem {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let body = try encoder.encode(request)
+        let (status, data) = try await sendRaw("POST", "/v2/handoff", rawBody: body)
+        if (200..<300).contains(status) { return try decode(data) }
+        if let err = Self.responseError(status: status, data: data) { throw err }
+        throw DesktopCloudError.invalidResponse
+    }
+
     func fetchLatestHandoffs(since: Int64 = 0) async throws -> HandoffListResponse {
         try decode(await send("GET", "/v2/handoff/latest?since=\(max(0, since))"))
     }
@@ -243,10 +253,143 @@ extension DesktopCloudClient {
         return try decode(await send("DELETE", "/v2/handoff/\(encodedId)"))
     }
 
-    func requestRemoteScreenPeek(deviceId: String? = nil, maxEdgePx: Int = 1280) async throws -> DesktopRemoteScreenPeekResponse {
-        var payload: [String: Any] = ["maxEdgePx": maxEdgePx]
+    func requestRemoteScreenPeek(
+        deviceId: String? = nil,
+        maxEdgePx: Int = 1280,
+        uploadToRelay: Bool = true
+    ) async throws -> DesktopRemoteScreenPeekResponse {
+        var payload: [String: Any] = ["maxEdgePx": maxEdgePx, "uploadToRelay": uploadToRelay]
         if let deviceId, !deviceId.isEmpty { payload["deviceId"] = deviceId }
         return try decode(await send("POST", "/v2/devices/screen-peek", body: payload, slow: true))
+    }
+
+    /// §2.1 Client-initiated device call.
+    func invokeDeviceCall(
+        targetDeviceId: String,
+        request: CrossDeviceCallRequest
+    ) async throws -> CrossDeviceCallResponse {
+        let encodedId = targetDeviceId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? targetDeviceId
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let body = try encoder.encode(request)
+        return try decode(await send("POST", "/v2/devices/\(encodedId)/calls", rawBody: body, slow: true))
+    }
+
+    /// §2.1 Poll client-initiated device call.
+    func fetchDeviceCall(callId: String) async throws -> CrossDeviceCallResponse {
+        let encodedId = callId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? callId
+        return try decode(await send("GET", "/v2/devices/calls/\(encodedId)"))
+    }
+
+    /// §2.4 Aggregated cross-device inbox for 10s foreground polling.
+    func fetchCrossDeviceInbox(
+        since: Int64
+    ) async throws -> CrossDeviceInboxResponse<DesktopPendingApprovalItem, DesktopUnifiedHandoffItem, RelayItemMetadata> {
+        try decode(await send("GET", "/v2/cross-device/inbox?since=\(max(0, since))"))
+    }
+}
+
+/// Decodes both frozen §2.3 handoff items (`messages`, `sourceConversationId`, `pendingTask`)
+/// and legacy `HandoffItem` (`recentMessages`, `conversationId`, `host`).
+struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
+    var id: String
+    var conversationId: String? = nil
+    var sourceConversationId: String? = nil
+    var host: String = "cloud"
+    var title: String? = nil
+    var summary: String
+    var recentMessages: [HandoffRecentMessage] = []
+    var messages: [CrossDeviceHandoffMessage]? = nil
+    var pendingTask: String? = nil
+    var sourceDeviceId: String
+    var sourceDeviceName: String
+    var sourcePlatform: String
+    var targetDeviceId: String? = nil
+    var createdAtMs: Int64
+    var expiresAtMs: Int64
+
+    private enum CodingKeys: String, CodingKey {
+        case id, conversationId, sourceConversationId, host, title, summary
+        case recentMessages, messages, pendingTask, sourceDeviceId, sourceDeviceName
+        case sourcePlatform, targetDeviceId, createdAtMs, expiresAtMs
+    }
+
+    init(
+        id: String,
+        conversationId: String? = nil,
+        sourceConversationId: String? = nil,
+        host: String = "cloud",
+        title: String? = nil,
+        summary: String,
+        recentMessages: [HandoffRecentMessage] = [],
+        messages: [CrossDeviceHandoffMessage]? = nil,
+        pendingTask: String? = nil,
+        sourceDeviceId: String,
+        sourceDeviceName: String,
+        sourcePlatform: String,
+        targetDeviceId: String? = nil,
+        createdAtMs: Int64,
+        expiresAtMs: Int64
+    ) {
+        self.id = id
+        self.conversationId = conversationId
+        self.sourceConversationId = sourceConversationId
+        self.host = host
+        self.title = title
+        self.summary = summary
+        self.recentMessages = recentMessages
+        self.messages = messages
+        self.pendingTask = pendingTask
+        self.sourceDeviceId = sourceDeviceId
+        self.sourceDeviceName = sourceDeviceName
+        self.sourcePlatform = sourcePlatform
+        self.targetDeviceId = targetDeviceId
+        self.createdAtMs = createdAtMs
+        self.expiresAtMs = expiresAtMs
+    }
+
+    init(legacy: HandoffItem) {
+        self.init(
+            id: legacy.id,
+            conversationId: legacy.conversationId,
+            sourceConversationId: legacy.conversationId,
+            host: legacy.host,
+            title: legacy.title,
+            summary: legacy.summary,
+            recentMessages: legacy.recentMessages,
+            messages: legacy.recentMessages.map { CrossDeviceHandoffMessage(role: $0.role, text: $0.text) },
+            pendingTask: nil,
+            sourceDeviceId: legacy.sourceDeviceId,
+            sourceDeviceName: legacy.sourceDeviceName,
+            sourcePlatform: legacy.sourcePlatform,
+            targetDeviceId: legacy.targetDeviceId,
+            createdAtMs: legacy.createdAtMs,
+            expiresAtMs: legacy.expiresAtMs
+        )
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId)
+        sourceConversationId = try c.decodeIfPresent(String.self, forKey: .sourceConversationId)
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? "cloud"
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        recentMessages = try c.decodeIfPresent([HandoffRecentMessage].self, forKey: .recentMessages) ?? []
+        messages = try c.decodeIfPresent([CrossDeviceHandoffMessage].self, forKey: .messages)
+        pendingTask = try c.decodeIfPresent(String.self, forKey: .pendingTask)
+        sourceDeviceId = try c.decodeIfPresent(String.self, forKey: .sourceDeviceId) ?? ""
+        sourceDeviceName = try c.decodeIfPresent(String.self, forKey: .sourceDeviceName) ?? "另一台设备"
+        sourcePlatform = try c.decodeIfPresent(String.self, forKey: .sourcePlatform) ?? ""
+        targetDeviceId = try c.decodeIfPresent(String.self, forKey: .targetDeviceId)
+        createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? Int64(Date().timeIntervalSince1970 * 1_000)
+        expiresAtMs = try c.decodeIfPresent(Int64.self, forKey: .expiresAtMs) ?? (createdAtMs + 15 * 60 * 1_000)
+    }
+
+    var resolvedMessages: [CrossDeviceHandoffMessage] {
+        if let messages, !messages.isEmpty { return messages }
+        return recentMessages.map { CrossDeviceHandoffMessage(role: $0.role, text: $0.text) }
     }
 }
 
@@ -522,52 +665,420 @@ extension DesktopCloudSelfStore {
         }
     }
 
-    func requestAndroidScreenPeek(deviceId: String? = nil) async {
-        guard let client = activeCloudClient, let connection else {
-            remoteScreenPeekStatus = "请先配对云端节点后再查看 Android 虚拟屏"
-            return
+    /// §3 `device_list` projection of paired devices.
+    var pairedDeviceListEntries: [CrossDeviceListEntry] {
+        pairedDevicesCapabilities.map { item in
+            CrossDeviceListEntry(
+                deviceId: item.deviceId,
+                name: item.deviceName,
+                platform: item.platform,
+                online: item.live,
+                lastActiveAt: item.updatedAtMs,
+                capabilities: item.tools
+            )
         }
-        guard !isPeekingRemoteScreen else { return }
+        .sorted { lhs, rhs in
+            if lhs.online != rhs.online { return lhs.online && !rhs.online }
+            return lhs.lastActiveAt > rhs.lastActiveAt
+        }
+    }
+
+    /// §1 Recent cross-device activities (up to 5 items).
+    var recentCrossDeviceActivities: [CrossDeviceRecentActivityItem] {
+        var combined: [CrossDeviceRecentActivityItem] = []
+        for item in pendingCrossDeviceApprovals {
+            combined.append(
+                CrossDeviceRecentActivityItem(
+                    id: "approval:\(item.id)",
+                    kind: .approval,
+                    title: item.isAskUser ? "跨设备待回答" : "待确认 · \(item.toolName)",
+                    detail: item.question ?? item.detail,
+                    sourceDeviceName: item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName) ?? "另一台设备",
+                    timestampMs: item.createdAtMs,
+                    statusLabel: "等待确认"
+                )
+            )
+        }
+        for item in unifiedIncomingHandoffs {
+            combined.append(
+                CrossDeviceRecentActivityItem(
+                    id: "handoff:\(item.id)",
+                    kind: .handoff,
+                    title: item.title?.isEmpty == false ? item.title! : "对话接力",
+                    detail: item.summary,
+                    sourceDeviceName: item.sourceDeviceName,
+                    timestampMs: item.createdAtMs,
+                    statusLabel: "可继续"
+                )
+            )
+        }
+        for item in relayInboxItems {
+            combined.append(
+                CrossDeviceRecentActivityItem(
+                    id: "relay:\(item.id)",
+                    kind: .relay,
+                    title: item.filename ?? (item.kind == "clipboard" ? "剪贴板" : "跨设备文件"),
+                    detail: item.textPreview ?? CrossDeviceCard.formatByteSize(item.byteSize),
+                    sourceDeviceName: item.sourceDeviceName,
+                    timestampMs: item.createdAtMs,
+                    statusLabel: "待接收"
+                )
+            )
+        }
+        for receipt in recentCallReceipts {
+            combined.append(
+                CrossDeviceRecentActivityItem(
+                    id: "call:\(receipt.callId)",
+                    kind: .call,
+                    title: receipt.tool.map(CrossDeviceCapabilityDisplay.humanLabel(for:)) ?? "跨设备调用",
+                    detail: receipt.summary ?? receipt.errorMessage ?? "",
+                    sourceDeviceName: receipt.targetDeviceName ?? "其他设备",
+                    timestampMs: receipt.createdAtMs ?? Int64(Date().timeIntervalSince1970 * 1_000),
+                    statusLabel: receipt.status == "completed" ? "已完成" : (receipt.status == "failed" ? "未完成" : "进行中")
+                )
+            )
+        }
+        return Array(combined.sorted { $0.timestampMs > $1.timestampMs }.prefix(5))
+    }
+
+    func invokeRemoteDeviceCall(
+        deviceId: String,
+        tool: String,
+        arguments: [String: CrossDeviceJSONValue] = [:],
+        waitSeconds: Int = 20,
+        conversationId: String? = nil
+    ) async -> Result<CrossDeviceCallResponse, Error> {
+        guard let client = activeCloudClient else {
+            return .failure(DesktopCloudError.server("请先连接 Amber 云端后再调用其他设备"))
+        }
+        do {
+            let response = try await client.invokeDeviceCall(
+                targetDeviceId: deviceId,
+                request: CrossDeviceCallRequest(
+                    tool: tool,
+                    arguments: arguments,
+                    waitSeconds: waitSeconds,
+                    conversationId: conversationId
+                )
+            )
+            guard activeCloudClient === client else { return .failure(DesktopCloudError.unauthorized) }
+            cloudFeatureAvailability.deviceCallsSupported = true
+            let deviceName = pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName
+            recentCallReceipts.insert(
+                CrossDeviceInboxCallReceipt(
+                    callId: response.callId,
+                    targetDeviceId: deviceId,
+                    targetDeviceName: deviceName,
+                    tool: tool,
+                    status: response.status,
+                    summary: response.error?.message,
+                    createdAtMs: Int64(Date().timeIntervalSince1970 * 1_000)
+                ),
+                at: 0
+            )
+            if recentCallReceipts.count > 20 { recentCallReceipts = Array(recentCallReceipts.prefix(20)) }
+            return .success(response)
+        } catch DesktopCloudError.notFound {
+            guard activeCloudClient === client else { return .failure(DesktopCloudError.notFound) }
+            cloudFeatureAvailability.deviceCallsSupported = false
+            return .failure(DesktopCloudError.notFound)
+        } catch {
+            guard activeCloudClient === client else { return .failure(error) }
+            _ = handleWave2Error(error, for: client)
+            return .failure(error)
+        }
+    }
+
+    @discardableResult
+    func createUnifiedConversationHandoff(_ request: CrossDeviceHandoffCreateRequest) async -> DesktopUnifiedHandoffItem? {
+        guard let client = activeCloudClient else {
+            notice = .init(text: "请先连接 Amber 云端后再发起接力", isError: true)
+            return nil
+        }
+        do {
+            let created = try await client.createUnifiedHandoff(request)
+            guard activeCloudClient === client else { return nil }
+            cloudFeatureAvailability.handoffSupported = true
+            notice = .init(text: "已发起对话接力，15 分钟内可在目标设备继续", isError: false)
+            return created
+        } catch DesktopCloudError.notFound {
+            guard activeCloudClient === client else { return nil }
+            cloudFeatureAvailability.handoffSupported = false
+            return nil
+        } catch {
+            guard activeCloudClient === client else { return nil }
+            if !handleWave2Error(error, for: client) {
+                notice = .init(text: "暂时无法发起对话接力，请重试", isError: true)
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    func dismissUnifiedIncomingHandoff(id: String) async -> Bool {
+        guard let client = activeCloudClient else { return false }
+        do {
+            let result = try await client.deleteHandoff(id: id)
+            guard activeCloudClient === client, result.deleted, result.id == id else { return false }
+            handoffRefreshGeneration += 1
+            incomingHandoffs.removeAll { $0.id == id }
+            unifiedIncomingHandoffs.removeAll { $0.id == id }
+            return true
+        } catch {
+            guard activeCloudClient === client else { return false }
+            _ = handleWave2Error(error, for: client)
+            return false
+        }
+    }
+
+    struct RemoteScreenSnapshotResult: Sendable {
+        let imageData: Data
+        let mimeType: String
+        let deviceId: String
+        let deviceName: String
+        let savedPath: String
+    }
+
+    func requestRemoteScreenSnapshot(deviceId: String? = nil) async -> Result<RemoteScreenSnapshotResult, Error> {
+        guard let client = activeCloudClient, let connection else {
+            let msg = "请先连接 Amber 云端后再查看其他设备的屏幕"
+            remoteScreenPeekStatus = msg
+            return .failure(DesktopCloudError.server(msg))
+        }
+        guard !isPeekingRemoteScreen else {
+            return .failure(DesktopCloudError.server("正在获取屏幕画面，请稍候"))
+        }
         isPeekingRemoteScreen = true
-        remoteScreenPeekStatus = "正在连接 Android 虚拟屏…"
+        remoteScreenPeekStatus = "正在获取屏幕画面…"
         defer { if activeCloudClient === client { isPeekingRemoteScreen = false } }
         do {
-            let response = try await client.requestRemoteScreenPeek(deviceId: deviceId, maxEdgePx: 1280)
-            guard activeCloudClient === client else { return }
+            let response = try await client.requestRemoteScreenPeek(
+                deviceId: deviceId,
+                maxEdgePx: 1280,
+                uploadToRelay: true
+            )
+            guard activeCloudClient === client else { return .failure(DesktopCloudError.unauthorized) }
+            cloudFeatureAvailability.screenPeekSupported = true
             if response.status != "ok" {
-                remoteScreenPeekStatus = response.message ?? "当前没有在线的 Android 虚拟屏设备，请在 Android 端保持连线后重试"
-                return
+                let msg = response.message ?? "当前没有支持看屏的在线设备，请在目标设备保持在线后重试"
+                remoteScreenPeekStatus = msg
+                return .failure(DesktopCloudError.server(msg))
             }
-            guard let sender = response.deviceId, deviceId == nil || deviceId == sender else { throw DesktopCloudError.invalidResponse }
+            guard let sender = response.deviceId, deviceId == nil || deviceId == sender else {
+                throw DesktopCloudError.invalidResponse
+            }
             let base64: String?
+            var resolvedMime = response.mimeType ?? "image/jpeg"
             if let relayId = response.relayId {
                 let full = try await client.getRelayItem(id: relayId)
-                guard activeCloudClient === client else { return }
-                guard full.id == relayId, full.sourceDeviceId == sender, full.sourcePlatform == "android",
-                      full.kind == "image", full.targetDeviceId == connection.deviceId,
-                      full.byteSize > 0 && full.byteSize <= 2 * 1_024 * 1_024 else { throw DesktopCloudError.invalidResponse }
+                guard activeCloudClient === client else { return .failure(DesktopCloudError.unauthorized) }
+                guard full.id == relayId,
+                      full.sourceDeviceId == sender,
+                      full.kind == "image",
+                      full.targetDeviceId == nil || full.targetDeviceId == connection.deviceId,
+                      full.byteSize > 0 && full.byteSize <= RelayStore.maxItemBytes else {
+                    throw DesktopCloudError.invalidResponse
+                }
                 base64 = full.dataBase64
+                if !full.mimeType.isEmpty { resolvedMime = full.mimeType }
             } else {
                 base64 = response.dataBase64
             }
-            guard let base64, base64.utf8.count <= ((2 * 1_024 * 1_024 + 2) / 3) * 4,
-                  let data = Data(base64Encoded: base64), data.count <= 2 * 1_024 * 1_024,
-                  let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) == 1,
+            guard let base64,
+                  base64.utf8.count <= ((RelayStore.maxItemBytes + 2) / 3) * 4,
+                  let data = Data(base64Encoded: base64),
+                  data.count <= RelayStore.maxItemBytes,
+                  let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  CGImageSourceGetCount(source) >= 1,
                   let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                  let width = properties[kCGImagePropertyPixelWidth] as? Int, (1...2_048).contains(width),
-                  let height = properties[kCGImagePropertyPixelHeight] as? Int, (1...2_048).contains(height) else {
+                  let width = properties[kCGImagePropertyPixelWidth] as? Int, (1...4_096).contains(width),
+                  let height = properties[kCGImagePropertyPixelHeight] as? Int, (1...4_096).contains(height) else {
                 throw DesktopCloudError.invalidResponse
             }
-            let name = response.deviceName ?? "Android 虚拟屏"
+            let name = response.deviceName
+                ?? pairedDevicesCapabilities.first(where: { $0.deviceId == sender })?.deviceName
+                ?? "远程设备"
+            let saved = Self.persistCrossDeviceMedia(data: data, mimeType: resolvedMime, preferredName: "screen-\(sender.prefix(8))")
             remoteScreenPeekDeviceName = name
             remoteScreenPeekImageData = data
             remoteScreenPeekStatus = "已更新 \(name) 画面"
+            return .success(RemoteScreenSnapshotResult(imageData: data, mimeType: resolvedMime, deviceId: sender, deviceName: name, savedPath: saved))
+        } catch DesktopCloudError.notFound {
+            guard activeCloudClient === client else { return .failure(DesktopCloudError.notFound) }
+            cloudFeatureAvailability.screenPeekSupported = false
+            remoteScreenPeekStatus = nil
+            return .failure(DesktopCloudError.notFound)
         } catch {
-            guard activeCloudClient === client else { return }
+            guard activeCloudClient === client else { return .failure(error) }
             if !handleWave2Error(error, for: client) {
-                remoteScreenPeekStatus = "暂时无法获取虚拟屏画面：\(error.localizedDescription)"
+                remoteScreenPeekStatus = "暂时无法获取屏幕画面，请稍后重试"
+            }
+            return .failure(error)
+        }
+    }
+
+    func requestAndroidScreenPeek(deviceId: String? = nil) async {
+        _ = await requestRemoteScreenSnapshot(deviceId: deviceId)
+    }
+
+    /// §2.4 Poll `/v2/cross-device/inbox?since=...` once; handles 404 silently.
+    @discardableResult
+    func pollCrossDeviceInboxOnce() async -> Bool {
+        guard let client = activeCloudClient else { return false }
+        guard cloudFeatureAvailability.crossDeviceInboxSupported else { return false }
+        do {
+            let response = try await client.fetchCrossDeviceInbox(since: lastCrossDeviceInboxCursorMs)
+            guard activeCloudClient === client else { return false }
+            cloudFeatureAvailability.crossDeviceInboxSupported = true
+            lastCrossDeviceInboxCursorMs = max(lastCrossDeviceInboxCursorMs, response.now)
+
+            if !response.approvals.isEmpty {
+                let ids = Set(response.approvals.map(\.id))
+                let retained = pendingCrossDeviceApprovals.filter { !ids.contains($0.id) && ($0.expiresAtMs ?? .max) > response.now }
+                pendingCrossDeviceApprovals = (response.approvals + retained).sorted { $0.createdAtMs > $1.createdAtMs }
+            }
+            if !response.handoffs.isEmpty {
+                let ids = Set(response.handoffs.map(\.id))
+                let retained = unifiedIncomingHandoffs.filter { !ids.contains($0.id) && $0.expiresAtMs > response.now }
+                unifiedIncomingHandoffs = (response.handoffs + retained).sorted { $0.createdAtMs > $1.createdAtMs }
+            }
+            if !response.callReceipts.isEmpty {
+                let ids = Set(response.callReceipts.map(\.callId))
+                let retained = recentCallReceipts.filter { !ids.contains($0.callId) }
+                recentCallReceipts = Array((response.callReceipts + retained).prefix(20))
+            }
+
+            if let inserter = activeCrossDeviceCardInserter {
+                for item in response.approvals {
+                    let cardId = "approval:\(item.id)"
+                    guard seenInboxCardIds.insert(cardId).inserted else { continue }
+                    let card = CrossDeviceCard(
+                        kind: .approval,
+                        cardId: cardId,
+                        sourceDeviceId: item.sourceDeviceId ?? "",
+                        sourceDeviceName: item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName) ?? "其他设备",
+                        title: item.isAskUser ? "需要你回答" : "待你确认 · \(item.toolName)",
+                        status: .pending,
+                        createdAt: item.createdAtMs,
+                        payload: CrossDeviceCardPayload(
+                            requestId: item.id,
+                            actionSummary: item.question ?? item.detail,
+                            riskLevel: item.riskLevel,
+                            expiresAt: item.expiresAtMs,
+                            requiresLocalApproval: item.requiresLocalApproval
+                        )
+                    )
+                    await inserter(card, nil)
+                }
+                for item in response.handoffs {
+                    let cardId = "handoff:in:\(item.id)"
+                    guard seenInboxCardIds.insert(cardId).inserted else { continue }
+                    let card = CrossDeviceCard(
+                        kind: .handoff,
+                        cardId: cardId,
+                        sourceDeviceId: item.sourceDeviceId,
+                        sourceDeviceName: item.sourceDeviceName,
+                        title: item.title?.isEmpty == false ? item.title! : "来自 \(item.sourceDeviceName) 的对话",
+                        status: .pending,
+                        createdAt: item.createdAtMs,
+                        payload: CrossDeviceCardPayload(
+                            summary: item.summary,
+                            handoffId: item.id,
+                            direction: "in",
+                            messageCount: item.resolvedMessages.count,
+                            pendingTask: item.pendingTask
+                        )
+                    )
+                    await inserter(card, nil)
+                }
+                for item in response.relayItems where item.kind == "file" || item.kind == "image" {
+                    let cardId = "file:in:\(item.id)"
+                    guard seenInboxCardIds.insert(cardId).inserted else { continue }
+                    let card = CrossDeviceCard(
+                        kind: .file,
+                        cardId: cardId,
+                        sourceDeviceId: item.sourceDeviceId,
+                        sourceDeviceName: item.sourceDeviceName,
+                        title: item.filename ?? "跨设备文件",
+                        status: .done,
+                        createdAt: item.createdAtMs,
+                        payload: CrossDeviceCardPayload(
+                            name: item.filename ?? "未命名文件",
+                            mimeType: item.mimeType,
+                            sizeBytes: item.byteSize,
+                            relayId: item.id
+                        )
+                    )
+                    await inserter(card, nil)
+                }
+            }
+            return true
+        } catch DesktopCloudError.notFound {
+            guard activeCloudClient === client else { return false }
+            cloudFeatureAvailability.crossDeviceInboxSupported = false
+            return false
+        } catch {
+            guard activeCloudClient === client else { return false }
+            _ = handleWave2Error(error, for: client)
+            return false
+        }
+    }
+
+    func startForegroundCrossDeviceInboxPolling() {
+        guard activeCloudClient != nil else { return }
+        crossDeviceInboxPollingTask?.cancel()
+        crossDeviceInboxPollingTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled {
+                if self.activeCloudClient != nil {
+                    if self.cloudFeatureAvailability.crossDeviceInboxSupported {
+                        _ = await self.pollCrossDeviceInboxOnce()
+                    } else {
+                        await self.refreshPendingCrossDeviceApprovals()
+                        await self.refreshIncomingHandoffs()
+                    }
+                }
+                try? await Task.sleep(for: .seconds(10))
             }
         }
+    }
+
+    func stopForegroundCrossDeviceInboxPolling() {
+        crossDeviceInboxPollingTask?.cancel()
+        crossDeviceInboxPollingTask = nil
+    }
+
+    nonisolated static func persistCrossDeviceMedia(data: Data, mimeType: String, preferredName: String) -> String {
+        let sanitized = preferredName
+            .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+            .last
+            .map(String.init)
+            .flatMap { $0 == "." || $0 == ".." || $0.isEmpty ? nil : $0 } ?? "cross-device-item"
+        let hasExt = !(sanitized as NSString).pathExtension.isEmpty
+        let finalName: String
+        if hasExt {
+            finalName = sanitized
+        } else {
+            let ext: String
+            switch mimeType.lowercased() {
+            case let m where m.contains("png"): ext = "png"
+            case let m where m.contains("jpeg"), let m where m.contains("jpg"): ext = "jpg"
+            case let m where m.contains("webp"): ext = "webp"
+            case let m where m.contains("pdf"): ext = "pdf"
+            case let m where m.contains("wordprocessingml"): ext = "docx"
+            case let m where m.contains("plain"): ext = "txt"
+            default: ext = "bin"
+            }
+            finalName = "\(sanitized).\(ext)"
+        }
+        let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = baseDir
+            .appendingPathComponent("AmberMacCrossDeviceMedia", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let target = dir.appendingPathComponent(finalName)
+        try? data.write(to: target, options: .atomic)
+        return target.path
     }
 }
 
@@ -720,16 +1231,41 @@ struct DesktopIncomingHandoffBanner: View {
 
 struct DesktopRemoteScreenPeekSheet: View {
     let store: DesktopCloudSelfStore
+    var targetDeviceId: String? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(spacing: 14) {
             HStack {
-                Text(store.remoteScreenPeekDeviceName ?? "Android 虚拟屏预览")
+                Text(store.remoteScreenPeekDeviceName ?? "远程看屏")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
-                Button("刷新") { Task { await store.requestAndroidScreenPeek() } }
+                Button("再看一次") { Task { _ = await store.requestRemoteScreenSnapshot(deviceId: targetDeviceId) } }
                     .disabled(store.isPeekingRemoteScreen)
+                if let data = store.remoteScreenPeekImageData {
+                    Button("发到对话") {
+                        let saved = DesktopCloudSelfStore.persistCrossDeviceMedia(
+                            data: data,
+                            mimeType: "image/jpeg",
+                            preferredName: "screen-\((targetDeviceId ?? "remote").prefix(8))"
+                        )
+                        let card = CrossDeviceCard(
+                            kind: .screen,
+                            cardId: "screen:\(UUID().uuidString.lowercased())",
+                            sourceDeviceId: targetDeviceId ?? "",
+                            sourceDeviceName: store.remoteScreenPeekDeviceName ?? "其他设备",
+                            title: "\(store.remoteScreenPeekDeviceName ?? "其他设备") 屏幕画面",
+                            status: .done,
+                            createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
+                            payload: CrossDeviceCardPayload(imageRef: saved)
+                        )
+                        Task {
+                            await store.activeCrossDeviceCardInserter?(card, nil)
+                            dismiss()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
                 Button("关闭") { dismiss() }
             }
             if let data = store.remoteScreenPeekImageData, let image = NSImage(data: data) {
@@ -740,10 +1276,10 @@ struct DesktopRemoteScreenPeekSheet: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             } else {
                 VStack(spacing: 8) {
-                    Image(systemName: "iphone.and.arrow.forward.outward")
+                    Image(systemName: "display")
                         .font(.system(size: 28))
                         .foregroundStyle(DesktopTheme.inkTertiary)
-                    Text(store.remoteScreenPeekStatus ?? "点击刷新查看在线 Android 虚拟屏画面")
+                    Text(store.remoteScreenPeekStatus ?? "点击再看一次查看在线设备的屏幕画面")
                         .font(.system(size: 12))
                         .foregroundStyle(DesktopTheme.inkSecondary)
                         .multilineTextAlignment(.center)
@@ -757,11 +1293,9 @@ struct DesktopRemoteScreenPeekSheet: View {
             }
         }
         .padding(18)
-        .frame(minWidth: 380)
-        .task {
-            if store.remoteScreenPeekImageData == nil {
-                await store.requestAndroidScreenPeek()
-            }
+        .frame(minWidth: 420)
+        .task(id: targetDeviceId) {
+            _ = await store.requestRemoteScreenSnapshot(deviceId: targetDeviceId)
         }
     }
 }

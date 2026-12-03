@@ -28,6 +28,7 @@ struct NativeTimelineMessageFacts {
     let isVisibleInTimeline: Bool
     let isSubAgentResult: Bool
     let voiceCallCard: VoiceCallSummaryCardModel?
+    let crossDeviceCard: CrossDeviceCard?
     var isVoiceCallSummaryCard: Bool { voiceCallCard != nil }
     let effectiveRole: MessageRole
     let isGlobalStatusOnly: Bool
@@ -72,6 +73,7 @@ struct NativeTimelineMessageFacts {
         self.isVisibleInTimeline = visible
         self.isSubAgentResult = subAgentResult
         self.voiceCallCard = ChatVoiceCallMetadata.summaryCard(for: message)
+        self.crossDeviceCard = ChatCrossDeviceCardMetadata.card(for: message)
         self.effectiveRole = effectiveRole
 
         var observesGen = false
@@ -204,6 +206,7 @@ struct NativeTimelineEntry: Identifiable, Equatable {
     var contentHasVisibleBodyText: Bool? = nil
     var displayTexts: [Int: String] = [:]
     var voiceCallCard: VoiceCallSummaryCardModel?
+    var crossDeviceCard: CrossDeviceCard? = nil
 
     var isGenerating: Bool {
         isStreaming || isTaskLive
@@ -652,7 +655,8 @@ enum NativeTimelineProjector {
             contentObservesGenerationState: tailFacts.contentObservesGenerationState,
             contentHasVisibleBodyText: tailFacts.contentHasVisibleBodyText,
             displayTexts: tailFacts.displayTexts,
-            voiceCallCard: tailFacts.voiceCallCard
+            voiceCallCard: tailFacts.voiceCallCard,
+            crossDeviceCard: tailFacts.crossDeviceCard
         )
         if ChatPhoneToolGrouping.tailMayAffectGroups(
             tail: message,
@@ -1140,7 +1144,8 @@ enum NativeTimelineProjector {
             contentObservesGenerationState: facts.contentObservesGenerationState,
             contentHasVisibleBodyText: facts.contentHasVisibleBodyText,
             displayTexts: facts.displayTexts,
-            voiceCallCard: facts.voiceCallCard
+            voiceCallCard: facts.voiceCallCard,
+            crossDeviceCard: facts.crossDeviceCard
         )
     }
 

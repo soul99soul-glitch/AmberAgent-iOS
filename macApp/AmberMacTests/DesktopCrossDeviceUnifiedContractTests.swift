@@ -1,0 +1,228 @@
+import Foundation
+import XCTest
+@testable import AmberMac
+
+@MainActor
+final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
+
+    // MARK: - 1. §3 Unified Tool Declarations & Approval Gates
+
+    func testUnifiedToolDeclarationsAndApprovalPolicy() {
+        let all = DesktopToolRegistry.declarations
+        let byName = Dictionary(uniqueKeysWithValues: all.map { ($0.name, $0) })
+
+        let expected = [
+            "device_list",
+            "device_call",
+            "device_screen_snapshot",
+            "device_send_file",
+            "handoff_to_device",
+            "delegate_to",
+            "relay_send_to_device",
+            "relay_list_inbox",
+            "relay_receive_item"
+        ]
+        for name in expected {
+            XCTAssertNotNil(byName[name], "Missing macOS tool declaration: \(name)")
+        }
+
+        XCTAssertEqual(byName["device_list"]?.needsApproval, false)
+        XCTAssertEqual(byName["handoff_to_device"]?.needsApproval, false)
+        XCTAssertEqual(byName["device_screen_snapshot"]?.needsApproval, true)
+        XCTAssertEqual(byName["device_send_file"]?.needsApproval, true)
+
+        // Skill scope must allow all unified cross-device tools
+        let scope = DesktopSkillToolScope()
+        for name in expected {
+            XCTAssertTrue(scope.permits(name), "Skill scope should permit \(name)")
+        }
+    }
+
+    // MARK: - 2. §4 Card Persistence & Restart Survival + Local Agent Readability
+
+    func testAllFiveCrossDeviceCardsPersistAcrossRestartAndRemainAgentReadable() async throws {
+        let cards: [CrossDeviceCard] = [
+            CrossDeviceCard(
+                kind: .screen, cardId: "m-screen", sourceDeviceId: "and-1", sourceDeviceName: "小米手机",
+                title: "小米手机 屏幕画面", status: .done, createdAt: 2001,
+                payload: CrossDeviceCardPayload(imageRef: "/tmp/and-screen.jpg")
+            ),
+            CrossDeviceCard(
+                kind: .result, cardId: "m-result", sourceDeviceId: "cloud", sourceDeviceName: "云端",
+                title: "检索今日日程", status: .done, createdAt: 2002,
+                payload: CrossDeviceCardPayload(
+                    targetLabel: "云端",
+                    summary: "今日共 2 个会议",
+                    detailText: "10:00 产品同步会；15:30 架构评审。",
+                    attachments: [CrossDeviceCardAttachment(name: "agenda.pdf", mimeType: "application/pdf", sizeBytes: 8192, relayId: "r-agenda")]
+                )
+            ),
+            CrossDeviceCard(
+                kind: .file, cardId: "m-file", sourceDeviceId: "ios-1", sourceDeviceName: "iPhone",
+                title: "发票.pdf", status: .done, createdAt: 2003,
+                payload: CrossDeviceCardPayload(name: "发票.pdf", mimeType: "application/pdf", sizeBytes: 4096, relayId: "r-inv", localPath: "/tmp/invoice.pdf")
+            ),
+            CrossDeviceCard(
+                kind: .approval, cardId: "m-approval", sourceDeviceId: "cloud", sourceDeviceName: "云端",
+                title: "待你确认 · send_email", status: .pending, createdAt: 2004,
+                payload: CrossDeviceCardPayload(requestId: "apr-9", actionSummary: "向客户发送邮件", riskLevel: "L2", expiresAt: 9999999999)
+            ),
+            CrossDeviceCard(
+                kind: .handoff, cardId: "m-handoff", sourceDeviceId: "ios-1", sourceDeviceName: "iPhone",
+                title: "从 iPhone 接力", status: .pending, createdAt: 2005,
+                payload: CrossDeviceCardPayload(summary: "正在排查登录接口超时", handoffId: "h-9", direction: "in", messageCount: 8)
+            )
+        ]
+
+        let conversation = DesktopConversation(
+            title: "跨设备卡片持久化测试",
+            messages: cards.map { DesktopMessage.crossDeviceCardMessage(card: $0) }
+        )
+
+        // Persist through JSON round-trip (same wire encoding used by DesktopKMPConversationStorage / export)
+        let encoded = try DesktopJSON.encode(conversation)
+        let reloaded = try DesktopJSON.decode(DesktopConversation.self, from: encoded)
+        XCTAssertEqual(reloaded.messages.count, 5)
+        XCTAssertEqual(reloaded.messages.compactMap(\.crossDeviceCard), cards)
+
+        // Agent-readable text survives restart
+        XCTAssertTrue(reloaded.messages[1].text.contains("10:00 产品同步会"))
+        XCTAssertTrue(reloaded.messages[1].text.contains("agenda.pdf"))
+        XCTAssertEqual(cards[1].attributedAuthorName(baseName: "赵匡胤"), "赵匡胤·云端")
+    }
+
+    // MARK: - 3. §0.4 / §0.5 Workspace Result Write-Back & Full-Context Handoff New Conversation
+
+    func testWorkspaceResultWriteBackAndHandoffNewConversation() async throws {
+        let suite = "amber.xdev.contract.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let initialConv = DesktopConversation(title: "主对话", messages: [DesktopMessage(role: .user, text: "帮我查一下云端状态")])
+        let storage = DesktopMemoryConversationStorage([initialConv])
+        final class NoopProvider: DesktopTextProvider {
+            func start(configuration: DesktopProviderConfiguration, apiKey: String, messages: [DesktopMessage], responseID: UUID) throws -> DesktopGeneration {
+                DesktopGeneration()
+            }
+        }
+        let workspace = DesktopWorkspace(settings: settings, storage: storage, provider: NoopProvider(), initialConversations: [initialConv])
+        let mainID = try XCTUnwrap(workspace.selectedID)
+
+        // 1) Write back a delegated result card into local conversation
+        let resultCard = CrossDeviceCard(
+            kind: .result,
+            cardId: "result:cloud:1",
+            sourceDeviceId: "cloud",
+            sourceDeviceName: "云端",
+            title: "查云端状态",
+            status: .done,
+            createdAt: 3000,
+            payload: CrossDeviceCardPayload(targetLabel: "云端", summary: "服务正常", detailText: "全部巡检节点在线，延迟 28ms。")
+        )
+        XCTAssertTrue(workspace.appendOrUpdateCrossDeviceCard(resultCard, conversationIdHex: mainID.uuidString.lowercased()))
+        let updatedConv = try XCTUnwrap(workspace.conversations.first(where: { $0.id == mainID }))
+        XCTAssertEqual(updatedConv.messages.last?.crossDeviceCard, resultCard)
+        XCTAssertTrue(updatedConv.messages.last?.text.contains("延迟 28ms") == true)
+
+        // 2) Accept incoming handoff -> opens a NEW local conversation with source title & injected messages (not draft!)
+        let handoff = DesktopUnifiedHandoffItem(
+            id: "hoff-ios-1",
+            sourceConversationId: "ios-conv-1",
+            title: "重构跨设备协议",
+            summary: "已在手机上确定统一字段名，准备在 Mac 上写测试",
+            messages: [
+                CrossDeviceHandoffMessage(role: "user", text: "先把四个端对齐"),
+                CrossDeviceHandoffMessage(role: "assistant", text: "好的，已按合同拆出 P0 清单")
+            ],
+            pendingTask: "跑完单测并提交",
+            sourceDeviceId: "ios-1",
+            sourceDeviceName: "iPhone 18 Pro",
+            sourcePlatform: "ios",
+            createdAtMs: 4000,
+            expiresAtMs: 9_999_999_999_000
+        )
+        let newConvID = try XCTUnwrap(workspace.startConversationFromHandoff(handoff))
+        XCTAssertNotEqual(newConvID, mainID)
+        XCTAssertEqual(workspace.selectedID, newConvID)
+        XCTAssertTrue(workspace.draft.isEmpty, "Handoff must create a real context conversation rather than pasting into draft")
+
+        let handedOff = try XCTUnwrap(workspace.conversations.first(where: { $0.id == newConvID }))
+        XCTAssertTrue(handedOff.title.hasPrefix("从 iPhone 18 Pro 接力"))
+        XCTAssertEqual(handedOff.messages.first?.crossDeviceCard?.kind, .handoff)
+        XCTAssertTrue(handedOff.messages.contains(where: { $0.role == .user && $0.text == "先把四个端对齐" }))
+        XCTAssertTrue(handedOff.messages.contains(where: { $0.role == .assistant && $0.text == "好的，已按合同拆出 P0 清单" }))
+        XCTAssertTrue(handedOff.messages.contains(where: { $0.text.contains("跑完单测并提交") }))
+    }
+
+    // MARK: - 4. §2.3 Handoff Context Limits (≤800 summary, ≤30 messages newest-to-oldest, ≤256 KiB)
+
+    func testHandoffBuilderEnforcesContractLimits() throws {
+        let manyMessages = (1...45).map { idx in
+            CrossDeviceHandoffMessage(role: idx % 2 == 0 ? "assistant" : "user", text: "消息-\(idx)")
+        }
+        let longSummary = String(repeating: "摘", count: 1_200)
+        let req = CrossDeviceHandoffBuilder.buildRequest(
+            targetDeviceId: "mac-1",
+            sourceDeviceName: "iPhone",
+            sourceConversationId: "conv-x",
+            title: "长对话",
+            summary: longSummary,
+            messages: manyMessages,
+            pendingTask: "继续"
+        )
+        XCTAssertEqual(req.summary.count, 800)
+        XCTAssertEqual(req.messages.count, 30)
+        XCTAssertEqual(req.messages.first?.text, "消息-16")
+        XCTAssertEqual(req.messages.last?.text, "消息-45")
+        let encoded = try JSONEncoder().encode(req)
+        XCTAssertLessThanOrEqual(encoded.count, 256 * 1024)
+    }
+
+    // MARK: - 5. Original File Preservation on macOS (Scanned PDF & Arbitrary Binary File)
+
+    func testDocumentImportPreservesOriginalPDFAndBinaryFile() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("mac-orig-file-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Scanned/empty PDF must NOT fail and must keep application/pdf + preservedFileURL
+        let pdfURL = tmpDir.appendingPathComponent("scanned.pdf")
+        let pdfData = Data("%PDF-1.4\n%%EOF".utf8)
+        try pdfData.write(to: pdfURL)
+        let pdfDoc = try await DesktopDocumentImport.read(pdfURL)
+        XCTAssertEqual(pdfDoc.kind, .pdf)
+        XCTAssertEqual(pdfDoc.mimeType, "application/pdf")
+        XCTAssertNotNil(pdfDoc.preservedFileURL)
+        let pdfAttachment = DesktopMessageAttachment(pdfDoc)
+        XCTAssertEqual(pdfAttachment.mimeType, "application/pdf")
+        XCTAssertNotNil(pdfAttachment.localPath)
+
+        // Arbitrary binary file (e.g. .xlsx) must NOT be rejected
+        let xlsxURL = tmpDir.appendingPathComponent("budget.xlsx")
+        let xlsxData = Data([0x50, 0x4B, 0x03, 0x04, 0x14, 0x00])
+        try xlsxData.write(to: xlsxURL)
+        let xlsxDoc = try await DesktopDocumentImport.read(xlsxURL)
+        XCTAssertEqual(xlsxDoc.kind, .file)
+        XCTAssertEqual(xlsxDoc.mimeType, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        XCTAssertNotNil(xlsxDoc.preservedFileURL)
+    }
+
+    // MARK: - 6. HTTP 404 Error Mapping & Degradation Flags
+
+    func testHTTP404MapsToNotFoundAndDegradesGracefully() {
+        let error = DesktopCloudClient.responseError(status: 404, data: Data(#"{"error":"not_found"}"#.utf8))
+        XCTAssertEqual(error, .notFound)
+
+        var availability = CrossDeviceCloudFeatureAvailability()
+        XCTAssertTrue(availability.deviceCallsSupported)
+        XCTAssertTrue(availability.crossDeviceInboxSupported)
+        XCTAssertTrue(availability.screenPeekSupported)
+        availability.deviceCallsSupported = false
+        availability.crossDeviceInboxSupported = false
+        availability.screenPeekSupported = false
+        availability.reset()
+        XCTAssertTrue(availability.deviceCallsSupported)
+        XCTAssertTrue(availability.crossDeviceInboxSupported)
+        XCTAssertTrue(availability.screenPeekSupported)
+    }
+}

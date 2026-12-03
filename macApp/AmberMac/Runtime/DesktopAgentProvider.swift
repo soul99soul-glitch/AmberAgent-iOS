@@ -137,7 +137,7 @@ import CryptoKit
             }
             if declaration.name == DesktopMessageReactionTool.toolName { return context.applyLocalReaction != nil }
             if declaration.name == VoiceCallTool.name { return context.executeVoiceCall != nil }
-            if ["relay_send_to_device", "relay_list_inbox", "relay_receive_item"].contains(declaration.name) {
+            if CrossDeviceToolNames.allToolNames.contains(declaration.name) {
                 return context.executeRelayTool != nil
             }
             return !context.isSpecialistBot || declaration.name != "agent_soul_update"
@@ -156,7 +156,16 @@ import CryptoKit
                                  DesktopPersonalTodoTools.listToolName,
                                  DesktopLeaveNoteTool.toolName,
                                  DesktopBotCollaborationConstants.botListToolName,
-                                 DesktopBotCollaborationConstants.botSendMessageToolName]
+                                 DesktopBotCollaborationConstants.botSendMessageToolName,
+                                 CrossDeviceToolNames.deviceList,
+                                 CrossDeviceToolNames.deviceCall,
+                                 CrossDeviceToolNames.deviceScreenSnapshot,
+                                 CrossDeviceToolNames.deviceSendFile,
+                                 CrossDeviceToolNames.handoffToDevice,
+                                 CrossDeviceToolNames.delegateTo,
+                                 CrossDeviceToolNames.relaySendToDevice,
+                                 CrossDeviceToolNames.relayListInbox,
+                                 CrossDeviceToolNames.relayReceiveItem]
             if !context.isSpecialistBot {
                 residentTools.append("ask_user")
                 residentTools.append("agent_soul_update")
@@ -602,6 +611,10 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         DesktopPersonalTodoTools.listToolName,
         DesktopLeaveNoteTool.toolName,
         VoiceCallTool.name,
+        CrossDeviceToolNames.deviceList,
+        CrossDeviceToolNames.deviceCall,
+        CrossDeviceToolNames.handoffToDevice,
+        CrossDeviceToolNames.delegateTo,
         "relay_send_to_device",
         "relay_list_inbox",
         "relay_receive_item",
@@ -789,9 +802,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             case VoiceCallTool.name:
                 guard let executeVoiceCall else { return .failed("当前会话不支持语音通话控制。") }
                 output = await executeVoiceCall(tool.input)
-            case "relay_send_to_device", "relay_list_inbox", "relay_receive_item":
-                guard let executeRelayTool else { return .failed("当前未配对云端，无法使用跨端接力。") }
-                output = await executeRelayTool(tool.toolName, tool.input)
+            case let name where CrossDeviceToolNames.allToolNames.contains(name):
+                guard let executeRelayTool else { return .failed("当前未配对云端，无法使用跨设备能力。") }
+                output = await executeRelayTool(name, tool.input)
             case DesktopMessageReactionTool.toolName:
                 guard let applyLocalReaction else {
                     return .failed("当前会话不支持本机表情回应。")

@@ -5,27 +5,52 @@ struct DesktopMessageAttachment: Codable, Equatable, Sendable {
         case image
         case text
         case inlineText = "inline_text"
+        case file
     }
     let name: String
     let mimeType: String
     let kind: Kind
     let dataURL: String?
     let text: String?
+    let localPath: String?
+    let byteCount: Int?
 
-    init(name: String, mimeType: String = "text/plain", kind: Kind, dataURL: String? = nil, text: String? = nil) {
+    init(
+        name: String,
+        mimeType: String = "text/plain",
+        kind: Kind,
+        dataURL: String? = nil,
+        text: String? = nil,
+        localPath: String? = nil,
+        byteCount: Int? = nil
+    ) {
         self.name = name
         self.mimeType = mimeType
         self.kind = kind
         self.dataURL = dataURL
         self.text = text
+        self.localPath = localPath
+        self.byteCount = byteCount
     }
 
     init(_ document: DesktopImportedDocument) {
         name = document.name
-        mimeType = document.image?.mimeType ?? "text/plain"
-        kind = document.image == nil ? .text : .image
-        dataURL = document.image?.dataURL
-        text = document.image == nil ? document.text : nil
+        mimeType = document.mimeType
+        localPath = document.preservedFileURL?.path
+        byteCount = document.byteCount
+        if document.image != nil {
+            kind = .image
+            dataURL = document.image?.dataURL
+            text = nil
+        } else if document.kind == .file || (document.text.isEmpty && document.preservedFileURL != nil) {
+            kind = .file
+            dataURL = nil
+            text = document.text.isEmpty ? nil : document.text
+        } else {
+            kind = .text
+            dataURL = nil
+            text = document.text
+        }
     }
 
     static func inlineText(_ value: String, name: String = "正文片段") -> Self {
@@ -100,8 +125,13 @@ extension DesktopTextProvider {
                 }
                 return .image(DesktopMessageImage(url: url, name: attachment.name))
             case .text:
-                let doc = "\n\n--- \(attachment.name) ---\n\(attachment.text ?? "")\n---\n"
+                let meta = attachment.localPath.map { "\n[原始文件：\($0) (\(attachment.mimeType))]" } ?? ""
+                let doc = "\n\n--- \(attachment.name) ---\(meta)\n\(attachment.text ?? "")\n---\n"
                 return .text(doc)
+            case .file:
+                let pathInfo = attachment.localPath.map { "，本地路径：\($0)" } ?? ""
+                let preview = (attachment.text?.isEmpty == false) ? "\n\(attachment.text!)" : ""
+                return .text("\n\n[原始文件：\(attachment.name)（\(attachment.mimeType)\(pathInfo)）]\(preview)\n")
             case .inlineText:
                 return .text(attachment.text ?? "")
             }

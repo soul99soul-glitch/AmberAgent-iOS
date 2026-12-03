@@ -34,6 +34,8 @@ struct MacGatewaySettingsView: View {
     @State private var localSiwcPrompt: LocalSiwcPromptState?
     @State private var presentingSiwcProviderId: String?
     @State private var presentingScreenPeek = false
+    @State private var screenPeekTargetDeviceId: String? = nil
+    @State private var showAdvanced = false
     @State private var siwcCheckNonce = 0
 
     private let store = MacGatewayStore.shared
@@ -98,7 +100,7 @@ struct MacGatewaySettingsView: View {
             }
         }
         .sheet(isPresented: $presentingScreenPeek) {
-            IOSRemoteScreenPeekSheet(store: store)
+            IOSRemoteScreenPeekSheet(store: store, targetDeviceId: screenPeekTargetDeviceId)
         }
         .sheet(
             isPresented: Binding(
@@ -131,22 +133,152 @@ struct MacGatewaySettingsView: View {
                 if let pending = store.pendingPairing {
                     confirmSection(pending)
                 } else if let connection = store.connection {
-                    macSection(connection)
-                    if let siwcPrompt = localSiwcPrompt {
-                        siwcSignInGuidanceSection(siwcPrompt)
+                    // 1. 状态卡（单行：连接状态 + 唯一主操作）
+                    IOSCrossDeviceStatusCard(
+                        icon: "icloud",
+                        title: connection.name,
+                        statusText: store.isReachable == false ? "暂时无法连接" : "已连接",
+                        isConnected: true,
+                        isReachable: store.isReachable != false,
+                        primaryActionTitle: store.isReachable == false ? "重新连接" : "断开",
+                        isDestructiveAction: store.isReachable != false,
+                        isBusy: store.isBusy
+                    ) {
+                        if store.isReachable == false {
+                            Task { await store.refresh(role: .cloud) }
+                        } else {
+                            confirmsUnpair = true
+                        }
                     }
-                    if let health = store.status?.health { healthSection(health) }
-                    if !store.allPendingCrossDeviceApprovals.isEmpty {
-                        crossDeviceApprovalsSection
+
+                    if let notice = store.notice, notice.isError {
+                        IOSCrossDeviceErrorBanner(message: "连接 Amber 云端时遇到问题，请稍后重试。") {
+                            Task { await store.refresh(role: .cloud) }
+                        }
                     }
-                    cloudConfigSection
-                    unifiedSyncSection
-                    amberDropSection
-                    remoteDeviceCapabilitySection
-                    deviceContextSharingSection
-                    boardSection
-                    unpairSection
+
+                    // 2. 在线设备列表
+                    IOSCrossDeviceOnlineDevicesSection(
+                        store: store,
+                        onPeekScreen: { device in
+                            screenPeekTargetDeviceId = device.deviceId
+                            presentingScreenPeek = true
+                        },
+                        onHandoff: { device in
+                            Task {
+                                if let draft = await store.activeConversationFullHandoffProvider?(device.deviceId, nil) {
+                                    _ = await store.createUnifiedConversationHandoff(draft)
+                                } else {
+                                    store.notice = MacGatewayStore.Notice(text: L("当前对话暂无可接力内容"), isError: true)
+                                }
+                            }
+                        }
+                    )
+
+                    // 3. 最近跨设备活动（默认折叠，最多 5 条）
+                    IOSCrossDeviceRecentActivitySection(activities: store.recentCrossDeviceActivities)
+
+                    // 4. 高级（默认折叠：同步、云端配置、手动刷新、诊断、任务、取消配对）
+                    AmberFormGroup {
+                        DisclosureGroup("高级", isExpanded: $showAdvanced) {
+                            VStack(spacing: 0) {
+                                if let onOpenCloudDialogue {
+                                    MacGatewayRow(
+                                        icon: "bubble.left.and.text.bubble.right",
+                                        title: L("打开云端常驻对话"),
+                                        detail: L("进入全天候在线的云端独立对话"),
+                                        action: onOpenCloudDialogue
+                                    ) { MacGatewayChevron() }
+                                    MacGatewayRowDivider()
+                                }
+                                MacGatewayRow(
+                                    icon: "arrow.triangle.2.circlepath.circle",
+                                    title: L("同步待办、记忆、规则与人设"),
+                                    detail: store.lastUnifiedSyncSummary ?? L("立即与云端同步四端数据")
+                                ) {
+                                    if store.isSyncingUnifiedData {
+                                        ProgressView().frame(width: 44, height: 44)
+                                    } else {
+                                        MacGatewayCapsuleButton(title: L("同步")) {
+                                            Task { await store.syncAllCrossDeviceData() }
+                                        }
+                                    }
+                                }
+                                MacGatewayRowDivider()
+                                MacGatewayRow(
+                                    icon: "gearshape.2",
+                                    title: L("云端模型与搜索"),
+                                    detail: L("查看云端模型或从本机导入配置"),
+                                    action: { router.navigate(to: .cloudConfig) }
+                                ) { MacGatewayChevron() }
+                                MacGatewayRowDivider()
+                                MacGatewayRow(
+                                    icon: "checklist",
+                                    title: L("行为习惯与规则"),
+                                    detail: proceduralRulesSummary,
+                                    action: { router.navigate(to: .proceduralRules) }
+                                ) { MacGatewayChevron() }
+                                MacGatewayRowDivider()
+                                MacGatewayRow(
+                                    icon: "paperplane",
+                                    title: L("发送当前剪贴板"),
+                                    detail: L("短时加密发送到其他已配对设备")
+                                ) {
+                                    MacGatewayCapsuleButton(title: L("发送")) {
+                                        Task { await store.sendClipboardToRelay() }
+                                    }
+                                }
+                                MacGatewayRowDivider()
+                                MacGatewayRow(
+                                    icon: "arrow.clockwise",
+                                    title: L("手动刷新状态"),
+                                    detail: L("立即刷新云端状态与在线设备列表"),
+                                    action: { Task { await store.refresh(role: .cloud) } }
+                                ) { MacGatewayChevron() }
+                                MacGatewayRowDivider()
+                                MacGatewayRow(
+                                    icon: "checklist.unchecked",
+                                    title: L("打开任务看板"),
+                                    detail: L("查看云端任务进度与定时任务"),
+                                    action: { router.navigate(to: .macTasks) }
+                                ) { MacGatewayChevron() }
+                                if let siwcPrompt = localSiwcPrompt {
+                                    MacGatewayRowDivider()
+                                    MacGatewayRow(
+                                        icon: "person.badge.key",
+                                        title: L("本机登录 \(siwcPrompt.modelLabel)"),
+                                        detail: L("此账号需在本机单独登录"),
+                                        action: { presentingSiwcProviderId = siwcPrompt.providerId ?? "openai" }
+                                    ) { MacGatewayChevron() }
+                                }
+                                if let health = store.status?.health {
+                                    MacGatewayRowDivider()
+                                    valueRow(icon: "memorychip", title: L("内存压力"), value: Self.levelLabel(health.memoryPressure))
+                                }
+                                MacGatewayRowDivider()
+                                actionRow(L("取消云端配对"), color: MacDelegationSemanticInk.danger, isBusy: store.isBusy) {
+                                    confirmsUnpair = true
+                                }
+                            }
+                            .padding(.top, 8)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                    }
+                    .padding(.top, 12)
                 } else {
+                    IOSCrossDeviceStatusCard(
+                        icon: "icloud",
+                        title: "Amber 云端",
+                        statusText: "未连接",
+                        isConnected: false,
+                        isReachable: false,
+                        primaryActionTitle: "连接",
+                        isDestructiveAction: false,
+                        isBusy: store.isBusy
+                    ) {
+                        store.pasteLinkFromClipboard(for: .cloud)
+                    }
                     pairSection
                 }
             }

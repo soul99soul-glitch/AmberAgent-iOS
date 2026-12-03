@@ -87,6 +87,7 @@ private extension DesktopImportedDocument {
         case .presentation: "rectangle.stack"
         case .document: "doc.richtext"
         case .text: "doc.text"
+        case .file: "doc"
         }
     }
 

@@ -400,6 +400,146 @@ extension ChatViewModel {
         }
     }
 
+    /// Inserts or updates a persisted §4 `crossDeviceCard` message in the current or specified conversation.
+    /// Card text is written in human- and Agent-readable form so local Agent turns after restart can read it directly.
+    @discardableResult
+    func appendOrUpdateCrossDeviceCard(
+        _ card: CrossDeviceCard,
+        targetConversationIdHex: String? = nil
+    ) async -> Bool {
+        let normalizedTarget = targetConversationIdHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let currentHex = currentRun.state.conversationId?.toHexDashString().lowercased()
+
+        if normalizedTarget == nil || normalizedTarget?.isEmpty == true || normalizedTarget == currentHex {
+            let owner = currentRun.state
+            if let existingIndex = owner.messages.lastIndex(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == card.cardId }) {
+                let existingId = owner.messages[existingIndex].id
+                owner.messages[existingIndex] = ChatCrossDeviceCardMetadata.makeMessage(for: card, id: existingId)
+            } else {
+                owner.messages.append(ChatCrossDeviceCardMetadata.makeMessage(for: card))
+            }
+            if isCurrentConversation(owner.conversationId) {
+                bumpMessageRevision(reason: .assistantStreamClosed)
+            }
+            return await persistMessages(state: owner)
+        }
+
+        guard let store = conversationStore,
+              let targetHex = normalizedTarget,
+              let targetUUID = KotlinUuid.companion.parseOrNull(uuidString: targetHex),
+              let conversation = try? await store.loadConversationForOrchestration(targetUUID) else {
+            return false
+        }
+        var updatedMessages = conversation.currentMessages
+        if let existingIndex = updatedMessages.lastIndex(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == card.cardId }) {
+            let existingId = updatedMessages[existingIndex].id
+            updatedMessages[existingIndex] = ChatCrossDeviceCardMetadata.makeMessage(for: card, id: existingId)
+        } else {
+            updatedMessages.append(ChatCrossDeviceCardMetadata.makeMessage(for: card))
+        }
+        return await store.save(messages: updatedMessages, to: targetUUID)
+    }
+
+    /// Updates an existing `crossDeviceCard` status in place (e.g. approval resolved or handoff continued).
+    func updateCrossDeviceCardStatus(cardId: String, status: CrossDeviceCard.Status) async {
+        let owner = currentRun.state
+        guard let index = owner.messages.lastIndex(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == cardId }),
+              var card = ChatCrossDeviceCardMetadata.card(for: owner.messages[index]) else {
+            return
+        }
+        guard card.status != status else { return }
+        card.status = status
+        let existingId = owner.messages[index].id
+        let updated = ChatCrossDeviceCardMetadata.makeMessage(for: card, id: existingId)
+        owner.messages[index] = updated
+        if isCurrentConversation(owner.conversationId) {
+            bumpMessageRevision(reason: .assistantStreamClosed)
+        }
+        if let store = conversationStore, let conversationId = owner.conversationId {
+            _ = await store.replaceBackgroundMessage(updated, in: conversationId)
+        }
+    }
+
+    /// §0.4 / §4: Accepting an incoming handoff creates a new local conversation annotated with the source device
+    /// and injects the summary + recent messages as persisted conversation context (instead of pasting into draft).
+    @discardableResult
+    func startConversationFromHandoff(_ handoff: IOSHandoffItem) async -> Bool {
+        guard await startNewConversation() else { return false }
+        let owner = currentRun.state
+        let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "另一台设备"
+            : handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseTitle = (handoff.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let conversationTitle = baseTitle.isEmpty
+            ? "从 \(sourceName) 接力"
+            : "从 \(sourceName) 接力 · \(String(baseTitle.prefix(40)))"
+
+        let handoffCard = CrossDeviceCard(
+            kind: .handoff,
+            cardId: "handoff:accepted:\(handoff.id)",
+            sourceDeviceId: handoff.sourceDeviceId,
+            sourceDeviceName: sourceName,
+            title: conversationTitle,
+            status: .done,
+            createdAt: handoff.createdAtMs,
+            payload: CrossDeviceCardPayload(
+                summary: handoff.summary,
+                handoffId: handoff.id,
+                direction: "in",
+                messageCount: handoff.resolvedMessages.count,
+                pendingTask: handoff.pendingTask
+            )
+        )
+        owner.messages.append(ChatCrossDeviceCardMetadata.makeMessage(for: handoffCard))
+
+        let now = chatNowLocalDateTime()
+        for msg in handoff.resolvedMessages.suffix(CrossDeviceHandoffBuilder.maxMessageCount) {
+            let role: MessageRole = msg.role.lowercased() == "user" ? .user : .assistant
+            var body = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let attachments = msg.attachments, !attachments.isEmpty {
+                let names = attachments.map { "\($0.name) (\($0.mimeType))" }.joined(separator: "、")
+                body = body.isEmpty ? "[附带文件：\(names)]" : "\(body)\n[附带文件：\(names)]"
+            }
+            guard !body.isEmpty else { continue }
+            let message = UIMessage(
+                id: KotlinUuid.companion.random(),
+                role: role,
+                parts: [IosToolOutputJsonBridge.shared.textPart(text: body, metadata: [:])],
+                annotations: [],
+                createdAt: now,
+                finishedAt: now,
+                modelId: nil,
+                usage: nil,
+                translation: nil
+            )
+            owner.messages.append(message)
+        }
+
+        if let pending = handoff.pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+            let pendingMsg = UIMessage(
+                id: KotlinUuid.companion.random(),
+                role: .assistant,
+                parts: [IosToolOutputJsonBridge.shared.textPart(text: "待继续事项：\(pending)", metadata: [:])],
+                annotations: [],
+                createdAt: now,
+                finishedAt: now,
+                modelId: nil,
+                usage: nil,
+                translation: nil
+            )
+            owner.messages.append(pendingMsg)
+        }
+
+        if isCurrentConversation(owner.conversationId) {
+            bumpMessageRevision(reason: .assistantStreamClosed)
+        }
+        let persisted = await persistMessages(state: owner)
+        if let convId = owner.conversationId, let store = conversationStore {
+            await store.renameConversation(id: convId, title: conversationTitle)
+        }
+        return persisted
+    }
+
     /// Only an exact, explicit reference attaches the user's latest card draft to ordinary chat.
     private func intelligentUIContinuation(for text: String) throws -> IOSIntelligentUISubmission? {
         let intent = text.trimmingCharacters(in: CharacterSet(charactersIn: "。.!！?？"))

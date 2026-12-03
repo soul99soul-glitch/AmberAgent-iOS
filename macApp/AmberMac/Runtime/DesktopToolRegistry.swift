@@ -15,6 +15,12 @@ struct DesktopSkillToolScope: Sendable {
             DesktopPersonalTodoTools.completeToolName,
             DesktopPersonalTodoTools.listToolName,
             DesktopLeaveNoteTool.toolName,
+            CrossDeviceToolNames.deviceList,
+            CrossDeviceToolNames.deviceCall,
+            CrossDeviceToolNames.deviceScreenSnapshot,
+            CrossDeviceToolNames.deviceSendFile,
+            CrossDeviceToolNames.handoffToDevice,
+            CrossDeviceToolNames.delegateTo,
             "relay_send_to_device",
             "relay_list_inbox",
             "relay_receive_item"].contains(name) { return true }
@@ -90,15 +96,63 @@ enum DesktopToolRegistry {
         DesktopPersonalTodoTools.listDeclaration,
         DesktopLeaveNoteTool.declaration,
         voiceCallDeclaration,
+        deviceListDeclaration,
+        deviceCallDeclaration,
+        deviceScreenSnapshotDeclaration,
+        deviceSendFileDeclaration,
+        handoffToDeviceDeclaration,
+        delegateToDeclaration,
         relaySendToDeviceDeclaration,
         relayListInboxDeclaration,
         relayReceiveItemDeclaration,
     ]
 
+    static let deviceListDeclaration = DesktopToolDeclaration(
+        name: CrossDeviceToolNames.deviceList,
+        description: "列出当前账号下已配对的所有设备、在线状态、最近活跃时间以及可调用的能力清单。",
+        parametersJSON: #"{"type":"object","properties":{},"additionalProperties":false}"#,
+        needsApproval: false
+    )
+
+    static let deviceCallDeclaration = DesktopToolDeclaration(
+        name: CrossDeviceToolNames.deviceCall,
+        description: "调用另一台在线已配对设备声明的能力工具。",
+        parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["deviceId","tool","arguments"],"additionalProperties":false}"#,
+        needsApproval: false
+    )
+
+    static let deviceScreenSnapshotDeclaration = DesktopToolDeclaration(
+        name: CrossDeviceToolNames.deviceScreenSnapshot,
+        description: "获取指定在线设备的屏幕画面，并在当前对话中插入屏幕画面卡片。",
+        parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"}},"additionalProperties":false}"#,
+        needsApproval: true
+    )
+
+    static let deviceSendFileDeclaration = DesktopToolDeclaration(
+        name: CrossDeviceToolNames.deviceSendFile,
+        description: "将本地文件或附件发送到另一台已配对设备，并在对话中插入文件卡片。",
+        parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"},"path":{"type":"string"},"attachmentId":{"type":"string"}},"required":["deviceId"],"additionalProperties":false}"#,
+        needsApproval: true
+    )
+
+    static let handoffToDeviceDeclaration = DesktopToolDeclaration(
+        name: CrossDeviceToolNames.handoffToDevice,
+        description: "将当前对话的完整上下文和摘要接力到另一台设备继续处理，并在对话中插入接力卡片。",
+        parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"},"pendingTask":{"type":"string"}},"additionalProperties":false}"#,
+        needsApproval: false
+    )
+
+    static let delegateToDeclaration = DesktopToolDeclaration(
+        name: CrossDeviceToolNames.delegateTo,
+        description: "将任务委派给 Mac 或云端执行，完成后把执行结果卡片写回当前本机对话。",
+        parametersJSON: #"{"type":"object","properties":{"target":{"type":"string","enum":["mac","cloud"]},"task":{"type":"string"}},"required":["target","task"],"additionalProperties":false}"#,
+        needsApproval: false
+    )
+
     static let relaySendToDeviceDeclaration = DesktopToolDeclaration(
         name: "relay_send_to_device",
-        description: "通过跨端接力（Amber Drop）将剪贴板文本、图片或文件加密短时发送到用户的其他已配对设备（iPhone/Android/鸿蒙/Mac）。",
-        parametersJSON: #"{"type":"object","properties":{"kind":{"type":"string","enum":["clipboard","image","file"]},"targetDeviceId":{"type":"string"},"targetPlatform":{"type":"string","enum":["ios","macos","android","harmony"]},"mimeType":{"type":"string"},"filename":{"type":"string"},"text":{"type":"string"},"dataBase64":{"type":"string"},"ttlSeconds":{"type":"integer"}},"required":["kind"],"additionalProperties":false}"#,
+        description: "（别名）通过跨端快传将剪贴板文本、图片或文件短时加密发送到用户的其他已配对设备；文件发送推荐使用 device_send_file。",
+        parametersJSON: #"{"type":"object","properties":{"kind":{"type":"string","enum":["clipboard","image","file"]},"deviceId":{"type":"string"},"targetDeviceId":{"type":"string"},"targetPlatform":{"type":"string","enum":["ios","macos","android","harmony"]},"path":{"type":"string"},"mimeType":{"type":"string"},"filename":{"type":"string"},"text":{"type":"string"},"dataBase64":{"type":"string"},"ttlSeconds":{"type":"integer"}},"required":["kind"],"additionalProperties":false}"#,
         needsApproval: false
     )
 
@@ -229,6 +283,11 @@ enum DesktopToolRegistry {
         "todo_complete",
         "leave_note",
         VoiceCallTool.name,
+        CrossDeviceToolNames.deviceCall,
+        CrossDeviceToolNames.deviceScreenSnapshot,
+        CrossDeviceToolNames.deviceSendFile,
+        CrossDeviceToolNames.handoffToDevice,
+        CrossDeviceToolNames.delegateTo,
         "relay_send_to_device",
         "relay_receive_item",
         "memory_tool",
@@ -342,8 +401,11 @@ enum DesktopToolRegistry {
              "plugin_list", "agent_soul_get", "bot_list", "get_time_info", "todo_list": return .pure
         case "agent_soul_update", "react_to_message", "bot_create", "bot_send_message",
              "todo_add", "todo_complete", "leave_note": return .idempotent
-        case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar", "relay_list_inbox": return .networkRead
-        case "relay_send_to_device", "relay_receive_item": return .sideEffect
+        case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar", "relay_list_inbox", CrossDeviceToolNames.deviceList: return .networkRead
+        case "relay_send_to_device", "relay_receive_item",
+             CrossDeviceToolNames.deviceCall, CrossDeviceToolNames.deviceScreenSnapshot,
+             CrossDeviceToolNames.deviceSendFile, CrossDeviceToolNames.handoffToDevice,
+             CrossDeviceToolNames.delegateTo: return .sideEffect
         case "memory_tool": return memoryEffect(arguments)
         case VoiceCallTool.name:
             return VoiceCallTool.Request.parse(arguments)?.action == .status ? .pure : .sideEffect

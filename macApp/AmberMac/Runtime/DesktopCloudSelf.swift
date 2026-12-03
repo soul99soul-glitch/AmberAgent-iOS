@@ -158,15 +158,16 @@ enum DesktopCloudError: LocalizedError, Equatable {
     case envelopeExpired
     /// The import public key changed versus the kid pinned for this gateway; re-pair to re-trust.
     case importKeyChanged
+    case notFound
     case server(String)
     case invalidResponse
 
     var errorDescription: String? {
         switch self {
         case .unreachable:
-            "无法连接云端主机：确认云端 amberd 已启动且网络可达（Tailscale 或公网地址）"
+            "无法连接云端主机：确认云端服务已启动且网络可达"
         case .certificateMismatch:
-            "云端的证书与配对时不一致（可能重装过 amberd），请取消配对后重新粘贴链接"
+            "云端的证书与配对时不一致，请取消配对后重新连接"
         case .unauthorized:
             "此设备已在云端被吊销，请重新配对"
         case .conflict(let message):
@@ -175,6 +176,8 @@ enum DesktopCloudError: LocalizedError, Equatable {
             "配置信封已过期，请重试"
         case .importKeyChanged:
             "云端导入公钥与配对时固定的不一致，请取消配对后重新配对再继续"
+        case .notFound:
+            "当前云端版本暂不支持此功能"
         case .server(let message):
             message
         case .invalidResponse:
@@ -585,9 +588,10 @@ actor DesktopCloudClient {
         let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
         switch status {
         case 401: return .unauthorized
+        case 404: return .notFound
         case 409: return .conflict(message ?? "云端配置已被其它来源更新，请重新读取后再保存")
         case 410: return .envelopeExpired
-        default: return .server(message ?? "HTTP \(status)")
+        default: return .server(message ?? "云端服务暂时不可用，请稍后重试")
         }
     }
 

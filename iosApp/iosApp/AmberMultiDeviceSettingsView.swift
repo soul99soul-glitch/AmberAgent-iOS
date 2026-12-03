@@ -110,8 +110,11 @@ struct AmberMultiDeviceSettingsView: View {
         case .mac:
             AmberMacSlotSettingsContent(
                 macStore: store.mac,
-                sharedSettings: sharedSettings
+                sharedSettings: sharedSettings,
+                onSwitchToCloud: { selectedTab = .cloud }
             )
+        case .local:
+            IOSLocalDevicePermissionsTabView(store: store)
         case .watch:
             IOSWatchSettingsView(
                 sharedSettings: sharedSettings,
@@ -128,6 +131,7 @@ struct AmberMultiDeviceSettingsView: View {
 private struct AmberMacSlotSettingsContent: View {
     let macStore: MacGatewayStore
     let sharedSettings: IOSSharedSettingsStore
+    var onSwitchToCloud: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -135,31 +139,150 @@ private struct AmberMacSlotSettingsContent: View {
     @State private var confirmsUnpair = false
     @State private var creatingSchedule = false
     @State private var presentingBoardSheet = false
+    @State private var presentingScreenPeek = false
+    @State private var screenPeekDeviceId: String?
+    @State private var showAdvanced = false
     @State private var activeApprovalCard: MacGatewayApprovalCardItem?
     @State private var copiedFingerprint = false
     @State private var copyFingerprintResetTask: Task<Void, Never>?
 
+    private let cloudStore = MacGatewayStore.shared
     private static let refreshInterval: Duration = .seconds(10)
 
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
+                if !cloudStore.hasCloudConnection {
+                    cloudRequiredBanner
+                }
                 if let pending = macStore.pendingPairing {
                     confirmSection(pending)
                 } else if let connection = macStore.connection {
-                    connectionSection(connection)
-                    if let health = macStore.status?.health {
-                        healthSection(health)
+                    IOSCrossDeviceStatusCard(
+                        icon: "desktopcomputer",
+                        title: connection.name,
+                        statusText: macStore.isReachable == false ? "暂时无法连接" : "已连接",
+                        isConnected: true,
+                        isReachable: macStore.isReachable != false,
+                        primaryActionTitle: macStore.isReachable == false ? "重新连接" : "断开",
+                        isDestructiveAction: macStore.isReachable != false,
+                        isBusy: macStore.isBusy
+                    ) {
+                        if macStore.isReachable == false {
+                            Task { await macStore.refresh(role: .mac) }
+                        } else {
+                            confirmsUnpair = true
+                        }
                     }
-                    approvalsSection
-                    boardAndSessionsSection
-                    schedulesSection
-                    unpairSection
+
+                    if let notice = macStore.notice, notice.isError {
+                        IOSCrossDeviceErrorBanner(message: "连接 Mac 时遇到问题，请确认 Mac 在线后重试。") {
+                            Task { await macStore.refresh(role: .mac) }
+                        }
+                    }
+
+                    IOSCrossDeviceOnlineDevicesSection(
+                        store: cloudStore,
+                        platformFilter: "macos",
+                        onPeekScreen: { device in
+                            screenPeekDeviceId = device.deviceId
+                            presentingScreenPeek = true
+                        },
+                        onHandoff: { device in
+                            Task {
+                                if let draft = await cloudStore.activeConversationFullHandoffProvider?(device.deviceId, nil) {
+                                    _ = await cloudStore.createUnifiedConversationHandoff(draft)
+                                }
+                            }
+                        }
+                    )
+
+                    IOSCrossDeviceRecentActivitySection(activities: cloudStore.recentCrossDeviceActivities)
+
+                    AmberFormGroup {
+                        DisclosureGroup("高级", isExpanded: $showAdvanced) {
+                            VStack(spacing: 0) {
+                                MacGatewayRow(
+                                    icon: "arrow.clockwise",
+                                    title: macGatewayL("手动刷新状态"),
+                                    detail: macGatewayL("立即重新检查 Mac 连接与设备状态"),
+                                    action: { Task { await macStore.refresh(role: .mac) } }
+                                ) { MacGatewayChevron() }
+                                MacGatewayRowDivider()
+                                MacGatewayRow(
+                                    icon: "checklist",
+                                    title: macGatewayL("打开任务看板"),
+                                    detail: macGatewayL("查看 Mac 会话、定时任务与历史审批"),
+                                    action: { presentingBoardSheet = true }
+                                ) { MacGatewayChevron() }
+                                MacGatewayRowDivider()
+                                MacGatewayRow(
+                                    icon: "clock",
+                                    title: macGatewayL("新建 Mac 定时任务"),
+                                    detail: macGatewayL("定时在 Mac 上自动运行任务"),
+                                    action: { creatingSchedule = true }
+                                ) { MacGatewayChevron() }
+                                MacGatewayRowDivider()
+                                MacGatewayRow(
+                                    icon: "bell.badge",
+                                    title: macGatewayL("推送通知"),
+                                    detail: pushDetail
+                                ) {
+                                    if macStore.isSendingTestPush {
+                                        ProgressView().frame(width: 44, height: 44)
+                                    } else if macStore.status?.device.pushRegistered == true {
+                                        MacGatewayCapsuleButton(title: macGatewayL("测试")) {
+                                            Task { await macStore.sendTestPush() }
+                                        }
+                                    } else {
+                                        MacGatewayCapsuleButton(title: macGatewayL("开启")) {
+                                            Task { await macStore.enablePush() }
+                                        }
+                                    }
+                                }
+                                if let health = macStore.status?.health {
+                                    MacGatewayRowDivider()
+                                    valueRow(icon: "memorychip", title: macGatewayL("内存压力"), value: Self.levelLabel(health.memoryPressure))
+                                    MacGatewayRowDivider()
+                                    valueRow(icon: "thermometer.medium", title: macGatewayL("温度"), value: Self.levelLabel(health.thermal))
+                                }
+                                MacGatewayRowDivider()
+                                MacGatewayRow(
+                                    icon: "network",
+                                    title: macGatewayL("连接地址"),
+                                    detail: "\(connection.addrs.joined(separator: " · ")):\(connection.port)"
+                                ) { EmptyView() }
+                                MacGatewayRowDivider()
+                                actionRow(macGatewayL("取消 Mac 配对"), color: MacDelegationSemanticInk.danger, isBusy: macStore.isBusy) {
+                                    confirmsUnpair = true
+                                }
+                            }
+                            .padding(.top, 8)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                    }
+                    .padding(.top, 12)
                 } else {
+                    IOSCrossDeviceStatusCard(
+                        icon: "desktopcomputer",
+                        title: "Mac",
+                        statusText: "未连接",
+                        isConnected: false,
+                        isReachable: false,
+                        primaryActionTitle: "连接",
+                        isDestructiveAction: false,
+                        isBusy: macStore.isBusy
+                    ) {
+                        macStore.pasteLinkFromClipboard(for: .mac)
+                    }
                     pairSection
                 }
             }
             .padding(.bottom, 36)
+        }
+        .sheet(isPresented: $presentingScreenPeek) {
+            IOSRemoteScreenPeekSheet(store: cloudStore, targetDeviceId: screenPeekDeviceId)
         }
         .scrollIndicators(.hidden)
         .refreshable {
@@ -199,7 +322,30 @@ private struct AmberMacSlotSettingsContent: View {
         }
     }
 
-    // MARK: - Unpaired & Confirm Pairing
+    // MARK: - Cloud Required Banner & Unpaired
+
+    private var cloudRequiredBanner: some View {
+        AmberFormGroup {
+            HStack(spacing: 12) {
+                Image(systemName: "icloud")
+                    .font(.title3)
+                    .foregroundStyle(AmberTheme.accent)
+                Text(verbatim: "跨设备接力、看屏、快传需要连接 Amber 云端")
+                    .font(.footnote)
+                    .foregroundStyle(AmberTheme.foreground)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("去连接") {
+                    onSwitchToCloud?()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+        }
+        .padding(.top, 8)
+    }
 
     private var pairSection: some View {
         VStack(spacing: 0) {

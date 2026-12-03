@@ -1138,7 +1138,8 @@ struct NativeChatTimelineView: View {
             canAnimateInsertion: entry.canAnimateInsertion,
             isAssistantContinuation: entry.isAssistantContinuation,
             displayTexts: entry.displayTexts,
-            voiceCallCard: entry.voiceCallCard
+            voiceCallCard: entry.voiceCallCard,
+            crossDeviceCard: entry.crossDeviceCard
         )
         let renderState = entry.renderState ?? context.renderStateStore.stateForRow(
             row,

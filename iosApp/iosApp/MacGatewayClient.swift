@@ -119,6 +119,7 @@ enum MacGatewayEndpointRole: String, Codable, CaseIterable, Identifiable, Hashab
 enum AmberMultiDeviceTab: String, CaseIterable, Identifiable, Hashable, Sendable {
     case cloud
     case mac
+    case local
     case watch
 
     var id: String { rawValue }
@@ -127,6 +128,7 @@ enum AmberMultiDeviceTab: String, CaseIterable, Identifiable, Hashable, Sendable
         switch self {
         case .cloud: IOSAppLocalization.string("云端", defaultValue: "云端")
         case .mac: IOSAppLocalization.string("Mac", defaultValue: "Mac")
+        case .local: IOSAppLocalization.string("本机", defaultValue: "本机")
         case .watch: IOSAppLocalization.string("Watch", defaultValue: "Watch")
         }
     }
@@ -468,6 +470,7 @@ enum MacGatewayError: LocalizedError, Equatable {
     /// Remote approval or privileged action rejected by Mac policy (HTTP 403).
     case forbidden(String)
     case conflict(String)
+    case notFound
     case server(String)
     case invalidResponse
     case dialogueAttachmentsUnsupported
@@ -486,6 +489,8 @@ enum MacGatewayError: LocalizedError, Equatable {
                 : message
         case .conflict(let message), .server(let message):
             message
+        case .notFound:
+            IOSAppLocalization.string("当前云端版本暂不支持此功能", defaultValue: "当前云端版本暂不支持此功能")
         case .invalidResponse:
             IOSAppLocalization.string("Amber · 云端返回了无法识别的数据", defaultValue: "Amber · 云端返回了无法识别的数据")
         case .dialogueAttachmentsUnsupported:

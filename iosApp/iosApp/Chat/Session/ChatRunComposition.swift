@@ -615,12 +615,14 @@ extension ChatViewModel {
     ) -> String {
         guard let selectedFilePreview else { return userText }
         let status = selectedFilePreview.statusSummary
+        let originalPathLine = selectedFilePreview.originalFilePath.map { "\n原始文件路径：\($0)" } ?? ""
         return """
         \(userText)
 
         [文件上下文]
         来源文件：\(selectedFilePreview.fileName)
         类型：\(selectedFilePreview.fileType)
+        MIME：\(selectedFilePreview.resolvedMimeType)\(originalPathLine)
         大小：\(selectedFilePreview.totalBytes) bytes
         已读取：\(selectedFilePreview.bytesRead) bytes
         文本字符：\(selectedFilePreview.characterCount)

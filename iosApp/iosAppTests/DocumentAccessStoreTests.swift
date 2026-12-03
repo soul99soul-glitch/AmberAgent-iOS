@@ -371,10 +371,12 @@ final class DocumentAccessStoreTests: XCTestCase {
             )
         )
 
-        guard case .failed(let message) = result else {
-            return XCTFail("Expected failed, got \(result)")
+        guard case .selectedFilePreview(let doc) = result else {
+            return XCTFail("Expected preserved original file, got \(result)")
         }
-        XCTAssertTrue(message.contains("暂不支持"))
+        XCTAssertNotNil(doc.originalFilePath)
+        XCTAssertTrue(doc.preview.isEmpty)
+        XCTAssertEqual(doc.note, "已保留原文件")
     }
 
     func testImageFileDoesNotPretendToOCR() async throws {
@@ -395,10 +397,12 @@ final class DocumentAccessStoreTests: XCTestCase {
             )
         )
 
-        guard case .failed(let message) = result else {
-            return XCTFail("Expected failed, got \(result)")
+        guard case .selectedFilePreview(let doc) = result else {
+            return XCTFail("Expected preserved original image file without fake OCR, got \(result)")
         }
-        XCTAssertTrue(message.contains("OCR"))
+        XCTAssertNotNil(doc.originalFilePath)
+        XCTAssertEqual(doc.resolvedMimeType, "image/png")
+        XCTAssertTrue(doc.preview.isEmpty, "Should preserve original image file without pretending to OCR")
     }
 
     func testFileSizeIsCheckedAgainAtReadTime() async throws {

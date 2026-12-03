@@ -1,0 +1,669 @@
+import Foundation
+
+// MARK: - Frozen Cross-Device Unified Contract Models (2026-12-03 P0)
+
+/// JSON value wrapper for arbitrary tool call arguments and results in `/v2/devices/{id}/calls`.
+enum CrossDeviceJSONValue: Codable, Equatable, Hashable, Sendable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case string(String)
+    case array([CrossDeviceJSONValue])
+    case object([String: CrossDeviceJSONValue])
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let value = try? container.decode(Bool.self) {
+            self = .bool(value)
+        } else if let value = try? container.decode(Int64.self) {
+            self = .int(value)
+        } else if let value = try? container.decode(Double.self) {
+            self = .double(value)
+        } else if let value = try? container.decode(String.self) {
+            self = .string(value)
+        } else if let value = try? container.decode([CrossDeviceJSONValue].self) {
+            self = .array(value)
+        } else if let value = try? container.decode([String: CrossDeviceJSONValue].self) {
+            self = .object(value)
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported JSON value")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null:
+            try container.encodeNil()
+        case .bool(let value):
+            try container.encode(value)
+        case .int(let value):
+            try container.encode(value)
+        case .double(let value):
+            try container.encode(value)
+        case .string(let value):
+            try container.encode(value)
+        case .array(let value):
+            try container.encode(value)
+        case .object(let value):
+            try container.encode(value)
+        }
+    }
+
+    static func fromAny(_ value: Any) -> CrossDeviceJSONValue {
+        switch value {
+        case is NSNull:
+            return .null
+        case let number as NSNumber:
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return .bool(number.boolValue)
+            }
+            let doubleVal = number.doubleValue
+            if floor(doubleVal) == doubleVal, doubleVal >= Double(Int64.min), doubleVal <= Double(Int64.max) {
+                return .int(number.int64Value)
+            }
+            return .double(doubleVal)
+        case let string as String:
+            return .string(string)
+        case let array as [Any]:
+            return .array(array.map(fromAny))
+        case let dict as [String: Any]:
+            return .object(dict.mapValues(fromAny))
+        default:
+            return .string(String(describing: value))
+        }
+    }
+
+    var foundationObject: Any {
+        switch self {
+        case .null:
+            return NSNull()
+        case .bool(let value):
+            return value
+        case .int(let value):
+            return value
+        case .double(let value):
+            return value
+        case .string(let value):
+            return value
+        case .array(let value):
+            return value.map(\.foundationObject)
+        case .object(let value):
+            return value.mapValues(\.foundationObject)
+        }
+    }
+
+    var stringValue: String? {
+        if case .string(let value) = self { return value }
+        return nil
+    }
+}
+
+// MARK: - §2.1 Client-Initiated Device Calls
+
+struct CrossDeviceCallRequest: Codable, Equatable, Sendable {
+    var tool: String
+    var arguments: [String: CrossDeviceJSONValue]
+    var waitSeconds: Int
+    var conversationId: String? = nil
+
+    init(
+        tool: String,
+        arguments: [String: CrossDeviceJSONValue] = [:],
+        waitSeconds: Int = 20,
+        conversationId: String? = nil
+    ) {
+        self.tool = tool
+        self.arguments = arguments
+        self.waitSeconds = min(25, max(0, waitSeconds))
+        self.conversationId = conversationId
+    }
+}
+
+struct CrossDeviceCallError: Codable, Equatable, Sendable {
+    var code: String
+    var message: String
+}
+
+struct CrossDeviceCallResponse: Codable, Equatable, Sendable {
+    var callId: String
+    var status: String
+    var result: [String: CrossDeviceJSONValue]? = nil
+    var error: CrossDeviceCallError? = nil
+}
+
+// MARK: - §2.3 Frozen Handoff Request & Builder
+
+struct CrossDeviceHandoffAttachment: Codable, Equatable, Hashable, Sendable {
+    var relayId: String
+    var mimeType: String
+    var name: String
+}
+
+struct CrossDeviceHandoffMessage: Codable, Equatable, Hashable, Sendable {
+    var role: String
+    var text: String
+    var attachments: [CrossDeviceHandoffAttachment]? = nil
+
+    init(role: String, text: String, attachments: [CrossDeviceHandoffAttachment]? = nil) {
+        self.role = role
+        self.text = text
+        self.attachments = attachments?.isEmpty == true ? nil : attachments
+    }
+}
+
+struct CrossDeviceHandoffCreateRequest: Codable, Equatable, Sendable {
+    var targetDeviceId: String? = nil
+    var sourceDeviceName: String
+    var sourceConversationId: String
+    var title: String
+    var summary: String
+    var messages: [CrossDeviceHandoffMessage]
+    var pendingTask: String? = nil
+}
+
+enum CrossDeviceHandoffBuilder {
+    static let maxSummaryCharacters = 800
+    static let maxMessageCount = 30
+    static let maxPayloadBytes = 256 * 1024
+
+    /// Builds a contract-compliant handoff request (≤800 char summary, ≤30 messages newest-to-oldest, ≤256 KiB JSON).
+    static func buildRequest(
+        targetDeviceId: String? = nil,
+        sourceDeviceName: String,
+        sourceConversationId: String,
+        title: String?,
+        summary: String,
+        messages: [CrossDeviceHandoffMessage],
+        pendingTask: String? = nil
+    ) -> CrossDeviceHandoffCreateRequest {
+        let trimmedTarget = targetDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTarget = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
+        let resolvedSourceName = sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Amber"
+            : sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = {
+            let trimmed = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "接力对话" : String(trimmed.prefix(120))
+        }()
+        let resolvedSummary = {
+            let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return String(trimmed.prefix(maxSummaryCharacters))
+            }
+            let fallback = messages.last?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? resolvedTitle
+            return String(fallback.prefix(maxSummaryCharacters))
+        }()
+        let trimmedPending = pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedPending = (trimmedPending?.isEmpty == false) ? String(trimmedPending!.prefix(600)) : nil
+
+        // Keep only user/assistant messages, capped to the 30 most recent messages.
+        var normalizedMessages: [CrossDeviceHandoffMessage] = messages.compactMap { message in
+            let role = message.role.lowercased() == "user" ? "user" : "assistant"
+            let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let attachments = message.attachments?.filter { !$0.relayId.isEmpty }
+            if text.isEmpty && (attachments?.isEmpty ?? true) {
+                return nil
+            }
+            return CrossDeviceHandoffMessage(
+                role: role,
+                text: text,
+                attachments: (attachments?.isEmpty == false) ? attachments : nil
+            )
+        }
+        if normalizedMessages.count > maxMessageCount {
+            normalizedMessages = Array(normalizedMessages.suffix(maxMessageCount))
+        }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+
+        func makeCandidate(_ msgs: [CrossDeviceHandoffMessage]) -> CrossDeviceHandoffCreateRequest {
+            CrossDeviceHandoffCreateRequest(
+                targetDeviceId: resolvedTarget,
+                sourceDeviceName: resolvedSourceName,
+                sourceConversationId: sourceConversationId,
+                title: resolvedTitle,
+                summary: resolvedSummary,
+                messages: msgs,
+                pendingTask: resolvedPending
+            )
+        }
+
+        var candidate = makeCandidate(normalizedMessages)
+        // Truncate oldest messages first if encoded payload exceeds 256 KiB.
+        while let data = try? encoder.encode(candidate), data.count > maxPayloadBytes {
+            if normalizedMessages.count > 1 {
+                normalizedMessages.removeFirst()
+                candidate = makeCandidate(normalizedMessages)
+            } else if let only = normalizedMessages.first, only.text.count > 1_000 {
+                let halved = String(only.text.prefix(only.text.count / 2))
+                normalizedMessages = [CrossDeviceHandoffMessage(role: only.role, text: halved, attachments: only.attachments)]
+                candidate = makeCandidate(normalizedMessages)
+            } else {
+                break
+            }
+        }
+        return candidate
+    }
+}
+
+// MARK: - §2.4 Cross-Device Inbox Aggregation
+
+struct CrossDeviceInboxCallReceipt: Codable, Equatable, Hashable, Identifiable, Sendable {
+    var callId: String
+    var targetDeviceId: String? = nil
+    var targetDeviceName: String? = nil
+    var tool: String? = nil
+    var status: String = "completed"
+    var summary: String? = nil
+    var errorMessage: String? = nil
+    var createdAtMs: Int64? = nil
+
+    var id: String { callId }
+}
+
+struct CrossDeviceInboxResponse<
+    Approval: Codable & Equatable & Sendable,
+    Handoff: Codable & Equatable & Sendable,
+    RelayItem: Codable & Equatable & Sendable
+>: Codable, Equatable, Sendable {
+    var now: Int64
+    var approvals: [Approval]
+    var handoffs: [Handoff]
+    var relayItems: [RelayItem]
+    var callReceipts: [CrossDeviceInboxCallReceipt]
+
+    private enum CodingKeys: String, CodingKey {
+        case now, approvals, handoffs, relayItems, callReceipts
+    }
+
+    init(
+        now: Int64,
+        approvals: [Approval] = [],
+        handoffs: [Handoff] = [],
+        relayItems: [RelayItem] = [],
+        callReceipts: [CrossDeviceInboxCallReceipt] = []
+    ) {
+        self.now = now
+        self.approvals = approvals
+        self.handoffs = handoffs
+        self.relayItems = relayItems
+        self.callReceipts = callReceipts
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        now = try container.decodeIfPresent(Int64.self, forKey: .now)
+            ?? Int64(Date().timeIntervalSince1970 * 1_000)
+        approvals = try container.decodeIfPresent([Approval].self, forKey: .approvals) ?? []
+        handoffs = try container.decodeIfPresent([Handoff].self, forKey: .handoffs) ?? []
+        relayItems = try container.decodeIfPresent([RelayItem].self, forKey: .relayItems) ?? []
+        callReceipts = try container.decodeIfPresent([CrossDeviceInboxCallReceipt].self, forKey: .callReceipts) ?? []
+    }
+}
+
+// MARK: - §3 Unified Agent Tool Names & Device List DTO
+
+enum CrossDeviceToolNames {
+    static let deviceList = "device_list"
+    static let deviceCall = "device_call"
+    static let deviceScreenSnapshot = "device_screen_snapshot"
+    static let deviceSendFile = "device_send_file"
+    static let handoffToDevice = "handoff_to_device"
+    static let delegateTo = "delegate_to"
+
+    // Legacy aliases preserved per §3
+    static let relaySendToDevice = "relay_send_to_device"
+    static let relayListInbox = "relay_list_inbox"
+    static let relayReceiveItem = "relay_receive_item"
+
+    static let unifiedToolNames: Set<String> = [
+        deviceList,
+        deviceCall,
+        deviceScreenSnapshot,
+        deviceSendFile,
+        handoffToDevice,
+        delegateTo
+    ]
+
+    static let legacyAliasToolNames: Set<String> = [
+        relaySendToDevice,
+        relayListInbox,
+        relayReceiveItem
+    ]
+
+    static let allToolNames: Set<String> = unifiedToolNames.union(legacyAliasToolNames)
+}
+
+struct CrossDeviceListEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
+    var deviceId: String
+    var name: String
+    var platform: String
+    var online: Bool
+    var lastActiveAt: Int64
+    var capabilities: [String]
+
+    var id: String { deviceId }
+
+    var supportsScreenSnapshot: Bool {
+        CrossDeviceCapabilityDisplay.supportsScreenSnapshot(capabilities)
+    }
+
+    var platformDisplayName: String {
+        CrossDeviceCapabilityDisplay.platformName(platform)
+    }
+
+    var platformSymbolName: String {
+        CrossDeviceCapabilityDisplay.platformSymbol(platform)
+    }
+}
+
+enum CrossDeviceCapabilityDisplay {
+    static func supportsScreenSnapshot(_ capabilities: [String]) -> Bool {
+        capabilities.contains("screen.snapshot")
+            || capabilities.contains("android_virtual_screen_screenshot")
+    }
+
+    static func platformName(_ platform: String) -> String {
+        switch platform.lowercased() {
+        case "ios": return "iPhone / iPad"
+        case "macos": return "Mac"
+        case "android": return "Android"
+        case "harmony", "harmonyos": return "鸿蒙"
+        case "watchos": return "Apple Watch"
+        default: return platform
+        }
+    }
+
+    static func platformSymbol(_ platform: String) -> String {
+        switch platform.lowercased() {
+        case "ios": return "iphone"
+        case "macos": return "desktopcomputer"
+        case "android": return "smartphone"
+        case "harmony", "harmonyos": return "iphone.gen3"
+        case "watchos": return "applewatch"
+        default: return "laptopcomputer.and.iphone"
+        }
+    }
+
+    static func humanLabel(for capability: String) -> String {
+        switch capability {
+        case "screen.snapshot", "android_virtual_screen_screenshot":
+            return "查看屏幕"
+        case "android_virtual_screen_run":
+            return "控制虚拟屏"
+        case "device_status":
+            return "设备状态"
+        case "device_clipboard_read", "device_clipboard_write":
+            return "剪贴板"
+        case "device_media_latest", "device_media_search", "device_media_read":
+            return "相册预览"
+        case "local_calendar_list":
+            return "日历"
+        case "local_reminders_list":
+            return "提醒事项"
+        case "local_mail_search", "local_mail_read", "local_mail_delta":
+            return "邮件"
+        case "local_history_search":
+            return "对话历史"
+        case "local_memory_search":
+            return "记忆检索"
+        case "mac_run_task":
+            return "执行任务"
+        case "mac_open_url":
+            return "打开链接"
+        default:
+            return capability
+        }
+    }
+
+    static func deduplicatedHumanLabels(for capabilities: [String]) -> [String] {
+        var seen = Set<String>()
+        var labels: [String] = []
+        for cap in capabilities {
+            let label = humanLabel(for: cap)
+            if seen.insert(label).inserted {
+                labels.append(label)
+            }
+        }
+        return labels
+    }
+
+    static func relativeActiveText(epochMs: Int64, now: Date = Date()) -> String {
+        guard epochMs > 0 else { return "最近活跃时间未知" }
+        let delta = max(0, now.timeIntervalSince1970 - TimeInterval(epochMs) / 1_000)
+        if delta < 60 { return "刚刚活跃" }
+        if delta < 3_600 { return "\(Int(delta / 60)) 分钟前活跃" }
+        if delta < 86_400 { return "\(Int(delta / 3_600)) 小时前活跃" }
+        return "\(Int(delta / 86_400)) 天前活跃"
+    }
+}
+
+// MARK: - §4 Unified Conversation Flow Card (`crossDeviceCard`)
+
+struct CrossDeviceCardAttachment: Codable, Equatable, Hashable, Identifiable, Sendable {
+    var name: String
+    var mimeType: String
+    var sizeBytes: Int64? = nil
+    var relayId: String? = nil
+    var localPath: String? = nil
+
+    var id: String { "\(name):\(relayId ?? localPath ?? mimeType)" }
+}
+
+struct CrossDeviceCardPayload: Codable, Equatable, Hashable, Sendable {
+    // screen
+    var imageRef: String? = nil
+    var liveSessionId: String? = nil
+
+    // result
+    var targetLabel: String? = nil
+    var summary: String? = nil
+    var detailText: String? = nil
+    var attachments: [CrossDeviceCardAttachment]? = nil
+
+    // file
+    var name: String? = nil
+    var mimeType: String? = nil
+    var sizeBytes: Int64? = nil
+    var relayId: String? = nil
+    var localPath: String? = nil
+
+    // approval
+    var requestId: String? = nil
+    var actionSummary: String? = nil
+    var riskLevel: String? = nil
+    var expiresAt: Int64? = nil
+    var requiresLocalApproval: Bool? = nil
+
+    // handoff
+    var handoffId: String? = nil
+    var direction: String? = nil
+    var messageCount: Int? = nil
+    var pendingTask: String? = nil
+}
+
+struct CrossDeviceCard: Codable, Equatable, Hashable, Identifiable, Sendable {
+    static let partType = "crossDeviceCard"
+    static let metadataKey = "crossDeviceCard"
+
+    enum Kind: String, Codable, Equatable, Hashable, Sendable {
+        case screen
+        case result
+        case file
+        case approval
+        case handoff
+    }
+
+    enum Status: String, Codable, Equatable, Hashable, Sendable {
+        case pending
+        case running
+        case done
+        case failed
+        case expired
+    }
+
+    var kind: Kind
+    var cardId: String
+    var sourceDeviceId: String
+    var sourceDeviceName: String
+    var title: String
+    var status: Status
+    var createdAt: Int64
+    var payload: CrossDeviceCardPayload
+
+    var id: String { cardId }
+
+    /// Attribution matching existing Amber style, e.g. `赵匡胤·Mac` / `赵匡胤·云端`.
+    func attributedAuthorName(baseName: String) -> String {
+        let trimmedBase = baseName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBase = trimmedBase.isEmpty ? "Amber" : trimmedBase
+        let suffix = (payload.targetLabel ?? sourceDeviceName).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !suffix.isEmpty, suffix != resolvedBase else { return resolvedBase }
+        return "\(resolvedBase)·\(suffix)"
+    }
+
+    /// Plain text representation persisted in message text so local Agent can read every card on subsequent turns and after restarts.
+    func agentReadableText() -> String {
+        switch kind {
+        case .screen:
+            var parts = ["[跨设备屏幕画面 · \(sourceDeviceName)] \(title)"]
+            if let ref = payload.imageRef, !ref.isEmpty {
+                parts.append("画面文件：\(ref)")
+            }
+            return parts.joined(separator: "\n")
+
+        case .result:
+            let target = payload.targetLabel ?? sourceDeviceName
+            var lines = ["[跨设备执行结果 · \(target)] \(title)"]
+            if let summary = payload.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                lines.append("摘要：\(summary)")
+            }
+            if let detail = payload.detailText?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !detail.isEmpty,
+               detail != payload.summary?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                lines.append("详情：\n\(detail)")
+            }
+            if let attachments = payload.attachments, !attachments.isEmpty {
+                let attachmentLines = attachments.map { item -> String in
+                    var desc = "- \(item.name) (\(item.mimeType))"
+                    if let path = item.localPath, !path.isEmpty {
+                        desc += " [本地路径: \(path)]"
+                    } else if let relayId = item.relayId, !relayId.isEmpty {
+                        desc += " [中转编号: \(relayId)]"
+                    }
+                    return desc
+                }
+                lines.append("附件：\n" + attachmentLines.joined(separator: "\n"))
+            }
+            return lines.joined(separator: "\n")
+
+        case .file:
+            let fileName = payload.name ?? title
+            let mime = payload.mimeType ?? "application/octet-stream"
+            var lines = ["[跨设备文件 · \(sourceDeviceName)] \(fileName) (\(mime))"]
+            if let sizeBytes = payload.sizeBytes, sizeBytes > 0 {
+                lines.append("大小：\(Self.formatByteSize(sizeBytes))")
+            }
+            if let localPath = payload.localPath, !localPath.isEmpty {
+                lines.append("本地路径：\(localPath)")
+            } else if let relayId = payload.relayId, !relayId.isEmpty {
+                lines.append("中转编号：\(relayId)")
+            }
+            return lines.joined(separator: "\n")
+
+        case .approval:
+            let summary = payload.actionSummary ?? title
+            return "[跨设备确认 · \(sourceDeviceName)] \(summary)（状态：\(statusDisplayText)）"
+
+        case .handoff:
+            let directionLabel = payload.direction == "in" ? "来自 \(sourceDeviceName) 的对话接力" : "已接力到 \(sourceDeviceName)"
+            var lines = ["[\(directionLabel)] \(title)"]
+            if let summary = payload.summary, !summary.isEmpty {
+                lines.append("摘要：\(summary)")
+            }
+            if let count = payload.messageCount, count > 0 {
+                lines.append("包含 \(count) 条近期消息")
+            }
+            return lines.joined(separator: "\n")
+        }
+    }
+
+    var statusDisplayText: String {
+        switch status {
+        case .pending: return "等待处理"
+        case .running: return "进行中"
+        case .done: return "已完成"
+        case .failed: return "未完成"
+        case .expired: return "已过期"
+        }
+    }
+
+    func encodedJSONString() -> String? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+        guard let data = try? encoder.encode(self) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func decode(fromJSONString json: String) -> CrossDeviceCard? {
+        guard let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(CrossDeviceCard.self, from: data)
+    }
+
+    static func formatByteSize(_ bytes: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: max(0, bytes))
+    }
+}
+
+// MARK: - §1 Recent Cross-Device Activity & 404 Capability Degradation
+
+struct CrossDeviceRecentActivityItem: Codable, Equatable, Hashable, Identifiable, Sendable {
+    enum Kind: String, Codable, Equatable, Hashable, Sendable {
+        case approval
+        case handoff
+        case relay
+        case call
+    }
+
+    var id: String
+    var kind: Kind
+    var title: String
+    var detail: String
+    var sourceDeviceName: String
+    var timestampMs: Int64
+    var statusLabel: String
+
+    var symbolName: String {
+        switch kind {
+        case .approval: return "checkmark.shield"
+        case .handoff: return "arrow.triangle.branch"
+        case .relay: return "doc.on.doc"
+        case .call: return "bolt.horizontal.circle"
+        }
+    }
+}
+
+/// Tracks whether optional P0 cloud endpoints are supported by the currently paired cloud daemon.
+/// When an older cloud returns HTTP 404, the corresponding flag flips to `false` silently and UI hides that action without error.
+struct CrossDeviceCloudFeatureAvailability: Equatable, Sendable {
+    var deviceCallsSupported: Bool = true
+    var crossDeviceInboxSupported: Bool = true
+    var screenPeekSupported: Bool = true
+    var handoffSupported: Bool = true
+    var relaySupported: Bool = true
+
+    mutating func reset() {
+        deviceCallsSupported = true
+        crossDeviceInboxSupported = true
+        screenPeekSupported = true
+        handoffSupported = true
+        relaySupported = true
+    }
+}

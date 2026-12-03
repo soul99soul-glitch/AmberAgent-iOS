@@ -175,12 +175,37 @@ struct IOSWatchSettingsView: View {
         }
     }
 
+    @State private var showAdvanced = false
+
     private var watchScrollContent: some View {
         ScrollView {
             VStack(spacing: 0) {
-                deviceSection
-                quickActionsSection
-                captureSection
+                IOSCrossDeviceStatusCard(
+                    icon: "applewatch",
+                    title: "Apple Watch",
+                    statusText: watchIsAvailable ? "已连接" : "暂不可达",
+                    isConnected: watchIsAvailable,
+                    isReachable: watchIsAvailable,
+                    primaryActionTitle: watchIsAvailable ? "重新连接" : "连接",
+                    isDestructiveAction: false,
+                    isBusy: isRefreshing
+                ) {
+                    refreshConnection()
+                }
+                IOSCrossDeviceRecentActivitySection(activities: MacGatewayStore.shared.recentCrossDeviceActivities)
+                AmberFormGroup {
+                    DisclosureGroup("高级", isExpanded: $showAdvanced) {
+                        VStack(spacing: 0) {
+                            deviceSection
+                            quickActionsSection
+                            captureSection
+                        }
+                        .padding(.top, 8)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                }
+                .padding(.top, 12)
             }
             .padding(.bottom, 36)
         }

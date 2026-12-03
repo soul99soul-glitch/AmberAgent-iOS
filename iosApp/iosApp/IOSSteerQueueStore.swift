@@ -27,6 +27,8 @@ struct IOSSteerQueuedFile: Codable, Equatable, Sendable {
     let preview: String
     let isTruncated: Bool
     let note: String?
+    let originalFilePath: String?
+    let mimeType: String?
 
     init(_ result: SelectedDocumentReadResult) {
         fileName = result.fileName
@@ -37,6 +39,8 @@ struct IOSSteerQueuedFile: Codable, Equatable, Sendable {
         preview = result.preview
         isTruncated = result.isTruncated
         note = result.note
+        originalFilePath = result.originalFilePath
+        mimeType = result.mimeType
     }
 
     var asSelectedDocument: SelectedDocumentReadResult {
@@ -48,7 +52,9 @@ struct IOSSteerQueuedFile: Codable, Equatable, Sendable {
             characterCount: characterCount,
             preview: preview,
             isTruncated: isTruncated,
-            note: note
+            note: note,
+            originalFilePath: originalFilePath,
+            mimeType: mimeType
         )
     }
 }

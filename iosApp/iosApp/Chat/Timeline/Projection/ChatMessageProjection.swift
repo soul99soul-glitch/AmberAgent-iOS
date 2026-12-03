@@ -16,6 +16,7 @@ struct ChatMessageRowModel: Identifiable {
     var isAssistantContinuation: Bool = false
     var displayTexts: [Int: String] = [:]
     var voiceCallCard: VoiceCallSummaryCardModel?
+    var crossDeviceCard: CrossDeviceCard? = nil
 
     var id: String { rowId }
 }
@@ -57,6 +58,7 @@ struct ChatTimelineMessageEntry: Equatable {
     var isAssistantContinuation: Bool = false
     var displayTexts: [Int: String] = [:]
     var voiceCallCard: VoiceCallSummaryCardModel?
+    var crossDeviceCard: CrossDeviceCard? = nil
 
     var rowModel: ChatMessageRowModel {
         ChatMessageRowModel(
@@ -72,7 +74,8 @@ struct ChatTimelineMessageEntry: Equatable {
             canAnimateInsertion: canAnimateInsertion,
             isAssistantContinuation: isAssistantContinuation,
             displayTexts: displayTexts,
-            voiceCallCard: voiceCallCard
+            voiceCallCard: voiceCallCard,
+            crossDeviceCard: crossDeviceCard
         )
     }
 }
@@ -141,7 +144,8 @@ enum ChatTimelinePlanner {
             renderToken: includeRenderToken ? renderToken(for: row, partTokensBody: partTokensBody) : "",
             isAssistantContinuation: row.isAssistantContinuation,
             displayTexts: row.displayTexts,
-            voiceCallCard: row.voiceCallCard
+            voiceCallCard: row.voiceCallCard,
+            crossDeviceCard: row.crossDeviceCard
         )
     }
 
@@ -564,7 +568,8 @@ enum ChatMessageProjector {
             canAnimateInsertion: canAnimateInsertion,
             isAssistantContinuation: isAssistantContinuation(at: index, in: messages),
             displayTexts: IOSSubAgentOutputProjection.unpreparedDisplayTexts(in: message),
-            voiceCallCard: ChatVoiceCallMetadata.summaryCard(for: message)
+            voiceCallCard: ChatVoiceCallMetadata.summaryCard(for: message),
+            crossDeviceCard: ChatCrossDeviceCardMetadata.card(for: message)
         )
     }
 
