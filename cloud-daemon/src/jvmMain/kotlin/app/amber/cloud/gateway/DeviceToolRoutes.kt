@@ -231,12 +231,14 @@ internal fun Application.configureDeviceToolRoutes(
 
             val conversationId = when (val convEl = body["conversationId"]) {
                 null, JsonNull -> null
-                is JsonPrimitive -> convEl.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
-                    ?.also {
-                        if (it.length > 128 || it.any(Char::isISOControl)) {
-                            return@post call.respondError(400, "invalid_conversation_id")
-                        }
+                is JsonPrimitive -> {
+                    val id = convEl.takeIf { it.isString }?.content?.trim()
+                        ?: return@post call.respondError(400, "invalid_conversation_id")
+                    if (id.length > 128 || id.any(Char::isISOControl)) {
+                        return@post call.respondError(400, "invalid_conversation_id")
                     }
+                    id.takeIf { it.isNotEmpty() }
+                }
                 else -> return@post call.respondError(400, "invalid_conversation_id")
             }
 
@@ -252,16 +254,18 @@ internal fun Application.configureDeviceToolRoutes(
                 conversationId = conversationId,
                 pairedDevices = pairedDevices,
             )
-            state.recordAudit(
-                "device-client-call",
-                mapOf(
-                    "requester" to requester.id,
-                    "target" to targetDeviceId,
-                    "tool" to tool,
-                    "callId" to response.callId,
-                    "status" to response.status,
-                ),
-            )
+            if (response.callId.isNotEmpty()) {
+                state.recordAudit(
+                    "device-client-call",
+                    mapOf(
+                        "requester" to requester.id,
+                        "target" to targetDeviceId,
+                        "tool" to tool,
+                        "callId" to response.callId,
+                        "status" to response.status,
+                    ),
+                )
+            }
             call.respondText(
                 clientCallJson.encodeToString(ClientDeviceCallResponse.serializer(), response),
                 ContentType.Application.Json,
@@ -314,14 +318,21 @@ internal fun Application.configureDeviceToolRoutes(
 
             val paired = runCatching { state.loadDevicesStrict().associateBy { it.id } }
                 .getOrElse { return@post call.respondError(500, "device_store_unavailable") }
+            val legacyTool = DeviceToolMailbox.LEGACY_SCREEN_SNAPSHOT_TOOL
+            val screenTool = DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL
             val candidates = mailbox.listCapabilities()
-                .filter { it.deviceId in paired && it.live }
-                .filter { DeviceToolMailbox.supportsScreenSnapshot(it) }
-            val target = if (requestedDeviceId != null) {
-                candidates.firstOrNull { it.deviceId == requestedDeviceId }
-            } else {
-                candidates.firstOrNull { it.deviceId != requester.id } ?: candidates.firstOrNull()
+                .filter { it.deviceId in paired && it.live && (requestedDeviceId == null || it.deviceId == requestedDeviceId) }
+            val legacyTarget = candidates.firstOrNull {
+                it.platform == "android" && legacyTool in it.tools && it.consent["virtualScreen"] == true &&
+                    ("uploadToRelay" !in body || screenTool !in it.tools)
             }
+            val screenTargets = candidates.filter {
+                screenTool in it.tools && DeviceToolMailbox.isToolConsentSatisfied(screenTool, it.consent)
+            }
+            val screenTarget = screenTargets.firstOrNull { it.deviceId != requester.id } ?: screenTargets.firstOrNull()
+            // Existing clients omitted the flag and selected the first authorized Android virtual screen.
+            val useLegacyTool = legacyTarget != null && ("uploadToRelay" !in body || screenTarget == null)
+            val target = if (useLegacyTool) legacyTarget else screenTarget
 
             if (target == null) {
                 call.respondText(
@@ -337,15 +348,13 @@ internal fun Application.configureDeviceToolRoutes(
                 return@post
             }
 
-            val invokeTool = if (DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL in target.tools) {
-                DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL
-            } else {
-                "android_virtual_screen_screenshot"
-            }
+            val invokeTool = if (useLegacyTool) legacyTool else screenTool
+            // Legacy Android uploads to a broadcast relay. Keep that executor on the private inline path.
+            val uploadOnTarget = uploadToRelay && !useLegacyTool
             val invokeArgs = buildJsonObject {
-                put("uploadToRelay", uploadToRelay)
+                put("uploadToRelay", uploadOnTarget)
                 put("maxEdgePx", maxEdgePx)
-                if (uploadToRelay) {
+                if (uploadOnTarget) {
                     put("targetDeviceId", requester.id)
                 }
             }
@@ -374,8 +383,11 @@ internal fun Application.configureDeviceToolRoutes(
                     val returnedRelayId = (resultObj?.get("relayId") as? JsonPrimitive)
                         ?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() && it.length <= 128 }
                     val allowedImageMimes = setOf("image/jpeg", "image/png", "image/webp")
-                    val existingRelay = returnedRelayId?.let { state.relayStore.get(it, requester) }
-                        ?.takeIf { it.sourceDeviceId == target.deviceId && it.kind == "image" && it.mimeType in allowedImageMimes }
+                    val existingRelay = returnedRelayId?.let { state.relayStore.getMetadata(it, requester) }
+                        ?.takeIf {
+                            it.sourceDeviceId == target.deviceId && it.targetDeviceId == requester.id &&
+                                it.kind == "image" && it.mimeType in allowedImageMimes
+                        }
                     if (existingRelay != null) {
                         call.respondText(
                             json.encodeToString(
@@ -394,7 +406,7 @@ internal fun Application.configureDeviceToolRoutes(
                     }
 
                     val mimeType = (resultObj?.get("mimeType") as? JsonPrimitive)
-                        ?.takeIf { it.isString && it.content in setOf("image/jpeg", "image/png", "image/webp") }?.content
+                        ?.takeIf { it.isString && it.content in allowedImageMimes }?.content
                     val dataBase64 = (resultObj?.get("dataBase64") as? JsonPrimitive)
                         ?.takeIf { it.isString }?.content
                     val sender = state.findDeviceById(target.deviceId)

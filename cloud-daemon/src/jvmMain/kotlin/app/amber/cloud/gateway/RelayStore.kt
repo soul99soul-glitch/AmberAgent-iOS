@@ -224,6 +224,11 @@ class RelayStore(
 
     fun get(id: String, device: PairedDevice): RelayItemFull? = read(id, device)
 
+    internal fun getMetadata(id: String, device: PairedDevice): RelayItemMetadata? = synchronized(lock) {
+        pruneExpiredLocked(clockMs())
+        items[id]?.metadata?.takeIf { it.canAccess(device) }
+    }
+
     /** Input admission has already authorized the paired sender for this reference. */
     internal fun getAcceptedAttachment(id: String): RelayItemFull? = read(id, null)
 

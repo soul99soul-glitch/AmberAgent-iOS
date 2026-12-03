@@ -512,52 +512,54 @@ class Wave2CrossDeviceTest {
         val androidDev = state.loadDevicesStrict().first { it.id == androidId }
         state.deviceToolMailbox.pollCalls(androidDev, waitSeconds = 0)
 
-        val peekResp = coroutineScope {
-            val peekJob = async {
-                client.post("/v2/devices/screen-peek") {
-                    header(HttpHeaders.Authorization, "Bearer $iosToken")
-                    contentType(ContentType.Application.Json)
-                    setBody("{}")
+        for (body in listOf("{}", """{"uploadToRelay":true}""")) {
+            val peekResp = coroutineScope {
+                val peekJob = async {
+                    client.post("/v2/devices/screen-peek") {
+                        header(HttpHeaders.Authorization, "Bearer $iosToken")
+                        contentType(ContentType.Application.Json)
+                        setBody(body)
+                    }
                 }
-            }
-            // Android returns a bounded inline image. The server creates the targeted relay.
-            var queuedCallId: String? = null
-            repeat(20) {
-                val polled = state.deviceToolMailbox.pollCalls(androidDev, waitSeconds = 0)
-                if (polled.isNotEmpty()) {
-                    assertEquals("false", polled.first().args["uploadToRelay"]?.jsonPrimitive?.content)
-                    queuedCallId = polled.first().callId
-                    return@repeat
+                // Android returns a bounded inline image. The server creates the targeted relay.
+                var queuedCallId: String? = null
+                repeat(20) {
+                    val polled = state.deviceToolMailbox.pollCalls(androidDev, waitSeconds = 0)
+                    if (polled.isNotEmpty()) {
+                        assertEquals("false", polled.first().args["uploadToRelay"]?.jsonPrimitive?.content)
+                        queuedCallId = polled.first().callId
+                        return@repeat
+                    }
+                    kotlinx.coroutines.delay(25)
                 }
-                kotlinx.coroutines.delay(25)
+                assertNotNull(queuedCallId)
+                state.deviceToolMailbox.submitResult(
+                    androidDev,
+                    queuedCallId!!,
+                    DeviceCallResultRequest(
+                        status = "ok",
+                        result = buildJsonObject {
+                            put("dataBase64", "AQID")
+                            put("mimeType", "image/jpeg")
+                        },
+                    ),
+                )
+                peekJob.await()
             }
-            assertNotNull(queuedCallId)
-            state.deviceToolMailbox.submitResult(
-                androidDev,
-                queuedCallId!!,
-                DeviceCallResultRequest(
-                    status = "ok",
-                    result = buildJsonObject {
-                        put("dataBase64", "AQID")
-                        put("mimeType", "image/jpeg")
-                    },
-                ),
-            )
-            peekJob.await()
+            assertEquals(HttpStatusCode.OK, peekResp.status)
+            val peekJson = json.parseToJsonElement(peekResp.bodyAsText()).jsonObject
+            assertEquals("ok", peekJson["status"]?.jsonPrimitive?.content)
+            val relayId = assertNotNull(peekJson["relayId"]?.jsonPrimitive?.content)
+            for (token in listOf(iosToken, androidToken)) {
+                val relay = client.get("/v2/relay/items/$relayId") { header(HttpHeaders.Authorization, "Bearer $token") }
+                assertEquals(HttpStatusCode.OK, relay.status)
+                assertEquals(iosId, json.decodeFromString<RelayItemFull>(relay.bodyAsText()).targetDeviceId)
+            }
+            val unrelated = client.get("/v2/relay/items/$relayId") { header(HttpHeaders.Authorization, "Bearer $macToken") }
+            assertEquals(HttpStatusCode.NotFound, unrelated.status)
+            val inbox = client.get("/v2/relay/items?targetSelf=true") { header(HttpHeaders.Authorization, "Bearer $macToken") }
+            assertTrue(json.decodeFromString<RelayItemListResponse>(inbox.bodyAsText()).items.isEmpty())
+            assertFalse(peekJson["deviceName"]?.jsonPrimitive?.content.isNullOrBlank())
         }
-        assertEquals(HttpStatusCode.OK, peekResp.status)
-        val peekJson = json.parseToJsonElement(peekResp.bodyAsText()).jsonObject
-        assertEquals("ok", peekJson["status"]?.jsonPrimitive?.content)
-        val relayId = assertNotNull(peekJson["relayId"]?.jsonPrimitive?.content)
-        for (token in listOf(iosToken, androidToken)) {
-            val relay = client.get("/v2/relay/items/$relayId") { header(HttpHeaders.Authorization, "Bearer $token") }
-            assertEquals(HttpStatusCode.OK, relay.status)
-            assertEquals(iosId, json.decodeFromString<RelayItemFull>(relay.bodyAsText()).targetDeviceId)
-        }
-        val unrelated = client.get("/v2/relay/items/$relayId") { header(HttpHeaders.Authorization, "Bearer $macToken") }
-        assertEquals(HttpStatusCode.NotFound, unrelated.status)
-        val inbox = client.get("/v2/relay/items?targetSelf=true") { header(HttpHeaders.Authorization, "Bearer $macToken") }
-        assertTrue(json.decodeFromString<RelayItemListResponse>(inbox.bodyAsText()).items.isEmpty())
-        assertFalse(peekJson["deviceName"]?.jsonPrimitive?.content.isNullOrBlank())
     }
 }

@@ -267,13 +267,16 @@ class CloudGatewayState(
     val schedulesFile = File(dataDir, "schedules.json")
     val tlsIdentityFile = File(dataDir, "tls-identity.p12")
     val deviceContextStore = DeviceContextSnapshotStore(File(dataDir, "device-context"))
-    val deviceToolMailbox = DeviceToolMailbox(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
     val relayStore = RelayStore(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
+    val deviceToolMailbox = DeviceToolMailbox(
+        relayStore = relayStore,
+        clockMs = { (clockEpochSeconds() * 1_000.0).toLong() },
+    )
     val todoSyncStore = TodoSyncStore(
         storageFile = File(dataDir, "todos-sync.json"),
         clockMs = { (clockEpochSeconds() * 1_000.0).toLong() },
     )
-    val handoffStore = HandoffStore(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
+    val handoffStore = HandoffStore(relayStore = relayStore, clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
 
     val identity: GatewayIdentity
 

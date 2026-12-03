@@ -34,7 +34,6 @@ internal fun Application.configureCrossDeviceInboxRoutes(
     val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
-        explicitNulls = false
     }
 
     suspend fun ApplicationCall.respondError(code: Int, error: String) {
@@ -75,10 +74,13 @@ internal fun Application.configureCrossDeviceInboxRoutes(
             }
 
             val nowMs = (state.clockEpochSeconds() * 1_000.0).toLong()
+            // The stores are read separately. An event written after its store was read can share nowMs.
+            // Replay that boundary millisecond so callers can deduplicate by the stable event IDs.
+            val afterMs = (sinceMs - 1).coerceAtLeast(0)
             val approvals = state.listPendingApprovals(nowMs = nowMs).items
-            val handoffs = state.handoffStore.listLatestForTarget(device = device, sinceMs = sinceMs).items
-            val relayItems = state.relayStore.list(device = device, sinceMs = sinceMs, targetSelf = true).items
-            val callReceipts = state.deviceToolMailbox.listClientCallReceipts(requester = device, sinceMs = sinceMs)
+            val handoffs = state.handoffStore.listLatestForTarget(device = device, sinceMs = afterMs).items
+            val relayItems = state.relayStore.list(device = device, sinceMs = afterMs, targetSelf = true).items
+            val callReceipts = state.deviceToolMailbox.listClientCallReceipts(requester = device, sinceMs = afterMs)
 
             val response = CrossDeviceInboxResponse(
                 now = nowMs,

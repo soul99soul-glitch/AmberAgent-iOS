@@ -6,7 +6,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.security.SecureRandom
@@ -122,6 +124,7 @@ sealed interface DeviceInvokeOutcome {
  * - Two-state liveness (`live` / `offline`): live while a long-poll waiter is active or within [LIVE_GRACE_MS] of the last poll return.
  */
 class DeviceToolMailbox(
+    private val relayStore: RelayStore? = null,
     internal val clockMs: () -> Long = System::currentTimeMillis,
 ) {
     private val lock = Any()
@@ -159,7 +162,7 @@ class DeviceToolMailbox(
         val mailModelDestination: String?,
         val createdAtMs: Long,
         val deadlineAtMs: Long,
-        val requesterDeviceId: String? = null,
+        val requester: PairedDevice? = null,
         val conversationId: String? = null,
         var state: DeviceCallState = DeviceCallState.QUEUED,
         var terminalAtMs: Long? = null,
@@ -173,6 +176,7 @@ class DeviceToolMailbox(
     private val livenessByDevice = LinkedHashMap<String, DeviceLiveness>()
     private val callsById = LinkedHashMap<String, CallRecord>()
     private val rateWindowByDevice = LinkedHashMap<String, ArrayDeque<Long>>()
+    private val clientRateWindowByRequester = LinkedHashMap<String, ArrayDeque<Long>>()
 
     fun updateCapabilities(device: PairedDevice, request: DeviceCapabilitiesRequest): Result<DeviceCapabilitiesSnapshot> {
         val protocol = request.protocol.trim()
@@ -242,8 +246,11 @@ class DeviceToolMailbox(
     fun removeDevice(deviceId: String) = synchronized(lock) {
         capabilitiesByDevice.remove(deviceId)
         livenessByDevice.remove(deviceId)?.waiter?.complete(Unit)
-        callsById.values.filter { it.deviceId == deviceId && !it.state.isTerminal }.forEach { cancelCall(it.callId) }
+        callsById.values.filter {
+            !it.state.isTerminal && (it.deviceId == deviceId || it.requester?.id == deviceId)
+        }.forEach { cancelCall(it.callId) }
         rateWindowByDevice.remove(deviceId)
+        clientRateWindowByRequester.remove(deviceId)
         Unit
     }
 
@@ -393,6 +400,15 @@ class DeviceToolMailbox(
                         markExpiredLocked(record, now)
                         return@synchronized DeviceCallSubmitOutcome.Expired
                     }
+                    val requester = record.requester
+                    if (requester != null && status == "ok" && request.result != JsonNull) {
+                        val result = request.result as? JsonObject
+                            ?: return@synchronized DeviceCallSubmitOutcome.Invalid("invalid_result_payload")
+                        val privateScreen = record.tool == SCREEN_SNAPSHOT_TOOL
+                        if (!clientResultRelaysValid(result, device.id, requester, privateScreen)) {
+                            return@synchronized DeviceCallSubmitOutcome.Invalid("invalid_result_relay_id")
+                        }
+                    }
                     record.state = when (status) {
                         "ok" -> DeviceCallState.COMPLETED
                         "denied" -> DeviceCallState.DENIED
@@ -417,6 +433,27 @@ class DeviceToolMailbox(
         }
         toComplete?.let { (deferred, value) -> deferred.complete(value) }
         return outcome
+    }
+
+    private fun clientResultRelaysValid(result: JsonObject, executorId: String, requester: PairedDevice, privateScreen: Boolean): Boolean {
+        val pending = ArrayDeque<JsonElement>().apply { add(result) }
+        while (pending.isNotEmpty()) {
+            when (val value = pending.removeLast()) {
+                is JsonObject -> {
+                    value["relayId"]?.let { ref ->
+                        val id = (ref as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return false
+                        val relay = relayStore?.getMetadata(id, requester) ?: return false
+                        if (relay.sourceDeviceId != executorId || (privateScreen && relay.targetDeviceId != requester.id)) {
+                            return false
+                        }
+                    }
+                    pending.addAll(value.values)
+                }
+                is JsonArray -> pending.addAll(value)
+                else -> Unit
+            }
+        }
+        return true
     }
 
     /**
@@ -652,6 +689,9 @@ class DeviceToolMailbox(
             if (window.size >= MAX_CALLS_PER_MINUTE) {
                 return DeviceInvokeOutcome.Error("rate_limited", "设备调用频率超限（每分钟最多 $MAX_CALLS_PER_MINUTE 次）", deviceId = deviceId)
             }
+            if (!makeRoomForCallLocked()) {
+                return DeviceInvokeOutcome.Error("rate_limited", "设备调用队列已满", deviceId = deviceId)
+            }
             window.addLast(now)
 
             val callId = generateCallId()
@@ -735,16 +775,14 @@ class DeviceToolMailbox(
             expireStaleCallsLocked(now)
             pruneOldTerminalCallsLocked(now)
 
-            if (pairedDevices.none { it.id == targetDeviceId }) {
+            if (pairedDevices.none { it.id == requester.id } || pairedDevices.none { it.id == targetDeviceId }) {
                 return clientCallFailed("", "device_not_found", "目标设备未配对或不存在")
             }
+            if (!isLiveLocked(targetDeviceId, now)) {
+                return clientCallFailed("", "device_offline", "目标设备当前不在线")
+            }
             val caps = capabilitiesByDevice[targetDeviceId]
-                ?: return clientCallFailed(
-                    callId = "",
-                    code = if (isLiveLocked(targetDeviceId, now)) "device_unsupported" else "device_offline",
-                    message = if (isLiveLocked(targetDeviceId, now)) "目标设备尚未开放任何跨设备能力" else "目标设备当前不在线",
-                )
-            if (normalizedTool !in caps.tools) {
+            if (caps == null || normalizedTool !in caps.tools) {
                 return clientCallFailed("", "device_unsupported", "目标设备未开放该能力：$normalizedTool")
             }
             if (!isToolConsentSatisfied(normalizedTool, caps.consent)) {
@@ -753,10 +791,6 @@ class DeviceToolMailbox(
             if (isMailTool) {
                 return clientCallFailed("", "device_denied", "私人邮件能力暂不支持从其他设备直接调用")
             }
-            if (!isLiveLocked(targetDeviceId, now)) {
-                return clientCallFailed("", "device_offline", "目标设备当前不在线")
-            }
-
             val inflight = callsById.values.filter { it.deviceId == targetDeviceId && !it.state.isTerminal }
             if (inflight.size >= MAX_CONCURRENT_PER_DEVICE) {
                 return clientCallFailed("", "rate_limited", "目标设备当前并发调用已达上限（≤$MAX_CONCURRENT_PER_DEVICE）")
@@ -769,20 +803,32 @@ class DeviceToolMailbox(
             if (window.size >= MAX_CALLS_PER_MINUTE) {
                 return clientCallFailed("", "rate_limited", "目标设备调用频率超限（每分钟最多 $MAX_CALLS_PER_MINUTE 次）")
             }
+            val requesterWindow = clientRateWindowByRequester.getOrPut(requester.id) { ArrayDeque() }
+            while (requesterWindow.isNotEmpty() && now - requesterWindow.first() >= RATE_LIMIT_WINDOW_MS) {
+                requesterWindow.removeFirst()
+            }
+            if (requesterWindow.size >= MAX_CALLS_PER_MINUTE || !makeRoomForCallLocked()) {
+                return clientCallFailed("", "rate_limited", "跨设备调用过于频繁，请稍后再试")
+            }
             window.addLast(now)
+            requesterWindow.addLast(now)
 
             val callId = generateCallId()
             val record = CallRecord(
                 callId = callId,
                 deviceId = targetDeviceId,
                 tool = normalizedTool,
-                args = arguments,
+                args = when (normalizedTool) {
+                    SCREEN_SNAPSHOT_TOOL, "mac_run_task" -> JsonObject(arguments + ("targetDeviceId" to JsonPrimitive(requester.id)))
+                    LEGACY_SCREEN_SNAPSHOT_TOOL -> JsonObject(arguments + ("uploadToRelay" to JsonPrimitive(false)))
+                    else -> arguments
+                },
                 background = false,
                 accountBinding = null,
                 mailModelDestination = null,
                 createdAtMs = now,
                 deadlineAtMs = now + executionTimeoutMs,
-                requesterDeviceId = requester.id,
+                requester = requester,
                 conversationId = conversationId,
             )
             callsById[callId] = record
@@ -812,8 +858,9 @@ class DeviceToolMailbox(
         if (cleanCallId.isEmpty() || cleanCallId.length > 128) return@synchronized null
         val now = clockMs()
         expireStaleCallsLocked(now)
+        pruneOldTerminalCallsLocked(now)
         val record = callsById[cleanCallId] ?: return@synchronized null
-        if (record.requesterDeviceId != requester.id) return@synchronized null
+        if (record.requester?.id != requester.id) return@synchronized null
         toClientCallResponseLocked(record)
     }
 
@@ -823,9 +870,10 @@ class DeviceToolMailbox(
     fun listClientCallReceipts(requester: PairedDevice, sinceMs: Long = 0L): List<ClientDeviceCallResponse> = synchronized(lock) {
         val now = clockMs()
         expireStaleCallsLocked(now)
+        pruneOldTerminalCallsLocked(now)
         callsById.values
             .asSequence()
-            .filter { it.requesterDeviceId == requester.id && it.state.isTerminal }
+            .filter { it.requester?.id == requester.id && it.state.isTerminal }
             .filter { (it.terminalAtMs ?: it.createdAtMs) > sinceMs }
             .sortedByDescending { it.terminalAtMs ?: it.createdAtMs }
             .map { toClientCallResponseLocked(it) }
@@ -976,10 +1024,17 @@ class DeviceToolMailbox(
         while (iterator.hasNext()) {
             val entry = iterator.next().value
             val terminalAt = entry.terminalAtMs ?: continue
-            if (now - terminalAt > TERMINAL_RETENTION_MS || callsById.size > MAX_RETAINED_CALLS) {
+            if (now - terminalAt >= TERMINAL_RETENTION_MS) {
                 iterator.remove()
             }
         }
+    }
+
+    private fun makeRoomForCallLocked(): Boolean {
+        if (callsById.size < MAX_RETAINED_CALLS) return true
+        val oldestTerminal = callsById.values.firstOrNull { it.state.isTerminal } ?: return false
+        callsById.remove(oldestTerminal.callId)
+        return true
     }
 
     private fun generateCallId(): String {
@@ -994,6 +1049,7 @@ class DeviceToolMailbox(
 
         const val PROTOCOL_VERSION = "device-tool/1"
         const val SCREEN_SNAPSHOT_TOOL = "screen.snapshot"
+        const val LEGACY_SCREEN_SNAPSHOT_TOOL = "android_virtual_screen_screenshot"
         const val DEFAULT_TIMEOUT_MS = 8_000L
         const val DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS = 45_000L
         const val CLIENT_CALL_EXECUTION_TIMEOUT_MS = 30_000L
@@ -1023,8 +1079,10 @@ class DeviceToolMailbox(
             "clipboard",
             "mediaBridge",
             "virtualScreen",
-            "screen.snapshot",
+            SCREEN_SNAPSHOT_TOOL,
             "screenSnapshot",
+            "mac_run_task",
+            "mac_open_url",
         )
         val VALID_RESULT_STATUSES = setOf("ok", "error", "denied", "unsupported", "device_locked")
 
@@ -1038,7 +1096,8 @@ class DeviceToolMailbox(
             "device_status" -> "deviceStatus"
             "device_clipboard_read", "device_clipboard_write" -> "clipboard"
             "device_media_search", "device_media_latest", "device_media_read" -> "mediaBridge"
-            "android_virtual_screen_screenshot", "android_virtual_screen_run" -> "virtualScreen"
+            LEGACY_SCREEN_SNAPSHOT_TOOL, "android_virtual_screen_run" -> "virtualScreen"
+            "mac_run_task", "mac_open_url" -> tool
             else -> null
         }
 
@@ -1046,18 +1105,11 @@ class DeviceToolMailbox(
             val consentKey = consentKeyForTool(tool)
             if (consentKey != null) return consent[consentKey] == true
             if (tool == SCREEN_SNAPSHOT_TOOL) {
-                if (consent["screen.snapshot"] == false || consent["screenSnapshot"] == false) return false
+                val primary = consent[SCREEN_SNAPSHOT_TOOL]
+                val alias = consent["screenSnapshot"]
+                return (primary ?: alias) == true && alias != false
             }
             return true
-        }
-
-        fun supportsScreenSnapshot(snapshot: DeviceCapabilitiesSnapshot): Boolean {
-            if (SCREEN_SNAPSHOT_TOOL in snapshot.tools && isToolConsentSatisfied(SCREEN_SNAPSHOT_TOOL, snapshot.consent)) {
-                return true
-            }
-            return snapshot.platform == "android" &&
-                "android_virtual_screen_screenshot" in snapshot.tools &&
-                snapshot.consent["virtualScreen"] == true
         }
     }
 }

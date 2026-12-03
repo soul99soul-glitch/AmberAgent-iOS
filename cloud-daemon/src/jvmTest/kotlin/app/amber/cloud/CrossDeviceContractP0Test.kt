@@ -4,17 +4,20 @@ import app.amber.cloud.gateway.ClientDeviceCallResponse
 import app.amber.cloud.gateway.CloudGatewayState
 import app.amber.cloud.gateway.CrossDeviceInboxResponse
 import app.amber.cloud.gateway.DeviceCallPollItem
-import app.amber.cloud.gateway.DeviceCallResultRequest
 import app.amber.cloud.gateway.DeviceCapabilitiesRequest
 import app.amber.cloud.gateway.HandoffCreateRequest
+import app.amber.cloud.gateway.HandoffCreateOutcome
 import app.amber.cloud.gateway.HandoffItem
 import app.amber.cloud.gateway.HandoffListResponse
 import app.amber.cloud.gateway.HandoffMessageAttachment
 import app.amber.cloud.gateway.HandoffRecentMessage
+import app.amber.cloud.gateway.HandoffStore
+import app.amber.cloud.gateway.PairedDevice
 import app.amber.cloud.gateway.PendingApprovalDto
 import app.amber.cloud.gateway.RelayItemMetadata
 import app.amber.cloud.gateway.SessionDto
 import app.amber.cloud.gateway.configureCloudGateway
+import io.ktor.client.HttpClient
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.get
 import io.ktor.client.request.post
@@ -54,6 +57,17 @@ class CrossDeviceContractP0Test {
 
     private fun pair(state: CloudGatewayState, platform: String, name: String): CloudGatewayState.PairResult.Success =
         state.pairDevice(state.issuePairingTicket(), platform, name) as CloudGatewayState.PairResult.Success
+
+    private suspend fun uploadRelay(client: HttpClient, token: String, targetId: String, mimeType: String): RelayItemMetadata {
+        val response = client.post("/v2/relay/items") {
+            bearerAuth(token)
+            contentType(ContentType.Application.Json)
+            val kind = if (mimeType.startsWith("image/")) "image" else "file"
+            setBody("""{"kind":"$kind","mimeType":"$mimeType","targetDeviceId":"$targetId","dataBase64":"AQID"}""")
+        }
+        assertEquals(HttpStatusCode.Created, response.status)
+        return json.decodeFromString(response.bodyAsText())
+    }
 
     @Test
     fun `client device calls enforce auth, capabilities, offline, limits, initiator isolation, and async pending-to-completed flow`() = testApplication {
@@ -117,7 +131,7 @@ class CrossDeviceContractP0Test {
                             protocol = "device-tool/1",
                             appVersion = "2.9.0",
                             platform = "macos",
-                            tools = listOf("mac_open_url", "screen.snapshot", "terminal_exec"),
+                            tools = listOf("mac_open_url", "mac_run_task", "screen.snapshot", "terminal_exec"),
                             consent = mapOf("deviceStatus" to true),
                         ),
                     ),
@@ -142,6 +156,22 @@ class CrossDeviceContractP0Test {
 
             // 5. Mac comes online (pollCalls touch); undeclared tool -> device_unsupported
             assertEquals(HttpStatusCode.OK, client.get("/v2/devices/self/calls?wait=0") { bearerAuth(mac.token) }.status)
+            for (tool in listOf("screen.snapshot", "mac_open_url", "mac_run_task")) {
+                val denied = json.decodeFromString<ClientDeviceCallResponse>(
+                    client.post("/v2/devices/${mac.deviceId}/calls") {
+                        bearerAuth(ios.token)
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"tool":"$tool","arguments":{}}""")
+                    }.bodyAsText(),
+                )
+                assertEquals("device_denied", denied.error?.code, tool)
+            }
+            val enabled = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(mac.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"protocol":"device-tool/1","tools":["mac_open_url","screen.snapshot"],"consent":{"mac_open_url":true,"screenSnapshot":true}}""")
+            }
+            assertEquals(HttpStatusCode.OK, enabled.status)
             val unsupported = json.decodeFromString<ClientDeviceCallResponse>(
                 client.post("/v2/devices/${mac.deviceId}/calls") {
                     bearerAuth(ios.token)
@@ -197,6 +227,9 @@ class CrossDeviceContractP0Test {
             assertNull(completed.error)
 
             // 7. Synchronous wait (waitSeconds=5): completes in single POST response
+            val wrongOwner = uploadRelay(client, harmony.token, ios.deviceId, "image/png")
+            val wrongRecipient = uploadRelay(client, mac.token, harmony.deviceId, "image/png")
+            val privateScreenshot = uploadRelay(client, mac.token, ios.deviceId, "image/png")
             val syncResult = coroutineScope {
                 val macPoll = async { client.get("/v2/devices/self/calls?wait=5") { bearerAuth(mac.token) } }
                 delay(40)
@@ -204,20 +237,24 @@ class CrossDeviceContractP0Test {
                     client.post("/v2/devices/${mac.deviceId}/calls") {
                         bearerAuth(ios.token)
                         contentType(ContentType.Application.Json)
-                        setBody("""{"tool":"screen.snapshot","arguments":{"maxEdgePx":1024},"waitSeconds":5}""")
+                        setBody("""{"tool":"screen.snapshot","arguments":{"maxEdgePx":1024,"targetDeviceId":"${harmony.deviceId}"},"waitSeconds":5}""")
                     }
                 }
                 val items = withTimeout(2_000) { json.decodeFromString<List<DeviceCallPollItem>>(macPoll.await().bodyAsText()) }
                 assertEquals("screen.snapshot", items.single().tool)
-                client.post("/v2/devices/self/calls/${items.single().callId}/result") {
-                    bearerAuth(mac.token)
-                    contentType(ContentType.Application.Json)
-                    setBody("""{"status":"ok","result":{"relayId":"rly_mac_shot","mimeType":"image/png"}}""")
+                assertEquals(ios.deviceId, items.single().args["targetDeviceId"]?.jsonPrimitive?.content)
+                for (relayId in listOf("missing-relay", wrongOwner.id, wrongRecipient.id, privateScreenshot.id)) {
+                    val submitted = client.post("/v2/devices/self/calls/${items.single().callId}/result") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"status":"ok","result":{"relayId":"$relayId","mimeType":"image/png"}}""")
+                    }
+                    assertEquals(if (relayId == privateScreenshot.id) HttpStatusCode.OK else HttpStatusCode.BadRequest, submitted.status)
                 }
                 json.decodeFromString<ClientDeviceCallResponse>(withTimeout(2_000) { callJob.await().bodyAsText() })
             }
             assertEquals("completed", syncResult.status)
-            assertEquals("rly_mac_shot", syncResult.result?.jsonObject?.get("relayId")?.jsonPrimitive?.content)
+            assertEquals(privateScreenshot.id, syncResult.result?.jsonObject?.get("relayId")?.jsonPrimitive?.content)
 
             // 8. Rate limit (> 6 calls/min on target) returns status=failed, error.code=rate_limited
             repeat(4) {
@@ -247,6 +284,22 @@ class CrossDeviceContractP0Test {
             )
             assertEquals("failed", rateLimited.status)
             assertEquals("rate_limited", rateLimited.error?.code)
+
+            client.put("/v2/devices/self/capabilities") {
+                bearerAuth(harmony.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"protocol":"device-tool/1","tools":["device_status"],"consent":{"deviceStatus":true}}""")
+            }
+            client.get("/v2/devices/self/calls?wait=0") { bearerAuth(harmony.token) }
+            val fanOut = client.post("/v2/devices/${harmony.deviceId}/calls") {
+                bearerAuth(ios.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"tool":"device_status","arguments":{}}""")
+            }
+            assertEquals("rate_limited", json.decodeFromString<ClientDeviceCallResponse>(fanOut.bodyAsText()).error?.code)
+
+            nowSec.addAndGet(601)
+            assertEquals(HttpStatusCode.NotFound, client.get("/v2/devices/calls/${syncResult.callId}") { bearerAuth(ios.token) }.status)
         } finally {
             dir.deleteRecursively()
         }
@@ -286,7 +339,7 @@ class CrossDeviceContractP0Test {
             client.put("/v2/devices/self/capabilities") {
                 bearerAuth(mac.token)
                 contentType(ContentType.Application.Json)
-                setBody("""{"protocol":"device-tool/1","platform":"macos","tools":["screen.snapshot"],"consent":{}}""")
+                setBody("""{"protocol":"device-tool/1","platform":"macos","tools":["screen.snapshot"],"consent":{"screen.snapshot":true}}""")
             }
             val offlinePeek = json.parseToJsonElement(
                 client.post("/v2/devices/screen-peek") {
@@ -384,12 +437,13 @@ class CrossDeviceContractP0Test {
             )
 
             // 2. Contract §2.3 fields: 30 messages + attachments.relayId + pendingTask + sourceConversationId + sourceDeviceName
+            val attachment = uploadRelay(client, ios.token, mac.deviceId, "application/pdf")
             val thirtyMessages = (1..30).map { idx ->
                 HandoffRecentMessage(
                     role = if (idx % 2 == 1) "user" else "assistant",
                     text = "消息 #$idx",
                     attachments = if (idx == 30) {
-                        listOf(HandoffMessageAttachment(relayId = "rly_attach_30", mimeType = "application/pdf", name = "spec.pdf"))
+                        listOf(HandoffMessageAttachment(relayId = attachment.id, mimeType = "application/pdf", name = "spec.pdf"))
                     } else emptyList(),
                 )
             }
@@ -403,7 +457,7 @@ class CrossDeviceContractP0Test {
                             sourceDeviceName = "Arquiel 的 iPhone",
                             sourceConversationId = "conv-ios-42",
                             title = "跨设备合同联调",
-                            summary = "已完成云端接口评审，接下来在 Mac 上跑编译和真机验证。",
+                            summary = "接".repeat(801),
                             messages = thirtyMessages,
                             pendingTask = "检查 Android 虚拟屏自动刷新",
                         ),
@@ -417,10 +471,27 @@ class CrossDeviceContractP0Test {
             assertEquals("Arquiel 的 iPhone", created.sourceDeviceName)
             assertEquals("检查 Android 虚拟屏自动刷新", created.pendingTask)
             assertEquals(30, created.messages.size)
-            assertEquals(30, created.recentMessages.size) // backward compatible
-            assertEquals("rly_attach_30", created.messages.last().attachments.single().relayId)
+            assertEquals(800, created.summary.length)
+            assertEquals(12, created.recentMessages.size)
+            assertTrue(created.recentMessages.last().attachments.isEmpty())
+            assertEquals(attachment.id, created.messages.last().attachments.single().relayId)
             assertEquals("spec.pdf", created.messages.last().attachments.single().name)
             assertEquals(created.createdAtMs + 900_000L, created.expiresAtMs)
+
+            val outsideRelayAudience = client.post("/v2/handoff") {
+                bearerAuth(ios.token)
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(HandoffCreateRequest(summary = "广播接力", messages = thirtyMessages)))
+            }
+            assertEquals(HttpStatusCode.BadRequest, outsideRelayAudience.status)
+            assertTrue(outsideRelayAudience.bodyAsText().contains("invalid_attachment_relay_id"))
+
+            val badRole = client.post("/v2/handoff") {
+                bearerAuth(ios.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"summary":"接力","messages":[{"role":"system","text":"旧版专用"}]}""")
+            }
+            assertEquals(HttpStatusCode.BadRequest, badRole.status)
 
             // 3. 31 messages rejected with 400 too_many_recent_messages
             val thirtyOneResp = client.post("/v2/handoff") {
@@ -463,7 +534,7 @@ class CrossDeviceContractP0Test {
             val legacyResp = client.post("/v2/handoff") {
                 bearerAuth(ios.token)
                 contentType(ContentType.Application.Json)
-                setBody("""{"conversationId":"legacy-c1","host":"cloud","summary":"旧版接力","recentMessages":[{"role":"user","text":"hello"}]}""")
+                setBody("""{"conversationId":"legacy-c1","host":"cloud","summary":"${"接".repeat(801)}","recentMessages":[{"role":"system","text":"${"a".repeat(1001)}"}]}""")
             }
             assertEquals(HttpStatusCode.Created, legacyResp.status)
             val legacyItem = json.decodeFromString<HandoffItem>(legacyResp.bodyAsText())
@@ -471,6 +542,8 @@ class CrossDeviceContractP0Test {
             assertEquals("legacy-c1", legacyItem.sourceConversationId)
             assertEquals(1, legacyItem.recentMessages.size)
             assertEquals(1, legacyItem.messages.size)
+            assertEquals(801, legacyItem.summary.length)
+            assertEquals(1000, legacyItem.recentMessages.single().text.length)
 
             // Mac receives all three handoffs via /v2/handoff/latest
             val latest = json.decodeFromString<HandoffListResponse>(
@@ -480,6 +553,20 @@ class CrossDeviceContractP0Test {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `a busy sender displaces its own handoffs first when the store is full`() {
+        val store = HandoffStore(maxItems = 2)
+        val ios = PairedDevice("ios", "iPhone", "ios", "", pairedAt = 0.0, lastSeenAt = 0.0)
+        val android = ios.copy(id = "android", name = "Android", platform = "android")
+        val mac = ios.copy(id = "mac", name = "Mac", platform = "macos")
+
+        for ((sender, summary) in listOf(ios to "保留", android to "初始接力", android to "最新接力")) {
+            val result = store.create(sender, HandoffCreateRequest(targetDeviceId = mac.id, summary = summary))
+            assertTrue(result is HandoffCreateOutcome.Created)
+        }
+        assertEquals(setOf("保留", "最新接力"), store.listLatestForTarget(mac).items.map { it.summary }.toSet())
     }
 
     @Test
@@ -584,16 +671,23 @@ class CrossDeviceContractP0Test {
             assertTrue(androidInbox.relayItems.isEmpty())
             assertTrue(androidInbox.callReceipts.isEmpty())
 
-            // 5. Incremental fetch with since = inbox1.now filters out already-seen handoff/relay/callReceipt, keeps live pending approval
+            // 5. A write after the snapshot can land in the same millisecond as its cursor.
+            val atBoundary = client.post("/v2/handoff") {
+                bearerAuth(mac.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"targetDeviceId":"${ios.deviceId}","summary":"时间戳相同的新接力"}""")
+            }
+            assertEquals(HttpStatusCode.Created, atBoundary.status)
             nowSec.addAndGet(5)
             val inbox2 = json.decodeFromString<CrossDeviceInboxResponse>(
                 client.get("/v2/cross-device/inbox?since=${inbox1.now}") { bearerAuth(ios.token) }.bodyAsText(),
             )
             assertEquals(nowSec.get() * 1_000L, inbox2.now)
             assertEquals(1, inbox2.approvals.size)
-            assertTrue(inbox2.handoffs.isEmpty())
-            assertTrue(inbox2.relayItems.isEmpty())
-            assertTrue(inbox2.callReceipts.isEmpty())
+            val boundaryId = json.decodeFromString<HandoffItem>(atBoundary.bodyAsText()).id
+            assertEquals(setOf(boundaryId, inbox1.handoffs.single().id), inbox2.handoffs.map { it.id }.toSet())
+            assertEquals(inbox1.relayItems, inbox2.relayItems)
+            assertEquals(inbox1.callReceipts, inbox2.callReceipts)
 
             // 6. New handoff after inbox1.now shows up on next incremental poll
             nowSec.addAndGet(2)
@@ -610,6 +704,8 @@ class CrossDeviceContractP0Test {
             )
             assertEquals(1, inbox3.handoffs.size)
             assertEquals("第二条接力", inbox3.handoffs.single().summary)
+            assertTrue(inbox3.relayItems.isEmpty())
+            assertTrue(inbox3.callReceipts.isEmpty())
         } finally {
             dir.deleteRecursively()
         }

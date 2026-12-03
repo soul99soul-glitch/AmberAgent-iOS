@@ -83,6 +83,7 @@ class HandoffStore(
     internal val clockMs: () -> Long = System::currentTimeMillis,
     private val maxItems: Int = MAX_ITEMS,
     private val ttlSeconds: Long = TTL_SECONDS,
+    private val relayStore: RelayStore? = null,
 ) {
     private val lock = Any()
     private val secureRandom = SecureRandom()
@@ -93,7 +94,11 @@ class HandoffStore(
         if (host !in ALLOWED_HOSTS) {
             return HandoffCreateOutcome.Invalid(400, "invalid_handoff_host")
         }
-        val summary = CredentialRedactor.redact(request.summary).trim().take(MAX_SUMMARY_CHARS)
+        val usesContractFields = request.sourceConversationId != null || request.sourceDeviceName != null ||
+            request.messages != null || request.pendingTask != null
+        val summary = CredentialRedactor.redact(request.summary).trim().take(
+            if (usesContractFields) MAX_CONTRACT_SUMMARY_CHARS else MAX_SUMMARY_CHARS,
+        )
         if (summary.isEmpty()) {
             return HandoffCreateOutcome.Invalid(400, "empty_handoff_summary")
         }
@@ -127,18 +132,21 @@ class HandoffStore(
             ?.takeIf { it.isNotEmpty() }
 
         val rawMessages = request.messages ?: request.recentMessages.orEmpty()
-        if (rawMessages.size > MAX_RECENT_MESSAGES) {
+        val legacyMessages = request.messages == null
+        val messageLimit = if (legacyMessages) MAX_LEGACY_MESSAGES else MAX_RECENT_MESSAGES
+        if (rawMessages.size > messageLimit) {
             return HandoffCreateOutcome.Invalid(400, "too_many_recent_messages")
         }
         val cleanMessages = rawMessages.mapNotNull { msg ->
             val role = msg.role.trim().lowercase()
-            if (role !in ALLOWED_MESSAGE_ROLES) {
+            if (role != "user" && role != "assistant" && !(legacyMessages && role == "system")) {
                 return HandoffCreateOutcome.Invalid(400, "invalid_message_role")
             }
-            if (msg.attachments.size > MAX_ATTACHMENTS_PER_MESSAGE) {
+            val attachments = if (legacyMessages) emptyList() else msg.attachments
+            if (attachments.size > MAX_ATTACHMENTS_PER_MESSAGE) {
                 return HandoffCreateOutcome.Invalid(400, "too_many_attachments")
             }
-            val cleanAttachments = msg.attachments.map { att ->
+            val cleanAttachments = attachments.map { att ->
                 val relayId = att.relayId.trim()
                 if (relayId.isEmpty() || relayId.length > 128 || relayId.any(Char::isISOControl)) {
                     return HandoffCreateOutcome.Invalid(400, "invalid_attachment_relay_id")
@@ -146,6 +154,16 @@ class HandoffStore(
                 val mimeType = att.mimeType.trim()
                 if (!RelayStore.isValidMimeType(mimeType)) {
                     return HandoffCreateOutcome.Invalid(400, "invalid_attachment_mime_type")
+                }
+                val relay = relayStore?.getMetadata(relayId, device)
+                    ?: return HandoffCreateOutcome.Invalid(400, "invalid_attachment_relay_id")
+                val reachesRecipient = when {
+                    relay.targetDeviceId != null -> targetDeviceId == relay.targetDeviceId
+                    relay.targetPlatform != null -> targetDeviceId == null && targetPlatform == relay.targetPlatform
+                    else -> true
+                }
+                if (!reachesRecipient || relay.mimeType != mimeType) {
+                    return HandoffCreateOutcome.Invalid(400, "invalid_attachment_relay_id")
                 }
                 val cleanName = att.name?.let { CredentialRedactor.redact(it) }
                     ?.replace('\r', ' ')
@@ -159,7 +177,8 @@ class HandoffStore(
                     name = cleanName,
                 )
             }
-            val text = CredentialRedactor.redact(msg.text).trim().take(MAX_MESSAGE_TEXT_CHARS)
+            val cleanText = CredentialRedactor.redact(msg.text).trim()
+            val text = if (legacyMessages) cleanText.take(MAX_LEGACY_MESSAGE_TEXT_CHARS) else cleanText
             if (text.isEmpty() && cleanAttachments.isEmpty()) {
                 null
             } else {
@@ -176,7 +195,10 @@ class HandoffStore(
             host = host,
             title = title,
             summary = summary,
-            recentMessages = cleanMessages,
+            recentMessages = if (legacyMessages) cleanMessages else cleanMessages
+                .filter { it.text.isNotEmpty() }
+                .takeLast(MAX_LEGACY_MESSAGES)
+                .map { HandoffRecentMessage(role = it.role, text = it.text.take(MAX_LEGACY_MESSAGE_TEXT_CHARS)) },
             messages = cleanMessages,
             pendingTask = pendingTask,
             sourceDeviceId = device.id,
@@ -190,10 +212,10 @@ class HandoffStore(
 
         synchronized(lock) {
             pruneExpiredLocked(now)
-            val iterator = items.entries.iterator()
-            while (iterator.hasNext() && items.size >= maxItems) {
-                iterator.next()
-                iterator.remove()
+            if (items.size >= maxItems) {
+                // A busy device replaces its own oldest entry before displacing another device's handoff.
+                val evictedId = items.values.firstOrNull { it.sourceDeviceId == device.id }?.id ?: items.keys.first()
+                items.remove(evictedId)
             }
             items[item.id] = item
         }
@@ -251,12 +273,13 @@ class HandoffStore(
         const val MAX_HTTP_BODY_BYTES: Int = 256 * 1024
         const val MAX_TITLE_CHARS: Int = 160
         const val MAX_SUMMARY_CHARS: Int = 2_000
+        private const val MAX_CONTRACT_SUMMARY_CHARS: Int = 800
         const val MAX_PENDING_TASK_CHARS: Int = 1_000
         const val MAX_RECENT_MESSAGES: Int = 30
-        const val MAX_MESSAGE_TEXT_CHARS: Int = 4_000
+        private const val MAX_LEGACY_MESSAGES: Int = 12
+        private const val MAX_LEGACY_MESSAGE_TEXT_CHARS: Int = 1_000
         const val MAX_ATTACHMENTS_PER_MESSAGE: Int = 10
 
         val ALLOWED_HOSTS: Set<String> = setOf("cloud", "mac", "local")
-        val ALLOWED_MESSAGE_ROLES: Set<String> = setOf("user", "assistant", "system")
     }
 }
