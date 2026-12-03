@@ -175,6 +175,123 @@ final class IOSPermissionStoreTests: XCTestCase {
         XCTAssertFalse(IOSPermissionStore.availablePolicies(for: remote).contains(.allowOncePerRun))
     }
 
+    func testFourTierAndThreeModePolicyResolverFixesAutoApproveLeaks() throws {
+        // 完全托管（即使仅开 highRiskAutoApprove）向下兼容 L1 + L2，单项残留 askEveryTime 不再覆盖。
+        XCTAssertEqual(
+            IOSExecutionApprovalMode.resolved(globalAutoApprove: false, highRiskAutoApprove: true),
+            .fullAutonomy
+        )
+        XCTAssertTrue(IOSToolApprovalPolicyResolver.shouldAutoApprove(
+            tier: .l1RoutineLocalWrite,
+            capabilityPolicy: .askEveryTime,
+            globalAutoApprove: false,
+            highRiskAutoApprove: true
+        ))
+        XCTAssertTrue(IOSToolApprovalPolicyResolver.shouldAutoApprove(
+            tier: .l2HighRiskExternal,
+            capabilityPolicy: .askEveryTime,
+            globalAutoApprove: false,
+            highRiskAutoApprove: true
+        ))
+        // 显式 disabled 仍硬拒绝；L3（ask_user / theme_pack_import）在完全托管下永不自动放行。
+        XCTAssertFalse(IOSToolApprovalPolicyResolver.shouldAutoApprove(
+            tier: .l2HighRiskExternal,
+            capabilityPolicy: .disabled,
+            globalAutoApprove: true,
+            highRiskAutoApprove: true
+        ))
+        XCTAssertEqual(IOSToolApprovalPolicyResolver.tier(forToolName: "ask_user"), .l3HumanInteractionOnly)
+        XCTAssertEqual(IOSToolApprovalPolicyResolver.tier(forToolName: "theme_pack_import"), .l3HumanInteractionOnly)
+        XCTAssertFalse(IOSToolApprovalPolicyResolver.shouldAutoApprove(
+            tier: .l3HumanInteractionOnly,
+            capabilityPolicy: .autoApproveHighRisk,
+            globalAutoApprove: true,
+            highRiskAutoApprove: true
+        ))
+        // Apple 写入工具为 L2（完全托管自动放行），读取工具为 L1（日常自动与完全托管放行）。
+        XCTAssertEqual(
+            IOSToolApprovalPolicyResolver.tier(forToolName: IOSAppleAgentToolCatalog.calendarEventCreate),
+            .l2HighRiskExternal
+        )
+        XCTAssertEqual(
+            IOSToolApprovalPolicyResolver.tier(forToolName: IOSHealthAgentToolCatalog.toolName),
+            .l1RoutineLocalWrite
+        )
+        // Jev 智能风控拦截默认关闭。
+        XCTAssertEqual(IOSJevSettings().mode(for: .autoApprovalGate), .off)
+        XCTAssertEqual(IOSJevSettings().effectiveMode(for: .autoApprovalGate), .off)
+    }
+
+    func testMemoryWriteAndWorkspaceAllowUnderFullAutonomyWithoutGlobalFlag() async throws {
+        let defaults = isolatedDefaults()
+        let permissionStore = IOSPermissionStore(userDefaults: defaults, taskStore: nil)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executor = IOSLocalToolExecutor(
+            permissionStore: permissionStore,
+            documentStore: DocumentAccessStore(),
+            workspaceStore: IOSWorkspaceStore(baseDirectory: root)
+        )
+        let memoryCapability = try XCTUnwrap(
+            IOSCapabilityRegistry.capabilities.first { $0.id == "ios.agent.memory_write" }
+        )
+        let workspaceWriteCapability = try XCTUnwrap(
+            IOSCapabilityRegistry.capabilities.first { $0.id == "ios.workspace.file_write" }
+        )
+        let snapshot = IOSExecutionPolicySnapshot(
+            capabilityPolicies: [
+                memoryCapability.id: IOSAgentPermissionPolicy.askEveryTime.rawValue,
+                workspaceWriteCapability.id: IOSAgentPermissionPolicy.askEveryTime.rawValue
+            ],
+            globalAutoApproveEnabled: false,
+            highRiskAutoApproveEnabled: true,
+            execJavaScriptEnabled: false,
+            webSearchEnabled: false
+        )
+        let writePolicy = executor.memoryToolWritePolicy(
+            input: #"{"action":"add","content":"prefer tea"}"#,
+            isUserInitiated: false,
+            executionPolicy: snapshot
+        )
+        XCTAssertEqual(writePolicy, .allow)
+        let output = await executor.execute(executor.executionRequest(
+            toolName: "workspace_file_write",
+            operation: #"{"path":"/workspace/mode.txt","content":"full autonomy"}"#,
+            isUserInitiated: false,
+            executionPolicy: snapshot
+        ))
+        guard case .workspaceResult(let result) = output else {
+            return XCTFail("Workspace write should execute without a prompt: \(output)")
+        }
+        XCTAssertEqual(ChatToolCallParsing.jsonObject(result)?["ok"] as? Bool, true, result)
+
+        let disabledSnapshot = IOSExecutionPolicySnapshot(
+            capabilityPolicies: [memoryCapability.id: IOSAgentPermissionPolicy.disabled.rawValue],
+            globalAutoApproveEnabled: true,
+            highRiskAutoApproveEnabled: true,
+            execJavaScriptEnabled: false,
+            webSearchEnabled: false
+        )
+        let deniedPolicy = executor.memoryToolWritePolicy(
+            input: #"{"action":"add","content":"prefer tea"}"#,
+            isUserInitiated: false,
+            executionPolicy: disabledSnapshot
+        )
+        guard case .denied = deniedPolicy else {
+            return XCTFail("Expected explicit disabled policy to stay denied, got \(deniedPolicy)")
+        }
+    }
+
+    func testHealthSummaryReadTypesAlignWithAgentSummaryTool() {
+        XCTAssertEqual(
+            IOSHealthSummaryReadTypes.localizedDataNames,
+            ["步数", "活动能量", "锻炼时长", "睡眠", "体能训练"]
+        )
+        #if canImport(HealthKit)
+        XCTAssertEqual(IOSHealthSummaryReadTypes.allReadTypes.count, 5)
+        #endif
+    }
+
     private func isolatedDefaults() -> UserDefaults {
         let suiteName = "app.amber.ios.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

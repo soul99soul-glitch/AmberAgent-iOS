@@ -679,26 +679,22 @@ final class IOSLocalToolExecutor {
         if policy == .disabled {
             return .deny(reason: "Disabled by AmberAgent Workspace tool policy")
         }
-        // 自动批准策略直接放行。
-        if policy == .autoApprove || policy == .autoApproveHighRisk {
+        // 统一 4 档分层 × 3 档模式：完全托管向下兼容 L1 + L2，单项旧策略 askEveryTime 不再覆盖完全托管。
+        let isWrite = IOSWorkspaceToolCatalog.writeToolNames.contains(request.toolName)
+        let tier: IOSToolRiskTier = isWrite ? .l2HighRiskExternal : .l1RoutineLocalWrite
+        if request.isUserInitiated || IOSToolApprovalPolicyResolver.shouldAutoApprove(
+            tier: tier,
+            capabilityPolicy: policy,
+            globalAutoApprove: globalAutoApproveEnabled(for: request),
+            highRiskAutoApprove: highRiskAutoApproveEnabled(for: request)
+        ) {
             return .allow(capabilityId: capability.id)
         }
-        if !request.isUserInitiated {
-            if IOSWorkspaceToolCatalog.writeToolNames.contains(request.toolName) {
-                if !(policy == .autoApprove || policy == .autoApproveHighRisk) {
-                    // Honor the global / high-risk auto-approve switches (writes are high-risk).
-                    if globalAutoApproveEnabled(for: request) && (capability.risk != .high || highRiskAutoApproveEnabled(for: request)) {
-                        return .allow(capabilityId: capability.id)
-                    }
-                    return .needsUserAction(reason: "Workspace writes and deletes require explicit foreground approval.")
-                }
-            }
-            if policy == .askEveryTime || capability.gate.requiresFreshUserPresence {
-                if globalAutoApproveEnabled(for: request) && (capability.risk != .high || highRiskAutoApproveEnabled(for: request)) {
-                    return .allow(capabilityId: capability.id)
-                }
-                return .needsUserAction(reason: "Workspace reads require explicit foreground approval before the model can use saved files or artifacts.")
-            }
+        if isWrite {
+            return .needsUserAction(reason: "Workspace writes and deletes require explicit foreground approval.")
+        }
+        if policy == .askEveryTime || capability.gate.requiresFreshUserPresence {
+            return .needsUserAction(reason: "Workspace reads require explicit foreground approval before the model can use saved files or artifacts.")
         }
         return .allow(capabilityId: capability.id)
     }
@@ -796,17 +792,22 @@ final class IOSLocalToolExecutor {
             return .needsUserAction("Memory writes require foreground approval.")
         }
 
-        switch executionPolicy?.policy(for: capability) ?? permissionStore.policy(for: capability) {
+        let policy = executionPolicy?.policy(for: capability) ?? permissionStore.policy(for: capability)
+        switch policy {
         case .disabled:
             return .denied("Memory writes are disabled in AmberAgent tool policy.")
         case .askEveryTime, .allowOncePerRun:
             if isUserInitiated {
                 return .allow
             }
-            // Honor the global / high-risk auto-approve switches (writes are high-risk).
             let globalAutoApprove = executionPolicy?.globalAutoApproveEnabled ?? Self.isGlobalAutoApproveEnabled
             let highRiskAutoApprove = executionPolicy?.highRiskAutoApproveEnabled ?? Self.isHighRiskAutoApproveEnabled
-            if globalAutoApprove && (capability.risk != .high || highRiskAutoApprove) {
+            if IOSToolApprovalPolicyResolver.shouldAutoApprove(
+                tier: IOSToolApprovalPolicyResolver.tier(forCapability: capability),
+                capabilityPolicy: policy,
+                globalAutoApprove: globalAutoApprove,
+                highRiskAutoApprove: highRiskAutoApprove
+            ) {
                 return .allow
             }
             return .needsUserAction("Memory writes require explicit foreground approval before the model can change saved memories.")

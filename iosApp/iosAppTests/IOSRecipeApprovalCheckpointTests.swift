@@ -439,7 +439,7 @@ final class IOSRecipeApprovalCheckpointTests: IOSRecipeIntegrationTestCase {
         XCTAssertEqual(resumeCount, 2, "each approved mutation step must reclaim the durable run")
     }
 
-    func testApplePrivateReadAndWriteRecipeStepsAlwaysPauseForApproval() async throws {
+    func testApplePrivateReadAndWriteRecipeStepsPauseInCautiousMode() async throws {
         let cases: [(name: String, tool: String, arguments: [String: Any], mutating: Bool)] = [
             ("health_reader", IOSHealthAgentToolCatalog.toolName, [:], false),
             ("calendar_writer", IOSAppleAgentToolCatalog.calendarEventCreate, [
@@ -497,7 +497,7 @@ final class IOSRecipeApprovalCheckpointTests: IOSRecipeIntegrationTestCase {
         let disabledExecutionPolicy = IOSExecutionPolicySnapshot(
             capabilityPolicies: [capability.id: IOSAgentPermissionPolicy.disabled.rawValue],
             globalAutoApproveEnabled: false,
-            highRiskAutoApproveEnabled: false,
+            highRiskAutoApproveEnabled: true,
             execJavaScriptEnabled: false,
             webSearchEnabled: true,
             mcpEnabled: true
@@ -524,23 +524,37 @@ final class IOSRecipeApprovalCheckpointTests: IOSRecipeIntegrationTestCase {
             runtime: runtime, toolCall: call, snapshot: snapshot, bridge: bridge, runId: runId,
             executionPolicy: disabledExecutionPolicy
         )
-        guard case .waitingForApproval(.recipe(let request)) = result else {
-            return XCTFail("private Apple write must pause first, got \(result)")
+        guard case .completed(let deniedMessages) = result else {
+            return XCTFail("Disabled Apple writes must fail without waiting for approval: \(result)")
         }
+        let deniedOutput = try XCTUnwrap(toolOutputText(in: deniedMessages, toolCallId: call.toolCallId))
+        XCTAssertEqual(try parse(deniedOutput)?["ok"] as? Bool, false, deniedOutput)
+        XCTAssertTrue(deniedOutput.contains("停用"), deniedOutput)
+
+        let resumedRunId = "apple-disabled-resume-\(UUID().uuidString)"
+        try await seedDurableRun(resumedRunId, dao: dao)
+        let pendingCall = makeRecipeToolCall(name: call.toolName, input: call.input)
+        let pending = await executeRecipeCall(
+            runtime: runtime, toolCall: pendingCall, snapshot: snapshot, bridge: bridge, runId: resumedRunId
+        )
+        guard case .waitingForApproval(.recipe(let request)) = pending else {
+            return XCTFail("Enabled Apple writes should wait for cautious approval: \(pending)")
+        }
+
         let resolution = await resolveRecipeApproval(
             runtime: runtime,
             ledger: ledger,
             request: request,
             decision: .approve,
-            toolCall: call,
-            runId: runId,
+            toolCall: pendingCall,
+            runId: resumedRunId,
             toolExposureBridge: bridge,
             executionPolicy: disabledExecutionPolicy
         )
         guard case .resumed(let messages) = resolution else {
             return XCTFail("expected terminal recipe result, got \(resolution)")
         }
-        let output = try XCTUnwrap(toolOutputText(in: messages, toolCallId: call.toolCallId))
+        let output = try XCTUnwrap(toolOutputText(in: messages, toolCallId: pendingCall.toolCallId))
         let parsed = try XCTUnwrap(parse(output))
         XCTAssertEqual(parsed["ok"] as? Bool, false, output)
         XCTAssertEqual(parsed["step"] as? String, "action")

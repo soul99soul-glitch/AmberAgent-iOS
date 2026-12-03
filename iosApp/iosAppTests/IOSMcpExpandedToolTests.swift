@@ -691,39 +691,50 @@ final class IOSMcpExpandedToolTests: XCTestCase {
             XCTAssertEqual(parts.compactMap { $0 as? UIMessagePart.Image }.count, 1, file: file, line: line)
             XCTAssertEqual(parts.compactMap { $0 as? UIMessagePart.Video }.first?.url, "https://cdn.example.com/clip.mp4", file: file, line: line)
         }
-        try await withHighRiskAutoApprove(true) {
-            for name in ["mcp_call", "mcp__alpha__media"] {
-                let input = name == "mcp_call" ? #"{"server":"alpha","tool":"media","arguments":{}}"# : "{}"
-                let toolCall = expandedToolCall(name: name, input: input)
-                let pending = makeContext(toolCall: toolCall)
-                let foreground = await runtime.execute(ChatPendingToolCall(kind: .advanced, toolCall: toolCall), context: pending)
-                guard case .completed(let messages) = foreground,
-                      let completed = messages.last?.parts.first as? UIMessagePart.Tool else {
-                    return XCTFail("Expected completed MCP media output")
-                }
-                assertMedia(completed.output)
-
-                let beforeDenial = client.calls.count
-                let denied = await runtime.finishMcpApproval(pending: pending, allow: false)
-                XCTAssertEqual(client.calls.count, beforeDenial)
-                XCTAssertFalse((denied.last?.parts.first as? UIMessagePart.Tool)?.output.contains { $0 is UIMessagePart.Video } ?? true)
-                let approved = await runtime.finishMcpApproval(pending: pending, allow: true)
-                let approvedTool = try XCTUnwrap(approved.last?.parts.first as? UIMessagePart.Tool)
-                assertMedia(approvedTool.output)
-
-                let declarations = ToolKt.iosToolDeclarations(names: ["mcp_call"]) + expandedMcpToolDeclarations(mcpManager: manager)
-                let params = IOSChatForegroundFixtures.makeParams(toolNames: [], tools: declarations)
-                let executor = try XCTUnwrap(runtime.backgroundToolExecutors(
-                    providerSetting: pending.providerSetting,
-                    params: params,
-                    runId: "media-background"
-                )[name])
-                let outcome = await UncheckedToolExecutorBox(executor).execute(name: name, arguments: input, isUserInitiated: false)
-                guard case .filledParts(let parts) = outcome else {
-                    return XCTFail("Expected background media parts, got \(outcome)")
-                }
-                assertMedia(parts)
+        let singleToolApproval = IOSExecutionPolicySnapshot(
+            capabilityPolicies: ["ios.mcp.tool_call": IOSAgentPermissionPolicy.autoApproveHighRisk.rawValue],
+            globalAutoApproveEnabled: false,
+            highRiskAutoApproveEnabled: false,
+            execJavaScriptEnabled: false,
+            webSearchEnabled: false,
+            mcpEnabled: true
+        )
+        for name in ["mcp_call", "mcp__alpha__media"] {
+            let input = name == "mcp_call" ? #"{"server":"alpha","tool":"media","arguments":{}}"# : "{}"
+            let toolCall = expandedToolCall(name: name, input: input)
+            let pending = makeContext(toolCall: toolCall)
+            let foreground = await runtime.withExecutionPolicy(singleToolApproval) {
+                await runtime.execute(ChatPendingToolCall(kind: .advanced, toolCall: toolCall), context: pending)
             }
+            guard case .completed(let messages) = foreground,
+                  let completed = messages.last?.parts.first as? UIMessagePart.Tool else {
+                return XCTFail("Expected completed MCP media output")
+            }
+            assertMedia(completed.output)
+
+            let beforeDenial = client.calls.count
+            let denied = await runtime.finishMcpApproval(pending: pending, allow: false)
+            XCTAssertEqual(client.calls.count, beforeDenial)
+            XCTAssertFalse((denied.last?.parts.first as? UIMessagePart.Tool)?.output.contains { $0 is UIMessagePart.Video } ?? true)
+            let approved = await runtime.withExecutionPolicy(singleToolApproval) {
+                await runtime.finishMcpApproval(pending: pending, allow: true)
+            }
+            let approvedTool = try XCTUnwrap(approved.last?.parts.first as? UIMessagePart.Tool)
+            assertMedia(approvedTool.output)
+
+            let declarations = ToolKt.iosToolDeclarations(names: ["mcp_call"]) + expandedMcpToolDeclarations(mcpManager: manager)
+            let params = IOSChatForegroundFixtures.makeParams(toolNames: [], tools: declarations)
+            let executor = try XCTUnwrap(runtime.backgroundToolExecutors(
+                providerSetting: pending.providerSetting,
+                params: params,
+                runId: "media-background",
+                executionPolicy: singleToolApproval
+            )[name])
+            let outcome = await UncheckedToolExecutorBox(executor).execute(name: name, arguments: input, isUserInitiated: false)
+            guard case .filledParts(let parts) = outcome else {
+                return XCTFail("Expected background media parts, got \(outcome)")
+            }
+            assertMedia(parts)
         }
         XCTAssertEqual(client.calls.count, 6, "Each foreground, approved, and background path calls exactly once")
     }

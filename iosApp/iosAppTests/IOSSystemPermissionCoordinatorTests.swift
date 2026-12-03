@@ -1,5 +1,8 @@
 import XCTest
 @testable import iosApp
+#if canImport(HealthKit)
+import HealthKit
+#endif
 #if canImport(WorkoutKit)
 import WorkoutKit
 #endif
@@ -15,6 +18,16 @@ final class IOSSystemPermissionCoordinatorTests: XCTestCase {
         XCTAssertNotEqual(result.status, .requiresEntitlement)
         XCTAssertFalse(result.message.contains("Requires entitlement"))
     }
+
+    #if canImport(HealthKit)
+    func testHealthRequestCompletionDoesNotClaimReadAccess() throws {
+        let health = try capability("ios.health.read")
+        let status = IOSSystemPermissionCoordinator.healthReadPermissionStatus(for: .unnecessary)
+        XCTAssertEqual(status, .authorizationRequested)
+        XCTAssertFalse(IOSSystemPermissionCoordinator.canRequestInApp(for: health, systemStatus: status))
+        XCTAssertEqual(IOSSystemPermissionCoordinator.healthReadPermissionStatus(for: .shouldRequest), .notDetermined)
+    }
+    #endif
 
     func testExtensionOnlyCapabilityReportsRequiresExtensionTarget() async throws {
         let coordinator = IOSSystemPermissionCoordinator()

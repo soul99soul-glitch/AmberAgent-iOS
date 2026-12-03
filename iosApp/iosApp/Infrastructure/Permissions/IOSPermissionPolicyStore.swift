@@ -314,11 +314,18 @@ final class IOSPermissionStore {
         if policy == .disabled {
             return "Agent use disabled; system request still visible"
         }
+        if IOSToolApprovalPolicyResolver.shouldAutoApprove(
+            tier: IOSToolApprovalPolicyResolver.tier(forCapability: capability),
+            capabilityPolicy: policy,
+            globalAutoApprove: globalAutoApproval,
+            highRiskAutoApprove: highRiskAutoApproval
+        ) {
+            return highRiskAutoApproval || policy == .autoApproveHighRisk
+                ? "Auto-approved in full autonomy"
+                : "Auto-approved"
+        }
         if capability.gate.requiresFreshUserPresence {
             return "Requires foreground user action"
-        }
-        if !capability.gate.allowGlobalAutoApproval && (globalAutoApproval || highRiskAutoApproval) {
-            return "Auto-approval ignored"
         }
         return "Ask before agent use"
     }

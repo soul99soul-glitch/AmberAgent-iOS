@@ -92,6 +92,7 @@ import WiFiInfrastructure
 
 enum IOSSystemPermissionStatus: String, CaseIterable, Identifiable {
     case notDetermined
+    case authorizationRequested
     case authorized
     case limited
     case denied
@@ -108,6 +109,7 @@ enum IOSSystemPermissionStatus: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .notDetermined: "Not determined"
+        case .authorizationRequested: "Permission requested"
         case .authorized: "Authorized"
         case .limited: "Limited"
         case .denied: "Denied"
@@ -190,6 +192,7 @@ final class IOSSystemPermissionCoordinator {
 
     @discardableResult
     func refreshStatus(for capability: IOSPlatformCapability, now: Date = Date()) async -> IOSSystemPermissionResult {
+        let previousResult = results[capability.id]
         if let preflight = preflightFailure(for: capability, now: now) {
             results[capability.id] = preflight
             return preflight
@@ -203,12 +206,16 @@ final class IOSSystemPermissionCoordinator {
             result = await refreshFinanceKitStatus(for: capability, now: now)
         case "ios.notifications.alerts", "ios.notifications.provisional", "ios.notifications.critical", "ios.notifications.time_sensitive":
             result = await refreshNotificationStatus(for: capability, now: now)
+        case "ios.health.read":
+            result = await refreshHealthStatus(for: capability, now: now)
         case "ios.video_subscriber.account":
             result = await requestVideoSubscriber(capability, now: now)
         default:
             result = staticStatus(for: capability, now: now)
         }
-        results[capability.id] = result
+        if !Task.isCancelled, results[capability.id] == previousResult {
+            results[capability.id] = result
+        }
         return result
     }
 
@@ -523,7 +530,8 @@ final class IOSSystemPermissionCoordinator {
 
     private static func systemStatusBlocksInAppRequest(_ status: IOSSystemPermissionStatus) -> Bool {
         switch status {
-        case .requiresEntitlement,
+        case .authorizationRequested,
+             .requiresEntitlement,
              .requiresExtensionTarget,
              .requiresSystemSettings,
              .missingUsageDescription,

@@ -21,6 +21,22 @@ final class ChatPluginExecution {
         preparedImports.removeValue(forKey: toolCallId)
     }
 
+    func applyAutoApprovedImport(
+        _ prepared: IOSPreparedPluginImport,
+        toolCall: UIMessagePart.Tool,
+        runId: String
+    ) async throws -> String {
+        runtime.recordToolApproval(
+            capabilityId: "ios.agent.plugin_import",
+            toolCall: toolCall,
+            action: .allowed,
+            reason: "Auto-approved plugin import in full autonomy mode.",
+            runId: runId,
+            isUserDecision: false
+        )
+        return try await runtime.pluginToolService.applyPreparedPluginImport(prepared)
+    }
+
     func takePreparedInvocation(toolCallId: String) -> IOSPreparedPluginInvocation? {
         preparedInvocations.removeValue(forKey: toolCallId)
     }
@@ -73,6 +89,19 @@ final class ChatPluginExecution {
                     inputObject: ChatToolCallParsing.jsonObject(invocationArguments) ?? [:],
                     timeoutMs: descriptor.timeoutMs
                 )
+                if let capabilityId = runtime.localToolExecutor?.terminalApprovalCapabilityId(
+                    toolName: invocation.toolName, input: invocation.argumentsJSON
+                ), !runtime.isCapabilityPolicyEnabled(capabilityId) {
+                    return .completed(runtime.messagesByFinishingToolCall(
+                        pending.toolCall,
+                        outputText: ChatToolOutputFormatter.toolFailureJSON(
+                            toolName: pending.toolCall.toolName,
+                            reason: "此插件使用的终端能力已停用。",
+                            status: "denied"
+                        ),
+                        in: pending.baseMessages
+                    ))
+                }
                 autoApproved = runtime.isIshToolAutoApproved(
                     toolName: invocation.toolName, input: invocation.argumentsJSON,
                     runId: pending.runId, conversationId: pending.conversationId

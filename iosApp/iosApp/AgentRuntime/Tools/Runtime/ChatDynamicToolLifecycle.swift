@@ -81,12 +81,30 @@ final class ChatDynamicToolLifecycle {
             ))
         }
 
-        if IOSAppleAgentToolCatalog.approvalRequiredToolNames.contains(toolName),
-           let request = ChatToolApprovalRequestBuilder.appleCapability(
-               for: pending.toolCall,
-               reason: runtime.recipeExecution.appleCapabilityApprovalReason(toolName: toolName)
-           ) {
-            return .waitingForApproval(.mcp(request))
+        if IOSAppleAgentToolCatalog.approvalRequiredToolNames.contains(toolName) {
+            if runtime.isAppleToolDisabled(toolName) {
+                let output = IOSWorkspaceStore.json([
+                    "ok": false,
+                    "tool": toolName,
+                    "status": "denied",
+                    "denied": true,
+                    "policy": "disabled",
+                    "reason": "\(toolName) 已在权限设置中停用。"
+                ])
+                return .completed(runtime.messagesByFinishingToolCall(
+                    pending.toolCall,
+                    outputText: output,
+                    in: pending.baseMessages,
+                    conversationId: pending.conversationId
+                ))
+            }
+            if !runtime.shouldAutoApproveAppleTool(toolName),
+               let request = ChatToolApprovalRequestBuilder.appleCapability(
+                   for: pending.toolCall,
+                   reason: runtime.recipeExecution.appleCapabilityApprovalReason(toolName: toolName)
+               ) {
+                return .waitingForApproval(.mcp(request))
+            }
         }
 
         if toolName == "phone_add_app" {
@@ -208,6 +226,16 @@ final class ChatDynamicToolLifecycle {
 
         if toolName == "mcp_import_from_skill" {
             preparedMcpImportsForApproval.removeValue(forKey: pending.toolCall.toolCallId)
+            guard runtime.isMcpNetworkAllowed() else {
+                return .completed(runtime.messagesByFinishingToolCall(
+                    pending.toolCall,
+                    outputText: ChatToolOutputFormatter.toolFailureJSON(
+                        toolName: toolName, reason: "外部工具调用已关闭。", status: "denied"
+                    ),
+                    in: pending.baseMessages,
+                    conversationId: pending.conversationId
+                ))
+            }
             do {
                 let prepared = try runtime.skillMcpToolService.prepareMcpImport(arguments: pending.toolCall.input)
                 guard let request = ChatToolApprovalRequestBuilder.extensionMutation(
@@ -225,7 +253,7 @@ final class ChatDynamicToolLifecycle {
                         in: pending.baseMessages
                     ))
                 }
-                if runtime.effectiveHighRiskAutoApproveEnabled {
+                if runtime.shouldAutoApproveMcpTool() {
                     let resultText = await runtime.skillMcpToolService.applyPreparedMcpImport(prepared) { [weak self] in
                         self?.runtime.isMcpNetworkAllowed() ?? false
                     }
@@ -457,12 +485,21 @@ final class ChatDynamicToolLifecycle {
             runtime.pluginExecution.discardPreparedImport(toolCallId: pending.toolCall.toolCallId)
             do {
                 let prepared = try runtime.pluginToolService.preparePluginImport(arguments: pending.toolCall.input)
+                if runtime.effectiveHighRiskAutoApproveEnabled {
+                    let resultText = try await runtime.pluginExecution.applyAutoApprovedImport(
+                        prepared, toolCall: pending.toolCall, runId: pending.runId
+                    )
+                    return .completed(runtime.messagesByFinishingToolCall(
+                        pending.toolCall,
+                        outputText: resultText,
+                        in: pending.baseMessages,
+                        conversationId: pending.conversationId
+                    ))
+                }
                 let request = RecipeToolApprovalRequestBuilder.pluginImportRequest(
                     for: pending.toolCall,
                     prepared: prepared
                 )
-                // Agent-authored packages are never self-approved, including
-                // when high-risk auto approve is enabled.
                 runtime.pluginExecution.storePreparedImport(prepared, toolCallId: pending.toolCall.toolCallId)
                 return .waitingForApproval(.recipe(request))
             } catch {
@@ -507,7 +544,7 @@ final class ChatDynamicToolLifecycle {
         let highRiskMcp = toolName == "mcp_call"
             || ToolKt.isExpandedMcpToolName(name: toolName)
             || IOSMcpManagementToolCatalog.highRiskToolNames.contains(toolName)
-        if highRiskMcp, !runtime.effectiveHighRiskAutoApproveEnabled {
+        if highRiskMcp, !runtime.shouldAutoApproveMcpTool() {
             let request: McpToolApprovalRequest?
             if toolName == "mcp_call" {
                 request = ChatToolApprovalRequestBuilder.mcp(

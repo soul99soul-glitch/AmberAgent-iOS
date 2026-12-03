@@ -79,8 +79,10 @@ final class IOSReleaseConfigurationTests: XCTestCase {
             stable["com.apple.developer.devicecheck.appattest-environment"] as? String,
             "$(APP_ATTEST_ENVIRONMENT)"
         )
-        XCTAssertNil(experimental["com.apple.developer.healthkit"])
-        XCTAssertNil(experimental["com.apple.developer.weatherkit"])
+        XCTAssertEqual(experimental["com.apple.developer.healthkit"] as? Bool, true)
+        XCTAssertEqual(experimental["com.apple.developer.weatherkit"] as? Bool, true)
+        XCTAssertEqual(experimental["com.apple.developer.usernotifications.time-sensitive"] as? Bool, true)
+        XCTAssertEqual(experimental["com.apple.developer.journal.allow"] as? [String], ["suggestions"])
         XCTAssertNil(experimental["com.apple.developer.icloud-services"])
         XCTAssertEqual(experimental["com.apple.developer.applesignin"] as? [String], ["Default"])
         XCTAssertEqual(experimental["aps-environment"] as? String, "$(APS_ENVIRONMENT)")

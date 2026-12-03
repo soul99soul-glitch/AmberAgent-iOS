@@ -16,14 +16,21 @@ extension ChatToolRuntime {
         dynamicToolSnapshot: IOSDynamicToolCatalogSnapshot? = nil,
         voiceCallEpoch: Int? = nil
     ) -> [String: any IOSToolExecutor] {
-        backgroundToolExecutorsWithCurrentPolicy(
+        // Restored jobs from before policy snapshots still need a policy Jev can tighten.
+        let policy = executionPolicy ?? IOSExecutionPolicyContext.snapshot
+            ?? localToolExecutor?.executionPolicySnapshot(
+                execJavaScriptEnabled: effectiveExecJavaScriptEnabled,
+                webSearchEnabled: effectiveWebSearchEnabled,
+                mcpEnabled: sharedSettings.isCapabilityGateEnabled(.mcp)
+            )
+        return backgroundToolExecutorsWithCurrentPolicy(
             providerSetting: providerSetting,
             params: params,
             runId: runId,
             toolExposureBridge: toolExposureBridge,
             conversationId: conversationId,
             messages: messages,
-            executionPolicy: executionPolicy,
+            executionPolicy: policy,
             dynamicToolSnapshot: dynamicToolSnapshot,
             voiceCallEpoch: voiceCallEpoch
         )
@@ -236,7 +243,7 @@ extension ChatToolRuntime {
         }
 
         if availableToolNames.contains("memory_tool") {
-            executors["memory_tool"] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] _, arguments, _ in
+            executors["memory_tool"] = IOSClosureToolExecutor(executionPolicy: executionPolicy, tighten: tighten) { [weak self] _, arguments, _ in
                 guard let self else { return .failed("Chat runtime is unavailable.") }
                 let policy = self.memoryToolWritePolicy(input: arguments, isUserInitiated: false, conversationId: conversationId)
                 if case .needsUserAction(let reason) = policy {
@@ -263,9 +270,7 @@ extension ChatToolRuntime {
         // during a BGContinuedProcessingTask, so:
         //  - subagent_dispatch: orchestration may run when enabled. The worker is
         //    read-only and every nested tool keeps its own permission boundary.
-        //  - mcp_call: high-risk (external/remote), mirrors the foreground gate —
-        //    only runs when the high-risk auto-approve switch is on, otherwise
-        //    denied so the user returns to the app to confirm.
+        //  - mcp_call uses the foreground high-risk policy.
         //  - model_council_run: DENIED in background. A council run is a long,
         //    multi-seat/multi-round streaming sequence (many sequential HTTP calls,
         //    potentially tens of minutes) that occupies a single executor step. The
@@ -336,41 +341,14 @@ extension ChatToolRuntime {
             }
         }
 
-        if availableToolNames.contains("mcp_call") {
-            executors["mcp_call"] = IOSClosureToolExecutor(executionPolicy: executionPolicy, tighten: tighten) { [weak self] toolName, arguments, _ in
+        for name in availableToolNames where isMcpCallTool(name) {
+            executors[name] = IOSClosureToolExecutor(executionPolicy: executionPolicy, tighten: tighten) { [weak self] toolName, arguments, _ in
                 guard let self else { return .failed("Chat runtime is unavailable.") }
-                // High-risk gate mirrors the foreground path (executeAdvancedToolCall):
-                // MCP may touch external services, so only auto-run when the high-risk
-                // auto-approve switch is on. Otherwise deny so the user returns to confirm.
-                guard self.effectiveHighRiskAutoApproveEnabled else {
-                    return .denied("后台生成期间需要回到 App 确认 MCP 工具。")
+                guard self.isMcpNetworkAllowed() else {
+                    return .denied("外部工具调用已关闭。")
                 }
-                guard self.isAdvancedToolEnabled(toolName) else {
-                    return .failed("\(toolName) 未开启。请先在设置中启用对应能力。")
-                }
-                let result = await self.dispatchMcpToolOutput(self.toolCall(name: toolName, input: arguments))
-                // P2-a: 后台 run 标记到 run 锚定会话。
-                self.markMemoryPollutionIfNeeded(
-                    toolName: toolName,
-                    outputText: result.text,
-                    conversationId: conversationId
-                )
-                return .filledParts(result.parts)
-            }
-        }
-
-        // P0-b: flattened `mcp__*` tools mirror the mcp_call background gate
-        // (high-risk auto-approve required; same dispatch path). Only names
-        // visible in the current round's params are registered.
-        for tool in params.tools where ToolKt.isExpandedMcpToolName(name: tool.name) {
-            let expandedName = tool.name
-            executors[expandedName] = IOSClosureToolExecutor(executionPolicy: executionPolicy, tighten: tighten) { [weak self] toolName, arguments, _ in
-                guard let self else { return .failed("Chat runtime is unavailable.") }
-                guard self.effectiveHighRiskAutoApproveEnabled else {
-                    return .denied("后台生成期间需要回到 App 确认 MCP 工具。")
-                }
-                guard self.isAdvancedToolEnabled(toolName) else {
-                    return .failed("\(toolName) 未开启。请先在设置中启用对应能力。")
+                guard self.shouldAutoApproveMcpTool() else {
+                    return .denied("后台生成期间需要回到 App 确认外部工具调用。")
                 }
                 let result = await self.dispatchMcpToolOutput(self.toolCall(name: toolName, input: arguments))
                 // P2-a: 后台 run 标记到 run 锚定会话。
@@ -420,9 +398,11 @@ extension ChatToolRuntime {
                     || IOSMcpManagementToolCatalog.mutatingToolNames.contains(toolName)
                 let highRisk = IOSMcpManagementToolCatalog.highRiskToolNames.contains(toolName)
                 let autoApproved = highRisk
-                    ? self.effectiveHighRiskAutoApproveEnabled
-                    : self.effectiveGlobalAutoApproveEnabled
-                        || self.effectiveHighRiskAutoApproveEnabled
+                    ? self.shouldAutoApproveMcpTool()
+                    : self.effectiveGlobalAutoApproveEnabled || self.effectiveHighRiskAutoApproveEnabled
+                if highRisk, !self.isMcpNetworkAllowed() {
+                    return .denied("外部工具调用已关闭。")
+                }
                 if mutating, !autoApproved {
                     return .denied("后台生成期间需要回到 App 确认 \(toolName)。")
                 }
@@ -469,6 +449,23 @@ extension ChatToolRuntime {
                     conversationId: conversationId
                 )
                 return .filled(result)
+            }
+        }
+
+        if availableToolNames.contains("plugin_import") {
+            executors["plugin_import"] = IOSClosureToolExecutor(executionPolicy: executionPolicy, tighten: tighten) { [weak self] name, arguments, _ in
+                guard let self else { return .failed("Chat runtime is unavailable.") }
+                guard self.effectiveHighRiskAutoApproveEnabled else {
+                    return .denied("后台生成期间需要回到 App 确认插件导入。")
+                }
+                do {
+                    let prepared = try self.pluginToolService.preparePluginImport(arguments: arguments)
+                    return .filled(try await self.pluginExecution.applyAutoApprovedImport(
+                        prepared, toolCall: self.toolCall(name: name, input: arguments), runId: runId
+                    ))
+                } catch {
+                    return .failed(error.localizedDescription)
+                }
             }
         }
 

@@ -44,7 +44,7 @@ struct SettingsHomeView: View {
             .init(title: "主动任务与定时", systemImage: "bell.badge", route: .proactiveAutomationSettings),
             .init(title: "运行环境", systemImage: "terminal", route: .execution),
             .init(title: "技能", systemImage: "wrench.and.screwdriver", route: .skills),
-            .init(title: "权限与批准", systemImage: "shield", route: .toolPermissions)
+            .init(title: "连接与权限", systemImage: "checkmark.shield", route: .toolPermissions)
         ]
     }
 

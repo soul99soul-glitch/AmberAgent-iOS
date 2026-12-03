@@ -989,10 +989,16 @@ final class IOSToolRuntime {
         if policy == .disabled {
             return .deny(reason: "Disabled by AmberAgent policy")
         }
-        if policy == .askEveryTime && !request.isUserInitiated {
+        let autoApproved = IOSToolApprovalPolicyResolver.shouldAutoApprove(
+            tier: IOSToolApprovalPolicyResolver.tier(forCapability: capability),
+            capabilityPolicy: policy,
+            globalAutoApprove: request.executionPolicy?.globalAutoApproveEnabled ?? IOSLocalToolExecutor.isGlobalAutoApproveEnabled,
+            highRiskAutoApprove: request.executionPolicy?.highRiskAutoApproveEnabled ?? IOSLocalToolExecutor.isHighRiskAutoApproveEnabled
+        )
+        if policy == .askEveryTime && !request.isUserInitiated && !autoApproved {
             return .needsUserAction(reason: "Ask every time requires a foreground user action")
         }
-        if capability.gate.requiresFreshUserPresence && !request.isUserInitiated {
+        if capability.gate.requiresFreshUserPresence && !request.isUserInitiated && !autoApproved {
             return .needsUserAction(reason: "Fresh user presence required")
         }
 

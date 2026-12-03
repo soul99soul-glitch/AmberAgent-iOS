@@ -6,7 +6,7 @@ struct JevAutoApprovalEscalationNote: View {
 
     var body: some View {
         Label {
-            Text("已暂停自动批准：疑似\(reasons.joined(separator: "、"))")
+            Text("智能风控复核已暂停自动放行：检测到疑似\(reasons.joined(separator: "、"))，请人工确认")
                 .fixedSize(horizontal: false, vertical: true)
         } icon: {
             Image(systemName: "hand.raised")

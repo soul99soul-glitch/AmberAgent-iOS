@@ -528,9 +528,9 @@ struct IOSCapabilityRegistry {
         capability(
             id: "ios.health.read",
             title: "健康数据读取",
-            summary: "Request read authorization for selected HealthKit sample types.",
+            summary: "读取步数、活动能量、锻炼时长、睡眠与体能训练摘要",
             domain: .healthAndMotion,
-            status: .requiresEntitlement,
+            status: .supported,
             risk: .high,
             requestKind: .directSystemPrompt,
             requestEntryPoint: "HKHealthStore.requestAuthorization(toShare:read:)",

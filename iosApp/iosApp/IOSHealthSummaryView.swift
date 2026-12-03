@@ -1,10 +1,37 @@
 import Foundation
 import SwiftUI
-import UIKit
 
 #if canImport(HealthKit)
 import HealthKit
 #endif
+
+/// 与 `health_summary_read` 工具保持单一数据源，确保权限页、健康摘要页与 Agent 查询请求同一组 HealthKit 类型。
+enum IOSHealthSummaryReadTypes {
+    static let localizedDataNames: [String] = [
+        "步数",
+        "活动能量",
+        "锻炼时长",
+        "睡眠",
+        "体能训练"
+    ]
+
+    static let localizedSummary = "步数、活动能量、锻炼时长、睡眠与体能训练"
+
+    #if canImport(HealthKit)
+    static var allReadTypes: Set<HKObjectType> {
+        var types: Set<HKObjectType> = [HKObjectType.workoutType()]
+        [
+            HKQuantityTypeIdentifier.stepCount,
+            .activeEnergyBurned,
+            .appleExerciseTime
+        ].compactMap(HKQuantityType.quantityType(forIdentifier:)).forEach { types.insert($0) }
+        if let sleep = HKCategoryType.categoryType(forIdentifier: .sleepAnalysis) {
+            types.insert(sleep)
+        }
+        return types
+    }
+    #endif
+}
 
 struct IOSHealthDailySteps: Identifiable, Equatable {
     let date: Date
@@ -54,12 +81,13 @@ final class IOSHealthSummaryService: IOSHealthSummaryProviding {
     func authorizationRequirement() async throws -> IOSHealthAuthorizationRequirement {
         guard isConfigured else { return .notConfigured }
         #if canImport(HealthKit)
-        guard HKHealthStore.isHealthDataAvailable(), let stepType else {
+        let readTypes = IOSHealthSummaryReadTypes.allReadTypes
+        guard HKHealthStore.isHealthDataAvailable(), !readTypes.isEmpty else {
             return .unavailable
         }
 
         return try await withCheckedThrowingContinuation { continuation in
-            store.getRequestStatusForAuthorization(toShare: [], read: [stepType]) { status, error in
+            store.getRequestStatusForAuthorization(toShare: [], read: readTypes) { status, error in
                 if let error {
                     continuation.resume(throwing: error)
                     return
@@ -82,10 +110,11 @@ final class IOSHealthSummaryService: IOSHealthSummaryProviding {
     func requestAuthorization() async throws {
         guard isConfigured else { throw IOSHealthSummaryError.notConfigured }
         #if canImport(HealthKit)
-        guard HKHealthStore.isHealthDataAvailable(), let stepType else {
+        let readTypes = IOSHealthSummaryReadTypes.allReadTypes
+        guard HKHealthStore.isHealthDataAvailable(), !readTypes.isEmpty else {
             throw IOSHealthSummaryError.unavailable
         }
-        try await store.requestAuthorization(toShare: [], read: [stepType])
+        try await store.requestAuthorization(toShare: [], read: readTypes)
         #else
         throw IOSHealthSummaryError.unavailable
         #endif
@@ -280,16 +309,7 @@ final class IOSHealthAgentSummaryService: IOSHealthAgentSummaryProviding {
 
     #if canImport(HealthKit)
     private var readTypes: Set<HKObjectType> {
-        var types: Set<HKObjectType> = [HKObjectType.workoutType()]
-        [
-            HKQuantityTypeIdentifier.stepCount,
-            .activeEnergyBurned,
-            .appleExerciseTime
-        ].compactMap(HKQuantityType.quantityType(forIdentifier:)).forEach { types.insert($0) }
-        if let sleep = HKCategoryType.categoryType(forIdentifier: .sleepAnalysis) {
-            types.insert(sleep)
-        }
-        return types
+        IOSHealthSummaryReadTypes.allReadTypes
     }
 
     private func dailyQuantity(
@@ -632,7 +652,7 @@ struct IOSHealthSummaryView: View {
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(AmberTheme.accent)
                         .frame(width: 28, height: 28)
-                    Text("你可以在本页查看步数，也可以在对话中逐次批准 Agent 读取运动与睡眠摘要。含健康数据的会话不会进入 Amber 同步备份。")
+                    Text("可授权读取\(IOSHealthSummaryReadTypes.localizedSummary)，用于本页摘要和对话分析。含健康数据的会话不会进入 Amber 同步备份。")
                         .font(.subheadline)
                         .foregroundStyle(AmberTheme.muted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -652,10 +672,10 @@ struct IOSHealthSummaryView: View {
                 ProgressView().tint(AmberTheme.accent)
             }
         case .notConfigured:
-            statusCard(title: "此构建未启用健康摘要", message: "HealthKit 只在已配置对应 Apple capability 的稳定版中提供。", systemImage: "heart.slash", action: nil)
+            statusCard(title: "此构建未启用健康摘要", message: "请使用支持 Apple 健康的 Amber 版本。", systemImage: "heart.slash", action: nil)
         case .permissionRequired:
-            statusCard(title: "连接 Apple 健康", message: "授权后可查看今天和近 7 日步数。", systemImage: "heart.text.clipboard") {
-                Button("允许读取步数") {
+            statusCard(title: "连接 Apple 健康", message: "授权后可读取\(IOSHealthSummaryReadTypes.localizedSummary)。", systemImage: "heart.text.clipboard") {
+                Button("允许读取健康数据") {
                     Task { await model.requestAccess() }
                 }
                 .buttonStyle(.borderedProminent)
@@ -664,13 +684,8 @@ struct IOSHealthSummaryView: View {
             }
         case .unavailable:
             statusCard(title: "此设备不支持健康数据", message: "请在支持 Apple 健康的 iPhone 上使用。", systemImage: "heart.slash", action: nil)
-        case .empty(let summary):
-            summarySection(summary)
-            statusCard(title: "暂时没有可读取的步数", message: "可能是近 7 日没有记录，或尚未允许 Amber 读取步数。可在“健康”App 的头像 → App → Amber 中检查授权。", systemImage: "figure.walk") {
-                Button("打开 Amber 设置") { openSettings() }
-                    .buttonStyle(.bordered)
-                    .tint(AmberTheme.accent)
-            }
+        case .empty:
+            statusCard(title: "暂时没有可读取的步数", message: "可能是近 7 日没有记录，或尚未允许 Amber 读取步数。可在“健康”App 的头像 → App → Amber 中检查授权。", systemImage: "figure.walk", action: nil)
         case .loaded(let summary):
             summarySection(summary)
         case .failed(let message):
@@ -751,11 +766,6 @@ struct IOSHealthSummaryView: View {
                 Button("继续", action: action)
             }
         }
-    }
-
-    private func openSettings() {
-        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
-        UIApplication.shared.open(url)
     }
 }
 

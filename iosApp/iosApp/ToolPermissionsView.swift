@@ -8,6 +8,7 @@ struct ToolPermissionsView: View {
     @Bindable var systemPermissionCoordinator: IOSSystemPermissionCoordinator
     let localToolExecutor: IOSLocalToolExecutor
 
+    @Environment(RouterPath.self) private var router: RouterPath?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var isImportingFile = false
@@ -77,11 +78,21 @@ struct ToolPermissionsView: View {
                 title: "个人数据",
                 items: [
                     capabilityItem(
+                        id: "ios.health.read",
+                        title: IOSAppLocalization.string("健康", defaultValue: "健康"),
+                        subtitle: IOSAppLocalization.string(
+                            "读取步数、活动能量、锻炼时长、睡眠与体能训练",
+                            defaultValue: "读取步数、活动能量、锻炼时长、睡眠与体能训练"
+                        ),
+                        systemImage: "heart.fill",
+                        color: Color(red: 0.96, green: 0.25, blue: 0.37)
+                    ),
+                    capabilityItem(
                         id: "ios.contacts.full",
                         title: IOSAppLocalization.string("通讯录", defaultValue: "通讯录"),
                         subtitle: IOSAppLocalization.string(
-                            "读取或更新联系人前会先申请系统授权",
-                            defaultValue: "读取或更新联系人前会先申请系统授权"
+                            "查找并联系你认识的人",
+                            defaultValue: "查找并联系你认识的人"
                         ),
                         systemImage: "person.crop.circle.badge.checkmark",
                         color: AmberTheme.accentCyan
@@ -90,8 +101,8 @@ struct ToolPermissionsView: View {
                         id: "ios.calendar.full",
                         title: IOSAppLocalization.string("日历", defaultValue: "日历"),
                         subtitle: IOSAppLocalization.string(
-                            "读取和创建日历事件需要 EventKit 授权",
-                            defaultValue: "读取和创建日历事件需要 EventKit 授权"
+                            "查看日程并添加或修改活动",
+                            defaultValue: "查看日程并添加或修改活动"
                         ),
                         systemImage: "calendar",
                         color: AmberTheme.accentAmber
@@ -100,28 +111,48 @@ struct ToolPermissionsView: View {
                         id: "ios.reminders.full",
                         title: IOSAppLocalization.string("提醒事项", defaultValue: "提醒事项"),
                         subtitle: IOSAppLocalization.string(
-                            "读取和创建提醒事项需要系统授权",
-                            defaultValue: "读取和创建提醒事项需要系统授权"
+                            "查看、创建和完成提醒事项",
+                            defaultValue: "查看、创建和完成提醒事项"
                         ),
                         systemImage: "checklist",
+                        color: AmberTheme.accentGreen
+                    ),
+                    capabilityItem(
+                        id: "ios.alarmkit.alarms",
+                        title: IOSAppLocalization.string("闹钟", defaultValue: "闹钟"),
+                        subtitle: IOSAppLocalization.string(
+                            "设置闹钟和倒计时提醒",
+                            defaultValue: "设置闹钟和倒计时提醒"
+                        ),
+                        systemImage: "alarm.fill",
+                        color: Color(red: 0.95, green: 0.56, blue: 0.14)
+                    ),
+                    capabilityItem(
+                        id: "ios.motion.fitness",
+                        title: IOSAppLocalization.string("运动与健身", defaultValue: "运动与健身"),
+                        subtitle: IOSAppLocalization.string(
+                            "读取日常活动与步数状态",
+                            defaultValue: "读取日常活动与步数状态"
+                        ),
+                        systemImage: "figure.walk",
                         color: AmberTheme.accentGreen
                     ),
                     capabilityItem(
                         id: "ios.speech.recognition",
                         title: IOSAppLocalization.string("语音识别", defaultValue: "语音识别"),
                         subtitle: IOSAppLocalization.string(
-                            "将语音转换成文字前申请 Apple Speech 授权",
-                            defaultValue: "将语音转换成文字前申请 Apple Speech 授权"
+                            "将你的语音转换成文字",
+                            defaultValue: "将你的语音转换成文字"
                         ),
                         systemImage: "waveform",
                         color: AmberTheme.accent
                     ),
                     capabilityItem(
                         id: "ios.authentication.face_id",
-                        title: IOSAppLocalization.string("Face ID", defaultValue: "Face ID"),
+                        title: IOSAppLocalization.string("面容 ID", defaultValue: "面容 ID"),
                         subtitle: IOSAppLocalization.string(
-                            "用系统生物识别完成一次本机身份验证",
-                            defaultValue: "用系统生物识别完成一次本机身份验证"
+                            "用系统生物识别验证本机身份",
+                            defaultValue: "用系统生物识别验证本机身份"
                         ),
                         systemImage: "faceid",
                         color: AmberTheme.accentIndigo
@@ -135,8 +166,8 @@ struct ToolPermissionsView: View {
                         id: "ios.bluetooth.ble",
                         title: IOSAppLocalization.string("蓝牙", defaultValue: "蓝牙"),
                         subtitle: IOSAppLocalization.string(
-                            "扫描、连接或访问附近蓝牙设备前申请",
-                            defaultValue: "扫描、连接或访问附近蓝牙设备前申请"
+                            "发现并连接附近的蓝牙设备",
+                            defaultValue: "发现并连接附近的蓝牙设备"
                         ),
                         systemImage: "dot.radiowaves.left.and.right",
                         color: AmberTheme.accentCyan
@@ -145,20 +176,20 @@ struct ToolPermissionsView: View {
                         id: "ios.network.local",
                         title: IOSAppLocalization.string("本地网络", defaultValue: "本地网络"),
                         subtitle: IOSAppLocalization.string(
-                            "访问局域网设备时由 iOS 弹出确认",
-                            defaultValue: "访问局域网设备时由 iOS 弹出确认"
+                            "连接同一局域网内的电脑或设备",
+                            defaultValue: "连接同一局域网内的电脑或设备"
                         ),
                         systemImage: "network",
                         color: AmberTheme.accentGreen
                     ),
                     capabilityItem(
                         id: "ios.webmount.browser",
-                        title: IOSAppLocalization.string("WebMount", defaultValue: "WebMount"),
+                        title: IOSAppLocalization.string("已挂载网站", defaultValue: "已挂载网站"),
                         subtitle: IOSAppLocalization.string(
-                            "高风险模式可访问公网；HTTPS Fake-IP 会通过加密连接向 Google Public DNS 查询域名，请仅使用可信 VPN",
-                            defaultValue: "高风险模式可访问公网；HTTPS Fake-IP 会通过加密连接向 Google Public DNS 查询域名，请仅使用可信 VPN"
+                            "让 Amber 浏览或操作你挂载的常用网站",
+                            defaultValue: "让 Amber 浏览或操作你挂载的常用网站"
                         ),
-                        systemImage: "globe.badge.chevron.backward",
+                        systemImage: "globe",
                         color: AmberTheme.accentIndigo
                     )
                 ].compactMap { $0 }
@@ -359,6 +390,9 @@ struct ToolPermissionsView: View {
             )
 
         case .capability(let capability):
+            if capability.id == "ios.webmount.browser" {
+                return .init(text: "管理", tone: .ready)
+            }
             if requestingCapabilityId == capability.id {
                 return .init(
                     text: IOSAppLocalization.string("申请中", defaultValue: "申请中"),
@@ -367,6 +401,8 @@ struct ToolPermissionsView: View {
             }
             let result = systemPermissionCoordinator.cachedStatus(for: capability)
             switch result.status {
+            case .authorizationRequested:
+                return .init(text: "查看", tone: .ready)
             case .authorized:
                 return .init(
                     text: IOSAppLocalization.string("已允许", defaultValue: "已允许"),
@@ -379,7 +415,7 @@ struct ToolPermissionsView: View {
                 )
             case .denied:
                 return .init(
-                    text: IOSAppLocalization.string("已拒绝", defaultValue: "已拒绝"),
+                    text: IOSAppLocalization.string("去开启", defaultValue: "去开启"),
                     tone: .denied
                 )
             case .restricted:
@@ -389,14 +425,14 @@ struct ToolPermissionsView: View {
                 )
             case .notDetermined:
                 return .init(
-                    text: IOSAppLocalization.string("可申请", defaultValue: "可申请"),
+                    text: IOSAppLocalization.string("允许", defaultValue: "允许"),
                     tone: .ready
                 )
             case .unknown:
                 return .init(text: unknownStatusText(for: capability), tone: .ready)
             case .requiresSystemSettings:
                 return .init(
-                    text: IOSAppLocalization.string("去设置", defaultValue: "去设置"),
+                    text: IOSAppLocalization.string("去开启", defaultValue: "去开启"),
                     tone: .warning
                 )
             case .requiresEntitlement, .requiresExtensionTarget, .missingUsageDescription, .unavailableOnDevice:
@@ -411,13 +447,13 @@ struct ToolPermissionsView: View {
     private func unknownStatusText(for capability: IOSPlatformCapability) -> String {
         switch capability.requestKind {
         case .picker:
-            IOSAppLocalization.string("可选择", defaultValue: "可选择")
+            IOSAppLocalization.string("选择", defaultValue: "选择")
         case .foregroundSystemUI:
-            IOSAppLocalization.string("可打开", defaultValue: "可打开")
+            IOSAppLocalization.string("打开", defaultValue: "打开")
         case .authenticationOperation:
-            IOSAppLocalization.string("可验证", defaultValue: "可验证")
+            IOSAppLocalization.string("验证", defaultValue: "验证")
         default:
-            IOSAppLocalization.string("可申请", defaultValue: "可申请")
+            IOSAppLocalization.string("允许", defaultValue: "允许")
         }
     }
 
@@ -434,7 +470,15 @@ struct ToolPermissionsView: View {
             isImportingFile = true
 
         case .capability(let capability):
+            if capability.id == "ios.webmount.browser" {
+                router?.navigate(to: .webMount)
+                return
+            }
             let result = systemPermissionCoordinator.cachedStatus(for: capability)
+            if capability.id == "ios.health.read", result.status == .authorizationRequested {
+                router?.navigate(to: .healthSummary)
+                return
+            }
             if capability.canOpenSettings,
                (result.status == .requiresSystemSettings ||
                 (capability.requestKind == .directSystemPrompt && result.status == .denied)) {
@@ -529,23 +573,6 @@ private struct PermissionRequestStatus {
 
     let text: String
     let tone: Tone
-
-    var systemImage: String {
-        switch tone {
-        case .ready:
-            "plus.circle.fill"
-        case .allowed:
-            "checkmark.circle.fill"
-        case .warning:
-            "exclamationmark.circle.fill"
-        case .denied:
-            "xmark.circle.fill"
-        case .neutral:
-            "minus.circle.fill"
-        case .working:
-            "clock.fill"
-        }
-    }
 }
 
 private struct PermissionRequestRow: View {
@@ -578,16 +605,18 @@ private struct PermissionRequestRow: View {
                     ProgressView()
                         .controlSize(.small)
                 } else {
-                    Image(systemName: status.systemImage)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(status.tone.color)
-                        .frame(width: 22, height: 22)
+                    Text(verbatim: status.text)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(status.tone == .allowed ? AmberTheme.foreground2 : status.tone.color)
+                        .lineLimit(1)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            status.tone == .allowed ? AmberTheme.surface2 : status.tone.color.opacity(0.14),
+                            in: Capsule()
+                        )
                         .accessibilityHidden(true)
                 }
-
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(AmberTheme.muted2)
             }
             .frame(minHeight: 60)
             .padding(.horizontal, 14)

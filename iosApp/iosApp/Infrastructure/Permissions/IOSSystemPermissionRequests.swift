@@ -987,28 +987,71 @@ extension IOSSystemPermissionCoordinator {
     func healthStatus(for capability: IOSPlatformCapability, now: Date) -> IOSSystemPermissionResult {
         #if canImport(HealthKit)
         guard HKHealthStore.isHealthDataAvailable() else {
-            return result(capability, .unavailableOnDevice, "HealthKit data is unavailable on this device.", now)
+            return result(capability, .unavailableOnDevice, "当前设备不支持 Apple 健康数据。", now)
         }
-        return result(capability, .unknown, "HealthKit read authorization cannot be globally confirmed by public API; request status is tracked by the last request result.", now)
+        return result(capability, .unknown, "点击可请求读取\(IOSHealthSummaryReadTypes.localizedSummary)。", now)
         #else
         return result(capability, .unavailableOnDevice, "HealthKit is unavailable.", now)
         #endif
     }
 
-    func requestHealthKit(_ capability: IOSPlatformCapability, now: Date) async -> IOSSystemPermissionResult {
+    func refreshHealthStatus(for capability: IOSPlatformCapability, now: Date) async -> IOSSystemPermissionResult {
         #if canImport(HealthKit)
-        guard HKHealthStore.isHealthDataAvailable() else {
-            return result(capability, .unavailableOnDevice, "HealthKit data is unavailable on this device.", now)
-        }
-        guard let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else {
-            return result(capability, .unavailableOnDevice, "Step count type is unavailable.", now)
+        let readTypes = IOSHealthSummaryReadTypes.allReadTypes
+        guard HKHealthStore.isHealthDataAvailable(), !readTypes.isEmpty else {
+            return result(capability, .unavailableOnDevice, "当前设备不支持 Apple 健康数据。", now)
         }
         let store = HKHealthStore()
         do {
-            try await store.requestAuthorization(toShare: [], read: [stepType])
-            return result(capability, .unknown, "HealthKit read request completed. Public API cannot confirm read grants per type until a query succeeds.", Date())
+            let status: HKAuthorizationRequestStatus = try await withCheckedThrowingContinuation { continuation in
+                store.getRequestStatusForAuthorization(toShare: [], read: readTypes) { status, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume(returning: status)
+                    }
+                }
+            }
+            switch Self.healthReadPermissionStatus(for: status) {
+            case .notDetermined:
+                return result(capability, .notDetermined, "可授权读取\(IOSHealthSummaryReadTypes.localizedSummary)。", Date())
+            case .authorizationRequested:
+                return result(capability, .authorizationRequested, "可在「健康」App 查看或调整每项读取权限。", Date())
+            default:
+                return result(capability, .unknown, "点击可请求读取\(IOSHealthSummaryReadTypes.localizedSummary)。", Date())
+            }
         } catch {
-            return result(capability, .denied, "HealthKit request failed: \(error.localizedDescription)", Date())
+            return result(capability, .unknown, "无法检查健康授权状态：\(error.localizedDescription)", Date())
+        }
+        #else
+        return result(capability, .unavailableOnDevice, "HealthKit is unavailable.", now)
+        #endif
+    }
+
+    #if canImport(HealthKit)
+    static func healthReadPermissionStatus(for status: HKAuthorizationRequestStatus) -> IOSSystemPermissionStatus {
+        switch status {
+        case .shouldRequest: .notDetermined
+        // HealthKit reports whether the sheet is needed. Read decisions stay private.
+        case .unnecessary: .authorizationRequested
+        case .unknown: .unknown
+        @unknown default: .unknown
+        }
+    }
+    #endif
+
+    func requestHealthKit(_ capability: IOSPlatformCapability, now: Date) async -> IOSSystemPermissionResult {
+        #if canImport(HealthKit)
+        let readTypes = IOSHealthSummaryReadTypes.allReadTypes
+        guard HKHealthStore.isHealthDataAvailable(), !readTypes.isEmpty else {
+            return result(capability, .unavailableOnDevice, "当前设备不支持 Apple 健康数据。", now)
+        }
+        let store = HKHealthStore()
+        do {
+            try await store.requestAuthorization(toShare: [], read: readTypes)
+            return await refreshHealthStatus(for: capability, now: Date())
+        } catch {
+            return result(capability, .unknown, "Apple 健康授权失败：\(error.localizedDescription)", Date())
         }
         #else
         return result(capability, .unavailableOnDevice, "HealthKit is unavailable.", now)

@@ -1450,7 +1450,14 @@ private extension View {
                     chatViewModel: chatViewModel
                 )
             case .toolPermissions:
-                PermissionsApprovalView(permissionStore: permissionStore)
+                PermissionsApprovalView(
+                    permissionStore: permissionStore,
+                    documentStore: documentStore,
+                    systemPermissionCoordinator: systemPermissionCoordinator,
+                    sharedSettings: sharedSettings,
+                    settingsStore: settingsStore,
+                    mcpConfigStore: mcpConfigStore
+                )
             }
         }
     }

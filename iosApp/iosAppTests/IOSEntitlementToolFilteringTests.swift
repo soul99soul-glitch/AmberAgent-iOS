@@ -3,51 +3,22 @@ import Shared
 @testable import iosApp
 
 final class IOSEntitlementToolFilteringTests: XCTestCase {
-    func testStandardBundleAllowsEntitledAppleToolsAndExperimentalHidesUnentitledOnes() {
+    func testStandardAndExperimentalBundlesExposeConfiguredAppleTools() {
         let infoPlist = Bundle.main.infoDictionary ?? [:]
-
-        XCTAssertTrue(IOSSystemPermissionCoordinator.isModelToolEntitled(
+        let tools = [
             IOSHealthAgentToolCatalog.toolName,
-            bundleIdentifier: "app.amber.ios",
-            infoDictionary: infoPlist
-        ))
-        XCTAssertTrue(IOSSystemPermissionCoordinator.isModelToolEntitled(
             IOSWeatherToolCatalog.toolName,
-            bundleIdentifier: "app.amber.ios",
-            infoDictionary: infoPlist
-        ))
-        XCTAssertTrue(IOSSystemPermissionCoordinator.isModelToolEntitled(
             IOSAppleAgentToolCatalog.journalingSuggestionPick,
-            bundleIdentifier: "app.amber.ios",
-            infoDictionary: infoPlist
-        ))
-
-        XCTAssertFalse(IOSSystemPermissionCoordinator.isModelToolEntitled(
-            IOSHealthAgentToolCatalog.toolName,
-            bundleIdentifier: "app.amber.ios.experimental-gpl",
-            infoDictionary: infoPlist
-        ))
-        XCTAssertFalse(IOSSystemPermissionCoordinator.isModelToolEntitled(
-            IOSWeatherToolCatalog.toolName,
-            bundleIdentifier: "app.amber.ios.experimental-gpl",
-            infoDictionary: infoPlist
-        ))
-        XCTAssertFalse(IOSSystemPermissionCoordinator.isModelToolEntitled(
-            IOSAppleAgentToolCatalog.journalingSuggestionPick,
-            bundleIdentifier: "app.amber.ios.experimental-gpl",
-            infoDictionary: infoPlist
-        ))
-
-        XCTAssertTrue(IOSSystemPermissionCoordinator.isModelToolEntitled(
             IOSAppleAgentToolCatalog.calendarEventsList,
-            bundleIdentifier: "app.amber.ios.experimental-gpl",
-            infoDictionary: infoPlist
-        ))
-        XCTAssertTrue(IOSSystemPermissionCoordinator.isModelToolEntitled(
             IOSAppleAgentToolCatalog.remindersList,
-            bundleIdentifier: "app.amber.ios.experimental-gpl",
-            infoDictionary: infoPlist
-        ))
+        ]
+        for bundleIdentifier in ["app.amber.ios", "app.amber.ios.experimental-gpl"] {
+            for tool in tools {
+                XCTAssertTrue(IOSSystemPermissionCoordinator.isModelToolEntitled(
+                    tool, bundleIdentifier: bundleIdentifier, infoDictionary: infoPlist
+                ), "\(bundleIdentifier) should expose \(tool)")
+            }
+        }
     }
 
     @MainActor
@@ -62,7 +33,8 @@ final class IOSEntitlementToolFilteringTests: XCTestCase {
             ),
             autoGenerateResponses: false
         )
-        let infoPlist = Bundle.main.infoDictionary ?? [:]
+        var infoPlist = Bundle.main.infoDictionary ?? [:]
+        infoPlist["AmberAgentExperimentalConfiguredEntitlements"] = [String]()
 
         let experimentalTools = Set(viewModel.enabledModelToolNames(
             IOSAppleAgentToolCatalog.toolNames,

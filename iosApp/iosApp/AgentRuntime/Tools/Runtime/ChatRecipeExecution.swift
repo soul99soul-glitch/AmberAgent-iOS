@@ -868,6 +868,10 @@ final class ChatRecipeExecution {
             case .allow: return .proceed
             }
         case .ish:
+            if let capabilityId = runtime.localToolExecutor?.terminalApprovalCapabilityId(toolName: tool, input: argsJSON),
+               !runtime.isCapabilityPolicyEnabled(capabilityId) {
+                return .unsupported(reason: "\(tool) 已在权限设置中停用。")
+            }
             if runtime.isIshToolAutoApproved(
                 toolName: tool,
                 input: argsJSON,
@@ -885,16 +889,20 @@ final class ChatRecipeExecution {
             )
         case .advanced:
             if IOSAppleAgentToolCatalog.approvalRequiredToolNames.contains(tool) {
-                return .approvalRequired(reason: appleCapabilityApprovalReason(toolName: tool))
-            }
-            switch tool {
-            case "mcp_call":
-                guard runtime.effectiveHighRiskAutoApproveEnabled else {
-                    return .approvalRequired(reason: "MCP 工具可能访问外部服务或执行远端操作，需要你确认。")
+                if runtime.isAppleToolDisabled(tool) {
+                    return .unsupported(reason: "\(tool) 已在权限设置中停用。")
+                }
+                guard runtime.shouldAutoApproveAppleTool(tool) else {
+                    return .approvalRequired(reason: appleCapabilityApprovalReason(toolName: tool))
                 }
                 return .proceed
-            case let name where ToolKt.isExpandedMcpToolName(name: name):
-                guard runtime.effectiveHighRiskAutoApproveEnabled else {
+            }
+            switch tool {
+            case let name where runtime.isMcpCallTool(name):
+                guard runtime.isMcpNetworkAllowed() else {
+                    return .unsupported(reason: "外部工具调用已关闭。")
+                }
+                guard runtime.shouldAutoApproveMcpTool() else {
                     return .approvalRequired(reason: "MCP 工具可能访问外部服务或执行远端操作，需要你确认。")
                 }
                 return .proceed
@@ -969,21 +977,20 @@ final class ChatRecipeExecution {
             // Execution will fail with the disabled message; no card needed.
             return .proceed
         }
-        if policy == .autoApprove || policy == .autoApproveHighRisk {
+        let isWrite = IOSWorkspaceToolCatalog.writeToolNames.contains(toolName)
+        let tier: IOSToolRiskTier = isWrite ? .l2HighRiskExternal : .l1RoutineLocalWrite
+        if IOSToolApprovalPolicyResolver.shouldAutoApprove(
+            tier: tier,
+            capabilityPolicy: policy,
+            globalAutoApprove: runtime.effectiveGlobalAutoApproveEnabled,
+            highRiskAutoApprove: runtime.effectiveHighRiskAutoApproveEnabled
+        ) {
             return .proceed
         }
-        if IOSWorkspaceToolCatalog.writeToolNames.contains(toolName) {
-            if runtime.effectiveGlobalAutoApproveEnabled
-                && (capability.risk != .high || runtime.effectiveHighRiskAutoApproveEnabled) {
-                return .proceed
-            }
+        if isWrite {
             return .approvalRequired(reason: "Workspace 写入与删除需要显式批准。")
         }
         if policy == .askEveryTime || capability.gate.requiresFreshUserPresence {
-            if runtime.effectiveGlobalAutoApproveEnabled
-                && (capability.risk != .high || runtime.effectiveHighRiskAutoApproveEnabled) {
-                return .proceed
-            }
             return .approvalRequired(reason: "Workspace 读取需要显式批准。")
         }
         return .proceed

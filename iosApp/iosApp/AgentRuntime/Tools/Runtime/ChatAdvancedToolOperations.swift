@@ -519,7 +519,10 @@ extension ChatToolRuntime {
             // tool without a read-only hint is treated as high-risk and can
             // run only when the same high-risk auto-approval already used by
             // foreground mcp_call is active.
-            guard discovered.tool.readOnlyHint == true || effectiveHighRiskAutoApproveEnabled else {
+            guard isMcpNetworkAllowed() else {
+                return .denied("外部工具调用已关闭。")
+            }
+            guard discovered.tool.readOnlyHint == true || shouldAutoApproveMcpTool() else {
                 return .denied("MCP tool \(name) is not marked read-only; enable high-risk auto-approval or run it in the foreground.")
             }
             do {
@@ -639,7 +642,11 @@ extension ChatToolRuntime {
         toolName: String,
         arguments: String
     ) async -> IOSAgentToolOutcome {
-        guard effectiveHighRiskAutoApproveEnabled else {
+        if toolName == "mcp_import_from_skill", !isMcpNetworkAllowed() {
+            return .denied("外部工具调用已关闭。")
+        }
+        let autoApproved = toolName == "mcp_import_from_skill" ? shouldAutoApproveMcpTool() : effectiveHighRiskAutoApproveEnabled
+        guard autoApproved else {
             return .denied("后台生成期间需要回到 App 确认 \(toolName)。")
         }
         do {

@@ -955,4 +955,174 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
         XCTAssertTrue(store.listInstalledPlugins().isEmpty)
     }
 
+    func testPluginImportAutoApprovesInFullAutonomyMode() async throws {
+        try await assertPluginImportAutoApprovesInFullAutonomyMode(background: false)
+        try await assertPluginImportAutoApprovesInFullAutonomyMode(background: true)
+    }
+
+    private func assertPluginImportAutoApprovesInFullAutonomyMode(background: Bool) async throws {
+        let root = tempRoot()
+        let workspace = makeWorkspaceStore(root: root)
+        let registry = IOSDynamicToolRegistry(baseDirectory: root)
+        let store = IOSPluginFileStore(baseDirectory: root)
+        let (_, dao) = makeDatabase(root: root)
+        let ledger = IOSAgentRunLedger(dao: dao)
+        let runId = "plugin-auto-approve-\(UUID().uuidString)"
+        try await seedDurableRun(runId, dao: dao)
+        let runtime = makeRuntime(root: root, ledger: ledger, workspaceStore: workspace, recipeRegistry: registry)
+        let example = IOSPluginDevelopmentSDK.javascriptExample()
+        let directory = try XCTUnwrap(example["workspace_directory"] as? String)
+        let files = try XCTUnwrap(example["files"] as? [String: Any])
+        for (path, value) in files {
+            let data = try (value as? String).map { Data($0.utf8) }
+                ?? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+            try await seedWorkspaceRecipe(workspace: workspace, json: data, workspacePath: "\(directory)/\(path)")
+        }
+        let service = IOSPluginToolService(workspaceStore: workspace, pluginStore: store, refreshRegistry: { await registry.refresh() })
+        let prepared = try service.preparePluginImport(arguments: IOSWorkspaceStore.json([
+            "workspace_directory": directory, "enable": true,
+        ]))
+        let importCall = makeRecipeToolCall(name: "plugin_import", input: IOSWorkspaceStore.json([
+            "workspace_directory": directory,
+            "expected_candidate_hash": prepared.preview.candidateHash,
+            "enable": true,
+        ]))
+        let fullAutonomy = IOSExecutionPolicySnapshot(
+            capabilityPolicies: [:],
+            globalAutoApproveEnabled: false,
+            highRiskAutoApproveEnabled: true,
+            execJavaScriptEnabled: true,
+            webSearchEnabled: false
+        )
+        if background {
+            let params = makeParams(tools: ToolKt.iosToolDeclarations(names: ["plugin_import"]))
+            let executors = runtime.backgroundToolExecutors(
+                providerSetting: makeProviderSetting(), params: params, runId: runId,
+                executionPolicy: fullAutonomy
+            )
+            let executor = RecipeUncheckedToolExecutorBox(try XCTUnwrap(executors["plugin_import"]))
+            let outcome = await executor.execute(name: "plugin_import", arguments: importCall.input, isUserInitiated: false)
+            guard case .filled(let output) = outcome else {
+                return XCTFail("完全托管模式下后台应直接安装插件：\(outcome)")
+            }
+            XCTAssertEqual(try parse(output)?["enabled"] as? Bool, true, output)
+            XCTAssertTrue(store.isPluginEnabled(id: "text_metrics"))
+            return
+        }
+        let imported = await executeRecipeCall(
+            runtime: runtime,
+            toolCall: importCall,
+            snapshot: nil,
+            bridge: nil,
+            runId: runId,
+            executionPolicy: fullAutonomy
+        )
+        guard case .completed(let messages) = imported else {
+            return XCTFail("完全托管模式下 plugin_import 应直接放行：\(imported)")
+        }
+        let output = try XCTUnwrap(toolOutputText(in: messages, toolCallId: importCall.toolCallId))
+        XCTAssertEqual(try parse(output)?["enabled"] as? Bool, true, output)
+        XCTAssertTrue(store.isPluginEnabled(id: "text_metrics"))
+    }
+
+    func testAppleWriteToolHonorsFullAutonomyAndDisabledPolicy() async throws {
+        let root = tempRoot()
+        let workspace = makeWorkspaceStore(root: root)
+        let registry = IOSDynamicToolRegistry(baseDirectory: root)
+        let (_, dao) = makeDatabase(root: root)
+        let ledger = IOSAgentRunLedger(dao: dao)
+        let runId = "apple-auto-approve-\(UUID().uuidString)"
+        try await seedDurableRun(runId, dao: dao)
+        let runtime = makeRuntime(root: root, ledger: ledger, workspaceStore: workspace, recipeRegistry: registry)
+        let call = makeRecipeToolCall(
+            name: IOSAppleAgentToolCatalog.calendarEventCreate,
+            input: #"{"title":"Wave3"}"#
+        )
+
+        // 谨慎确认模式：必须弹出审批卡。
+        let cautious = await executeRecipeCall(
+            runtime: runtime,
+            toolCall: call,
+            snapshot: nil,
+            bridge: nil,
+            runId: runId,
+            executionPolicy: manualApprovalPolicy
+        )
+        guard case .waitingForApproval(.mcp) = cautious else {
+            return XCTFail("谨慎确认模式下 Apple 写入应弹出审批卡：\(cautious)")
+        }
+
+        // 显式停用：即使完全托管也必须硬拒绝（不弹审批卡）。
+        let disabledInFull = IOSExecutionPolicySnapshot(
+            capabilityPolicies: ["ios.calendar.write_only": IOSAgentPermissionPolicy.disabled.rawValue],
+            globalAutoApproveEnabled: true,
+            highRiskAutoApproveEnabled: true,
+            execJavaScriptEnabled: false,
+            webSearchEnabled: false
+        )
+        let denied = await executeRecipeCall(
+            runtime: runtime,
+            toolCall: call,
+            snapshot: nil,
+            bridge: nil,
+            runId: runId,
+            executionPolicy: disabledInFull
+        )
+        guard case .completed(let deniedMessages) = denied else {
+            return XCTFail("显式停用时应直接返回拒绝而非弹卡：\(denied)")
+        }
+        let deniedOutput = try XCTUnwrap(toolOutputText(in: deniedMessages, toolCallId: call.toolCallId))
+        XCTAssertEqual(try parse(deniedOutput)?["status"] as? String, "denied", deniedOutput)
+
+        // 写入类 Apple 工具（日历/提醒/闹钟/通知/体能训练）：仅完全托管自动放行，显式停用硬拒绝。
+        let fullAutonomyWithLegacyAsk = IOSExecutionPolicySnapshot(
+            capabilityPolicies: [
+                "ios.calendar.write_only": IOSAgentPermissionPolicy.askEveryTime.rawValue,
+                "ios.health.read": IOSAgentPermissionPolicy.askEveryTime.rawValue
+            ],
+            globalAutoApproveEnabled: false,
+            highRiskAutoApproveEnabled: true,
+            execJavaScriptEnabled: false,
+            webSearchEnabled: false
+        )
+        let dailyAutoPolicy = IOSExecutionPolicySnapshot(
+            capabilityPolicies: [:],
+            globalAutoApproveEnabled: true,
+            highRiskAutoApproveEnabled: false,
+            execJavaScriptEnabled: false,
+            webSearchEnabled: false
+        )
+        await runtime.withExecutionPolicy(dailyAutoPolicy) {
+            XCTAssertFalse(runtime.shouldAutoApproveAppleTool(IOSAppleAgentToolCatalog.calendarEventCreate))
+            XCTAssertTrue(runtime.shouldAutoApproveAppleTool(IOSHealthAgentToolCatalog.toolName))
+        }
+        await runtime.withExecutionPolicy(fullAutonomyWithLegacyAsk) {
+            XCTAssertTrue(runtime.shouldAutoApproveAppleTool(IOSAppleAgentToolCatalog.calendarEventCreate))
+            XCTAssertTrue(runtime.shouldAutoApproveAppleTool(IOSAppleAgentToolCatalog.reminderCreate))
+            XCTAssertTrue(runtime.shouldAutoApproveAppleTool(IOSAppleAgentToolCatalog.alarmSchedule))
+            XCTAssertTrue(runtime.shouldAutoApproveAppleTool(IOSAppleAgentToolCatalog.notificationSchedule))
+            XCTAssertTrue(runtime.shouldAutoApproveAppleTool(IOSHealthAgentToolCatalog.toolName))
+        }
+
+        // 端到端穿过 ChatDynamicToolLifecycle：health_summary_read 传入未知参数在拉起系统弹窗前即返回结构化错误，
+        // 可无弹窗实证完全托管（含单项残留 askEveryTime）已直接穿过审批层到达执行器。
+        let healthCall = makeRecipeToolCall(
+            name: IOSHealthAgentToolCatalog.toolName,
+            input: #"{"raw_samples":true}"#
+        )
+        let bypassed = await executeRecipeCall(
+            runtime: runtime,
+            toolCall: healthCall,
+            snapshot: nil,
+            bridge: nil,
+            runId: runId,
+            executionPolicy: fullAutonomyWithLegacyAsk
+        )
+        guard case .completed(let bypassedMessages) = bypassed else {
+            return XCTFail("完全托管模式下 Apple 工具应跳过审批卡：\(bypassed)")
+        }
+        let bypassedOutput = try XCTUnwrap(toolOutputText(in: bypassedMessages, toolCallId: healthCall.toolCallId))
+        XCTAssertTrue(bypassedOutput.contains("参数无效"), bypassedOutput)
+    }
+
 }

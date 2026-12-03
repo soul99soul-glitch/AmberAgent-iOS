@@ -100,6 +100,24 @@ final class IOSSettingsWiringTests: XCTestCase {
         XCTAssertFalse(runtime.contains("permissionStore = IOSPermissionStore()"))
     }
 
+    func testConnectionsAndPermissionsRouteUsesAppStoresAndLegacyModeKeys() throws {
+        let settings = try source("iosApp/Settings/SettingsHomeView.swift")
+        let shell = try source("iosApp/AppShell.swift")
+        let view = try source("iosApp/PermissionsApprovalView.swift")
+        let executor = try source("iosApp/IOSLocalToolExecutor.swift")
+
+        XCTAssertTrue(settings.contains(".init(title: \"连接与权限\", systemImage: \"checkmark.shield\", route: .toolPermissions)"))
+        let destination = try XCTUnwrap(shell.components(separatedBy: "case .toolPermissions:").last)
+        for store in ["permissionStore", "documentStore", "systemPermissionCoordinator", "sharedSettings", "settingsStore", "mcpConfigStore"] {
+            XCTAssertTrue(destination.contains("\(store): \(store)"), store)
+        }
+        for name in ["globalAutoApprove", "highRiskAutoApprove"] {
+            let key = "app.amber.ios.\(name)"
+            XCTAssertTrue(view.contains("@AppStorage(\"\(key)\")"))
+            XCTAssertTrue(executor.contains("UserDefaults.standard.bool(forKey: \"\(key)\")"))
+        }
+    }
+
     func testMiniAppSystemSwitchIsPersistedAndConsumedByRunnerPolicy() throws {
         let settings = try source("iosApp/MiniAppSettingsView.swift")
         let runner = try source("iosApp/MiniAppRunnerView.swift")

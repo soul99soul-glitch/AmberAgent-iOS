@@ -108,6 +108,33 @@ final class ChatToolRuntime {
             ?? IOSLocalToolExecutor.isHighRiskAutoApproveEnabled
     }
 
+    func isAppleToolDisabled(_ toolName: String) -> Bool {
+        guard let capabilityId = IOSCapabilityRegistry.capability(forToolName: toolName)?.id else { return false }
+        return !isCapabilityPolicyEnabled(capabilityId)
+    }
+
+    func shouldAutoApproveAppleTool(_ toolName: String) -> Bool {
+        shouldAutoApprove(
+            tier: IOSToolApprovalPolicyResolver.tier(forToolName: toolName),
+            policy: IOSCapabilityRegistry.capability(forToolName: toolName).map(permissionPolicy)
+        )
+    }
+
+    func shouldAutoApproveMcpTool() -> Bool {
+        guard isMcpNetworkAllowed(),
+              let capability = IOSCapabilityRegistry.capability(forToolName: "mcp_call") else { return false }
+        return shouldAutoApprove(tier: .l2HighRiskExternal, policy: permissionPolicy(for: capability))
+    }
+
+    private func shouldAutoApprove(tier: IOSToolRiskTier, policy: IOSAgentPermissionPolicy?) -> Bool {
+        IOSToolApprovalPolicyResolver.shouldAutoApprove(
+            tier: tier,
+            capabilityPolicy: policy,
+            globalAutoApprove: effectiveGlobalAutoApproveEnabled,
+            highRiskAutoApprove: effectiveHighRiskAutoApproveEnabled
+        )
+    }
+
     func autoApproveIshForSession(
         runId: String,
         conversationId: KotlinUuid?,
@@ -134,7 +161,8 @@ final class ChatToolRuntime {
         runId: String,
         conversationId: KotlinUuid?
     ) -> Bool {
-        if toolName == IOSAmberShellToolCatalog.executeToolName {
+        if !IOSAgentTerminalToolCatalog.supportedToolNames.contains(toolName)
+            || toolName == IOSAmberShellToolCatalog.executeToolName {
             return false
         }
         if ishAutoApprovedRunIds.contains(runId) { return true }
@@ -165,6 +193,12 @@ final class ChatToolRuntime {
         runId: String,
         conversationId: KotlinUuid?
     ) -> Bool {
+        let capabilityId = localToolExecutor?.terminalApprovalCapabilityId(toolName: toolName, input: input)
+            ?? IOSCapabilityRegistry.capability(forToolName: toolName)?.id
+        let policy = IOSCapabilityRegistry.capabilities.first { $0.id == capabilityId }.map(permissionPolicy)
+        if policy == .disabled {
+            return false
+        }
         if isIshAutoApproved(
             toolName: toolName,
             input: input,
@@ -174,11 +208,6 @@ final class ChatToolRuntime {
             || effectiveHighRiskAutoApproveEnabled {
             return true
         }
-        guard let capability = IOSCapabilityRegistry.capability(forToolName: toolName) else {
-            return false
-        }
-        let policy = IOSExecutionPolicyContext.snapshot?.policy(for: capability)
-            ?? localToolExecutor?.permissionPolicy(capabilityId: capability.id)
         return policy == .autoApproveHighRisk
     }
 
@@ -500,7 +529,7 @@ final class ChatToolRuntime {
         toolExposureBridge: IosToolExposureBridge?
     ) async -> Bool {
         switch pendingToolCall.kind {
-        case .ish, .workspace, .webMount, .advanced, .search: break
+        case .ish, .workspace, .webMount, .advanced, .search, .memory: break
         default: return false
         }
         return await shouldTightenAutoApproval(
@@ -519,6 +548,16 @@ final class ChatToolRuntime {
         // （普通自动批准不放行这一层已在审批分支里拦下。）
         let isCredentialWrite = IOSSecretArgumentRedaction.carriesCredential(toolCall.toolName)
         if isCredentialWrite { return effectiveHighRiskAutoApproveEnabled }
+        let toolName = toolCall.toolName
+        if isMcpNetworkTool(toolName) || toolName == "mcp_import_from_skill" {
+            return shouldAutoApproveMcpTool()
+        }
+        if IOSAppleAgentToolCatalog.approvalRequiredToolNames.contains(toolName) {
+            return shouldAutoApproveAppleTool(toolName)
+        }
+        if IOSPluginToolCatalog.highRiskToolNames.contains(toolName) {
+            return effectiveHighRiskAutoApproveEnabled
+        }
         // Terminal job tools can resolve to a different capability from their
         // static declaration. Use the same resolver as the local executor.
         let capabilityId = localToolExecutor?.terminalApprovalCapabilityId(
@@ -527,16 +566,19 @@ final class ChatToolRuntime {
         let capability = capabilityId.flatMap { id in
             IOSCapabilityRegistry.capabilities.first { $0.id == id }
         }
-        let policy = capability.map {
-            IOSExecutionPolicyContext.snapshot?.policy(for: $0)
-                ?? localToolExecutor?.permissionPolicy(capabilityId: $0.id)
-                ?? IOSPermissionStore.defaultPolicy(for: $0)
+        let policy = capability.map(permissionPolicy)
+        if toolName == "memory_tool" {
+            return IOSMemoryToolExecutor.requiresWriteApproval(input: toolCall.input)
+                && shouldAutoApprove(tier: .l2HighRiskExternal, policy: policy)
         }
         guard policy != .disabled else { return false }
         return effectiveGlobalAutoApproveEnabled || effectiveHighRiskAutoApproveEnabled
             || policy == .autoApprove || policy == .autoApproveHighRisk
     }
 
+    /// Jev 智能风控拦截（`autoApprovalGate`）：默认关闭，完全托管下零打扰。
+    /// 仅当用户在「连接与权限」或快速判断模型设置中手动开启后才介入复核，
+    /// 命中高风险时转为人工审批并在审批卡上清晰说明原因。
     func shouldTightenAutoApproval(
         toolCall: UIMessagePart.Tool,
         recentUserTexts: [String],
@@ -547,20 +589,21 @@ final class ChatToolRuntime {
         // SSH profile 写：高风险自动批准 = 直接放行（不送 Jev）；未开启 = 直接弹卡
         // （也不送 Jev，避免白白花一次外部复核）。只看开关，不看该能力自身的 policy。
         if IOSSecretArgumentRedaction.carriesCredential(toolCall.toolName) { return false }
-        guard hasAutoApprovalPolicy(for: toolCall),
-              sharedSettings.jevSettings.effectiveMode(for: .autoApprovalGate) != .off else { return false }
+        guard sharedSettings.jevSettings.effectiveMode(for: .autoApprovalGate) != .off,
+              hasAutoApprovalPolicy(for: toolCall) else { return false }
         let name = toolCall.toolName
         // 只读检索、编排/交互类工具（无审批分支，收紧快照还会传给子运行）、
         // 已获会话/运行级授权的终端调用不复核。
-        guard !IOSJevContextSelectionService.isRereadableTool(name),
+        guard !IOSToolApprovalPolicyResolver.l3HumanInteractionToolNames.contains(name),
+              !IOSAppleAgentToolCatalog.pickerToolNames.contains(name),
+              name != "memory_tool" || AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationId?.toHexDashString()),
+              !IOSJevContextSelectionService.isRereadableTool(name),
               !Self.execNestedToolExclusions.contains(name),
               !isIshAutoApproved(toolName: name, input: toolCall.input, runId: runId, conversationId: conversationId)
         else { return false }
         // 送审的参数必须脱敏：API key / 密码 / 私钥不得发给外部判定模型。
         let redactedInput: String
-        if IOSSecretArgumentRedaction.carriesCredential(name) {
-            redactedInput = IOSSecretArgumentRedaction.redactedArgumentsJSON(toolCall.input)
-        } else if IOSProviderConfigToolCatalog.toolNames.contains(name) {
+        if IOSProviderConfigToolCatalog.toolNames.contains(name) {
             redactedInput = IOSProviderConfigToolCatalog.redactedArgumentsJSON(toolCall.input)
         } else {
             redactedInput = toolCall.input
@@ -1141,6 +1184,12 @@ final class ChatToolRuntime {
         }
         guard let localToolExecutor else { return true }
         return localToolExecutor.permissionPolicy(capabilityId: capabilityId) != .disabled
+    }
+
+    private func permissionPolicy(for capability: IOSPlatformCapability) -> IOSAgentPermissionPolicy {
+        IOSExecutionPolicyContext.snapshot?.policy(for: capability)
+            ?? localToolExecutor?.permissionPolicy(capabilityId: capability.id)
+            ?? IOSPermissionStore.defaultPolicy(for: capability)
     }
 
     var requiresCouncilApproval: Bool {

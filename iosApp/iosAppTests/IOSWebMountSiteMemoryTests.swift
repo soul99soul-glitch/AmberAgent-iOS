@@ -194,7 +194,10 @@ final class IOSWebMountSiteMemoryTests: IOSWebMountToolTestCase {
 
     func testSiteMemoryCapabilityAutoApprovalIsReviewedByJevInForegroundAndBackground() async throws {
         let controller = makeWebMountController(globalEnabled: true)
-        let executor = makeExecutor(webMountController: controller)
+        let capability = try XCTUnwrap(IOSCapabilityRegistry.capability(forToolName: "wm_site_memory"))
+        let permissionStore = IOSPermissionStore(userDefaults: isolatedDefaults(), taskStore: nil)
+        permissionStore.setPolicy(.autoApproveHighRisk, for: capability)
+        let executor = makeExecutor(permissionStore: permissionStore, webMountController: controller)
         let sharedSettings = IOSSharedSettingsStore(userDefaults: isolatedDefaults())
         var configured = IOSJevSettings()
         configured.setMode(.active, for: .autoApprovalGate)
@@ -223,7 +226,6 @@ final class IOSWebMountSiteMemoryTests: IOSWebMountToolTestCase {
             localToolExecutor: executor, searchTransport: IOSURLSessionSearchHTTPTransport(),
             mcpManager: IOSMcpManager(serverProvider: { [] }), autoApprovalGate: gate
         )
-        let capability = try XCTUnwrap(IOSCapabilityRegistry.capability(forToolName: "wm_site_memory"))
         let policy = IOSExecutionPolicySnapshot(
             capabilityPolicies: [capability.id: IOSAgentPermissionPolicy.autoApproveHighRisk.rawValue],
             globalAutoApproveEnabled: false, highRiskAutoApproveEnabled: false,
@@ -251,6 +253,7 @@ final class IOSWebMountSiteMemoryTests: IOSWebMountToolTestCase {
             params: params, runId: "site-memory-jev-review", startedAt: 1, inputDigest: "test",
             conversationId: conversationId, baseMessages: [], executionPolicy: policy
         )
+        runtime.autoApproveIshForRun(pending.runId)
         let result = await runtime.execute(.init(kind: .webMount, toolCall: tool), context: pending)
         if case .waitingForApproval(.webMount) = result {} else {
             XCTFail("Capability auto-approval must reach the active Jev gate: \(result)")
@@ -261,7 +264,7 @@ final class IOSWebMountSiteMemoryTests: IOSWebMountToolTestCase {
 
         let background = SiteMemoryTestExecutor(try XCTUnwrap(runtime.backgroundToolExecutors(
             providerSetting: pending.providerSetting, params: params, runId: pending.runId,
-            conversationId: conversationId, executionPolicy: policy
+            conversationId: conversationId
         )["wm_site_memory"]))
         let outcome = await background.execute(name: "wm_site_memory", arguments: tool.input, isUserInitiated: false)
         if case .denied = outcome {} else { XCTFail("Jev must require foreground approval in background: \(outcome)") }
