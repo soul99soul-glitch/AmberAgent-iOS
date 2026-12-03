@@ -12,6 +12,7 @@ import Foundation
     private let queue = DispatchQueue(label: "amber.gateway.control")
     private var server: UnixSocketServer?
     private var wantsToListen = false
+    private var resolvedApprovalIds: [String] = []
 
     /// The task board as the phone sees it; set by the live app (it knows the scheduled runs in flight).
     var board: (@MainActor () -> [AmberControl.BoardItem])?
@@ -29,7 +30,8 @@ import Foundation
         do {
             if let dialogue, try !dialogue.acquireWriter() { return }
             try paths.ensureDirectories()
-            let server = UnixSocketServer(path: paths.amberSocket.path, queue: queue, respond: Self.bridge { [weak self] in await self?.handle($0) })
+            let server = UnixSocketServer(path: paths.amberSocket.path, queue: queue,
+                maxRequestSize: AmberControl.maxDialogueRequestBytes, respond: Self.bridge { [weak self] in await self?.handle($0) })
             try server.start()
             self.server = server
         } catch {
@@ -71,7 +73,12 @@ import Foundation
     func handle(_ data: Data) async -> Data? {
         let response: AmberControl.Response
         if let request = try? GatewayJSON.decoder().decode(AmberControl.Request.self, from: data) {
-            response = await handle(request)
+            let hasAttachments = request.action == .dialogueMessageWithAttachments || request.action == .dialogueFollowupWithAttachments
+            if !hasAttachments && data.count > UnixSocketServer.maxMessageSize {
+                response = .failure(413, "payload_too_large")
+            } else {
+                response = await handle(request)
+            }
         } else {
             response = .failure(400, "无法识别的请求")
         }
@@ -101,9 +108,14 @@ import Foundation
             } catch {
                 return .failure(400, error.localizedDescription)
             }
-        case .dialogueMessage, .dialogueFollowup, .dialogueStop, .dialogueReceipt, .dialogueEvents:
+        case .dialogueMessage, .dialogueFollowup, .dialogueStop, .dialogueReceipt, .dialogueEvents,
+             .dialogueMessageWithAttachments, .dialogueFollowupWithAttachments:
             guard let dialogue else { return .failure(503, "本地对话执行器不可用") }
             return dialogue.handleControl(request)
+        case .pendingApprovals:
+            return pendingApprovalsResponse()
+        case .resolveApproval:
+            return await resolveApproval(request)
         }
     }
 
@@ -132,7 +144,9 @@ import Foundation
             if let error = scheduler.runNow(id) { return .failure(409, error) }
             return AmberControl.Response(status: 200, schedule: scheduler.tasks.first { $0.id == id }.map { Self.summary($0, scheduler) })
         case .decide, .board, .getSoul, .putSoul,
-             .dialogueMessage, .dialogueFollowup, .dialogueStop, .dialogueReceipt, .dialogueEvents:
+             .dialogueMessage, .dialogueFollowup, .dialogueStop, .dialogueReceipt, .dialogueEvents,
+             .dialogueMessageWithAttachments, .dialogueFollowupWithAttachments,
+             .pendingApprovals, .resolveApproval:
             return .failure(400, "无法识别的请求")
         }
     }
@@ -213,7 +227,9 @@ import Foundation
                 requiresLocalApproval: true
             )
         }
-        guard await tasks.decideFromNotification(runID: run.id, toolID: call, allow: allow) else {
+        let applied = await tasks.resolveRemoteDecision(runID: run.id, toolID: call, allow: allow)
+        guard applied == .applied else {
+            if applied == .storageFailed { return .failure(500, "无法保存审批决定，请重试") }
             audit.record("amber-decision-result", [
                 "task": key,
                 "run": run.id.uuidString.lowercased(),
@@ -226,6 +242,7 @@ import Foundation
             ])
             return .failure(409, "这次审批已经结束")
         }
+        rememberResolvedApproval(unifiedApprovalId(runID: run.id, toolCallId: call))
         audit.record("amber-decision-result", [
             "task": key,
             "run": run.id.uuidString.lowercased(),
@@ -237,5 +254,121 @@ import Foundation
             "device": request.deviceName ?? ""
         ])
         return AmberControl.Response(status: 200)
+    }
+
+    private func unifiedApprovalId(runID: UUID, toolCallId: String) -> String {
+        "mac_\(runID.uuidString.lowercased())_\(toolCallId)"
+    }
+
+    private func rememberResolvedApproval(_ id: String) {
+        guard !resolvedApprovalIds.contains(id) else { return }
+        resolvedApprovalIds.append(id)
+        if resolvedApprovalIds.count > 256 { resolvedApprovalIds.removeFirst() }
+    }
+
+    private func pendingApprovalsResponse() -> AmberControl.Response {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        var items: [DesktopPendingApprovalItem] = []
+        for run in tasks.records where run.status == .waiting {
+            guard let approval = run.approval else { continue }
+            let question = approval.question
+            let meta = DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments)
+            let sessionKey = "amber:\(run.id.uuidString.lowercased())"
+            items.append(
+                DesktopPendingApprovalItem(
+                    id: unifiedApprovalId(runID: run.id, toolCallId: approval.id),
+                    kind: question == nil ? "tool_approval" : "ask_user",
+                    sessionId: sessionKey,
+                    workItemId: run.id.uuidString.lowercased(),
+                    toolCallId: approval.id,
+                    toolName: approval.name,
+                    detail: question?.question ?? meta.targetSummary ?? approval.arguments,
+                    highRisk: meta.riskLevel == .l3 || meta.requiresLocalApproval,
+                    riskLevel: meta.riskLevel.rawValue,
+                    requiresLocalApproval: meta.requiresLocalApproval,
+                    sourceDeviceId: nil,
+                    sourcePlatform: "macos",
+                    question: question?.question,
+                    options: question?.options,
+                    createdAtMs: Int64(run.createdAt.timeIntervalSince1970 * 1_000),
+                    expiresAtMs: nil
+                )
+            )
+        }
+        let payload = DesktopPendingApprovalsResponse(items: items, serverTimeMs: nowMs)
+        guard let data = try? JSONEncoder().encode(payload),
+              let raw = String(data: data, encoding: .utf8) else {
+            return .failure(500, "encode_failed")
+        }
+        return AmberControl.Response(status: 200, rawJSON: raw)
+    }
+
+    private func resolveApproval(_ request: AmberControl.Request) async -> AmberControl.Response {
+        guard let approvalId = request.approvalId?.trimmingCharacters(in: .whitespacesAndNewlines), !approvalId.isEmpty else {
+            return .failure(400, "invalid_approval_id")
+        }
+        guard let rawBody = request.rawBody,
+              let bodyData = rawBody.data(using: .utf8),
+              let req = try? JSONDecoder().decode(DesktopApprovalResolveRequest.self, from: bodyData) else {
+            return .failure(400, "invalid_resolve_request")
+        }
+        let decision = req.decision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard ["approve", "deny", "answer"].contains(decision) else {
+            return .failure(400, "invalid_decision")
+        }
+
+        let matches = tasks.records.filter { rec in
+            guard rec.status == .waiting, let app = rec.approval else { return false }
+            return unifiedApprovalId(runID: rec.id, toolCallId: app.id) == approvalId || app.id == approvalId
+        }
+        guard matches.count <= 1 else { return .failure(409, "ambiguous_approval_id") }
+        guard let run = matches.first, let approval = run.approval else {
+            if resolvedApprovalIds.contains(approvalId) {
+                let res = DesktopApprovalResolveResponse(resolved: true, id: approvalId, status: "already_resolved")
+                if let data = try? JSONEncoder().encode(res), let raw = String(data: data, encoding: .utf8) {
+                    return AmberControl.Response(status: 200, rawJSON: raw)
+                }
+            }
+            return .failure(404, "approval_not_found")
+        }
+
+        let askUser = approval.question != nil
+        if askUser && decision == "approve" { return .failure(400, "ask_user_requires_answer_or_deny") }
+        if !askUser && decision == "answer" { return .failure(400, "tool_approval_requires_approve_or_deny") }
+        let answer = req.answer.map { String(DesktopHistoryRedaction.redact($0).trimmingCharacters(in: .whitespacesAndNewlines).prefix(4_000)) }
+        if decision == "answer" && answer?.isEmpty != false { return .failure(400, "empty_answer") }
+        let allow = decision != "deny"
+        let meta = DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments)
+        if allow && meta.requiresLocalApproval {
+            return .failure(
+                403,
+                "高风险操作（\(meta.riskLevel.rawValue)）只能在 Mac 本机核对后批准",
+                riskLevel: meta.riskLevel.rawValue,
+                targetDevice: meta.targetDevice,
+                targetSummary: meta.targetSummary,
+                diffPreview: meta.diffPreview,
+                requiresLocalApproval: true
+            )
+        }
+        let canonicalId = unifiedApprovalId(runID: run.id, toolCallId: approval.id)
+        let result = await tasks.resolveRemoteDecision(runID: run.id, toolID: approval.id, allow: allow,
+                                                       answer: decision == "answer" ? answer : nil)
+        let statusText: String
+        switch result {
+        case .applied:
+            statusText = decision == "answer" ? "answered" : (allow ? "approved" : "denied")
+            rememberResolvedApproval(approvalId)
+            rememberResolvedApproval(canonicalId)
+        case .stale where resolvedApprovalIds.contains(canonicalId): statusText = "already_resolved"
+        case .stale: return .failure(404, "approval_not_found")
+        case .busy: return .failure(409, "approval_in_progress")
+        case .storageFailed: return .failure(500, "approval_persist_failed")
+        }
+        let res = DesktopApprovalResolveResponse(resolved: true, id: approvalId, status: statusText)
+        guard let data = try? JSONEncoder().encode(res),
+              let raw = String(data: data, encoding: .utf8) else {
+            return .failure(500, "encode_failed")
+        }
+        return AmberControl.Response(status: 200, rawJSON: raw)
     }
 }

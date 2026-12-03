@@ -4,10 +4,13 @@ import Foundation
 /// (listening on `GatewayPaths.amberSocket`) owns the tasks and decides. One JSON request, one JSON reply.
 public enum AmberControl {
     public static let timeout: TimeInterval = 5
+    public static let maxDialogueRequestBytes = 12 * 1024 * 1024
 
     public enum Action: String, Codable, Sendable {
         case decide, listSchedules, createSchedule, setScheduleEnabled, runSchedule, board, getSoul, putSoul
         case dialogueMessage, dialogueFollowup, dialogueStop, dialogueReceipt, dialogueEvents
+        case dialogueMessageWithAttachments, dialogueFollowupWithAttachments
+        case pendingApprovals, resolveApproval
     }
 
     public struct SoulSnapshot: Codable, Sendable, Equatable, Identifiable {
@@ -148,22 +151,28 @@ public enum AmberControl {
         /// `/v2/dialogue/*` & `/v2/work-items/{id}/*` pass-through fields.
         public var gatewayId: String?
         public var dialogueVersion: String?
+        public var dialogueFeatures: String?
+        public var attachmentFingerprint: String?
         public var workItemId: String?
         public var requestId: String?
         public var rawBody: String?
         public var after: Int64?
         public var limit: Int?
+        public var approvalId: String?
 
         public init(action: Action, sessionKey: String? = nil, toolCallId: String? = nil, allow: Bool? = nil,
                     scheduleId: String? = nil, enabled: Bool? = nil, draft: ScheduleDraft? = nil,
                     deviceName: String? = nil, deviceId: String? = nil, soulPut: SoulPutRequest? = nil,
-                    dialogueVersion: String? = nil, workItemId: String? = nil, requestId: String? = nil,
-                    rawBody: String? = nil, after: Int64? = nil, limit: Int? = nil) {
+                    dialogueVersion: String? = nil, dialogueFeatures: String? = nil, workItemId: String? = nil, requestId: String? = nil,
+                    rawBody: String? = nil, after: Int64? = nil, limit: Int? = nil, attachmentFingerprint: String? = nil,
+                    approvalId: String? = nil) {
             self.action = action; self.sessionKey = sessionKey; self.toolCallId = toolCallId; self.allow = allow
             self.scheduleId = scheduleId; self.enabled = enabled; self.draft = draft
             self.deviceName = deviceName; self.deviceId = deviceId; self.soulPut = soulPut
-            self.dialogueVersion = dialogueVersion; self.workItemId = workItemId; self.requestId = requestId
+            self.dialogueVersion = dialogueVersion; self.dialogueFeatures = dialogueFeatures; self.workItemId = workItemId; self.requestId = requestId
             self.rawBody = rawBody; self.after = after; self.limit = limit
+            self.attachmentFingerprint = attachmentFingerprint
+            self.approvalId = approvalId
         }
     }
 
@@ -281,15 +290,17 @@ public enum AmberControl {
         public var requiresLocalApproval: Bool?
         /// Raw JSON payload for contract-exact pass-through responses (e.g. `/v2/dialogue/*`).
         public var rawJSON: String?
+        public var dialogueFeatures: String?
 
         public init(status: Int, error: String? = nil, schedules: [ScheduleSummary]? = nil, schedule: ScheduleSummary? = nil,
                     board: [BoardItem]? = nil, soul: SoulState? = nil, riskLevel: String? = nil,
                     targetDevice: String? = nil, targetSummary: String? = nil, diffPreview: String? = nil,
-                    requiresLocalApproval: Bool? = nil, rawJSON: String? = nil) {
+                    requiresLocalApproval: Bool? = nil, rawJSON: String? = nil, dialogueFeatures: String? = nil) {
             self.status = status; self.error = error; self.schedules = schedules; self.schedule = schedule
             self.board = board; self.soul = soul; self.riskLevel = riskLevel; self.targetDevice = targetDevice
             self.targetSummary = targetSummary; self.diffPreview = diffPreview; self.requiresLocalApproval = requiresLocalApproval
             self.rawJSON = rawJSON
+            self.dialogueFeatures = dialogueFeatures
         }
 
         public static func failure(_ status: Int, _ message: String, riskLevel: String? = nil, targetDevice: String? = nil,

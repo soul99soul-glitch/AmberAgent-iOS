@@ -111,9 +111,9 @@ class DeviceContextSnapshotRoutesTest {
                 assertEquals(200, macSnapshot.status.value)
                 assertEquals(200, client.get("/v2/device-context/snapshot") { bearerAuth(mac.token) }.status.value)
                 assertEquals(200, client.delete("/v2/device-context/snapshot") { bearerAuth(mac.token) }.status.value)
-                val android = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "android", "Phone") as CloudGatewayState.PairResult.Success
+                val linux = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "linux", "Linux") as CloudGatewayState.PairResult.Success
                 val unsupported = client.put("/v2/device-context/snapshot") {
-                    bearerAuth(android.token)
+                    bearerAuth(linux.token)
                     contentType(ContentType.Application.Json)
                     setBody(validSnapshotPayload(now))
                 }

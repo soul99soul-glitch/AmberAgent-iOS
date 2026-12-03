@@ -6,6 +6,7 @@ import os
 extension MacGatewayStore {
     private static let deviceContextLogger = Logger(subsystem: "app.amber.agent", category: "DeviceContext")
     static let deviceContextForegroundThrottleSeconds: TimeInterval = 600
+    static let deviceContextLivePresenceThrottleSeconds: TimeInterval = 60
 
     enum DeviceContextSyncTrigger: Sendable {
         case foreground
@@ -14,7 +15,13 @@ extension MacGatewayStore {
     }
 
     var anyDeviceContextSharingEnabled: Bool {
-        shareCalendarUpcomingEnabled || shareRemindersDueEnabled || shareWorkspaceArtifactsEnabled
+        shareCalendarUpcomingEnabled || shareRemindersDueEnabled || shareWorkspaceArtifactsEnabled || shareLiveDevicePresenceEnabled
+    }
+
+    func setShareLiveDevicePresence(_ enabled: Bool) {
+        shareLiveDevicePresenceEnabled = enabled
+        defaults.set(enabled, forKey: Self.shareLiveDevicePresenceKey)
+        Task { await handleDeviceContextToggleChanged(turnedOff: !enabled) }
     }
 
     func setShareCalendarUpcoming(_ enabled: Bool) {
@@ -36,7 +43,13 @@ extension MacGatewayStore {
     }
 
     func handleForegroundBecameActive() async {
-        guard connection != nil else { return }
+        async let macRefresh: Void = refreshMacCrossDeviceInbox()
+        await refreshCloudOnForeground()
+        await macRefresh
+    }
+
+    private func refreshCloudOnForeground() async {
+        guard let client else { return }
         if let initialCloudSoulSync {
             await initialCloudSoulSync.value
         } else if endpointRole == .cloud {
@@ -44,9 +57,87 @@ extension MacGatewayStore {
         }
         await flushPendingDeviceContextDeleteIfNeeded()
         await syncDeviceContextIfNeeded(trigger: .foreground)
-        if endpointRole == .cloud {
+        if self.client === client, endpointRole == .cloud {
             await syncCloudMemoryIfNeeded(trigger: .foreground, observedRev: nil)
+            _ = await syncCloudTodos()
+            await refreshPendingCrossDeviceApprovals()
+            await refreshIncomingHandoffs()
             await pollCloudDialogueCatchUp()
+        }
+    }
+
+    private func refreshMacCrossDeviceInbox() async {
+        guard let macSlot, macSlot.connection != nil else { return }
+        await macSlot.refreshPendingCrossDeviceApprovals()
+        await macSlot.refreshIncomingHandoffs()
+    }
+
+    @discardableResult
+    func reportLiveDevicePresence(
+        foregroundState: String,
+        trigger: DeviceContextSyncTrigger,
+        activeSummary: String? = nil,
+        now: Date = Date()
+    ) async -> Bool {
+        guard endpointRole == .cloud, shareLiveDevicePresenceEnabled, let client else { return false }
+        let previous = deviceContextMutationTask
+        let operation = Task { @MainActor in
+            await previous?.value
+            return await performLivePresenceReport(foregroundState: foregroundState, trigger: trigger,
+                                                   activeSummary: activeSummary, now: now, client: client)
+        }
+        deviceContextMutationTask = Task { _ = await operation.value }
+        return await operation.value
+    }
+
+    private func performLivePresenceReport(
+        foregroundState: String, trigger: DeviceContextSyncTrigger, activeSummary: String?, now: Date, client: MacGatewayClient
+    ) async -> Bool {
+        guard shareLiveDevicePresenceEnabled, self.client === client, let connection, !pendingDeviceContextRemoteDelete else {
+            return false
+        }
+        if trigger == .foreground,
+           lastLivePresenceState == foregroundState,
+           let lastPush = lastLivePresencePushAt,
+           now.timeIntervalSince(lastPush) < Self.deviceContextLivePresenceThrottleSeconds {
+            return false
+        }
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let rawLevel = UIDevice.current.batteryLevel
+        let batteryPercent: Int? = rawLevel >= 0 ? Int((rawLevel * 100).rounded()) : nil
+        let charging: Bool? = {
+            switch UIDevice.current.batteryState {
+            case .charging, .full: return true
+            case .unplugged: return false
+            default: return nil
+            }
+        }()
+        let networkType = IOSNetworkTypeProbe.shared.snapshot()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1_000)
+        let cleanSummary = activeSummary.map { Self.truncatedRedacted($0, maxLength: 200) }
+        let payload = IOSDeviceContextSnapshotPayload(
+            deviceId: connection.deviceId,
+            capturedAtEpochMs: nowMs,
+            ttlSeconds: 3_600,
+            domains: nil,
+            platform: "ios",
+            foregroundState: foregroundState,
+            batteryPercent: batteryPercent,
+            charging: charging,
+            networkType: networkType,
+            lastActiveAtMs: foregroundState == "active" ? nowMs : nil,
+            activeSummary: cleanSummary?.isEmpty == false ? cleanSummary : nil
+        )
+        do {
+            let meta = try await client.putDeviceContextSnapshot(payload)
+            guard self.client === client, shareLiveDevicePresenceEnabled else { return false }
+            deviceContextMetadata = meta
+            lastLivePresencePushAt = now
+            lastLivePresenceState = foregroundState
+            return true
+        } catch {
+            _ = forgetIfRevoked(error, for: client)
+            return false
         }
     }
 
@@ -60,7 +151,9 @@ extension MacGatewayStore {
     func refreshDeviceContextMetadata() async {
         guard let client else { return }
         do {
-            deviceContextMetadata = try await client.getDeviceContextSnapshotMetadata()
+            let updated = try await client.getDeviceContextSnapshotMetadata()
+            guard self.client === client, anyDeviceContextSharingEnabled else { return }
+            deviceContextMetadata = updated
         } catch {
             if forgetIfRevoked(error, for: client) { return }
         }
@@ -72,20 +165,22 @@ extension MacGatewayStore {
     }
 
     func handleDeviceContextToggleChanged(turnedOff: Bool, now: Date = Date()) async {
-        if !anyDeviceContextSharingEnabled {
-            if turnedOff {
-                await deleteRemoteDeviceContextWithQueue()
-            }
-            return
+        if turnedOff {
+            await deleteRemoteDeviceContextWithQueue()
+        } else {
+            await flushPendingDeviceContextDeleteIfNeeded()
         }
+        guard anyDeviceContextSharingEnabled else { return }
         await syncDeviceContextIfNeeded(trigger: .toggleChanged, now: now)
     }
 
     func deleteRemoteDeviceContextWithQueue() async {
         // Remote PUT and DELETE must keep user intent order across suspension points.
+        let expectedClient = client
         let previous = deviceContextMutationTask
         let operation = Task { @MainActor in
             await previous?.value
+            guard self.client === expectedClient else { return }
             await performDeviceContextDelete()
         }
         deviceContextMutationTask = operation
@@ -94,6 +189,8 @@ extension MacGatewayStore {
 
     private func performDeviceContextDelete() async {
         lastDeviceContextPushAt = nil
+        lastLivePresencePushAt = nil
+        lastLivePresenceState = nil
         guard let client else {
             markPendingDeviceContextDelete()
             return
@@ -131,9 +228,11 @@ extension MacGatewayStore {
         remindersOverride: [IOSDeviceContextSnapshotPayload.ReminderItem]? = nil,
         artifactsOverride: [IOSWorkspaceArtifactRecord]? = nil
     ) async -> Bool {
+        guard let expectedClient = client else { return false }
         let previous = deviceContextMutationTask
         let operation = Task { @MainActor in
             await previous?.value
+            guard self.client === expectedClient else { return false }
             return await performDeviceContextSync(trigger: trigger, now: now,
                 calendarOverride: calendarOverride, remindersOverride: remindersOverride,
                 artifactsOverride: artifactsOverride)
@@ -149,8 +248,8 @@ extension MacGatewayStore {
         remindersOverride: [IOSDeviceContextSnapshotPayload.ReminderItem]?,
         artifactsOverride: [IOSWorkspaceArtifactRecord]?
     ) async -> Bool {
-        guard anyDeviceContextSharingEnabled,
-              UIApplication.shared.applicationState == .active else {
+        guard anyDeviceContextSharingEnabled, !pendingDeviceContextRemoteDelete,
+              isApplicationForeground() else {
             return false
         }
         if trigger == .foreground,
@@ -168,7 +267,7 @@ extension MacGatewayStore {
             includeReminders: shareRemindersDueEnabled && remindersOverride == nil,
             now: now
         )
-        guard UIApplication.shared.applicationState == .active, self.client === client else { return false }
+        guard isApplicationForeground(), self.client === client else { return false }
         let calendarItems = shareCalendarUpcomingEnabled ? (calendarOverride ?? fetched.calendar) : nil
         let reminderItems = shareRemindersDueEnabled ? (remindersOverride ?? fetched.reminders) : nil
         let artifactRecords = shareWorkspaceArtifactsEnabled
@@ -180,7 +279,8 @@ extension MacGatewayStore {
             calendarItems: calendarItems,
             reminderItems: reminderItems,
             artifactRecords: artifactRecords,
-            now: now
+            includeLivePresence: shareLiveDevicePresenceEnabled,
+            now: max(now, Date())
         )
         do {
             let meta = try await client.putDeviceContextSnapshot(payload)
@@ -209,6 +309,12 @@ extension MacGatewayStore {
         reminderItems: [IOSDeviceContextSnapshotPayload.ReminderItem]?,
         artifactRecords: [IOSWorkspaceArtifactRecord]?,
         ttlSeconds: Int64 = 86_400,
+        includeLivePresence: Bool = false,
+        foregroundState: String? = nil,
+        batteryPercent: Int? = nil,
+        charging: Bool? = nil,
+        networkType: String? = nil,
+        activeSummary: String? = nil,
         now: Date = Date()
     ) -> IOSDeviceContextSnapshotPayload {
         let truncatedCal = calendarItems.map { items in
@@ -251,15 +357,23 @@ extension MacGatewayStore {
                     }
             )
         }
+        let nowMs = Int64(now.timeIntervalSince1970 * 1_000)
         return IOSDeviceContextSnapshotPayload(
             deviceId: deviceId,
-            capturedAtEpochMs: Int64(now.timeIntervalSince1970 * 1_000),
+            capturedAtEpochMs: nowMs,
             ttlSeconds: min(max(ttlSeconds, 900), 86_400),
             domains: IOSDeviceContextSnapshotPayload.Domains(
                 calendarUpcoming: truncatedCal,
                 remindersDue: truncatedRem,
                 workspaceArtifacts: truncatedArt
-            )
+            ),
+            platform: includeLivePresence ? "ios" : nil,
+            foregroundState: includeLivePresence ? (foregroundState ?? "active") : nil,
+            batteryPercent: includeLivePresence ? batteryPercent : nil,
+            charging: includeLivePresence ? charging : nil,
+            networkType: includeLivePresence ? (networkType ?? IOSNetworkTypeProbe.shared.snapshot()) : nil,
+            lastActiveAtMs: includeLivePresence ? nowMs : nil,
+            activeSummary: includeLivePresence ? activeSummary.map { truncatedRedacted($0, maxLength: 200) } : nil
         )
     }
 

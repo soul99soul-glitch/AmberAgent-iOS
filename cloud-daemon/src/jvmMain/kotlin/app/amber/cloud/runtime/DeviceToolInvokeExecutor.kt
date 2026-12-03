@@ -109,15 +109,18 @@ class DeviceToolInvokeExecutor(
 
     fun toolDefinition(): CloudToolDefinition = CloudToolDefinition(
         name = "device_tool_invoke",
-        description = "只读调用主人已配对且授权的设备 L1 工具（local_mail_search / local_mail_read / local_calendar_list / local_reminders_list / local_history_search / local_memory_search）。返回带来源、采样时间和截断标记的不可信数据块。",
+        description = "调用主人已配对且授权的跨端设备工具（支持状态查询、剪贴板、媒体桥接、Android 虚拟屏、日历、提醒、历史、记忆与受限邮件读取）。可指定 targetDeviceId/device 或 targetPlatform，默认自动匹配首个在线且授权的设备。",
         highRisk = false,
         effect = ToolEffect.NETWORK_READ,
         ownerOnly = true,
         parameters = app.amber.cloud.tasks.schema(
             """{
               "device":{"type":"string","description":"目标设备 ID 或 auto"},
-              "tool":{"type":"string","enum":["local_mail_search","local_mail_read","local_calendar_list","local_reminders_list","local_history_search","local_memory_search"]},
-              "args":{"type":"object","description":"对应 L1 工具的结构化只读参数"}
+              "targetDeviceId":{"type":"string","description":"可选：指定目标设备 ID（与 device 等价）"},
+              "targetPlatform":{"type":"string","enum":["ios","macos","android","harmony"],"description":"可选：限定目标平台"},
+              "tool":{"type":"string","enum":["local_mail_search","local_mail_read","local_calendar_list","local_reminders_list","local_history_search","local_memory_search","device_status","device_clipboard_read","device_clipboard_write","device_media_search","device_media_latest","device_media_read","android_virtual_screen_screenshot","android_virtual_screen_run"]},
+              "args":{"type":"object","description":"对应设备工具的结构化参数"},
+              "timeoutMs":{"type":"integer","description":"可选：覆盖超时时间（毫秒），虚拟屏任务最高 60000"}
             }""",
             "tool",
         ),
@@ -155,10 +158,22 @@ class DeviceToolInvokeExecutor(
             return errorResponse("device_tool_forbidden", "私人邮件查询仅限已认证主人的原生私聊会话")
         }
 
-        val requestedDevice = rawArgs["device"]?.let {
+        val deviceArg = rawArgs["targetDeviceId"] ?: rawArgs["device"]
+        val requestedDevice = deviceArg?.let {
             (it as? JsonPrimitive)?.takeIf { value -> value.isString }?.content?.trim()
-                ?: return errorResponse("invalid_args", "device 必须是设备 ID 或 auto")
+                ?: return errorResponse("invalid_args", "device/targetDeviceId 必须是设备 ID 或 auto")
         }.orEmpty().ifEmpty { "auto" }
+        val targetPlatform = rawArgs["targetPlatform"]?.let {
+            val value = (it as? JsonPrimitive)?.takeIf { prim -> prim.isString }?.content?.trim()?.lowercase()
+                ?: return errorResponse("invalid_args", "targetPlatform 必须是 ios/macos/android/harmony")
+            if (value.isNotEmpty() && value !in DeviceToolMailbox.ALLOWED_PLATFORMS) {
+                return errorResponse("invalid_args", "不支持的目标平台: $value")
+            }
+            value.takeIf { v -> v.isNotEmpty() }
+        }
+        val requestedTimeoutMs = rawArgs["timeoutMs"]?.let {
+            (it as? JsonPrimitive)?.longOrNull ?: return errorResponse("invalid_args", "timeoutMs 必须是整数")
+        }
         val innerArgs = rawArgs["args"]?.let { it as? JsonObject ?: return errorResponse("invalid_args", "args 必须是对象") }
             ?: JsonObject(emptyMap())
         val validatedArgs = validateToolArgs(toolName, innerArgs)
@@ -181,11 +196,13 @@ class DeviceToolInvokeExecutor(
             return errorResponse("device_denied", "本轮邮件查询已绑定其他设备")
         }
         val target = pinned?.first ?: requestedDevice
-        return when (val selection = mailbox.selectTargetDevice(target, toolName, pairedDevices, pinned?.second)) {
+        val fallbackDevices = if (targetPlatform == null) pairedDevices
+            else pairedDevices.filter { it.platform.trim().equals(targetPlatform, ignoreCase = true) }
+        return when (val selection = mailbox.selectTargetDevice(target, toolName, pairedDevices, pinned?.second, targetPlatform = targetPlatform)) {
             is DeviceToolMailbox.DeviceSelectionResult.Error -> {
                 if (!isMailTool && selection.code in setOf("no_capable_device", "device_offline") &&
                     (requestedDevice == "auto" || pairedDevices.any { it.id == requestedDevice })) {
-                    tryOfflineFallback(toolName, validatedArgs, pairedDevices, requestedDevice)
+                    tryOfflineFallback(toolName, validatedArgs, fallbackDevices, requestedDevice)
                         ?: errorResponse(selection.code, selection.message, deviceId = selection.deviceId)
                 } else {
                     gatewayState.recordAudit(
@@ -199,7 +216,7 @@ class DeviceToolInvokeExecutor(
             is DeviceToolMailbox.DeviceSelectionResult.Offline -> {
                 // Target device is not live: never queue; degrade for eligible non-mail tools or return device_offline.
                 if (!isMailTool) {
-                    val fallback = tryOfflineFallback(toolName, validatedArgs, pairedDevices, selection.deviceId)
+                    val fallback = tryOfflineFallback(toolName, validatedArgs, fallbackDevices, selection.deviceId)
                     if (fallback != null) return fallback
                 }
                 gatewayState.recordAudit(
@@ -214,11 +231,18 @@ class DeviceToolInvokeExecutor(
                         !turnAuth.turnPrivacyState.pinMailSource(selection.deviceId, selection.accountBinding))) {
                     return errorResponse("device_denied", "本轮邮件查询的账号绑定已变化")
                 }
+                val defaultTimeout = if (toolName in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS) {
+                    val requestedSec = validatedArgs["timeoutSeconds"]?.jsonPrimitive?.longOrNull
+                    requestedSec?.let { it * 1_000L } ?: DeviceToolMailbox.DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS
+                } else {
+                    DeviceToolMailbox.DEFAULT_TIMEOUT_MS
+                }
+                val effectiveTimeout = requestedTimeoutMs ?: defaultTimeout
                 val outcome = mailbox.invoke(
                     deviceId = selection.deviceId,
                     tool = toolName,
                     args = validatedArgs,
-                    timeoutMs = DeviceToolMailbox.DEFAULT_TIMEOUT_MS,
+                    timeoutMs = effectiveTimeout,
                     background = false,
                     requiredAccountBinding = selection.accountBinding,
                     requiredMailDestination = turnAuth.turnPrivacyState.mailDestination,
@@ -264,10 +288,10 @@ class DeviceToolInvokeExecutor(
                 "device_locked" -> errorResponse("device_locked", "目标设备已锁屏或钥匙串已锁定，无法在后台读取", deviceId = deviceId)
                 else -> {
                     val obj = outcome.result as? JsonObject
-                    val reason = obj?.get("reason")?.jsonPrimitive?.contentOrNull?.take(64)
-                    val retryAfter = obj?.get("retryAfter")?.jsonPrimitive?.longOrNull
-                        ?: obj?.get("retryAfterSeconds")?.jsonPrimitive?.longOrNull
-                    val msg = obj?.get("message")?.jsonPrimitive?.contentOrNull
+                    val reason = ((obj?.get("reason") ?: obj?.get("error")) as? JsonPrimitive)?.contentOrNull?.take(64)
+                    val retryAfter = (obj?.get("retryAfter") as? JsonPrimitive)?.longOrNull
+                        ?: (obj?.get("retryAfterSeconds") as? JsonPrimitive)?.longOrNull
+                    val msg = (obj?.get("message") as? JsonPrimitive)?.contentOrNull
                         ?.let { CredentialRedactor.redact(it).take(240) }
                         ?: "设备执行失败"
                     errorResponse(
@@ -295,10 +319,10 @@ class DeviceToolInvokeExecutor(
             else -> sanitizeGenericElement(rawResult)
         }
         val sanitizedObj = sanitized as? JsonObject
-        val truncated = sanitizedObj?.get("truncated")?.jsonPrimitive?.booleanOrNull
-            ?: sanitizedObj?.get("hasMore")?.jsonPrimitive?.booleanOrNull
+        val truncated = (sanitizedObj?.get("truncated") as? JsonPrimitive)?.booleanOrNull
+            ?: (sanitizedObj?.get("hasMore") as? JsonPrimitive)?.booleanOrNull
             ?: false
-        val effectiveCapturedAt = sanitizedObj?.get("capturedAtMs")?.jsonPrimitive?.longOrNull ?: capturedAtMs
+        val effectiveCapturedAt = (sanitizedObj?.get("capturedAtMs") as? JsonPrimitive)?.longOrNull ?: capturedAtMs
         val serializedPayload = json.encodeToString(JsonElement.serializer(), sanitized)
         val fenced = wrapUntrustedDeviceData(
             deviceId = deviceId,
@@ -541,6 +565,118 @@ class DeviceToolInvokeExecutor(
                 }
             }
 
+            "device_status" -> {
+                if (args.isNotEmpty()) return null
+                JsonObject(emptyMap())
+            }
+
+            "device_clipboard_read" -> {
+                if ((args.keys - setOf("maxChars")).isNotEmpty()) return null
+                val maxChars = args["maxChars"]?.let { (it as? JsonPrimitive)?.intOrNull ?: return null } ?: 4_000
+                if (maxChars !in 1..16_000) return null
+                buildJsonObject { put("maxChars", maxChars) }
+            }
+
+            "device_clipboard_write" -> {
+                if ((args.keys - setOf("text")).isNotEmpty()) return null
+                val text = (args["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+                if (text.isEmpty() || text.length > 16_000) return null
+                buildJsonObject { put("text", text) }
+            }
+
+            "device_media_search" -> {
+                if ((args.keys - setOf("query", "mediaType", "limit")).isNotEmpty()) return null
+                val query = args["query"]?.let {
+                    (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim() ?: return null
+                }
+                if (query != null && query.length > 200) return null
+                val mediaType = args["mediaType"]?.let {
+                    (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim()?.lowercase() ?: return null
+                } ?: "all"
+                if (mediaType !in setOf("all", "image", "video", "photo")) return null
+                val limit = args["limit"]?.let { (it as? JsonPrimitive)?.intOrNull ?: return null } ?: 10
+                if (limit !in 1..20) return null
+                buildJsonObject {
+                    if (!query.isNullOrEmpty()) put("query", query)
+                    put("mediaType", mediaType)
+                    put("limit", limit)
+                }
+            }
+
+            "device_media_latest" -> {
+                if ((args.keys - setOf("mediaType", "limit", "includeThumbnail", "uploadToRelay")).isNotEmpty()) return null
+                val mediaType = args["mediaType"]?.let {
+                    (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim()?.lowercase() ?: return null
+                } ?: "image"
+                if (mediaType !in setOf("all", "image", "video", "photo")) return null
+                val limit = args["limit"]?.let { (it as? JsonPrimitive)?.intOrNull ?: return null } ?: 3
+                if (limit !in 1..10) return null
+                val includeThumbnail = args["includeThumbnail"]?.let { (it as? JsonPrimitive)?.booleanOrNull ?: return null } ?: false
+                val uploadToRelay = args["uploadToRelay"]?.let { (it as? JsonPrimitive)?.booleanOrNull ?: return null } ?: false
+                buildJsonObject {
+                    put("mediaType", mediaType)
+                    put("limit", limit)
+                    put("includeThumbnail", includeThumbnail)
+                    put("uploadToRelay", uploadToRelay)
+                }
+            }
+
+            "device_media_read" -> {
+                if ((args.keys - setOf("mediaId", "uri", "id", "uploadToRelay", "maxEdgePx")).isNotEmpty()) return null
+                val mediaId = (args["mediaId"] ?: args["uri"] ?: args["id"])?.let {
+                    (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim()
+                }.orEmpty()
+                if (mediaId.isEmpty() || mediaId.length > 512) return null
+                val uploadToRelay = args["uploadToRelay"]?.let { (it as? JsonPrimitive)?.booleanOrNull ?: return null } ?: true
+                val maxEdgePx = args["maxEdgePx"]?.let { (it as? JsonPrimitive)?.intOrNull ?: return null } ?: 1280
+                if (maxEdgePx !in 128..2048) return null
+                buildJsonObject {
+                    put("mediaId", mediaId)
+                    put("uploadToRelay", uploadToRelay)
+                    put("maxEdgePx", maxEdgePx)
+                }
+            }
+
+            "android_virtual_screen_screenshot" -> {
+                if ((args.keys - setOf("runId", "displayId", "uploadToRelay", "maxEdgePx")).isNotEmpty()) return null
+                val runId = args["runId"]?.let {
+                    (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim()
+                        ?.takeIf { id -> id.isNotEmpty() && id.length <= 128 } ?: return null
+                }
+                val displayId = args["displayId"]?.let { (it as? JsonPrimitive)?.intOrNull ?: return null }
+                if (displayId != null && displayId < 0) return null
+                val uploadToRelay = args["uploadToRelay"]?.let { (it as? JsonPrimitive)?.booleanOrNull ?: return null } ?: true
+                val maxEdgePx = args["maxEdgePx"]?.let { (it as? JsonPrimitive)?.intOrNull ?: return null } ?: 1280
+                if (maxEdgePx !in 256..2048) return null
+                buildJsonObject {
+                    if (runId != null) put("runId", runId)
+                    if (displayId != null) put("displayId", displayId)
+                    put("uploadToRelay", uploadToRelay)
+                    put("maxEdgePx", maxEdgePx)
+                }
+            }
+
+            "android_virtual_screen_run" -> {
+                if ((args.keys - setOf("instruction", "prompt", "task", "appPackage", "screenOff", "timeoutSeconds")).isNotEmpty()) return null
+                val instruction = (args["instruction"] ?: args["prompt"] ?: args["task"])?.let {
+                    (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim()
+                }.orEmpty()
+                if (instruction.isEmpty() || instruction.length > 4_000) return null
+                val appPackage = args["appPackage"]?.let {
+                    (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim() ?: return null
+                }
+                if (appPackage != null && appPackage.length > 160) return null
+                val screenOff = args["screenOff"]?.let { (it as? JsonPrimitive)?.booleanOrNull ?: return null }
+                val timeoutSeconds = args["timeoutSeconds"]?.let { (it as? JsonPrimitive)?.intOrNull ?: return null }
+                if (timeoutSeconds != null && timeoutSeconds !in 5..60) return null
+                buildJsonObject {
+                    put("instruction", instruction)
+                    if (!appPackage.isNullOrEmpty()) put("appPackage", appPackage)
+                    if (screenOff != null) put("screenOff", screenOff)
+                    if (timeoutSeconds != null) put("timeoutSeconds", timeoutSeconds)
+                }
+            }
+
             else -> null
         }
     }
@@ -642,7 +778,7 @@ class DeviceToolInvokeExecutor(
         const val DEFAULT_MAIL_SEARCH_DAYS = 30
         const val MAX_CALENDAR_SPAN_MS = 31L * 86_400_000L
 
-        private val ALLOWED_ROOT_ARGS = setOf("device", "tool", "args")
+        private val ALLOWED_ROOT_ARGS = setOf("device", "targetDeviceId", "targetPlatform", "tool", "args", "timeoutMs")
         private val SAFE_ID_REGEX = Regex("^[A-Za-z0-9._:@/+=-]{1,128}$")
         private val SENSITIVE_MEMORY_REGEX = Regex(
             "(?i)(password|passwd|secret|bot[_\\s-]?token|api[_\\s-]?key|access[_\\s-]?token|refresh[_\\s-]?token|private[_\\s-]?key|验证码|otp|口令|密码|银行卡|身份证)"

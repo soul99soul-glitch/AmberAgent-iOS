@@ -481,6 +481,7 @@ private final class IOSAgentSoulReconciler {
     private var isLocked = false
     private var lockWaiters: [CheckedContinuation<Void, Never>] = []
     private var debounceTask: Task<Void, Never>?
+    private(set) var lastSyncError: String?
 
     private func acquireLock() async {
         if !isLocked {
@@ -533,6 +534,7 @@ private final class IOSAgentSoulReconciler {
         await acquireLock()
         defer { releaseLock() }
         guard gatewayStore.client === client else { return false }
+        lastSyncError = nil
         soulStore.prepareForGatewayIfNeeded(gatewayId)
 
         // Step 1: 有 pendingPush 时先 PUT(local, baseRevision = syncedRevision)，绝不让 forcePull 越过 pending。
@@ -615,6 +617,7 @@ private final class IOSAgentSoulReconciler {
             return false
         } catch {
             guard gatewayStore.client === client else { return false }
+            lastSyncError = error.localizedDescription
             if case MacGatewayError.forbidden = error {
                 _ = gatewayStore.forgetIfRevoked(MacGatewayError.unauthorized, for: client)
             } else {
@@ -690,6 +693,7 @@ private final class IOSAgentSoulReconciler {
                 )
                 return true
             case .badRequest(let reason):
+                lastSyncError = reason
                 // 400：清 pendingPush 并记日志，防止死循环。
                 guard soulStore.currentContent == contentBeforePut else { return false }
                 soulSyncLogger.warning("Soul PUT rejected with 400 (\(reason, privacy: .public)); clearing pendingPush")
@@ -700,6 +704,7 @@ private final class IOSAgentSoulReconciler {
             return false
         } catch {
             guard gatewayStore.client === client else { return false }
+            lastSyncError = error.localizedDescription
             if gatewayStore.forgetIfRevoked(error, for: client) {
                 return false
             }
@@ -710,6 +715,8 @@ private final class IOSAgentSoulReconciler {
 }
 
 extension MacGatewayStore {
+    var crossDeviceSoulSyncError: String? { IOSAgentSoulReconciler.forStore(self).lastSyncError }
+
     func startInitialCloudSoulSync() {
         guard endpointRole == .cloud, let client, initialCloudSoulSync == nil, !hasCheckedCloudSoulOnConnect else { return }
         initialCloudSoulSync = Task { @MainActor [weak self] in

@@ -717,17 +717,19 @@ final class IOSProceduralRuleStore {
         return false
     }
 
-    func syncFromGateway(syncClient: (any IOSProceduralRulesSyncing)?) async {
+    func syncFromGateway(syncClient: (any IOSProceduralRulesSyncing)?, accept: () -> Bool = { true }) async {
         guard let syncClient, !isSyncing else { return }
         isSyncing = true
         defer { isSyncing = false }
         do {
             let remote = try await syncClient.fetchProceduralRules()
+            guard accept() else { return }
             mergeRemoteRules(remote)
             isCloudRulesUnsupported = false
             lastSyncError = nil
         } catch is CancellationError {
         } catch {
+            guard accept() else { return }
             if Self.isNotFoundUnsupportedError(error) {
                 isCloudRulesUnsupported = true
                 lastSyncError = nil

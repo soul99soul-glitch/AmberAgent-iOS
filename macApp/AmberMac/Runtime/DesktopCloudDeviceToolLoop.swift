@@ -37,6 +37,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
     @ObservationIgnored private var lastAnnouncement: Task<Void, Error>?
     @ObservationIgnored private var announcementId = UUID()
     @ObservationIgnored private var needsAnnouncement = true
+    @ObservationIgnored private var seenCallIds: [String] = []
     @ObservationIgnored private let appVersion: String
     @ObservationIgnored private let pollWaitSeconds: Int
     @ObservationIgnored private let backoffSeconds: TimeInterval
@@ -66,12 +67,14 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
     func attach(transport: any DesktopCloudDeviceToolTransport) {
         stop()
         self.transport = transport
+        seenCallIds.removeAll()
         start()
     }
 
     func detach() {
         stop()
         transport = nil
+        seenCallIds.removeAll()
     }
 
     func start() {
@@ -137,6 +140,9 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
                 lastPollAt = Date()
                 for item in items {
                     guard generation == self.generation else { return }
+                    guard !seenCallIds.contains(item.callId) else { continue }
+                    seenCallIds.append(item.callId)
+                    if seenCallIds.count > 256 { seenCallIds.removeFirst() }
                     if item.tool == "local_mail_delta", backgroundTask == nil {
                         // Continue polling while the only background slot is reading Gmail.
                         backgroundTask = Task { @MainActor in

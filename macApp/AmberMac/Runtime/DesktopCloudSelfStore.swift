@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+@preconcurrency import GatewayCore
 import Observation
 
 /// String-keyed secret slot for the cloud device token. `IOSCredentialSideTable` in production,
@@ -231,12 +232,43 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
     private(set) var pairingIssueError: String?
     /// Names of secret slots the cloud confirmed after the last upload.
     private(set) var lastConfiguredSecrets: Set<String>?
+    /// Wave 1 Amber Drop inbox items & paired device capabilities snapshot.
+    private(set) var relayInboxItems: [RelayItemMetadata] = []
+    private(set) var isRefreshingRelay = false
+    private(set) var relayError: String?
+    private(set) var pairedDevicesCapabilities: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = []
+    /// Wave 2 Approve Anywhere, Live Presence, Unified Sync, Remote Screen Peek & Handoff state.
+    var pendingCrossDeviceApprovals: [DesktopPendingApprovalItem] = []
+    var busyCrossDeviceApprovalIds: Set<String> = []
+    @ObservationIgnored var approvalRefreshGeneration = 0
+    @ObservationIgnored var handoffRefreshGeneration = 0
+    var shareLiveDevicePresenceEnabled: Bool = false
+    @ObservationIgnored var lastLivePresencePushAt: Date? = nil
+    @ObservationIgnored var lastLivePresenceState: String? = nil
+    @ObservationIgnored var livePresenceMutation: Task<Bool, Never>?
+    var incomingHandoffs: [HandoffItem] = []
+    var remoteScreenPeekImageData: Data? = nil
+    var remoteScreenPeekDeviceName: String? = nil
+    var remoteScreenPeekStatus: String? = nil
+    var isPeekingRemoteScreen: Bool = false
+    var isSyncingUnifiedData: Bool = false
+    @ObservationIgnored var todoSyncTask: Task<Bool, Never>?
+    var lastUnifiedSyncAt: Date? = nil
+    var lastUnifiedSyncSummary: String? = nil
+    @ObservationIgnored weak var boundPersonalTodoStore: DesktopPersonalTodoStore?
+    @ObservationIgnored var activeConversationHandoffProvider: (@MainActor () -> HandoffCreateRequest?)? = nil
     var pendingPairing: DesktopCloudPairingPayload?
     var notice: Notice?
 
     let deviceToolConsent: DesktopDeviceToolConsentStore
     private(set) var deviceToolLoop: DesktopCloudDeviceToolLoop?
     @ObservationIgnored private var client: DesktopCloudClient?
+    var activeCloudClient: DesktopCloudClient? { client }
+    @discardableResult
+    func handleWave2Error(_ error: Error, for expectedClient: DesktopCloudClient) -> Bool {
+        guard client === expectedClient else { return false }
+        return forgetIfRevoked(error)
+    }
     @ObservationIgnored private var sync: (any DesktopCloudConfigSync)?
     @ObservationIgnored private var rulesSync: (any DesktopCloudRulesSync)?
     @ObservationIgnored private var pairingBootstrapSync: (any DesktopCloudPairingBootstrapSync)?
@@ -247,7 +279,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
     @ObservationIgnored private var poll: Task<Void, Never>?
     @ObservationIgnored private var rulesGeneration = 0
     @ObservationIgnored private var statusGeneration = 0
-    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let tokens: any DesktopCloudTokenStore
     @ObservationIgnored private let settings: DesktopSettings
     @ObservationIgnored private let searchSettings: DesktopSearchSettings
@@ -300,6 +332,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         self.defaults = defaults
         self.tokens = tokens
         self.autoStartDeviceToolLoop = autoStartDeviceToolLoop
+        self.shareLiveDevicePresenceEnabled = defaults.bool(forKey: Self.shareLivePresenceKey)
         self.deviceToolConsent = DesktopDeviceToolConsentStore(defaults: defaults)
         self.soulCoordinator = soulStore.map { DesktopCloudSoulCoordinator(soulStore: $0, defaults: defaults) }
         self.memoryCoordinator = knowledgeStore.map {
@@ -355,8 +388,31 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         ruleSoulRedirectNotice = nil
         dialogueSession?.invalidate()
         let dialogue = DesktopCloudDialogueSession(client: client, connection: connection)
-        dialogue.onRevoked = { [weak self] in _ = self?.forgetIfRevoked(DesktopCloudError.unauthorized) }
+        dialogue.onRevoked = { [weak self] in _ = self?.handleWave2Error(DesktopCloudError.unauthorized, for: client) }
+        dialogue.onApprovalEvent = { [weak self] id, resolved in
+            guard let self, self.client === client else { return }
+            if resolved {
+                self.approvalRefreshGeneration += 1
+                self.pendingCrossDeviceApprovals.removeAll { $0.id == id }
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self, self.client === client else { return }
+                    await self.refreshPendingCrossDeviceApprovals()
+                }
+            }
+        }
         dialogueSession = dialogue
+        pendingCrossDeviceApprovals = []
+        busyCrossDeviceApprovalIds = []
+        incomingHandoffs = []
+        remoteScreenPeekImageData = nil
+        remoteScreenPeekStatus = nil
+        remoteScreenPeekDeviceName = nil
+        isPeekingRemoteScreen = false
+        todoSyncTask?.cancel()
+        todoSyncTask = nil
+        lastLivePresencePushAt = nil
+        lastLivePresenceState = nil
         proactiveSummary = nil
         heartbeatError = nil
         isUpdatingHeartbeat = false
@@ -367,8 +423,7 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         soulCoordinator?.attach(gatewayId: connection.gatewayId, sync: makeSoulSync(client, connection))
         memoryCoordinator?.attach(gatewayId: connection.gatewayId, deviceId: connection.deviceId, sync: makeMemorySync(client, connection))
         let onUnauthorized: () -> Void = { [weak self] in
-            self?.forget()
-            self?.notice = Notice(text: DesktopCloudError.unauthorized.localizedDescription, isError: true)
+            _ = self?.handleWave2Error(DesktopCloudError.unauthorized, for: client)
         }
         soulCoordinator?.onUnauthorized = onUnauthorized
         if let soulCoordinator {
@@ -493,6 +548,10 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
             await refreshRemoteConfig()
             await refreshRules()
             await refreshProactiveSummary()
+            await refreshPendingCrossDeviceApprovals()
+            await refreshIncomingHandoffs()
+            _ = await syncCloudTodos()
+            _ = await reportLiveDevicePresence(foregroundState: NSApp.isActive ? "active" : "background")
         } catch is CancellationError {
         } catch {
             guard self.client === client, generation == statusGeneration else { return }
@@ -1044,6 +1103,171 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
             || draft.modelBaseURL.trimmingCharacters(in: .whitespacesAndNewlines) != remote.model.baseURL
     }
 
+    var currentCloudClient: DesktopCloudClient? { client }
+
+    func refreshRelayInbox(targetSelf: Bool = true) async {
+        guard let client, !isRefreshingRelay else { return }
+        isRefreshingRelay = true
+        defer { if self.client === client { isRefreshingRelay = false } }
+        do {
+            let response = try await client.listRelayItems(since: 0, targetSelf: targetSelf)
+            guard self.client === client else { return }
+            relayInboxItems = response.items
+            relayError = nil
+        } catch {
+            guard self.client === client, !forgetIfRevoked(error) else { return }
+            relayError = error.localizedDescription
+        }
+    }
+
+    func refreshPairedDevicesCapabilities() async {
+        guard let client else { return }
+        do {
+            let list = try await client.fetchDeviceCapabilities()
+            guard self.client === client else { return }
+            pairedDevicesCapabilities = list
+        } catch {
+            guard self.client === client else { return }
+            _ = forgetIfRevoked(error)
+        }
+    }
+
+    func sendClipboardToRelay(targetPlatform: String? = nil, targetDeviceId: String? = nil) async {
+        guard let client else {
+            notice = Notice(text: "请先完成云端配对。", isError: true)
+            return
+        }
+        let text = NSPasteboard.general.string(forType: .string) ?? ""
+        guard !text.isEmpty else {
+            notice = Notice(text: "当前剪贴板里没有可发送的文本。", isError: true)
+            return
+        }
+        do {
+            let meta = try await client.createRelayItem(
+                RelayItemCreateRequest(
+                    kind: "clipboard",
+                    targetDeviceId: targetDeviceId,
+                    targetPlatform: targetPlatform,
+                    mimeType: "text/plain",
+                    text: text,
+                    ttlSeconds: RelayStore.defaultTTLSeconds
+                )
+            )
+            guard self.client === client else { return }
+            notice = Notice(text: "已发送到跨端接力（\(meta.byteSize) 字节，15 分钟内有效）", isError: false)
+            await refreshRelayInbox(targetSelf: false)
+        } catch {
+            guard self.client === client, !forgetIfRevoked(error) else { return }
+            notice = Notice(text: "跨端接力发送失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func receiveRelayItemToClipboard(id: String) async {
+        guard let client else { return }
+        do {
+            let full = try await client.getRelayItem(id: id)
+            guard self.client === client else { return }
+            if let text = full.text, full.dataBase64 == nil || full.kind == "clipboard" {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                notice = Notice(text: "已复制到这台 Mac 的剪贴板。", isError: false)
+            } else if let b64 = full.dataBase64, let data = Data(base64Encoded: b64), data.count <= RelayStore.maxItemBytes {
+                let name = full.filename?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
+                let filename = name.flatMap { $0 == "." || $0 == ".." || $0.utf8.contains(0) ? nil : $0 } ?? "amber-drop"
+                let dir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("AmberDrop", isDirectory: true)
+                    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                let fileURL = dir.appendingPathComponent(filename)
+                try data.write(to: fileURL, options: .atomic)
+                notice = Notice(text: "已接收文件到临时目录：\(fileURL.lastPathComponent)", isError: false)
+            } else {
+                throw DesktopCloudError.invalidResponse
+            }
+        } catch {
+            guard self.client === client, !forgetIfRevoked(error) else { return }
+            notice = Notice(text: "接收接力内容失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func deleteRelayItem(id: String) async {
+        guard let client else { return }
+        do {
+            _ = try await client.deleteRelayItem(id: id)
+            guard self.client === client else { return }
+            relayInboxItems.removeAll { $0.id == id }
+        } catch {
+            guard self.client === client, !forgetIfRevoked(error) else { return }
+            relayError = error.localizedDescription
+        }
+    }
+
+    func executeRelayAgentTool(name: String, argumentsJSON: String) async -> String {
+        guard let client else {
+            return #"{"ok":false,"error":"cloud_not_paired","message":"当前未配对云端，无法使用跨端接力。"}"#
+        }
+        let args = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any]) ?? [:]
+        let encoder = JSONEncoder()
+        func encodeResult(_ object: [String: Any]) -> String {
+            guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+                  let str = String(data: data, encoding: .utf8) else {
+                return #"{"ok":false,"error":"encode_failed"}"#
+            }
+            return str
+        }
+        do {
+            switch name {
+            case "relay_send_to_device":
+                let kind = ((args["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? "clipboard"
+                let mimeType = ((args["mimeType"] as? String) ?? (args["mime_type"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "text/plain"
+                let text = args["text"] as? String
+                let dataBase64 = (args["dataBase64"] as? String) ?? (args["data_base64"] as? String)
+                let targetDeviceId = (args["targetDeviceId"] as? String) ?? (args["target_device_id"] as? String)
+                let targetPlatform = (args["targetPlatform"] as? String) ?? (args["target_platform"] as? String)
+                let filename = args["filename"] as? String
+                let ttlSeconds = (args["ttlSeconds"] as? Int) ?? (args["ttl_seconds"] as? Int)
+                let meta = try await client.createRelayItem(
+                    RelayItemCreateRequest(
+                        kind: kind,
+                        targetDeviceId: targetDeviceId,
+                        targetPlatform: targetPlatform,
+                        mimeType: mimeType,
+                        filename: filename,
+                        text: text,
+                        dataBase64: dataBase64,
+                        ttlSeconds: ttlSeconds
+                    )
+                )
+                let metaData = try encoder.encode(meta)
+                let metaObj = (try? JSONSerialization.jsonObject(with: metaData)) ?? [:]
+                return encodeResult(["ok": true, "item": metaObj])
+            case "relay_list_inbox":
+                let since = (args["since"] as? NSNumber)?.int64Value ?? 0
+                let targetSelf = (args["targetSelf"] as? Bool) ?? (args["target_self"] as? Bool) ?? true
+                let list = try await client.listRelayItems(since: since, targetSelf: targetSelf)
+                let listData = try encoder.encode(list)
+                let listObj = (try? JSONSerialization.jsonObject(with: listData)) ?? [:]
+                return encodeResult(["ok": true, "inbox": listObj])
+            case "relay_receive_item":
+                guard let id = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+                    return encodeResult(["ok": false, "error": "invalid_args", "message": "缺少接力条目 id"])
+                }
+                let full = try await client.getRelayItem(id: id)
+                if (args["copyToClipboard"] as? Bool) == true, let text = full.text, !text.isEmpty {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+                let fullData = try encoder.encode(full)
+                let fullObj = (try? JSONSerialization.jsonObject(with: fullData)) ?? [:]
+                return encodeResult(["ok": true, "item": fullObj])
+            default:
+                return encodeResult(["ok": false, "error": "unsupported_tool"])
+            }
+        } catch {
+            return encodeResult(["ok": false, "error": "relay_failed", "message": error.localizedDescription])
+        }
+    }
+
     /// 401 means the cloud revoked this device: drop the pairing everywhere, with the same explanation.
     @discardableResult
     private func forgetIfRevoked(_ error: Error) -> Bool {
@@ -1070,6 +1294,24 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         isUpdatingHeartbeat = false
         connection = nil
         client = nil
+        relayInboxItems = []
+        pendingCrossDeviceApprovals = []
+        busyCrossDeviceApprovalIds = []
+        incomingHandoffs = []
+        todoSyncTask?.cancel()
+        todoSyncTask = nil
+        remoteScreenPeekImageData = nil
+        remoteScreenPeekStatus = nil
+        remoteScreenPeekDeviceName = nil
+        isPeekingRemoteScreen = false
+        shareLiveDevicePresenceEnabled = false
+        lastLivePresencePushAt = nil
+        lastLivePresenceState = nil
+        defaults.removeObject(forKey: Self.shareLivePresenceKey)
+        defaults.removeObject(forKey: Self.pendingLivePresenceDeleteKey)
+        isRefreshingRelay = false
+        relayError = nil
+        pairedDevicesCapabilities = []
         sync = nil
         rulesSync = nil
         pairingBootstrapSync = nil

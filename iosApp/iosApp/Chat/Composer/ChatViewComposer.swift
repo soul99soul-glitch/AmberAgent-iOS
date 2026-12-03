@@ -877,8 +877,9 @@ extension ChatView {
 
     private func sendEnabled(for text: String) -> Bool {
         if isCloudMainDialogueActive || isUnifiedMacDelegationTargeted {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !trimmed.isEmpty && !composerState.isSubmittingCloudDialogue
+            let hasContent = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                !viewModel.pendingImages.isEmpty || viewModel.pendingSelectedFilePreview != nil
+            return hasContent && !viewModel.isAttachingSelectedFile && !composerState.isSubmittingCloudDialogue
         }
         _ = sharedSettings.revision
         return viewModel.composerSendBlockReason(for: text) == nil
@@ -964,36 +965,110 @@ extension ChatView {
         let store = MacGatewayStore.shared
         guard let targetRole = activeUnifiedDelegationRole else { return }
         let targetSlot = store.slot(for: targetRole)
-        guard let conversationId = currentConversationIdString, targetSlot.client != nil else {
+        guard let conversationId = currentConversationIdString, let targetClient = targetSlot.client else {
             composerState.cloudDialogueErrorMessage = macGatewayL("会话或 \(targetRole.displayName) 配对尚未就绪，草稿已保留")
             return
         }
-        let request = MacGatewayCloudDialogueInputRequest(text: text, conversationId: conversationId)
-        if let error = request.validationError {
+        let pendingImages = viewModel.pendingImages
+        let pendingFile = viewModel.pendingSelectedFilePreview
+        let hasAttachments = !pendingImages.isEmpty || pendingFile != nil
+        let validationDraft = MacGatewayCloudDialogueInputRequest(
+            text: text,
+            conversationId: conversationId,
+            attachments: hasAttachments ? [MacGatewayDialogueAttachmentInput(mimeType: "application/octet-stream")] : nil
+        )
+        if let error = validationDraft.validationError {
             composerState.cloudDialogueErrorMessage = error
             return
         }
 
-        let taken = composerState.takeUnifiedRemoteTarget(executionTarget: effectiveExecutionTarget)
-        ChatUserSendEntranceGate.arm("unified-user:\(request.requestId)")
-        viewModel.inputText = ""
+        let workItemId = composerState.unifiedMacFollowupWorkItemId
+        let submission = composerState.beginCloudDialogueSubmit(text: text, targetWorkItemId: workItemId,
+            context: remoteSubmissionContext(client: targetClient, conversationId: conversationId))
+        let requestId = submission.requestId
+        ChatUserSendEntranceGate.arm("unified-user:\(requestId)")
         dismissKeyboard()
         scrollToBottomSource = .button
         scrollToBottomTrigger &+= 1
         // Start on the current actor so the validated pairing and draft are still the ones selected at tap.
         Task.immediate { @MainActor in
-            let result = await store.delegateInUnifiedTimeline(
-                to: targetRole,
+            defer {
+                if composerState.cloudDialogueSubmitGeneration == submission.generation {
+                    composerState.isSubmittingCloudDialogue = false
+                }
+            }
+            let preparedAttachments: [MacGatewayDialogueAttachmentInput]?
+            do {
+                preparedAttachments = try await prepareRemoteDialogueAttachments(
+                    requestId: requestId, images: pendingImages, file: pendingFile, slot: targetSlot, client: targetClient
+                )
+            } catch {
+                if currentConversationIdString == conversationId {
+                    composerState.cloudDialogueErrorMessage = error.localizedDescription
+                }
+                return
+            }
+            guard targetSlot.client === targetClient, currentConversationIdString == conversationId,
+                  activeUnifiedDelegationRole == targetRole else { return }
+            let result = await targetSlot.delegateToMacInUnifiedTimeline(
                 text: text,
                 conversationId: conversationId,
-                requestId: request.requestId,
-                targetWorkItemId: taken.workItemId
+                requestId: requestId,
+                targetWorkItemId: workItemId,
+                attachments: preparedAttachments
             )
-            if case .failure(let error) = result, currentConversationIdString == conversationId,
-               !targetSlot.cloudDialogueSubmissions.contains(where: { $0.requestId == request.requestId }) {
-                composerState.cloudDialogueErrorMessage = error.localizedDescription
+            guard currentConversationIdString == conversationId,
+                  composerState.cloudDialogueSubmitGeneration == submission.generation else { return }
+            var currentDraft = composerInputController.currentText() ?? viewModel.inputText
+            var currentTarget = composerState.unifiedMacFollowupWorkItemId
+            composerState.finishCloudDialogueSubmit(
+                generation: submission.generation, submittedText: text, submittedTargetWorkItemId: workItemId,
+                submittedFingerprint: submission.fingerprint,
+                currentContext: remoteSubmissionContext(client: targetClient, conversationId: conversationId),
+                currentInputText: &currentDraft, selectedWorkItemId: &currentTarget, result: result
+            )
+            if viewModel.inputText != currentDraft { viewModel.inputText = currentDraft }
+            if case .success(let receipt) = result, receipt.state != .cancelled {
+                clearSentDialogueAttachments(images: pendingImages, file: pendingFile)
+                if activeUnifiedDelegationRole == targetRole, composerState.unifiedMacFollowupWorkItemId == workItemId {
+                    _ = composerState.takeUnifiedRemoteTarget(executionTarget: effectiveExecutionTarget)
+                }
+            } else if currentTarget == nil && composerState.unifiedMacFollowupWorkItemId == workItemId {
+                composerState.unifiedMacFollowupWorkItemId = nil
+                composerState.unifiedFollowupTargetRole = nil
             }
         }
+    }
+
+    private func remoteSubmissionContext(client: MacGatewayClient, conversationId: String?) -> String {
+        let imageIDs = viewModel.pendingImages.map { $0.id.uuidString }.joined(separator: ",")
+        let file = viewModel.pendingSelectedFilePreview.map { String($0.hashValue) } ?? ""
+        return "\(ObjectIdentifier(client))|\(conversationId ?? "")|\(imageIDs)|\(file)"
+    }
+
+    private func prepareRemoteDialogueAttachments(
+        requestId: String, images: [ChatViewModel.PendingChatImage], file: SelectedDocumentReadResult?,
+        slot: MacGatewayStore, client: MacGatewayClient
+    ) async throws -> [MacGatewayDialogueAttachmentInput]? {
+        guard !images.isEmpty || file != nil else { return nil }
+        if let prepared = composerState.preparedDialogueAttachments, prepared.requestId == requestId { return prepared.items }
+        do {
+            let items = try await IOSDialogueAttachmentUploader.prepareAttachments(
+                imageDataURLs: images.map(\.dataUrl), selectedFile: file, client: client
+            )
+            guard slot.client === client, composerState.activeCloudDialogueRequestId == requestId else { throw CancellationError() }
+            composerState.preparedDialogueAttachments = (requestId, items)
+            return items
+        } catch {
+            _ = slot.forgetIfRevoked(error, for: client)
+            throw error
+        }
+    }
+
+    private func clearSentDialogueAttachments(images: [ChatViewModel.PendingChatImage], file: SelectedDocumentReadResult?) {
+        let ids = Set(images.map(\.id))
+        if !ids.isEmpty { viewModel.pendingImages.removeAll { ids.contains($0.id) } }
+        if let file, viewModel.pendingSelectedFilePreview == file { viewModel.pendingSelectedFilePreview = nil }
     }
 
     func beginMacModificationFromApproval(_ approval: MacGatewayApprovalCardItem) {
@@ -1028,52 +1103,71 @@ extension ChatView {
             composerState.cloudDialogueErrorMessage = macGatewayL("当前云端版本不支持引用回复，请先取消引用后再发送")
             return
         }
+        guard let submittedClient = store.client else {
+            composerState.cloudDialogueErrorMessage = macGatewayL("云端配对尚未就绪，草稿已保留")
+            return
+        }
+        let submittedConversationId = currentConversationIdString
+        let submittedCloudScope = store.cloudMainConversationScope
+        let submissionScope = scopedDraft?.scope.conversationId ?? submittedCloudScope
+        let pendingImages = viewModel.pendingImages
+        let pendingFile = viewModel.pendingSelectedFilePreview
         let resolvedTarget = scopedDraft == nil ? effectiveCloudDialogueTarget : nil
         let targetWorkItemId = resolvedTarget?.workItemId
         let wasAutoSelected = resolvedTarget?.isAutoSelected == true
         let submission = composerState.beginCloudDialogueSubmit(
             text: text,
             targetWorkItemId: targetWorkItemId,
-            reply: pendingReply?.originRef
+            reply: pendingReply?.originRef,
+            context: remoteSubmissionContext(client: submittedClient, conversationId: submissionScope)
         )
         ChatUserSendEntranceGate.arm("\(scopedDraft == nil ? "cloud" : "unified")-user:\(submission.requestId)")
         dismissKeyboard()
         if scopedDraft == nil { viewModel.suggestionDraftChanged(text) }
 
-        let submittedClient = store.client
         Task { @MainActor in
-            guard let submittedClient, store.client === submittedClient else {
-                composerState.isSubmittingCloudDialogue = false
-                composerState.cloudDialogueErrorMessage = macGatewayL("云端配对已改变，草稿已保留")
+            defer {
+                if composerState.cloudDialogueSubmitGeneration == submission.generation {
+                    composerState.isSubmittingCloudDialogue = false
+                }
+            }
+            guard store.client === submittedClient else { return }
+            let preparedAttachments: [MacGatewayDialogueAttachmentInput]?
+            do {
+                preparedAttachments = try await prepareRemoteDialogueAttachments(
+                    requestId: submission.requestId, images: pendingImages, file: pendingFile, slot: store, client: submittedClient
+                )
+            } catch {
+                if currentConversationIdString == submittedConversationId {
+                    composerState.cloudDialogueErrorMessage = error.localizedDescription
+                }
                 return
             }
+            guard store.client === submittedClient, currentConversationIdString == submittedConversationId else { return }
             let result: Result<MacGatewayCloudDialogueReceipt, Error>
             if let scopedDraft {
-                guard composerState.scopedCloudReply == scopedDraft else {
-                    composerState.isSubmittingCloudDialogue = false
-                    return
-                }
+                guard composerState.scopedCloudReply == scopedDraft else { return }
                 result = await scopedDraft.send(text: text, requestId: submission.requestId, store: store,
-                    conversationId: currentConversationIdString, target: activeUnifiedDelegationRole)
-                guard scopedDraft.scope == MacGatewayDialogueReadScope(store: store, conversationId: currentConversationIdString) else {
-                    composerState.isSubmittingCloudDialogue = false
-                    return
-                }
+                    conversationId: submittedConversationId, target: activeUnifiedDelegationRole, attachments: preparedAttachments)
             } else if let targetWorkItemId {
                 result = await store.sendCloudWorkItemInput(
                     workItemId: targetWorkItemId,
                     text: text,
                     requestId: submission.requestId,
-                    replyTo: pendingReply
+                    replyTo: pendingReply,
+                    attachments: preparedAttachments
                 )
             } else {
                 result = await store.sendCloudDialogueMessage(
                     text: text,
                     requestId: submission.requestId,
-                    conversationId: store.cloudMainConversationScope,
-                    replyTo: pendingReply
+                    conversationId: submittedCloudScope,
+                    replyTo: pendingReply,
+                    attachments: preparedAttachments
                 )
             }
+            guard currentConversationIdString == submittedConversationId,
+                  composerState.cloudDialogueSubmitGeneration == submission.generation else { return }
             var currentDraft = composerInputController.currentText() ?? viewModel.inputText
             let currentEffectiveTargetId = effectiveCloudDialogueTargetWorkItemId
             var selectedWorkItemId = scopedDraft == nil ? (store.selectedCloudDialogueWorkItemId ?? currentEffectiveTargetId) : nil
@@ -1086,6 +1180,7 @@ extension ChatView {
                 submittedTargetWorkItemId: targetWorkItemId,
                 submittedFingerprint: submission.fingerprint,
                 currentReply: scopedDraft == nil ? store.cloudDialoguePendingReplyTo?.originRef : composerState.scopedCloudReply?.reply.originRef,
+                currentContext: remoteSubmissionContext(client: submittedClient, conversationId: submissionScope),
                 isSubmittedTargetStillActive: isSubmittedTargetStillActive,
                 currentInputText: &currentDraft,
                 selectedWorkItemId: &selectedWorkItemId,
@@ -1093,6 +1188,9 @@ extension ChatView {
             )
             if viewModel.inputText != currentDraft {
                 viewModel.inputText = currentDraft
+            }
+            if case .success(let receipt) = result, receipt.state != .cancelled {
+                clearSentDialogueAttachments(images: pendingImages, file: pendingFile)
             }
             if let scopedDraft {
                 if case let .success(receipt) = result, receipt.state != .cancelled, composerState.scopedCloudReply == scopedDraft {
@@ -1620,15 +1718,15 @@ private struct ChatComposerInputDockRow: View {
         @Bindable var bindableViewModel = viewModel
         let currentInputText = viewModel.inputText
         let trimmedNonEmpty = !currentInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasSendableContent = trimmedNonEmpty
-            || (!isCloudMainDialogueActive && (!viewModel.pendingImages.isEmpty || viewModel.pendingSelectedFilePreview != nil))
+        let hasPendingAttachments = !viewModel.pendingImages.isEmpty || viewModel.pendingSelectedFilePreview != nil
+        let hasSendableContent = trimmedNonEmpty || hasPendingAttachments
         let _ = sharedSettings.revision
         let isSendEnabled = isCloudMainDialogueActive
-            ? (trimmedNonEmpty && !isSubmittingCloudDialogue)
+            ? (hasSendableContent && !viewModel.isAttachingSelectedFile && !isSubmittingCloudDialogue)
             : (viewModel.composerSendBlockReason(for: currentInputText) == nil)
         let isStopMode = isCloudMainDialogueActive
             ? ChatView.cloudComposerSendButtonIsStopMode(
-                hasTrimmedInput: trimmedNonEmpty,
+                hasTrimmedInput: hasSendableContent,
                 activeTargetWorkItemId: cloudStopTargetWorkItemId,
                 isSubmittingCloudDialogue: isSubmittingCloudDialogue
             )

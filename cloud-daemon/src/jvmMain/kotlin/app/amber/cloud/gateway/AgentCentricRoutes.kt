@@ -4,13 +4,14 @@ import app.amber.cloud.agents.AgentProfile
 import app.amber.cloud.agents.AgentRevisionConflict
 import app.amber.cloud.orchestration.CloudPrincipal
 import app.amber.cloud.orchestration.PrincipalPermissionException
+import app.amber.cloud.proactive.readBoundedBody
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.header
-import io.ktor.server.request.receive
+import io.ktor.server.request.receiveChannel
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.delete
@@ -18,6 +19,7 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -118,7 +120,13 @@ internal fun Application.configureAgentCentricRoutes(state: CloudGatewayState, a
         }
         put("/v2/device-context/snapshot") {
             val device = call.authenticate() ?: return@put
-            val rawBytes = runCatching { call.receive<ByteArray>() }.getOrDefault(ByteArray(0))
+            val rawBytes = try {
+                call.receiveChannel().readBoundedBody(DeviceContextSnapshotStore.MAX_BODY_BYTES)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@put call.error(400, "无法读取设备上下文快照")
+            } ?: return@put call.error(413, "设备上下文快照不能超过 32 KiB")
             when (val res = state.deviceContextStore.putRawJson(device, rawBytes)) {
                 is DeviceContextSnapshotStore.PutResult.Error -> call.error(res.status, res.message)
                 is DeviceContextSnapshotStore.PutResult.Stored -> {
@@ -131,6 +139,13 @@ internal fun Application.configureAgentCentricRoutes(state: CloudGatewayState, a
                         put("ttlSeconds", s.ttlSeconds)
                         put("expiresAtEpochMs", s.expiresAtEpochMs)
                         put("domains", kotlinx.serialization.json.JsonArray(s.domains.presentDomainNames().map { kotlinx.serialization.json.JsonPrimitive(it) }))
+                        s.platform?.let { put("platform", it) }
+                        s.foregroundState?.let { put("foregroundState", it) }
+                        s.batteryPercent?.let { put("batteryPercent", it) }
+                        s.charging?.let { put("charging", it) }
+                        s.networkType?.let { put("networkType", it) }
+                        s.lastActiveAtMs?.let { put("lastActiveAtMs", it) }
+                        s.activeSummary?.let { put("activeSummary", it) }
                     }
                     call.respondText(json.encodeToString(body), ContentType.Application.Json)
                 }
@@ -138,8 +153,8 @@ internal fun Application.configureAgentCentricRoutes(state: CloudGatewayState, a
         }
         get("/v2/device-context/snapshot") {
             val device = call.authenticate() ?: return@get
-            if (device.platform !in DeviceContextSnapshotStore.SNAPSHOT_PLATFORMS) {
-                return@get call.error(403, "仅限已配对 iOS 或 macOS 设备访问")
+            if (device.platform.trim().lowercase() !in DeviceContextSnapshotStore.SNAPSHOT_PLATFORMS) {
+                return@get call.error(403, "仅限已配对设备访问")
             }
             when (val res = state.deviceContextStore.read(device.id)) {
                 is DeviceContextSnapshotStore.ReadResult.Missing -> {
@@ -168,6 +183,13 @@ internal fun Application.configureAgentCentricRoutes(state: CloudGatewayState, a
                         put("ttlSeconds", s.ttlSeconds)
                         put("expiresAtEpochMs", s.expiresAtEpochMs)
                         put("domains", kotlinx.serialization.json.JsonArray(s.domains.presentDomainNames().map { kotlinx.serialization.json.JsonPrimitive(it) }))
+                        s.platform?.let { put("platform", it) }
+                        s.foregroundState?.let { put("foregroundState", it) }
+                        s.batteryPercent?.let { put("batteryPercent", it) }
+                        s.charging?.let { put("charging", it) }
+                        s.networkType?.let { put("networkType", it) }
+                        s.lastActiveAtMs?.let { put("lastActiveAtMs", it) }
+                        s.activeSummary?.let { put("activeSummary", it) }
                     }
                     call.respondText(json.encodeToString(body), ContentType.Application.Json)
                 }
@@ -175,8 +197,8 @@ internal fun Application.configureAgentCentricRoutes(state: CloudGatewayState, a
         }
         delete("/v2/device-context/snapshot") {
             val device = call.authenticate() ?: return@delete
-            if (device.platform !in DeviceContextSnapshotStore.SNAPSHOT_PLATFORMS) {
-                return@delete call.error(403, "仅限已配对 iOS 或 macOS 设备删除")
+            if (device.platform.trim().lowercase() !in DeviceContextSnapshotStore.SNAPSHOT_PLATFORMS) {
+                return@delete call.error(403, "仅限已配对设备删除")
             }
             val deleted = state.deviceContextStore.delete(device.id)
             state.recordAudit("device-context-delete", mapOf("device" to device.id, "deleted" to deleted.toString()))

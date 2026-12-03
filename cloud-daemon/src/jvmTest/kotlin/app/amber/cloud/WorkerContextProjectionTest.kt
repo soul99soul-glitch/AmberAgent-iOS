@@ -6,6 +6,7 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.cloud.gateway.AgentCentricApi
 import app.amber.cloud.gateway.NativeTaskRequest
 import app.amber.cloud.orchestration.CloudPrincipal
+import app.amber.cloud.orchestration.DialogueAttachmentInput
 import app.amber.cloud.orchestration.ExecutionTargetNode
 import app.amber.cloud.orchestration.SourceMessageProvenance
 import app.amber.cloud.orchestration.WorkItemState
@@ -17,6 +18,8 @@ import app.amber.cloud.runtime.ToolEffect
 import app.amber.core.model.MemoryKind
 import app.amber.core.model.MemoryScope
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -25,6 +28,7 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.nio.file.Files
+import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -117,6 +121,35 @@ class WorkerContextProjectionTest {
             )
         )
     )
+
+    @Test
+    fun worker_reads_followup_attachment_from_its_own_workspace() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val h = Harness { step, _ ->
+            if (step == 1) {
+                started.complete(Unit)
+                awaitCancellation()
+            }
+            finishCall()
+        }
+        try {
+            val workItemId = h.submit("attachment-worker", "等待文件").workItem.id
+            withTimeout(5_000) { started.await() }
+            val content = "print('预计可在任务目录读取')"
+            val receipt = h.kernel.nativeDialogue.submit(
+                device = h.device, requestId = "attachment-followup", text = "", kind = "followup", workItemId = workItemId,
+                attachments = listOf(DialogueAttachmentInput(
+                    mimeType = "text/plain", filename = "../../script.py",
+                    dataBase64 = Base64.getEncoder().encodeToString(content.encodeToByteArray()),
+                )),
+            )
+            h.awaitIdle()
+            val relativePath = "attachments/${receipt.eventId}/1-script.py"
+            assertTrue(h.capturedRequests.drop(1).flatten().any { it.toText().contains(relativePath) && it.toText().contains(content) })
+            assertEquals(content, h.kernel.taskWorkspace.directory(workItemId).resolve(relativePath).readText())
+            assertEquals(WorkItemState.COMPLETED, h.kernel.orchestrationStore.getWorkItem(workItemId)?.state)
+        } finally { h.close() }
+    }
 
     @Test
     fun worker_rechecks_rules_after_a_tool_round() = runBlocking {

@@ -1,0 +1,799 @@
+import EventKit
+import Foundation
+import Network
+import Observation
+import Photos
+import UIKit
+
+// MARK: - Wire DTOs for iOS DeviceToolMailbox (device-tool/1)
+
+struct IOSDeviceCapabilitiesPayload: Codable, Equatable, Sendable {
+    var protocolVersion: String = "device-tool/1"
+    var appVersion: String
+    var platform: String = "ios"
+    var tools: [String]
+    var consent: [String: Bool]
+
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol"
+        case appVersion, platform, tools, consent
+    }
+}
+
+enum IOSDeviceToolJSONValue: Equatable, Sendable {
+    case string(String)
+    case int(Int64)
+    case double(Double)
+    case bool(Bool)
+    case object([String: IOSDeviceToolJSONValue])
+    case array([IOSDeviceToolJSONValue])
+    case null
+
+    static func from(jsonObject value: Any) -> IOSDeviceToolJSONValue {
+        switch value {
+        case let s as String: return .string(s)
+        case let n as NSNumber:
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return .bool(n.boolValue) }
+            if n.doubleValue.rounded() == n.doubleValue && abs(n.doubleValue) < Double(Int64.max) {
+                return .int(n.int64Value)
+            }
+            return .double(n.doubleValue)
+        case let dict as [String: Any]:
+            return .object(dict.mapValues(Self.from(jsonObject:)))
+        case let arr as [Any]:
+            return .array(arr.map(Self.from(jsonObject:)))
+        default:
+            return .null
+        }
+    }
+
+    var jsonAny: Any {
+        switch self {
+        case .string(let s): s
+        case .int(let i): i
+        case .double(let d): d
+        case .bool(let b): b
+        case .object(let o): o.mapValues(\.jsonAny)
+        case .array(let a): a.map(\.jsonAny)
+        case .null: NSNull()
+        }
+    }
+
+    var stringValue: String? { if case .string(let s) = self { return s }; return nil }
+    var int64Value: Int64? {
+        switch self {
+        case .int(let i): return i
+        case .double(let d): return Int64(exactly: d)
+        default: return nil
+        }
+    }
+    var intValue: Int? { int64Value.map(Int.init) }
+    var boolValue: Bool? { if case .bool(let b) = self { return b }; return nil }
+}
+
+struct IOSDeviceCallItem: Equatable, Sendable {
+    let callId: String
+    let tool: String
+    let args: [String: IOSDeviceToolJSONValue]
+    let deadlineAt: Int64
+}
+
+struct IOSDeviceCallResultPayload: Equatable, Sendable {
+    let status: String
+    let result: IOSDeviceToolJSONValue
+    let durationMs: Int64
+
+    func encodeJSONData() throws -> Data {
+        let obj: [String: Any] = [
+            "status": status,
+            "result": result.jsonAny,
+            "durationMs": durationMs,
+        ]
+        return try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])
+    }
+}
+
+protocol IOSDeviceToolTransport: Sendable {
+    func putDeviceCapabilities(_ payload: IOSDeviceCapabilitiesPayload) async throws
+    func pollDeviceCalls(waitSeconds: Int) async throws -> [IOSDeviceCallItem]
+    func submitDeviceCallResult(callId: String, payload: IOSDeviceCallResultPayload) async throws -> Int
+    func createRelayItem(_ request: IOSRelayItemCreateRequest) async throws -> IOSRelayItemMetadata
+}
+
+extension MacGatewayClient: IOSDeviceToolTransport {
+    func putDeviceCapabilities(_ payload: IOSDeviceCapabilitiesPayload) async throws {
+        let encoded = try JSONEncoder().encode(payload)
+        _ = try await sendData("PUT", "/v2/devices/self/capabilities", bodyData: encoded)
+    }
+
+    func pollDeviceCalls(waitSeconds: Int = 25) async throws -> [IOSDeviceCallItem] {
+        let clamped = min(max(0, waitSeconds), 25)
+        let data = try await sendData("GET", "/v2/devices/self/calls?wait=\(clamped)", slow: true)
+        guard let rawArray = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            throw MacGatewayError.invalidResponse
+        }
+        return rawArray.compactMap { entry in
+            guard let callId = entry["callId"] as? String,
+                  let tool = entry["tool"] as? String else { return nil }
+            let rawArgs = (entry["args"] as? [String: Any]) ?? [:]
+            let deadlineAt = (entry["deadlineAt"] as? NSNumber)?.int64Value ?? 0
+            return IOSDeviceCallItem(
+                callId: callId,
+                tool: tool,
+                args: rawArgs.mapValues(IOSDeviceToolJSONValue.from(jsonObject:)),
+                deadlineAt: deadlineAt
+            )
+        }
+    }
+
+    func submitDeviceCallResult(callId: String, payload: IOSDeviceCallResultPayload) async throws -> Int {
+        let body = try payload.encodeJSONData()
+        let encodedId = callId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? callId
+        let response = try await requestData("POST", "/v2/devices/self/calls/\(encodedId)/result", bodyData: body)
+        if response.status == 401 { throw MacGatewayError.unauthorized }
+        return response.status
+    }
+}
+
+// MARK: - Opt-in Consent Store (All switches default to OFF)
+
+@MainActor
+@Observable
+final class IOSDeviceToolConsentStore {
+    struct State: Codable, Equatable, Sendable {
+        var deviceStatus: Bool = false
+        var clipboard: Bool = false
+        var mediaBridge: Bool = false
+        var calendar: Bool = false
+        var reminders: Bool = false
+    }
+
+    private static let storageKey = "ios.cloud.deviceToolMailbox.consent.v1"
+    @ObservationIgnored private let defaults: UserDefaults
+    private(set) var state: State
+    var onChanged: (@MainActor () -> Void)?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: Self.storageKey),
+           let decoded = try? JSONDecoder().decode(State.self, from: data) {
+            self.state = decoded
+        } else {
+            self.state = State()
+        }
+    }
+
+    var deviceStatus: Bool {
+        get { state.deviceStatus }
+        set { update { $0.deviceStatus = newValue } }
+    }
+    var clipboard: Bool {
+        get { state.clipboard }
+        set { update { $0.clipboard = newValue } }
+    }
+    var mediaBridge: Bool {
+        get { state.mediaBridge }
+        set { update { $0.mediaBridge = newValue } }
+    }
+    var calendar: Bool {
+        get { state.calendar }
+        set { update { $0.calendar = newValue } }
+    }
+    var reminders: Bool {
+        get { state.reminders }
+        set { update { $0.reminders = newValue } }
+    }
+
+    var anyEnabled: Bool {
+        state.deviceStatus || state.clipboard || state.mediaBridge || state.calendar || state.reminders
+    }
+
+    var consentMap: [String: Bool] {
+        [
+            "deviceStatus": state.deviceStatus,
+            "clipboard": state.clipboard,
+            "mediaBridge": state.mediaBridge,
+            "calendar": state.calendar,
+            "reminders": state.reminders,
+        ]
+    }
+
+    private func update(_ mutate: (inout State) -> Void) {
+        let old = state
+        mutate(&state)
+        guard state != old else { return }
+        if let data = try? JSONEncoder().encode(state) {
+            defaults.set(data, forKey: Self.storageKey)
+        }
+        onChanged?()
+    }
+}
+
+// MARK: - Local Executor for iOS DeviceToolMailbox
+
+@MainActor
+final class IOSDeviceToolExecutor {
+    static let maxPayloadBytes = 65_536
+    static let maxCalendarSpanMs: Int64 = 31 * 86_400_000
+
+    static let supportedTools: Set<String> = [
+        "device_status",
+        "device_clipboard_read",
+        "device_clipboard_write",
+        "device_media_latest",
+        "device_media_search",
+        "device_media_read",
+        "local_calendar_list",
+        "local_reminders_list",
+    ]
+
+    struct MediaAssetSummary: Sendable, Equatable {
+        let id: String
+        let mediaType: String
+        let width: Int
+        let height: Int
+        let createdAtMs: Int64
+        let thumbnailData: Data?
+    }
+
+    struct DenialError: Error, Equatable, Sendable {
+        let reason: String
+    }
+
+    let consentStore: IOSDeviceToolConsentStore
+    private let clipboardReader: @MainActor () -> String?
+    private let clipboardWriter: @MainActor (String) -> Void
+    private let statusProvider: @MainActor () -> [String: Any]
+    private let mediaLatestProvider: (@MainActor (_ limit: Int, _ includeThumbnail: Bool) async -> Result<[MediaAssetSummary], DenialError>)?
+    private let calendarProvider: (@MainActor (_ fromMs: Int64, _ toMs: Int64) async -> Result<[[String: Any]], DenialError>)?
+    private let remindersProvider: (@MainActor (_ includeCompleted: Bool, _ limit: Int) async -> Result<[[String: Any]], DenialError>)?
+    private let nowProvider: @Sendable () -> Date
+
+    init(
+        consentStore: IOSDeviceToolConsentStore,
+        clipboardReader: (@MainActor () -> String?)? = nil,
+        clipboardWriter: (@MainActor (String) -> Void)? = nil,
+        statusProvider: (@MainActor () -> [String: Any])? = nil,
+        mediaLatestProvider: (@MainActor (_ limit: Int, _ includeThumbnail: Bool) async -> Result<[MediaAssetSummary], DenialError>)? = nil,
+        calendarProvider: (@MainActor (_ fromMs: Int64, _ toMs: Int64) async -> Result<[[String: Any]], DenialError>)? = nil,
+        remindersProvider: (@MainActor (_ includeCompleted: Bool, _ limit: Int) async -> Result<[[String: Any]], DenialError>)? = nil,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.consentStore = consentStore
+        self.clipboardReader = clipboardReader ?? { UIPasteboard.general.string }
+        self.clipboardWriter = clipboardWriter ?? { UIPasteboard.general.string = $0 }
+        self.statusProvider = statusProvider ?? Self.defaultDeviceStatus
+        self.mediaLatestProvider = mediaLatestProvider
+        self.calendarProvider = calendarProvider
+        self.remindersProvider = remindersProvider
+        self.nowProvider = nowProvider
+    }
+
+    static func consentKey(for tool: String) -> String? {
+        switch tool {
+        case "device_status": "deviceStatus"
+        case "device_clipboard_read", "device_clipboard_write": "clipboard"
+        case "device_media_latest", "device_media_search", "device_media_read": "mediaBridge"
+        case "local_calendar_list": "calendar"
+        case "local_reminders_list": "reminders"
+        default: nil
+        }
+    }
+
+    func buildCapabilitiesPayload(appVersion: String) -> IOSDeviceCapabilitiesPayload {
+        IOSDeviceCapabilitiesPayload(
+            protocolVersion: "device-tool/1",
+            appVersion: appVersion,
+            platform: "ios",
+            tools: Self.supportedTools.sorted(),
+            consent: consentStore.consentMap
+        )
+    }
+
+    func execute(_ call: IOSDeviceCallItem, relayTransport: (any IOSDeviceToolTransport)? = nil) async -> IOSDeviceCallResultPayload {
+        let startedMs = Int64(nowProvider().timeIntervalSince1970 * 1_000)
+        func finish(_ status: String, _ result: [String: Any]) -> IOSDeviceCallResultPayload {
+            let elapsed = max(0, Int64(nowProvider().timeIntervalSince1970 * 1_000) - startedMs)
+            return Self.boundedPayload(status: status, result: result, durationMs: elapsed)
+        }
+
+        guard Self.supportedTools.contains(call.tool) else {
+            return finish("unsupported", ["reason": "unsupported_tool"])
+        }
+        guard let key = Self.consentKey(for: call.tool),
+              consentStore.consentMap[key] == true else {
+            return finish("denied", ["reason": "consent_disabled"])
+        }
+        func canContinue() -> Bool {
+            !Task.isCancelled && (call.deadlineAt <= 0 || Int64(nowProvider().timeIntervalSince1970 * 1_000) < call.deadlineAt)
+        }
+        guard canContinue() else { return finish("error", ["reason": "call_expired"]) }
+
+        switch call.tool {
+        case "device_status":
+            var payload = statusProvider()
+            payload["platform"] = "ios"
+            payload["capturedAtMs"] = startedMs
+            return finish("ok", payload)
+
+        case "device_clipboard_read":
+            let maxChars = min(max(1, call.args["maxChars"]?.intValue ?? 4_000), 16_000)
+            let raw = clipboardReader() ?? ""
+            let truncated = raw.count > maxChars
+            let text = truncated ? String(raw.prefix(maxChars)) : raw
+            return finish("ok", [
+                "text": text,
+                "hasText": !raw.isEmpty,
+                "truncated": truncated,
+                "capturedAtMs": startedMs,
+            ])
+
+        case "device_clipboard_write":
+            guard let text = call.args["text"]?.stringValue, !text.isEmpty, text.count <= 16_000 else {
+                return finish("error", ["reason": "invalid_args", "message": "缺少剪贴板写入文本"])
+            }
+            clipboardWriter(text)
+            return finish("ok", [
+                "written": true,
+                "charCount": text.count,
+                "capturedAtMs": startedMs,
+            ])
+
+        case "device_media_latest", "device_media_search", "device_media_read":
+            let latest = call.tool == "device_media_latest"
+            let read = call.tool == "device_media_read"
+            let mediaId = call.args["mediaId"]?.stringValue
+            if read, mediaId?.isEmpty != false { return finish("error", ["reason": "invalid_args"]) }
+            let limit = read ? 1 : min(max(1, call.args["limit"]?.intValue ?? (latest ? 3 : 10)), latest ? 10 : 20)
+            let includeThumbnail = call.args["includeThumbnail"]?.boolValue ?? false
+            let uploadToRelay = call.args["uploadToRelay"]?.boolValue ?? read
+            let mediaType = call.args["mediaType"]?.stringValue ?? (latest ? "image" : "all")
+            let maxEdge = read ? min(max(128, call.args["maxEdgePx"]?.intValue ?? 1_280), uploadToRelay ? 2_048 : 384) : 512
+            let fetched: Result<[MediaAssetSummary], DenialError>
+            if latest, let provider = mediaLatestProvider {
+                fetched = await provider(limit, includeThumbnail || uploadToRelay)
+            } else {
+                fetched = await Self.fetchPhotos(
+                    limit: limit, mediaType: mediaType, query: call.args["query"]?.stringValue,
+                    mediaId: read ? mediaId : nil, imageEdge: read || includeThumbnail || uploadToRelay ? maxEdge : nil
+                )
+            }
+            guard canContinue() else { return finish("error", ["reason": "call_expired"]) }
+            guard consentStore.mediaBridge else { return finish("denied", ["reason": "consent_disabled"]) }
+            switch fetched {
+            case .failure(let err):
+                return finish("denied", ["reason": err.reason])
+            case .success(let assets):
+                var items: [[String: Any]] = []
+                var inlineBudget = 36 * 1024
+                for asset in assets {
+                    guard canContinue() else { return finish("error", ["reason": "call_expired"]) }
+                    guard consentStore.mediaBridge else { return finish("denied", ["reason": "consent_disabled"]) }
+                    var entry: [String: Any] = [
+                        "mediaId": asset.id,
+                        "mediaType": asset.mediaType,
+                        "width": asset.width,
+                        "height": asset.height,
+                        "createdAtMs": asset.createdAtMs,
+                    ]
+                    if let thumb = asset.thumbnailData, !thumb.isEmpty {
+                        if let relayTransport, uploadToRelay {
+                            if let meta = try? await relayTransport.createRelayItem(
+                                IOSRelayItemCreateRequest(
+                                    kind: "image",
+                                    mimeType: "image/jpeg",
+                                    filename: "photo-\(asset.id.prefix(8)).jpg",
+                                    dataBase64: thumb.base64EncodedString(),
+                                    ttlSeconds: 900
+                                )
+                            ) {
+                                entry["relayId"] = meta.id
+                                entry["relayExpiresAtMs"] = meta.expiresAtMs
+                            }
+                        }
+                        if (read || includeThumbnail), entry["relayId"] == nil {
+                            let base64 = thumb.base64EncodedString()
+                            if base64.utf8.count <= inlineBudget {
+                                inlineBudget -= base64.utf8.count
+                                entry["thumbnailBase64"] = base64
+                                entry["thumbnailMimeType"] = "image/jpeg"
+                            }
+                        }
+                    }
+                    items.append(entry)
+                }
+                if read {
+                    guard var item = items.first, item["relayId"] != nil || item["thumbnailBase64"] != nil else {
+                        return finish("error", ["reason": "media_content_unavailable"])
+                    }
+                    item["previewOnly"] = true
+                    return finish("ok", item)
+                }
+                return finish("ok", [
+                    "items": items,
+                    "count": items.count,
+                    "capturedAtMs": startedMs,
+                ])
+            }
+
+        case "local_calendar_list":
+            guard let fromMs = call.args["fromMs"]?.int64Value,
+                  let toMs = call.args["toMs"]?.int64Value,
+                  fromMs >= 0, toMs > fromMs, (toMs - fromMs) <= Self.maxCalendarSpanMs else {
+                return finish("error", ["reason": "invalid_args"])
+            }
+            let fetched: Result<[[String: Any]], DenialError>
+            if let provider = calendarProvider {
+                fetched = await provider(fromMs, toMs)
+            } else {
+                fetched = Self.fetchCalendarEvents(fromMs: fromMs, toMs: toMs)
+            }
+            switch fetched {
+            case .failure(let err):
+                return finish("denied", ["reason": err.reason])
+            case .success(let items):
+                return finish("ok", [
+                    "items": items,
+                    "count": items.count,
+                    "capturedAtMs": startedMs,
+                ])
+            }
+
+        case "local_reminders_list":
+            let includeCompleted = call.args["includeCompleted"]?.boolValue ?? false
+            let limit = min(max(1, call.args["limit"]?.intValue ?? 20), 50)
+            let fetched: Result<[[String: Any]], DenialError>
+            if let provider = remindersProvider {
+                fetched = await provider(includeCompleted, limit)
+            } else {
+                fetched = await Self.fetchReminders(includeCompleted: includeCompleted, limit: limit)
+            }
+            switch fetched {
+            case .failure(let err):
+                return finish("denied", ["reason": err.reason])
+            case .success(let items):
+                return finish("ok", [
+                    "items": items,
+                    "count": items.count,
+                    "capturedAtMs": startedMs,
+                ])
+            }
+
+        default:
+            return finish("unsupported", ["reason": "unsupported_tool"])
+        }
+    }
+
+    private static func defaultDeviceStatus() -> [String: Any] {
+        let device = UIDevice.current
+        let prevMonitoring = device.isBatteryMonitoringEnabled
+        if !prevMonitoring { device.isBatteryMonitoringEnabled = true }
+        let rawLevel = device.batteryLevel
+        let batteryState = device.batteryState
+        if !prevMonitoring { device.isBatteryMonitoringEnabled = false }
+
+        var info: [String: Any] = [
+            "deviceName": device.name,
+            "model": device.model,
+            "systemVersion": device.systemVersion,
+            "lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled,
+            "foreground": UIApplication.shared.applicationState == .active,
+            "deviceLocked": !UIApplication.shared.isProtectedDataAvailable,
+        ]
+        if rawLevel >= 0 {
+            info["batteryPercent"] = Int((rawLevel * 100).rounded())
+            info["isCharging"] = (batteryState == .charging || batteryState == .full)
+        }
+        return info
+    }
+
+    private static func fetchPhotos(limit: Int, mediaType: String, query: String?, mediaId: String?,
+                                    imageEdge: Int?) async -> Result<[MediaAssetSummary], DenialError> {
+        let task = Task.detached { () -> Result<[MediaAssetSummary], DenialError> in
+            let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            guard auth == .authorized || auth == .limited else {
+                return .failure(DenialError(reason: "photos_denied"))
+            }
+            let options = PHFetchOptions()
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            let query = query?.trimmingCharacters(in: .whitespacesAndNewlines)
+            options.fetchLimit = query?.isEmpty == false ? 200 : limit
+            let fetched: PHFetchResult<PHAsset>
+            if let mediaId {
+                fetched = PHAsset.fetchAssets(withLocalIdentifiers: [mediaId], options: options)
+            } else if mediaType == "video" {
+                fetched = PHAsset.fetchAssets(with: .video, options: options)
+            } else if mediaType == "all" {
+                options.predicate = NSPredicate(format: "mediaType IN %@", [PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue])
+                fetched = PHAsset.fetchAssets(with: options)
+            } else {
+                fetched = PHAsset.fetchAssets(with: .image, options: options)
+            }
+            let manager = PHImageManager.default()
+            let request = PHImageRequestOptions()
+            request.deliveryMode = .fastFormat
+            request.resizeMode = .fast
+            request.isNetworkAccessAllowed = false
+            request.isSynchronous = true
+
+            var results: [MediaAssetSummary] = []
+            for index in 0..<fetched.count {
+                guard !Task.isCancelled, results.count < limit else { break }
+                let asset = fetched.object(at: index)
+                if let query, !query.isEmpty,
+                   !PHAssetResource.assetResources(for: asset).contains(where: { $0.originalFilename.localizedCaseInsensitiveContains(query) }) {
+                    continue
+                }
+                var thumbnail: Data?
+                if let imageEdge {
+                    manager.requestImage(for: asset, targetSize: CGSize(width: imageEdge, height: imageEdge),
+                        contentMode: .aspectFit, options: request) { image, _ in
+                        thumbnail = image?.jpegData(compressionQuality: 0.7)
+                    }
+                }
+                results.append(MediaAssetSummary(
+                    id: asset.localIdentifier, mediaType: asset.mediaType == .video ? "video" : "image",
+                    width: asset.pixelWidth, height: asset.pixelHeight,
+                    createdAtMs: Int64((asset.creationDate?.timeIntervalSince1970 ?? 0) * 1_000), thumbnailData: thumbnail
+                ))
+            }
+            return .success(results)
+        }
+        return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
+
+    private static func fetchCalendarEvents(fromMs: Int64, toMs: Int64) -> Result<[[String: Any]], DenialError> {
+        let status = EKEventStore.authorizationStatus(for: .event)
+        guard status == .fullAccess || status == .authorized else {
+            return .failure(DenialError(reason: "calendar_denied"))
+        }
+        let store = EKEventStore()
+        let start = Date(timeIntervalSince1970: Double(fromMs) / 1_000)
+        let end = Date(timeIntervalSince1970: Double(toMs) / 1_000)
+        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
+        let events = store.events(matching: predicate).prefix(50)
+        let iso = ISO8601DateFormatter()
+        let items: [[String: Any]] = events.map { ev in
+            [
+                "eventId": ev.eventIdentifier ?? "",
+                "title": ev.title ?? "",
+                "start": iso.string(from: ev.startDate),
+                "end": iso.string(from: ev.endDate),
+                "allDay": ev.isAllDay,
+                "calendar": ev.calendar.title,
+            ]
+        }
+        return .success(items)
+    }
+
+    private struct ReminderSnapshot: Sendable {
+        let reminderId: String
+        let title: String
+        let completed: Bool
+        let list: String
+    }
+
+    private static func fetchReminders(includeCompleted: Bool, limit: Int) async -> Result<[[String: Any]], DenialError> {
+        let status = EKEventStore.authorizationStatus(for: .reminder)
+        guard status == .fullAccess else {
+            return .failure(DenialError(reason: "reminders_denied"))
+        }
+        let store = EKEventStore()
+        let predicate = includeCompleted
+            ? store.predicateForReminders(in: nil)
+            : store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)
+        let snapshots: [ReminderSnapshot] = await withCheckedContinuation { continuation in
+            store.fetchReminders(matching: predicate) { list in
+                let mapped = (list ?? []).prefix(limit).map { rem in
+                    ReminderSnapshot(
+                        reminderId: rem.calendarItemIdentifier,
+                        title: rem.title ?? "",
+                        completed: rem.isCompleted,
+                        list: rem.calendar.title
+                    )
+                }
+                continuation.resume(returning: mapped)
+            }
+        }
+        let items: [[String: Any]] = snapshots.map { rem in
+            [
+                "reminderId": rem.reminderId,
+                "title": rem.title,
+                "completed": rem.completed,
+                "list": rem.list,
+            ]
+        }
+        return .success(items)
+    }
+
+    private static func boundedPayload(
+        status: String,
+        result: [String: Any],
+        durationMs: Int64
+    ) -> IOSDeviceCallResultPayload {
+        let initial = IOSDeviceCallResultPayload(
+            status: status,
+            result: .from(jsonObject: result),
+            durationMs: durationMs
+        )
+        if let data = try? initial.encodeJSONData(), data.count <= maxPayloadBytes {
+            return initial
+        }
+        if let text = result["text"] as? String {
+            var shortened = result
+            shortened["truncated"] = true
+            var length = text.unicodeScalars.count / 2
+            while length > 0 {
+                shortened["text"] = String(text.unicodeScalars.prefix(length))
+                let payload = IOSDeviceCallResultPayload(status: status, result: .from(jsonObject: shortened), durationMs: durationMs)
+                if let data = try? payload.encodeJSONData(), data.count <= maxPayloadBytes { return payload }
+                length /= 2
+            }
+        }
+        return IOSDeviceCallResultPayload(
+            status: "error",
+            result: .object([
+                "reason": .string("payload_too_large"),
+                "message": .string("设备工具结果超过 64 KiB 上限，已拒绝上传"),
+                "truncated": .bool(true),
+            ]),
+            durationMs: durationMs
+        )
+    }
+}
+
+// MARK: - Lightweight Foreground-Aware Long-Poll Loop
+
+@MainActor
+@Observable
+final class IOSDeviceToolLoop {
+    enum ConnectionState: Equatable, Sendable {
+        case stopped
+        case connecting
+        case live
+        case offline(String)
+        case revoked
+    }
+
+    private(set) var state: ConnectionState = .stopped
+    private(set) var handledCallsCount = 0
+    private(set) var isAppActive: Bool
+
+    let executor: IOSDeviceToolExecutor
+    @ObservationIgnored private var transport: (any IOSDeviceToolTransport)?
+    @ObservationIgnored private var loopTask: Task<Void, Never>?
+    @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var needsAnnouncement = true
+    @ObservationIgnored private var needsConsentAnnouncement = false
+    @ObservationIgnored private var seenCallIds: [String] = []
+    @ObservationIgnored private let appVersion: String
+    @ObservationIgnored private let pollWaitSeconds: Int
+    @ObservationIgnored private let backoffSeconds: TimeInterval
+    @ObservationIgnored private let onRevoked: (@MainActor (any IOSDeviceToolTransport) -> Void)?
+
+    init(
+        executor: IOSDeviceToolExecutor,
+        appVersion: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0",
+        pollWaitSeconds: Int = 20,
+        backoffSeconds: TimeInterval = 3.0,
+        isAppActive: Bool = true,
+        onRevoked: (@MainActor (any IOSDeviceToolTransport) -> Void)? = nil
+    ) {
+        self.executor = executor
+        self.appVersion = appVersion
+        self.pollWaitSeconds = min(max(0, pollWaitSeconds), 25)
+        self.backoffSeconds = max(0.05, backoffSeconds)
+        self.isAppActive = isAppActive
+        self.onRevoked = onRevoked
+        executor.consentStore.onChanged = { [weak self] in
+            self?.handleConsentChange()
+        }
+    }
+
+    var isRunning: Bool { loopTask?.isCancelled == false }
+
+    func attach(transport: any IOSDeviceToolTransport) {
+        stop()
+        self.transport = transport
+        seenCallIds.removeAll()
+        reconcileLifecycle()
+    }
+
+    func detach() {
+        stop()
+        transport = nil
+        seenCallIds.removeAll()
+        needsConsentAnnouncement = false
+    }
+
+    func setAppActive(_ active: Bool) {
+        isAppActive = active
+        reconcileLifecycle()
+    }
+
+    func reconcileLifecycle() {
+        guard transport != nil, isAppActive, executor.consentStore.anyEnabled || needsConsentAnnouncement else {
+            if isRunning { stop() }
+            return
+        }
+        startIfNeeded()
+    }
+
+    private func handleConsentChange() {
+        needsConsentAnnouncement = true
+        stop()
+        reconcileLifecycle()
+    }
+
+    private func startIfNeeded() {
+        guard loopTask == nil, transport != nil else { return }
+        state = .connecting
+        let generation = self.generation
+        loopTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await runLoop(generation: generation)
+            // Keep the cancelled task in place until the transport actually returns.
+            loopTask = nil
+            reconcileLifecycle()
+        }
+    }
+
+    func stop() {
+        generation = UUID()
+        loopTask?.cancel()
+        needsAnnouncement = true
+        state = .stopped
+    }
+
+    private func runLoop(generation: UUID) async {
+        while generation == self.generation, !Task.isCancelled {
+            guard let transport, isAppActive else { return }
+            do {
+                if needsAnnouncement || needsConsentAnnouncement {
+                    try await transport.putDeviceCapabilities(executor.buildCapabilitiesPayload(appVersion: appVersion))
+                    guard generation == self.generation, !Task.isCancelled else { return }
+                    needsAnnouncement = false
+                    needsConsentAnnouncement = false
+                }
+                guard executor.consentStore.anyEnabled else {
+                    state = .stopped
+                    return
+                }
+                state = .live
+                let items = try await transport.pollDeviceCalls(waitSeconds: pollWaitSeconds)
+                guard generation == self.generation else { return }
+                for item in items {
+                    guard generation == self.generation, !Task.isCancelled else { return }
+                    guard !seenCallIds.contains(item.callId) else { continue }
+                    seenCallIds.append(item.callId)
+                    if seenCallIds.count > 256 { seenCallIds.removeFirst() }
+                    let result = await executor.execute(item, relayTransport: transport)
+                    guard generation == self.generation, !Task.isCancelled else { return }
+                    handledCallsCount += 1
+                    do {
+                        let status = try await transport.submitDeviceCallResult(callId: item.callId, payload: result)
+                        if status >= 500 { throw MacGatewayError.server("HTTP \(status)") }
+                    } catch MacGatewayError.unauthorized {
+                        throw MacGatewayError.unauthorized
+                    } catch {
+                        guard generation == self.generation, !Task.isCancelled,
+                              item.deadlineAt <= 0 || Int64(Date().timeIntervalSince1970 * 1_000) < item.deadlineAt else { continue }
+                        _ = try await transport.submitDeviceCallResult(callId: item.callId, payload: result)
+                    }
+                }
+                if items.isEmpty, pollWaitSeconds == 0 { try await Task.sleep(for: .milliseconds(100)) }
+            } catch MacGatewayError.unauthorized {
+                guard generation == self.generation else { return }
+                detach()
+                onRevoked?(transport)
+                state = .revoked
+                return
+            } catch {
+                guard generation == self.generation, !Task.isCancelled else { return }
+                needsAnnouncement = true
+                state = .offline(error.localizedDescription)
+                try? await Task.sleep(for: .seconds(backoffSeconds))
+            }
+        }
+    }
+}

@@ -86,7 +86,7 @@ internal class ToolApprovalHelper(
                 ),
             )
         )
-        gw.sendToPairedAppleDevices("approval-push-failed") { device ->
+        gw.sendToPairedAppleDevices("approval-push-failed", urgent = highRisk) { device ->
             val session = gw.getSession(sessionKey) ?: return@sendToPairedAppleDevices null
             val approval = session.pendingApproval?.takeIf { it.toolCallId == toolCallId }
                 ?: return@sendToPairedAppleDevices null

@@ -1,3 +1,5 @@
+import EventKit
+import Photos
 import SwiftUI
 import UIKit
 @preconcurrency import Shared
@@ -31,6 +33,7 @@ struct MacGatewaySettingsView: View {
     @State private var copyFingerprintResetTask: Task<Void, Never>?
     @State private var localSiwcPrompt: LocalSiwcPromptState?
     @State private var presentingSiwcProviderId: String?
+    @State private var presentingScreenPeek = false
     @State private var siwcCheckNonce = 0
 
     private let store = MacGatewayStore.shared
@@ -94,6 +97,9 @@ struct MacGatewaySettingsView: View {
                 router.navigate(to: .macTasks)
             }
         }
+        .sheet(isPresented: $presentingScreenPeek) {
+            IOSRemoteScreenPeekSheet(store: store)
+        }
         .sheet(
             isPresented: Binding(
                 get: { presentingSiwcProviderId != nil },
@@ -130,7 +136,13 @@ struct MacGatewaySettingsView: View {
                         siwcSignInGuidanceSection(siwcPrompt)
                     }
                     if let health = store.status?.health { healthSection(health) }
+                    if !store.allPendingCrossDeviceApprovals.isEmpty {
+                        crossDeviceApprovalsSection
+                    }
                     cloudConfigSection
+                    unifiedSyncSection
+                    amberDropSection
+                    remoteDeviceCapabilitySection
                     deviceContextSharingSection
                     boardSection
                     unpairSection
@@ -612,10 +624,217 @@ struct MacGatewaySettingsView: View {
             : parts.joined(separator: " · ")
     }
 
+    private var amberDropSection: some View {
+        VStack(spacing: 0) {
+            AmberSectionLabel(text: "跨端接力")
+            AmberFormGroup {
+                MacGatewayRow(
+                    icon: "paperplane",
+                    title: L("发送当前剪贴板到其他设备"),
+                    detail: L("短时加密中转，15 分钟后自动清理")
+                ) {
+                    MacGatewayCapsuleButton(title: L("发送")) {
+                        Task { await store.sendClipboardToRelay() }
+                    }
+                }
+                MacGatewayRowDivider()
+                MacGatewayRow(
+                    icon: "iphone.and.arrow.forward.outward",
+                    title: L("查看 Android 虚拟屏画面"),
+                    detail: store.remoteScreenPeekStatus ?? L("调用在线 Android 虚拟屏截图预览")
+                ) {
+                    MacGatewayCapsuleButton(title: L("看屏")) {
+                        presentingScreenPeek = true
+                    }
+                }
+                MacGatewayRowDivider()
+                MacGatewayRow(
+                    icon: "arrow.triangle.branch",
+                    title: L("将当前对话接力到其他设备"),
+                    detail: L("15 分钟内可在 Mac 或其他设备一键续聊")
+                ) {
+                    MacGatewayCapsuleButton(title: L("接力")) {
+                        Task {
+                            if let draft = store.activeConversationHandoffProvider?() {
+                                _ = await store.createConversationHandoff(
+                                    conversationId: draft.conversationId,
+                                    workItemId: draft.workItemId,
+                                    host: draft.host,
+                                    title: draft.title,
+                                    summary: draft.summary,
+                                    recentMessages: draft.recentMessages ?? []
+                                )
+                            } else {
+                                store.notice = MacGatewayStore.Notice(text: L("当前对话暂无可接力内容"), isError: true)
+                            }
+                        }
+                    }
+                }
+                MacGatewayRowDivider()
+                MacGatewayRow(
+                    icon: "tray.and.arrow.down",
+                    title: L("接力收件箱"),
+                    detail: store.relayInboxItems.isEmpty
+                        ? L("暂无待接收内容")
+                        : L("收到 \(store.relayInboxItems.count) 条来自其他设备的内容")
+                ) {
+                    if store.isRefreshingRelay {
+                        ProgressView().frame(width: 44, height: 44)
+                    } else {
+                        MacGatewayCapsuleButton(title: L("刷新")) {
+                            Task { await store.refreshRelayInbox(targetSelf: true) }
+                        }
+                    }
+                }
+                if let err = store.relayError {
+                    MacGatewayRowDivider()
+                    Text(verbatim: err)
+                        .font(.caption)
+                        .foregroundStyle(Color.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                }
+                ForEach(Array(store.relayInboxItems.prefix(4))) { item in
+                    MacGatewayRowDivider()
+                    MacGatewayRow(
+                        icon: item.kind == "image" ? "photo" : (item.kind == "file" ? "doc" : "doc.on.clipboard"),
+                        title: item.kind == "clipboard" ? L("剪贴板") : item.filename ?? item.textPreview ?? item.kind,
+                        detail: L("来自 \(item.sourceDeviceName) · \(item.byteSize) 字节")
+                    ) {
+                        HStack(spacing: 6) {
+                            MacGatewayCapsuleButton(title: L("接收")) {
+                                Task { await store.receiveRelayItemToClipboard(id: item.id) }
+                            }
+                            Button {
+                                Task { await store.deleteRelayItem(id: item.id) }
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(AmberTheme.muted)
+                                    .frame(width: 30, height: 30)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L("删除接力内容"))
+                        }
+                    }
+                }
+            }
+            .task(id: store.connection?.gatewayId) {
+                await store.refreshRelayInbox(targetSelf: true)
+            }
+        }
+    }
+
+    private var remoteDeviceCapabilitySection: some View {
+        VStack(spacing: 0) {
+            AmberSectionLabel(text: "本机远程能力授权")
+            AmberFormGroup {
+                sharingToggleRow(
+                    title: "允许查看本机状态",
+                    subtitle: "授权后云端可读取电量、低电量模式与活跃状态",
+                    isOn: Binding(
+                        get: { store.deviceToolConsent.deviceStatus },
+                        set: { store.deviceToolConsent.deviceStatus = $0 }
+                    )
+                )
+                MacGatewayRowDivider()
+                sharingToggleRow(
+                    title: "允许读写本机剪贴板",
+                    subtitle: "仅在 App 前台活跃时响应云端发起的剪贴板接力",
+                    isOn: Binding(
+                        get: { store.deviceToolConsent.clipboard },
+                        set: { store.deviceToolConsent.clipboard = $0 }
+                    )
+                )
+                MacGatewayRowDivider()
+                sharingToggleRow(
+                    title: "允许按需浏览本机相册",
+                    subtitle: "在系统授权范围内查看照片或视频预览",
+                    isOn: Binding(
+                        get: { store.deviceToolConsent.mediaBridge },
+                        set: { enabled in
+                            store.deviceToolConsent.mediaBridge = enabled
+                            if enabled, PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
+                                Task { _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite) }
+                            }
+                        }
+                    )
+                )
+                MacGatewayRowDivider()
+                sharingToggleRow(
+                    title: "允许按需读取本机日历",
+                    subtitle: "仅读取已授权日程，不修改或写入日历",
+                    isOn: Binding(
+                        get: { store.deviceToolConsent.calendar },
+                        set: { enabled in
+                            store.deviceToolConsent.calendar = enabled
+                            if enabled, EKEventStore.authorizationStatus(for: .event) == .notDetermined {
+                                Task { _ = try? await EKEventStore().requestFullAccessToEvents() }
+                            }
+                        }
+                    )
+                )
+                MacGatewayRowDivider()
+                sharingToggleRow(
+                    title: "允许按需读取本机提醒事项",
+                    subtitle: "仅读取已授权提醒，关闭开关后立即停用",
+                    isOn: Binding(
+                        get: { store.deviceToolConsent.reminders },
+                        set: { enabled in
+                            store.deviceToolConsent.reminders = enabled
+                            if enabled, EKEventStore.authorizationStatus(for: .reminder) == .notDetermined {
+                                Task { _ = try? await EKEventStore().requestFullAccessToReminders() }
+                            }
+                        }
+                    )
+                )
+            }
+            noticeFooter(fallback: L("所有远程能力默认关闭，仅在开启对应开关且 App 前台活跃时运行，退到后台或全部关闭后立即停止连接。"))
+        }
+    }
+
+    private var crossDeviceApprovalsSection: some View {
+        VStack(spacing: 0) {
+            AmberSectionLabel(text: "跨端待你确认")
+            IOSCrossDeviceApprovalsBanner(store: store)
+        }
+    }
+
+    private var unifiedSyncSection: some View {
+        VStack(spacing: 0) {
+            AmberSectionLabel(text: "跨端数据同步")
+            AmberFormGroup {
+                MacGatewayRow(
+                    icon: "arrow.triangle.2.circlepath.circle",
+                    title: L("待办、记忆、规则与人设"),
+                    detail: store.lastUnifiedSyncSummary ?? L("与云端保持四端增量同步")
+                ) {
+                    if store.isSyncingUnifiedData {
+                        ProgressView().frame(width: 44, height: 44)
+                    } else {
+                        MacGatewayCapsuleButton(title: L("立即同步")) {
+                            Task { await store.syncAllCrossDeviceData() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private var deviceContextSharingSection: some View {
         VStack(spacing: 0) {
             AmberSectionLabel(text: "本机只读摘要共享")
             AmberFormGroup {
+                sharingToggleRow(
+                    title: "同步本机在线与活跃状态",
+                    subtitle: "让云端了解当前活跃设备、电量与网络状态，智能优先推送正在使用的设备（不含隐私原文）",
+                    isOn: Binding(
+                        get: { store.shareLiveDevicePresenceEnabled },
+                        set: { store.setShareLiveDevicePresence($0) }
+                    )
+                )
+                MacGatewayRowDivider()
                 sharingToggleRow(
                     title: "共享未来 48 小时日程摘要",
                     subtitle: "仅上传标题与起止时间，不含地点、参会人或备注",

@@ -1,6 +1,8 @@
 package app.amber.cloud.orchestration
 
+import app.amber.ai.core.InputSchema
 import app.amber.ai.core.MessageRole
+import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.cloud.agents.AgentMemoryPolicy
@@ -10,6 +12,7 @@ import app.amber.cloud.runtime.ExecutionScope
 import app.amber.cloud.security.CredentialRedactor
 import app.amber.cloud.agents.AgentProfile
 import app.amber.cloud.config.CloudDaemonConfig
+import app.amber.cloud.gateway.CloudGatewayState
 import app.amber.cloud.runtime.CloudContextManager
 import app.amber.cloud.runtime.CloudMemoryStore
 import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
@@ -28,7 +31,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.ZoneId
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.json.*
 import kotlinx.serialization.json.JsonObject
@@ -243,6 +248,7 @@ class ModelWorkerTurnRunner(
     private val activityThrottleMs: Long = 30_000L,
     private val zoneIdProvider: () -> ZoneId = { CloudDaemonConfig.DEFAULT_ZONE_ID },
     private val clockMs: () -> Long = System::currentTimeMillis,
+    private val attachmentParts: suspend (String, DialogueInput) -> List<UIMessagePart> = { _, _ -> emptyList() },
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -252,11 +258,19 @@ class ModelWorkerTurnRunner(
         val registry = kernel.agentRegistry
         val profile = registry?.let { it.get(item.agentId) ?: error("Agent 已不存在") }
         val allowedTools = profile?.let { registry.effectiveTools(it) }
+        // Only authenticated native owner work may publish a question to all paired devices.
+        val askSource = if (kernel.gatewayState != null) item.sourceProvenance
+            .firstNotNullOfOrNull { source ->
+                if (!source.canAuthorizeNewWork || source.channelId != "app" || !source.messageId.startsWith("native:")) null
+                else kernel.store.dialogue.findById(source.messageId.removePrefix("native:"))
+                    ?.takeUnless { it.privateAudienceOnly }
+            } else null
         val tools = toolRegistry.declaredTools(
             scope = ExecutionScope.SUBAGENT,
             principal = principal,
             includeWorkerApprovalTools = kernel.config.workerApprovals,
-        ).filter { allowedTools == null || it.name in allowedTools || it.name == "task_finish" }
+        ).filter { allowedTools == null || it.name in allowedTools || it.name == "task_finish" } +
+            listOfNotNull(ASK_USER_TOOL.takeIf { askSource != null })
         val client = profile?.modelPreference?.let { modelClients[it] ?: error("Agent 模型配置已移除") } ?: modelClient
         val memories = if (profile != null) memoryStore?.recallForPrompt(item.brief, agentId = profile.id, memoryPolicy = profile.memoryPolicy).orEmpty() else emptyList()
         val policy = profile?.memoryPolicy ?: AgentMemoryPolicy.SHARED_WITH_GLOBAL
@@ -273,11 +287,11 @@ class ModelWorkerTurnRunner(
             if (memories.isNotEmpty()) append("\n<agent_memory>\n").append(memories.joinToString("\n") { it.content }).append("\n</agent_memory>")
         }
         var lastText = ""
-        repeat(maxSteps) {
+        repeat(maxSteps) { step ->
             if(kernel.workerEvents.isStopping(item.workItemId)) throw CancellationException("任务停止")
             if (kernel.store.getWorkItem(item.workItemId)?.state?.isTerminal != false)
                 return WorkerSettlementReport(item.workItemId, "cancelled", "任务已结束")
-            val pending = kernel.workerEvents.prepare(item)
+            val pending = kernel.workerEvents.prepare(item, includeSource = step == 0, attachmentParts = attachmentParts)
             val preparedIds = pending.map { it.id }.toSet()
             val history = kernel.conversationStorage.loadConversation(uuid)?.messageNodes?.map { it.currentMessage }.orEmpty()
             val systemPrompt = soulStore?.let { soul ->
@@ -355,7 +369,9 @@ class ModelWorkerTurnRunner(
                     require(finish == null) { "结算后不能再执行工具" }
                     if(kernel.workerEvents.isStopping(item.workItemId))throw CancellationException("任务停止")
                     if(call.toolName=="task_finish")require(kernel.workerEvents.pending(item.workItemId).isEmpty()) {"有尚未消费的任务事件，请先读取下一轮输入"}
-                    val result = kernel.executeWorkerTool(principal, call.toolName, args)
+                    val result = if (call.toolName == ASK_USER_TOOL.name && askSource != null) {
+                        askOwner(item, askSource, call.toolCallId, args)
+                    } else kernel.executeWorkerTool(principal, call.toolName, args)
                     val resultObj = runCatching { result.jsonObject }.getOrNull()
                     if (call.toolName == "task_finish" && resultObj?.get("ok")?.jsonPrimitive?.booleanOrNull == true) {
                         finish = WorkerSettlementReport(
@@ -384,6 +400,68 @@ class ModelWorkerTurnRunner(
             finish?.let { return it }
         }
         return WorkerSettlementReport(item.workItemId, "failed", "超过最大步数仍未完成: ${CredentialRedactor.redact(lastText.take(200))}")
+    }
+
+    private suspend fun askOwner(item: CloudWorkItemRecord, source: DialogueInput, callId: String, args: JsonObject): JsonObject {
+        val gateway = checkNotNull(kernel.gatewayState)
+        val question = (args["question"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+        require(!question.isNullOrEmpty()) { "ask_user 缺少问题" }
+        val options = (args["options"] as? JsonArray)?.mapNotNull {
+            (it as? JsonPrimitive)?.takeIf { option -> option.isString }?.content
+        }
+        val id = "ask_${UUID.randomUUID()}"
+        val response = CompletableDeferred<JsonObject>(currentCoroutineContext()[kotlinx.coroutines.Job])
+        val now = clockMs()
+        var waiting = false
+        return try {
+            synchronized(kernel.store) {
+                if (kernel.store.getWorkItem(item.workItemId)?.state != WorkItemState.WORKING ||
+                    kernel.workerEvents.isStopping(item.workItemId)) throw CancellationException("任务已停止")
+                kernel.transitionWorkItemState(item.workItemId, WorkItemState.WAITING, now, "等待用户回答")
+                waiting = true
+                gateway.registerPendingAskUser(CloudGatewayState.PendingAskUserRecord(
+                    id = id,
+                    sessionId = item.workerSessionId,
+                    workItemId = item.workItemId,
+                    conversationId = item.conversationId ?: source.conversationId,
+                    topicId = source.topicId,
+                    toolCallId = callId,
+                    detail = question,
+                    question = question,
+                    options = options,
+                    sourceDeviceId = source.deviceId,
+                    createdAtMs = now,
+                    expiresAtMs = now + ASK_USER_TIMEOUT_MS,
+                    onAnswer = { decision, answer, _, _ ->
+                        response.complete(buildJsonObject {
+                            if (decision == "answer") put("answer", answer) else put("denied", true)
+                        })
+                    },
+                ))
+                kernel.store.dialogue.append(DialogueEvent(
+                    id = "approval-pending:$id",
+                    kind = DialogueEventKinds.PROCESS_EVENT,
+                    role = "system",
+                    text = "等待你回答一个问题",
+                    topicId = source.topicId,
+                    workItemId = item.workItemId,
+                    conversationId = item.conversationId ?: source.conversationId,
+                    approvalId = id,
+                    toolCallId = callId,
+                ))
+            }
+            withTimeoutOrNull(ASK_USER_TIMEOUT_MS) { response.await() }
+                ?: buildJsonObject { put("denied", true); put("reason", "answer_timeout") }
+        } finally {
+            response.cancel()
+            gateway.removePendingAskUser(id)
+            synchronized(kernel.store) {
+                if (waiting && kernel.store.getWorkItem(item.workItemId)?.state == WorkItemState.WAITING &&
+                    !kernel.workerEvents.isStopping(item.workItemId)) {
+                    kernel.transitionWorkItemState(item.workItemId, WorkItemState.WORKING, clockMs())
+                }
+            }
+        }
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -597,6 +675,17 @@ class ModelWorkerTurnRunner(
     )
 
     companion object {
+        private const val ASK_USER_TIMEOUT_MS = 120_000L
+        private val ASK_USER_TOOL = Tool(
+            name = "ask_user",
+            description = "需要主人做决定才能继续当前任务时，提出一个问题，可附上几个备选答案。",
+            parameters = { InputSchema.Obj(
+                properties = Json.parseToJsonElement("""{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}}}""").jsonObject,
+                required = listOf("question"),
+                additionalProperties = false,
+            ) },
+            execute = { error("ask_user must run inside the originating worker") },
+        )
         private const val OLD_FOLD_THRESHOLD_CHARS = 4_000
         private const val OLD_KEEP_SIDE_CHARS = 1_500
         private const val RECENT_MAX_CHARS = 24_000

@@ -2407,7 +2407,7 @@ extension MacGatewayCloudDialogueTests {
             transport: { request, _ in
                 let url = try #require(request.url)
                 #expect(request.value(forHTTPHeaderField: "X-Amber-Dialogue-Version") == "1")
-                #expect(request.value(forHTTPHeaderField: "X-Amber-Dialogue-Features") == "reply-ref-v1,reaction-v1")
+                #expect(request.value(forHTTPHeaderField: "X-Amber-Dialogue-Features") == "reply-ref-v1,reaction-v1,attachments-v1")
                 let headers = ["X-Amber-Dialogue-Features": "reaction-v1,reply-ref-v1"]
                 if request.httpMethod == "POST", url.path == "/v2/dialogue/messages" {
                     let data = request.httpBody ?? Data()

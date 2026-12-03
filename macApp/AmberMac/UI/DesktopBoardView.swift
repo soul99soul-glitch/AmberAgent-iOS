@@ -150,7 +150,7 @@ struct DesktopBoardView: View {
             }
             HStack(spacing: 8) {
                 Button("拒绝") { decide(item, approval, allow: false) }
-                if !approval.highRisk || fullArguments(item, approval) != nil {
+                if approval.tool != "ask_user", !approval.highRisk || fullArguments(item, approval) != nil {
                     Button("批准") { decide(item, approval, allow: true) }.buttonStyle(.desktopProminent)
                 }
             }

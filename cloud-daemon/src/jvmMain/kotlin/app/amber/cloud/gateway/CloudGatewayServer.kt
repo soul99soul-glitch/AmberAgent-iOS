@@ -102,6 +102,10 @@ fun Application.configureCloudGateway(
             )
         }
     }
+    configureRelayRoutes(state, state.relayStore)
+    configureApprovalsRoutes(state, agentApi)
+    configureTodoSyncRoutes(state, state.todoSyncStore)
+    configureHandoffRoutes(state, state.handoffStore)
 
     suspend fun ApplicationCall.respondJson(status: Int, payload: String) {
         respondText(
@@ -520,7 +524,7 @@ private fun buildPairingBootstrap(
     )
 }
 
-private val UNTRUSTED_SURFACES = setOf(
+internal val UNTRUSTED_SURFACES = setOf(
     "lockscreen",
     "notification",
     "banner",

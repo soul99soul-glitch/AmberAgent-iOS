@@ -79,16 +79,16 @@ final class MacGatewayDeviceContextTests: XCTestCase {
             now: now
         )
         XCTAssertEqual(payload.ttlSeconds, 900)
-        XCTAssertEqual(payload.domains.calendarUpcoming?.items.count, 20)
-        XCTAssertEqual(payload.domains.remindersDue?.items.count, 20)
-        XCTAssertEqual(payload.domains.workspaceArtifacts?.items.count, 10)
-        let firstCalTitle = payload.domains.calendarUpcoming?.items.first?.title ?? ""
+        XCTAssertEqual(payload.domains?.calendarUpcoming?.items.count, 20)
+        XCTAssertEqual(payload.domains?.remindersDue?.items.count, 20)
+        XCTAssertEqual(payload.domains?.workspaceArtifacts?.items.count, 10)
+        let firstCalTitle = payload.domains?.calendarUpcoming?.items.first?.title ?? ""
         XCTAssertLessThanOrEqual(firstCalTitle.count, 120)
         XCTAssertFalse(firstCalTitle.contains("sk-secret-"))
-        let firstArtSummary = payload.domains.workspaceArtifacts?.items.first?.summary ?? ""
+        let firstArtSummary = payload.domains?.workspaceArtifacts?.items.first?.summary ?? ""
         XCTAssertLessThanOrEqual(firstArtSummary.count, 60)
         // Sorted newest first
-        XCTAssertEqual(payload.domains.workspaceArtifacts?.items.first?.id, "art-11")
+        XCTAssertEqual(payload.domains?.workspaceArtifacts?.items.first?.id, "art-11")
     }
 
     func testCloudDialogueReadOnlyProjectionUnreadAndByteDiagnostic() {
@@ -172,7 +172,7 @@ final class MacGatewayDeviceContextTests: XCTestCase {
         let (defaults, suiteName) = freshSuite(name: "inflightDelete")
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let probe = SnapshotTransportProbe()
-        let store = MacGatewayStore(defaults: defaults)
+        let store = MacGatewayStore(defaults: defaults, isApplicationForeground: { true })
         store.configureForTesting(
             connection: MacGatewayConnection(gatewayId: "gw", name: "Test", addrs: ["example.invalid"], port: 443, fingerprint: "", deviceId: "ios"),
             client: MacGatewayClient(addrs: ["example.invalid"], port: 443, fingerprint: "", token: "test", transport: { request, _ in
@@ -188,7 +188,7 @@ final class MacGatewayDeviceContextTests: XCTestCase {
         await probe.releasePut()
         _ = await put.value
         for _ in 0..<100 {
-            if await probe.lastMethod() == "DELETE", !store.isSyncingDeviceContext { break }
+            if store.deviceContextMetadata?.status == "not_shared" { break }
             await Task.yield()
         }
         let methods = await probe.methods
@@ -199,19 +199,27 @@ final class MacGatewayDeviceContextTests: XCTestCase {
 
     private actor SnapshotTransportProbe {
         var methods: [String] = []
+        var states: [String] = []
+        var sentDomains = false
+        let blocksPut: Bool
         var putGate: CheckedContinuation<Void, Never>?
         var started: CheckedContinuation<Void, Never>?
         var hasStarted = false
+        init(blocksPut: Bool = true) { self.blocksPut = blocksPut }
         func waitForPut() async {
             if hasStarted { return }
             await withCheckedContinuation { started = $0 }
         }
         func releasePut() { putGate?.resume(); putGate = nil }
-        func lastMethod() -> String? { methods.last }
         func handle(_ request: URLRequest) async -> (Data, URLResponse) {
             let method = request.httpMethod ?? "GET"
             methods.append(method)
-            if method == "PUT" {
+            if method == "PUT", let data = request.httpBody,
+               let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let state = payload["foregroundState"] as? String { states.append(state) }
+                sentDomains = sentDomains || payload["domains"] != nil
+            }
+            if method == "PUT", blocksPut {
                 await withCheckedContinuation { continuation in
                     putGate = continuation
                     hasStarted = true
@@ -223,6 +231,28 @@ final class MacGatewayDeviceContextTests: XCTestCase {
                 : "{}"
             return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
+    }
+
+    func testLivePresenceTransitionsBypassHeartbeatThrottleAndKeepSharedDomains() async {
+        let (defaults, suiteName) = freshSuite(name: "liveTransitions")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let probe = SnapshotTransportProbe(blocksPut: false)
+        let store = MacGatewayStore(defaults: defaults)
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw", name: "Test", addrs: ["example.invalid"], port: 443, fingerprint: "", deviceId: "ios"),
+            client: MacGatewayClient(addrs: ["example.invalid"], port: 443, fingerprint: "", token: "test", transport: { request, _ in
+                await probe.handle(request)
+            })
+        )
+        store.shareLiveDevicePresenceEnabled = true
+        let now = Date()
+        _ = await store.reportLiveDevicePresence(foregroundState: "active", trigger: .foreground, now: now)
+        _ = await store.reportLiveDevicePresence(foregroundState: "active", trigger: .foreground, now: now.addingTimeInterval(1))
+        _ = await store.reportLiveDevicePresence(foregroundState: "background", trigger: .foreground, now: now.addingTimeInterval(2))
+        let states = await probe.states
+        let sentDomains = await probe.sentDomains
+        XCTAssertEqual(states, ["active", "background"])
+        XCTAssertFalse(sentDomains)
     }
 
     func testPendingRemoteDeleteQueuedWhenClientMissing() async {
@@ -250,6 +280,6 @@ final class MacGatewayDeviceContextTests: XCTestCase {
             now: now
         )
         XCTAssertEqual(payload.ttlSeconds, 86_400, "默认 TTL 应为 24 小时，避免跨夜过期导致次日晨报漏发")
-        XCTAssertEqual(payload.domains.calendarUpcoming?.items.count, 2, "同一起始时间的重复日历副本应去重为 1 条，次日例会保留")
+        XCTAssertEqual(payload.domains?.calendarUpcoming?.items.count, 2, "同一起始时间的重复日历副本应去重为 1 条，次日例会保留")
     }
 }

@@ -10,6 +10,22 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
     private var isTerminating = false
     private let notificationRouter = DesktopNotificationRouter()
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        Task { @MainActor [weak self] in
+            guard let store = self?.workspace?.cloudSelf else { return }
+            _ = await store.reportLiveDevicePresence(foregroundState: "active")
+            await store.refreshPendingCrossDeviceApprovals()
+            await store.refreshIncomingHandoffs()
+        }
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        Task { @MainActor [weak self] in
+            guard let store = self?.workspace?.cloudSelf else { return }
+            _ = await store.reportLiveDevicePresence(foregroundState: "background")
+        }
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
         DesktopSystemNotificationDelivery.registerCategories()

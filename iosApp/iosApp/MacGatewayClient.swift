@@ -426,15 +426,22 @@ struct IOSDeviceContextSnapshotPayload: Encodable, Equatable, Sendable {
     }
 
     struct Domains: Encodable, Equatable, Sendable {
-        var calendarUpcoming: CalendarDomain?
-        var remindersDue: RemindersDomain?
-        var workspaceArtifacts: WorkspaceArtifactsDomain?
+        var calendarUpcoming: CalendarDomain? = nil
+        var remindersDue: RemindersDomain? = nil
+        var workspaceArtifacts: WorkspaceArtifactsDomain? = nil
     }
 
     var deviceId: String?
     var capturedAtEpochMs: Int64
     var ttlSeconds: Int64?
-    var domains: Domains
+    var domains: Domains? = Domains()
+    var platform: String? = nil
+    var foregroundState: String? = nil
+    var batteryPercent: Int? = nil
+    var charging: Bool? = nil
+    var networkType: String? = nil
+    var lastActiveAtMs: Int64? = nil
+    var activeSummary: String? = nil
 }
 
 struct IOSDeviceContextSnapshotMetadata: Decodable, Equatable, Sendable {
@@ -444,6 +451,13 @@ struct IOSDeviceContextSnapshotMetadata: Decodable, Equatable, Sendable {
     var ttlSeconds: Int64?
     var expiresAtEpochMs: Int64?
     var domains: [String]
+    var platform: String? = nil
+    var foregroundState: String? = nil
+    var batteryPercent: Int? = nil
+    var charging: Bool? = nil
+    var networkType: String? = nil
+    var lastActiveAtMs: Int64? = nil
+    var activeSummary: String? = nil
 }
 
 enum MacGatewayError: LocalizedError, Equatable {
@@ -456,6 +470,7 @@ enum MacGatewayError: LocalizedError, Equatable {
     case conflict(String)
     case server(String)
     case invalidResponse
+    case dialogueAttachmentsUnsupported
 
     var errorDescription: String? {
         switch self {
@@ -473,6 +488,8 @@ enum MacGatewayError: LocalizedError, Equatable {
             message
         case .invalidResponse:
             IOSAppLocalization.string("Amber · 云端返回了无法识别的数据", defaultValue: "Amber · 云端返回了无法识别的数据")
+        case .dialogueAttachmentsUnsupported:
+            macGatewayL("当前连接不支持发送附件。草稿已保留，可更新后重试或移除附件发送。")
         }
     }
 }
@@ -820,6 +837,7 @@ actor MacGatewayClient {
         let ordered = preferredAddress.map { [$0] + addrs.filter { $0 != preferredAddress } } ?? addrs
         var sawPinMismatch = false
         for address in ordered {
+            try Task.checkCancellation()
             guard let url = URL(string: "https://\(Self.hostLiteral(address)):\(port)\(path)") else { continue }
             var request = URLRequest(url: url)
             request.httpMethod = method
@@ -843,6 +861,7 @@ actor MacGatewayClient {
                 if (error as? URLError)?.code == .cancelled { sawPinMismatch = true }
                 continue
             }
+            try Task.checkCancellation()
             preferredAddress = address
             let httpResponse = response as? HTTPURLResponse
             var responseHeaders: [String: String] = [:]

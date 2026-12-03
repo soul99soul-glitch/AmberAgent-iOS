@@ -268,12 +268,39 @@ class CloudGatewayState(
     val tlsIdentityFile = File(dataDir, "tls-identity.p12")
     val deviceContextStore = DeviceContextSnapshotStore(File(dataDir, "device-context"))
     val deviceToolMailbox = DeviceToolMailbox(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
+    val relayStore = RelayStore(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
+    val todoSyncStore = TodoSyncStore(
+        storageFile = File(dataDir, "todos-sync.json"),
+        clockMs = { (clockEpochSeconds() * 1_000.0).toLong() },
+    )
+    val handoffStore = HandoffStore(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
 
     val identity: GatewayIdentity
 
     private val sessions = LinkedHashMap<String, SessionDto>()
     private val schedules = LinkedHashMap<String, ScheduleSummaryDto>()
     private val decisionListeners = mutableListOf<suspend (sessionKey: String, toolCallId: String, allow: Boolean) -> Boolean>()
+
+    data class PendingAskUserRecord(
+        val id: String,
+        val sessionId: String? = null,
+        val workItemId: String? = null,
+        val conversationId: String? = null,
+        val topicId: String? = null,
+        val toolCallId: String,
+        val toolName: String = "ask_user",
+        val detail: String,
+        val question: String,
+        val options: List<String>? = null,
+        val sourceDeviceId: String? = null,
+        val sourcePlatform: String? = null,
+        val createdAtMs: Long,
+        val expiresAtMs: Long? = null,
+        val onAnswer: ((decision: String, answer: String?, reason: String?, actorDeviceId: String) -> Boolean)? = null,
+    )
+
+    private val pendingAskUsers = LinkedHashMap<String, PendingAskUserRecord>()
+    private val resolvedApprovalStatuses = LinkedHashMap<String, String>()
 
     init {
         dataDir.mkdirs()
@@ -474,7 +501,33 @@ class CloudGatewayState(
         return pushToken?.takeIf(::validPushToken)
     }
 
-    suspend fun sendToPairedAppleDevices(failureAudit: String, payloadFor: (PairedDevice) -> PushMessagePayload?) {
+    internal fun selectPushTargetDevices(
+        devices: List<PairedDevice>,
+        nowMs: Long = (clockEpochSeconds() * 1_000.0).toLong(),
+        urgent: Boolean = false,
+    ): List<PairedDevice> {
+        val candidates = devices.filter { it.apnsToken() != null }
+        if (urgent || candidates.size <= 1) return candidates
+        val activeIds = deviceContextStore.activeDeviceIdsWithin(
+            windowMs = DeviceContextSnapshotStore.ACTIVE_PUSH_WINDOW_MS,
+            nowEpochMs = nowMs,
+            allowedDeviceIds = candidates.mapTo(HashSet()) { it.id },
+        )
+        if (activeIds.isEmpty()) return candidates
+        val activeTargets = candidates.filter { it.id in activeIds }
+        return if (activeTargets.isNotEmpty()) activeTargets else candidates
+    }
+
+    suspend fun sendToPairedAppleDevices(
+        failureAudit: String,
+        payloadFor: (PairedDevice) -> PushMessagePayload?,
+    ) = sendToPairedAppleDevices(failureAudit = failureAudit, urgent = false, payloadFor = payloadFor)
+
+    suspend fun sendToPairedAppleDevices(
+        failureAudit: String,
+        urgent: Boolean,
+        payloadFor: (PairedDevice) -> PushMessagePayload?,
+    ) {
         if (!pushConfigured) return
         val devices = try {
             loadDevicesStrict()
@@ -482,11 +535,12 @@ class CloudGatewayState(
             recordAudit(failureAudit, mapOf("reason" to "device_store_unavailable"))
             return
         }
+        val targetDevices = selectPushTargetDevices(devices, urgent = urgent)
         val attemptedTokens = ConcurrentHashMap.newKeySet<String>()
         // A single APNs request takes up to 8s and may retry once on an expired provider token.
         val completed = withTimeoutOrNull(20_000L) {
             coroutineScope {
-                for (paired in devices.filter { it.apnsToken() != null }) launch {
+                for (paired in targetDevices) launch {
                     pushSlots.withPermit {
                         val device = findDeviceById(paired.id) ?: return@withPermit
                         val token = device.apnsToken() ?: return@withPermit
@@ -950,6 +1004,7 @@ class CloudGatewayState(
         }
 
         val outcome = if (allow) "approved" else "denied"
+        recordResolvedApproval(unifiedApprovalId(sessionKey, toolCallId), outcome)
         recordAudit(
             "amber-decision-result",
             mapOf(
@@ -964,6 +1019,265 @@ class CloudGatewayState(
             ),
         )
         return DecisionHttpResult(status = 200, error = null, outcome = outcome)
+    }
+
+    @Synchronized
+    fun registerPendingAskUser(record: PendingAskUserRecord): PendingApprovalItem {
+        val cleanId = record.id.trim().ifEmpty { "ask_${UUID.randomUUID().toString().lowercase().take(12)}" }
+        val normalized = record.copy(
+            id = cleanId,
+            detail = CredentialRedactor.redact(record.detail).take(600),
+            question = CredentialRedactor.redact(record.question).take(600),
+            options = record.options?.map { CredentialRedactor.redact(it).trim().take(120) }?.filter { it.isNotEmpty() }?.take(8),
+        )
+        pendingAskUsers[cleanId] = normalized
+        resolvedApprovalStatuses.remove(cleanId)
+        return normalized.toPendingApprovalItem()
+    }
+
+    @Synchronized
+    fun removePendingAskUser(id: String) {
+        pendingAskUsers.remove(id)
+    }
+
+    @Synchronized
+    fun listPendingApprovals(nowMs: Long = (clockEpochSeconds() * 1_000.0).toLong()): PendingApprovalsResponse {
+        pruneExpiredAskUsersLocked(nowMs)
+        val items = mutableListOf<PendingApprovalItem>()
+        for (session in sessions.values) {
+            val pending = session.pendingApproval ?: continue
+            if (session.state != "waiting") continue
+            val riskLevel = when (pending.riskLevel?.uppercase()) {
+                "L1", "L2", "L3" -> pending.riskLevel.uppercase()
+                else -> if (pending.highRisk) "L3" else "L2"
+            }
+            val workId = session.key.removePrefix("amber:work:").takeIf { session.key.startsWith("amber:work:") }
+            items += PendingApprovalItem(
+                id = unifiedApprovalId(session.key, pending.toolCallId),
+                kind = "tool_approval",
+                sessionId = session.key,
+                workItemId = workId,
+                toolCallId = pending.toolCallId,
+                toolName = pending.tool,
+                detail = CredentialRedactor.redact(pending.detail ?: pending.targetSummary ?: session.subject).take(600),
+                highRisk = pending.highRisk,
+                riskLevel = riskLevel,
+                requiresLocalApproval = pending.needsLocalDecision,
+                sourceDeviceId = pending.targetDevice,
+                sourcePlatform = inferPlatform(pending.targetDevice),
+                question = null,
+                options = null,
+                createdAtMs = (session.updatedAt * 1_000.0).toLong(),
+                expiresAtMs = null,
+            )
+        }
+        for (ask in pendingAskUsers.values) {
+            items += ask.toPendingApprovalItem()
+        }
+        items.sortByDescending { it.createdAtMs }
+        return PendingApprovalsResponse(items = items, serverTimeMs = nowMs)
+    }
+
+    data class UnifiedResolveResult(
+        val id: String,
+        val status: String = "",
+        val httpStatus: Int = 200,
+        val error: String? = null,
+        val riskLevel: String? = null,
+        val targetDevice: String? = null,
+        val targetSummary: String? = null,
+        val diffPreview: String? = null,
+        val requiresLocalApproval: Boolean? = null,
+        val toolName: String? = null,
+        val conversationId: String? = null,
+        val workItemId: String? = null,
+        val approvalId: String? = null,
+        val toolCallId: String? = null,
+        val topicId: String? = null,
+    ) {
+        val statusCode: Int get() = httpStatus
+    }
+
+    suspend fun resolveUnifiedApproval(
+        id: String,
+        decision: String,
+        answer: String?,
+        reason: String?,
+        actorDeviceId: String,
+        actorPlatform: String?,
+        trustedForegroundSource: Boolean,
+        trustedNativeSurface: Boolean,
+    ): UnifiedResolveResult {
+        val cleanId = id.trim()
+        val normalizedDecision = decision.trim().lowercase()
+        if (normalizedDecision !in setOf("approve", "deny", "answer")) {
+            return UnifiedResolveResult(id = cleanId, httpStatus = 400, error = "invalid_decision")
+        }
+
+        val nowMs = (clockEpochSeconds() * 1_000.0).toLong()
+        val askRecord = synchronized(this) {
+            pruneExpiredAskUsersLocked(nowMs)
+            pendingAskUsers[cleanId]
+        }
+        if (askRecord != null) {
+            if (normalizedDecision == "approve") {
+                return UnifiedResolveResult(id = cleanId, httpStatus = 400, error = "ask_user_requires_answer_or_deny")
+            }
+            val cleanAnswer = answer?.let { CredentialRedactor.redact(it).trim().take(4_000) }?.takeIf { it.isNotEmpty() }
+            if (normalizedDecision == "answer" && cleanAnswer == null) {
+                return UnifiedResolveResult(id = cleanId, httpStatus = 400, error = "empty_answer")
+            }
+            val resolvedStatus = if (normalizedDecision == "answer") "answered" else "denied"
+            synchronized(this) {
+                if (resolvedApprovalStatuses.containsKey(cleanId)) {
+                    return UnifiedResolveResult(id = cleanId, status = "already_resolved", httpStatus = 200)
+                }
+                if (pendingAskUsers[cleanId] !== askRecord ||
+                    askRecord.onAnswer?.invoke(normalizedDecision, cleanAnswer, reason, actorDeviceId) != true) {
+                    return UnifiedResolveResult(id = cleanId, httpStatus = 404, error = "approval_not_found")
+                }
+                pendingAskUsers.remove(cleanId)
+                recordResolvedApproval(cleanId, resolvedStatus)
+            }
+            recordAudit(
+                "amber-approval-resolve",
+                buildMap {
+                    put("id", cleanId)
+                    put("kind", "ask_user")
+                    put("decision", normalizedDecision)
+                    put("status", resolvedStatus)
+                    put("device", actorDeviceId)
+                    actorPlatform?.let { put("platform", it) }
+                },
+            )
+            return UnifiedResolveResult(
+                id = cleanId,
+                status = resolvedStatus,
+                httpStatus = 200,
+                toolName = askRecord.toolName,
+                conversationId = askRecord.conversationId,
+                workItemId = askRecord.workItemId,
+                approvalId = cleanId,
+                toolCallId = askRecord.toolCallId,
+                topicId = askRecord.topicId,
+            )
+        }
+
+        val matchedSession: Pair<SessionDto, PendingApprovalDto>? = synchronized(this) {
+            sessions.values.firstNotNullOfOrNull { s ->
+                val p = s.pendingApproval ?: return@firstNotNullOfOrNull null
+                if (s.state == "waiting" && (unifiedApprovalId(s.key, p.toolCallId) == cleanId || p.toolCallId == cleanId)) {
+                    s to p
+                } else null
+            }
+        }
+        if (matchedSession == null) {
+            val already = synchronized(this) { resolvedApprovalStatuses.containsKey(cleanId) }
+            return if (already) {
+                UnifiedResolveResult(id = cleanId, status = "already_resolved", httpStatus = 200)
+            } else {
+                UnifiedResolveResult(id = cleanId, httpStatus = 404, error = "approval_not_found")
+            }
+        }
+
+        if (normalizedDecision == "answer") {
+            return UnifiedResolveResult(id = cleanId, httpStatus = 400, error = "tool_approval_requires_approve_or_deny")
+        }
+        val (session, pending) = matchedSession
+        val allow = normalizedDecision == "approve"
+        val resolvedRisk = pending.riskLevel?.uppercase()?.takeIf { it in setOf("L1", "L2", "L3") }
+            ?: if (pending.highRisk) "L3" else "L2"
+        val effectiveTrusted = if (pending.highRisk || resolvedRisk == "L3") {
+            trustedForegroundSource
+        } else {
+            trustedForegroundSource || trustedNativeSurface
+        }
+        val dec = processDecision(
+            sessionKey = session.key,
+            toolCallId = pending.toolCallId,
+            allow = allow,
+            actorDevice = actorDeviceId,
+            trustedForegroundSource = effectiveTrusted,
+        )
+        val canonicalId = unifiedApprovalId(session.key, pending.toolCallId)
+        if (dec.error != null) {
+            if (dec.status == 409 && synchronized(this) { resolvedApprovalStatuses.containsKey(canonicalId) }) {
+                return UnifiedResolveResult(id = cleanId, status = "already_resolved", httpStatus = 200)
+            }
+            return UnifiedResolveResult(
+                id = cleanId,
+                httpStatus = dec.status,
+                error = dec.error,
+                riskLevel = dec.riskLevel,
+                targetDevice = dec.targetDevice,
+                targetSummary = dec.targetSummary,
+                diffPreview = dec.diffPreview,
+                requiresLocalApproval = dec.requiresLocalApproval,
+            )
+        }
+        val resolvedStatus = if (allow) "approved" else "denied"
+        recordResolvedApproval(canonicalId, resolvedStatus)
+        recordResolvedApproval(cleanId, resolvedStatus)
+        val workId = session.key.removePrefix("amber:work:").takeIf { session.key.startsWith("amber:work:") }
+        return UnifiedResolveResult(
+            id = cleanId,
+            status = resolvedStatus,
+            httpStatus = 200,
+            toolName = pending.tool,
+            conversationId = session.conversationId,
+            workItemId = workId,
+            approvalId = canonicalId,
+            toolCallId = pending.toolCallId,
+        )
+    }
+
+    @Synchronized
+    private fun recordResolvedApproval(id: String, status: String) {
+        resolvedApprovalStatuses[id] = status
+        while (resolvedApprovalStatuses.size > 256) {
+            val oldest = resolvedApprovalStatuses.keys.firstOrNull() ?: break
+            resolvedApprovalStatuses.remove(oldest)
+        }
+    }
+
+    private fun pruneExpiredAskUsersLocked(nowMs: Long) {
+        val it = pendingAskUsers.entries.iterator()
+        while (it.hasNext()) {
+            val exp = it.next().value.expiresAtMs
+            if (exp != null && nowMs >= exp) {
+                it.remove()
+            }
+        }
+    }
+
+    private fun PendingAskUserRecord.toPendingApprovalItem() = PendingApprovalItem(
+        id = id,
+        kind = "ask_user",
+        sessionId = sessionId,
+        workItemId = workItemId,
+        toolCallId = toolCallId,
+        toolName = toolName,
+        detail = detail,
+        highRisk = false,
+        riskLevel = "L1",
+        requiresLocalApproval = false,
+        sourceDeviceId = sourceDeviceId,
+        sourcePlatform = sourcePlatform,
+        question = question,
+        options = options,
+        createdAtMs = createdAtMs,
+        expiresAtMs = expiresAtMs,
+    )
+
+    private fun inferPlatform(targetDevice: String?): String? {
+        val raw = targetDevice?.trim()?.lowercase() ?: return null
+        return when {
+            raw.contains("mac") -> "macos"
+            raw.contains("ios") || raw.contains("iphone") || raw.contains("ipad") -> "ios"
+            raw.contains("android") -> "android"
+            raw.contains("harmony") -> "harmony"
+            else -> null
+        }
     }
 
     data class DecisionHttpResult(
@@ -1353,6 +1667,9 @@ class CloudGatewayState(
         val VALID_SCHEDULE_RULES = setOf("once", "hourly", "daily", "weekdays", "weekly", "interval")
 
         fun nowEpochSeconds(): Double = System.currentTimeMillis() / 1000.0
+
+        fun unifiedApprovalId(sessionKey: String, toolCallId: String): String =
+            "apr_${sha256Hex("$sessionKey:$toolCallId").take(24)}"
 
         fun sha256Hex(input: String): String {
             val digest = AmberNativeBridge.sha256(input.encodeToByteArray())

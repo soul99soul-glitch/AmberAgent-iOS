@@ -237,6 +237,7 @@ class CloudAgentKernel(
         soulRevisionProvider = { soulStore.currentRevision() },
         memoryRevProvider = { memoryStore.currentMemoryRev() },
     )
+    internal val dialogueAttachmentContent = DialogueAttachmentContent(gatewayState.relayStore, taskWorkspace)
     val deviceToolExecutor = DeviceToolInvokeExecutor(gatewayState = gatewayState, memoryStore = memoryStore, clockMs = clockMs)
     private val approvalHelper = ToolApprovalHelper(vault, gatewayState, conversationStorage)
     val orchestrationStore = CloudOrchestrationStore(dataDir)
@@ -286,6 +287,7 @@ class CloudAgentKernel(
         contextWindowTokens = contextWindowTokens,
         zoneIdProvider = { timezone },
         clockMs = clockMs,
+        attachmentParts = dialogueAttachmentContent::forWorker,
     )
     val router: CloudRouter
     private val routerIngress by lazy { CloudRouterIngress(this) }
@@ -411,7 +413,7 @@ class CloudAgentKernel(
                         title = title,
                         markdownBody = text,
                     )
-                    gatewayState.sendToPairedAppleDevices("proactive-push-failed") { device ->
+                    gatewayState.sendToPairedAppleDevices("proactive-push-failed", urgent = false) { device ->
                         gatewayState.buildProactivePushPayload(
                             device = device,
                             card = card,
@@ -1073,7 +1075,10 @@ class CloudAgentKernel(
             }
         }
 
-        gatewayState.sendToPairedAppleDevices("proactive-push-failed") { device ->
+        gatewayState.sendToPairedAppleDevices(
+            "proactive-push-failed",
+            urgent = pushed.restraintVerdict.urgency == ProactiveUrgency.URGENT,
+        ) { device ->
             gatewayState.buildProactivePushPayload(
                 device = device,
                 card = card,
@@ -1172,6 +1177,13 @@ class CloudAgentKernel(
             )
         }
 
+        val devicePresenceSummary = if (message.scope == ConversationScope.DIRECT && message.senderRole == SenderRole.OWNER) {
+            gatewayState.deviceContextStore.formatLivePresencePromptSummary(
+                pairedDevices = runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList()),
+                nowEpochMs = clockMs(),
+            )
+        } else null
+
         // Defect #7: Prepare request messages with pinned SYSTEM message and dynamic memory on tail
         val preparedMessages = contextManager.prepareRequestMessages(
             systemPrompt = soulStore.renderDirectSystemPrompt(
@@ -1183,6 +1195,7 @@ class CloudAgentKernel(
             conversationId = convId.toString(),
             historyMessages = currentMessages,
             tokenBudget = contextWindowTokens,
+            devicePresenceSummary = devicePresenceSummary,
         )
 
         val executionScope = if (message.senderRole == SenderRole.OWNER && (profile == null || profile.id == MAIN_AGENT_ID)) {

@@ -296,6 +296,39 @@ final class MacGatewayStore {
     var cloudDialogueAnimatedReactionKeys: Set<String> = []
     var cloudDialogueReactionNotice: String? = nil
     var cloudDialoguePendingReplyTo: MacGatewayCloudDialogueReplyTo? = nil
+    /// Wave 1 iOS DeviceToolMailbox opt-in consent & foreground-aware long-poll loop (Cloud slot).
+    let deviceToolConsent: IOSDeviceToolConsentStore
+    @ObservationIgnored lazy var deviceToolLoop: IOSDeviceToolLoop = IOSDeviceToolLoop(
+        executor: IOSDeviceToolExecutor(consentStore: deviceToolConsent),
+        isAppActive: isApplicationForeground(),
+        onRevoked: { [weak self] transport in
+            guard let client = transport as? MacGatewayClient else { return }
+            _ = self?.forgetIfRevoked(MacGatewayError.unauthorized, for: client)
+        }
+    )
+    /// Wave 1 Amber Drop inbox items & online device capabilities snapshot.
+    var relayInboxItems: [IOSRelayItemMetadata] = []
+    var isRefreshingRelay: Bool = false
+    var relayError: String? = nil
+    var pairedDevicesCapabilities: [IOSPairedDeviceCapabilitiesSnapshot] = []
+    /// Wave 2 Approve Anywhere, Live Presence, Unified Sync, Remote Screen Peek & Handoff state.
+    var pendingCrossDeviceApprovals: [IOSPendingApprovalItem] = []
+    var busyCrossDeviceApprovalIds: Set<String> = []
+    @ObservationIgnored var approvalRefreshGeneration = 0
+    @ObservationIgnored var handoffRefreshGeneration = 0
+    var shareLiveDevicePresenceEnabled: Bool = false
+    @ObservationIgnored var lastLivePresencePushAt: Date? = nil
+    @ObservationIgnored var lastLivePresenceState: String? = nil
+    var incomingHandoffs: [IOSHandoffItem] = []
+    var remoteScreenPeekImageData: Data? = nil
+    var remoteScreenPeekDeviceName: String? = nil
+    var remoteScreenPeekStatus: String? = nil
+    var isPeekingRemoteScreen: Bool = false
+    var isSyncingUnifiedData: Bool = false
+    @ObservationIgnored var todoSyncTask: Task<Bool, Never>?
+    var lastUnifiedSyncAt: Date? = nil
+    var lastUnifiedSyncSummary: String? = nil
+    @ObservationIgnored var activeConversationHandoffProvider: (@MainActor () -> IOSHandoffCreateRequest?)? = nil
     /// Cloud configuration (/v2 config API): non-secret remote view plus fetch/
     /// import state. Owned here so behavior extensions in CloudConfigStore.swift
     /// stay tracked by @Observable.
@@ -322,7 +355,23 @@ final class MacGatewayStore {
     }
 
     // Scoped dialogue polling restarts when pairing replaces a client without changing connection metadata.
-    var client: MacGatewayClient?
+    var client: MacGatewayClient? {
+        didSet {
+            guard oldValue !== client else { return }
+            pendingCrossDeviceApprovals = []
+            busyCrossDeviceApprovalIds = []
+            incomingHandoffs = []
+            todoSyncTask?.cancel()
+            todoSyncTask = nil
+            remoteScreenPeekImageData = nil
+            remoteScreenPeekDeviceName = nil
+            remoteScreenPeekStatus = nil
+            isPeekingRemoteScreen = false
+            lastDeviceContextPushAt = nil
+            lastLivePresencePushAt = nil
+            lastLivePresenceState = nil
+        }
+    }
     @ObservationIgnored private var apnsToken: String?
     @ObservationIgnored var cloudPollTask: Task<Void, Never>?
     @ObservationIgnored var cloudDialoguePollTask: Task<Void, Never>?
@@ -350,7 +399,7 @@ final class MacGatewayStore {
     @ObservationIgnored let persistenceCoordinator = MacGatewayPersistenceCoordinator()
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let biometricAuthenticator: any MacGatewayBiometricAuthenticating
-    @ObservationIgnored private let isApplicationForeground: @MainActor () -> Bool
+    @ObservationIgnored let isApplicationForeground: @MainActor () -> Bool
     @ObservationIgnored private let loadToken: @Sendable (String) -> String?
     @ObservationIgnored private let saveToken: @Sendable (String, String) -> Bool
     @ObservationIgnored private let deleteToken: @Sendable (String) -> Void
@@ -376,6 +425,7 @@ final class MacGatewayStore {
         }
         self.endpointRole = endpointRole
         self.defaults = defaults
+        self.deviceToolConsent = IOSDeviceToolConsentStore(defaults: defaults)
         self.biometricAuthenticator = biometricAuthenticator
         self.isApplicationForeground = isApplicationForeground
         self.loadToken = loadToken
@@ -395,6 +445,7 @@ final class MacGatewayStore {
             self.shareCalendarUpcomingEnabled = defaults.bool(forKey: Self.shareCalendarUpcomingKey)
             self.shareRemindersDueEnabled = defaults.bool(forKey: Self.shareRemindersDueKey)
             self.shareWorkspaceArtifactsEnabled = defaults.bool(forKey: Self.shareWorkspaceArtifactsKey)
+            self.shareLiveDevicePresenceEnabled = defaults.bool(forKey: Self.shareLiveDevicePresenceKey)
             self.pendingDeviceContextRemoteDelete = defaults.bool(forKey: Self.pendingDeviceContextDeleteKey)
             self.cloudDialogueLastViewedSeq = Int64(defaults.integer(forKey: Self.cloudDialogueLastViewedSeqKey))
         }
@@ -449,6 +500,9 @@ final class MacGatewayStore {
             persistenceCoordinator.advance(connection: saved)
             connection = saved
             client = MacGatewayClient(addrs: saved.addrs, port: saved.port, fingerprint: saved.fingerprint, token: token)
+            if endpointRole == .cloud, let client {
+                deviceToolLoop.attach(transport: client)
+            }
             loadPersistedCloudTasks()
             loadPersistedCloudDialogueState()
             return
@@ -462,6 +516,9 @@ final class MacGatewayStore {
             persistenceCoordinator.advance(connection: legacySaved)
             connection = legacySaved
             client = MacGatewayClient(addrs: legacySaved.addrs, port: legacySaved.port, fingerprint: legacySaved.fingerprint, token: legacyToken)
+            if endpointRole == .cloud, let client {
+                deviceToolLoop.attach(transport: client)
+            }
             loadPersistedCloudTasks()
             loadPersistedCloudDialogueState()
             return
@@ -529,6 +586,7 @@ final class MacGatewayStore {
         self.cloudDialogueTransportState = .unknown
         self.hasCheckedCloudSoulOnConnect = false
         if endpointRole == .cloud {
+            deviceToolLoop.attach(transport: client)
             let previousSoulStore = boundSoulStore ?? .shared
             bindCloudSoulStoreIfNeeded(previousSoulStore)
         }
@@ -789,6 +847,7 @@ final class MacGatewayStore {
             )
             client = pairedClient
             if endpointRole == .cloud {
+                deviceToolLoop.attach(transport: pairedClient)
                 initialCloudSoulSync?.cancel()
                 initialCloudSoulSync = nil
                 hasCheckedCloudSoulOnConnect = false
@@ -918,11 +977,16 @@ final class MacGatewayStore {
                 await refreshSchedules()
                 await refreshBoard()
                 await syncDeviceContextOnRefresh()
+                await refreshPendingCrossDeviceApprovals()
+                await refreshIncomingHandoffs()
+                await refreshPairedDevicesCapabilities()
             } else {
                 _ = await pollCloudDialogueEvents()
                 startCloudDialoguePollingIfNeeded()
                 await refreshSchedules()
                 await refreshBoard()
+                await refreshPendingCrossDeviceApprovals()
+                await refreshIncomingHandoffs()
             }
             if latest.device.pushRegistered {
                 pushError = nil
@@ -1350,6 +1414,11 @@ final class MacGatewayStore {
         }
         connection = nil
         client = nil
+        if endpointRole == .cloud { deviceToolLoop.detach() }
+        relayInboxItems = []
+        isRefreshingRelay = false
+        relayError = nil
+        pairedDevicesCapabilities = []
         status = nil
         schedules = nil
         schedulesError = nil
@@ -1376,19 +1445,125 @@ final class MacGatewayStore {
             shareCalendarUpcomingEnabled = false
             shareRemindersDueEnabled = false
             shareWorkspaceArtifactsEnabled = false
+            shareLiveDevicePresenceEnabled = false
             pendingDeviceContextRemoteDelete = false
             deviceContextMetadata = nil
-            lastDeviceContextPushAt = nil
             cloudDialogueEncodedBytes = 0
             targetDefaults.removeObject(forKey: Self.shareCalendarUpcomingKey)
             targetDefaults.removeObject(forKey: Self.shareRemindersDueKey)
             targetDefaults.removeObject(forKey: Self.shareWorkspaceArtifactsKey)
+            targetDefaults.removeObject(forKey: Self.shareLiveDevicePresenceKey)
             targetDefaults.removeObject(forKey: Self.pendingDeviceContextDeleteKey)
             targetDefaults.removeObject(forKey: Self.cloudDialogueLastViewedSeqKey)
             cloudDialogueLastViewedSeq = 0
         }
         isReachable = nil
         pushError = nil
+    }
+
+    func setDeviceToolAppActive(_ active: Bool) {
+        guard endpointRole == .cloud else { return }
+        deviceToolLoop.setAppActive(active)
+    }
+
+    func refreshRelayInbox(targetSelf: Bool = true) async {
+        guard let client, !isRefreshingRelay else { return }
+        isRefreshingRelay = true
+        defer { if self.client === client { isRefreshingRelay = false } }
+        do {
+            let list = try await client.listRelayItems(since: 0, targetSelf: targetSelf)
+            guard self.client === client else { return }
+            relayInboxItems = list.items
+            relayError = nil
+        } catch {
+            guard self.client === client, !forgetIfRevoked(error, for: client) else { return }
+            relayError = error.localizedDescription
+        }
+    }
+
+    func refreshPairedDevicesCapabilities() async {
+        guard let client else { return }
+        do {
+            let list = try await client.fetchDeviceCapabilities()
+            guard self.client === client else { return }
+            pairedDevicesCapabilities = list
+        } catch {
+            _ = forgetIfRevoked(error, for: client)
+        }
+    }
+
+    func sendClipboardToRelay(targetPlatform: String? = nil, targetDeviceId: String? = nil) async {
+        guard let client else {
+            notice = Notice(text: localized("请先完成配对"), isError: true)
+            return
+        }
+        let text = UIPasteboard.general.string ?? ""
+        guard !text.isEmpty else {
+            notice = Notice(text: localized("当前剪贴板为空"), isError: true)
+            return
+        }
+        do {
+            let meta = try await client.createRelayItem(
+                IOSRelayItemCreateRequest(
+                    kind: "clipboard",
+                    targetDeviceId: targetDeviceId,
+                    targetPlatform: targetPlatform,
+                    mimeType: "text/plain",
+                    text: text,
+                    ttlSeconds: 900
+                )
+            )
+            guard self.client === client else { return }
+            notice = Notice(text: localized("已发送到跨端接力（\(meta.byteSize) 字节，15 分钟内有效）"), isError: false)
+            await refreshRelayInbox(targetSelf: false)
+        } catch {
+            guard self.client === client, !forgetIfRevoked(error, for: client) else { return }
+            notice = Notice(text: localized("发送失败：\(error.localizedDescription)"), isError: true)
+        }
+    }
+
+    func receiveRelayItemToClipboard(id: String) async {
+        guard let client else { return }
+        do {
+            let full = try await client.getRelayItem(id: id)
+            guard self.client === client else { return }
+            if let text = full.text, full.dataBase64 == nil || full.kind == "clipboard" {
+                UIPasteboard.general.string = text
+                notice = Notice(text: localized("已复制到本机剪贴板"), isError: false)
+            } else if let b64 = full.dataBase64, let data = Data(base64Encoded: b64),
+                      data.count <= MacGatewayClient.relayMaxDecodedBytes {
+                let name = full.filename?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
+                let filename = name.flatMap { $0 == "." || $0 == ".." || $0.utf8.contains(0) ? nil : $0 } ?? "amber-drop"
+                let dir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("AmberDrop", isDirectory: true)
+                    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                let fileURL = dir.appendingPathComponent(filename)
+                try data.write(to: fileURL, options: .atomic)
+                notice = Notice(text: localized("已保存接收文件：\(fileURL.lastPathComponent)"), isError: false)
+            } else {
+                throw MacGatewayError.invalidResponse
+            }
+        } catch {
+            guard self.client === client, !forgetIfRevoked(error, for: client) else { return }
+            notice = Notice(text: localized("接收失败：\(error.localizedDescription)"), isError: true)
+        }
+    }
+
+    func deleteRelayItem(id: String) async {
+        guard let client else { return }
+        do {
+            _ = try await client.deleteRelayItem(id: id)
+            guard self.client === client else { return }
+            relayInboxItems.removeAll { $0.id == id }
+        } catch {
+            guard self.client === client, !forgetIfRevoked(error, for: client) else { return }
+            relayError = error.localizedDescription
+        }
+    }
+
+    func verifyBiometricForCrossDeviceApproval(reason: String) async -> Bool {
+        await biometricAuthenticator.verifyForegroundApproval(reason: reason)
     }
 
     func localized(_ key: String) -> String {

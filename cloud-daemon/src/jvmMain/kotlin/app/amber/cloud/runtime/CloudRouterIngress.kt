@@ -3,6 +3,7 @@ package app.amber.cloud.runtime
 import app.amber.cloud.orchestration.promptContext
 
 import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.UIMessagePart
 import app.amber.cloud.channel.ChannelIngress
 import app.amber.cloud.channel.ConversationScope
 import app.amber.cloud.channel.InboundMessage
@@ -196,9 +197,10 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
         if (input.containsPrivateDeviceData) {
             val source = input.nativeOwnerInput ?: return@withLock emptyList()
             val ref = source.replyTo ?: return@withLock emptyList()
+            val user = UIMessage.user(source.text + ref.promptContext())
             return@withLock listOf(
                 UIMessage.system(kernel.soulStore.renderRouterSystemPrompt(ModelRouterBrain.DEFAULT_ROUTER_SYSTEM_PROMPT)),
-                UIMessage.user(source.text + ref.promptContext()),
+                user.copy(parts = user.parts + kernel.dialogueAttachmentContent.forRouter(source)),
             )
         }
         val conversation = kernel.conversationStorage.loadConversation(conversationId) ?: return@withLock emptyList()
@@ -219,21 +221,31 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
             recordHit = true,
         )
         val routerWillAppendUser = input.activeTasks.isNotEmpty() || input.events.any { it.kind != "user_message" }
-        val replyToContext = nativeId?.let { kernel.orchestrationStore.dialogue.findById(it)?.replyTo }
-        val historyWithReplyContext = if (replyToContext != null && history.isNotEmpty() && history.last().role == app.amber.ai.core.MessageRole.USER) {
-            val lastUser = history.last()
-            history.dropLast(1) + lastUser.copy(parts = lastUser.parts + app.amber.ai.ui.UIMessagePart.Text(replyToContext.promptContext()))
-        } else {
-            history
+        val nativeSources = input.events.mapNotNull { event ->
+            event.sourceMessageId?.takeIf { event.channelId == "app" && it.startsWith("native:") }
+                ?.removePrefix("native:")
+        }.toSet()
+        val historyWithEnrichment = history.map { message ->
+            val id = message.id.toString()
+            val source = if (id in nativeSources) kernel.orchestrationStore.dialogue.findById(id) else null
+            if (source == null) message else message.copy(
+                parts = message.parts + listOfNotNull(source.replyTo?.let { UIMessagePart.Text(it.promptContext()) }) +
+                    kernel.dialogueAttachmentContent.forRouter(source)
+            )
         }
+        val devicePresenceSummary = kernel.gatewayState.deviceContextStore.formatLivePresencePromptSummary(
+            pairedDevices = runCatching { kernel.gatewayState.loadDevicesStrict() }.getOrDefault(emptyList()),
+            nowEpochMs = kernel.clockMs(),
+        )
         kernel.contextManager.prepareRequestMessages(
             systemPrompt = kernel.soulStore.renderRouterSystemPrompt(
                 routerInstructions = ModelRouterBrain.DEFAULT_ROUTER_SYSTEM_PROMPT,
                 activeRules = activeRules,
             ),
             memories = memories, conversationId = conversationId.toString(),
-            historyMessages = historyWithReplyContext, tokenBudget = kernel.contextWindowTokens,
+            historyMessages = historyWithEnrichment, tokenBudget = kernel.contextWindowTokens,
             includeCurrentTime = !routerWillAppendUser,
+            devicePresenceSummary = devicePresenceSummary,
         )
     }
 

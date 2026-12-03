@@ -137,6 +137,9 @@ import CryptoKit
             }
             if declaration.name == DesktopMessageReactionTool.toolName { return context.applyLocalReaction != nil }
             if declaration.name == VoiceCallTool.name { return context.executeVoiceCall != nil }
+            if ["relay_send_to_device", "relay_list_inbox", "relay_receive_item"].contains(declaration.name) {
+                return context.executeRelayTool != nil
+            }
             return !context.isSpecialistBot || declaration.name != "agent_soul_update"
         }
         if !context.toolsEnabled, context.executeVoiceCall != nil {
@@ -155,6 +158,7 @@ import CryptoKit
                                  DesktopBotCollaborationConstants.botListToolName,
                                  DesktopBotCollaborationConstants.botSendMessageToolName]
             if !context.isSpecialistBot {
+                residentTools.append("ask_user")
                 residentTools.append("agent_soul_update")
                 residentTools.append(DesktopBotCollaborationConstants.botCreateToolName)
             }
@@ -197,7 +201,7 @@ import CryptoKit
                     isSpecialistBot: context.isSpecialistBot, relayHop: context.relayHop,
                     executeBotTool: context.executeBotTool, applyLocalReaction: context.applyLocalReaction,
                     executeTodoTool: context.executeTodoTool, executeNoteTool: context.executeNoteTool,
-                    executeVoiceCall: context.executeVoiceCall)
+                    executeVoiceCall: context.executeVoiceCall, executeRelayTool: context.executeRelayTool)
                 if scheduling { executor.scheduler = scheduler }
                 let sink = DesktopEngineTranscript(input: input, responseID: responseID, generation: generation)
                 let ledger = DesktopEngineLedger(tasks: tasks, runID: id)
@@ -585,6 +589,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)?
     let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
     let executeVoiceCall: (@MainActor @Sendable (String) async -> String)?
+    let executeRelayTool: (@MainActor @Sendable (String, String) async -> String)?
     /// Only for conversation runs; nil makes `schedule_*` unavailable even if a model names them.
     weak var scheduler: DesktopScheduler?
 
@@ -597,6 +602,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         DesktopPersonalTodoTools.listToolName,
         DesktopLeaveNoteTool.toolName,
         VoiceCallTool.name,
+        "relay_send_to_device",
+        "relay_list_inbox",
+        "relay_receive_item",
         DesktopBotCollaborationConstants.botCreateToolName,
         DesktopBotCollaborationConstants.botListToolName,
         DesktopBotCollaborationConstants.botSendMessageToolName
@@ -612,7 +620,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)? = nil,
         executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)? = nil,
         executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)? = nil,
-        executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil) {
+        executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil,
+        executeRelayTool: (@MainActor @Sendable (String, String) async -> String)? = nil) {
         self.approvalPolicy = approvalPolicy
         self.isSpecialistBot = isSpecialistBot
         self.relayHop = relayHop
@@ -621,6 +630,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         self.executeTodoTool = executeTodoTool
         self.executeNoteTool = executeNoteTool
         self.executeVoiceCall = executeVoiceCall
+        self.executeRelayTool = executeRelayTool
         self.runID = runID; self.owner = owner; self.tasks = tasks; self.files = files
         self.knowledge = knowledge; self.mcp = mcp; self.declarations = declarations
         self.exposure = exposure; self.sourceMessageIDs = sourceMessageIDs
@@ -647,6 +657,21 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         }
         if let disabledCore = await MainActor.run(body: { plugins?.disabledCorePlugin(governing: tool.toolName) }) {
             return .denied("核心插件「\(disabledCore.title)」已停用，未执行工具 \(tool.toolName)。")
+        }
+        if tool.toolName == "ask_user" {
+            if let decision = await tasks.decision(runID: runID, toolID: tool.toolCallId) {
+                guard decision, let answer = await tasks.answer(runID: runID, toolID: tool.toolCallId) else {
+                    return .denied("用户跳过了问题。")
+                }
+                do { return .filled(try Self.json(["answer": answer])) }
+                catch { return .failed("无法读取用户回答。") }
+            }
+            guard let question = DesktopToolApproval.Question.parse(tool.input) else { return .failed("缺少有效问题。") }
+            do {
+                try await tasks.requestApproval(runID: runID, approval: .init(id: tool.toolCallId, name: tool.toolName,
+                    arguments: tool.input, reason: question.question))
+                return .needsApproval("等待用户回答。")
+            } catch { return .durabilityFailure("无法保存待回答的问题。") }
         }
         let resolvedPluginEffect: DesktopToolEffect? = tool.toolName.hasPrefix("plugin__")
             ? await MainActor.run { plugins?.toolEffect(for: tool.toolName) }
@@ -764,6 +789,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             case VoiceCallTool.name:
                 guard let executeVoiceCall else { return .failed("当前会话不支持语音通话控制。") }
                 output = await executeVoiceCall(tool.input)
+            case "relay_send_to_device", "relay_list_inbox", "relay_receive_item":
+                guard let executeRelayTool else { return .failed("当前未配对云端，无法使用跨端接力。") }
+                output = await executeRelayTool(tool.toolName, tool.input)
             case DesktopMessageReactionTool.toolName:
                 guard let applyLocalReaction else {
                     return .failed("当前会话不支持本机表情回应。")

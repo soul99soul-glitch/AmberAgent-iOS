@@ -13,7 +13,24 @@ import java.util.UUID
 const val DIALOGUE_CONTRACT_SCHEMA_VERSION: Int = 1
 const val DIALOGUE_FEATURE_REPLY_REF_V1: String = "reply-ref-v1"
 const val DIALOGUE_FEATURE_REACTION_V1: String = "reaction-v1"
+const val DIALOGUE_FEATURE_ATTACHMENTS_V1: String = "attachments-v1"
 const val DEFAULT_CLOUD_ORIGIN_LEDGER_ID: String = "cloud-main"
+
+@Serializable data class DialogueAttachmentInput(
+    val relayId: String? = null,
+    val mimeType: String = "",
+    val filename: String? = null,
+    val dataBase64: String? = null,
+    val caption: String? = null,
+)
+
+@Serializable data class DialogueAttachmentMeta(
+    val relayId: String? = null,
+    val mimeType: String,
+    val filename: String? = null,
+    val byteSize: Long = 0L,
+    val caption: String? = null,
+)
 
 val MESSAGE_REACTION_WHITELIST: Set<String> = setOf("👍", "🫶", "🎉", "❤️")
 val PROACTIVE_MESSAGE_REACTION_WHITELIST: Set<String> = setOf("👍", "👎", "🫶", "🎉", "❤️")
@@ -122,6 +139,7 @@ object DialogueEventKinds {
     val observedSeq: Long? = null,
     val ledgerId: String? = null,
     val replyTo: DialogueReplyTo? = null,
+    val attachments: List<DialogueAttachmentMeta>? = null,
     val schemaVersion: Int = DIALOGUE_CONTRACT_SCHEMA_VERSION,
     // Stored at admission so a legacy retry can distinguish a rejected input from one cancelled later.
     internal val closedOnArrival: Boolean = false,
@@ -182,10 +200,13 @@ object DialogueEventKinds {
     val sourcePaths: List<String>? = null,
     val proactive: ProactiveEventMeta? = null,
     val replyTo: DialogueReplyTo? = null,
+    val attachments: List<DialogueAttachmentMeta>? = null,
     val target: DialogueReactionTarget? = null,
     val targetConversationId: String? = null,
     val targetOriginLedgerId: String? = null,
     val targetEventId: String? = null,
+    val approvalId: String? = null,
+    val toolCallId: String? = null,
     val actor: String? = null,
     val emoji: String? = null,
     val createdAtMs: Long? = null,
@@ -452,6 +473,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         observedSeq = observedSeq,
         ledgerId = ledgerId,
         replyTo = replyTo,
+        attachments = attachments,
         privateAudienceOnly = privateAudienceOnly,
         audienceOwnerId = if (privateAudienceOnly) deviceId else null,
         mailConsentReceipt = mailConsentReceipt,
@@ -480,7 +502,12 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         }
     }
 
-    fun accept(input: DialogueInput, fingerprint: String, validate: () -> Unit = {}): Pair<DialogueInput, Boolean> = transaction {
+    fun accept(
+        input: DialogueInput,
+        fingerprint: String,
+        prepare: (DialogueInput) -> DialogueInput = { it },
+        validate: () -> Unit = {},
+    ): Pair<DialogueInput, Boolean> = transaction {
         db.prepare("SELECT payload,fingerprint FROM dialogue_inputs WHERE device_id=? AND request_id=?").use {
             it.bindText(1, input.deviceId); it.bindText(2, input.requestId)
             if (it.step()) {
@@ -500,7 +527,8 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         val cancelledFollowup = input.kind == "followup" && lifecycle?.isStoppingOrTerminal == true
         val terminalStop = input.kind == "stop" && lifecycle?.isTerminal == true
         val lateStop = input.kind == "stop" && lifecycle == WorkItemLifecycle.COMPLETED
-        val accepted = input.copy(closedOnArrival = cancelledFollowup || terminalStop)
+        val accepted = input.let { if (cancelledFollowup) it else prepare(it) }
+            .copy(closedOnArrival = cancelledFollowup || terminalStop)
         val consumed = when {
             cancelledFollowup || lateStop -> 2
             terminalStop -> 1 // Stopping an already cancelled or failed task is a handled no-op.
@@ -513,7 +541,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
                 upsertWorkItemLifecycleLocked(targetWorkItemId, WorkItemLifecycle.STOPPING)
             }
         }
-        appendEventRawLocked(input.toUserEvent())
+        appendEventRawLocked(accepted.toUserEvent())
         if (cancelledFollowup || lateStop) {
             appendEventRawLocked(
                 DialogueEvent(
@@ -1302,6 +1330,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         viewerDeviceId: String? = null,
         supportsReplyRef: Boolean = true,
         supportsReaction: Boolean = true,
+        supportsAttachments: Boolean = false,
     ): DialoguePage = synchronized(lock) {
         require(after >= 0 && limit in 1..100)
         val scopedConv = conversationId?.trim()?.takeIf { it.isNotEmpty() }
@@ -1350,8 +1379,10 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             stmt.bindLong(idx, limit.toLong())
             buildList {
                 while (stmt.step()) {
-                    val decoded = json.decodeFromString<DialogueEvent>(stmt.getText(1)).copy(seq = stmt.getLong(0))
-                    add(if (supportsReplyRef && !legacyClient) decoded else decoded.copy(replyTo = null))
+                    var decoded = json.decodeFromString<DialogueEvent>(stmt.getText(1)).copy(seq = stmt.getLong(0))
+                    if (legacyClient || !supportsReplyRef) decoded = decoded.copy(replyTo = null)
+                    if (legacyClient || !supportsAttachments) decoded = decoded.copy(attachments = null)
+                    add(decoded)
                 }
             }
         }

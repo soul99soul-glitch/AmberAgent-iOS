@@ -1945,10 +1945,20 @@ final class VoiceCallSession {
 
     // MARK: - 1. Pending Tool Approval & ask_user Verbal Loop
 
+    private func currentObservedPendingInteraction() -> VoicePendingInteraction? {
+        if let callConversation, let local = VoicePendingInteraction.extract(from: callConversation) {
+            return local
+        }
+        if let crossDevice = MacGatewayStore.shared.allPendingCrossDeviceApprovals.first {
+            return VoicePendingInteraction.fromCrossDevice(crossDevice)
+        }
+        return nil
+    }
+
     private func captureInteractionAtSpeechStart() {
         guard !didBeginUserUtterance else { return }
         didBeginUserUtterance = true
-        guard let callConversation, let current = VoicePendingInteraction.extract(from: callConversation),
+        guard let current = currentObservedPendingInteraction(),
               announcedInteractionIds.contains(current.id) else { return }
         interactionAtSpeechStart = current
     }
@@ -1989,17 +1999,18 @@ final class VoiceCallSession {
     /// Inspects the bound conversation state for pending approvals or `ask_user` prompts,
     /// keeping voice state synchronized with manual screen interactions.
     func pollPendingInteractionOnce() {
-        guard isActive, let callConversation else { return }
-        let current = VoicePendingInteraction.extract(from: callConversation)
+        guard isActive else { return }
+        let current = currentObservedPendingInteraction()
         if current != activePendingInteraction {
+            if let previous = activePendingInteraction, previous.id == current?.id {
+                announcedInteractionIds.remove(previous.id)
+            }
             if let previous = activePendingInteraction, let status = activeStatusLine,
                [previous.shortBannerLabel, "高风险操作，请再次确认", "请在屏幕确认"].contains(status) {
                 activeStatusLine = nil
             }
             activePendingInteraction = current
-            if current?.id != highRiskSecondConfirmInteractionId {
-                highRiskSecondConfirmInteractionId = nil
-            }
+            highRiskSecondConfirmInteractionId = nil
         }
         guard let interaction = current, phase != .reconnecting, !isAudioSessionInterrupted,
               !isRealtimeFullDuplex || !didBeginUserUtterance, !announcedInteractionIds.contains(interaction.id) else {
@@ -2023,12 +2034,17 @@ final class VoiceCallSession {
         withUtterance utterance: String,
         boundTo interaction: VoicePendingInteraction?
     ) -> Bool {
-        guard let callConversation, let viewModel = boundViewModel else { return false }
-        let pending = VoicePendingInteraction.extract(from: callConversation)
+        let pending = currentObservedPendingInteraction()
         guard interaction != nil || pending != nil else { return false }
-        guard let current = interaction, current == pending, viewModel.currentRun.state === callConversation else {
+        guard let current = interaction, current == pending else {
             deliverInteractionFeedback("确认内容已变化，听到当前提示后请再说一次。")
             return true
+        }
+        if current.crossDeviceApprovalId == nil {
+            guard let callConversation, let viewModel = boundViewModel, viewModel.currentRun.state === callConversation else {
+                deliverInteractionFeedback("确认内容已变化，听到当前提示后请再说一次。")
+                return true
+            }
         }
 
         let match = VoiceInteractiveDecisionMatcher.match(
@@ -2036,6 +2052,45 @@ final class VoiceCallSession {
             interaction: current,
             awaitingHighRiskConfirmation: highRiskSecondConfirmInteractionId == current.id
         )
+
+        if let crossId = current.crossDeviceApprovalId,
+           let crossItem = MacGatewayStore.shared.allPendingCrossDeviceApprovals.first(where: { $0.sourceKey == crossId }) {
+            switch match {
+            case .approve:
+                guard !crossItem.requiresLocalApproval && !crossItem.isHighRiskOrL3 else {
+                    activeStatusLine = "请在屏幕确认"
+                    deliverInteractionFeedback("高风险或本机专属操作不能口头批准，请在屏幕上查看并确认。")
+                    return true
+                }
+                resolveCrossDeviceViaVoice(item: crossItem, decision: "approve", answer: nil,
+                                           status: "已跨端批准：\(crossItem.toolName)",
+                                           feedback: "好的，已跨端批准「\(crossItem.toolName)」。")
+            case .deny:
+                resolveCrossDeviceViaVoice(item: crossItem, decision: "deny", answer: nil,
+                                           status: "已拒绝：\(crossItem.toolName)",
+                                           feedback: "好的，已拒绝「\(crossItem.toolName)」。")
+            case .selectOption(_, let value):
+                resolveCrossDeviceViaVoice(item: crossItem, decision: "answer", answer: value,
+                                           status: "已回答：\(String(value.prefix(24)))",
+                                           feedback: "好的，已把你的选择「\(value)」同步过去。")
+            case .freeformAnswer(let answer):
+                resolveCrossDeviceViaVoice(item: crossItem, decision: "answer", answer: answer,
+                                           status: "已提交回答",
+                                           feedback: "收到，已把你的回答同步给另一台设备。")
+            case .needsHighRiskSecondConfirmation(let reprompt):
+                highRiskSecondConfirmInteractionId = current.id
+                activeStatusLine = "高风险操作，请再次确认"
+                deliverInteractionFeedback(reprompt)
+            case .requiresScreenApproval(let notice):
+                activeStatusLine = "请在屏幕确认"
+                deliverInteractionFeedback(notice)
+            case .ambiguous(let reprompt):
+                deliverInteractionFeedback(reprompt)
+            }
+            return true
+        }
+
+        guard let viewModel = boundViewModel else { return false }
 
         switch match {
         case .approve:
@@ -2089,6 +2144,28 @@ final class VoiceCallSession {
             highRiskSecondConfirmInteractionId = nil
             activeStatusLine = status
             deliverInteractionFeedback(feedback)
+        }
+    }
+
+    private func resolveCrossDeviceViaVoice(
+        item: IOSPendingApprovalItem,
+        decision: String,
+        answer: String?,
+        status: String,
+        feedback: String
+    ) {
+        activePendingInteraction = nil
+        highRiskSecondConfirmInteractionId = nil
+        activeStatusLine = status
+        Task { @MainActor [weak self] in
+            let ok = await MacGatewayStore.shared.resolveCrossDeviceApproval(
+                item: item,
+                decision: decision,
+                answer: answer,
+                allowBiometricPrompt: false
+            )
+            guard let self, self.isActive else { return }
+            self.deliverInteractionFeedback(ok ? feedback : "跨端提交未成功，请查看屏幕上的待确认卡片。")
         }
     }
 

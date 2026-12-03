@@ -447,6 +447,53 @@ actor DesktopCloudClient {
         return status
     }
 
+    // MARK: - Wave 1 Multi-Device Capabilities & Amber Drop (/v2/relay/items)
+
+    struct PairedDeviceCapabilitiesSnapshot: Codable, Equatable, Sendable, Identifiable {
+        var deviceId: String
+        var deviceName: String
+        var platform: String
+        var `protocol`: String
+        var appVersion: String
+        var tools: [String]
+        var consent: [String: Bool]
+        var live: Bool
+        var updatedAtMs: Int64
+        var id: String { deviceId }
+    }
+
+    func fetchDeviceCapabilities() async throws -> [PairedDeviceCapabilitiesSnapshot] {
+        try decode(await send("GET", "/v2/devices/capabilities"))
+    }
+
+    func createRelayItem(_ request: RelayItemCreateRequest) async throws -> RelayItemMetadata {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let encoded = try encoder.encode(request)
+        let (status, data) = try await sendRaw("POST", "/v2/relay/items", rawBody: encoded)
+        if status == 201 || status == 200 {
+            return try decode(data)
+        }
+        if let mapped = Self.responseError(status: status, data: data) { throw mapped }
+        throw DesktopCloudError.invalidResponse
+    }
+
+    func listRelayItems(since: Int64 = 0, targetSelf: Bool = false) async throws -> RelayItemListResponse {
+        var query = "?since=\(max(0, since))"
+        if targetSelf { query += "&targetSelf=true" }
+        return try decode(await send("GET", "/v2/relay/items\(query)"))
+    }
+
+    func getRelayItem(id: String) async throws -> RelayItemFull {
+        let encodedID = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id
+        return try decode(await send("GET", "/v2/relay/items/\(encodedID)"))
+    }
+
+    func deleteRelayItem(id: String) async throws -> RelayItemDeleteResponse {
+        let encodedID = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id
+        return try decode(await send("DELETE", "/v2/relay/items/\(encodedID)"))
+    }
+
     func decode<T: Decodable>(_ data: Data) throws -> T {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970

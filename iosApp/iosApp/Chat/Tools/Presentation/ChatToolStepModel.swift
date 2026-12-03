@@ -465,6 +465,9 @@ struct ChatToolStepModel: Identifiable {
         PersonalTodoToolCatalog.completeToolName: "更新待办状态",
         PersonalTodoToolCatalog.listToolName: "查看待办列表",
         LeaveNoteToolCatalog.toolName: "留一条便签",
+        IOSRelayToolCatalog.sendToolName: "发送到其他设备",
+        IOSRelayToolCatalog.listToolName: "查看跨端接力收件箱",
+        IOSRelayToolCatalog.receiveToolName: "接收跨端接力内容",
         "skill_enable": "启用技能",
         "skill_disable": "禁用技能",
         "mcp_list": "列出 MCP",
@@ -577,6 +580,12 @@ struct ChatToolStepModel: Identifiable {
             return Self.localized("正在查看待办列表")
         case LeaveNoteToolCatalog.toolName:
             return Self.localized("正在写便签")
+        case IOSRelayToolCatalog.sendToolName:
+            return Self.localized("正在发送到其他设备")
+        case IOSRelayToolCatalog.listToolName:
+            return Self.localized("正在查看跨端接力收件箱")
+        case IOSRelayToolCatalog.receiveToolName:
+            return Self.localized("正在接收跨端接力内容")
         case "search_web":
             raw = searchQuery(from: input)
             verb = "正在查找"

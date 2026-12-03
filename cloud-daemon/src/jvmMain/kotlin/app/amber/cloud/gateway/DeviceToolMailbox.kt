@@ -170,7 +170,11 @@ class DeviceToolMailbox(
         // Only known static P3 L1 tools are accepted; unknown/L2/L3 tools are silently dropped here and rejected at call time.
         val filteredTools = request.tools
             .map { it.trim() }
-            .filter { it in ToolRiskPolicy.P3_DEVICE_L1_TOOLS && (normalizedPlatform == "macos" || it !in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS) }
+            .filter {
+                it in ToolRiskPolicy.P3_DEVICE_L1_TOOLS &&
+                    (normalizedPlatform == "macos" || it !in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS) &&
+                    (normalizedPlatform == "android" || it !in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS)
+            }
             .toSet()
         val normalizedConsent = buildMap {
             for ((k, v) in request.consent) {
@@ -446,11 +450,17 @@ class DeviceToolMailbox(
         tool: String,
         pairedDevices: List<PairedDevice>,
         requiredAccountBinding: String? = null,
+        targetPlatform: String? = null,
     ): DeviceSelectionResult = synchronized(lock) {
         val now = clockMs()
         val pairedById = pairedDevices.associateBy { it.id }
         val consentKey = consentKeyForTool(tool)
         val isMailTool = tool in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS
+        val normalizedTargetPlatform = targetPlatform?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+
+        if (normalizedTargetPlatform != null && normalizedTargetPlatform !in ALLOWED_PLATFORMS) {
+            return@synchronized DeviceSelectionResult.Error("invalid_args", "不支持的目标平台: $normalizedTargetPlatform")
+        }
 
         if (requestedDevice != "auto") {
             val paired = pairedById[requestedDevice]
@@ -461,6 +471,13 @@ class DeviceToolMailbox(
                     "目标设备当前未声明能力或已离线",
                     deviceId = paired.id,
                 )
+            if (normalizedTargetPlatform != null && caps.platform != normalizedTargetPlatform) {
+                return@synchronized DeviceSelectionResult.Error(
+                    "device_unsupported",
+                    "目标设备平台（${caps.platform}）与请求的 $normalizedTargetPlatform 不匹配",
+                    deviceId = paired.id,
+                )
+            }
             if (tool !in caps.tools) {
                 return@synchronized DeviceSelectionResult.Error("device_unsupported", "目标设备不支持 $tool", deviceId = paired.id)
             }
@@ -482,6 +499,7 @@ class DeviceToolMailbox(
 
         val capable = capabilitiesByDevice.values.filter { caps ->
             caps.deviceId in pairedById &&
+                (normalizedTargetPlatform == null || caps.platform == normalizedTargetPlatform) &&
                 tool in caps.tools &&
                 (consentKey == null || caps.consent[consentKey] == true) &&
                 (!isMailTool || (caps.platform == "macos" && caps.accountBinding != null && (requiredAccountBinding == null || caps.accountBinding == requiredAccountBinding)))
@@ -489,7 +507,11 @@ class DeviceToolMailbox(
         if (capable.isEmpty()) {
             // Check whether a device exists with the tool but consent disabled, so error is accurate.
             val deniedDevice = capabilitiesByDevice.values.firstOrNull { caps ->
-                caps.deviceId in pairedById && tool in caps.tools && consentKey != null && caps.consent[consentKey] != true
+                caps.deviceId in pairedById &&
+                    (normalizedTargetPlatform == null || caps.platform == normalizedTargetPlatform) &&
+                    tool in caps.tools &&
+                    consentKey != null &&
+                    caps.consent[consentKey] != true
             }
             if (deniedDevice != null) {
                 return@synchronized DeviceSelectionResult.Error(
@@ -524,9 +546,10 @@ class DeviceToolMailbox(
             return@synchronized DeviceSelectionResult.Offline(recent.deviceId, recent.platform)
         }
 
-        val preferredPlatform = when (tool) {
+        val preferredPlatform = normalizedTargetPlatform ?: when (tool) {
             "local_calendar_list", "local_reminders_list" -> "ios"
             "local_history_search", "local_memory_search", "local_mail_search", "local_mail_read", "local_mail_delta" -> "macos"
+            "android_virtual_screen_screenshot", "android_virtual_screen_run" -> "android"
             else -> ""
         }
         val chosen = liveCapable.sortedWith(
@@ -555,7 +578,12 @@ class DeviceToolMailbox(
         requiredAccountBinding: String? = null,
         requiredMailDestination: String? = null,
     ): DeviceInvokeOutcome {
-        val clampedTimeoutMs = timeoutMs.coerceIn(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+        val maxAllowedTimeout = if (tool in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS) {
+            MAX_VIRTUAL_SCREEN_TIMEOUT_MS
+        } else {
+            MAX_TIMEOUT_MS
+        }
+        val clampedTimeoutMs = timeoutMs.coerceIn(MIN_TIMEOUT_MS, maxAllowedTimeout)
         val consentKey = consentKeyForTool(tool)
         val isMailTool = tool in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS
 
@@ -673,6 +701,10 @@ class DeviceToolMailbox(
                     if ("local_reminders_list" in caps.tools && caps.consent["reminders"] == true) add("reminders")
                     if ("local_history_search" in caps.tools && caps.consent["history"] == true) add("history")
                     if ("local_memory_search" in caps.tools && caps.consent["memory"] == true) add("memory")
+                    if ("device_status" in caps.tools && caps.consent["deviceStatus"] == true) add("deviceStatus")
+                    if (("device_clipboard_read" in caps.tools || "device_clipboard_write" in caps.tools) && caps.consent["clipboard"] == true) add("clipboard")
+                    if (("device_media_search" in caps.tools || "device_media_latest" in caps.tools || "device_media_read" in caps.tools) && caps.consent["mediaBridge"] == true) add("mediaBridge")
+                    if (("android_virtual_screen_screenshot" in caps.tools || "android_virtual_screen_run" in caps.tools) && caps.consent["virtualScreen"] == true) add("virtualScreen")
                 }.ifEmpty { listOf("none") }.joinToString("/")
                 val safeName = CredentialRedactor.redact(caps.deviceName).replace("\n", " ").take(48)
                     .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -748,8 +780,10 @@ class DeviceToolMailbox(
 
         const val PROTOCOL_VERSION = "device-tool/1"
         const val DEFAULT_TIMEOUT_MS = 8_000L
+        const val DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS = 45_000L
         const val MIN_TIMEOUT_MS = 200L
         const val MAX_TIMEOUT_MS = 15_000L
+        const val MAX_VIRTUAL_SCREEN_TIMEOUT_MS = 60_000L
         const val MAX_LONG_POLL_SECONDS = 25
         const val LIVE_GRACE_MS = 30_000L
         const val MAX_CALLS_PER_MINUTE = 6
@@ -761,7 +795,18 @@ class DeviceToolMailbox(
         private const val MAX_RETAINED_CALLS = 512
 
         val ALLOWED_PLATFORMS = setOf("ios", "macos", "android", "harmony")
-        val ALLOWED_CONSENT_KEYS = setOf("history", "memory", "calendar", "reminders", "mailRead", "mailWatch")
+        val ALLOWED_CONSENT_KEYS = setOf(
+            "history",
+            "memory",
+            "calendar",
+            "reminders",
+            "mailRead",
+            "mailWatch",
+            "deviceStatus",
+            "clipboard",
+            "mediaBridge",
+            "virtualScreen",
+        )
         val VALID_RESULT_STATUSES = setOf("ok", "error", "denied", "unsupported", "device_locked")
 
         fun consentKeyForTool(tool: String): String? = when (tool) {
@@ -771,6 +816,10 @@ class DeviceToolMailbox(
             "local_reminders_list" -> "reminders"
             "local_history_search" -> "history"
             "local_memory_search" -> "memory"
+            "device_status" -> "deviceStatus"
+            "device_clipboard_read", "device_clipboard_write" -> "clipboard"
+            "device_media_search", "device_media_latest", "device_media_read" -> "mediaBridge"
+            "android_virtual_screen_screenshot", "android_virtual_screen_run" -> "virtualScreen"
             else -> null
         }
     }

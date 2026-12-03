@@ -28,6 +28,7 @@ struct DesktopDialogueSubmitRequest: Codable, Equatable, Sendable {
     var parentRunId: String?
     var observedSeq: Int64?
     var ledgerId: String?
+    var attachments: [DesktopDialogueAttachmentInput]?
 }
 
 enum DesktopDialogueReceiptState: String, Codable, Equatable, Sendable {
@@ -125,6 +126,7 @@ struct DesktopDialogueEvent: Codable, Equatable, Sendable {
     var requiresLocalApproval: Bool?
     var sourceRefs: [String]?
     var sourcePaths: [String]?
+    var attachments: [DesktopDialogueAttachmentMeta]?
 
     init(
         seq: Int64 = 0,
@@ -153,7 +155,8 @@ struct DesktopDialogueEvent: Codable, Equatable, Sendable {
         diffPreview: String? = nil,
         requiresLocalApproval: Bool? = nil,
         sourceRefs: [String]? = nil,
-        sourcePaths: [String]? = nil
+        sourcePaths: [String]? = nil,
+        attachments: [DesktopDialogueAttachmentMeta]? = nil
     ) {
         self.seq = seq
         self.id = id
@@ -182,6 +185,7 @@ struct DesktopDialogueEvent: Codable, Equatable, Sendable {
         self.requiresLocalApproval = requiresLocalApproval
         self.sourceRefs = sourceRefs
         self.sourcePaths = sourcePaths
+        self.attachments = attachments
     }
 }
 
@@ -239,6 +243,7 @@ struct DesktopDialogueInputRecord: Codable, Equatable, Sendable {
     var fingerprint: String
     var disposition: DesktopDialogueReceiptState
     var closedOnArrival: Bool
+    var attachments: [DesktopDialogueAttachmentMeta]? = nil
 }
 
 struct DesktopDialogueWorkItem: Codable, Equatable, Sendable {
@@ -255,6 +260,7 @@ struct DesktopDialogueWorkItem: Codable, Equatable, Sendable {
     var observedSeq: Int64?
     var ledgerId: String?
     var localConversationID: UUID?
+    var attachments: [DesktopDialogueAttachmentMeta]? = nil
 }
 
 enum DesktopDialogueError: Error, Equatable, Sendable {
@@ -266,11 +272,15 @@ enum DesktopDialogueError: Error, Equatable, Sendable {
     case requestIdConflict
     case staleEpoch
     case taskTerminal
+    case invalidAttachment
+    case attachmentTooLarge
+    case attachmentQueueFull
 
     var httpStatus: Int {
         switch self {
-        case .storageUnavailable: 503
-        case .invalidRequest, .invalidCursor: 400
+        case .storageUnavailable, .attachmentQueueFull: 503
+        case .invalidRequest, .invalidCursor, .invalidAttachment: 400
+        case .attachmentTooLarge: 413
         case .taskNotFound, .receiptNotFound: 404
         case .requestIdConflict, .staleEpoch, .taskTerminal: 409
         }
@@ -286,6 +296,9 @@ enum DesktopDialogueError: Error, Equatable, Sendable {
         case .requestIdConflict: "request_id_conflict"
         case .staleEpoch: "stale_epoch"
         case .taskTerminal: "task_terminal"
+        case .invalidAttachment: "invalid_attachment"
+        case .attachmentTooLarge: "attachment_too_large"
+        case .attachmentQueueFull: "attachment_queue_full"
         }
     }
 }
@@ -321,6 +334,8 @@ final class DesktopMacDialogueCoordinator {
     private var inputIndexById: [String: Int] = [:]
     private var eventIds: Set<String> = []
     private var lateStopCauseIds: Set<String> = []
+    // Interrupted runs are settled on restart. Keep their unconsumed payloads out of the durable event ledger.
+    private var pendingAttachments: [String: (inputs: [DesktopDialogueAttachmentInput], byteSize: Int64)] = [:]
 
     init(
         fileURL: URL? = nil,
@@ -350,15 +365,23 @@ final class DesktopMacDialogueCoordinator {
     // MARK: - AmberControl Entry Point
 
     func handleControl(_ request: AmberControl.Request) -> AmberControl.Response {
-        if let gatewayId = request.gatewayId { executorId = gatewayId }
         let legacyClient = request.dialogueVersion != String(DesktopDialogueContract.schemaVersion)
+        let supportsAttachments = !legacyClient && DesktopDialogueFeatureSupport.parse(request.dialogueFeatures).attachments
+        var response = handleControl(request, legacyClient: legacyClient, supportsAttachments: supportsAttachments)
+        if supportsAttachments { response.dialogueFeatures = DesktopMessageReactionConstants.featureAttachmentsV1 }
+        return response
+    }
+
+    private func handleControl(_ request: AmberControl.Request, legacyClient: Bool, supportsAttachments: Bool) -> AmberControl.Response {
+        if let gatewayId = request.gatewayId { executorId = gatewayId }
         let deviceId = request.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         do {
             try ensureStorageAvailable()
             switch request.action {
-            case .dialogueMessage:
+            case .dialogueMessage, .dialogueMessageWithAttachments:
                 guard !deviceId.isEmpty else { return .failure(400, DesktopDialogueError.invalidRequest.code) }
                 let body = try decodeSubmitRequest(request.rawBody)
+                guard supportsAttachments || body.attachments?.isEmpty != false else { return .failure(400, "attachments_not_supported") }
                 let result = try submit(
                     deviceId: deviceId,
                     requestId: body.requestId,
@@ -370,13 +393,16 @@ final class DesktopMacDialogueCoordinator {
                     parentRunId: body.parentRunId,
                     observedSeq: body.observedSeq,
                     ledgerId: body.ledgerId,
+                    attachments: body.attachments,
+                    attachmentFingerprint: request.attachmentFingerprint,
                     legacyClient: legacyClient
                 )
                 return try encodeRawResponse(status: result.status, payload: result.receipt)
 
-            case .dialogueFollowup:
+            case .dialogueFollowup, .dialogueFollowupWithAttachments:
                 guard !deviceId.isEmpty else { return .failure(400, DesktopDialogueError.invalidRequest.code) }
                 let body = try decodeSubmitRequest(request.rawBody)
+                guard supportsAttachments || body.attachments?.isEmpty != false else { return .failure(400, "attachments_not_supported") }
                 let result = try submit(
                     deviceId: deviceId,
                     requestId: body.requestId,
@@ -388,6 +414,8 @@ final class DesktopMacDialogueCoordinator {
                     parentRunId: body.parentRunId,
                     observedSeq: body.observedSeq,
                     ledgerId: body.ledgerId,
+                    attachments: body.attachments,
+                    attachmentFingerprint: request.attachmentFingerprint,
                     legacyClient: legacyClient
                 )
                 return try encodeRawResponse(status: result.status, payload: result.receipt)
@@ -422,7 +450,7 @@ final class DesktopMacDialogueCoordinator {
             case .dialogueEvents:
                 let after = request.after ?? 0
                 let limit = request.limit ?? DesktopDialogueContract.maxLimit
-                let eventsPage = try page(after: after, limit: limit, legacyClient: legacyClient)
+                let eventsPage = try page(after: after, limit: limit, legacyClient: legacyClient, supportsAttachments: supportsAttachments)
                 return try encodeRawResponse(status: 200, payload: eventsPage)
 
             default:
@@ -448,15 +476,31 @@ final class DesktopMacDialogueCoordinator {
         parentRunId: String? = nil,
         observedSeq: Int64? = nil,
         ledgerId: String? = nil,
+        attachments: [DesktopDialogueAttachmentInput]? = nil,
+        attachmentFingerprint: String? = nil,
         legacyClient: Bool = false
     ) throws -> (status: Int, receipt: DesktopDialogueReceipt) {
         try ensureStorageAvailable()
         guard Self.isValidRequestId(requestId) else { throw DesktopDialogueError.invalidRequest }
         guard kind == "message" || kind == "followup" || kind == "stop" else { throw DesktopDialogueError.invalidRequest }
         if kind != "message", (workItemId ?? "").isEmpty { throw DesktopDialogueError.invalidRequest }
+        let attachmentInputs = attachments ?? []
+        let hasAttachments = !attachmentInputs.isEmpty
+        guard attachmentInputs.count <= 6, kind != "stop" || !hasAttachments else { throw DesktopDialogueError.invalidAttachment }
+        let attachmentMetas = try attachmentInputs.map { att in
+            guard RelayStore.isValidMimeType(att.mimeType),
+                  att.dataBase64?.isEmpty == false || att.text?.isEmpty == false,
+                  let size = RelayStore.payloadByteSize(text: att.text, base64: att.dataBase64) else {
+                throw DesktopDialogueError.invalidAttachment
+            }
+            return DesktopDialogueAttachmentMeta(relayId: att.relayId, mimeType: att.mimeType,
+                filename: att.filename, byteSize: size, caption: att.caption)
+        }
+        let attachmentBytes = attachmentMetas.reduce(0) { $0 + $1.byteSize }
+        guard attachmentBytes <= RelayStore.maxItemBytes else { throw DesktopDialogueError.attachmentTooLarge }
         if kind != "stop" {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, text.utf16.count <= DesktopDialogueContract.maxTextLength else {
+            guard (!trimmed.isEmpty || hasAttachments), text.utf16.count <= DesktopDialogueContract.maxTextLength else {
                 throw DesktopDialogueError.invalidRequest
             }
         }
@@ -467,7 +511,15 @@ final class DesktopMacDialogueCoordinator {
             }
         }
 
-        let fp = Self.fingerprint(kind: kind, text: text, target: workItemId, conversationId: conversationId, epoch: epoch)
+        let fingerprintText: String
+        if hasAttachments {
+            let encoder = GatewayJSON.encoder()
+            let digest = try attachmentFingerprint ?? Secrets.sha256(String(decoding: encoder.encode(attachmentInputs), as: UTF8.self))
+            fingerprintText = "\(text)\u{0000}att:\(digest)"
+        } else {
+            fingerprintText = text
+        }
+        let fp = Self.fingerprint(kind: kind, text: fingerprintText, target: workItemId, conversationId: conversationId, epoch: epoch)
         let dedupeKey = Self.dedupeKey(deviceId: deviceId, requestId: requestId)
 
         // 1. Idempotency check by (deviceId, requestId)
@@ -514,9 +566,22 @@ final class DesktopMacDialogueCoordinator {
         } else {
             disposition = .received
         }
+        if hasAttachments, disposition == .received {
+            let pendingBytes = pendingAttachments.values.reduce(0) { $0 + $1.byteSize }
+            guard pendingAttachments.count < RelayStore.maxItems, pendingBytes + attachmentBytes <= RelayStore.maxTotalBytes else {
+                throw DesktopDialogueError.attachmentQueueFull
+            }
+        }
 
         let inputId = UUID().uuidString.lowercased()
-        let safeText = Self.redact(text)
+        let rawSafeText = Self.redact(text)
+        let safeText: String
+        if rawSafeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, hasAttachments {
+            safeText = "[附件]"
+        } else {
+            safeText = rawSafeText
+        }
+        let eventAttachments = hasAttachments ? attachmentMetas : nil
         let topicId = existingWorkItem?.topicId ?? UUID().uuidString.lowercased()
         let resolvedConversationId = conversationId ?? existingWorkItem?.conversationId
         let resolvedEpoch = epoch ?? existingWorkItem?.maxEpoch ?? 1
@@ -538,7 +603,8 @@ final class DesktopMacDialogueCoordinator {
                 parentRunId: parentRunId,
                 observedSeq: observedSeq,
                 ledgerId: ledgerId,
-                localConversationID: nil
+                localConversationID: nil,
+                attachments: eventAttachments
             )
             state.workItems[newWorkItemId] = item
             createdWorkItem = item
@@ -570,7 +636,8 @@ final class DesktopMacDialogueCoordinator {
             ledgerId: ledgerId,
             fingerprint: fp,
             disposition: disposition,
-            closedOnArrival: closedOnArrival
+            closedOnArrival: closedOnArrival,
+            attachments: eventAttachments
         )
         let insertedIndex = state.inputs.count
         state.inputs.append(inputRecord)
@@ -599,7 +666,8 @@ final class DesktopMacDialogueCoordinator {
                 causedByRequestId: kind == "followup" ? requestId : nil,
                 parentRunId: parentRunId,
                 observedSeq: observedSeq,
-                ledgerId: ledgerId
+                ledgerId: ledgerId,
+                attachments: eventAttachments
             )
         )
 
@@ -650,6 +718,9 @@ final class DesktopMacDialogueCoordinator {
         let status = (kind == "stop" || receipt.replayed || receipt.state == .cancelled) ? 200 : 202
 
         // Trigger execution hooks after state is durably saved.
+        if hasAttachments, disposition == .received {
+            pendingAttachments[inputId] = (attachmentInputs, attachmentBytes)
+        }
         if shouldDispatchStart, let item = createdWorkItem {
             onStartWorkItem?(item)
         } else if shouldDispatchFollowup, let workItemId {
@@ -672,13 +743,13 @@ final class DesktopMacDialogueCoordinator {
         return makeReceipt(for: input, replayed: true)
     }
 
-    func page(after: Int64, limit: Int, legacyClient: Bool = false) throws -> DesktopDialoguePage {
+    func page(after: Int64, limit: Int, legacyClient: Bool = false, supportsAttachments: Bool = true) throws -> DesktopDialoguePage {
         guard after >= 0, (1...DesktopDialogueContract.maxLimit).contains(limit) else {
             throw DesktopDialogueError.invalidCursor
         }
         var items: [DesktopDialogueEvent] = []
         items.reserveCapacity(min(limit, state.events.count))
-        for event in state.events where event.seq > after {
+        for var event in state.events where event.seq > after {
             if legacyClient {
                 guard DesktopDialogueContract.legacyVisibleKinds.contains(event.kind) else { continue }
                 if event.kind == "stop_requested" {
@@ -689,6 +760,9 @@ final class DesktopMacDialogueCoordinator {
                         continue
                     }
                 }
+            }
+            if legacyClient || !supportsAttachments {
+                event.attachments = nil
             }
             items.append(event)
             if items.count >= limit { break }
@@ -845,6 +919,18 @@ final class DesktopMacDialogueCoordinator {
         }
     }
 
+    func attachmentInputs(for inputId: String, count: Int) throws -> [DesktopDialogueAttachmentInput] {
+        guard count > 0 else { return [] }
+        guard let inputs = pendingAttachments[inputId]?.inputs, inputs.count == count else {
+            throw DesktopRuntimeError.message("附件已不可用，请重新发送。")
+        }
+        return inputs
+    }
+
+    func releaseAttachments(for inputId: String) {
+        pendingAttachments.removeValue(forKey: inputId)
+    }
+
     /// Atomically marks the supplied follow-up inputs as consumed and writes causal `input_consumed` events.
     func consumeFollowups(_ inputs: [DesktopDialogueInputRecord]) -> Bool {
         guard !inputs.isEmpty else { return true }
@@ -882,6 +968,7 @@ final class DesktopMacDialogueCoordinator {
             rebuildIndexes()
             return false
         }
+        for input in inputs { releaseAttachments(for: input.id) }
         return true
     }
 
@@ -907,6 +994,7 @@ final class DesktopMacDialogueCoordinator {
         if item.lifecycle.isTerminal { return }
         item.lifecycle = nextLifecycle
         state.workItems[workItemId] = item
+        releaseAttachments(for: item.sourceInputId)
 
         // Mark source message consumed if not already.
         if let srcIdx = inputIndexById[item.sourceInputId], state.inputs[srcIdx].disposition == .received {
@@ -917,6 +1005,7 @@ final class DesktopMacDialogueCoordinator {
         for idx in state.inputs.indices {
             let input = state.inputs[idx]
             guard input.workItemId == workItemId, input.kind == "followup", input.disposition == .received else { continue }
+            releaseAttachments(for: input.id)
             state.inputs[idx].disposition = .cancelled
             appendEventRaw(
                 DesktopDialogueEvent(

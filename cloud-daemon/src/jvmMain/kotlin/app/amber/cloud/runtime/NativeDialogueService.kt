@@ -3,11 +3,15 @@ package app.amber.cloud.runtime
 import app.amber.ai.ui.UIMessage
 import app.amber.cloud.channel.*
 import app.amber.cloud.gateway.PairedDevice
+import app.amber.cloud.gateway.RelayItemCreateRequest
+import app.amber.cloud.gateway.RelayStore
 import app.amber.cloud.orchestration.*
 import app.amber.cloud.security.CredentialRedactor
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -34,6 +38,7 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         conversationId: String? = null,
         epoch: Long? = null,
         replyToRef: DialogueReplyRefInput? = null,
+        attachments: List<DialogueAttachmentInput>? = null,
     ): String {
         val raw = buildString {
             append(kind).append('\u0000').append(target.orEmpty()).append('\u0000').append(text)
@@ -45,8 +50,67 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
                     .append(replyToRef.originLedgerId.trim()).append('|')
                     .append(replyToRef.eventId.trim())
             }
+            if (!attachments.isNullOrEmpty()) {
+                append("\u0000att:").append(Json.encodeToString(attachments.map {
+                    it.copy(dataBase64 = it.dataBase64?.let(OrchestrationHash::sha256Hex))
+                }))
+            }
         }
         return OrchestrationHash.sha256Hex(raw)
+    }
+
+    private fun resolveAttachments(
+        device: PairedDevice,
+        attachments: List<DialogueAttachmentInput>?,
+    ): List<DialogueAttachmentMeta>? {
+        if (attachments.isNullOrEmpty()) return null
+        require(attachments.size <= 6) { "invalid_attachment" }
+        val relayStore = kernel.gatewayState.relayStore
+        val inline = mutableListOf<RelayItemCreateRequest>()
+        val references = attachments.map { att ->
+            val relayId = att.relayId?.trim()?.takeIf { it.isNotEmpty() }
+            val mime = att.mimeType.trim()
+            require(mime.isEmpty() || RelayStore.isValidMimeType(mime)) { "invalid_attachment" }
+            if (relayId != null) {
+                relayStore.get(relayId, device)?.takeUnless { it.kind == "clipboard" }
+                    ?: throw IllegalArgumentException("attachment_relay_not_found")
+            } else {
+                val b64 = att.dataBase64?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: throw IllegalArgumentException("invalid_attachment")
+                require(mime.isNotEmpty()) { "invalid_attachment" }
+                inline += RelayItemCreateRequest(
+                    kind = if (mime.startsWith("image/", ignoreCase = true)) "image" else "file",
+                    mimeType = mime,
+                    filename = att.filename,
+                    dataBase64 = b64,
+                    ttlSeconds = RelayStore.MAX_TTL_SECONDS,
+                )
+                null
+            }
+        }
+        val remainingBytes = RelayStore.MAX_ITEM_BYTES - references.sumOf { it?.byteSize ?: 0 }
+        require(remainingBytes >= 0) { "attachment_too_large" }
+        val created = try {
+            relayStore.createBatch(device, inline, remainingBytes).iterator()
+        } catch (e: RelayStore.InvalidPayload) {
+            throw IllegalArgumentException(if (e.status == 413) "attachment_too_large" else "invalid_attachment")
+        }
+        return attachments.zip(references).map { (att, reference) ->
+            val meta = if (reference != null) {
+                DialogueAttachmentMeta(
+                    relayId = reference.id,
+                    mimeType = reference.mimeType,
+                    filename = att.filename?.trim()?.take(200)?.takeIf { it.isNotEmpty() } ?: reference.filename,
+                    byteSize = reference.byteSize,
+                )
+            } else {
+                val item = created.next()
+                DialogueAttachmentMeta(
+                    relayId = item.id, mimeType = item.mimeType, filename = item.filename, byteSize = item.byteSize,
+                )
+            }
+            meta.copy(caption = att.caption?.trim()?.take(300)?.takeIf { it.isNotEmpty() })
+        }
     }
 
     suspend fun submit(
@@ -63,11 +127,14 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         observedSeq: Long? = null,
         ledgerId: String? = null,
         replyToRef: DialogueReplyRefInput? = null,
+        attachments: List<DialogueAttachmentInput>? = null,
         legacyClient: Boolean = false,
     ): DialogueReceipt {
         require(Regex("[A-Za-z0-9._:-]{1,128}").matches(requestId))
         require(kind == "message" || workItemId != null) { "work_item_required" }
-        require(kind == "stop" || (text.isNotBlank() && text.length <= 24_000))
+        val hasAttachments = !attachments.isNullOrEmpty()
+        require(!hasAttachments || (kind != "stop" && attachments.size <= 6)) { "invalid_attachment" }
+        require(kind == "stop" || ((text.isNotBlank() || hasAttachments) && text.length <= 24_000))
         require(conversationId == null || (conversationId.isNotBlank() && conversationId.length <= 128))
         val safe = CredentialRedactor.redact(text)
         val targetWorkItem = workItemId?.let { store.getWorkItem(it) ?: throw NoSuchElementException() }
@@ -85,12 +152,13 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         val quoteTarget = resolvedReplyTo?.let { events.findEvent(it.eventId) }
         val privateQuote = quoteTarget?.privateAudienceOnly == true
         require(!privateQuote || kind == "message") { "reply_target_unavailable" }
+        val fp = fingerprint(kind, text, workItemId, conversationId = conversationId, epoch = epoch, replyToRef = replyToRef, attachments = attachments)
         val input = DialogueInput(
             id = UUID.randomUUID().toString(),
             deviceId = device.id,
             requestId = requestId,
             kind = kind,
-            text = safe,
+            text = if (safe.isBlank() && hasAttachments) "[附件]" else safe,
             topicId = topic,
             workItemId = workItemId,
             conversationId = resolvedConversationId,
@@ -104,10 +172,9 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
             privateAudienceOnly = privateQuote,
             mailConsentReceipt = quoteTarget?.mailConsentReceipt.takeIf { privateQuote },
         )
-        val (accepted, replayed) = events.accept(
-            input,
-            fingerprint(kind, text, workItemId, conversationId = conversationId, epoch = epoch, replyToRef = replyToRef),
-        )
+        val (accepted, replayed) = events.accept(input, fp, prepare = { pending ->
+            pending.copy(attachments = resolveAttachments(device, attachments))
+        })
         if (legacyClient && rejectedForLegacy(accepted)) throw DialogueConflict("task_terminal")
         if (events.disposition(accepted.id) == "received") {
             if (kind == "stop") stop(accepted)

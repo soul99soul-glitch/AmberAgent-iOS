@@ -10,6 +10,28 @@ struct DesktopToolApproval: Identifiable, Codable, Equatable, Sendable {
     var name: String
     var arguments: String
     var reason: String
+
+    struct Question: Decodable {
+        let question: String
+        let options: [String]?
+
+        static func parse(_ arguments: String) -> Self? {
+            guard let raw = try? JSONDecoder().decode(Self.self, from: Data(arguments.utf8)) else { return nil }
+            let question = DesktopHistoryRedaction.redact(raw.question).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !question.isEmpty else { return nil }
+            var seen: Set<String> = []
+            let options = (raw.options ?? []).map {
+                String(DesktopHistoryRedaction.redact($0).trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            }.filter { !$0.isEmpty && seen.insert($0).inserted }
+            return Self(question: String(question.prefix(600)), options: Array(options.prefix(8)))
+        }
+    }
+
+    var question: Question? { name == "ask_user" ? Question.parse(arguments) : nil }
+}
+
+enum DesktopApprovalDecisionResult: Error, Equatable, Sendable {
+    case applied, stale, busy, storageFailed
 }
 
 struct DesktopToolTransaction: Codable, Equatable, Sendable {
@@ -196,6 +218,7 @@ final class DesktopAgentTasks {
     @ObservationIgnored private let notifications: DesktopNotifications?
     @ObservationIgnored private var loading: Task<Void, Never>?
     @ObservationIgnored private var decisions: [UUID: [String: Bool]] = [:]
+    @ObservationIgnored private var approvalAnswers: [UUID: [String: String]] = [:]
     @ObservationIgnored private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     @ObservationIgnored private var cancellations: [UUID: @MainActor () -> Void] = [:]
     @ObservationIgnored private var deciding: Set<UUID> = []
@@ -255,6 +278,8 @@ final class DesktopAgentTasks {
 
     func decision(runID: UUID, toolID: String) -> Bool? { decisions[runID]?[toolID] }
 
+    func answer(runID: UUID, toolID: String) -> String? { approvalAnswers[runID]?[toolID] }
+
     func awaitDecision(runID: UUID, toolID: String) async -> Bool {
         if invalidated.contains(runID) { return false }
         if let decision = decisions[runID]?[toolID] { return decision }
@@ -269,28 +294,39 @@ final class DesktopAgentTasks {
 
     /// The task's value is whether this decision was the one applied (false: already answered, run gone, or unsaved).
     @discardableResult
-    func decide(runID: UUID, allow: Bool) -> Task<Bool, Never>? {
+    func decide(runID: UUID, allow: Bool, answer: String? = nil) -> Task<Bool, Never>? {
         guard let approval = records.first(where: { $0.id == runID })?.approval,
-              !invalidated.contains(runID),
+              let operation = applyDecision(runID: runID, approval: approval, allow: allow, answer: answer) else { return nil }
+        return Task { await operation.value == .applied }
+    }
+
+    private func applyDecision(
+        runID: UUID, approval: DesktopToolApproval, allow: Bool, answer: String?
+    ) -> Task<DesktopApprovalDecisionResult, Never>? {
+        guard !invalidated.contains(runID), cancellations[runID] != nil,
+              !allow || approval.name != "ask_user" || answer?.isEmpty == false,
               deciding.insert(runID).inserted else { return nil }
         return Task {
             defer { deciding.remove(runID) }
             do {
                 let record = try await journal.change(runID) {
-                    guard $0.status == .waiting, $0.approval?.id == approval.id else { throw DesktopRuntimeError.message("此审批已经结束。") }
+                    guard $0.status == .waiting, $0.approval?.id == approval.id else { throw DesktopApprovalDecisionResult.stale }
                     $0.approval = nil; $0.status = .running
                 }
-                guard cancellations[runID] != nil else { return false }
+                guard cancellations[runID] != nil, !invalidated.contains(runID) else { return .stale }
                 // Only the exact call id receives this one-use decision. Another call must ask again.
                 decisions[runID, default: [:]][approval.id] = allow
+                if allow, let answer { approvalAnswers[runID, default: [:]][approval.id] = answer }
                 publish(record)
                 notifications?.clearApproval(runID: runID)
                 if unattendedConversations[record.conversationID] != nil { onUnattendedApproval?(record.conversationID, nil) }
                 waiters.removeValue(forKey: runID)?.resume(returning: allow)
-                return true
+                return .applied
+            } catch DesktopApprovalDecisionResult.stale {
+                return .stale
             } catch {
                 errorMessage = "无法保存审批决定，工具尚未执行，请重试。"
-                return false
+                return .storageFailed
             }
         }
     }
@@ -299,11 +335,17 @@ final class DesktopAgentTasks {
     /// high-risk one (those notifications have no approve button; this guards a stale or forged response too).
     @discardableResult
     func decideFromNotification(runID: UUID, toolID: String, allow: Bool) async -> Bool {
+        await resolveRemoteDecision(runID: runID, toolID: toolID, allow: allow) == .applied
+    }
+
+    func resolveRemoteDecision(runID: UUID, toolID: String, allow: Bool, answer: String? = nil) async -> DesktopApprovalDecisionResult {
         await loading?.value
-        guard let approval = records.first(where: { $0.id == runID })?.approval, approval.id == toolID else { return false }
-        if allow, DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3 { return false }
+        guard let approval = records.first(where: { $0.id == runID && $0.status == .waiting })?.approval,
+              approval.id == toolID else { return .stale }
+        if allow, DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3 { return .stale }
+        if deciding.contains(runID) { return .busy }
         // Waits for the decision to be written, so a remote caller's next status read already reflects it.
-        return await decide(runID: runID, allow: allow)?.value ?? false
+        return await applyDecision(runID: runID, approval: approval, allow: allow, answer: answer)?.value ?? .stale
     }
 
     func finish(_ runID: UUID, status: DesktopAgentStatus, error: String? = nil) async {
@@ -321,6 +363,7 @@ final class DesktopAgentTasks {
         waiters.removeValue(forKey: runID)?.resume(returning: false)
         cancellations[runID] = nil
         decisions[runID] = nil
+        approvalAnswers[runID] = nil
     }
 
     func cancel(_ runID: UUID) {

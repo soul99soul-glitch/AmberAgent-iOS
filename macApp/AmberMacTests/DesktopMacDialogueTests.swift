@@ -94,6 +94,13 @@ final class DesktopMacDialogueTests: XCTestCase {
 
     // MARK: - 1. Contract Invariants, Persistence, Soul Revision & iOS Wire Compatibility
 
+    func testCachedDialogueFeaturesDecodeBeforeAttachmentsV1() throws {
+        let old = Data(#"{"negotiated":true,"replyRef":true,"reaction":false,"raw":["reply-ref-v1"]}"#.utf8)
+        let decoded = try JSONDecoder().decode(DesktopDialogueFeatureSupport.self, from: old)
+        XCTAssertTrue(decoded.replyRef)
+        XCTAssertFalse(decoded.attachments)
+    }
+
     func testIdempotencyConflictStaleEpochTerminalProtectionAndRestartPersistence() async throws {
         let dir = tempDir()
         let stateFile = dir.appendingPathComponent("mac-dialogue-state.json")
@@ -356,11 +363,14 @@ final class DesktopMacDialogueTests: XCTestCase {
         workspace.agentTasks.autoApprove = true
 
         // Scenario A: submit message -> enqueue followup while active -> provider completes -> followup consumed & completed
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
         let (_, msgReceipt) = try coordinator.submit(
-            deviceId: "ios-1", requestId: "req-run-1", text: "分析日志", kind: "message", conversationId: "conv-a"
+            deviceId: "ios-1", requestId: "req-run-1", text: "分析日志", kind: "message", conversationId: "conv-a",
+            attachments: [.init(mimeType: "image/png", filename: "screenshot.png", dataBase64: png)]
         )
         let work1 = try XCTUnwrap(msgReceipt.workItemIds.first)
         try await waitUntil { provider.startedRuns.count == 1 }
+        XCTAssertEqual(provider.requests[0].last?.images.first?.url, "data:image/png;base64,\(png)")
 
         let context = try XCTUnwrap(provider.lastContext)
         let policy = try XCTUnwrap(context.approvalPolicy)
@@ -372,17 +382,34 @@ final class DesktopMacDialogueTests: XCTestCase {
         XCTAssertEqual(workspace.draft, "本机草稿")
         XCTAssertEqual(provider.startedRuns.count, 1)
 
+        let fileText = "const receivedAttachment = 42"
+        let file = DesktopDialogueAttachmentInput(relayId: "rly_first", mimeType: "text/plain", filename: "details.ts",
+            dataBase64: Data(fileText.utf8).base64EncodedString())
         let (fStatus, fReceipt) = try coordinator.submit(
-            deviceId: "ios-1", requestId: "req-follow-1", text: "顺便输出结论摘要", kind: "followup", workItemId: work1
+            deviceId: "ios-1", requestId: "req-follow-1", text: "顺便输出结论摘要", kind: "followup", workItemId: work1,
+            attachments: [file], attachmentFingerprint: "stable-gateway-fingerprint"
         )
         XCTAssertEqual(fStatus, 202)
         XCTAssertEqual(fReceipt.state, .received)
+        var replayedFile = file
+        replayedFile.relayId = "rly_replayed"
+        let (_, replay) = try coordinator.submit(
+            deviceId: "ios-1", requestId: "req-follow-1", text: "顺便输出结论摘要", kind: "followup", workItemId: work1,
+            attachments: [replayedFile], attachmentFingerprint: "stable-gateway-fingerprint"
+        )
+        XCTAssertTrue(replay.replayed)
+        let steered = await context.drainSteer?()
+        XCTAssertTrue(steered?.first?.text.contains(fileText) == true)
 
         // Finish first turn -> workspace drains pending followup, emits input_consumed, and runs continuation turn
         provider.startedRuns[0].yield(.snapshot(text: "初步分析完成", reasoning: ""))
         provider.startedRuns[0].yield(.complete)
 
         try await waitUntil { provider.startedRuns.count == 2 }
+        XCTAssertTrue(provider.requests[1].last?.text.contains(fileText) == true)
+        let localMessages = try XCTUnwrap(workspace.selectedConversation?.messages)
+        XCTAssertTrue(localMessages.contains { $0.role == .user && $0.text.contains(fileText) })
+        XCTAssertTrue(localMessages.contains { $0.role == .user && !$0.images.isEmpty })
         provider.startedRuns[1].yield(.snapshot(text: "最终结论摘要：一切正常。", reasoning: ""))
         provider.startedRuns[1].yield(.complete)
 
@@ -434,17 +461,19 @@ final class DesktopMacDialogueTests: XCTestCase {
 
 @MainActor
 private final class StubDialogueProvider: DesktopTextProvider {
+    private let messageProvider = DesktopKMPProvider()
     var startedRuns: [DesktopGeneration] = []
+    var requests: [[DesktopMessage]] = []
     var lastContext: DesktopRunContext?
+
+    func userMessage(id: UUID, text: String, attachments: [DesktopMessageAttachment]) throws -> DesktopMessage {
+        try messageProvider.userMessage(id: id, text: text, attachments: attachments)
+    }
 
     func start(configuration: DesktopProviderConfiguration, apiKey: String, messages: [DesktopMessage],
                responseID: UUID, context: DesktopRunContext) throws -> DesktopGeneration {
         lastContext = context
         return try start(configuration: configuration, apiKey: apiKey, messages: messages, responseID: responseID)
-    }
-
-    func userMessage(id: UUID, text: String, attachments: [DesktopMessageAttachment]) throws -> DesktopMessage {
-        DesktopMessage(id: id, role: .user, text: text)
     }
 
     func start(
@@ -454,6 +483,7 @@ private final class StubDialogueProvider: DesktopTextProvider {
         responseID: UUID
     ) throws -> DesktopGeneration {
         let run = DesktopGeneration()
+        requests.append(messages)
         startedRuns.append(run)
         return run
     }

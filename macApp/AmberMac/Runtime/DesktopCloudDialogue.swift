@@ -10,8 +10,10 @@ struct DesktopCloudDialogueEvent: Codable, Equatable, Sendable {
     var originLedgerId: String?
     var ledgerId: String?
     var replyTo: DesktopReplyTo?
+    var attachments: [DesktopDialogueAttachmentMeta]? = nil
     var target: DesktopMessageOriginRef?
     var actor: String?
+    var approvalId: String? = nil
     var emoji: String?
     var createdAtMs: Int64? = nil
     var updatedAtMs: Int64? = nil
@@ -112,6 +114,7 @@ struct DesktopCloudDialogueSubmission: Encodable, Equatable, Sendable {
     let conversationId: String
     let text: String
     let replyTo: DesktopMessageOriginRef?
+    var attachments: [DesktopDialogueAttachmentInput]? = nil
 }
 
 struct DesktopCloudDialogueReceipt: Decodable, Sendable {
@@ -120,10 +123,10 @@ struct DesktopCloudDialogueReceipt: Decodable, Sendable {
 }
 
 extension DesktopCloudClient {
-    func dialoguePage(conversationID: String?, after: Int64) async throws -> (DesktopCloudDialoguePage, DesktopDialogueFeatureSupport) {
+    func dialoguePage(conversationID: String?, after: Int64, limit: Int = 100) async throws -> (DesktopCloudDialoguePage, DesktopDialogueFeatureSupport) {
         var path = URLComponents()
         path.path = "/v2/dialogue/events"
-        path.queryItems = [URLQueryItem(name: "after", value: String(after)), URLQueryItem(name: "limit", value: "100")]
+        path.queryItems = [URLQueryItem(name: "after", value: String(after)), URLQueryItem(name: "limit", value: String(limit))]
         if let conversationID { path.queryItems?.append(URLQueryItem(name: "conversationId", value: conversationID)) }
         guard let route = path.string else { throw DesktopCloudError.invalidResponse }
         let (status, data, headers) = try await sendRawWithHeaders("GET", route, headers: Self.dialogueHeaders)
@@ -135,9 +138,22 @@ extension DesktopCloudClient {
     }
 
     func submitDialogue(_ request: DesktopCloudDialogueSubmission) async throws -> DesktopCloudDialogueReceipt {
-        let (status, data, _) = try await sendRawWithHeaders("POST", "/v2/dialogue/messages",
-            rawBody: JSONEncoder().encode(request), headers: Self.dialogueHeaders)
+        let hasAttachments = request.attachments?.isEmpty == false
+        if hasAttachments {
+            let (_, features) = try await dialoguePage(conversationID: request.conversationId, after: 0, limit: 1)
+            guard features.attachments else { throw DesktopCloudError.server("当前连接不支持对话附件。") }
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let (status, data, headers) = try await sendRawWithHeaders("POST", "/v2/dialogue/messages",
+            rawBody: encoder.encode(request), headers: Self.dialogueHeaders)
         if let error = Self.responseError(status: status, data: data) { throw error }
+        if hasAttachments {
+            let features = DesktopDialogueFeatureSupport.parse(headers.first {
+                $0.key.caseInsensitiveCompare(DesktopMessageReactionConstants.dialogueFeaturesHeader) == .orderedSame
+            }?.value)
+            guard features.attachments else { throw DesktopCloudError.server("云端未确认已接收附件，请核对发送结果。") }
+        }
         return try decode(data)
     }
 }
@@ -161,6 +177,7 @@ extension DesktopCloudClient {
     var onRevoked: (() -> Void)?
     var awaitInitialSoul: (@MainActor () async -> Void)?
     var onSoulRevision: (@MainActor (Int64) async -> Void)?
+    var onApprovalEvent: (@MainActor (String, Bool) -> Void)?
     private(set) var historicalConversations: [String: String] = [:]
     private(set) var discovering = false
     private var discoveryCursor: Int64 = 0
@@ -275,6 +292,11 @@ extension DesktopCloudClient {
                 next.features = features
                 next.apply(page, conversationID: id)
                 if next.cursor != previous || next.features != projection.features { try persist(next, id: id) }
+                for event in page.items where event.seq > previous {
+                    if let approvalId = event.approvalId {
+                        onApprovalEvent?(approvalId, event.id.hasPrefix("approval-resolved:"))
+                    }
+                }
                 refreshError = nil
                 verified = true
                 if page.items.count < 100 || page.nextCursor <= previous {

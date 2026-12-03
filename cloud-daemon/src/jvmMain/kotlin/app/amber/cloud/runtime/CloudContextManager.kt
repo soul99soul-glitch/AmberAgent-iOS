@@ -249,6 +249,7 @@ class CloudContextManager(
         historyMessages: List<UIMessage>,
         tokenBudget: Int = 32_000,
         includeCurrentTime: Boolean = true,
+        devicePresenceSummary: String? = null,
     ): List<UIMessage> {
         val coreMemories = memories.filter { it.scope == MemoryScope.CORE || it.pinned }
         val dynamicMemories = memories.filterNot { it.scope == MemoryScope.CORE || it.pinned }
@@ -331,6 +332,9 @@ class CloudContextManager(
                             append("</memory-context>")
                         }
                         add(UIMessagePart.Text(memoryBlock))
+                    }
+                    if (!devicePresenceSummary.isNullOrBlank() && target.parts.none { it is UIMessagePart.Text && it.text.contains("<device-live-context>") }) {
+                        add(UIMessagePart.Text("\n\n$devicePresenceSummary"))
                     }
                     if (currentTimeTag != null && target.parts.none { it is UIMessagePart.Text && it.text.contains("<current-time>") }) {
                         add(UIMessagePart.Text("\n\n$currentTimeTag"))

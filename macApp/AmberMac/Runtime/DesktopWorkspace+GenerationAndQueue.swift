@@ -488,6 +488,17 @@ extension DesktopWorkspace {
         do {
             let isSpecialistBotSession = specialistBots.find(conversationID: conversationID) != nil
             let executeVoiceCall = isSpecialistBotSession ? nil : voiceCallExecutor(for: conversationID)
+            let executeRelayTool: (@MainActor @Sendable (String, String) async -> String)?
+            if cloudSelf?.connection != nil {
+                executeRelayTool = { [weak self] toolName, argsJSON in
+                    guard let store = self?.cloudSelf else {
+                        return #"{"ok":false,"error":"cloud_not_paired"}"#
+                    }
+                    return await store.executeRelayAgentTool(name: toolName, argumentsJSON: argsJSON)
+                }
+            } else {
+                executeRelayTool = nil
+            }
             let relayHop = DesktopBotCollaborationCoordinator.extractRelayHop(from: resolvedUserMessage)
             let run = try provider.start(
                 configuration: configuration,
@@ -552,7 +563,8 @@ extension DesktopWorkspace {
                         }
                         return self.executeNoteTool(argumentsJSON: argsJSON, conversationID: ownerConvID)
                     },
-                    executeVoiceCall: executeVoiceCall
+                    executeVoiceCall: executeVoiceCall,
+                    executeRelayTool: executeRelayTool
                 )
             )
             var state = ActiveGeneration(

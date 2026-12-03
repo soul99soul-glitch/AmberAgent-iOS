@@ -38,12 +38,26 @@ object ToolRiskPolicy {
         "local_mail_delta",
     )
 
+    val P3_VIRTUAL_SCREEN_TOOLS = setOf(
+        "android_virtual_screen_screenshot",
+        "android_virtual_screen_run",
+    )
+
+    val P3_WAVE1_CROSS_DEVICE_TOOLS = setOf(
+        "device_status",
+        "device_clipboard_read",
+        "device_clipboard_write",
+        "device_media_search",
+        "device_media_latest",
+        "device_media_read",
+    ) + P3_VIRTUAL_SCREEN_TOOLS
+
     val P3_DEVICE_L1_TOOLS = P3_PERSONAL_MAIL_TOOLS + setOf(
         "local_calendar_list",
         "local_reminders_list",
         "local_history_search",
         "local_memory_search",
-    )
+    ) + P3_WAVE1_CROSS_DEVICE_TOOLS
 
     val L1_READ_ONLY_TOOLS = setOf(
         "history_search",

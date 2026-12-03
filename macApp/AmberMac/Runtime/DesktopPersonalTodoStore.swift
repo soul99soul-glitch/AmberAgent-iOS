@@ -102,6 +102,7 @@ struct DesktopPersonalTodoState: Equatable, Sendable {
     var pinnedExternalIds: Set<String> = []
     var completedExternalIds: Set<String> = []
     var dismissedExternalIds: Set<String> = []
+    var deletedTimestamps: [String: Int64] = [:]
 }
 
 private struct PersistedPersonalTodoEnvelope: Codable, Sendable {
@@ -110,6 +111,7 @@ private struct PersistedPersonalTodoEnvelope: Codable, Sendable {
     var pinnedExternalIds: [String] = []
     var completedExternalIds: [String] = []
     var dismissedExternalIds: [String] = []
+    var deletedTimestamps: [String: Int64]? = nil
 }
 
 enum DesktopPersonalTodoError: LocalizedError, Equatable, Sendable {
@@ -217,7 +219,7 @@ final class DesktopPersonalTodoStore {
     ) throws -> DesktopPersonalTodoItem? {
         guard let index = state.items.firstIndex(where: { $0.id == id }) else { return nil }
         let existing = state.items[index]
-        let now = clockMs()
+        let now = modificationTime(after: existing, now: clockMs())
         let resolvedSummary = resultSummary
             .map { Self.sanitizeSingleLine($0, maxLength: Self.maxSummaryLength) }
             .flatMap(\.nilIfEmptyTodo) ?? existing.resultSummary
@@ -270,7 +272,7 @@ final class DesktopPersonalTodoStore {
         guard let index = state.items.firstIndex(where: { $0.id == id }) else { return nil }
         var updated = state.items[index]
         updated.pinned.toggle()
-        updated.updatedAtMs = clockMs()
+        updated.updatedAtMs = modificationTime(after: updated, now: clockMs())
         var next = state
         next.items[index] = updated
         try commit(next)
@@ -296,7 +298,7 @@ final class DesktopPersonalTodoStore {
         updated.completedAtMs = nil
         updated.conversationId = cleanConvId
         if let cleanSource { updated.sourceLabel = cleanSource }
-        updated.updatedAtMs = clockMs()
+        updated.updatedAtMs = modificationTime(after: updated, now: clockMs())
         var next = state
         next.items[index] = updated
         try commit(next)
@@ -308,8 +310,109 @@ final class DesktopPersonalTodoStore {
         guard let existing = state.items.first(where: { $0.id == id }) else { return nil }
         var next = state
         next.items.removeAll { $0.id == id }
+        next.deletedTimestamps[id] = modificationTime(after: existing, now: clockMs())
+        if next.deletedTimestamps.count > Self.maxTrackedExternalIds {
+            let trimmed = next.deletedTimestamps.sorted { $0.value > $1.value }.prefix(Self.maxTrackedExternalIds)
+            next.deletedTimestamps = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
+        }
         try commit(next)
         return existing
+    }
+
+    private func modificationTime(after item: DesktopPersonalTodoItem, now: Int64) -> Int64 {
+        let previous = max(item.updatedAtMs, item.createdAtMs)
+        return max(now, previous == Int64.max ? previous : previous + 1)
+    }
+
+    func exportSyncItems(deviceId: String) -> [DesktopSyncTodoItem] {
+        var result: [DesktopSyncTodoItem] = state.items.map { item in
+            DesktopSyncTodoItem(
+                id: item.id,
+                title: item.title,
+                notes: item.note.isEmpty ? nil : item.note,
+                status: item.isDoneBucket ? "done" : "open",
+                dueAtMs: nil,
+                priority: item.pinned ? 1 : nil,
+                sourceDeviceId: deviceId,
+                updatedAtMs: item.updatedAtMs > 0 ? item.updatedAtMs : item.createdAtMs,
+                deletedAtMs: nil
+            )
+        }
+        let activeIds = Set(state.items.map(\.id))
+        for (deletedId, deletedAtMs) in state.deletedTimestamps where !activeIds.contains(deletedId) {
+            result.append(
+                DesktopSyncTodoItem(
+                    id: deletedId,
+                    title: "",
+                    notes: nil,
+                    status: "archived",
+                    dueAtMs: nil,
+                    priority: nil,
+                    sourceDeviceId: deviceId,
+                    updatedAtMs: deletedAtMs,
+                    deletedAtMs: deletedAtMs
+                )
+            )
+        }
+        return result
+    }
+
+    func mergeSyncedItems(_ remoteItems: [DesktopSyncTodoItem]) throws {
+        guard !remoteItems.isEmpty else { return }
+        var next = state
+        var byId = Dictionary(uniqueKeysWithValues: next.items.map { ($0.id, $0) })
+        var changed = false
+
+        for remote in remoteItems {
+            let cleanId = remote.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanId.isEmpty else { continue }
+            let remoteModified = max(remote.updatedAtMs, remote.deletedAtMs ?? 0)
+            let localItem = byId[cleanId]
+            let localDeletedAt = next.deletedTimestamps[cleanId]
+            let localModified = max(localItem.map { max($0.updatedAtMs, $0.createdAtMs) } ?? 0, localDeletedAt ?? 0)
+
+            if remote.deletedAtMs != nil {
+                if remoteModified >= localModified {
+                    if byId.removeValue(forKey: cleanId) != nil || localDeletedAt != remoteModified {
+                        next.deletedTimestamps[cleanId] = remoteModified
+                        changed = true
+                    }
+                }
+                continue
+            }
+
+            if remoteModified > localModified || (remoteModified == localModified && localDeletedAt == nil) {
+                let cleanTitle = Self.sanitizeSingleLine(remote.title, maxLength: Self.maxTitleLength)
+                guard !cleanTitle.isEmpty else { continue }
+                let isDone = remote.status == "done" || remote.status == "archived"
+                let updatedItem = DesktopPersonalTodoItem(
+                    id: cleanId,
+                    title: cleanTitle,
+                    note: Self.sanitizeMultiLine(remote.notes ?? "", maxLength: Self.maxNoteLength),
+                    kind: localItem.map { !isDone && $0.kind == .done ? .todo : $0.kind } ?? (isDone ? .done : .todo),
+                    completed: isDone,
+                    pinned: (remote.priority ?? 0) > 0,
+                    resultSummary: localItem?.resultSummary ?? "",
+                    createdAtMs: localItem?.createdAtMs ?? remote.updatedAtMs,
+                    updatedAtMs: remote.updatedAtMs,
+                    completedAtMs: isDone ? (localItem?.completedAtMs ?? remote.updatedAtMs) : nil,
+                    conversationId: localItem?.conversationId,
+                    sourceLabel: localItem?.sourceLabel
+                )
+                guard updatedItem != localItem else { continue }
+                byId[cleanId] = updatedItem
+                next.deletedTimestamps.removeValue(forKey: cleanId)
+                changed = true
+            }
+        }
+
+        guard changed else { return }
+        next.items = Array(byId.values.sorted { $0.updatedAtMs > $1.updatedAtMs }.prefix(Self.maxStoredItems))
+        if next.deletedTimestamps.count > Self.maxTrackedExternalIds {
+            let recent = next.deletedTimestamps.sorted { $0.value > $1.value }.prefix(Self.maxTrackedExternalIds)
+            next.deletedTimestamps = Dictionary(uniqueKeysWithValues: recent.map { ($0.key, $0.value) })
+        }
+        try commit(next)
     }
 
     @discardableResult
@@ -376,6 +479,14 @@ final class DesktopPersonalTodoStore {
         }
         var next = state
         next.items = remainingItems
+        let now = clockMs()
+        for item in state.items where item.isDoneBucket {
+            next.deletedTimestamps[item.id] = modificationTime(after: item, now: now)
+        }
+        if next.deletedTimestamps.count > Self.maxTrackedExternalIds {
+            let recent = next.deletedTimestamps.sorted { $0.value > $1.value }.prefix(Self.maxTrackedExternalIds)
+            next.deletedTimestamps = Dictionary(uniqueKeysWithValues: recent.map { ($0.key, $0.value) })
+        }
         next.pinnedExternalIds.subtract(toDismiss)
         next.completedExternalIds = []
         next.dismissedExternalIds = Self.capSet(state.dismissedExternalIds.union(toDismiss))
@@ -395,7 +506,8 @@ final class DesktopPersonalTodoStore {
                 items: next.items,
                 pinnedExternalIds: next.pinnedExternalIds.sorted(),
                 completedExternalIds: next.completedExternalIds.sorted(),
-                dismissedExternalIds: next.dismissedExternalIds.sorted()
+                dismissedExternalIds: next.dismissedExternalIds.sorted(),
+                deletedTimestamps: next.deletedTimestamps.isEmpty ? nil : next.deletedTimestamps
             )
             do {
                 try Self.writeAtomically(envelope, to: storageFile)
@@ -423,7 +535,8 @@ final class DesktopPersonalTodoStore {
                 items: Array(items.prefix(maxStoredItems)),
                 pinnedExternalIds: capSet(envelope.pinnedExternalIds.compactMap(\.nilIfBlankTodo)),
                 completedExternalIds: capSet(envelope.completedExternalIds.compactMap(\.nilIfBlankTodo)),
-                dismissedExternalIds: capSet(envelope.dismissedExternalIds.compactMap(\.nilIfBlankTodo))
+                dismissedExternalIds: capSet(envelope.dismissedExternalIds.compactMap(\.nilIfBlankTodo)),
+                deletedTimestamps: envelope.deletedTimestamps ?? [:]
             )
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return DesktopPersonalTodoState()

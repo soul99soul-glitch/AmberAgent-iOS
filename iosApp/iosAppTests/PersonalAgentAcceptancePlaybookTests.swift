@@ -61,9 +61,10 @@ final class PersonalAgentAcceptancePlaybookTests: XCTestCase {
             artifactRecords: nil,
             now: now
         )
-        XCTAssertNil(snap.domains.remindersDue)
-        XCTAssertEqual(snap.domains.calendarUpcoming?.items.count, 1)
-        XCTAssertFalse(snap.domains.calendarUpcoming?.items.first?.title.contains("tok-1234567890abcdef") ?? true)
+        let domains = try XCTUnwrap(snap.domains)
+        XCTAssertNil(domains.remindersDue)
+        XCTAssertEqual(domains.calendarUpcoming?.items.count, 1)
+        XCTAssertFalse(domains.calendarUpcoming?.items.first?.title.contains("tok-1234567890abcdef") ?? true)
 
         // Explicit memory directive detection + workspace recent artifacts index
         XCTAssertTrue(IOSExplicitMemoryIntentDetector.containsExplicitDirective("请记住我下周去上海出差"))

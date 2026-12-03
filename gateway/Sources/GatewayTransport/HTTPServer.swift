@@ -41,27 +41,35 @@ public struct HTTPRequest: Sendable {
 public struct HTTPResponse: Sendable {
     public var status: Int
     public var body: Data
+    public var headers: [String: String]
 
-    public init(status: Int, body: Data = Data()) {
+    public init(status: Int, body: Data = Data(), headers: [String: String] = [:]) {
         self.status = status
         self.body = body
+        self.headers = headers
     }
 
-    public static func json(_ status: Int, _ object: Any) -> HTTPResponse {
-        HTTPResponse(status: status, body: (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data())
+    public static func json(_ status: Int, _ object: Any, headers: [String: String] = [:]) -> HTTPResponse {
+        HTTPResponse(
+            status: status,
+            body: (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data(),
+            headers: headers
+        )
     }
 
-    public static func error(_ status: Int, _ message: String) -> HTTPResponse {
-        json(status, ["error": message])
+    public static func error(_ status: Int, _ message: String, headers: [String: String] = [:]) -> HTTPResponse {
+        json(status, ["error": message], headers: headers)
     }
 }
 
-/// One request per connection (`Connection: close`), JSON bodies up to 100KB (+ headers). That is all the gateway
-/// API and the tests' push-service mocks need.
+/// One request per connection (`Connection: close`), JSON bodies up to 100KB (+ headers),
+/// and up to 12MB for `/v2/relay/items` and `/v2/dialogue/*` attachment endpoints.
 public final class HTTPServer {
     public typealias Handler = (HTTPRequest, @escaping (HTTPResponse) -> Void) -> Void
 
     static let maxRequest = 128 * 1024
+    static let maxLargeRequest = 12 * 1024 * 1024
+    static let maxHeaderBytes = 64 * 1024
     /// Clients read for 25 s, so a slow handler still answers before they give up and retry another address.
     static let connectionTimeout: TimeInterval = 20
     /// Reachable from the internet through the VPS tunnel: cap open sockets so idle connections can't exhaust
@@ -130,11 +138,11 @@ public final class HTTPServer {
     }
 
     private func receive(_ connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: Self.maxRequest) { [weak self] data, _, isComplete, error in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             var buffer = buffer
             if let data { buffer.append(data) }
-            if buffer.count > Self.maxRequest {
+            if buffer.count > Self.maxLargeRequest + Self.maxHeaderBytes {
                 return self.respond(connection, .error(413, "request too large"))
             }
             switch Self.parse(buffer) {
@@ -153,13 +161,20 @@ public final class HTTPServer {
 
     private func respond(_ connection: NWConnection, _ response: HTTPResponse) {
         let reason = [
-            200: "OK", 202: "Accepted",
+            200: "OK", 201: "Created", 202: "Accepted",
             400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
             409: "Conflict", 413: "Payload Too Large",
             500: "Internal Server Error", 502: "Bad Gateway",
             503: "Service Unavailable", 504: "Gateway Timeout"
         ][response.status] ?? "Status"
         var head = "HTTP/1.1 \(response.status) \(reason)\r\nContent-Type: application/json\r\n"
+        for (name, value) in response.headers.sorted(by: { $0.key < $1.key }) {
+            let safeName = name.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+            let safeValue = value.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+            if !safeName.isEmpty {
+                head += "\(safeName): \(safeValue)\r\n"
+            }
+        }
         head += "Content-Length: \(response.body.count)\r\nConnection: close\r\n\r\n"
         connection.send(content: Data(head.utf8) + response.body, completion: .contentProcessed { _ in connection.cancel() })
     }
@@ -171,12 +186,24 @@ public final class HTTPServer {
         case complete(HTTPRequest)
     }
 
+    static func allowsLargeBody(method: String, path: String) -> Bool {
+        guard method == "POST" else { return false }
+        if path == "/v2/relay/items" || path == "/v2/dialogue/messages" { return true }
+        guard path.hasPrefix("/v2/work-items/") else { return false }
+        let parts = path.dropFirst("/v2/work-items/".count).split(separator: "/", omittingEmptySubsequences: false)
+        return parts.count == 2 && !parts[0].isEmpty && parts[1] == "inputs"
+    }
+
     static func parse(_ buffer: Data) -> ParseResult {
-        guard let end = buffer.range(of: Data("\r\n\r\n".utf8)) else { return .incomplete }
+        guard let end = buffer.range(of: Data("\r\n\r\n".utf8)) else {
+            return buffer.count > maxHeaderBytes ? .tooLarge : .incomplete
+        }
+        guard end.upperBound <= maxHeaderBytes else { return .tooLarge }
         guard let head = String(data: buffer[..<end.lowerBound], encoding: .utf8) else { return .invalid }
         var lines = head.components(separatedBy: "\r\n")
         let requestLine = lines.removeFirst().split(separator: " ")
         guard requestLine.count == 3 else { return .invalid }
+        let method = String(requestLine[0])
         let rawTarget = String(requestLine[1])
         let path: String
         let query: String?
@@ -194,9 +221,10 @@ public final class HTTPServer {
         }
         let length = Int(headers["content-length"] ?? "0") ?? -1
         guard length >= 0 else { return .invalid }
-        guard length <= maxRequest - end.upperBound else { return .tooLarge }
+        let bodyLimit = allowsLargeBody(method: method, path: path) ? maxLargeRequest : maxRequest - end.upperBound
+        guard length <= bodyLimit else { return .tooLarge }
         let body = buffer[end.upperBound...]
         guard body.count >= length else { return .incomplete }
-        return .complete(HTTPRequest(method: String(requestLine[0]), path: path, query: query, headers: headers, body: Data(body.prefix(length))))
+        return .complete(HTTPRequest(method: method, path: path, query: query, headers: headers, body: Data(body.prefix(length))))
     }
 }

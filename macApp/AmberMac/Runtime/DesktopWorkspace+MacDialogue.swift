@@ -170,14 +170,31 @@ extension DesktopWorkspace {
         // Strict L1-L3 policy: remote delegated work never auto-approves high-risk (L3) operations.
         let policy = DesktopApprovalPolicy(autoApproveOrdinary: agentTasks.autoApprove, autoApproveHighRisk: false,
                                            allowedTools: DesktopToolRegistry.l2ReversibleWriteTools)
-        var pendingTexts = [item.prompt]
+        var pending = [(id: item.sourceInputId, text: item.prompt, attachmentCount: item.attachments?.count ?? 0)]
         var continuationInputs: [DesktopDialogueInputRecord] = []
         var lastOutcome: (state: DesktopMessageState, error: String?) = (.complete, nil)
         var finalAssistantText = ""
         var outcomeUnknown = false
         var followupSaveFailed = false
 
-        while !pendingTexts.isEmpty {
+        while !pending.isEmpty {
+            if Task.isCancelled || coordinator.isStoppingOrTerminal(workItemId) {
+                lastOutcome = (.cancelled, nil)
+                break
+            }
+            var userMessages: [DesktopMessage] = []
+            do {
+                for input in pending {
+                    userMessages.append(try await dialogueUserMessage(inputId: input.id, text: input.text,
+                        attachmentCount: input.attachmentCount, coordinator: coordinator))
+                }
+            } catch is CancellationError {
+                lastOutcome = (.cancelled, nil)
+                break
+            } catch {
+                lastOutcome = (.failed, "无法构造消息：\(error.localizedDescription)")
+                break
+            }
             if Task.isCancelled || coordinator.isStoppingOrTerminal(workItemId) {
                 lastOutcome = (.cancelled, nil)
                 break
@@ -186,16 +203,9 @@ extension DesktopWorkspace {
                 lastOutcome = (.failed, "本地会话已删除。")
                 break
             }
-            do {
-                for promptText in pendingTexts {
-                    let userMsg = try provider.userMessage(id: UUID(), text: promptText, attachments: [])
-                    conversations[convIndex].messages.append(userMsg)
-                }
-            } catch {
-                lastOutcome = (.failed, "无法构造消息：\(error.localizedDescription)")
-                break
-            }
-            pendingTexts = []
+            let containsAttachments = pending.contains { $0.attachmentCount > 0 }
+            pending = []
+            conversations[convIndex].messages.append(contentsOf: userMessages)
 
             let prefixIDs = conversations[convIndex].messages.map(\.id)
             let history = conversations[convIndex].messages
@@ -205,6 +215,20 @@ extension DesktopWorkspace {
             persist(conversations[convIndex])
             if isNew && conversations[convIndex].messages.count <= 2 {
                 persistMetadata(conversations[convIndex])
+            }
+            if containsAttachments {
+                await persistence?.value
+                if Task.isCancelled || coordinator.isStoppingOrTerminal(workItemId) {
+                    finishDialogueReply(owner: conversationID, replyID: reply.id, state: .cancelled)
+                    lastOutcome = (.cancelled, nil)
+                    break
+                }
+                guard !unsavedConversationIDs.contains(conversationID) else {
+                    finishDialogueReply(owner: conversationID, replyID: reply.id, state: .failed)
+                    lastOutcome = (.failed, "Mac 无法保存带附件的消息。")
+                    break
+                }
+                coordinator.releaseAttachments(for: item.sourceInputId)
             }
 
             let run: DesktopGeneration
@@ -224,11 +248,12 @@ extension DesktopWorkspace {
                         runMinutes: settings.agentRunMinutes,
                         taskTitle: history.last(where: { $0.role == .user })?.text,
                         persistTurns: { [weak self] turns in
-                            await self?.persistDialogueTurns(turns, owner: conversationID, prefixIDs: prefixIDs) ?? false
+                            await self?.persistDialogueTurns(turns, owner: conversationID, prefixIDs: prefixIDs,
+                                workItemId: workItemId, coordinator: coordinator) ?? false
                         },
                         drainSteer: { [weak self, weak coordinator] in
                             guard let self, let coordinator else { return [] }
-                            return self.drainDialogueFollowupsForEngine(workItemId: workItemId, coordinator: coordinator)
+                            return await self.drainDialogueFollowupsForEngine(workItemId: workItemId, coordinator: coordinator)
                         },
                         historySnapshot: { [weak self] in
                             guard let self, let conversation = self.conversations.first(where: { $0.id == conversationID }) else {
@@ -292,7 +317,7 @@ extension DesktopWorkspace {
             let remaining = coordinator.pendingFollowups(workItemId: workItemId)
             if !remaining.isEmpty {
                 continuationInputs = remaining
-                pendingTexts = remaining.map(\.text)
+                pending = remaining.map { ($0.id, $0.text, $0.attachments?.count ?? 0) }
             }
         }
 
@@ -333,22 +358,40 @@ extension DesktopWorkspace {
     private func drainDialogueFollowupsForEngine(
         workItemId: String,
         coordinator: DesktopMacDialogueCoordinator
-    ) -> [DesktopMessage] {
+    ) async -> [DesktopMessage] {
         let pending = coordinator.pendingFollowups(workItemId: workItemId)
         guard !pending.isEmpty else { return [] }
         var messages: [DesktopMessage] = []
-        var consumed: [DesktopDialogueInputRecord] = []
         for input in pending {
-            if let message = try? provider.userMessage(id: UUID(), text: input.text, attachments: []) {
-                messages.append(message)
-                consumed.append(input)
+            guard !Task.isCancelled, !coordinator.isStoppingOrTerminal(workItemId),
+                  let message = try? await dialogueUserMessage(inputId: input.id, text: input.text,
+                      attachmentCount: input.attachments?.count ?? 0, coordinator: coordinator) else { break }
+            messages.append(message)
+        }
+        return Task.isCancelled || coordinator.isStoppingOrTerminal(workItemId) ? [] : messages
+    }
+
+    private func dialogueUserMessage(inputId: String, text: String, attachmentCount: Int,
+                                     coordinator: DesktopMacDialogueCoordinator) async throws -> DesktopMessage {
+        let payloads = try coordinator.attachmentInputs(for: inputId, count: attachmentCount)
+        var attachments: [DesktopMessageAttachment] = []
+        var captions: [String] = []
+        for payload in payloads {
+            let name = payload.filename?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
+                ?? "附件"
+            if let caption = payload.caption, !caption.isEmpty {
+                captions.append("\n[\(name)] \(caption)\n")
             }
+            let data = payload.dataBase64.flatMap { Data(base64Encoded: $0) }
+                ?? payload.text.map { Data($0.utf8) }
+            guard let data else { throw DesktopRuntimeError.message("附件内容不可用，请重新发送。") }
+            let mime = payload.mimeType.components(separatedBy: ";")[0].trimmingCharacters(in: .whitespaces)
+            let document = try await DesktopDocumentImport.readAttachment(data, name: name, mimeType: mime)
+            attachments.append(DesktopMessageAttachment(document))
         }
-        if !consumed.isEmpty {
-            guard coordinator.consumeFollowups(consumed) else { return [] }
-            coordinator.appendProcessEvent(workItemId: workItemId, text: "已吸收新的补充要求，继续在 Mac 端执行…")
-        }
-        return messages
+        attachments.append(contentsOf: captions.map { .inlineText($0) })
+        guard let id = UUID(uuidString: inputId) else { throw DesktopDialogueError.invalidRequest }
+        return try provider.userMessage(id: id, text: text, attachments: attachments)
     }
 
     private func consumeDialogueRun(
@@ -448,14 +491,21 @@ extension DesktopWorkspace {
         persist(conversations[index])
     }
 
-    private func persistDialogueTurns(_ turns: [DesktopMessage], owner: UUID, prefixIDs: [UUID]) async -> Bool {
+    private func persistDialogueTurns(_ turns: [DesktopMessage], owner: UUID, prefixIDs: [UUID],
+                                      workItemId: String, coordinator: DesktopMacDialogueCoordinator) async -> Bool {
         guard dialogueRunConversationIDs.contains(owner), replaceDialogueSuffix(turns, owner: owner, prefixIDs: prefixIDs),
               let value = conversations.first(where: { $0.id == owner }) else { return false }
         persist(value)
         let writer = persistence
         await writer?.value
-        return dialogueRunConversationIDs.contains(owner)
-            && conversations.contains(where: { $0.id == owner })
-            && !unsavedConversationIDs.contains(owner)
+        guard dialogueRunConversationIDs.contains(owner),
+              conversations.contains(where: { $0.id == owner }),
+              !unsavedConversationIDs.contains(owner) else { return false }
+        let userIDs = Set(turns.filter { $0.role == .user }.map { $0.id.uuidString.lowercased() })
+        let accepted = coordinator.pendingFollowups(workItemId: workItemId).filter { userIDs.contains($0.id) }
+        guard !accepted.isEmpty else { return true }
+        guard coordinator.consumeFollowups(accepted) else { return false }
+        coordinator.appendProcessEvent(workItemId: workItemId, text: "已吸收新的补充要求，继续在 Mac 端执行…")
+        return true
     }
 }

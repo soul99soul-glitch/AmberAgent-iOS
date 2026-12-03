@@ -49,6 +49,13 @@ enum DesktopDocumentImport {
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
 
+    static func readAttachment(_ data: Data, name: String, mimeType: String) async throws -> DesktopImportedDocument {
+        let task = Task.detached(priority: .userInitiated) {
+            try readContents(data, name: name, sourceURL: nil, remoteType: UTType(mimeType: mimeType))
+        }
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
     private static func readSynchronously(_ url: URL) throws -> DesktopImportedDocument {
         try Task.checkCancellation()
         let granted = url.startAccessingSecurityScopedResource()
@@ -60,17 +67,25 @@ enum DesktopDocumentImport {
         }
         let data = try Data(contentsOf: url)
         guard data.count <= maximumFileBytes else { throw failure("文件超过 32 MB 导入上限。") }
+        return try readContents(data, name: url.lastPathComponent, sourceURL: url)
+    }
+
+    private static func readContents(_ data: Data, name: String, sourceURL: URL?, remoteType: UTType? = nil) throws -> DesktopImportedDocument {
         try Task.checkCancellation()
-        let ext = url.pathExtension.lowercased()
+        let remote = sourceURL == nil
+        let maxRemoteText = 24_000
+        let nameExtension = (name as NSString).pathExtension.lowercased()
+        let ext = nameExtension.isEmpty ? (remoteType?.preferredFilenameExtension ?? "") : nameExtension
         let type = UTType(filenameExtension: ext)
         var kind: DesktopImportedDocument.Kind = .text
         var text = ""
         var image: DesktopImportedDocument.Image?
         var pages: Int?
         var note: String?
-        if ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp"].contains(ext) || type?.conforms(to: .image) == true {
+        if ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp"].contains(ext) ||
+            type?.conforms(to: .image) == true || remoteType?.conforms(to: .image) == true {
             kind = .image
-            image = try readImage(data).image
+            image = try readImage(data, remote: remote).image
         } else if ext == "pdf" {
             kind = .pdf
             guard let pdf = PDFDocument(data: data) else { throw failure("无法打开这个 PDF 文件。") }
@@ -78,21 +93,38 @@ enum DesktopDocumentImport {
             pages = pdf.pageCount
             var sections: [String] = []
             var emptyPages = 0
-            for index in 0..<pdf.pageCount {
+            var extracted = 0
+            for index in 0..<(remote ? min(pdf.pageCount, 128) : pdf.pageCount) {
                 try Task.checkCancellation()
                 let pageText = pdf.page(at: index)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if pageText.isEmpty { emptyPages += 1 }
-                else { sections.append("[第 \(index + 1) 页]\n\(pageText)") }
+                else {
+                    let content = remote ? String(pageText.unicodeScalars.prefix(maxRemoteText - extracted)) : pageText
+                    sections.append("[第 \(index + 1) 页]\n\(content)")
+                    if remote {
+                        extracted += content.unicodeScalars.count
+                        if extracted >= maxRemoteText { break }
+                    }
+                }
             }
             guard !sections.isEmpty else { throw failure("PDF 没有可提取文字，可能是扫描件；当前导入不会自动执行 OCR。") }
             text = sections.joined(separator: "\n\n")
             if emptyPages > 0 { note = "\(emptyPages) 页没有可提取文字；这些页面未进入文本上下文。" }
         } else if ext == "pptx" {
             kind = .presentation
-            let result = try readPresentation(data)
+            let result = try readPresentation(data, maxText: remote ? maxRemoteText : nil)
             text = result.text
             pages = result.pages
             if result.emptyPages > 0 { note = "\(result.emptyPages) 张幻灯片没有可提取文字。" }
+        } else if remote && ext == "docx" {
+            kind = .document
+            let archive = try DesktopOfficeArchive(data)
+            guard let content = try archive.entry("word/document.xml", maximumBytes: 2 * 1024 * 1024) else {
+                throw failure("DOCX 缺少正文。")
+            }
+            let document = DesktopOfficeXML(mode: .text)
+            try document.parse(content)
+            text = document.text
         } else if ["doc", "docx", "rtf"].contains(ext) {
             kind = .document
             let documentType: NSAttributedString.DocumentType = ext == "docx" ? .officeOpenXML : ext == "doc" ? .docFormat : .rtf
@@ -103,16 +135,22 @@ enum DesktopDocumentImport {
             let html = try XMLDocument(xmlString: decoded, options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever])
             text = html.rootElement().map(htmlText) ?? ""
         } else {
-            guard type?.conforms(to: .text) == true || ["txt", "text", "md", "markdown", "json", "jsonl", "csv", "log", "yaml", "yml", "toml", "swift", "kt", "py", "js", "ts", "tsx", "jsx", "sh", "sql", "xml"].contains(ext) else {
+            guard remote || type?.conforms(to: .text) == true || ["txt", "text", "md", "markdown", "json", "jsonl", "csv", "log", "yaml", "yml", "toml", "swift", "kt", "py", "js", "ts", "tsx", "jsx", "sh", "sql", "xml"].contains(ext) else {
                 throw failure("暂不支持此格式。可导入文字、PDF、DOC/DOCX/RTF、PPTX 或图片。")
             }
-            guard let decoded = decodeText(data), !decoded.contains("\0") else { throw failure("文件不是可识别的文本编码。") }
+            guard let decoded = decodeText(data),
+                  !decoded.unicodeScalars.contains(where: {
+                      remote ? CharacterSet.controlCharacters.contains($0) && !"\r\n\t".unicodeScalars.contains($0) : $0.value == 0
+                  }) else { throw failure("文件不是可识别的文本编码。") }
             text = decoded
         }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if remote, text.unicodeScalars.count > maxRemoteText {
+            text = String(text.unicodeScalars.prefix(maxRemoteText)) + "\n[附件内容已截断]"
+        }
         guard image != nil || !text.isEmpty else { throw failure("文件中没有可读取的文字。") }
         try Task.checkCancellation()
-        return DesktopImportedDocument(id: UUID(), name: url.lastPathComponent, sourceURL: url, kind: kind,
+        return DesktopImportedDocument(id: UUID(), name: name, sourceURL: sourceURL, kind: kind,
             byteCount: data.count, text: text, image: image, pageCount: pages, note: note)
     }
 
@@ -132,12 +170,13 @@ enum DesktopDocumentImport {
         return text + (["p", "div", "li", "br", "h1", "h2", "h3", "tr", "section"].contains(name) ? "\n" : "")
     }
 
-    private static func readImage(_ data: Data) throws -> (image: DesktopImportedDocument.Image, byteCount: Int) {
+    private static func readImage(_ data: Data, remote: Bool = false) throws -> (image: DesktopImportedDocument.Image, byteCount: Int) {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let identifier = CGImageSourceGetType(source),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0,
+              !remote || width <= 40_000_000 / height,
               let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceThumbnailMaxPixelSize: 256,
@@ -155,7 +194,7 @@ enum DesktopDocumentImport {
         } else {
             guard let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceThumbnailMaxPixelSize: max(width, height),
+                kCGImageSourceThumbnailMaxPixelSize: remote ? min(2048, max(width, height)) : max(width, height),
                 kCGImageSourceCreateThumbnailWithTransform: true,
             ] as CFDictionary) else {
                 throw failure("此图片格式无法转换为模型可用的 PNG。")
@@ -179,10 +218,11 @@ enum DesktopDocumentImport {
         return result as Data
     }
 
-    private static func readPresentation(_ data: Data) throws -> (text: String, pages: Int, emptyPages: Int) {
+    private static func readPresentation(_ data: Data, maxText: Int? = nil) throws -> (text: String, pages: Int, emptyPages: Int) {
         let archive = try DesktopOfficeArchive(data)
-        guard let presentation = try archive.entry("ppt/presentation.xml"),
-              let relationships = try archive.entry("ppt/_rels/presentation.xml.rels") else {
+        let maximumBytes = maxText == nil ? DesktopOfficeArchive.maximumEntryBytes : 2 * 1024 * 1024
+        guard let presentation = try archive.entry("ppt/presentation.xml", maximumBytes: maximumBytes),
+              let relationships = try archive.entry("ppt/_rels/presentation.xml.rels", maximumBytes: maximumBytes) else {
             throw failure("PPTX 缺少演示文稿目录，无法确认幻灯片顺序。")
         }
         let ids = DesktopOfficeXML(mode: .presentation)
@@ -192,16 +232,24 @@ enum DesktopDocumentImport {
         guard !ids.ids.isEmpty else { throw failure("PPTX 中没有幻灯片。") }
         var sections: [String] = []
         var empty = 0
-        for (index, id) in ids.ids.enumerated() {
+        var extracted = 0
+        for (index, id) in ids.ids.prefix(maxText == nil ? ids.ids.count : 128).enumerated() {
             try Task.checkCancellation()
             guard let target = targets.targets[id] else { throw failure("PPTX 幻灯片引用不完整。") }
             let name = target.hasPrefix("/") ? String(target.dropFirst()) : ("ppt/" + target as NSString).standardizingPath
-            guard name.hasPrefix("ppt/"), let slide = try archive.entry(name) else { throw failure("PPTX 中的幻灯片文件缺失。") }
+            guard name.hasPrefix("ppt/"), let slide = try archive.entry(name, maximumBytes: maximumBytes) else { throw failure("PPTX 中的幻灯片文件缺失。") }
             let content = DesktopOfficeXML(mode: .text)
             try content.parse(slide)
             let text = content.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { empty += 1 }
-            else { sections.append("[第 \(index + 1) 张幻灯片]\n\(text)") }
+            else {
+                let content = maxText.map { String(text.unicodeScalars.prefix($0 - extracted)) } ?? text
+                sections.append("[第 \(index + 1) 张幻灯片]\n\(content)")
+                if let maxText {
+                    extracted += content.unicodeScalars.count
+                    if extracted >= maxText { break }
+                }
+            }
         }
         guard !sections.isEmpty else { throw failure("PPTX 没有可提取文字；图片中的内容不会被自动识别。") }
         return (sections.joined(separator: "\n\n"), ids.ids.count, empty)
@@ -309,6 +357,7 @@ private final class DesktopOfficeXML: NSObject, XMLParserDelegate {
 
 // Adapted from this repository's IOSDocumentZipReader. No paths are extracted to disk.
 private struct DesktopOfficeArchive {
+    static let maximumEntryBytes = 64 * 1024 * 1024
     struct Entry { let method: UInt16; let offset: Int; let compressed: Int; let expanded: Int; let crc: UInt32 }
     let data: Data
     var entries: [String: Entry] = [:]
@@ -331,14 +380,15 @@ private struct DesktopOfficeArchive {
             let next = nameStart + nameLength + extraLength + commentLength
             guard next <= end, let name = String(data: data[nameStart..<(nameStart + nameLength)], encoding: .utf8) else { throw Self.badArchive() }
             let expanded = Int(try data.officeUInt32(cursor + 24))
-            guard expanded <= 64 * 1_024 * 1_024 else { throw DesktopDocumentImport.failure("Office 文档单个文本条目超过 64 MB，无法导入。") }
+            guard expanded <= Self.maximumEntryBytes else { throw DesktopDocumentImport.failure("Office 文档单个文本条目超过 64 MB，无法导入。") }
             entries[name] = Entry(method: try data.officeUInt16(cursor + 10), offset: Int(try data.officeUInt32(cursor + 42)),
                 compressed: Int(try data.officeUInt32(cursor + 20)), expanded: expanded, crc: try data.officeUInt32(cursor + 16))
             cursor = next
         }
     }
-    func entry(_ name: String) throws -> Data? {
+    func entry(_ name: String, maximumBytes: Int = Self.maximumEntryBytes) throws -> Data? {
         guard let entry = entries[name] else { return nil }
+        guard entry.expanded <= maximumBytes else { throw DesktopDocumentImport.failure("Office 文档文本条目超过导入上限。") }
         guard try data.officeUInt32(entry.offset) == 0x04034b50 else { throw Self.badArchive() }
         let start = entry.offset + 30 + Int(try data.officeUInt16(entry.offset + 26)) + Int(try data.officeUInt16(entry.offset + 28))
         let end = start + entry.compressed

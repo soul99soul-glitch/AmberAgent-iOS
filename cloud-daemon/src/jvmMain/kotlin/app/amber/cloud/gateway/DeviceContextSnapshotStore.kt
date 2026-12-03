@@ -81,7 +81,14 @@ data class StoredDeviceContextSnapshot(
     val capturedAtEpochMs: Long,
     val ttlSeconds: Long,
     val expiresAtEpochMs: Long,
-    val domains: DeviceContextDomains,
+    val domains: DeviceContextDomains = DeviceContextDomains(),
+    val platform: String? = null,
+    val foregroundState: String? = null,
+    val batteryPercent: Int? = null,
+    val charging: Boolean? = null,
+    val networkType: String? = null,
+    val lastActiveAtMs: Long? = null,
+    val activeSummary: String? = null,
 )
 
 /**
@@ -115,8 +122,9 @@ class DeviceContextSnapshotStore(
         rawBytes: ByteArray,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): PutResult {
-        if (device.platform !in SNAPSHOT_PLATFORMS) {
-            return PutResult.Error(403, "仅限已配对 iOS 或 macOS 设备写入设备上下文快照")
+        val devicePlatform = device.platform.trim().lowercase()
+        if (devicePlatform !in SNAPSHOT_PLATFORMS) {
+            return PutResult.Error(403, "仅限已配对设备写入设备上下文快照")
         }
         if (rawBytes.size > MAX_BODY_BYTES) {
             return PutResult.Error(413, "设备上下文快照不能超过 32 KiB")
@@ -151,20 +159,82 @@ class DeviceContextSnapshotStore(
         // Client clocks may run ahead; retention can never exceed the server's hard TTL.
         val expiresAt = minOf(capturedAt, nowEpochMs) + ttlSeconds * 1000L
 
+        val livePlatform = if ("platform" in obj) {
+            val p = (obj["platform"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.lowercase()
+                ?: return PutResult.Error(400, "platform 必须为合法平台名")
+            if (p !in SNAPSHOT_PLATFORMS) return PutResult.Error(400, "不支持的 platform: $p")
+            p
+        } else devicePlatform
+
+        val foregroundState = if ("foregroundState" in obj) {
+            val fg = (obj["foregroundState"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.lowercase()
+                ?: return PutResult.Error(400, "foregroundState 必须为 active / background / locked")
+            if (fg !in ALLOWED_FOREGROUND_STATES) return PutResult.Error(400, "foregroundState 必须为 active / background / locked")
+            fg
+        } else null
+
+        val batteryPercent = if ("batteryPercent" in obj) {
+            val pct = (obj["batteryPercent"] as? JsonPrimitive)?.intOrNull
+                ?: return PutResult.Error(400, "batteryPercent 必须为 0..100 整数")
+            if (pct !in 0..100) return PutResult.Error(400, "batteryPercent 必须为 0..100 整数")
+            pct
+        } else null
+
+        val charging = if ("charging" in obj) {
+            (obj["charging"] as? JsonPrimitive)?.booleanOrNull
+                ?: return PutResult.Error(400, "charging 必须为布尔值")
+        } else null
+
+        val networkType = if ("networkType" in obj) {
+            val net = (obj["networkType"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.lowercase()
+                ?: return PutResult.Error(400, "networkType 必须为 wifi / cellular / ethernet / offline")
+            if (net !in ALLOWED_NETWORK_TYPES) return PutResult.Error(400, "networkType 必须为 wifi / cellular / ethernet / offline")
+            net
+        } else null
+
+        val lastActiveAtMs = if ("lastActiveAtMs" in obj) {
+            val ts = (obj["lastActiveAtMs"] as? JsonPrimitive)?.longOrNull
+                ?: return PutResult.Error(400, "lastActiveAtMs 必须为非负整数")
+            if (ts < 0L) return PutResult.Error(400, "lastActiveAtMs 不能为负数")
+            ts
+        } else null
+
+        val activeSummary = if ("activeSummary" in obj) {
+            val rawSummary = (obj["activeSummary"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: return PutResult.Error(400, "activeSummary 必须为字符串")
+            CredentialRedactor.redact(rawSummary)
+                .replace('\r', ' ')
+                .replace('\n', ' ')
+                .trim()
+                .take(MAX_ACTIVE_SUMMARY_CHARS)
+                .takeIf { it.isNotEmpty() }
+        } else null
+
+        val hasLiveContextFields = foregroundState != null || batteryPercent != null || charging != null ||
+            networkType != null || lastActiveAtMs != null || activeSummary != null
+
         val domainsEl = obj["domains"]
-            ?: return PutResult.Error(400, "缺少 domains 对象")
-        val domainsObj = domainsEl as? JsonObject
-            ?: return PutResult.Error(400, "domains 必须为 JSON 对象")
+        val domainsObj = if (domainsEl == null) {
+            if (!hasLiveContextFields) {
+                return PutResult.Error(400, "缺少 domains 对象")
+            }
+            JsonObject(emptyMap())
+        } else {
+            domainsEl as? JsonObject ?: return PutResult.Error(400, "domains 必须为 JSON 对象")
+        }
         val unknownDomains = domainsObj.keys - ALLOWED_DOMAIN_KEYS
         if (unknownDomains.isNotEmpty()) {
             return PutResult.Error(400, "不支持的上下文域: ${unknownDomains.sorted().joinToString(",")}")
         }
 
+        val existing = (read(device.id, nowEpochMs) as? ReadResult.Active)?.snapshot
         val calendarDomain = if ("calendarUpcoming" in domainsObj) {
             parseCalendarDomain(domainsObj["calendarUpcoming"]).let { res ->
                 if (res.isFailure) return PutResult.Error(400, res.exceptionOrNull()?.message ?: "calendarUpcoming 格式错误")
                 res.getOrNull()
             }
+        } else if (domainsEl == null) {
+            existing?.domains?.calendarUpcoming
         } else null
 
         val remindersDomain = if ("remindersDue" in domainsObj) {
@@ -172,6 +242,8 @@ class DeviceContextSnapshotStore(
                 if (res.isFailure) return PutResult.Error(400, res.exceptionOrNull()?.message ?: "remindersDue 格式错误")
                 res.getOrNull()
             }
+        } else if (domainsEl == null) {
+            existing?.domains?.remindersDue
         } else null
 
         val artifactsDomain = if ("workspaceArtifacts" in domainsObj) {
@@ -179,7 +251,13 @@ class DeviceContextSnapshotStore(
                 if (res.isFailure) return PutResult.Error(400, res.exceptionOrNull()?.message ?: "workspaceArtifacts 格式错误")
                 res.getOrNull()
             }
+        } else if (domainsEl == null) {
+            existing?.domains?.workspaceArtifacts
         } else null
+
+        if (existing != null && capturedAt < existing.capturedAtEpochMs) {
+            return PutResult.Stored(existing)
+        }
 
         val snapshot = StoredDeviceContextSnapshot(
             deviceId = device.id,
@@ -192,6 +270,13 @@ class DeviceContextSnapshotStore(
                 remindersDue = remindersDomain,
                 workspaceArtifacts = artifactsDomain,
             ),
+            platform = livePlatform,
+            foregroundState = foregroundState ?: existing?.foregroundState,
+            batteryPercent = batteryPercent ?: existing?.batteryPercent,
+            charging = charging ?: existing?.charging,
+            networkType = networkType ?: existing?.networkType,
+            lastActiveAtMs = lastActiveAtMs ?: if (foregroundState == "active") minOf(capturedAt, nowEpochMs) else existing?.lastActiveAtMs,
+            activeSummary = if ("activeSummary" in obj) activeSummary else existing?.activeSummary,
         )
         val target = fileForDevice(device.id)
         atomicWrite0600(target, tolerantJson.encodeToString(snapshot))
@@ -509,8 +594,68 @@ class DeviceContextSnapshotStore(
         runCatching { Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("rwx------")) }
     }
 
+    @Synchronized
+    fun formatLivePresencePromptSummary(
+        pairedDevices: List<PairedDevice>,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): String? {
+        val pairedById = pairedDevices.associateBy { it.id }
+        val activeSnapshots = listActiveSnapshots(
+            nowEpochMs = nowEpochMs,
+            allowedDeviceIds = pairedById.keys,
+        ).filter { snap ->
+            snap.foregroundState != null || snap.batteryPercent != null || snap.networkType != null || snap.activeSummary != null
+        }
+        if (activeSnapshots.isEmpty()) return null
+        val lines = activeSnapshots.take(8).map { snap ->
+            val device = pairedById[snap.deviceId]
+            val name = escapeUntrustedTag((snap.deviceName.ifBlank { device?.name ?: snap.deviceId }).take(48))
+            val platform = snap.platform ?: device?.platform ?: "unknown"
+            val parts = mutableListOf<String>()
+            snap.foregroundState?.let { fg ->
+                val activeAgeSec = snap.lastActiveAtMs?.let { ((nowEpochMs - it).coerceAtLeast(0L)) / 1000L }
+                val fgLabel = when (fg) {
+                    "active" -> if (activeAgeSec != null && activeAgeSec <= 300L) "前台活跃" else "近期活跃"
+                    "background" -> "后台"
+                    "locked" -> "锁屏"
+                    else -> fg
+                }
+                parts += fgLabel
+            }
+            snap.batteryPercent?.let { pct ->
+                parts += if (snap.charging == true) "电量 ${pct}%（充电中）" else "电量 ${pct}%"
+            }
+            snap.networkType?.let { net -> parts += net }
+            snap.activeSummary?.takeIf { it.isNotBlank() }?.let { summary ->
+                parts += "摘要：${escapeUntrustedTag(summary.take(120))}"
+            }
+            "- $name ($platform): ${parts.joinToString(" · ")}"
+        }
+        return "<device-live-context>\n" + lines.joinToString("\n") + "\n</device-live-context>"
+    }
+
+    @Synchronized
+    fun activeDeviceIdsWithin(
+        windowMs: Long = ACTIVE_PUSH_WINDOW_MS,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        allowedDeviceIds: Set<String>? = null,
+    ): Set<String> {
+        return listActiveSnapshots(nowEpochMs = nowEpochMs, allowedDeviceIds = allowedDeviceIds)
+            .filter { snap ->
+                if (snap.foregroundState != "active") return@filter false
+                val refMs = snap.lastActiveAtMs ?: snap.capturedAtEpochMs
+                val age = nowEpochMs - refMs
+                age in 0L..windowMs
+            }
+            .map { it.deviceId }
+            .toSet()
+    }
+
     companion object {
-        val SNAPSHOT_PLATFORMS = setOf("ios", "macos")
+        val SNAPSHOT_PLATFORMS = setOf("ios", "macos", "android", "harmony")
+        val ALLOWED_FOREGROUND_STATES = setOf("active", "background", "locked")
+        val ALLOWED_NETWORK_TYPES = setOf("wifi", "cellular", "ethernet", "offline")
+        const val ACTIVE_PUSH_WINDOW_MS: Long = 5L * 60_000L
 
         const val MAX_BODY_BYTES = 32 * 1024
         const val MIN_TTL_SECONDS = 900L
@@ -518,11 +663,24 @@ class DeviceContextSnapshotStore(
         const val DEFAULT_TTL_SECONDS = 43_200L
         const val MAX_TITLE_CHARS = 120
         const val MAX_ARTIFACT_SUMMARY_CHARS = 60
+        const val MAX_ACTIVE_SUMMARY_CHARS = 200
         const val MAX_CALENDAR_ITEMS = 20
         const val MAX_REMINDER_ITEMS = 20
         const val MAX_ARTIFACT_ITEMS = 10
 
-        val ALLOWED_ROOT_KEYS = setOf("deviceId", "capturedAtEpochMs", "ttlSeconds", "domains")
+        val ALLOWED_ROOT_KEYS = setOf(
+            "deviceId",
+            "capturedAtEpochMs",
+            "ttlSeconds",
+            "domains",
+            "platform",
+            "foregroundState",
+            "batteryPercent",
+            "charging",
+            "networkType",
+            "lastActiveAtMs",
+            "activeSummary",
+        )
         val ALLOWED_DOMAIN_KEYS = setOf("calendarUpcoming", "remindersDue", "workspaceArtifacts")
         val ALLOWED_CALENDAR_ITEM_KEYS = setOf("title", "startMs", "endMs", "allDay")
         val ALLOWED_REMINDER_ITEM_KEYS = setOf("title", "dueMs", "priority")

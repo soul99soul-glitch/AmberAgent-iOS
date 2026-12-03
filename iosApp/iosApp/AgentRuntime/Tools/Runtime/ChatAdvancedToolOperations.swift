@@ -328,6 +328,8 @@ extension ChatToolRuntime {
                 conversationId: conversationId?.toHexDashString(),
                 agentSoulStore: agentSoulStore ?? AgentSoulStore.shared
             )
+        case let name where IOSRelayToolCatalog.toolNames.contains(name):
+            return await IOSRelayToolService.execute(name: name, arguments: toolCall.input)
         case let name where IOSSkillToolCatalog.toolNames.contains(name)
             || IOSMcpManagementToolCatalog.toolNames.contains(name):
             return await skillMcpToolService.execute(

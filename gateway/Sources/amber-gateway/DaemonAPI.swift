@@ -55,12 +55,136 @@ extension Daemon {
 
     static let statusSessionLimit = 50
     static let maxDialogueBodyBytes = 100_000
+    static let maxDialogueAttachmentBodyBytes = AmberControl.maxDialogueRequestBytes
+    static let supportedDialogueFeatures: Set<String> = ["attachments-v1"]
+
+    private static func negotiatedDialogueFeatures(for request: HTTPRequest) -> String? {
+        guard request.headers["x-amber-dialogue-version"] == "1",
+              let raw = request.headers["x-amber-dialogue-features"] else {
+            return nil
+        }
+        let requested = Set(
+            raw.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        let negotiated = requested.intersection(supportedDialogueFeatures)
+        return negotiated.isEmpty ? nil : negotiated.sorted().joined(separator: ",")
+    }
+
+    private enum PreparedDialogueBody {
+        case ok(rawBody: String, auditBody: [String: Any], attachmentFingerprint: String?)
+        case error(HTTPResponse)
+    }
+
+    private func prepareDialogueBody(
+        request: HTTPRequest,
+        device: PairedDevice,
+        allowAttachments: Bool
+    ) -> PreparedDialogueBody {
+        if allowAttachments {
+            guard request.body.count <= Self.maxDialogueAttachmentBodyBytes else {
+                return .error(.error(413, "payload_too_large"))
+            }
+        } else {
+            guard request.body.count <= Self.maxDialogueBodyBytes else {
+                return .error(.error(400, "invalid_request"))
+            }
+        }
+        guard !request.body.contains(0),
+              var object = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any],
+              object["text"] == nil || object["text"] is String else {
+            return .error(.error(400, "invalid_request"))
+        }
+        var attachmentFingerprint: String?
+        if let rawAttachments = object.removeValue(forKey: "attachments"), !(rawAttachments is NSNull) {
+            guard let attList = rawAttachments as? [[String: Any]], attList.count <= 6 else {
+                return .error(.error(400, "invalid_attachment"))
+            }
+            if !attList.isEmpty && !allowAttachments {
+                return .error(.error(400, "attachments_not_supported"))
+            }
+            var resolved: [([String: Any], RelayItemCreateRequest?)] = []
+            var totalBytes: Int64 = 0
+            for att in attList {
+                let caption = (att["caption"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let relayId = (att["relayId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let filename = (att["filename"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                var entry: [String: Any]
+                var inline: RelayItemCreateRequest?
+                if let relayId, !relayId.isEmpty {
+                    guard let item = relayStore.get(id: relayId, device: device), item.kind != "clipboard" else {
+                        return .error(.error(400, "attachment_relay_not_found"))
+                    }
+                    entry = [
+                        "relayId": item.id,
+                        "mimeType": item.mimeType,
+                        "byteSize": item.byteSize,
+                    ]
+                    entry["filename"] = filename.flatMap { $0.isEmpty ? nil : String($0.unicodeScalars.prefix(200)) } ?? item.filename
+                    entry["dataBase64"] = item.dataBase64
+                    entry["text"] = item.text
+                    totalBytes += item.byteSize
+                } else {
+                    guard let b64 = (att["dataBase64"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !b64.isEmpty,
+                          let mime = (att["mimeType"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          RelayStore.isValidMimeType(mime),
+                          let bytes = RelayStore.payloadByteSize(base64: b64) else {
+                        return .error(.error(400, "invalid_attachment"))
+                    }
+                    totalBytes += bytes
+                    entry = ["mimeType": mime, "byteSize": bytes, "dataBase64": b64]
+                    inline = RelayItemCreateRequest(
+                        kind: mime.lowercased().hasPrefix("image/") ? "image" : "file",
+                        mimeType: mime,
+                        filename: filename,
+                        dataBase64: b64,
+                        ttlSeconds: RelayStore.maxTTLSeconds
+                    )
+                }
+                guard totalBytes <= RelayStore.maxItemBytes else { return .error(.error(413, "attachment_too_large")) }
+                if let caption, !caption.isEmpty { entry["caption"] = String(caption.unicodeScalars.prefix(300)) }
+                resolved.append((entry, inline))
+            }
+            if !resolved.isEmpty {
+                let options: JSONSerialization.WritingOptions = [.sortedKeys, .withoutEscapingSlashes]
+                guard let original = try? JSONSerialization.data(withJSONObject: attList, options: options) else {
+                    return .error(.error(400, "invalid_attachment"))
+                }
+                attachmentFingerprint = Secrets.sha256(String(decoding: original, as: UTF8.self))
+                var resolvedList: [[String: Any]] = []
+                for (var entry, inline) in resolved {
+                    if let inline {
+                        switch relayStore.create(sourceDeviceId: device.id, sourceDeviceName: device.name,
+                                                 sourcePlatform: device.platform.rawValue, request: inline) {
+                        case .created(let meta):
+                            entry["relayId"] = meta.id
+                            entry["filename"] = meta.filename
+                        case .invalid(let status, let error):
+                            return .error(.error(status, status == 413 ? "attachment_too_large" : error))
+                        }
+                    }
+                    resolvedList.append(entry)
+                }
+                object["attachments"] = resolvedList
+            }
+        }
+        if attachmentFingerprint == nil, request.body.count > Self.maxDialogueBodyBytes {
+            return .error(.error(413, "payload_too_large"))
+        }
+        guard let encoded = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]) else {
+            return .error(.error(400, "invalid_request"))
+        }
+        let auditBody = object.filter { $0.key == "requestId" || $0.key == "conversationId" }
+        return .ok(rawBody: String(decoding: encoded, as: UTF8.self), auditBody: auditBody, attachmentFingerprint: attachmentFingerprint)
+    }
 
     func handleAPI(_ request: HTTPRequest, respond: @escaping (HTTPResponse) -> Void) {
-        let object = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any]
-        let body = object ?? [:]
+        func decodeBody() -> [String: Any] {
+            (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] ?? [:]
+        }
         if request.method == "POST", request.path == "/v1/pair" {
-            return respond(pair(body))
+            return respond(pair(decodeBody()))
         }
         let found: PairedDevice?
         do {
@@ -78,15 +202,87 @@ extension Daemon {
             updateDevice(device.id) { $0.lastSeenAt = now }
         }
 
-        func dialogueBody() -> String? {
-            guard let object, object["text"] == nil || object["text"] is String,
-                  request.body.count <= Self.maxDialogueBodyBytes, !request.body.contains(0) else { return nil }
-            return String(data: request.body, encoding: .utf8)
-        }
+        let negotiatedFeatures = Self.negotiatedDialogueFeatures(for: request)
+        let parsesOwnBody = request.path == "/v2/relay/items" || request.path == "/v2/handoff" ||
+            request.path == "/v2/dialogue/messages" ||
+            request.path.hasPrefix("/v2/work-items/") ||
+            request.path.hasPrefix("/v2/approvals/")
+        let body = parsesOwnBody ? [:] : decodeBody()
 
         switch (request.method, request.path) {
         case ("GET", "/v1/status"):
             respond(status(for: device, now: now))
+        case ("POST", "/v2/relay/items"):
+            guard let createReq = try? JSONDecoder().decode(RelayItemCreateRequest.self, from: request.body) else {
+                return respond(.error(400, "invalid_relay_payload"))
+            }
+            switch relayStore.create(
+                sourceDeviceId: device.id,
+                sourceDeviceName: device.name,
+                sourcePlatform: device.platform.rawValue,
+                request: createReq
+            ) {
+            case .created(let meta):
+                audit.record("relay-item-create", [
+                    "device": device.id,
+                    "itemId": meta.id,
+                    "kind": meta.kind,
+                    "byteSize": String(meta.byteSize)
+                ])
+                guard let data = try? JSONEncoder().encode(meta) else {
+                    return respond(.error(500, "encode_failed"))
+                }
+                respond(HTTPResponse(status: 201, body: data))
+            case .invalid(let status, let err):
+                respond(.error(status, err))
+            }
+        case ("GET", "/v2/relay/items"):
+            let params = request.queryParameters
+            let sinceMs: Int64
+            if let rawSince = params["since"], !rawSince.isEmpty {
+                guard let parsed = Int64(rawSince), parsed >= 0 else {
+                    return respond(.error(400, "invalid_since"))
+                }
+                sinceMs = parsed
+            } else {
+                sinceMs = 0
+            }
+            let targetSelfRaw = params["targetSelf"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let targetSelf = targetSelfRaw == "true" || targetSelfRaw == "1"
+            let list = relayStore.list(
+                deviceId: device.id,
+                platform: device.platform.rawValue,
+                sinceMs: sinceMs,
+                targetSelf: targetSelf
+            )
+            guard let data = try? JSONEncoder().encode(list) else {
+                return respond(.error(500, "encode_failed"))
+            }
+            respond(HTTPResponse(status: 200, body: data))
+        case ("GET", let path) where path.hasPrefix("/v2/relay/items/"):
+            let rawId = String(path.dropFirst("/v2/relay/items/".count))
+            guard !rawId.isEmpty, !rawId.contains("/"),
+                  let itemId = rawId.removingPercentEncoding, !itemId.isEmpty, itemId.utf16.count <= 128,
+                  let item = relayStore.get(id: itemId, device: device) else {
+                return respond(.error(404, "relay_item_not_found"))
+            }
+            guard let data = try? JSONEncoder().encode(item) else {
+                return respond(.error(500, "encode_failed"))
+            }
+            respond(HTTPResponse(status: 200, body: data))
+        case ("DELETE", let path) where path.hasPrefix("/v2/relay/items/"):
+            let rawId = String(path.dropFirst("/v2/relay/items/".count))
+            guard !rawId.isEmpty, !rawId.contains("/"),
+                  let itemId = rawId.removingPercentEncoding, !itemId.isEmpty, itemId.utf16.count <= 128,
+                  relayStore.delete(id: itemId, device: device) else {
+                return respond(.error(404, "relay_item_not_found"))
+            }
+            audit.record("relay-item-delete", ["device": device.id, "itemId": itemId])
+            let payload = RelayItemDeleteResponse(deleted: true, id: itemId)
+            guard let data = try? JSONEncoder().encode(payload) else {
+                return respond(.error(500, "encode_failed"))
+            }
+            respond(HTTPResponse(status: 200, body: data))
         case ("POST", "/v1/push-token"):
             respond(registerPushToken(body, device: device))
         case ("POST", "/v1/unpair"):
@@ -128,6 +324,73 @@ extension Daemon {
             forwardToAmber(.init(action: .decide, sessionKey: key, toolCallId: call, allow: allow, deviceName: device.name), respond: respond)
         case ("GET", "/v1/amber/board"):
             forwardToAmber(.init(action: .board, deviceName: device.name), respond: respond)
+        case ("GET", "/v2/approvals/pending"):
+            forwardRawJSONToAmber(.init(action: .pendingApprovals, deviceName: device.name, deviceId: device.id), respond: respond)
+        case ("POST", let path) where path.hasPrefix("/v2/approvals/") && path.hasSuffix("/resolve"):
+            let rawSegment = String(path.dropFirst("/v2/approvals/".count).dropLast("/resolve".count))
+            guard !rawSegment.isEmpty, !rawSegment.contains("/"),
+                  let approvalId = rawSegment.removingPercentEncoding, !approvalId.isEmpty, approvalId.utf16.count <= 256,
+                  !approvalId.contains("/"), !approvalId.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                return respond(.error(400, "invalid_approval_id"))
+            }
+            guard request.body.count <= 32_768 else { return respond(.error(413, "resolve_payload_too_large")) }
+            guard !request.body.contains(0),
+                  let rawText = String(data: request.body, encoding: .utf8) else {
+                return respond(.error(400, "invalid_resolve_request"))
+            }
+            audit.record("amber-approval-resolve", ["device": device.id, "approvalId": approvalId])
+            forwardRawJSONToAmber(
+                .init(action: .resolveApproval, deviceName: device.name, deviceId: device.id, rawBody: rawText, approvalId: approvalId),
+                respond: respond
+            )
+        case ("POST", "/v2/handoff"):
+            guard let createReq = try? JSONDecoder().decode(HandoffCreateRequest.self, from: request.body) else {
+                return respond(.error(400, "invalid_handoff_payload"))
+            }
+            switch handoffStore.create(
+                sourceDeviceId: device.id,
+                sourceDeviceName: device.name,
+                sourcePlatform: device.platform.rawValue,
+                request: createReq
+            ) {
+            case .created(let item):
+                audit.record("handoff-create", ["device": device.id, "handoffId": item.id, "host": item.host])
+                guard let data = try? JSONEncoder().encode(item) else {
+                    return respond(.error(500, "encode_failed"))
+                }
+                respond(HTTPResponse(status: 201, body: data))
+            case .invalid(let status, let err):
+                respond(.error(status, err))
+            }
+        case ("GET", "/v2/handoff/latest"):
+            let params = request.queryParameters
+            let sinceMs: Int64
+            if let rawSince = params["since"], !rawSince.isEmpty {
+                guard let parsed = Int64(rawSince), parsed >= 0 else {
+                    return respond(.error(400, "invalid_since"))
+                }
+                sinceMs = parsed
+            } else {
+                sinceMs = 0
+            }
+            let list = handoffStore.listLatestForTarget(deviceId: device.id, platform: device.platform.rawValue, sinceMs: sinceMs)
+            guard let data = try? JSONEncoder().encode(list) else {
+                return respond(.error(500, "encode_failed"))
+            }
+            respond(HTTPResponse(status: 200, body: data))
+        case ("DELETE", let path) where path.hasPrefix("/v2/handoff/"):
+            let rawId = String(path.dropFirst("/v2/handoff/".count))
+            guard !rawId.isEmpty, !rawId.contains("/"),
+                  let handoffId = rawId.removingPercentEncoding, !handoffId.isEmpty, handoffId.utf16.count <= 128,
+                  handoffStore.delete(id: handoffId, device: device) else {
+                return respond(.error(404, "handoff_not_found"))
+            }
+            audit.record("handoff-delete", ["device": device.id, "handoffId": handoffId])
+            let payload = HandoffDeleteResponse(deleted: true, id: handoffId)
+            guard let data = try? JSONEncoder().encode(payload) else {
+                return respond(.error(500, "encode_failed"))
+            }
+            respond(HTTPResponse(status: 200, body: data))
         case ("GET", "/v2/soul"):
             forwardSoulToAmber(.init(action: .getSoul, deviceName: device.name), respond: respond)
         case ("PUT", "/v2/soul"):
@@ -138,16 +401,8 @@ extension Daemon {
             audit.record("amber-soul-put", ["device": device.id, "source": soulPut.source ?? "remote"])
             forwardSoulToAmber(.init(action: .putSoul, deviceName: device.name, soulPut: soulPut), respond: respond)
         case ("POST", "/v2/dialogue/messages"):
-            guard let rawBody = dialogueBody() else {
-                return respond(.error(400, "invalid_request"))
-            }
-            let dialogueVersion = request.headers["x-amber-dialogue-version"]
-            audit.record("amber-dialogue-message", Self.dialogueAuditFields(device: device, body: body, version: dialogueVersion))
-            forwardDialogueToAmber(
-                .init(action: .dialogueMessage, deviceName: device.name, deviceId: device.id,
-                      dialogueVersion: dialogueVersion, rawBody: rawBody),
-                respond: respond
-            )
+            submitDialogue(request, device: device, action: .dialogueMessage, auditEvent: "amber-dialogue-message",
+                           features: negotiatedFeatures, respond: respond)
         case ("POST", let path) where path.hasPrefix("/v2/work-items/"):
             let suffix = String(path.dropFirst("/v2/work-items/".count))
             let parts = suffix.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
@@ -155,28 +410,13 @@ extension Daemon {
                   let workItemId = parts[0].removingPercentEncoding, !workItemId.isEmpty else {
                 return respond(.error(404, "not found"))
             }
-            let dialogueVersion = request.headers["x-amber-dialogue-version"]
             switch parts[1] {
             case "inputs":
-                guard let rawBody = dialogueBody() else {
-                    return respond(.error(400, "invalid_request"))
-                }
-                audit.record("amber-dialogue-followup", Self.dialogueAuditFields(device: device, body: body, workItemId: workItemId, version: dialogueVersion))
-                forwardDialogueToAmber(
-                    .init(action: .dialogueFollowup, deviceName: device.name, deviceId: device.id,
-                          dialogueVersion: dialogueVersion, workItemId: workItemId, rawBody: rawBody),
-                    respond: respond
-                )
+                submitDialogue(request, device: device, action: .dialogueFollowup, workItemId: workItemId,
+                               auditEvent: "amber-dialogue-followup", features: negotiatedFeatures, respond: respond)
             case "stop":
-                guard let rawBody = dialogueBody() else {
-                    return respond(.error(400, "invalid_request"))
-                }
-                audit.record("amber-dialogue-stop", Self.dialogueAuditFields(device: device, body: body, workItemId: workItemId, version: dialogueVersion))
-                forwardDialogueToAmber(
-                    .init(action: .dialogueStop, deviceName: device.name, deviceId: device.id,
-                          dialogueVersion: dialogueVersion, workItemId: workItemId, rawBody: rawBody),
-                    respond: respond
-                )
+                submitDialogue(request, device: device, action: .dialogueStop, workItemId: workItemId,
+                               auditEvent: "amber-dialogue-stop", features: negotiatedFeatures, respond: respond)
             default:
                 respond(.error(404, "not found"))
             }
@@ -189,7 +429,7 @@ extension Daemon {
             let dialogueVersion = request.headers["x-amber-dialogue-version"]
             forwardDialogueToAmber(
                 .init(action: .dialogueReceipt, deviceName: device.name, deviceId: device.id,
-                      dialogueVersion: dialogueVersion, requestId: requestId),
+                      dialogueVersion: dialogueVersion, dialogueFeatures: negotiatedFeatures, requestId: requestId),
                 respond: respond
             )
         case ("GET", "/v2/dialogue/events"), ("GET", "/v2/dialogue/timeline"):
@@ -215,7 +455,7 @@ extension Daemon {
             let dialogueVersion = request.headers["x-amber-dialogue-version"]
             forwardDialogueToAmber(
                 .init(action: .dialogueEvents, deviceName: device.name, deviceId: device.id,
-                      dialogueVersion: dialogueVersion, after: after, limit: limit),
+                      dialogueVersion: dialogueVersion, dialogueFeatures: negotiatedFeatures, after: after, limit: limit),
                 respond: respond
             )
         case ("GET", "/v1/amber/schedules"):
@@ -318,6 +558,26 @@ extension Daemon {
         return fields
     }
 
+    private func submitDialogue(_ request: HTTPRequest, device: PairedDevice, action: AmberControl.Action,
+                                workItemId: String? = nil, auditEvent: String, features: String?,
+                                respond: @escaping (HTTPResponse) -> Void) {
+        let version = request.headers["x-amber-dialogue-version"]
+        let allowAttachments = action != .dialogueStop && features == "attachments-v1"
+        switch prepareDialogueBody(request: request, device: device, allowAttachments: allowAttachments) {
+        case .error(let error):
+            respond(error)
+        case .ok(let rawBody, let auditBody, let attachmentFingerprint):
+            // A pre-attachment Amber.app cannot decode these actions and therefore cannot accept a text-only turn.
+            let forwardedAction = if attachmentFingerprint == nil { action }
+                else if action == .dialogueMessage { AmberControl.Action.dialogueMessageWithAttachments }
+                else { AmberControl.Action.dialogueFollowupWithAttachments }
+            audit.record(auditEvent, Self.dialogueAuditFields(device: device, body: auditBody, workItemId: workItemId, version: version))
+            forwardDialogueToAmber(.init(action: forwardedAction, deviceName: device.name, deviceId: device.id,
+                dialogueVersion: version, dialogueFeatures: features, workItemId: workItemId, rawBody: rawBody,
+                attachmentFingerprint: attachmentFingerprint), respond: respond)
+        }
+    }
+
     private func forwardDialogueToAmber(_ request: AmberControl.Request, respond: @escaping (HTTPResponse) -> Void) {
         var identified = request
         identified.gatewayId = identity.id
@@ -326,8 +586,16 @@ extension Daemon {
         let queue = queue
         DispatchQueue.global(qos: .userInitiated).async {
             let maxResponse = request.action == .dialogueEvents ? Int.max : UnixSocketServer.maxMessageSize
-            let reply = (try? GatewayJSON.encoder().encode(request))
-                .flatMap { UnixSocketClient.request($0, to: socket, timeout: AmberControl.timeout, maxResponse: maxResponse) }
+            let encoder = GatewayJSON.encoder()
+            encoder.outputFormatting.insert(.withoutEscapingSlashes)
+            guard let payload = try? encoder.encode(request) else {
+                return queue.async { respond(.error(400, "invalid_request")) }
+            }
+            let limit = request.attachmentFingerprint == nil ? UnixSocketServer.maxMessageSize : AmberControl.maxDialogueRequestBytes
+            guard payload.count <= limit else {
+                return queue.async { respond(.error(413, "payload_too_large")) }
+            }
+            let reply = UnixSocketClient.request(payload, to: socket, timeout: AmberControl.timeout, maxResponse: maxResponse)
             queue.async {
                 guard let reply, let decoded = try? GatewayJSON.decoder().decode(AmberControl.Response.self, from: reply) else {
                     if FileManager.default.fileExists(atPath: socket) {
@@ -335,11 +603,45 @@ extension Daemon {
                     }
                     return respond(.error(503, "Amber 未运行：在 Mac 上打开 Amber 后重试"))
                 }
+                let responseHeaders = decoded.dialogueFeatures.map { ["X-Amber-Dialogue-Features": $0] } ?? [:]
+                if request.attachmentFingerprint != nil && decoded.status < 500 && responseHeaders.isEmpty {
+                    return respond(.error(400, "attachments_not_supported"))
+                }
+                if let rawJSON = decoded.rawJSON {
+                    return respond(HTTPResponse(status: decoded.status, body: Data(rawJSON.utf8), headers: responseHeaders))
+                }
+                guard decoded.status < 300 else {
+                    return respond(.error(decoded.status, decoded.error ?? "internal_error", headers: responseHeaders))
+                }
+                respond(.error(500, "empty_response", headers: responseHeaders))
+            }
+        }
+    }
+
+    private func forwardRawJSONToAmber(_ request: AmberControl.Request, respond: @escaping (HTTPResponse) -> Void) {
+        let socket = paths.amberSocket.path
+        let queue = queue
+        DispatchQueue.global(qos: .userInitiated).async {
+            let reply = (try? GatewayJSON.encoder().encode(request))
+                .flatMap { UnixSocketClient.request($0, to: socket, timeout: AmberControl.timeout) }
+            queue.async {
+                guard let reply, let decoded = try? GatewayJSON.decoder().decode(AmberControl.Response.self, from: reply) else {
+                    return respond(.error(503, "Amber 未运行：在 Mac 上打开 Amber 后重试"))
+                }
                 if let rawJSON = decoded.rawJSON {
                     return respond(HTTPResponse(status: decoded.status, body: Data(rawJSON.utf8)))
                 }
                 guard decoded.status < 300 else {
-                    return respond(.error(decoded.status, decoded.error ?? "internal_error"))
+                    if decoded.requiresLocalApproval != nil || decoded.riskLevel != nil || decoded.targetDevice != nil || decoded.targetSummary != nil {
+                        var payload: [String: Any] = ["error": decoded.error ?? "操作未完成"]
+                        if let requiresLocalApproval = decoded.requiresLocalApproval { payload["requiresLocalApproval"] = requiresLocalApproval }
+                        if let riskLevel = decoded.riskLevel { payload["riskLevel"] = riskLevel }
+                        if let targetDevice = decoded.targetDevice { payload["targetDevice"] = targetDevice }
+                        if let targetSummary = decoded.targetSummary { payload["targetSummary"] = targetSummary }
+                        if let diffPreview = decoded.diffPreview { payload["diffPreview"] = diffPreview }
+                        return respond(.json(decoded.status, payload))
+                    }
+                    return respond(.error(decoded.status, decoded.error ?? "操作未完成"))
                 }
                 respond(.error(500, "empty_response"))
             }

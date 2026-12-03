@@ -21,6 +21,8 @@ final class Daemon {
     private let outbox: Outbox
     let devices: DeviceStore
     let audit: AuditLog
+    let relayStore = RelayStore()
+    let handoffStore = HandoffStore()
     private let dispatcher: PushDispatcher
     private(set) var identity = GatewayIdentity(id: "", name: "")
     private(set) var config = GatewayConfig()

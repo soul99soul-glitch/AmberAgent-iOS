@@ -17,6 +17,7 @@ struct DesktopCloudSelfSettingsView: View {
     @State private var rulePendingRevoke: DesktopProceduralRule?
     @State private var copiedFieldID: String?
     @State private var customHeartbeatMinutesText = ""
+    @State private var screenPeekPresented = false
 
     var body: some View {
         ScrollView {
@@ -31,9 +32,14 @@ struct DesktopCloudSelfSettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if store.connection != nil {
+                    if !store.pendingCrossDeviceApprovals.isEmpty {
+                        crossDeviceApprovalsCard
+                    }
                     remoteConfigCard
+                    unifiedSyncCard
                     heartbeatCard
                     deviceConnectorsCard
+                    amberDropCard
                     importCard
                     proceduralRulesCard
                     DisclosureGroup("连接详情", isExpanded: $showTechnical) {
@@ -68,6 +74,9 @@ struct DesktopCloudSelfSettingsView: View {
             store.clearIssuedPairing()
         }) {
             DesktopCloudSingleScanPairingSheet(store: store)
+        }
+        .sheet(isPresented: $screenPeekPresented) {
+            DesktopRemoteScreenPeekSheet(store: store)
         }
         .confirmationDialog("取消与云端的配对？", isPresented: $confirmsUnpair, titleVisibility: .visible) {
             Button("取消配对", role: .destructive) { Task { await store.unpair() } }
@@ -357,6 +366,16 @@ struct DesktopCloudSelfSettingsView: View {
                     set: { store.deviceToolConsent.memory = $0 }
                 ))
                 .font(.system(size: 12))
+                Toggle("本机状态查询（电量与在线态）", isOn: Binding(
+                    get: { store.deviceToolConsent.deviceStatus },
+                    set: { store.deviceToolConsent.deviceStatus = $0 }
+                ))
+                .font(.system(size: 12))
+                Toggle("本机剪贴板读取与写入", isOn: Binding(
+                    get: { store.deviceToolConsent.clipboard },
+                    set: { store.deviceToolConsent.clipboard = $0 }
+                ))
+                .font(.system(size: 12))
 
                 Divider()
                 HStack {
@@ -391,6 +410,139 @@ struct DesktopCloudSelfSettingsView: View {
                         .foregroundStyle(DesktopTheme.danger)
                 }
             }
+        }
+    }
+
+    private var crossDeviceApprovalsCard: some View {
+        card {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("跨端待你确认（\(store.pendingCrossDeviceApprovals.count)）")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.ink)
+                    Spacer()
+                    Button("刷新") {
+                        Task { await store.refreshPendingCrossDeviceApprovals() }
+                    }
+                    .controlSize(.small)
+                }
+                DesktopCrossDeviceApprovalsBanner(store: store)
+            }
+        }
+    }
+
+    private var unifiedSyncCard: some View {
+        card {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("跨端数据与活跃状态")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(DesktopTheme.ink)
+                        Text(store.lastUnifiedSyncSummary ?? "待办、记忆、规则与人设与云端保持四端同步")
+                            .font(.system(size: 11))
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                    }
+                    Spacer()
+                    Button(store.isSyncingUnifiedData ? "同步中…" : "立即同步") {
+                        Task { await store.syncAllCrossDeviceData() }
+                    }
+                    .controlSize(.small)
+                    .disabled(store.isSyncingUnifiedData)
+                }
+                Divider()
+                Toggle(isOn: Binding(
+                    get: { store.shareLiveDevicePresenceEnabled },
+                    set: { store.setShareLiveDevicePresence($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("同步这台 Mac 的在线与活跃状态")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(DesktopTheme.ink)
+                        Text("仅上报前后台状态、电源与网络类型，让云端智能推给正在使用的设备，不含隐私原文")
+                            .font(.system(size: 11))
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private var amberDropCard: some View {
+        card {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("跨端接力")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.ink)
+                    Spacer()
+                    Button("看 Android 虚拟屏") {
+                        screenPeekPresented = true
+                    }
+                    .controlSize(.small)
+                    Button("接力当前对话") {
+                        Task {
+                            if let draft = store.activeConversationHandoffProvider?() {
+                                _ = await store.createConversationHandoff(draft)
+                            } else {
+                                store.notice = .init(text: "当前对话暂无可接力内容", isError: true)
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                    Button(store.isRefreshingRelay ? "刷新中…" : "刷新收件箱") {
+                        Task { await store.refreshRelayInbox(targetSelf: true) }
+                    }
+                    .controlSize(.small)
+                    .disabled(store.isRefreshingRelay)
+                    Button("发送剪贴板") {
+                        Task { await store.sendClipboardToRelay() }
+                    }
+                    .controlSize(.small)
+                }
+                Text("把剪贴板、图片或小文件短时发到其他已配对设备，15 分钟后自动清理。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let err = store.relayError {
+                    Text("接力刷新失败：\(err)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(DesktopTheme.danger)
+                }
+                if store.relayInboxItems.isEmpty {
+                    Text("收件箱暂无待接收内容。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                } else {
+                    ForEach(Array(store.relayInboxItems.prefix(5)), id: \.id) { item in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.kind == "clipboard" ? "剪贴板" : item.filename ?? item.textPreview ?? item.kind)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(DesktopTheme.ink)
+                                    .lineLimit(1)
+                                Text("来自 \(item.sourceDeviceName) · \(item.byteSize) 字节")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(DesktopTheme.inkTertiary)
+                            }
+                            Spacer()
+                            Button("接收") {
+                                Task { await store.receiveRelayItemToClipboard(id: item.id) }
+                            }
+                            .controlSize(.small)
+                            Button("删除") {
+                                Task { await store.deleteRelayItem(id: item.id) }
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+        }
+        .task {
+            await store.refreshRelayInbox(targetSelf: true)
         }
     }
 

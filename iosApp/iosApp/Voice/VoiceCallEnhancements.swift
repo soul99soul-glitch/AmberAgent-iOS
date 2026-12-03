@@ -17,12 +17,75 @@ enum VoicePendingInteraction: Equatable, Sendable {
         let isHighRisk: Bool
         let allowsVerbalApprove: Bool
         let requestRunId: String?
+        let crossDeviceApprovalId: String?
+
+        init(
+            id: String,
+            category: ChatRunApprovalSession.Category,
+            title: String,
+            summary: String,
+            isHighRisk: Bool,
+            allowsVerbalApprove: Bool,
+            requestRunId: String?,
+            crossDeviceApprovalId: String? = nil
+        ) {
+            self.id = id
+            self.category = category
+            self.title = title
+            self.summary = summary
+            self.isHighRisk = isHighRisk
+            self.allowsVerbalApprove = allowsVerbalApprove
+            self.requestRunId = requestRunId
+            self.crossDeviceApprovalId = crossDeviceApprovalId
+        }
     }
 
     struct AskUser: Equatable, Sendable {
         let id: String
         let question: String
         let options: [String]
+        let crossDeviceApprovalId: String?
+
+        init(
+            id: String,
+            question: String,
+            options: [String],
+            crossDeviceApprovalId: String? = nil
+        ) {
+            self.id = id
+            self.question = question
+            self.options = options
+            self.crossDeviceApprovalId = crossDeviceApprovalId
+        }
+    }
+
+    var crossDeviceApprovalId: String? {
+        switch self {
+        case .approval(let item): return item.crossDeviceApprovalId
+        case .askUser(let item): return item.crossDeviceApprovalId
+        }
+    }
+
+    static func fromCrossDevice(_ item: IOSPendingApprovalItem) -> VoicePendingInteraction {
+        if item.isAskUser {
+            return .askUser(AskUser(
+                id: item.sourceKey,
+                question: item.question ?? item.detail,
+                options: item.options ?? [],
+                crossDeviceApprovalId: item.sourceKey
+            ))
+        }
+        let highRisk = item.isHighRiskOrL3
+        return .approval(Approval(
+            id: item.sourceKey,
+            category: .mcp,
+            title: item.toolName,
+            summary: item.detail,
+            isHighRisk: highRisk,
+            allowsVerbalApprove: !item.requiresLocalApproval && !highRisk,
+            requestRunId: nil,
+            crossDeviceApprovalId: item.sourceKey
+        ))
     }
 
     var id: String {

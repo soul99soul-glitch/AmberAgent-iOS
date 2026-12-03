@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import IOKit.ps
 import Observation
 
 /// Wire DTOs for P3 `/v2/devices/self/*` endpoints.
@@ -92,7 +94,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             "result": result.jsonAny,
             "durationMs": durationMs,
         ]
-        return try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
+        return try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])
     }
 }
 
@@ -106,6 +108,8 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         var reminders: Bool = false
         var history: Bool = false
         var memory: Bool = false
+        var deviceStatus: Bool = false
+        var clipboard: Bool = false
         var gmailAccountBinding: String = ""
         var mailModelDestination: String?
         var gwsExecutablePath: String = "/opt/homebrew/bin/gws"
@@ -119,7 +123,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         init() {}
 
         private enum CodingKeys: String, CodingKey {
-            case mailRead, mailWatch, calendar, reminders, history, memory
+            case mailRead, mailWatch, calendar, reminders, history, memory, deviceStatus, clipboard
             case gmailAccountBinding, mailModelDestination, gwsExecutablePath
             case lastSuccessAtMs, lastFailureCategory, lastFailureAtMs
             case mailPausedReason, lastFullMailWatchCheckAtMs, mailWatchGapNotice
@@ -133,6 +137,8 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             reminders = try c.decodeIfPresent(Bool.self, forKey: .reminders) ?? false
             history = try c.decodeIfPresent(Bool.self, forKey: .history) ?? false
             memory = try c.decodeIfPresent(Bool.self, forKey: .memory) ?? false
+            deviceStatus = try c.decodeIfPresent(Bool.self, forKey: .deviceStatus) ?? false
+            clipboard = try c.decodeIfPresent(Bool.self, forKey: .clipboard) ?? false
             mailModelDestination = try c.decodeIfPresent(String.self, forKey: .mailModelDestination)
             gmailAccountBinding = try c.decodeIfPresent(String.self, forKey: .gmailAccountBinding) ?? ""
             gwsExecutablePath = try c.decodeIfPresent(String.self, forKey: .gwsExecutablePath) ?? "/opt/homebrew/bin/gws"
@@ -200,6 +206,14 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         get { state.memory }
         set { update { $0.memory = newValue } }
     }
+    var deviceStatus: Bool {
+        get { state.deviceStatus }
+        set { update { $0.deviceStatus = newValue } }
+    }
+    var clipboard: Bool {
+        get { state.clipboard }
+        set { update { $0.clipboard = newValue } }
+    }
     var gmailAccountBinding: String {
         get { state.gmailAccountBinding }
         set { update { $0.gmailAccountBinding = newValue.trimmingCharacters(in: .whitespacesAndNewlines) } }
@@ -210,7 +224,7 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
     }
 
     var anyEnabled: Bool {
-        state.mailRead || state.mailWatch || state.calendar || state.reminders || state.history || state.memory
+        state.mailRead || state.mailWatch || state.calendar || state.reminders || state.history || state.memory || state.deviceStatus || state.clipboard
     }
 
     var consentMap: [String: Bool] {
@@ -221,6 +235,8 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             "reminders": state.reminders,
             "history": state.history,
             "memory": state.memory,
+            "deviceStatus": state.deviceStatus,
+            "clipboard": state.clipboard,
         ]
     }
 
@@ -291,6 +307,9 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         "local_reminders_list",
         "local_history_search",
         "local_memory_search",
+        "device_status",
+        "device_clipboard_read",
+        "device_clipboard_write",
     ]
 
     let consentStore: DesktopDeviceToolConsentStore
@@ -298,6 +317,8 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
     private let conversationStorage: (any DesktopConversationStorage)?
     private let knowledgeStore: DesktopKnowledgeStore?
     private let makeGmailAdapter: @Sendable (_ executablePath: String, _ accountBinding: String?) -> DesktopGWSGmailAdapter
+    private let clipboardReader: @MainActor () -> String?
+    private let clipboardWriter: @MainActor (String) -> Void
     private let nowProvider: @Sendable () -> Date
 
     init(
@@ -306,12 +327,19 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         conversationStorage: (any DesktopConversationStorage)? = nil,
         knowledgeStore: DesktopKnowledgeStore? = nil,
         makeGmailAdapter: (@Sendable (_ executablePath: String, _ accountBinding: String?) -> DesktopGWSGmailAdapter)? = nil,
+        clipboardReader: (@MainActor () -> String?)? = nil,
+        clipboardWriter: (@MainActor (String) -> Void)? = nil,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.consentStore = consentStore
         self.calendarService = calendarService
         self.conversationStorage = conversationStorage
         self.knowledgeStore = knowledgeStore
+        self.clipboardReader = clipboardReader ?? { NSPasteboard.general.string(forType: .string) }
+        self.clipboardWriter = clipboardWriter ?? { text in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
         self.nowProvider = nowProvider
         self.makeGmailAdapter = makeGmailAdapter ?? { path, binding in
             let configDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -432,6 +460,12 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
             return await executeHistorySearch(args: call.args, startedMs: startedMs, finish: finish)
         case "local_memory_search":
             return executeMemorySearch(args: call.args, startedMs: startedMs, finish: finish)
+        case "device_status":
+            return executeDeviceStatus(startedMs: startedMs, finish: finish)
+        case "device_clipboard_read":
+            return executeClipboardRead(args: call.args, startedMs: startedMs, finish: finish)
+        case "device_clipboard_write":
+            return executeClipboardWrite(args: call.args, startedMs: startedMs, finish: finish)
         default:
             return finish("unsupported", ["reason": "not_in_local_l1_table"])
         }
@@ -758,6 +792,74 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         ])
     }
 
+    private func executeDeviceStatus(
+        startedMs: Int64,
+        finish: (String, [String: Any]) -> DesktopDeviceCallResultPayload
+    ) -> DesktopDeviceCallResultPayload {
+        var payload: [String: Any] = [
+            "platform": "macos",
+            "deviceName": Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
+            "lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled,
+            "isActive": NSApp?.isActive ?? false,
+            "osVersion": ProcessInfo.processInfo.operatingSystemVersionString,
+            "capturedAtMs": startedMs,
+        ]
+        if let battery = Self.readMacBattery() {
+            payload["batteryPercent"] = battery.percent
+            payload["isCharging"] = battery.isCharging
+        }
+        return finish("ok", payload)
+    }
+
+    private func executeClipboardRead(
+        args: [String: AnySendableValue],
+        startedMs: Int64,
+        finish: (String, [String: Any]) -> DesktopDeviceCallResultPayload
+    ) -> DesktopDeviceCallResultPayload {
+        let maxChars = min(max(1, args["maxChars"]?.intValue ?? 4_000), 16_000)
+        let raw = clipboardReader() ?? ""
+        let truncated = raw.count > maxChars
+        let text = truncated ? String(raw.prefix(maxChars)) : raw
+        return finish("ok", [
+            "text": text,
+            "hasText": !raw.isEmpty,
+            "truncated": truncated,
+            "capturedAtMs": startedMs,
+        ])
+    }
+
+    private func executeClipboardWrite(
+        args: [String: AnySendableValue],
+        startedMs: Int64,
+        finish: (String, [String: Any]) -> DesktopDeviceCallResultPayload
+    ) -> DesktopDeviceCallResultPayload {
+        guard let text = args["text"]?.stringValue, !text.isEmpty, text.count <= 16_000 else {
+            return finish("error", ["reason": "invalid_args", "message": "缺少要写入剪贴板的文本"])
+        }
+        clipboardWriter(text)
+        return finish("ok", [
+            "written": true,
+            "charCount": text.count,
+            "capturedAtMs": startedMs,
+        ])
+    }
+
+    private static func readMacBattery() -> (percent: Int, isCharging: Bool)? {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
+            return nil
+        }
+        for source in list {
+            guard let desc = IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue() as? [String: Any],
+                  let current = desc[kIOPSCurrentCapacityKey] as? Int,
+                  let maxCap = desc[kIOPSMaxCapacityKey] as? Int, maxCap > 0 else { continue }
+            let pct = min(max(Int((Double(current) / Double(maxCap) * 100.0).rounded()), 0), 100)
+            let isCharging = (desc[kIOPSIsChargingKey] as? Bool) ?? false
+            return (pct, isCharging)
+        }
+        return nil
+    }
+
     // MARK: - Helpers
 
     static func consentKey(for tool: String) -> String? {
@@ -768,6 +870,8 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         case "local_reminders_list": "reminders"
         case "local_history_search": "history"
         case "local_memory_search": "memory"
+        case "device_status": "deviceStatus"
+        case "device_clipboard_read", "device_clipboard_write": "clipboard"
         default: nil
         }
     }
@@ -784,6 +888,17 @@ struct DesktopDeviceCallResultPayload: Equatable, Sendable {
         )
         if let data = try? initial.encodeJSONData(), data.count <= maxPayloadBytes {
             return initial
+        }
+        if let text = result["text"] as? String {
+            var shortened = result
+            shortened["truncated"] = true
+            var length = text.unicodeScalars.count / 2
+            while length > 0 {
+                shortened["text"] = String(text.unicodeScalars.prefix(length))
+                let payload = DesktopDeviceCallResultPayload(status: status, result: .from(jsonObject: shortened), durationMs: durationMs)
+                if let data = try? payload.encodeJSONData(), data.count <= maxPayloadBytes { return payload }
+                length /= 2
+            }
         }
         return DesktopDeviceCallResultPayload(
             status: "error",

@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import GatewayCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -196,6 +197,12 @@ struct DesktopWorkspaceView: View {
             }
         }
         .background { DesktopAmbientCanvas() }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            crossDeviceWave2TopBanners
+        }
+        .onAppear {
+            bindWave2CrossDeviceHooks()
+        }
         .navigationTitle(windowTitle)
         .toolbar { toolbar }
         .toolbarBackground(DesktopTheme.paper, for: .windowToolbar)
@@ -598,6 +605,49 @@ struct DesktopWorkspaceView: View {
         guard ordered.indices.contains(index) else { return .handled }
         selectResult(ordered[index])
         return .handled
+    }
+
+    @ViewBuilder
+    private var crossDeviceWave2TopBanners: some View {
+        if let store = workspace.cloudSelf {
+            VStack(spacing: 0) {
+                DesktopCrossDeviceApprovalsBanner(store: store)
+                DesktopIncomingHandoffBanner(store: store) { handoff in
+                    Task {
+                        guard !workspace.isLoading, await store.dismissIncomingHandoff(handoff) else { return }
+                        workspace.createConversation()
+                        let snippet = handoff.recentMessages.suffix(4).map {
+                            "\($0.role == "user" ? "我" : "Amber")：\($0.text)"
+                        }.joined(separator: "\n")
+                        workspace.draft = snippet.isEmpty
+                            ? "继续来自 \(handoff.sourceDeviceName) 的对话：\(handoff.summary)"
+                            : "继续来自 \(handoff.sourceDeviceName) 的对话（\(handoff.summary)）：\n\(snippet)"
+                    }
+                }
+            }
+        }
+    }
+
+    private func bindWave2CrossDeviceHooks() {
+        guard let store = workspace.cloudSelf else { return }
+        store.boundPersonalTodoStore = workspace.personalTodos
+        store.activeConversationHandoffProvider = { [weak workspace] in
+            guard let workspace, let conv = workspace.selectedConversation else { return nil }
+            let recent: [HandoffRecentMessage] = conv.messages.suffix(6).compactMap { msg in
+                let role = msg.role == .user ? "user" : (msg.role == .assistant ? "assistant" : "system")
+                let text = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return nil }
+                return HandoffRecentMessage(role: role, text: String(text.prefix(400)))
+            }
+            guard !recent.isEmpty else { return nil }
+            return HandoffCreateRequest(
+                conversationId: conv.id.uuidString.lowercased(),
+                host: "mac",
+                title: conv.title,
+                summary: String((recent.last?.text ?? conv.title).prefix(300)),
+                recentMessages: recent
+            )
+        }
     }
 
     private var windowTitle: String {

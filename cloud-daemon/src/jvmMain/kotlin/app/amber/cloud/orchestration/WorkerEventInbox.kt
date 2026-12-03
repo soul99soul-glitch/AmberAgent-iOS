@@ -1,8 +1,10 @@
 package app.amber.cloud.orchestration
 
 import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.UIMessagePart
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.uuid.Uuid
@@ -28,11 +30,32 @@ class WorkerEventInbox(private val kernel:DefaultCloudOrchestrationKernel) {
     }
     fun isStopping(id:String)=id in stopping || kernel.store.dialogue.isStopping(id)
     fun pending(id:String)=kernel.store.dialogue.pending(workItemId=id).filter {it.kind=="followup"||it.kind=="process"}
-    suspend fun prepare(item:CloudWorkItemRecord):List<DialogueInput> {
+    suspend fun prepare(
+        item: CloudWorkItemRecord,
+        includeSource: Boolean = false,
+        attachmentParts: suspend (String, DialogueInput) -> List<UIMessagePart> = { _, _ -> emptyList() },
+    ): List<DialogueInput> {
         val inputs=pending(item.workItemId)
-        for (input in inputs) {
-            val text = "【任务事件 ${input.kind} · ${input.id}】\n${input.text}" + input.replyTo?.promptContext().orEmpty()
-            kernel.appendMessageToSessionInternal(item.workerSessionId!!, UIMessage.user(text).copy(id = Uuid.parse(input.id)), System.currentTimeMillis())
+        val sources = if (includeSource) item.sourceProvenance
+            .filter { it.channelId == "app" && it.messageId.startsWith("native:") }
+            .mapNotNull { kernel.store.dialogue.findById(it.messageId.removePrefix("native:")) }
+            .filter { !it.attachments.isNullOrEmpty() }
+        else emptyList()
+        if (sources.isEmpty() && inputs.isEmpty()) return inputs
+        val sessionId = item.workerSessionId!!
+        val recorded = kernel.conversationStorage.loadConversation(Uuid.parse(sessionId))
+            ?.messageNodes.orEmpty().mapTo(mutableSetOf()) { it.currentMessage.id }
+        for (input in sources + inputs) {
+            val id = if (input.kind == "message")
+                Uuid.parse(UUID.nameUUIDFromBytes("${item.workItemId}:${input.id}".encodeToByteArray()).toString())
+            else Uuid.parse(input.id)
+            if (!recorded.add(id)) continue
+            val text = if (input.kind == "message") "【随任务转交的附件】"
+                else "【任务事件 ${input.kind} · ${input.id}】\n${input.text}" + input.replyTo?.promptContext().orEmpty()
+            val message = UIMessage.user(text).copy(id = id)
+            kernel.appendMessageToSessionInternal(
+                sessionId, message.copy(parts = message.parts + attachmentParts(item.workItemId, input)), System.currentTimeMillis()
+            )
         }
         return inputs
     }

@@ -373,14 +373,53 @@ enum DesktopMessageReactionConstants {
     static let dialogueFeaturesHeader = "X-Amber-Dialogue-Features"
     static let featureReplyRefV1 = "reply-ref-v1"
     static let featureReactionV1 = "reaction-v1"
-    static let defaultFeaturesHeaderValue = "reply-ref-v1,reaction-v1"
+    static let featureAttachmentsV1 = "attachments-v1"
+    static let defaultFeaturesHeaderValue = "reply-ref-v1,reaction-v1,attachments-v1"
+}
+
+struct DesktopDialogueAttachmentInput: Codable, Equatable, Sendable {
+    var relayId: String? = nil
+    var mimeType: String
+    var filename: String? = nil
+    var dataBase64: String? = nil
+    var caption: String? = nil
+    var byteSize: Int64? = nil
+    var text: String? = nil
+}
+
+struct DesktopDialogueAttachmentMeta: Codable, Equatable, Sendable {
+    var relayId: String? = nil
+    var mimeType: String
+    var filename: String? = nil
+    var byteSize: Int64 = 0
+    var caption: String? = nil
 }
 
 struct DesktopDialogueFeatureSupport: Codable, Equatable, Sendable {
     var negotiated: Bool = false
     var replyRef: Bool = false
     var reaction: Bool = false
+    var attachments: Bool = false
     var raw: [String] = []
+
+    init(negotiated: Bool = false, replyRef: Bool = false, reaction: Bool = false, attachments: Bool = false, raw: [String] = []) {
+        self.negotiated = negotiated
+        self.replyRef = replyRef
+        self.reaction = reaction
+        self.attachments = attachments
+        self.raw = raw
+    }
+
+    private enum CodingKeys: String, CodingKey { case negotiated, replyRef, reaction, attachments, raw }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(negotiated: try values.decode(Bool.self, forKey: .negotiated),
+                  replyRef: try values.decode(Bool.self, forKey: .replyRef),
+                  reaction: try values.decode(Bool.self, forKey: .reaction),
+                  attachments: try values.decodeIfPresent(Bool.self, forKey: .attachments) ?? false,
+                  raw: try values.decode([String].self, forKey: .raw))
+    }
 
     static func parse(_ headerValue: String?) -> DesktopDialogueFeatureSupport {
         guard let trimmed = headerValue?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
@@ -398,6 +437,7 @@ struct DesktopDialogueFeatureSupport: Codable, Equatable, Sendable {
             negotiated: true,
             replyRef: seen.contains(DesktopMessageReactionConstants.featureReplyRefV1),
             reaction: seen.contains(DesktopMessageReactionConstants.featureReactionV1),
+            attachments: seen.contains(DesktopMessageReactionConstants.featureAttachmentsV1),
             raw: tokens.sorted()
         )
     }

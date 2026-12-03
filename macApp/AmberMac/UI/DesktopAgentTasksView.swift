@@ -131,79 +131,95 @@ struct DesktopToolApprovalCard: View {
     @State private var detailsPresented = false
     @State private var appeared = false
     @State private var decided = false
+    @State private var answer = ""
 
     var body: some View {
         if let approval = task.approval {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 8) {
-                    DesktopPulse()
-                    Text("等待你批准").font(.system(size: 14, weight: .semibold)).foregroundStyle(DesktopTheme.ink)
-                    Text(approval.name).font(.system(size: 12, design: .monospaced)).foregroundStyle(DesktopTheme.inkTertiary)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    Button("查看完整调用") { detailsPresented = true }
-                        .buttonStyle(.desktopActionPill)
-                        .popover(isPresented: $detailsPresented) { details(approval) }
-                }
-                .padding(.bottom, 6)
-                Text(approval.reason).font(.system(size: 14)).foregroundStyle(DesktopTheme.inkSecondary)
-                    .lineSpacing(4).lineLimit(3)
-                    .padding(.leading, 14)
-                    .padding(.bottom, 12)
-                ScrollView {
-                    Text(approval.arguments).font(.system(size: 12, design: .monospaced)).foregroundStyle(DesktopTheme.ink)
-                        .lineSpacing(2).textSelection(.enabled)
-                        .padding(.horizontal, 12).padding(.vertical, 10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 112)
-                .fixedSize(horizontal: false, vertical: true)
-                .background(DesktopTheme.paper, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.hairline))
-                    .padding(.leading, 14)
-                HStack(spacing: 8) {
-                    // Turn on auto-approval straight from the prompt, then approve this call. Not for calls that always ask.
-                    if !DesktopToolRegistry.alwaysAsks(approval.name) { Menu {
+                if let question = approval.question {
+                    Text(question.question).font(.system(size: 14, weight: .semibold))
+                    ForEach(question.options ?? [], id: \.self) { option in
+                        Button(option) { decide(true, answer: option) }.buttonStyle(.desktopActionPill)
+                    }
+                    HStack(spacing: 8) {
+                        TextField("输入回答", text: $answer)
+                        Button("回复") { decide(true, answer: answer) }
+                            .disabled(answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button("跳过") { decide(false) }
+                    }
+                    .padding(.top, 8)
+                    .disabled(decided)
+                } else {
+                    HStack(spacing: 8) {
+                        DesktopPulse()
+                        Text("等待你批准").font(.system(size: 14, weight: .semibold)).foregroundStyle(DesktopTheme.ink)
+                        Text(approval.name).font(.system(size: 12, design: .monospaced)).foregroundStyle(DesktopTheme.inkTertiary)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Button("查看完整调用") { detailsPresented = true }
+                            .buttonStyle(.desktopActionPill)
+                            .popover(isPresented: $detailsPresented) { details(approval) }
+                    }
+                    .padding(.bottom, 6)
+                    Text(approval.reason).font(.system(size: 14)).foregroundStyle(DesktopTheme.inkSecondary)
+                        .lineSpacing(4).lineLimit(3)
+                        .padding(.leading, 14)
+                        .padding(.bottom, 12)
+                    ScrollView {
+                        Text(approval.arguments).font(.system(size: 12, design: .monospaced)).foregroundStyle(DesktopTheme.ink)
+                            .lineSpacing(2).textSelection(.enabled)
+                            .padding(.horizontal, 12).padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 112)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .background(DesktopTheme.paper, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.hairline))
+                        .padding(.leading, 14)
+                    HStack(spacing: 8) {
+                        // Turn on auto-approval straight from the prompt, then approve this call. Not for calls that always ask.
+                        if !DesktopToolRegistry.alwaysAsks(approval.name) { Menu {
+                            if DesktopToolRegistry.isHighRisk(approval.name) {
+                                Button("开启高风险自动批准并批准") { tasks.autoApprove = true; tasks.autoApproveHighRisk = true; decide(true) }
+                            } else {
+                                Button("开启全局自动批准并批准") { tasks.autoApprove = true; decide(true) }
+                                Button("同时开启高风险自动批准") { tasks.autoApprove = true; tasks.autoApproveHighRisk = true; decide(true) }
+                            }
+                        } label: {
+                            Text("始终允许").font(.system(size: 12))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .tint(DesktopTheme.inkSecondary)
+                        .help(DesktopToolRegistry.isHighRisk(approval.name) ? "这是高风险操作（终端命令、删除或外部工具）" : "之后的普通工具调用不再询问") }
                         if DesktopToolRegistry.isHighRisk(approval.name) {
-                            Button("开启高风险自动批准并批准") { tasks.autoApprove = true; tasks.autoApproveHighRisk = true; decide(true) }
-                        } else {
-                            Button("开启全局自动批准并批准") { tasks.autoApprove = true; decide(true) }
-                            Button("同时开启高风险自动批准") { tasks.autoApprove = true; tasks.autoApproveHighRisk = true; decide(true) }
+                            Text("高风险").font(.system(size: 11, weight: .medium)).foregroundStyle(DesktopTheme.danger)
+                                .padding(.horizontal, 6).frame(height: 18)
+                                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(DesktopTheme.danger.opacity(0.5)))
                         }
-                    } label: {
-                        Text("始终允许").font(.system(size: 12))
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .tint(DesktopTheme.inkSecondary)
-                    .help(DesktopToolRegistry.isHighRisk(approval.name) ? "这是高风险操作（终端命令、删除或外部工具）" : "之后的普通工具调用不再询问") }
-                    if DesktopToolRegistry.isHighRisk(approval.name) {
-                        Text("高风险").font(.system(size: 11, weight: .medium)).foregroundStyle(DesktopTheme.danger)
-                            .padding(.horizontal, 6).frame(height: 18)
-                            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(DesktopTheme.danger.opacity(0.5)))
-                    }
-                    Spacer()
-                    Button { decide(false) } label: {
-                        Text("拒绝").font(.system(size: 13, weight: .medium)).padding(.horizontal, 14).frame(height: 30)
-                            .background(DesktopTheme.card, in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.hairlineStrong))
-                    }
-                    .buttonStyle(DesktopPressButtonStyle())
-                    .keyboardShortcut(.escape, modifiers: [])
-                    Button { decide(true) } label: {
-                        HStack(spacing: 8) {
-                            Text("批准").font(.system(size: 13, weight: .medium))
-                            Text("⌘↩").font(.system(size: 12)).opacity(0.7)
+                        Spacer()
+                        Button { decide(false) } label: {
+                            Text("拒绝").font(.system(size: 13, weight: .medium)).padding(.horizontal, 14).frame(height: 30)
+                                .background(DesktopTheme.card, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.hairlineStrong))
                         }
-                        .foregroundStyle(DesktopTheme.paper)
-                        .padding(.horizontal, 14).frame(height: 30)
-                        .background(DesktopTheme.ink, in: RoundedRectangle(cornerRadius: 8))
+                        .buttonStyle(DesktopPressButtonStyle())
+                        .keyboardShortcut(.escape, modifiers: [])
+                        Button { decide(true) } label: {
+                            HStack(spacing: 8) {
+                                Text("批准").font(.system(size: 13, weight: .medium))
+                                Text("⌘↩").font(.system(size: 12)).opacity(0.7)
+                            }
+                            .foregroundStyle(DesktopTheme.paper)
+                            .padding(.horizontal, 14).frame(height: 30)
+                            .background(DesktopTheme.ink, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(DesktopPressButtonStyle())
+                        .keyboardShortcut(.return, modifiers: .command)
                     }
-                    .buttonStyle(DesktopPressButtonStyle())
-                    .keyboardShortcut(.return, modifiers: .command)
+                    .padding(.top, 12)
+                    .disabled(decided)
                 }
-                .padding(.top, 12)
-                .disabled(decided)
             }
             .padding(16)
             .background {
@@ -219,13 +235,17 @@ struct DesktopToolApprovalCard: View {
             .opacity(appeared ? 1 : 0)
             .offset(y: appeared ? 0 : 8)
             .onAppear { withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) { appeared = true } }
+            .onChange(of: approval.id) { _, _ in answer = ""; decided = false }
         }
     }
 
-    private func decide(_ allow: Bool) {
+    private func decide(_ allow: Bool, answer: String? = nil) {
+        let cleaned = answer.map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4_000)) }
+        guard let operation = tasks.decide(runID: task.id, allow: allow, answer: cleaned) else { return }
         decided = true
-        withAnimation(.easeIn(duration: 0.16)) { appeared = false }
-        tasks.decide(runID: task.id, allow: allow)
+        Task {
+            if !(await operation.value) { decided = false }
+        }
     }
 
     private func details(_ approval: DesktopToolApproval) -> some View {

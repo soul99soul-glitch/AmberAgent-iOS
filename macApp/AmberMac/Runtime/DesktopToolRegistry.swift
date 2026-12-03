@@ -14,7 +14,10 @@ struct DesktopSkillToolScope: Sendable {
             DesktopPersonalTodoTools.addToolName,
             DesktopPersonalTodoTools.completeToolName,
             DesktopPersonalTodoTools.listToolName,
-            DesktopLeaveNoteTool.toolName].contains(name) { return true }
+            DesktopLeaveNoteTool.toolName,
+            "relay_send_to_device",
+            "relay_list_inbox",
+            "relay_receive_item"].contains(name) { return true }
         return allowed?.contains(name) ?? true
     }
 }
@@ -58,6 +61,9 @@ enum DesktopToolRegistry {
     }
 
     static let declarations: [DesktopToolDeclaration] = [
+        DesktopToolDeclaration(name: "ask_user", description: "需要用户做决定时提出一个问题，可附几个备选答案。",
+            parametersJSON: #"{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}}},"required":["question"],"additionalProperties":false}"#,
+            needsApproval: false),
         declaration("tools_list", "列出本次任务可发现的工具名称；使用tool_search后再调用相应工具。", properties: [:]),
         declaration("workspace_file_list", "列出当前会话工作区中的真实文件。", properties: [:]),
         declaration("workspace_file_read", "读取当前会话工作区中的UTF8文本文件。", properties: ["path": "string"], required: ["path"]),
@@ -84,7 +90,31 @@ enum DesktopToolRegistry {
         DesktopPersonalTodoTools.listDeclaration,
         DesktopLeaveNoteTool.declaration,
         voiceCallDeclaration,
+        relaySendToDeviceDeclaration,
+        relayListInboxDeclaration,
+        relayReceiveItemDeclaration,
     ]
+
+    static let relaySendToDeviceDeclaration = DesktopToolDeclaration(
+        name: "relay_send_to_device",
+        description: "通过跨端接力（Amber Drop）将剪贴板文本、图片或文件加密短时发送到用户的其他已配对设备（iPhone/Android/鸿蒙/Mac）。",
+        parametersJSON: #"{"type":"object","properties":{"kind":{"type":"string","enum":["clipboard","image","file"]},"targetDeviceId":{"type":"string"},"targetPlatform":{"type":"string","enum":["ios","macos","android","harmony"]},"mimeType":{"type":"string"},"filename":{"type":"string"},"text":{"type":"string"},"dataBase64":{"type":"string"},"ttlSeconds":{"type":"integer"}},"required":["kind"],"additionalProperties":false}"#,
+        needsApproval: false
+    )
+
+    static let relayListInboxDeclaration = DesktopToolDeclaration(
+        name: "relay_list_inbox",
+        description: "查看跨端接力（Amber Drop）收件箱中发给本机或全部设备的短时接力条目列表（只读）。",
+        parametersJSON: #"{"type":"object","properties":{"since":{"type":"integer"},"targetSelf":{"type":"boolean"}},"additionalProperties":false}"#,
+        needsApproval: false
+    )
+
+    static let relayReceiveItemDeclaration = DesktopToolDeclaration(
+        name: "relay_receive_item",
+        description: "按 id 拉取一条跨端接力（Amber Drop）完整内容，可选自动写入本机剪贴板。",
+        parametersJSON: #"{"type":"object","properties":{"id":{"type":"string"},"copyToClipboard":{"type":"boolean"}},"required":["id"],"additionalProperties":false}"#,
+        needsApproval: false
+    )
 
     static let voiceCallDeclaration = DesktopToolDeclaration(
         name: VoiceCallTool.name, description: VoiceCallTool.description,
@@ -199,6 +229,8 @@ enum DesktopToolRegistry {
         "todo_complete",
         "leave_note",
         VoiceCallTool.name,
+        "relay_send_to_device",
+        "relay_receive_item",
         "memory_tool",
         "memory_write",
     ]
@@ -305,12 +337,13 @@ enum DesktopToolRegistry {
             }
         }
         switch name {
-        case "tool_search", "tools_list", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
+        case "tool_search", "tools_list", "ask_user", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
              "mcp_list", "mcp_describe_tool", "list_agents", "schedule_list", "history_search", "history_fetch",
              "plugin_list", "agent_soul_get", "bot_list", "get_time_info", "todo_list": return .pure
         case "agent_soul_update", "react_to_message", "bot_create", "bot_send_message",
              "todo_add", "todo_complete", "leave_note": return .idempotent
-        case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar": return .networkRead
+        case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar", "relay_list_inbox": return .networkRead
+        case "relay_send_to_device", "relay_receive_item": return .sideEffect
         case "memory_tool": return memoryEffect(arguments)
         case VoiceCallTool.name:
             return VoiceCallTool.Request.parse(arguments)?.action == .status ? .pure : .sideEffect

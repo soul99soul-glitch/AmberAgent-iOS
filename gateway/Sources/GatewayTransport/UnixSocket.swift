@@ -119,10 +119,11 @@ public final class UnixSocketServer {
         self.handler = { handler($0) ? UnixSocketClient.ack : nil }
     }
 
-    public init(path: String, queue: DispatchQueue, respond: @escaping (Data) -> Data?) {
+    public init(path: String, queue: DispatchQueue, maxRequestSize: Int = UnixSocketServer.maxMessageSize,
+                respond: @escaping (Data) -> Data?) {
         self.path = path
         self.queue = queue
-        self.maxRequestSize = Self.maxMessageSize
+        self.maxRequestSize = maxRequestSize
         self.handler = respond
     }
 
@@ -179,13 +180,14 @@ public final class UnixSocketServer {
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) & ~O_NONBLOCK)
         // A stalled local client must not wedge the daemon queue.
-        var tv = timeval(tv_sec: 0, tv_usec: 500_000)
+        let largeRequests = maxRequestSize > Self.maxMessageSize
+        var tv = largeRequests ? timeval(tv_sec: 2, tv_usec: 0) : timeval(tv_sec: 0, tv_usec: 500_000)
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         var message = Data()
         var buffer = [UInt8](repeating: 0, count: 65_536)
-        let readDeadline = Date().addingTimeInterval(0.5)
+        let readDeadline = Date().addingTimeInterval(largeRequests ? 2 : 0.5)
         while message.count <= maxRequestSize {
             guard readDeadline.timeIntervalSinceNow > 0 else { return }
             let n = read(client, &buffer, buffer.count)

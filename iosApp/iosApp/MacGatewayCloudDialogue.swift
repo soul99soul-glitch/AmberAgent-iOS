@@ -12,18 +12,21 @@ struct MacGatewayCloudDialogueInputRequest: Codable, Equatable, Sendable {
     var text: String
     var conversationId: String?
     var replyTo: MacGatewayCloudDialogueReplyRefInput? = nil
+    var attachments: [MacGatewayDialogueAttachmentInput]? = nil
 
     init(
         requestId: String = UUID().uuidString.lowercased(),
         text: String,
         conversationId: String? = nil,
-        replyTo: MacGatewayCloudDialogueReplyRefInput? = nil
+        replyTo: MacGatewayCloudDialogueReplyRefInput? = nil,
+        attachments: [MacGatewayDialogueAttachmentInput]? = nil
     ) {
         self.requestId = requestId
         self.text = text
         let trimmedConversationId = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.conversationId = (trimmedConversationId?.isEmpty == false) ? trimmedConversationId : nil
         self.replyTo = replyTo
+        self.attachments = (attachments?.isEmpty == false) ? attachments : nil
     }
 
     var validationError: String? {
@@ -35,7 +38,8 @@ struct MacGatewayCloudDialogueInputRequest: Codable, Equatable, Sendable {
         }
         if let replyTo, !replyTo.isValid { return macGatewayL("原消息不可用") }
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedText.isEmpty else {
+        let hasAttachments = !(attachments ?? []).isEmpty
+        guard !trimmedText.isEmpty || hasAttachments else {
             return IOSAppLocalization.string("消息内容不能为空", defaultValue: "消息内容不能为空")
         }
         guard text.utf16.count <= 24_000 else {
@@ -281,13 +285,15 @@ enum MacGatewayMessageReactionConstants {
     static let featuresHeader = "X-Amber-Dialogue-Features"
     static let featureReplyRefV1 = "reply-ref-v1"
     static let featureReactionV1 = "reaction-v1"
-    static let defaultFeaturesHeaderValue = "reply-ref-v1,reaction-v1"
+    static let featureAttachmentsV1 = "attachments-v1"
+    static let defaultFeaturesHeaderValue = "reply-ref-v1,reaction-v1,attachments-v1"
 }
 
 struct MacGatewayDialogueFeatureSupport: Codable, Equatable, Sendable {
     var negotiated: Bool = false
     var replyRef: Bool = false
     var reaction: Bool = false
+    var attachments: Bool = false
     var raw: [String] = []
 
     static func parse(_ headerValue: String?) -> MacGatewayDialogueFeatureSupport {
@@ -306,6 +312,7 @@ struct MacGatewayDialogueFeatureSupport: Codable, Equatable, Sendable {
             negotiated: true,
             replyRef: seen.contains(MacGatewayMessageReactionConstants.featureReplyRefV1),
             reaction: seen.contains(MacGatewayMessageReactionConstants.featureReactionV1),
+            attachments: seen.contains(MacGatewayMessageReactionConstants.featureAttachmentsV1),
             raw: tokens
         )
     }
@@ -833,10 +840,12 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
     var sourcePaths: [String]? = nil
     var proactive: MacGatewayCloudProactiveMeta? = nil
     var replyTo: MacGatewayCloudDialogueReplyTo? = nil
+    var attachments: [MacGatewayDialogueAttachmentMeta]? = nil
     var target: MacGatewayMessageOriginRef? = nil
     var targetConversationId: String? = nil
     var targetOriginLedgerId: String? = nil
     var targetEventId: String? = nil
+    var approvalId: String? = nil
     var actor: String? = nil
     var emoji: String? = nil
     var createdAtMs: Int64? = nil
@@ -849,8 +858,9 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         case workItemId, outcome, soulRevision, conversationId
         case causedByInputId, causedByRequestId, parentRunId
         case executorKind, executorId, epoch, observedSeq, ledgerId, originLedgerId, outcomeUnknown
-        case sourceRefs, sourcePaths, proactive, replyTo
+        case sourceRefs, sourcePaths, proactive, replyTo, attachments
         case target, targetConversationId, targetOriginLedgerId, targetEventId, actor, emoji, createdAtMs, updatedAtMs
+        case approvalId
     }
 
     init(from decoder: Decoder) throws {
@@ -881,10 +891,12 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         sourcePaths = try container.decodeIfPresent([String].self, forKey: .sourcePaths)
         proactive = try container.decodeIfPresent(MacGatewayCloudProactiveMeta.self, forKey: .proactive)
         replyTo = try container.decodeIfPresent(MacGatewayCloudDialogueReplyTo.self, forKey: .replyTo)
+        attachments = try container.decodeIfPresent([MacGatewayDialogueAttachmentMeta].self, forKey: .attachments)
         target = try container.decodeIfPresent(MacGatewayMessageOriginRef.self, forKey: .target)
         targetConversationId = try container.decodeIfPresent(String.self, forKey: .targetConversationId)
         targetOriginLedgerId = try container.decodeIfPresent(String.self, forKey: .targetOriginLedgerId)
         targetEventId = try container.decodeIfPresent(String.self, forKey: .targetEventId)
+        approvalId = try container.decodeIfPresent(String.self, forKey: .approvalId)
         actor = try container.decodeIfPresent(String.self, forKey: .actor)
         emoji = try container.decodeIfPresent(String.self, forKey: .emoji)
         createdAtMs = try container.decodeIfPresent(Int64.self, forKey: .createdAtMs)
@@ -916,6 +928,7 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         sourcePaths: [String]? = nil,
         proactive: MacGatewayCloudProactiveMeta? = nil,
         replyTo: MacGatewayCloudDialogueReplyTo? = nil,
+        attachments: [MacGatewayDialogueAttachmentMeta]? = nil,
         target: MacGatewayMessageOriginRef? = nil,
         targetConversationId: String? = nil,
         targetOriginLedgerId: String? = nil,
@@ -951,6 +964,7 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         self.sourcePaths = sourcePaths
         self.proactive = proactive
         self.replyTo = replyTo
+        self.attachments = attachments
         self.target = target
         self.targetConversationId = targetConversationId
         self.targetOriginLedgerId = targetOriginLedgerId
@@ -1358,6 +1372,7 @@ struct MacGatewayCloudDialoguePersistedSubmission: Codable, Equatable, Identifia
     var isAbandoned: Bool = false
     var isUnifiedDelegation: Bool = false
     var replyTo: MacGatewayCloudDialogueReplyTo? = nil
+    var hasAttachments = false
 
     init(
         gatewayId: String,
@@ -1375,7 +1390,8 @@ struct MacGatewayCloudDialoguePersistedSubmission: Codable, Equatable, Identifia
         isAbandoned: Bool = false,
         retryOfWorkItemId: String? = nil,
         isUnifiedDelegation: Bool = false,
-        replyTo: MacGatewayCloudDialogueReplyTo? = nil
+        replyTo: MacGatewayCloudDialogueReplyTo? = nil,
+        hasAttachments: Bool = false
     ) {
         self.gatewayId = gatewayId
         self.deviceId = deviceId
@@ -1394,11 +1410,13 @@ struct MacGatewayCloudDialoguePersistedSubmission: Codable, Equatable, Identifia
         self.isAbandoned = isAbandoned
         self.retryOfWorkItemId = retryOfWorkItemId
         self.replyTo = replyTo
+        self.hasAttachments = hasAttachments
     }
 
     private enum CodingKeys: String, CodingKey {
         case gatewayId, deviceId, kind, requestId, workItemId, text, receipt, lastError, createdAt, updatedAt
         case isConfirmedNotExecuted, conversationId, isOutcomeUnknown, isAbandoned, retryOfWorkItemId, isUnifiedDelegation, replyTo
+        case hasAttachments
     }
 
     init(from decoder: Decoder) throws {
@@ -1420,6 +1438,7 @@ struct MacGatewayCloudDialoguePersistedSubmission: Codable, Equatable, Identifia
         isUnifiedDelegation = try c.decodeIfPresent(Bool.self, forKey: .isUnifiedDelegation) ?? false
         isAbandoned = try c.decodeIfPresent(Bool.self, forKey: .isAbandoned) ?? false
         replyTo = try c.decodeIfPresent(MacGatewayCloudDialogueReplyTo.self, forKey: .replyTo)
+        hasAttachments = try c.decodeIfPresent(Bool.self, forKey: .hasAttachments) ?? false
     }
 
     /// True ONLY when there is no trusted execution receipt yet and the request has not been deterministically rejected.
@@ -1541,6 +1560,7 @@ extension MacGatewayClient {
             throw MacGatewayError.conflict(message ?? "HTTP \(response.status)")
         default:
             let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode
+            if message == "attachments_not_supported" { throw MacGatewayError.dialogueAttachmentsUnsupported }
             throw MacGatewayError.server(message ?? "HTTP \(response.status)")
         }
     }
@@ -1548,10 +1568,11 @@ extension MacGatewayClient {
     private func sendDialogueWithLegacyFallback<Request: Encodable>(
         path: String,
         request: Request,
-        legacyRequest: Request?
+        legacyRequest: Request?,
+        requiresAttachments: Bool = false
     ) async throws -> MacGatewayCloudDialogueReceipt {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let primaryData = try encoder.encode(request)
         var response = try await requestData("POST", path, bodyData: primaryData, headers: Self.dialogueHeaders, slow: true)
         if let legacyRequest,
@@ -1559,6 +1580,10 @@ extension MacGatewayClient {
            Self.isInvalidRequestResponse(response) {
             let legacyData = try encoder.encode(legacyRequest)
             response = try await requestData("POST", path, bodyData: legacyData, headers: Self.dialogueHeaders, slow: true)
+        }
+        if requiresAttachments, (200..<300).contains(response.status),
+           !MacGatewayDialogueFeatureSupport.parse(response.headerValue(MacGatewayMessageReactionConstants.featuresHeader)).attachments {
+            throw MacGatewayError.server(macGatewayL("连接未确认附件已接收。草稿已保留，请先核对发送结果。"))
         }
         return try decodeDialogueResponse(response)
     }
@@ -1568,13 +1593,15 @@ extension MacGatewayClient {
         if let validationError = request.validationError {
             throw MacGatewayError.server(validationError)
         }
-        let legacyRequest: MacGatewayCloudDialogueInputRequest? = request.conversationId != nil && request.replyTo == nil
+        if request.attachments?.isEmpty == false { try await requireDialogueAttachments() }
+        let legacyRequest: MacGatewayCloudDialogueInputRequest? = request.conversationId != nil && request.replyTo == nil && (request.attachments ?? []).isEmpty
             ? MacGatewayCloudDialogueInputRequest(requestId: request.requestId, text: request.text, conversationId: nil)
             : nil
         return try await sendDialogueWithLegacyFallback(
             path: "/v2/dialogue/messages",
             request: request,
-            legacyRequest: legacyRequest
+            legacyRequest: legacyRequest,
+            requiresAttachments: request.attachments?.isEmpty == false
         )
     }
 
@@ -1583,14 +1610,16 @@ extension MacGatewayClient {
         if let validationError = request.validationError {
             throw MacGatewayError.server(validationError)
         }
+        if request.attachments?.isEmpty == false { try await requireDialogueAttachments() }
         let encodedId = Self.encodeDialoguePathSegment(workItemId)
-        let legacyRequest: MacGatewayCloudDialogueInputRequest? = request.conversationId != nil && request.replyTo == nil
+        let legacyRequest: MacGatewayCloudDialogueInputRequest? = request.conversationId != nil && request.replyTo == nil && (request.attachments ?? []).isEmpty
             ? MacGatewayCloudDialogueInputRequest(requestId: request.requestId, text: request.text, conversationId: nil)
             : nil
         return try await sendDialogueWithLegacyFallback(
             path: "/v2/work-items/\(encodedId)/inputs",
             request: request,
-            legacyRequest: legacyRequest
+            legacyRequest: legacyRequest,
+            requiresAttachments: request.attachments?.isEmpty == false
         )
     }
 
@@ -1630,6 +1659,17 @@ extension MacGatewayClient {
     /// `GET /v2/dialogue/events?after=0&limit=100`
     func dialogueEvents(after: Int64 = 0, limit: Int = 100) async throws -> MacGatewayCloudDialogueEventsPage {
         try await dialogueEventsWithFeatures(after: after, limit: limit).page
+    }
+
+    func requireDialogueAttachments() async throws {
+        let response = try await requestData("GET", "/v2/dialogue/events?after=0&limit=1", headers: Self.dialogueHeaders)
+        if response.status == 401 { throw MacGatewayError.unauthorized }
+        if response.status == 404 { throw MacGatewayError.dialogueAttachmentsUnsupported }
+        guard (200..<300).contains(response.status) else {
+            throw MacGatewayError.server(Self.extractErrorMessage(from: response.data) ?? "HTTP \(response.status)")
+        }
+        let support = MacGatewayDialogueFeatureSupport.parse(response.headerValue(MacGatewayMessageReactionConstants.featuresHeader))
+        guard support.attachments else { throw MacGatewayError.dialogueAttachmentsUnsupported }
     }
 
     func dialogueEventsWithFeatures(
@@ -3017,13 +3057,17 @@ extension MacGatewayStore {
         conversationId: String? = nil,
         retryOfWorkItemId: String? = nil,
         isUnifiedDelegation: Bool = false,
-        replyTo: MacGatewayCloudDialogueReplyTo? = nil
+        replyTo: MacGatewayCloudDialogueReplyTo? = nil,
+        attachments: [MacGatewayDialogueAttachmentInput]? = nil
     ) async -> Result<MacGatewayCloudDialogueReceipt, Error> {
         guard let connection, let client else {
             return .failure(MacGatewayError.server(localized("未与云端或 Mac 配对")))
         }
         let existing = cloudDialogueSubmissions.first {
             $0.requestId == requestId && $0.kind == .mainMessage
+        }
+        if existing?.hasAttachments == true, attachments?.isEmpty != false {
+            return .failure(MacGatewayError.server(localized("请连同附件一起重新发送")))
         }
         let effectiveText = existing?.text ?? text
         if let existing, let replyTo, existing.replyTo?.originRef != replyTo.originRef {
@@ -3044,7 +3088,8 @@ extension MacGatewayStore {
             requestId: requestId,
             text: effectiveText,
             conversationId: effectiveConversationId,
-            replyTo: effectiveReplyTo?.wireRefInput
+            replyTo: effectiveReplyTo?.wireRefInput,
+            attachments: attachments
         )
         if let validationError = request.validationError {
             return .failure(MacGatewayError.server(validationError))
@@ -3066,7 +3111,8 @@ extension MacGatewayStore {
                     conversationId: request.conversationId,
                     retryOfWorkItemId: existing?.retryOfWorkItemId ?? retryOfWorkItemId,
                     isUnifiedDelegation: existing?.isUnifiedDelegation ?? isUnifiedDelegation,
-                    replyTo: effectiveReplyTo
+                    replyTo: effectiveReplyTo,
+                    hasAttachments: request.attachments?.isEmpty == false
                 )
             )
             if !isUnifiedDelegation, existing == nil, retryOfWorkItemId == nil, let explicitId = Self.nonEmptyTrimmed(conversationId) {
@@ -3129,7 +3175,8 @@ extension MacGatewayStore {
         requestId: String = UUID().uuidString.lowercased(),
         conversationId: String? = nil,
         isUnifiedDelegation: Bool = false,
-        replyTo: MacGatewayCloudDialogueReplyTo? = nil
+        replyTo: MacGatewayCloudDialogueReplyTo? = nil,
+        attachments: [MacGatewayDialogueAttachmentInput]? = nil
     ) async -> Result<MacGatewayCloudDialogueReceipt, Error> {
         guard let connection, let client else {
             return .failure(MacGatewayError.server(localized("未与云端或 Mac 配对")))
@@ -3155,8 +3202,12 @@ extension MacGatewayStore {
             requestId: requestId,
             text: effectiveText,
             conversationId: effectiveConversationId,
-            replyTo: effectiveReplyTo?.wireRefInput
+            replyTo: effectiveReplyTo?.wireRefInput,
+            attachments: attachments
         )
+        if existing?.hasAttachments == true, request.attachments?.isEmpty != false {
+            return .failure(MacGatewayError.server(localized("请连同附件一起重新发送")))
+        }
         if let validationError = request.validationError {
             return .failure(MacGatewayError.server(validationError))
         }
@@ -3176,7 +3227,8 @@ extension MacGatewayStore {
                     isConfirmedNotExecuted: false,
                     conversationId: request.conversationId,
                     isUnifiedDelegation: existing?.isUnifiedDelegation ?? isUnifiedDelegation,
-                    replyTo: effectiveReplyTo
+                    replyTo: effectiveReplyTo,
+                    hasAttachments: request.attachments?.isEmpty == false
                 )
             )
             upsertFollowupRecord(
@@ -3454,23 +3506,19 @@ extension MacGatewayStore {
             return .failure(MacGatewayError.server(localized("正在提交重试请求")))
         }
         let explicitRetryText = Self.nonEmptyTrimmed(text)
-        let submissionRetryText: String? = {
-            let matched = cloudDialogueSubmissions.first { submission in
-                guard submission.kind == .mainMessage else { return false }
-                if submission.workItemId == workItemId { return true }
-                return submission.receipt?.workItemIds.contains(workItemId) == true
-            }
-            return Self.nonEmptyTrimmed(matched?.text)
-        }()
-        let eventRetryText: String? = {
-            let progressTopicId = progress.topicId
-            let matched = cloudDialogueEvents.last { event in
-                guard event.kind == .userMessage || event.kind == .followup else { return false }
-                if event.workItemId == workItemId { return true }
-                return event.kind == .userMessage && !progressTopicId.isEmpty && event.topicId == progressTopicId
-            }
-            return Self.nonEmptyTrimmed(matched?.text)
-        }()
+        let originalSubmission = cloudDialogueSubmissions.first { submission in
+            submission.kind == .mainMessage && (submission.workItemId == workItemId || submission.receipt?.workItemIds.contains(workItemId) == true)
+        }
+        let originalEvent = cloudDialogueEvents.last { event in
+            guard event.kind == .userMessage || event.kind == .followup else { return false }
+            if event.workItemId == workItemId { return true }
+            return event.kind == .userMessage && !progress.topicId.isEmpty && event.topicId == progress.topicId
+        }
+        if originalSubmission?.hasAttachments == true || originalEvent?.attachments?.isEmpty == false {
+            return .failure(MacGatewayError.server(localized("请在输入框连同附件一起重新发送")))
+        }
+        let submissionRetryText = Self.nonEmptyTrimmed(originalSubmission?.text)
+        let eventRetryText = Self.nonEmptyTrimmed(originalEvent?.text)
         guard let retryText = pendingRetry?.text ?? explicitRetryText ?? submissionRetryText ?? eventRetryText else {
             return .failure(MacGatewayError.server(localized("缺少可重试的消息内容")))
         }
@@ -3621,7 +3669,8 @@ extension MacGatewayStore {
                 } catch {
                     guard self.client === client else { return }
                     if forgetIfRevoked(error, for: client) { return }
-                    guard !submission.isUnifiedDelegation, Self.isReceiptNotFoundError(error), !busyCloudDialogueRequestIds.contains(submission.requestId),
+                    guard !submission.isUnifiedDelegation, !submission.hasAttachments,
+                          Self.isReceiptNotFoundError(error), !busyCloudDialogueRequestIds.contains(submission.requestId),
                           cloudDialogueSubmissions.first(where: { $0.requestId == submission.requestId })?.isAwaitingReceiptConfirmation == true
                     else { continue }
                     switch submission.kind {
@@ -3843,6 +3892,10 @@ extension MacGatewayStore {
             }
         }
         for event in newlyAcceptedEvents {
+            if let approvalId = event.approvalId, event.id.hasPrefix("approval-resolved:") {
+                approvalRefreshGeneration += 1
+                pendingCrossDeviceApprovals.removeAll { $0.id == approvalId }
+            }
             applyCloudDialogueEvent(
                 event,
                 allowHeuristicSoulFallback: !pageHasAuthoritativeSoulRevision,
@@ -3860,6 +3913,12 @@ extension MacGatewayStore {
                 cloudCompletionFeedback.begin(runID: event.completionFeedbackID)
                 cloudCompletionFeedback.complete(runID: event.completionFeedbackID,
                     messageID: event.id, textParts: [0: event.text])
+            }
+        }
+        if newlyAcceptedEvents.contains(where: { $0.approvalId != nil && $0.id.hasPrefix("approval-pending:") }), let client {
+            Task { @MainActor in
+                guard self.client === client else { return }
+                await refreshPendingCrossDeviceApprovals()
             }
         }
         let maxSeenSeq = page.items.map(\.seq).max() ?? requestedAfter
@@ -4574,11 +4633,12 @@ extension MacGatewayStore {
 
     static func isDeterministicNonExecutionError(_ error: Error) -> Bool {
         switch error {
-        case MacGatewayError.unauthorized, MacGatewayError.forbidden, MacGatewayError.conflict:
+        case MacGatewayError.unauthorized, MacGatewayError.forbidden, MacGatewayError.conflict, MacGatewayError.dialogueAttachmentsUnsupported:
             return true
         case MacGatewayError.server(let message):
             let normalized = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return ["invalid_request", "task_not_found", "task_terminal", "request_id_conflict", "not found", "not_found"]
+            return ["invalid_request", "task_not_found", "task_terminal", "request_id_conflict", "not found", "not_found",
+                    "invalid_attachment", "attachment_relay_not_found", "attachment_too_large", "payload_too_large"]
                 .contains(normalized) || normalized.contains("404")
         default:
             return false
@@ -4946,7 +5006,8 @@ extension MacGatewayStore {
         text: String,
         conversationId: String,
         requestId: String = UUID().uuidString.lowercased(),
-        targetWorkItemId: String? = nil
+        targetWorkItemId: String? = nil,
+        attachments: [MacGatewayDialogueAttachmentInput]? = nil
     ) async -> Result<MacGatewayCloudDialogueReceipt, Error> {
         let normalizedConversationId = Self.nonEmptyTrimmed(conversationId)
         guard let normalizedConversationId else {
@@ -4958,14 +5019,16 @@ extension MacGatewayStore {
                 text: text,
                 requestId: requestId,
                 conversationId: normalizedConversationId,
-                isUnifiedDelegation: true
+                isUnifiedDelegation: true,
+                attachments: attachments
             )
         }
         return await sendCloudDialogueMessage(
             text: text,
             requestId: requestId,
             conversationId: normalizedConversationId,
-            isUnifiedDelegation: true
+            isUnifiedDelegation: true,
+            attachments: attachments
         )
     }
 
@@ -5056,13 +5119,15 @@ extension MacGatewayStore {
         text: String,
         conversationId: String,
         requestId: String = UUID().uuidString.lowercased(),
-        targetWorkItemId: String? = nil
+        targetWorkItemId: String? = nil,
+        attachments: [MacGatewayDialogueAttachmentInput]? = nil
     ) async -> Result<MacGatewayCloudDialogueReceipt, Error> {
         await slot(for: role).delegateToMacInUnifiedTimeline(
             text: text,
             conversationId: conversationId,
             requestId: requestId,
-            targetWorkItemId: targetWorkItemId
+            targetWorkItemId: targetWorkItemId,
+            attachments: attachments
         )
     }
 
@@ -5489,7 +5554,8 @@ struct ScopedCloudReplyDraft: Equatable {
 
     @MainActor
     func send(text: String, requestId: String, store: MacGatewayStore, conversationId: String?,
-              target: MacGatewayEndpointRole?) async -> Result<MacGatewayCloudDialogueReceipt, Error> {
+              target: MacGatewayEndpointRole?,
+              attachments: [MacGatewayDialogueAttachmentInput]? = nil) async -> Result<MacGatewayCloudDialogueReceipt, Error> {
         guard target == .cloud, scope == MacGatewayDialogueReadScope(store: store, conversationId: conversationId),
               store.cloudDialogueFeatureSupport.replyRef else {
             return .failure(MacGatewayError.server(macGatewayL("请在原会话使用原云端配对发送，或取消引用")))
@@ -5497,7 +5563,7 @@ struct ScopedCloudReplyDraft: Equatable {
         var reference = reply
         reference.preview = ""
         return await store.sendCloudDialogueMessage(text: text, requestId: requestId,
-            conversationId: scope.conversationId, isUnifiedDelegation: true, replyTo: reference)
+            conversationId: scope.conversationId, isUnifiedDelegation: true, replyTo: reference, attachments: attachments)
     }
 }
 

@@ -932,7 +932,8 @@ enum IOSToolEffectClassMapping {
             || toolName == AgentSoulToolCatalog.getToolName
             || toolName == BotCollaborationToolCatalog.listToolName
             || IOSCurrentTimeToolCatalog.supportedToolNames.contains(toolName)
-            || toolName == PersonalTodoToolCatalog.listToolName {
+            || toolName == PersonalTodoToolCatalog.listToolName
+            || toolName == IOSRelayToolCatalog.listToolName {
             return .pure
         }
         if toolName == AgentSoulToolCatalog.updateToolName
@@ -941,7 +942,9 @@ enum IOSToolEffectClassMapping {
             || toolName == IOSMessageReactionToolCatalog.toolName
             || toolName == PersonalTodoToolCatalog.addToolName
             || toolName == PersonalTodoToolCatalog.completeToolName
-            || toolName == LeaveNoteToolCatalog.toolName {
+            || toolName == LeaveNoteToolCatalog.toolName
+            || toolName == IOSRelayToolCatalog.sendToolName
+            || toolName == IOSRelayToolCatalog.receiveToolName {
             return .sideEffect
         }
         // SSH profile：list 是本地只读快照；三个写工具改本机配置 + 钥匙串凭证，

@@ -1,4 +1,5 @@
 import os
+@preconcurrency import Shared
 import SwiftUI
 import UIKit
 
@@ -158,18 +159,9 @@ struct AppShell: View {
         )
     }
 
-    var body: some View {
-        rootNavigation
-        .environment(rootRouter)
-        .environment(conversationStore)
-        .environment(chatViewModel)
-        .environment(conversationActivityCenter)
-        .environment(documentAccessStore)
-        .environment(workspaceStore)
-        .environment(\.locale, selectedLanguage.resolvedLocale())
-        .tint(AmberTheme.accent)
-        .preferredColorScheme(preferredColorScheme)
-        .safeAreaInset(edge: .top, spacing: 0) {
+    @ViewBuilder
+    private var appShellTopBanners: some View {
+        VStack(spacing: 0) {
             if shouldShowThemeTryOnBar {
                 AmberThemeTryOnBar(
                     displayName: AmberThemeRuntime.shared.tryOnDisplayName ?? "新主题",
@@ -182,6 +174,88 @@ struct AppShell: View {
                 .padding(.top, 6)
                 .padding(.bottom, 12)
             }
+            IOSCrossDeviceApprovalsBanner(store: MacGatewayStore.shared)
+            IOSIncomingHandoffBanner(store: MacGatewayStore.shared) { handoff in
+                acceptIncomingHandoff(handoff)
+            }
+        }
+    }
+
+    private func acceptIncomingHandoff(_ handoff: IOSHandoffItem) {
+        Task {
+            guard await chatViewModel.startNewConversation(),
+                  await MacGatewayStore.shared.dismissIncomingHandoff(handoff) else { return }
+            if handoff.host == "cloud", MacGatewayStore.shared.hasCloudConnection {
+                MacGatewayStore.shared.composerExecutionTarget = .cloud
+            } else if handoff.host == "mac", MacGatewayStore.shared.hasMacConnection {
+                MacGatewayStore.shared.composerExecutionTarget = .mac
+            }
+            let historySnippet = handoff.recentMessages.suffix(4).map {
+                "\($0.role == "user" ? "我" : "Amber")：\($0.text)"
+            }.joined(separator: "\n")
+            let draft = historySnippet.isEmpty
+                ? "继续来自 \(handoff.sourceDeviceName) 的对话：\(handoff.summary)"
+                : "继续来自 \(handoff.sourceDeviceName) 的对话（\(handoff.summary)）：\n\(historySnippet)"
+            chatViewModel.inputText = draft
+        }
+    }
+
+    private func bindWave2HandoffProvider() {
+        MacGatewayStore.shared.activeConversationHandoffProvider = { [chatViewModel, conversationStore] in
+            let recent: [IOSHandoffRecentMessage] = chatViewModel.messages.suffix(6).compactMap { msg in
+                let role: String
+                if msg.role == MessageRole.user {
+                    role = "user"
+                } else if msg.role == MessageRole.assistant {
+                    role = "assistant"
+                } else {
+                    role = "system"
+                }
+                let text = msg.toText().trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return nil }
+                return IOSHandoffRecentMessage(role: role, text: String(text.prefix(400)))
+            }
+            guard !recent.isEmpty else { return nil }
+            let host: String
+            switch MacGatewayStore.shared.effectiveComposerTarget {
+            case .cloud: host = "cloud"
+            case .mac: host = "mac"
+            case .local: host = "local"
+            }
+            let convId = chatViewModel.currentConversationId
+            let currentTitle = conversationStore.currentConversation?.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let summaryTitle = convId.flatMap { id in
+                conversationStore.summaries.first(where: { $0.id == id })?.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let title: String? = {
+                if let currentTitle, !currentTitle.isEmpty { return currentTitle }
+                if let summaryTitle, !summaryTitle.isEmpty { return summaryTitle }
+                return nil
+            }()
+            let summary = recent.last?.text ?? "继续当前对话"
+            return IOSHandoffCreateRequest(
+                conversationId: convId?.toHexDashString(),
+                host: host,
+                title: title,
+                summary: String(summary.prefix(300)),
+                recentMessages: recent
+            )
+        }
+    }
+
+    var body: some View {
+        rootNavigation
+        .environment(rootRouter)
+        .environment(conversationStore)
+        .environment(chatViewModel)
+        .environment(conversationActivityCenter)
+        .environment(documentAccessStore)
+        .environment(workspaceStore)
+        .environment(\.locale, selectedLanguage.resolvedLocale())
+        .tint(AmberTheme.accent)
+        .preferredColorScheme(preferredColorScheme)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            appShellTopBanners
         }
         .onChange(of: AmberThemeRuntime.shared.tryOnSession?.id) { _, _ in
             isResolvingThemeTryOn = false
@@ -225,6 +299,7 @@ struct AppShell: View {
             VoiceCallSession.startInsideApp = { id in
                 await startAgentVoiceCall(conversationID: id)
             }
+            bindWave2HandoffProvider()
         }
         .onDisappear {
             IOSDeepLinkInbox.shared.removeHandler()
@@ -251,6 +326,16 @@ struct AppShell: View {
         .onReceive(NotificationCenter.default.publisher(for: .amberThemeTryOnTakenOver)) { notification in
             if let approval = notification.object as? AmberThemeTryOnApproval {
                 chatViewModel.resolveThemeTryOnApproval(approval, allow: false)
+            }
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            MacGatewayStore.shared.setDeviceToolAppActive(phase == .active)
+            if phase == .active || phase == .background {
+                let state = phase == .active ? "active" : "background"
+                let capturedAt = Date()
+                Task {
+                    _ = await MacGatewayStore.shared.reportLiveDevicePresence(foregroundState: state, trigger: .foreground, now: capturedAt)
+                }
             }
         }
         .onChange(of: scenePhase) { _, phase in
