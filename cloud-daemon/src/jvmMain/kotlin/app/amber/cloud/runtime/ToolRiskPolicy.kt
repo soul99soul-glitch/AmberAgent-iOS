@@ -83,6 +83,8 @@ object ToolRiskPolicy {
         "runtime_info",
         "device_context_read",
         "device_tool_invoke",
+        "device_list",
+        "device_call",
         "process_wait",
         "task_finish",
         "web_search",

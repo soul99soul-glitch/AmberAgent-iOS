@@ -258,7 +258,8 @@ class CloudAgentKernel(
     }
     val agentRegistry = AgentRegistry(dataDir, orchestrationStore,
         ownerGrantedTools = {
-            val enabled = toolRegistry.availableDefinitions(ExecutionScope.MAIN_AGENT).map { it.name }.toSet()
+            val enabled = toolRegistry.availableDefinitions(ExecutionScope.MAIN_AGENT).map { it.name }.toSet() +
+                toolRegistry.workerDelegatedToolNames()
             ownerToolScope?.intersect(enabled) ?: enabled
         },
         modelPreferences = { modelClients.keys },
@@ -482,6 +483,20 @@ class CloudAgentKernel(
         orchestrationKernel.settlementListener = { item, report ->
             nativeDialogue.settlement(item, report)
             scheduleRunner.onWorkItemSettled(item, report)
+            val finishedCard = gatewayState.orchestrationTracker.finishWorkItem(
+                workItemId = item.workItemId,
+                outcome = report.outcome,
+                summary = report.summary,
+            )
+            if (finishedCard != null) {
+                val (convId, card) = finishedCard
+                val targetDeviceId = card.sourceDeviceId.takeIf { gatewayState.findDeviceById(it) != null }
+                gatewayState.publishOrchestrationStepUpdated(
+                    card = card,
+                    conversationId = convId ?: item.conversationId,
+                    targetDeviceId = targetDeviceId,
+                )
+            }
         }
         orchestrationKernel.workerCommentary = { item, text -> nativeDialogue.commentary(item, text) }
         taskProcesses.inputPending = {orchestrationKernel.workerEvents.pending(it).isNotEmpty()}

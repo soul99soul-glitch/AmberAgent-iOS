@@ -308,6 +308,7 @@ class CloudGatewayState(
         heartbeatIntervalMs = sseHeartbeatIntervalMs,
     )
     val macMergeStore = MacGatewayMergeStore(dataDir = dataDir)
+    val orchestrationTracker = WorkItemOrchestrationTracker(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
 
     val identity: GatewayIdentity
 
@@ -372,6 +373,59 @@ class CloudGatewayState(
                 put("revision", revision)
             },
         )
+    }
+
+    suspend fun publishOrchestrationStepUpdated(
+        card: CrossDeviceOrchestrationCard,
+        conversationId: String? = null,
+        targetDeviceId: String? = null,
+    ) {
+        val cleanCardStatus = card.status.takeIf { it in CrossDeviceOrchestrationCard.VALID_CARD_STATUSES } ?: "running"
+        val normalized = card.copy(
+            kind = CrossDeviceOrchestrationCard.KIND_ORCHESTRATION,
+            status = cleanCardStatus,
+        )
+        eventBus.publish(
+            type = CrossDeviceEventBus.EVENT_ORCHESTRATION_STEP_UPDATED,
+            payload = compactJson.encodeToJsonElement(CrossDeviceOrchestrationCard.serializer(), normalized),
+            targetDeviceId = targetDeviceId,
+            conversationId = conversationId,
+        )
+        val hasWaitingApproval = normalized.payload.steps.any { it.status == "waiting_approval" }
+        val isTerminal = normalized.status in setOf("done", "failed", "expired")
+        if (hasWaitingApproval || isTerminal) {
+            sendToPairedDevices(
+                failureAudit = "orchestration-push-failed",
+                urgent = hasWaitingApproval,
+                filterDevice = { dev -> targetDeviceId == null || dev.id == targetDeviceId },
+            ) { dev ->
+                val (provider, pushToken) = dev.pushRegistration() ?: return@sendToPairedDevices null
+                if (hasWaitingApproval) {
+                    PushMessagePayload(
+                        deviceId = dev.id,
+                        platform = dev.platform,
+                        pushToken = pushToken,
+                        title = "Amber 需要确认",
+                        body = "有新的操作等待处理",
+                        highRisk = false,
+                        deepLink = "amber://cloud-dialogue",
+                        workItemId = normalized.payload.taskId,
+                        interruptionLevel = "time-sensitive",
+                        type = "approval",
+                        gatewayId = identity.id,
+                        pushProvider = provider,
+                        tag = "orchestration:${normalized.cardId}",
+                        conversationId = conversationId,
+                    )
+                } else {
+                    buildCloudReplyPushPayload(
+                        device = dev,
+                        workItemId = normalized.payload.taskId,
+                        conversationId = conversationId,
+                    )
+                }
+            }
+        }
     }
 
     @Synchronized

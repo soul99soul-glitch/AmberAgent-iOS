@@ -265,6 +265,8 @@ internal object CloudBuiltinTools {
 
         if (deviceToolExecutor != null) {
             toolRegistry.register(deviceToolExecutor.toolDefinition())
+            toolRegistry.register(deviceToolExecutor.deviceListToolDefinition())
+            toolRegistry.register(deviceToolExecutor.deviceCallToolDefinition())
         }
 
         if (proactiveMonitorStore != null) {
