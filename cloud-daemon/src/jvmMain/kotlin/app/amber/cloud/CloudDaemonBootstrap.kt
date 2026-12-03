@@ -59,17 +59,18 @@ internal fun loadConfiguredDaemon(
         timezone = zoneId,
         publicL2ModelClient = l2ModelClient,
     )
-    val apnsSender = CloudConfigLoader.createApnsPushSenderOrNull(
+    val compositePushSender = CloudConfigLoader.createCompositePushSender(
         config = config,
         vault = vault,
+        gatewayId = kernel.gatewayState.identity.id,
         logger = logger,
         deviceLookup = kernel.gatewayState::findDeviceById,
         onInvalidToken = { deviceId, pushToken, reason ->
             kernel.gatewayState.clearPushToken(deviceId = deviceId, expectedToken = pushToken, reason = reason)
         },
     )
-    if (apnsSender != null) {
-        kernel.gatewayState.pushSender = apnsSender
+    if (compositePushSender.hasAnyConfigured()) {
+        kernel.gatewayState.pushSender = compositePushSender
     }
     return ConfiguredCloudDaemon(config, kernel)
 }

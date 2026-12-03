@@ -9,6 +9,11 @@ import app.amber.cloud.channels.SecretValue
 import app.amber.cloud.channels.TelegramChannel
 import app.amber.cloud.gateway.ApnsConfig
 import app.amber.cloud.gateway.ApnsPushSender
+import app.amber.cloud.gateway.CompositePushSender
+import app.amber.cloud.gateway.FcmConfig
+import app.amber.cloud.gateway.FcmPushSender
+import app.amber.cloud.gateway.HmsConfig
+import app.amber.cloud.gateway.HmsPushSender
 import app.amber.cloud.gateway.PairedDevice
 import app.amber.cloud.proactive.HeartbeatConfig
 import app.amber.cloud.proactive.InterruptionBudgetConfig
@@ -62,6 +67,10 @@ data class CloudDaemonConfig(
     val apnsTeamId: String = "",
     val apnsTopic: String = "",
     val apnsP8File: String = "",
+    val fcmServiceAccountFile: String = "",
+    val hmsServiceAccountFile: String = "",
+    val hmsProjectId: String = "",
+    val hmsCategory: String = HmsConfig.DEFAULT_CATEGORY,
     val timezone: String = DEFAULT_TIMEZONE,
 ) {
     fun resolveZoneId(): ZoneId = parseZoneIdOrDefault(timezone)
@@ -194,6 +203,18 @@ object CloudConfigLoader {
     const val ENV_APNS_P8_FILE = "AMBER_APNS_P8_FILE"
     const val KEY_APNS_P8 = "push.apns_p8"
 
+    const val KEY_FCM_SERVICE_ACCOUNT_FILE = "push.fcm_service_account_file"
+    const val ENV_FCM_SERVICE_ACCOUNT_FILE = "AMBER_FCM_SERVICE_ACCOUNT_FILE"
+    const val KEY_FCM_SERVICE_ACCOUNT_JSON = "push.fcm_service_account_json"
+
+    const val KEY_HMS_SERVICE_ACCOUNT_FILE = "push.hms_service_account_file"
+    const val ENV_HMS_SERVICE_ACCOUNT_FILE = "AMBER_HMS_SERVICE_ACCOUNT_FILE"
+    const val KEY_HMS_SERVICE_ACCOUNT_JSON = "push.hms_service_account_json"
+    const val KEY_HMS_PROJECT_ID = "push.hms_project_id"
+    const val ENV_HMS_PROJECT_ID = "AMBER_HMS_PROJECT_ID"
+    const val KEY_HMS_CATEGORY = "push.hms_category"
+    const val ENV_HMS_CATEGORY = "AMBER_HMS_CATEGORY"
+
     const val KEY_TIMEZONE = "timezone"
     const val ENV_TIMEZONE = "AMBER_TIMEZONE"
 
@@ -285,9 +306,15 @@ object CloudConfigLoader {
             apnsTeamId = resolveValue(KEY_APNS_TEAM_ID, ENV_APNS_TEAM_ID).orEmpty(),
             apnsTopic = resolveValue(KEY_APNS_TOPIC, ENV_APNS_TOPIC).orEmpty(),
             apnsP8File = resolveValue(KEY_APNS_P8_FILE, ENV_APNS_P8_FILE).orEmpty(),
+            fcmServiceAccountFile = resolveValue(KEY_FCM_SERVICE_ACCOUNT_FILE, ENV_FCM_SERVICE_ACCOUNT_FILE).orEmpty(),
+            hmsServiceAccountFile = resolveValue(KEY_HMS_SERVICE_ACCOUNT_FILE, ENV_HMS_SERVICE_ACCOUNT_FILE).orEmpty(),
+            hmsProjectId = resolveValue(KEY_HMS_PROJECT_ID, ENV_HMS_PROJECT_ID).orEmpty(),
+            hmsCategory = resolveValue(KEY_HMS_CATEGORY, ENV_HMS_CATEGORY) ?: HmsConfig.DEFAULT_CATEGORY,
             timezone = CloudDaemonConfig.parseZoneIdOrDefault(resolveValue(KEY_TIMEZONE, ENV_TIMEZONE)).id,
         )
         vault.getSecret(KEY_APNS_P8)?.let { logger.registerLiteral(it) }
+        vault.getSecret(KEY_FCM_SERVICE_ACCOUNT_JSON)?.let { logger.registerLiteral(it) }
+        vault.getSecret(KEY_HMS_SERVICE_ACCOUNT_JSON)?.let { logger.registerLiteral(it) }
 
         if (ownerBinding != null) {
             if (cfg.telegramOwnerId.isNotBlank()) {
@@ -412,6 +439,107 @@ object CloudConfigLoader {
             logger.warn("APNs 配置无效，云端推送已停用；请检查签名密钥与配置。")
             null
         }
+    }
+
+    fun createFcmPushSenderOrNull(
+        config: CloudDaemonConfig,
+        vault: EnvelopeCredentialVault,
+        gatewayId: String = "",
+        logger: RedactingChannelLogger = RedactingChannelLogger(),
+        onInvalidToken: (deviceId: String, pushToken: String, reason: String) -> Unit = { _, _, _ -> },
+        httpClient: HttpClient? = null,
+        baseUrlOverride: String? = null,
+    ): FcmPushSender? {
+        val rawFromFile = config.fcmServiceAccountFile.trim().takeIf { it.isNotEmpty() }?.let { path ->
+            runCatching { File(path).takeIf { it.isFile }?.readText() }.getOrNull()
+        }?.trim()?.takeIf { it.isNotEmpty() }
+        val rawJson = rawFromFile
+            ?: vault.getSecret(KEY_FCM_SERVICE_ACCOUNT_JSON)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return null
+        logger.registerLiteral(rawJson)
+        return try {
+            val fcmConfig = FcmConfig.fromServiceAccountJson(rawJson)
+            logger.registerLiteral(fcmConfig.privateKeyPem)
+            FcmPushSender(
+                config = fcmConfig,
+                gatewayId = gatewayId,
+                onInvalidToken = onInvalidToken,
+                httpClient = httpClient,
+                baseUrlOverride = baseUrlOverride,
+            )
+        } catch (_: IllegalArgumentException) {
+            logger.warn("FCM 服务账号配置无效，Android 推送已静默停用；请检查配置。")
+            null
+        }
+    }
+
+    fun createHmsPushSenderOrNull(
+        config: CloudDaemonConfig,
+        vault: EnvelopeCredentialVault,
+        logger: RedactingChannelLogger = RedactingChannelLogger(),
+        onInvalidToken: (deviceId: String, pushToken: String, reason: String) -> Unit = { _, _, _ -> },
+        httpClient: HttpClient? = null,
+        baseUrlOverride: String? = null,
+    ): HmsPushSender? {
+        val rawFromFile = config.hmsServiceAccountFile.trim().takeIf { it.isNotEmpty() }?.let { path ->
+            runCatching { File(path).takeIf { it.isFile }?.readText() }.getOrNull()
+        }?.trim()?.takeIf { it.isNotEmpty() }
+        val rawJson = rawFromFile
+            ?: vault.getSecret(KEY_HMS_SERVICE_ACCOUNT_JSON)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return null
+        logger.registerLiteral(rawJson)
+        return try {
+            val hmsConfig = HmsConfig.fromServiceAccountJson(
+                rawJson = rawJson,
+                projectIdOverride = config.hmsProjectId.trim().takeIf { it.isNotEmpty() },
+                category = config.hmsCategory,
+            )
+            logger.registerLiteral(hmsConfig.privateKeyPem)
+            HmsPushSender(
+                config = hmsConfig,
+                onInvalidToken = onInvalidToken,
+                httpClient = httpClient,
+                baseUrlOverride = baseUrlOverride,
+            )
+        } catch (_: IllegalArgumentException) {
+            logger.warn("HMS 服务账号配置无效，鸿蒙推送已静默停用；请检查配置。")
+            null
+        }
+    }
+
+    fun createCompositePushSender(
+        config: CloudDaemonConfig,
+        vault: EnvelopeCredentialVault,
+        gatewayId: String = "",
+        logger: RedactingChannelLogger = RedactingChannelLogger(),
+        deviceLookup: (deviceId: String) -> PairedDevice?,
+        onInvalidToken: (deviceId: String, pushToken: String, reason: String) -> Unit = { _, _, _ -> },
+        httpClient: HttpClient? = null,
+    ): CompositePushSender {
+        val apns = createApnsPushSenderOrNull(
+            config = config,
+            vault = vault,
+            logger = logger,
+            deviceLookup = deviceLookup,
+            onInvalidToken = onInvalidToken,
+            httpClient = httpClient,
+        )
+        val fcm = createFcmPushSenderOrNull(
+            config = config,
+            vault = vault,
+            gatewayId = gatewayId,
+            logger = logger,
+            onInvalidToken = onInvalidToken,
+            httpClient = httpClient,
+        )
+        val hms = createHmsPushSenderOrNull(
+            config = config,
+            vault = vault,
+            logger = logger,
+            onInvalidToken = onInvalidToken,
+            httpClient = httpClient,
+        )
+        return CompositePushSender(apns = apns, fcm = fcm, hms = hms)
     }
 
     private fun parseConfigFile(configFile: File?): Map<String, String> {

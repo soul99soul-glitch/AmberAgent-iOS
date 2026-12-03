@@ -240,7 +240,22 @@ class CloudAgentKernel(
     internal val dialogueAttachmentContent = DialogueAttachmentContent(gatewayState.relayStore, taskWorkspace)
     val deviceToolExecutor = DeviceToolInvokeExecutor(gatewayState = gatewayState, memoryStore = memoryStore, clockMs = clockMs)
     private val approvalHelper = ToolApprovalHelper(vault, gatewayState, conversationStorage)
-    val orchestrationStore = CloudOrchestrationStore(dataDir)
+    val orchestrationStore = CloudOrchestrationStore(dataDir).also { store ->
+        store.dialogue.onEventAppended = { event ->
+            val targetId = if (event.privateAudienceOnly) event.audienceOwnerId else null
+            if (!event.privateAudienceOnly || targetId != null) {
+                val safeEvent = event.copy(mailConsentReceipt = null)
+                gatewayState.eventBus.publish(
+                    type = app.amber.cloud.gateway.CrossDeviceEventBus.EVENT_DIALOGUE_EVENT,
+                    payload = json.encodeToJsonElement(DialogueEvent.serializer(), safeEvent),
+                    targetDeviceId = targetId,
+                    conversationId = safeEvent.conversationId,
+                    eventId = "dialogue_event:${safeEvent.id}:${safeEvent.seq}",
+                    occurredAtMs = safeEvent.createdAtMs ?: clockMs(),
+                )
+            }
+        }
+    }
     val agentRegistry = AgentRegistry(dataDir, orchestrationStore,
         ownerGrantedTools = {
             val enabled = toolRegistry.availableDefinitions(ExecutionScope.MAIN_AGENT).map { it.name }.toSet()

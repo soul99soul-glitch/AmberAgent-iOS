@@ -225,7 +225,11 @@ class ApnsPushSender(
     }
 
     private fun resolveCollapseId(payload: PushMessagePayload): String? {
-        val raw = payload.signalId?.trim()?.takeIf { it.isNotEmpty() }
+        val raw = payload.tag?.trim()?.takeIf { it.isNotEmpty() }
+            ?: payload.signalId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: payload.approvalId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: payload.handoffId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: payload.relayId?.trim()?.takeIf { it.isNotEmpty() }
             ?: payload.toolCallId?.trim()?.takeIf { it.isNotEmpty() }
             ?: return null
         return truncateUtf8Bytes(raw, MAX_COLLAPSE_ID_BYTES).takeIf { it.isNotEmpty() }
@@ -233,16 +237,19 @@ class ApnsPushSender(
 
     private fun buildApnsPayloadJson(payload: PushMessagePayload, interruptionLevel: String): String {
         val isPassive = interruptionLevel == "passive"
+        val blockLockscreenAction = payload.highRisk && payload.type == "approval"
         val root = buildJsonObject {
             putJsonObject("aps") {
                 putJsonObject("alert") {
                     put("title", payload.title)
                     put("body", payload.body)
                 }
-                payload.category?.takeIf { it.isNotBlank() }?.let { cat ->
-                    put("category", cat)
-                    if (cat == PROACTIVE_CATEGORY) {
-                        put("thread-id", PROACTIVE_THREAD_ID)
+                if (!blockLockscreenAction) {
+                    payload.category?.takeIf { it.isNotBlank() }?.let { cat ->
+                        put("category", cat)
+                        if (cat == PROACTIVE_CATEGORY) {
+                            put("thread-id", PROACTIVE_THREAD_ID)
+                        }
                     }
                 }
                 put("interruption-level", interruptionLevel)
@@ -253,8 +260,15 @@ class ApnsPushSender(
             payload.deepLink?.takeIf { it.isNotBlank() }?.let { put("deepLink", it) }
             payload.signalId?.takeIf { it.isNotBlank() }?.let { put("signalId", it) }
             payload.sessionKey?.takeIf { it.isNotBlank() }?.let { put("sessionKey", it) }
-            payload.toolCallId?.takeIf { it.isNotBlank() }?.let { put("toolCallId", it) }
+            if (!blockLockscreenAction) {
+                payload.toolCallId?.takeIf { it.isNotBlank() }?.let { put("toolCallId", it) }
+            }
             payload.workItemId?.takeIf { it.isNotBlank() }?.let { put("workItemId", it) }
+            payload.approvalId?.takeIf { it.isNotBlank() }?.let { put("approvalId", it) }
+            payload.handoffId?.takeIf { it.isNotBlank() }?.let { put("handoffId", it) }
+            payload.handoffKind?.takeIf { it.isNotBlank() }?.let { put("handoffKind", it) }
+            payload.relayId?.takeIf { it.isNotBlank() }?.let { put("relayId", it) }
+            payload.conversationId?.takeIf { it.isNotBlank() }?.let { put("conversationId", it) }
             if (payload.highRisk) {
                 put("highRisk", true)
             }

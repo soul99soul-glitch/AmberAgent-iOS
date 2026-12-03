@@ -257,13 +257,15 @@ class RelayStore(
         )
     }
 
-    fun delete(id: String, device: PairedDevice): Boolean = synchronized(lock) {
+    fun delete(id: String, device: PairedDevice): Boolean = deleteAndReturn(id, device) != null
+
+    fun deleteAndReturn(id: String, device: PairedDevice): RelayItemMetadata? = synchronized(lock) {
         val now = clockMs()
         pruneExpiredLocked(now)
-        val removed = items[id.trim()]?.takeIf { it.metadata.canAccess(device) } ?: return@synchronized false
+        val removed = items[id.trim()]?.takeIf { it.metadata.canAccess(device) } ?: return@synchronized null
         items.remove(removed.metadata.id)
         totalBytes = (totalBytes - removed.metadata.byteSize).coerceAtLeast(0L)
-        true
+        removed.metadata
     }
 
     private fun RelayItemMetadata.isTarget(device: PairedDevice): Boolean = when {

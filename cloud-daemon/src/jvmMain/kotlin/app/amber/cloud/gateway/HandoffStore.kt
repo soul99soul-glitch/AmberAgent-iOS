@@ -254,13 +254,15 @@ class HandoffStore(
         HandoffListResponse(items = matched, serverTimeMs = now)
     }
 
-    fun delete(id: String, device: PairedDevice): Boolean = synchronized(lock) {
+    fun delete(id: String, device: PairedDevice): Boolean = deleteAndReturn(id, device) != null
+
+    fun deleteAndReturn(id: String, device: PairedDevice): HandoffItem? = synchronized(lock) {
         val now = clockMs()
         pruneExpiredLocked(now)
-        val existing = items[id.trim()] ?: return@synchronized false
-        if (!existing.canAccess(device)) return@synchronized false
+        val existing = items[id.trim()] ?: return@synchronized null
+        if (!existing.canAccess(device)) return@synchronized null
         items.remove(existing.id)
-        true
+        existing
     }
 
     private fun HandoffItem.isTarget(device: PairedDevice): Boolean = when {

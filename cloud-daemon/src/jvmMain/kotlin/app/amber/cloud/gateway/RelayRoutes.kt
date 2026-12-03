@@ -74,17 +74,37 @@ internal fun Application.configureRelayRoutes(
             }
             when (val outcome = relayStore.create(device, request)) {
                 is RelayCreateOutcome.Created -> {
+                    val meta = outcome.metadata
                     state.recordAudit(
                         "relay-item-create",
                         mapOf(
                             "device" to device.id,
-                            "itemId" to outcome.metadata.id,
-                            "kind" to outcome.metadata.kind,
-                            "byteSize" to outcome.metadata.byteSize.toString(),
+                            "itemId" to meta.id,
+                            "kind" to meta.kind,
+                            "byteSize" to meta.byteSize.toString(),
                         ),
                     )
+                    state.eventBus.publish(
+                        type = CrossDeviceEventBus.EVENT_RELAY_CREATED,
+                        payload = json.encodeToJsonElement(RelayItemMetadata.serializer(), meta),
+                        targetDeviceId = meta.targetDeviceId,
+                        eventId = "relay_created:${meta.id}",
+                    )
+                    state.sendToPairedDevices(
+                        failureAudit = "relay-push-failed",
+                        urgent = false,
+                        filterDevice = { target ->
+                            when {
+                                meta.targetDeviceId != null -> target.id == meta.targetDeviceId && target.id != device.id
+                                meta.targetPlatform != null -> target.platform.equals(meta.targetPlatform, ignoreCase = true) && target.id != device.id
+                                else -> target.id != device.id
+                            }
+                        },
+                    ) { target ->
+                        state.buildRelayPushPayload(target, meta)
+                    }
                     call.respondText(
-                        json.encodeToString(outcome.metadata),
+                        json.encodeToString(meta),
                         ContentType.Application.Json,
                         HttpStatusCode.Created,
                     )
@@ -132,10 +152,35 @@ internal fun Application.configureRelayRoutes(
         delete("/v2/relay/items/{id}") {
             val device = call.authenticateDevice() ?: return@delete
             val id = call.parameters["id"].orEmpty().trim()
-            if (id.isEmpty() || id.length > 128 || !relayStore.delete(id, device)) {
+            val deleted = if (id.isEmpty() || id.length > 128) null else relayStore.deleteAndReturn(id, device)
+            if (deleted == null) {
                 return@delete call.respondError(404, "relay_item_not_found")
             }
             state.recordAudit("relay-item-delete", mapOf("device" to device.id, "itemId" to id))
+            val deletedPayload = buildJsonObject { put("id", deleted.id) }
+            if (deleted.targetDeviceId != null) {
+                state.eventBus.publish(
+                    type = CrossDeviceEventBus.EVENT_RELAY_DELETED,
+                    payload = deletedPayload,
+                    targetDeviceId = deleted.sourceDeviceId,
+                    eventId = "relay_deleted:${deleted.id}:${deleted.sourceDeviceId}",
+                )
+                if (deleted.targetDeviceId != deleted.sourceDeviceId) {
+                    state.eventBus.publish(
+                        type = CrossDeviceEventBus.EVENT_RELAY_DELETED,
+                        payload = deletedPayload,
+                        targetDeviceId = deleted.targetDeviceId,
+                        eventId = "relay_deleted:${deleted.id}:${deleted.targetDeviceId}",
+                    )
+                }
+            } else {
+                state.eventBus.publish(
+                    type = CrossDeviceEventBus.EVENT_RELAY_DELETED,
+                    payload = deletedPayload,
+                    targetDeviceId = null,
+                    eventId = "relay_deleted:${deleted.id}",
+                )
+            }
             call.respondText(
                 json.encodeToString(RelayItemDeleteResponse(deleted = true, id = id)),
                 ContentType.Application.Json,

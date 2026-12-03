@@ -242,6 +242,11 @@ class DialogueReactionConflict(val current: DialogueReactionResult) : IllegalArg
 class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any) {
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
+    @Volatile
+    var onEventAppended: ((DialogueEvent) -> Unit)? = null
+
+    private val pendingPostCommitEvents = mutableListOf<DialogueEvent>()
+
     private enum class WorkItemLifecycle(val persisted: String) {
         ACTIVE("active"),
         STOPPING("stopping"),
@@ -350,10 +355,30 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         """.trimIndent())
     }
 
-    private fun <T> transaction(block: () -> T): T = synchronized(lock) {
-        db.execSQL("BEGIN IMMEDIATE")
-        try { val value = block(); db.execSQL("COMMIT"); value }
-        catch (t: Throwable) { db.execSQL("ROLLBACK"); throw t }
+    private fun <T> transaction(block: () -> T): T {
+        val committedEvents: List<DialogueEvent>
+        val result = synchronized(lock) {
+            pendingPostCommitEvents.clear()
+            db.execSQL("BEGIN IMMEDIATE")
+            try {
+                val value = block()
+                db.execSQL("COMMIT")
+                committedEvents = pendingPostCommitEvents.toList()
+                pendingPostCommitEvents.clear()
+                value
+            } catch (t: Throwable) {
+                pendingPostCommitEvents.clear()
+                db.execSQL("ROLLBACK")
+                throw t
+            }
+        }
+        val listener = onEventAppended
+        if (listener != null && committedEvents.isNotEmpty()) {
+            for (event in committedEvents) {
+                runCatching { listener(event) }
+            }
+        }
+        return result
     }
 
     private fun hasWorkItemsTableLocked(): Boolean =
@@ -824,9 +849,13 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
 
     private fun appendEventRawLocked(event: DialogueEvent): Boolean {
         val stamped = if (event.createdAtMs != null) event else event.copy(createdAtMs = System.currentTimeMillis())
-        return db.prepare("INSERT OR IGNORE INTO dialogue_events(id,payload) VALUES(?,?) RETURNING id").use {
-            it.bindText(1, stamped.id); it.bindText(2, json.encodeToString(stamped)); it.step()
-        }
+        val insertedSeq = db.prepare("INSERT OR IGNORE INTO dialogue_events(id,payload) VALUES(?,?) RETURNING seq").use {
+            it.bindText(1, stamped.id)
+            it.bindText(2, json.encodeToString(stamped))
+            if (it.step()) it.getLong(0) else null
+        } ?: return false
+        pendingPostCommitEvents.add(stamped.copy(seq = insertedSeq))
+        return true
     }
 
     fun append(event: DialogueEvent): Boolean = transaction {

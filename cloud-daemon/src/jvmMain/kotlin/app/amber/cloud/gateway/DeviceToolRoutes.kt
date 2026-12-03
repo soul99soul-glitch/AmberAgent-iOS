@@ -109,6 +109,17 @@ internal fun Application.configureDeviceToolRoutes(
             result.fold(
                 onSuccess = { snapshot ->
                     onCapabilitiesAccepted(snapshot)
+                    val sanitized = snapshot.copy(
+                        accountBinding = null,
+                        mailModelDestination = null,
+                        lastReadAtMs = null,
+                        lastErrorCategory = null,
+                    )
+                    state.eventBus.publish(
+                        type = CrossDeviceEventBus.EVENT_DEVICE_PRESENCE,
+                        payload = json.encodeToJsonElement(DeviceCapabilitiesSnapshot.serializer(), sanitized),
+                        targetDeviceId = null,
+                    )
                     state.recordAudit(
                         "device-capabilities-put",
                         mapOf(

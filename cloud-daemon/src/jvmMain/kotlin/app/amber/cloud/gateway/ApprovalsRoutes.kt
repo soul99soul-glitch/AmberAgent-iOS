@@ -29,6 +29,7 @@ data class PendingApprovalItem(
     val id: String,
     val kind: String,
     val sessionId: String? = null,
+    val conversationId: String? = null,
     val workItemId: String? = null,
     val toolCallId: String,
     val toolName: String,

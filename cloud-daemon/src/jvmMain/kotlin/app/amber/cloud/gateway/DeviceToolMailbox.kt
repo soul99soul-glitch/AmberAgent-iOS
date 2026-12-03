@@ -147,10 +147,17 @@ class DeviceToolMailbox(
 
     private data class DeviceLiveness(
         var activePollers: Int = 0,
+        var activeSseConnections: Int = 0,
         var lastPollReturnMs: Long = 0L,
         var lastActiveAtMs: Long = 0L,
         var waiter: CompletableDeferred<Unit>? = null,
     )
+
+    @Volatile
+    var onCallQueued: ((deviceId: String, item: DeviceCallPollItem, conversationId: String?) -> Unit)? = null
+
+    @Volatile
+    var onCallSettled: ((requesterDeviceId: String, response: ClientDeviceCallResponse, conversationId: String?) -> Unit)? = null
 
     private data class CallRecord(
         val callId: String,
@@ -259,13 +266,27 @@ class DeviceToolMailbox(
         capabilitiesByDevice[deviceId]?.let { toSnapshotLocked(it, now) }
     }
 
+    fun registerSseConnection(deviceId: String) = synchronized(lock) {
+        val now = clockMs()
+        val liveness = livenessByDevice.getOrPut(deviceId) { DeviceLiveness() }
+        liveness.activeSseConnections += 1
+        liveness.lastActiveAtMs = maxOf(liveness.lastActiveAtMs, now)
+    }
+
+    fun unregisterSseConnection(deviceId: String) = synchronized(lock) {
+        val now = clockMs()
+        val liveness = livenessByDevice[deviceId] ?: return@synchronized
+        liveness.activeSseConnections = maxOf(0, liveness.activeSseConnections - 1)
+        liveness.lastActiveAtMs = maxOf(liveness.lastActiveAtMs, now)
+    }
+
     fun isLive(deviceId: String): Boolean = synchronized(lock) {
         isLiveLocked(deviceId, clockMs())
     }
 
     private fun isLiveLocked(deviceId: String, now: Long): Boolean {
         val state = livenessByDevice[deviceId] ?: return false
-        if (state.activePollers > 0) return true
+        if (state.activePollers > 0 || state.activeSseConnections > 0) return true
         return state.lastPollReturnMs > 0L && (now - state.lastPollReturnMs) <= LIVE_GRACE_MS
     }
 
@@ -378,6 +399,7 @@ class DeviceToolMailbox(
             return DeviceCallSubmitOutcome.NotFound
         }
         var toComplete: Pair<CompletableDeferred<DeviceInvokeOutcome>, DeviceInvokeOutcome>? = null
+        var settledNotify: Triple<String, ClientDeviceCallResponse, String?>? = null
         val outcome: DeviceCallSubmitOutcome = synchronized(lock) {
             val now = clockMs()
             expireStaleCallsLocked(now)
@@ -427,11 +449,15 @@ class DeviceToolMailbox(
                         capturedAtMs = now,
                     )
                     toComplete = record.completion to invokeOutcome
+                    if (requester != null) {
+                        settledNotify = Triple(requester.id, toClientCallResponseLocked(record), record.conversationId)
+                    }
                     DeviceCallSubmitOutcome.Accepted(replayed = false, status = status)
                 }
             }
         }
         toComplete?.let { (deferred, value) -> deferred.complete(value) }
+        settledNotify?.let { (reqId, resp, convId) -> runCatching { onCallSettled?.invoke(reqId, resp, convId) } }
         return outcome
     }
 
@@ -462,6 +488,7 @@ class DeviceToolMailbox(
     fun cancelCall(callId: String): Boolean {
         var toComplete: CompletableDeferred<DeviceInvokeOutcome>? = null
         var targetDeviceId: String? = null
+        var settledNotify: Triple<String, ClientDeviceCallResponse, String?>? = null
         val cancelled = synchronized(lock) {
             val now = clockMs()
             val record = callsById[callId] ?: return@synchronized false
@@ -470,6 +497,9 @@ class DeviceToolMailbox(
             record.terminalAtMs = now
             toComplete = record.completion
             targetDeviceId = record.deviceId
+            record.requester?.let { req ->
+                settledNotify = Triple(req.id, toClientCallResponseLocked(record), record.conversationId)
+            }
             true
         }
         if (cancelled) {
@@ -481,6 +511,7 @@ class DeviceToolMailbox(
                     callId = callId,
                 )
             )
+            settledNotify?.let { (reqId, resp, convId) -> runCatching { onCallSettled?.invoke(reqId, resp, convId) } }
         }
         return cancelled
     }
@@ -714,6 +745,19 @@ class DeviceToolMailbox(
             record
         }
 
+        runCatching {
+            onCallQueued?.invoke(
+                created.deviceId,
+                DeviceCallPollItem(
+                    callId = created.callId,
+                    tool = created.tool,
+                    args = created.args,
+                    deadlineAt = created.deadlineAtMs,
+                ),
+                created.conversationId,
+            )
+        }
+
         return try {
             val result = withTimeoutOrNull(clampedTimeoutMs) {
                 created.completion.await()
@@ -834,6 +878,19 @@ class DeviceToolMailbox(
             callsById[callId] = record
             livenessByDevice[targetDeviceId]?.waiter?.complete(Unit)
             record
+        }
+
+        runCatching {
+            onCallQueued?.invoke(
+                created.deviceId,
+                DeviceCallPollItem(
+                    callId = created.callId,
+                    tool = created.tool,
+                    args = created.args,
+                    deadlineAt = created.deadlineAtMs,
+                ),
+                created.conversationId,
+            )
         }
 
         if (waitSeconds > 0) {

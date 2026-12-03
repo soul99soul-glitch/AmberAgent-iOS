@@ -84,17 +84,38 @@ internal fun Application.configureHandoffRoutes(
 
             when (val outcome = handoffStore.create(device, req)) {
                 is HandoffCreateOutcome.Created -> {
+                    val createdItem = outcome.item
                     state.recordAudit(
                         "handoff-create",
                         mapOf(
                             "device" to device.id,
-                            "handoffId" to outcome.item.id,
-                            "host" to outcome.item.host,
-                            "kind" to outcome.item.kind,
+                            "handoffId" to createdItem.id,
+                            "host" to createdItem.host,
+                            "kind" to createdItem.kind,
                         ),
                     )
+                    state.eventBus.publish(
+                        type = CrossDeviceEventBus.EVENT_HANDOFF_CREATED,
+                        payload = json.encodeToJsonElement(HandoffItem.serializer(), createdItem),
+                        targetDeviceId = createdItem.targetDeviceId,
+                        conversationId = createdItem.targetConversationId ?: createdItem.sourceConversationId,
+                        eventId = "handoff_created:${createdItem.id}",
+                    )
+                    state.sendToPairedDevices(
+                        failureAudit = "handoff-push-failed",
+                        urgent = true,
+                        filterDevice = { target ->
+                            when {
+                                createdItem.targetDeviceId != null -> target.id == createdItem.targetDeviceId
+                                createdItem.targetPlatform != null -> target.platform.equals(createdItem.targetPlatform, ignoreCase = true) && target.id != device.id
+                                else -> target.id != device.id
+                            }
+                        },
+                    ) { target ->
+                        state.buildHandoffPushPayload(target, createdItem)
+                    }
                     call.respondText(
-                        json.encodeToString(HandoffItem.serializer(), outcome.item),
+                        json.encodeToString(HandoffItem.serializer(), createdItem),
                         ContentType.Application.Json,
                         HttpStatusCode.Created,
                     )
@@ -123,10 +144,35 @@ internal fun Application.configureHandoffRoutes(
         delete("/v2/handoff/{id}") {
             val device = call.authenticateDevice() ?: return@delete
             val id = call.parameters["id"].orEmpty().trim()
-            if (id.isEmpty() || id.length > 128 || !handoffStore.delete(id, device)) {
+            val deleted = if (id.isEmpty() || id.length > 128) null else handoffStore.deleteAndReturn(id, device)
+            if (deleted == null) {
                 return@delete call.respondError(404, "handoff_not_found")
             }
             state.recordAudit("handoff-delete", mapOf("device" to device.id, "handoffId" to id))
+            val deletedPayload = buildJsonObject { put("id", deleted.id) }
+            if (deleted.targetDeviceId != null) {
+                state.eventBus.publish(
+                    type = CrossDeviceEventBus.EVENT_HANDOFF_DELETED,
+                    payload = deletedPayload,
+                    targetDeviceId = deleted.sourceDeviceId,
+                    eventId = "handoff_deleted:${deleted.id}:${deleted.sourceDeviceId}",
+                )
+                if (deleted.targetDeviceId != deleted.sourceDeviceId) {
+                    state.eventBus.publish(
+                        type = CrossDeviceEventBus.EVENT_HANDOFF_DELETED,
+                        payload = deletedPayload,
+                        targetDeviceId = deleted.targetDeviceId,
+                        eventId = "handoff_deleted:${deleted.id}:${deleted.targetDeviceId}",
+                    )
+                }
+            } else {
+                state.eventBus.publish(
+                    type = CrossDeviceEventBus.EVENT_HANDOFF_DELETED,
+                    payload = deletedPayload,
+                    targetDeviceId = null,
+                    eventId = "handoff_deleted:${deleted.id}",
+                )
+            }
             call.respondText(
                 json.encodeToString(HandoffDeleteResponse.serializer(), HandoffDeleteResponse(deleted = true, id = id)),
                 ContentType.Application.Json,

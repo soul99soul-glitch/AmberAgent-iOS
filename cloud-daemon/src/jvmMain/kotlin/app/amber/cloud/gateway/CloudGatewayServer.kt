@@ -20,6 +20,7 @@ import io.ktor.server.request.header
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
 import io.ktor.server.response.respondText
+import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
@@ -107,6 +108,7 @@ fun Application.configureCloudGateway(
     configureTodoSyncRoutes(state, state.todoSyncStore)
     configureHandoffRoutes(state, state.handoffStore)
     configureCrossDeviceInboxRoutes(state)
+    configureCrossDeviceEventsRoutes(state, state.eventBus)
 
     suspend fun ApplicationCall.respondJson(status: Int, payload: String) {
         respondText(
@@ -315,12 +317,26 @@ fun Application.configureCloudGateway(
             val body = call.parseJsonBody()
             val token = body["token"]?.jsonPrimitive?.contentOrNull
             val environment = body["environment"]?.jsonPrimitive?.contentOrNull
-            val (status, err) = state.registerPushToken(device, token, environment)
+            val provider = body["provider"]?.jsonPrimitive?.contentOrNull
+            val appId = body["appId"]?.jsonPrimitive?.contentOrNull
+            val (status, err) = state.registerPushToken(
+                device = device,
+                token = token,
+                environment = environment,
+                provider = provider,
+                appId = appId,
+            )
             if (err != null) {
                 call.respondError(status, err)
             } else {
                 call.respondJson(200, "{}")
             }
+        }
+
+        delete("/v1/push-token") {
+            val device = call.authenticate() ?: return@delete
+            state.clearPushToken(deviceId = device.id, expectedToken = null, reason = "device_unregistered")
+            call.respondJson(200, "{}")
         }
 
         post("/v1/test-push") {

@@ -59,6 +59,7 @@ class CloudOrchestrationStore(
     private fun initSchema() {
         connection.execSQL("PRAGMA journal_mode = WAL")
         connection.execSQL("PRAGMA synchronous = NORMAL")
+        connection.execSQL("PRAGMA busy_timeout = 5000")
         connection.execSQL(
             """
             CREATE TABLE IF NOT EXISTS source_messages (
