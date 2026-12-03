@@ -313,15 +313,21 @@ struct ChatComposerLocalState {
 
 /// Picker presentations and the in-flight media import task.
 struct ChatAttachmentPickerState {
+    struct ImageSelection: Equatable {
+        let id = UUID()
+        let conversationId: String?
+        let voiceCallId: String?
+    }
+
     var isImportingSelectedFile = false
     var isCameraPresented = false
-    var cameraPickerConversationId: String?
+    var cameraSelection: ImageSelection?
     var imageAttachmentTask: Task<Void, Never>?
     var isPhotoPickerPresented = false
     var photoPickerItems: [PhotosPickerItem] = []
     var fileImporterConversationId: String?
     var isProcessingSelectedFile = false
-    var photoPickerConversationId: String?
+    var photoSelection: ImageSelection?
 }
 
 /// Browser card and desktop presentation.

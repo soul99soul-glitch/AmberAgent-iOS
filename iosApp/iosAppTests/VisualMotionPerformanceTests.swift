@@ -528,8 +528,6 @@ private final class AvatarGlowTestDriver {
     var tick = 0
     var start = Date()
     var reduceMotion = false
-    var accentHex: UInt32 = 0xC96442
-    var paper: AmberThemeRuntime.Paper = .paper
 }
 
 private struct AvatarGlowTestContainer: View {
@@ -540,8 +538,7 @@ private struct AvatarGlowTestContainer: View {
         AvatarGlowOpacityHost(
             start: driver.start,
             reduceMotion: driver.reduceMotion,
-            accentHex: driver.accentHex,
-            paper: driver.paper
+            glowColor: AmberTheme.activeAvatarGlow
         ) {
             Circle()
                 .fill(AmberTheme.activeAvatarGlow)

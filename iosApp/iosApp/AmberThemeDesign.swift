@@ -712,5 +712,39 @@ enum AmberArquielThemePresets {
                 patterns: []
             )
         ),
+        // F · 星巴克 · 森林燕麦 (暖燕麦纸白 × 标志森林绿 / 深色深墨门店绿 × 星享烫金)
+        AmberThemePackDocument(
+            format: AmberThemePackDocument.formatID,
+            version: AmberThemePackDocument.currentVersion,
+            id: "arquiel-starbucks-forest",
+            displayName: "星巴克 · 森林燕麦",
+            paper: AmberThemeRuntime.Paper.paper.rawValue,
+            accentHex: "#006241",
+            inkHex: "#F2F0EB",
+            darkAccentHex: "#CBA258",
+            darkInkHex: "#1E3932",
+            canvasStyle: AmberCanvasStyle.flat.rawValue,
+            brandMark: AmberBrandMarkStyle.serifWordmark.rawValue,
+            shortcutIconStyle: AmberShortcutIconStyle.phosphorFill.rawValue,
+            chromeTypeface: AmberChromeTypeface.system.rawValue,
+            design: AmberThemeDesign(
+                light: .init(
+                    background: "#F2F0EB",
+                    surface: "#E9E5DC",
+                    foreground: "#1E3932",
+                    mutedForeground: "#556B63",
+                    border: "#D6D0C4"
+                ),
+                dark: .init(
+                    background: "#11211D",
+                    surface: "#1E3932",
+                    foreground: "#F2F0EB",
+                    mutedForeground: "#B0BEB7",
+                    border: "#335248"
+                ),
+                gradient: nil,
+                patterns: []
+            )
+        ),
     ]
 }

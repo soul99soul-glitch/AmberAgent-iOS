@@ -73,7 +73,7 @@ final class ChatConversationRunState {
     var liveTaskTailMessageIds: Set<String> = []
     /// Timeline-only acknowledgements follow the user even when a slot resplices its transcript.
     @ObservationIgnored var interjectionReplyIDs: [String: String] = [:]
-    @ObservationIgnored var routingTail: Task<Void, Never>?
+    var routingTail: Task<Void, Never>?
     @ObservationIgnored var routingEntryIds: Set<String> = []
     @ObservationIgnored var messagePersistencePendingCount = 0
     @ObservationIgnored var messagePersistenceTail: Task<ChatMessagePersistenceResult, Never>?

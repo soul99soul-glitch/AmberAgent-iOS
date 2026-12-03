@@ -312,6 +312,8 @@ extension Notification.Name {
 /// 本机自定义头像存储(账户页用)。下采样后存为 Documents/account-avatar.jpg。
 enum AccountAvatarStore {
     private static let logger = Logger(subsystem: "app.amber.ios", category: "account-avatar")
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cachedImage: UIImage??
 
     private static var fileURL: URL {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -319,8 +321,19 @@ enum AccountAvatarStore {
     }
 
     static func load() -> UIImage? {
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
-        return UIImage(data: data)
+        cacheLock.withLock {
+            if let cached = cachedImage { return cached }
+            do {
+                let loaded = UIImage(data: try Data(contentsOf: fileURL))
+                cachedImage = .some(loaded)
+                return loaded
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                cachedImage = .some(nil)
+                return nil
+            } catch {
+                return nil
+            }
+        }
     }
 
     /// 落盘头像并广播变更。返回 false 表示保存失败（调用方不应把 UI 表现为
@@ -332,7 +345,10 @@ enum AccountAvatarStore {
             return false
         }
         do {
-            try data.write(to: fileURL, options: [.atomic])
+            try cacheLock.withLock {
+                try data.write(to: fileURL, options: [.atomic])
+                cachedImage = .some(UIImage(data: data) ?? image)
+            }
         } catch {
             logger.error("头像写入失败：\(error.localizedDescription)")
             return false

@@ -321,7 +321,8 @@ final class MacGatewayStore {
         var nextRetryAt: Date = .distantPast
     }
 
-    @ObservationIgnored var client: MacGatewayClient?
+    // Scoped dialogue polling restarts when pairing replaces a client without changing connection metadata.
+    var client: MacGatewayClient?
     @ObservationIgnored private var apnsToken: String?
     @ObservationIgnored var cloudPollTask: Task<Void, Never>?
     @ObservationIgnored var cloudDialoguePollTask: Task<Void, Never>?

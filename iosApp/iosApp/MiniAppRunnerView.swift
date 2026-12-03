@@ -671,12 +671,7 @@ struct MiniAppRunnerView: View {
     }
 
     private var miniAppThemePayload: IOSMiniAppThemePayload {
-        IOSMiniAppThemeBridge.payload(
-            paper: AmberThemeRuntime.shared.paper,
-            dark: colorScheme == .dark,
-            accentHex: AmberThemeRuntime.shared.accentHex,
-            accentInkHex: AmberThemeRuntime.shared.accentInkHex
-        )
+        IOSMiniAppThemeBridge.payload(runtime: .shared, dark: colorScheme == .dark)
     }
 
     private var miniAppAccessIdentity: MiniAppRunnerAccessIdentity {

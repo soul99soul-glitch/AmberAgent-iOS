@@ -141,6 +141,24 @@ extension AmberThemePackDocument {
         else {
             return false
         }
+        let darkAccent: UInt32?
+        if let rawDarkAccent = darkAccentHex {
+            guard let parsed = try? AmberThemePackTransfer.parseHex(rawDarkAccent) else {
+                return false
+            }
+            darkAccent = parsed
+        } else {
+            darkAccent = nil
+        }
+        let darkInk: UInt32?
+        if let rawDarkInk = darkInkHex {
+            guard let parsed = try? AmberThemePackTransfer.parseHex(rawDarkInk) else {
+                return false
+            }
+            darkInk = parsed
+        } else {
+            darkInk = nil
+        }
         let scope = canvasScope.flatMap(AmberCanvasScope.init(rawValue:)) ?? .homeOnly
         let bubble = bubbleChrome.flatMap(AmberBubbleChrome.init(rawValue:)) ?? .standard
         let glass = glassChrome.flatMap(AmberGlassChrome.init(rawValue:)) ?? .standard
@@ -154,6 +172,8 @@ extension AmberThemePackDocument {
             && paper == runtime.paper
             && accent == runtime.accentHex
             && ink == runtime.accentInkHex
+            && darkAccent == runtime.darkAccentHex
+            && darkInk == runtime.darkAccentInkHex
             && canvas == runtime.canvasStyle
             && brand == runtime.brandMarkStyle
             && shortcut == runtime.shortcutIconStyle

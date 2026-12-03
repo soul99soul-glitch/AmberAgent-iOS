@@ -941,6 +941,10 @@ actor CodexRealtimeSignalingClient {
             try Task.checkCancellation()
             do {
                 let socket = try await webSocketConnector.connect(request: request)
+                guard !Task.isCancelled else {
+                    socket.close(code: .goingAway)
+                    throw CancellationError()
+                }
                 activeSocket = socket
                 startReceiveLoop(socket: socket, onEvent: onEvent, onDisconnect: onDisconnect)
                 return
@@ -1049,6 +1053,7 @@ actor CodexRealtimeSignalingClient {
             while !Task.isCancelled {
                 do {
                     let text = try await socket.receiveText()
+                    guard !Task.isCancelled, await self?.isCurrentSocket(socket) == true else { return }
                     if let event = CodexRealtimeWireProtocol.parseServerEvent(from: text) {
                         await onEvent(event)
                     }
@@ -1295,6 +1300,7 @@ enum CodexRealtimePromptBuilder {
         isSpecialistBot: Bool = false,
         memoryContext: String? = nil,
         isReconnectContinuation: Bool = false,
+        reconnectPendingState: VoiceReconnectPendingStateSummary? = nil,
         maxSoulChars: Int = defaultMaxSoulChars
     ) -> String {
         let persona = CodexRealtimePersonaContext(
@@ -1308,6 +1314,7 @@ enum CodexRealtimePromptBuilder {
             persona: persona,
             memoryContext: memoryContext,
             isReconnectContinuation: isReconnectContinuation,
+            reconnectPendingState: reconnectPendingState,
             maxSoulChars: maxSoulChars
         )
     }
@@ -1316,6 +1323,7 @@ enum CodexRealtimePromptBuilder {
         persona: CodexRealtimePersonaContext,
         memoryContext: String? = nil,
         isReconnectContinuation: Bool = false,
+        reconnectPendingState: VoiceReconnectPendingStateSummary? = nil,
         maxSoulChars: Int = defaultMaxSoulChars
     ) -> String {
         let name = persona.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1379,21 +1387,27 @@ enum CodexRealtimePromptBuilder {
 
         // 3. Seamless reconnect continuation hint when auto-reconnecting after a transient drop.
         if isReconnectContinuation {
-            sections.append("""
-            【通话重连续聊提示】
-            刚才通话因网络闪断已自动重连，请直接自然接续刚才的话题继续聊，不要重新寒暄、不要长篇道歉，也不要重新自我介绍。
-            """)
+            var reconnectLines: [String] = [
+                "【通话重连续聊提示】",
+                "刚才通话因网络闪断已自动重连，请直接自然接续刚才的话题继续聊，不要重新寒暄、不要长篇道歉，也不要重新自我介绍。"
+            ]
+            if let pendingBlock = reconnectPendingState?.formattedContextBlock() {
+                reconnectLines.append(pendingBlock)
+            }
+            sections.append(reconnectLines.joined(separator: "\n"))
         }
 
         // 4. Spoken style & main-brain delegation rules.
         sections.append(VoiceCallPromptPolicy.spokenStylePrompt)
         sections.append("""
         【主脑委派规则】
-        - 日常闲聊、快速问答、追问澄清请直接自然口语回答。
+        - 日常闲聊、快速问答、追问澄清请直接自然口语回答；后台有长任务运行时照常陪用户自然闲聊，不要因为闲聊中断正在跑的任务。
         \(VoiceCallPromptPolicy.realtimeHangupInstruction)
-        - 当用户需要查询联网信息、查看或记录个人记忆、操作手机应用/日程/待办/工作区文件、调用工具，或把任务转交 Mac / 云端处理时，立即发起 client 委派（delegation），由 Amber 主脑执行真实工具。
-        - 委派执行期间最多用 1 句简短自然的话安抚对方；在收到主脑回传的核实结果前，绝对不要假装正在看屏幕、不要编造进度或臆测内容。
-        - 收到主脑回传的结果后，立即用 1–3 句自然口语提炼重点播报；如果主脑提示权限未开启、需要确认或执行受阻/失败，必须第一时间如实口头告知用户，并提醒按文字记录中的步骤处理。
+        - 当用户需要查询联网信息、查看或记录个人记忆、操作手机应用/日程/待办/工作区文件、调用工具、看图分析，或点名“让 Mac / 去云端 / 在本机”处理任务时，立即发起 client 委派（delegation），由 Amber 主脑按需路由并执行真实工具。
+        - 委派执行期间最多用 1 句简短自然的话安抚对方；收到系统推送的里程碑进度时，最多用半句轻松自然的话带过，不要打断用户；在收到主脑回传的核实结果前，绝对不要假装正在看屏幕、不要编造进度或臆测内容。
+        - 双轨交付：完整图文、代码、链接、表格与清单留在屏幕对话流，主脑回传给你的结果已剥离排版符号。收到主脑回传的结果后，立即用 1–2 句自然活人口播核心结论（有图文/代码/链接时顺口提醒“完整内容发在对话里了”）；如果主脑提示权限未开启、需要确认或执行受阻/失败，必须第一时间如实口头告知用户，并提醒按文字记录中的步骤处理。
+        - 免掏手机审批与追问：收到系统推送的工具审批或 `ask_user` 提问时，只复述确认内容或选项。用户回答交由客户端校验，不为其发起委派，不自行宣告批准或执行成功。收到客户端回执后再简短告知。
+        - 通话看图：用户说要拍照或发图给你看时，自然提醒点通话条里的拍照/选图按钮，不会挂断通话，发进来后你会立刻看到主脑回传的看图结论并口播。
         """)
 
         return sections.joined(separator: "\n\n")

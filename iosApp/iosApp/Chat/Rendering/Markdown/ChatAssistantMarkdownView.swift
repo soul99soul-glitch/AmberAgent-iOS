@@ -525,8 +525,7 @@ struct ChatAssistantMarkdownView: View {
                 fontScale: boundedFontScale,
                 bodyPointSize: scaledBodyPointSize,
                 chatFont: chatFont,
-                themePaper: AmberThemeRuntime.shared.paper.rawValue,
-                themeAccentHex: AmberThemeRuntime.shared.accentHex,
+                themeRevision: AmberThemeRuntime.shared.resolvedTokensRevision,
                 coalescedTextBlocks: !segmented
             ),
             build: { streamingMarkdownConfig(liveStreaming: liveStreaming) }

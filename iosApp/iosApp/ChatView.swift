@@ -60,6 +60,9 @@ struct ChatView: View {
     @State var selectedVoiceCallSheet: VoiceCallTranscriptSheetTarget?
     @State var activeMacApprovalCard: MacGatewayApprovalCardItem?
     @State var voiceCallSession = VoiceCallSession.appSession
+    @State private var lastSyncedSwitchRevision: Int?
+    @State private var lastSyncedCurrentRevision: Int?
+    @State private var needsAppearRefreshWhenIdle = false
     @Environment(IOSConversationStore.self)  var conversationStore
     @Environment(ConversationActivityCenter.self) var conversationActivityCenter
     @Environment(\.accessibilityReduceMotion)  var reduceMotion
@@ -426,11 +429,12 @@ struct ChatView: View {
             )
             .amberFloatingSheet(detents: [.medium, .large])
         }
-        .fullScreenCover(isPresented: $attachmentPickerState.isCameraPresented) {
+        .fullScreenCover(isPresented: $attachmentPickerState.isCameraPresented, onDismiss: {
+            if !attachmentPickerState.isCameraPresented { attachmentPickerState.cameraSelection = nil }
+        }) {
+            let selection = attachmentPickerState.cameraSelection
             CameraPicker { image in
-                if let image { handleCameraImageSelection(image) }
-                else { attachmentPickerState.cameraPickerConversationId = nil }
-                attachmentPickerState.isCameraPresented = false
+                handleCameraImageSelection(image, for: selection)
             }
             .ignoresSafeArea()
         }
@@ -549,8 +553,8 @@ struct ChatView: View {
             }
             .amberFloatingSheet(detents: [.large])
         }
-        .onChange(of: router.path) { _, newPath in
-            if !newPath.isEmpty && isPresentingCloudGatewaySettings {
+        .onChange(of: isPresentingCloudGatewaySettings && !router.path.isEmpty) { _, shouldDismissSheet in
+            if shouldDismissSheet {
                 isPresentingCloudGatewaySettings = false
             }
         }
@@ -574,7 +578,9 @@ struct ChatView: View {
             if voiceCallSession.isActive && voiceCallSession.presentationMode == .immersiveOrb {
                 VoiceCallImmersiveOverlayView(
                     session: voiceCallSession,
-                    ttsLevelMeter: IOSTTSPlayer.shared.levelMeter
+                    ttsLevelMeter: IOSTTSPlayer.shared.levelMeter,
+                    onTakePhoto: presentCamera,
+                    onPickPhoto: presentPhotosPicker
                 )
                 .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 .zIndex(40)
@@ -714,6 +720,9 @@ struct ChatView: View {
         .onChange(of: conversationStore.backgroundContentRevision) { _, _ in
             handleBackgroundContentLanded()
         }
+        .onChange(of: isHistoryRefreshBlocked) { _, isBlocked in
+            if !isBlocked { handleBackgroundContentLanded() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .amberChatBackgroundJobDidTerminate)) { notification in
             guard let event = notification.object as? IOSChatBackgroundJobTerminalEvent else { return }
             handleBackgroundJobTerminated(event)
@@ -826,11 +835,31 @@ struct ChatView: View {
 
     private func handleChatAppear() {
         // 绑定 store（@Environment 在 init 里不可用，故在 onAppear 注入）。
-        viewModel.conversationStore = conversationStore
-        viewportState = ChatViewportState()
-        viewModel.reloadFromStore(reason: .initialLoad)
+        let storeChanged = viewModel.conversationStore !== conversationStore
+        if storeChanged {
+            viewModel.conversationStore = conversationStore
+        }
+        let decision = ChatAppearReloadDecision.resolve(
+            storeChanged: storeChanged,
+            lastSyncedSwitchRevision: lastSyncedSwitchRevision,
+            currentSwitchRevision: conversationStore.conversationSwitchedRevision,
+            lastSyncedCurrentRevision: lastSyncedCurrentRevision,
+            currentRevision: conversationStore.currentRevision
+        )
+        switch decision {
+        case .fullInitialLoad:
+            if lastSyncedSwitchRevision == nil {
+                reloadChatFromStore(reason: .initialLoad)
+            } else {
+                handleConversationSwitch(forceReload: storeChanged)
+            }
+        case .incrementalRefresh:
+            needsAppearRefreshWhenIdle = true
+        case .skipReload:
+            break
+        }
         updateSpecialistBotReadState()
-        refreshChatListSummary(resetTitleSeed: true)
+        handleBackgroundContentLanded()
         repairCurrentChatModelIfNeeded()
         if let handoff = IOSWebMountContentHandoffStore.shared.consumeChatHandoff() {
             viewModel.inputText = handoff.chatPrompt
@@ -838,7 +867,9 @@ struct ChatView: View {
         }
     }
 
-    func handleConversationSwitch() {
+    func handleConversationSwitch(forceReload: Bool = false) {
+        guard viewModel.conversationStore === conversationStore,
+              forceReload || lastSyncedSwitchRevision != conversationStore.conversationSwitchedRevision else { return }
         composerState.localPendingReplyTo = nil
         composerState.scopedCloudReply = nil
         _ = composerState.takeUnifiedMacTarget()
@@ -846,9 +877,24 @@ struct ChatView: View {
         requestedMessageAnchor = nil
         islandHoldToken &+= 1
         islandPresentation = nil
-        viewModel.reloadFromStore(reason: .conversationSwitch)
+        viewportState = ChatViewportState()
+        reloadChatFromStore(reason: .conversationSwitch)
         updateSpecialistBotReadState()
-        refreshChatListSummary(resetTitleSeed: true)
+        handleBackgroundContentLanded()
+    }
+
+    private func reloadChatFromStore(reason: ChatMessageUpdateReason) {
+        viewModel.reloadFromStore(reason: reason)
+        lastSyncedSwitchRevision = conversationStore.conversationSwitchedRevision
+        needsAppearRefreshWhenIdle = isHistoryRefreshBlocked
+        if !needsAppearRefreshWhenIdle {
+            lastSyncedCurrentRevision = conversationStore.currentRevision
+        }
+        refreshChatListSummary(resetTitleSeed: reason != .branchChange)
+    }
+
+    private var isHistoryRefreshBlocked: Bool {
+        viewModel.isGenerationActive || viewModel.isLoading || viewModel.currentRun.state.routingTail != nil
     }
 
     private func updateSpecialistBotReadState() {
@@ -944,19 +990,24 @@ struct ChatView: View {
     /// 后台生成/工具回填落盘后的定向上屏:三重门控,绝不打扰进行中的前台流式,
     /// 也绝不因别的会话的后台完成而重灌当前会话。
     private func handleBackgroundContentLanded(forceReload: Bool = false) {
-        guard let currentId = conversationStore.currentConversation?.id else { return }
+        guard lastSyncedSwitchRevision == conversationStore.conversationSwitchedRevision,
+              let currentId = conversationStore.currentConversation?.id else { return }
         let idString = String(describing: currentId)
         let hasPendingContent = conversationStore.pendingBackgroundContentConversationIds.contains(idString)
-        guard hasPendingContent || forceReload else { return }
+        guard hasPendingContent || forceReload || needsAppearRefreshWhenIdle else { return }
         // 前台生成中不动 messages,也**不消费**——收尾事件会带着未消费的 pending 再进来。
-        guard !viewModel.isGenerationActive, !viewModel.isLoading else { return }
+        guard !isHistoryRefreshBlocked else { return }
         if hasPendingContent {
             conversationStore.consumeBackgroundContentNotification(for: idString)
+        } else if !forceReload && conversationStore.currentMessages.elementsEqual(viewModel.messages, by: { $0 === $1 }) {
+            // A foreground persistence write can advance the store without changing the displayed messages.
+            lastSyncedCurrentRevision = conversationStore.currentRevision
+            needsAppearRefreshWhenIdle = false
+            return
         }
         // .branchChange:语义=消息树被外部改写;affectsViewport=false 不发滚动命令;
         // 且会清 contentHashCache——后台工具回填正是「同 id 原地变更」路径,必须清。
-        viewModel.reloadFromStore(reason: .branchChange)
-        refreshChatListSummary(resetTitleSeed: false)
+        reloadChatFromStore(reason: .branchChange)
     }
 
     private func handleMessageUpdateSignal(_ signal: ChatMessageUpdateSignal) {
@@ -1368,6 +1419,28 @@ struct ChatView: View {
     }
 }
 
+
+enum ChatAppearReloadDecision: Equatable {
+    case fullInitialLoad
+    case incrementalRefresh
+    case skipReload
+
+    static func resolve(
+        storeChanged: Bool,
+        lastSyncedSwitchRevision: Int?,
+        currentSwitchRevision: Int,
+        lastSyncedCurrentRevision: Int?,
+        currentRevision: Int
+    ) -> Self {
+        if storeChanged || lastSyncedSwitchRevision != currentSwitchRevision {
+            return .fullInitialLoad
+        }
+        if lastSyncedCurrentRevision != currentRevision {
+            return .incrementalRefresh
+        }
+        return .skipReload
+    }
+}
 
 private struct ChatGeometrySample: Equatable {
     let size: CGSize

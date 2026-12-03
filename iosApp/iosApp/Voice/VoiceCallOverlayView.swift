@@ -9,6 +9,8 @@ import SwiftUI
 struct VoiceCallTalkBarView: View {
     let session: VoiceCallSession
     let ttsLevelMeter: VoiceAudioLevelMeter
+    var onTakePhoto: (() -> Void)? = nil
+    var onPickPhoto: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -166,6 +168,39 @@ struct VoiceCallTalkBarView: View {
                 .accessibilityLabel("打断说话")
             }
 
+            // In-call vision shortcut: take a photo or pick from album without hanging up
+            if onTakePhoto != nil || onPickPhoto != nil {
+                Menu {
+                    if let onTakePhoto {
+                        Button {
+                            AmberHaptics.trigger(.selection)
+                            onTakePhoto()
+                        } label: {
+                            Label("随手拍给它看", systemImage: "camera")
+                        }
+                    }
+                    if let onPickPhoto {
+                        Button {
+                            AmberHaptics.trigger(.selection)
+                            onPickPhoto()
+                        } label: {
+                            Label("从相册发图", systemImage: "photo.on.rectangle")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "camera.viewfinder")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(AmberTheme.foreground2)
+                        .frame(width: 36, height: 36)
+                        .background(AmberTheme.surface2.opacity(0.75), in: Circle())
+                        .overlay {
+                            Circle().stroke(AmberTheme.borderSoft.opacity(0.75), lineWidth: 0.6)
+                        }
+                }
+                .accessibilityLabel("通话中拍照或选图")
+                .accessibilityIdentifier("chat.voiceCall.visionPicker")
+            }
+
             // Mute toggle
             Button {
                 AmberHaptics.trigger(.selection)
@@ -262,11 +297,11 @@ struct VoiceCallTalkBarView: View {
     }
 
     private var floatingCaption: FloatingCaption? {
-        if let status = session.activeStatusLine, !status.isEmpty {
-            return FloatingCaption(text: status, isStatus: true, isNotice: false)
-        }
         if let fallback = session.fallbackNotice, !fallback.isEmpty {
             return FloatingCaption(text: fallback, isStatus: false, isNotice: true)
+        }
+        if let status = session.activeStatusLine, !status.isEmpty {
+            return FloatingCaption(text: status, isStatus: true, isNotice: false)
         }
         guard session.showLiveTranscript else { return nil }
         if session.phase == .speaking && !session.liveAgentCaption.isEmpty {
@@ -406,6 +441,8 @@ private struct VoiceTalkBarFiveBars: View {
 struct VoiceCallImmersiveOverlayView: View {
     let session: VoiceCallSession
     let ttsLevelMeter: VoiceAudioLevelMeter
+    var onTakePhoto: (() -> Void)? = nil
+    var onPickPhoto: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragOffsetY: CGFloat = 0
@@ -458,7 +495,7 @@ struct VoiceCallImmersiveOverlayView: View {
                 }
 
                 bottomControls
-                    .padding(.horizontal, 24)
+                    .padding(.horizontal, 16)
                     .padding(.bottom, 28)
             }
         }
@@ -667,7 +704,7 @@ struct VoiceCallImmersiveOverlayView: View {
     }
 
     private var bottomControls: some View {
-        HStack(spacing: 20) {
+        HStack(spacing: 12) {
             VoiceCallControlCircle(
                 systemImage: session.isMuted ? "mic.slash.fill" : "mic.fill",
                 label: session.isMuted ? "取消静音" : "静音",
@@ -676,6 +713,41 @@ struct VoiceCallImmersiveOverlayView: View {
             ) {
                 AmberHaptics.trigger(.selection)
                 session.toggleMute()
+            }
+
+            if onTakePhoto != nil || onPickPhoto != nil {
+                Menu {
+                    if let onTakePhoto {
+                        Button {
+                            AmberHaptics.trigger(.selection)
+                            session.presentationMode = .inlineTalkBar
+                            onTakePhoto()
+                        } label: {
+                            Label("随手拍给它看", systemImage: "camera")
+                        }
+                    }
+                    if let onPickPhoto {
+                        Button {
+                            AmberHaptics.trigger(.selection)
+                            session.presentationMode = .inlineTalkBar
+                            onPickPhoto()
+                        } label: {
+                            Label("从相册发图", systemImage: "photo.on.rectangle")
+                        }
+                    }
+                } label: {
+                    VStack(spacing: 6) {
+                        Image(systemName: "camera.viewfinder")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(AmberTheme.foreground2)
+                            .frame(width: 58, height: 58)
+                            .composerDockGlass(cornerRadius: 29)
+                        Text("看图")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(AmberTheme.muted)
+                    }
+                }
+                .accessibilityLabel("通话中拍照或选图")
             }
 
             VoiceCallControlCircle(

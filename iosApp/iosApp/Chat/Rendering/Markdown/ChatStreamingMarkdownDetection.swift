@@ -13,8 +13,7 @@ final class ChatStreamingDetectionBox {
         let fontScale: Double
         let bodyPointSize: CGFloat
         let chatFont: String
-        let themePaper: String
-        let themeAccentHex: UInt32
+        let themeRevision: Int
         // 必须是无默认值的 `let`:其余字段都靠"漏传即编译失败"来保证任何新的
         // config 构造点都会被迫接上。给默认值会让漏传的构造点静默复用别人的
         // 缓存条目,同屏出现两种渲染策略且无红灯。
@@ -183,10 +182,10 @@ struct ChatStreamingTableDetectionState {
 #if DEBUG
 @MainActor
 enum ChatStreamingMarkdownConfigCacheTestSupport {
-    static func buildCount(themeKeys: [(paper: String, accentHex: UInt32)]) -> Int {
+    static func buildCount(themeRevisions: [Int]) -> Int {
         let detection = ChatStreamingDetectionBox(markdown: "")
         var buildCount = 0
-        for theme in themeKeys {
+        for revision in themeRevisions {
             _ = detection.markdownConfig(
                 for: ChatStreamingDetectionBox.MarkdownConfigKey(
                     liveStreaming: true,
@@ -194,8 +193,7 @@ enum ChatStreamingMarkdownConfigCacheTestSupport {
                     fontScale: 1,
                     bodyPointSize: 17,
                     chatFont: IOSChatFont.default.rawValue,
-                    themePaper: theme.paper,
-                    themeAccentHex: theme.accentHex,
+                    themeRevision: revision,
                     coalescedTextBlocks: false
                 ),
                 build: {

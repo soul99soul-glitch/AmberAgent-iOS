@@ -313,6 +313,7 @@ final class AmberThemeRuntime {
     }
 
     private(set) var resolvedTokens: AmberTheme.ResolvedTokens
+    private(set) var resolvedTokensRevision = 0
 
     var design: AmberThemeDesign? {
         didSet {
@@ -347,6 +348,18 @@ final class AmberThemeRuntime {
         didSet {
             if oldValue != accentInkHex { refreshResolvedTokens() }
             persistInt(Keys.accentInk, Int(accentInkHex))
+        }
+    }
+    var darkAccentHex: UInt32? {
+        didSet {
+            if oldValue != darkAccentHex { refreshResolvedTokens() }
+            persistOptionalInt(Keys.darkAccent, darkAccentHex.map(Int.init))
+        }
+    }
+    var darkAccentInkHex: UInt32? {
+        didSet {
+            if oldValue != darkAccentInkHex { refreshResolvedTokens() }
+            persistOptionalInt(Keys.darkAccentInk, darkAccentInkHex.map(Int.init))
         }
     }
     /// Canvas texture overlay style (default `.flat` = solid color only).
@@ -405,6 +418,8 @@ final class AmberThemeRuntime {
         static let paper = "app.amber.ios.theme.paper"
         static let accent = "app.amber.ios.theme.accentHex"
         static let accentInk = "app.amber.ios.theme.accentInkHex"
+        static let darkAccent = "app.amber.ios.theme.darkAccentHex"
+        static let darkAccentInk = "app.amber.ios.theme.darkAccentInkHex"
         static let canvasStyle = "app.amber.ios.theme.canvasStyle"
         static let brandMark = "app.amber.ios.theme.brandMarkStyle"
         static let shortcutIconStyle = "app.amber.ios.theme.shortcutIconStyle"
@@ -428,6 +443,8 @@ final class AmberThemeRuntime {
         let initialPaper = Paper(rawValue: d.string(forKey: Keys.paper) ?? "") ?? .paper
         let initialAccentHex = (d.object(forKey: Keys.accent) as? Int).map { UInt32($0) } ?? AmberAccentOption.terracotta.accentHex
         let initialAccentInkHex = (d.object(forKey: Keys.accentInk) as? Int).map { UInt32($0) } ?? AmberAccentOption.terracotta.inkHex
+        let initialDarkAccentHex = (d.object(forKey: Keys.darkAccent) as? Int).map { UInt32($0) }
+        let initialDarkAccentInkHex = (d.object(forKey: Keys.darkAccentInk) as? Int).map { UInt32($0) }
         let initialDesign: AmberThemeDesign? = if let savedDesign, (try? savedDesign.validate()) != nil {
             savedDesign
         } else {
@@ -437,11 +454,15 @@ final class AmberThemeRuntime {
         paper = initialPaper
         accentHex = initialAccentHex
         accentInkHex = initialAccentInkHex
+        darkAccentHex = initialDarkAccentHex
+        darkAccentInkHex = initialDarkAccentInkHex
         resolvedTokens = AmberTheme.ResolvedTokens(
             paper: initialPaper,
             design: initialDesign,
             accentHex: initialAccentHex,
-            accentInkHex: initialAccentInkHex
+            accentInkHex: initialAccentInkHex,
+            darkAccentHex: initialDarkAccentHex,
+            darkAccentInkHex: initialDarkAccentInkHex
         )
         canvasStyle = AmberCanvasStyle(rawValue: d.string(forKey: Keys.canvasStyle) ?? "") ?? .flat
         brandMarkStyle = AmberBrandMarkStyle(rawValue: d.string(forKey: Keys.brandMark) ?? "") ?? .systemWordmark
@@ -468,8 +489,19 @@ final class AmberThemeRuntime {
             paper: paper,
             design: design,
             accentHex: accentHex,
-            accentInkHex: accentInkHex
+            accentInkHex: accentInkHex,
+            darkAccentHex: darkAccentHex,
+            darkAccentInkHex: darkAccentInkHex
         )
+        resolvedTokensRevision &+= 1
+    }
+
+    func resolvedAccentHex(dark: Bool) -> UInt32 {
+        dark ? (darkAccentHex ?? accentHex) : accentHex
+    }
+
+    func resolvedAccentInkHex(dark: Bool) -> UInt32 {
+        dark ? (darkAccentInkHex ?? accentInkHex) : accentInkHex
     }
 
     func apply(_ paper: Paper) {
@@ -481,9 +513,11 @@ final class AmberThemeRuntime {
     }
 
     func apply(_ option: AmberAccentOption) {
-        if accentHex != option.accentHex || accentInkHex != option.inkHex {
+        if accentHex != option.accentHex || accentInkHex != option.inkHex || darkAccentHex != nil || darkAccentInkHex != nil {
             rememberThemeIdentity(id: nil, displayName: nil)
         }
+        darkAccentHex = nil
+        darkAccentInkHex = nil
         accentHex = option.accentHex
         accentInkHex = option.inkHex
     }
@@ -568,6 +602,15 @@ final class AmberThemeRuntime {
     private func persistInt(_ key: String, _ value: Int) {
         guard persistEnabled else { return }
         UserDefaults.standard.set(value, forKey: key)
+    }
+
+    private func persistOptionalInt(_ key: String, _ value: Int?) {
+        guard persistEnabled else { return }
+        if let value {
+            UserDefaults.standard.set(value, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
     }
 
     private func persistBool(_ key: String, _ value: Bool) {

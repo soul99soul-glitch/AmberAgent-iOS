@@ -992,15 +992,23 @@ final class IOSSharedSettingsStore {
               let provider = model.findProvider(providers: snapshot.providers, checkOverwrite: true) else {
             return
         }
-        settingsStore.modelId = model.modelId
+        if settingsStore.modelId != model.modelId {
+            settingsStore.modelId = model.modelId
+        }
         if let openAI = provider as? ProviderSetting.OpenAI {
-            settingsStore.baseUrl = openAI.baseUrl
+            if settingsStore.baseUrl != openAI.baseUrl {
+                settingsStore.baseUrl = openAI.baseUrl
+            }
             settingsStore.apiKey = openAI.apiKey
         } else if let claude = provider as? ProviderSetting.Claude {
-            settingsStore.baseUrl = claude.baseUrl
+            if settingsStore.baseUrl != claude.baseUrl {
+                settingsStore.baseUrl = claude.baseUrl
+            }
             settingsStore.apiKey = claude.apiKey
         } else if let google = provider as? ProviderSetting.Google {
-            settingsStore.baseUrl = google.baseUrl
+            if settingsStore.baseUrl != google.baseUrl {
+                settingsStore.baseUrl = google.baseUrl
+            }
             // Antigravity OAuth carries no apiKey — legacy readers must use the
             // ChatProviderConfiguration credential gate, not this projection.
             settingsStore.apiKey = google.apiKey

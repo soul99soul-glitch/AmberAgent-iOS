@@ -145,6 +145,63 @@ extension ChatViewModel {
         return currentRun.orderedSlots.last { $0.anchorUserMessageId == messageId }
     }
 
+    /// Sends one or more images captured during an active voice call directly into the main
+    /// chat timeline without hanging up the call or disturbing the text composer draft.
+    func sendVoiceCallImages(
+        _ images: [PendingChatImage],
+        text: String,
+        onResponseStarting: @escaping (ChatAsyncTaskSlot?, String?) -> Void
+    ) -> String? {
+        guard !rejectMessageMutationIfNeeded(),
+              conversationStore?.isImportingConversationDocuments != true else {
+            return "当前会话正在保存或恢复，请稍后再发图。"
+        }
+        startDeferredGenerationNow()
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveText = trimmed.isEmpty ? "帮我看看这张图" : trimmed
+        guard !isRecognizingImages, !hasPendingUserGate else { return "请先处理当前的看图或确认请求。" }
+        if let blockReason = composerSendBlockReason(for: effectiveText) {
+            if case .configuration(let issue) = blockReason {
+                return issue.message
+            }
+            return "当前会话暂无法发送图片。"
+        }
+        if autoGenerateResponses {
+            switch imageAttachmentState(forImageCount: images.count) {
+            case .blocked(let reason):
+                return reason
+            case .fallback:
+                guard !isGenerationActive else { return "当前任务仍在进行，请稍后再发图。" }
+                startVisionFallbackAndSend(text: effectiveText, images: images, consumesComposer: false,
+                                           onResponseStarting: onResponseStarting)
+                return nil
+            case .ready, .none:
+                break
+            }
+        }
+        configurationError = nil
+        let (digest, conversationId, messageId) = appendUserMessage(
+            text: effectiveText,
+            images: images,
+            metadata: nil,
+            consumesComposer: false
+        )
+        if autoGenerateResponses {
+            generateResponse(
+                inputDigest: digest,
+                conversationId: conversationId,
+                phoneControlUserInitiated: true,
+                anchorUserMessageId: messageId,
+                allowsConcurrentBackgroundJob: true,
+                personaMessage: effectiveText
+            )
+        }
+        let slot = currentRun.orderedSlots.last { $0.anchorUserMessageId == messageId }
+        if autoGenerateResponses, slot == nil { return "图片已发送，但分析暂未启动，请稍后重试。" }
+        onResponseStarting(slot, nil)
+        return nil
+    }
+
     /// Appends a completed realtime voice-call transcript turn (user or assistant)
     /// into conversation storage without starting a new text generation.
     /// When `voiceCallId` is provided, the transcript is tagged with call metadata so it stays
@@ -246,14 +303,15 @@ extension ChatViewModel {
 
     /// Appends a call-end summary card (`📞 语音通话 · 03:18`) with duration, turn count,
     /// and a 2-line local preview into the current conversation timeline.
+    @discardableResult
     func appendVoiceCallSummaryMarker(
         durationSeconds: Int,
         turnCount: Int,
         voiceCallId: String? = nil,
         in conversation: ChatConversationRunState? = nil
-    ) {
+    ) -> (messageId: String, callId: String, persistence: Task<Bool, Never>)? {
         let owner = conversation ?? currentRun.state
-        guard turnCount > 0 else { return }
+        guard turnCount > 0 else { return nil }
         let summaryText = VoiceCallSummaryFormatter.timelineSummaryText(durationSeconds: durationSeconds)
         let trimmedCallId = voiceCallId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedCallId = trimmedCallId.isEmpty ? UUID().uuidString.lowercased() : trimmedCallId
@@ -279,10 +337,66 @@ extension ChatViewModel {
             usage: nil,
             translation: nil
         )
+        let messageId = ChatMessageProjector.messageId(for: summaryMessage)
         owner.messages.append(summaryMessage)
         if isCurrentConversation(owner.conversationId) { bumpMessageRevision(reason: .assistantStreamClosed) }
-        Task { @MainActor [weak self] in
-            _ = await self?.persistMessages(state: owner)
+        let persistence = Task { @MainActor [weak self] in
+            await self?.persistMessages(state: owner) ?? false
+        }
+        return (messageId, resolvedCallId, persistence)
+    }
+
+    /// Updates an existing call-end summary card in place once asynchronous post-call digestion
+    /// finishes producing summary bullets, saved todos, and long-term memories.
+    func updateVoiceCallSummaryMarker(
+        messageId: String,
+        callId: String,
+        summaryPoints: [String],
+        extractedTodos: [String],
+        extractedMemories: [String],
+        in conversation: ChatConversationRunState? = nil
+    ) async {
+        let owner = conversation ?? currentRun.state
+        guard !summaryPoints.isEmpty || !extractedTodos.isEmpty || !extractedMemories.isEmpty else { return }
+        guard !rejectMessageMutationIfNeeded(in: owner),
+              conversationStore?.isImportingConversationDocuments != true,
+              let index = owner.messages.lastIndex(where: { ChatMessageProjector.messageId(for: $0) == messageId }),
+              let existingCard = ChatVoiceCallMetadata.summaryCard(for: owner.messages[index]),
+              existingCard.callId == callId else {
+            return
+        }
+        let existing = owner.messages[index]
+        let summaryText = existing.parts
+            .compactMap { ($0 as? UIMessagePart.Text)?.text }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let metadata = ChatVoiceCallMetadata.makeSummaryCardMetadata(
+            callId: existingCard.callId,
+            durationSeconds: existingCard.durationSeconds,
+            turnCount: existingCard.turnCount,
+            previewLines: existingCard.previewLines,
+            summaryPoints: summaryPoints,
+            extractedTodos: extractedTodos,
+            extractedMemories: extractedMemories
+        )
+        let updated = UIMessage(
+            id: existing.id,
+            role: existing.role,
+            parts: [IosToolOutputJsonBridge.shared.textPart(
+                text: summaryText.isEmpty ? VoiceCallSummaryFormatter.timelineSummaryText(durationSeconds: existingCard.durationSeconds) : summaryText,
+                metadata: metadata
+            )],
+            annotations: existing.annotations,
+            createdAt: existing.createdAt,
+            finishedAt: existing.finishedAt,
+            modelId: existing.modelId,
+            usage: existing.usage,
+            translation: existing.translation
+        )
+        owner.messages[index] = updated
+        if isCurrentConversation(owner.conversationId) { bumpMessageRevision(reason: .assistantStreamClosed) }
+        if let store = conversationStore, let conversationId = owner.conversationId {
+            _ = await store.replaceBackgroundMessage(updated, in: conversationId)
         }
     }
 

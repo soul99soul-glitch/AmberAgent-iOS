@@ -1,0 +1,901 @@
+import AVFoundation
+import XCTest
+@preconcurrency import Shared
+@testable import iosApp
+
+@MainActor
+final class IOSVoiceCallEnhancementsTests: XCTestCase {
+
+    override func tearDown() {
+        VoiceCallRuntimeRegistry.shared.resetForTesting()
+        super.tearDown()
+    }
+
+    // MARK: - 1. Verbal Approval & ask_user Decision Matching
+
+    func testVerbalApprovalLowRiskAllowsHighConfidenceAndBlocksNegationOrAmbiguity() {
+        let lowRisk = VoicePendingInteraction.approval(.init(
+            id: "req-1",
+            category: .search,
+            title: "执行网络搜索",
+            summary: "明天上海天气",
+            isHighRisk: false,
+            allowsVerbalApprove: true,
+            requestRunId: nil
+        ))
+
+        XCTAssertEqual(
+            VoiceInteractiveDecisionMatcher.match(utterance: "好的，批准吧", interaction: lowRisk),
+            .approve
+        )
+        XCTAssertEqual(
+            VoiceInteractiveDecisionMatcher.match(utterance: "拒绝，先别搜了", interaction: lowRisk),
+            .deny
+        )
+        if case .approve = VoiceInteractiveDecisionMatcher.match(utterance: "不太好吧", interaction: lowRisk) {
+            XCTFail("Embedded negation must never be misclassified as approve")
+        }
+        if case .ambiguous = VoiceInteractiveDecisionMatcher.match(utterance: "嗯我想想再看看", interaction: lowRisk) {
+            // expected
+        } else {
+            XCTFail("Hesitation must return ambiguous")
+        }
+    }
+
+    func testHighRiskApprovalRequiresStrongOrSecondConfirmationAndForegroundOnlyNeverApproves() {
+        let destructive = VoicePendingInteraction.approval(.init(
+            id: "req-del",
+            category: .mcp,
+            title: "确认日历操作",
+            summary: "删除日历事件",
+            isHighRisk: true,
+            allowsVerbalApprove: true,
+            requestRunId: nil
+        ))
+
+        // First casual "好的" must NEVER approve destructive high-risk action.
+        if case .needsHighRiskSecondConfirmation = VoiceInteractiveDecisionMatcher.match(
+            utterance: "好的",
+            interaction: destructive,
+            awaitingHighRiskConfirmation: false
+        ) {
+            // expected
+        } else {
+            XCTFail("Casual approval must trigger second confirmation for high-risk actions")
+        }
+
+        // Explicit strong confirmation phrase approves.
+        XCTAssertEqual(
+            VoiceInteractiveDecisionMatcher.match(
+                utterance: "我确认执行",
+                interaction: destructive,
+                awaitingHighRiskConfirmation: false
+            ),
+            .approve
+        )
+        for text in ["我还没确认删除", "确认执行还是先看看", "我确认执行吗"] {
+            guard case .ambiguous = VoiceInteractiveDecisionMatcher.match(utterance: text, interaction: destructive) else {
+                return XCTFail("Unexpected match for \(text)")
+            }
+        }
+
+        // Second-turn explicit confirmation approves.
+        XCTAssertEqual(
+            VoiceInteractiveDecisionMatcher.match(
+                utterance: "确认",
+                interaction: destructive,
+                awaitingHighRiskConfirmation: true
+            ),
+            .approve
+        )
+
+        // Denying is always allowed immediately.
+        XCTAssertEqual(
+            VoiceInteractiveDecisionMatcher.match(utterance: "不要删", interaction: destructive),
+            .deny
+        )
+
+        // Foreground-only gate can never be verbally approved, even with strong phrase.
+        let screenOnly = VoicePendingInteraction.approval(.init(
+            id: "req-ssh",
+            category: .ish,
+            title: "执行 Remote SSH",
+            summary: "ssh prod",
+            isHighRisk: true,
+            allowsVerbalApprove: false,
+            requestRunId: "run-1"
+        ))
+        if case .requiresScreenApproval = VoiceInteractiveDecisionMatcher.match(
+            utterance: "确认执行",
+            interaction: screenOnly,
+            awaitingHighRiskConfirmation: true
+        ) {
+            // expected
+        } else {
+            XCTFail("Foreground-only approval must never be granted verbally")
+        }
+    }
+
+    func testAskUserMatcherParsesOrdinalLetterTextAndFreeformAnswers() {
+        let ask = VoicePendingInteraction.askUser(.init(
+            id: "ask-1",
+            question: "你想把会议改到哪个时间段？",
+            options: ["明天上午十点", "明天下午三点", "周五上午九点"]
+        ))
+
+        XCTAssertEqual(
+            VoiceInteractiveDecisionMatcher.match(utterance: "选第二个吧", interaction: ask),
+            .selectOption(index: 1, value: "明天下午三点")
+        )
+        XCTAssertEqual(
+            VoiceInteractiveDecisionMatcher.match(utterance: "选C", interaction: ask),
+            .selectOption(index: 2, value: "周五上午九点")
+        )
+        XCTAssertEqual(
+            VoiceInteractiveDecisionMatcher.match(utterance: "就明天上午十点", interaction: ask),
+            .selectOption(index: 0, value: "明天上午十点")
+        )
+        XCTAssertEqual(
+            VoiceInteractiveDecisionMatcher.match(utterance: "都改到下周一早上", interaction: ask),
+            .freeformAnswer("都改到下周一早上")
+        )
+        if case .ambiguous = VoiceInteractiveDecisionMatcher.match(utterance: "嗯", interaction: ask) {
+            // expected
+        } else {
+            XCTFail("Tiny filler must not be treated as a valid ask_user answer")
+        }
+        guard case .ambiguous = VoiceInteractiveDecisionMatcher.match(utterance: "第一项或者第二项", interaction: ask) else {
+            return XCTFail("A choice with two ordinal references is ambiguous")
+        }
+    }
+
+    // MARK: - 2. Dual-Track Delivery Formatter
+
+    func testDualTrackFormatterStripsMarkdownCodeAndURLsAndAddsScreenHint() {
+        let rich = """
+        ### 修复已完成
+
+        我已经定位到根因并修改了缓存逻辑，现在切回对话页不再卡顿。
+
+        ```swift
+        func cachedLayout() -> CGFloat { return 48 }
+        ```
+
+        详情参考 [发布说明](https://example.com/release/123) 和 https://example.com/docs/perf
+        - 第一项检查通过
+        - 第二项内存下降 30%
+        - 第三项冷启动无回归
+        """
+
+        let result = VoiceDualTrackFormatter.format(rich, producedVisibleTimelineReply: true)
+        XCTAssertTrue(result.hasRichScreenContent)
+        XCTAssertFalse(result.spokenSummary.contains("```"))
+        XCTAssertFalse(result.spokenSummary.contains("https://"))
+        XCTAssertFalse(result.spokenSummary.contains("###"))
+        XCTAssertTrue(result.spokenSummary.contains("对话里"))
+        XCTAssertLessThanOrEqual(result.spokenSummary.count, 160)
+
+        let shortPlain = VoiceDualTrackFormatter.format("明天上海多云，18到24度。", producedVisibleTimelineReply: true)
+        XCTAssertFalse(shortPlain.hasRichScreenContent)
+        XCTAssertEqual(shortPlain.spokenSummary, "明天上海多云，18到24度。")
+
+        let table = VoiceDualTrackFormatter.format("车型 | 价格\n--- | ---:\n甲 | 280\n首选甲。")
+        XCTAssertTrue(table.hasRichScreenContent)
+        XCTAssertEqual(table.spokenSummary, "首选甲。完整内容我发在对话里了。")
+    }
+
+    // MARK: - 3. Active Delegation 3-State Router & Milestone Throttle
+
+    func testActiveDelegationRouterDistinguishesCancelSteerAndSideChat() {
+        XCTAssertEqual(
+            VoiceActiveDelegationRouter.route(utterance: "算了别查了，取消任务"),
+            .cancel
+        )
+        XCTAssertEqual(
+            VoiceActiveDelegationRouter.route(utterance: "对了，只看上午十点以前的复兴号"),
+            .steer(instruction: "对了，只看上午十点以前的复兴号")
+        )
+        XCTAssertEqual(
+            VoiceActiveDelegationRouter.route(utterance: "高铁票优先选二等座"),
+            .steer(instruction: "高铁票优先选二等座")
+        )
+        XCTAssertEqual(
+            VoiceActiveDelegationRouter.route(utterance: "哈哈你今天声音听起来挺精神的"),
+            .sideChat
+        )
+        XCTAssertEqual(
+            VoiceActiveDelegationRouter.route(utterance: "嗯"),
+            .sideChat
+        )
+        XCTAssertEqual(VoiceActiveDelegationRouter.route(utterance: "对了，高铁票查到哪了"), .sideChat)
+    }
+
+    func testMilestoneThrottleFiltersNoiseDeduplicatesAndRespectsSixSecondInterval() {
+        var throttle = VoiceMilestoneThrottle(minIntervalSeconds: 6.0)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Generic noise is filtered.
+        XCTAssertNil(throttle.accept(status: "正在思考…", now: t0))
+        XCTAssertNil(throttle.accept(status: "正在由 Amber 主脑处理任务…", now: t0))
+
+        // Meaningful milestone passes.
+        XCTAssertEqual(throttle.accept(status: "正在调用 search_web…", now: t0), "正在调用 search_web…")
+
+        // Within 6s window is throttled even if status text changes.
+        XCTAssertNil(throttle.accept(status: "正在读取网页内容…", now: t0.addingTimeInterval(3.0)))
+
+        // Same status after >= 6s is deduplicated.
+        XCTAssertNil(throttle.accept(status: "正在调用 search_web…", now: t0.addingTimeInterval(7.0)))
+
+        // Distinct milestone after >= 6s passes.
+        XCTAssertEqual(
+            throttle.accept(status: "正在整理对比结果…", now: t0.addingTimeInterval(7.0)),
+            "正在整理对比结果…"
+        )
+        XCTAssertNil(throttle.accept(status: "正在调用 search_web…", now: t0.addingTimeInterval(14)))
+    }
+
+    func testRealtimeTransportUsesDualTrackAndThreeStateRoutingAndPreservesDelegationOnReconnect() async throws {
+        let signalingClient = makeStubSignalingClient()
+        let peer = MockPeerEngine()
+        let executor = MockDelegationExecutor()
+        var now = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let transport = CodexRealtimeVoiceTransport(
+            signalingClient: signalingClient.client,
+            peerEngine: peer,
+            delegationExecutor: executor,
+            instructions: "test",
+            milestoneMinIntervalSeconds: 6.0,
+            milestoneClock: { now }
+        )
+
+        try await transport.start()
+
+        // 1. Trigger a long-running delegation.
+        signalingClient.socket.enqueueIncoming("""
+        {"type":"delegation.created","item":{"id":"del-1","type":"delegation","target":"client","content":[{"type":"input_text","text":"帮我查上海到北京的航班"}]}}
+        """)
+        try await waitUntil { executor.startedItemIds == ["del-1"] }
+
+        // 2. Emit milestones: instant milestones (< 6s) suppressed, >= 6s passes, 2s later throttled, +5s passes.
+        executor.emitStatus("正在思考…")
+        executor.emitStatus("正在启动查询…")
+        now = now.addingTimeInterval(6.5)
+        executor.emitStatus("正在查询航班接口…")
+        try await waitUntil {
+            signalingClient.socket.sentTexts.contains { $0.contains("正在查询航班接口") }
+        }
+        now = now.addingTimeInterval(2.0)
+        executor.emitStatus("正在筛选直飞航班…")
+        now = now.addingTimeInterval(5.0)
+        executor.emitStatus("已找到 6 个直飞航班，正在比价…")
+        try await waitUntil {
+            signalingClient.socket.sentTexts.contains { $0.contains("已找到 6 个直飞航班") }
+        }
+        XCTAssertFalse(signalingClient.socket.sentTexts.contains { $0.contains("正在筛选直飞航班") })
+
+        // 3. Casual side-chat delegation arrives while del-1 is running -> MUST NOT cancel del-1.
+        signalingClient.socket.enqueueIncoming("""
+        {"type":"delegation.created","item":{"id":"del-chat","type":"delegation","target":"client","content":[{"type":"input_text","text":"哈哈今天天气真不错"}]}}
+        """)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(executor.cancelledCount, 0)
+        XCTAssertTrue(transport.hasActiveDelegation)
+
+        // 4. Steer arrives while del-1 is running -> steers in place without cancelling del-1.
+        signalingClient.socket.enqueueIncoming("""
+        {"type":"delegation.created","item":{"id":"del-steer","type":"delegation","target":"client","content":[{"type":"input_text","text":"对了，只看上午出发的航班"}]}}
+        """)
+        try await waitUntil { executor.steeredInstructions == ["对了，只看上午出发的航班"] }
+        XCTAssertEqual(executor.cancelledCount, 0)
+
+        executor.allowsSteering = false
+        signalingClient.socket.enqueueIncoming("""
+        {"type":"delegation.created","item":{"id":"del-no-steer","target":"client","text":"补充一下，只看直飞"}}
+        """)
+        try await waitUntil { signalingClient.socket.sentTexts.contains { $0.contains("会继续处理原请求") } }
+        XCTAssertEqual(executor.startedItemIds, ["del-1"])
+
+        // 5. Complete del-1 with rich Markdown + code + URL -> outbound payload is dual-track formatted.
+        executor.finish(with: .init(
+            text: "## 航班方案\n推荐上午 9 点虹桥直飞首都机场。\n```json\n{\"flight\":\"MU5103\"}\n```\n详情 https://example.com/flight",
+            producedVisibleTimelineReply: true
+        ))
+        try await waitUntil {
+            !transport.hasActiveDelegation && signalingClient.socket.sentTexts.contains { $0.contains("虹桥直飞首都机场") }
+        }
+        let sentFinal = signalingClient.socket.sentTexts.last { $0.contains("虹桥直飞首都机场") } ?? ""
+        XCTAssertFalse(sentFinal.contains("https://example.com/flight"))
+        XCTAssertFalse(sentFinal.contains("MU5103"))
+        XCTAssertTrue(sentFinal.contains("对话里"))
+
+        // A result arriving during reconnect belongs to the same task but a new wire session.
+        signalingClient.socket.enqueueIncoming("""
+        {"type":"delegation.created","item":{"id":"del-2","type":"delegation","target":"client","content":[{"type":"input_text","text":"帮我整理会议纪要"}]}}
+        """)
+        try await waitUntil { executor.startedItemIds == ["del-1", "del-2"] }
+        transport.stopForReconnect()
+        executor.finish(with: .init(text: "纪要最终结果", producedVisibleTimelineReply: true))
+        try await transport.start()
+        try await waitUntil {
+            signalingClient.reconnectedSocket.sentTexts.contains { $0.contains("session.context.append") && $0.contains("纪要最终结果") }
+        }
+        XCTAssertEqual(executor.startedItemIds, ["del-1", "del-2"])
+        transport.stop()
+    }
+
+    // MARK: - 5. Reconnect Pending State Injection
+
+    func testReconnectInstructionsIncludePendingApprovalAndActiveDelegationWithoutRegressingPersona() {
+        let pending = VoiceReconnectPendingStateSummary(
+            pendingInteractionPrompt: "需要你确认删除旧日历事件。",
+            activeDelegationPrompt: "帮我对比今年和去年的季度数据",
+            recentTurnHighlights: ["用户说：先帮我跑一下对比"]
+        )
+
+        let instructions = CodexRealtimePromptBuilder.buildInstructions(
+            agentName: "阿狐",
+            soulMarkdown: "你是毒舌但贴心的私人助手。",
+            userAddressing: "老板",
+            memoryContext: "- 用户偏好简洁结论",
+            isReconnectContinuation: true,
+            reconnectPendingState: pending
+        )
+
+        XCTAssertTrue(instructions.contains("阿狐"))
+        XCTAssertTrue(instructions.contains("老板"))
+        XCTAssertTrue(instructions.contains("用户偏好简洁结论"))
+        XCTAssertTrue(instructions.contains("通话重连续聊提示"))
+        XCTAssertTrue(instructions.contains("后台仍在执行的任务：帮我对比今年和去年的季度数据"))
+        XCTAssertTrue(instructions.contains("当前正等待用户口头确认/回答：需要你确认删除旧日历事件"))
+    }
+
+    // MARK: - 6. Cross-Device Host Intent Router
+
+    func testHostIntentRouterRoutesPerDelegationAndGracefullyFallsBackWhenUnpaired() {
+        let bothPaired = VoiceHostAvailability(hasMac: true, hasCloud: true)
+        let localOnly = VoiceHostAvailability(hasMac: false, hasCloud: false)
+
+        // Default follows current call target.
+        let defaultDecision = VoiceHostIntentRouter.resolve(
+            utterance: "帮我查一下今天的日程",
+            defaultTarget: .local,
+            defaultCloudMainDialogue: false,
+            availability: bothPaired
+        )
+        XCTAssertEqual(defaultDecision.target, .local)
+        XCTAssertFalse(defaultDecision.didOverride)
+        XCTAssertNil(defaultDecision.unavailableNotice)
+
+        // Explicit Mac mention overrides this delegation only when paired.
+        let macDecision = VoiceHostIntentRouter.resolve(
+            utterance: "让 Mac 帮我跑一下单测",
+            defaultTarget: .local,
+            defaultCloudMainDialogue: false,
+            availability: bothPaired
+        )
+        XCTAssertEqual(macDecision.target, .mac)
+        XCTAssertTrue(macDecision.didOverride)
+        XCTAssertNil(macDecision.unavailableNotice)
+
+        // Explicit Cloud mention overrides when paired.
+        let cloudDecision = VoiceHostIntentRouter.resolve(
+            utterance: "去云端帮我盯一下那个长任务",
+            defaultTarget: .local,
+            defaultCloudMainDialogue: false,
+            availability: bothPaired
+        )
+        XCTAssertEqual(cloudDecision.target, .cloud)
+        XCTAssertTrue(cloudDecision.didOverride)
+        XCTAssertNil(cloudDecision.unavailableNotice)
+
+        // Explicit Local override when default is Mac.
+        let backLocal = VoiceHostIntentRouter.resolve(
+            utterance: "在本机帮我设个明早七点闹钟",
+            defaultTarget: .mac,
+            defaultCloudMainDialogue: false,
+            availability: bothPaired
+        )
+        XCTAssertEqual(backLocal.target, .local)
+        XCTAssertTrue(backLocal.didOverride)
+
+        // Unpaired Mac gracefully falls back to default with spoken notice.
+        let fallbackMac = VoiceHostIntentRouter.resolve(
+            utterance: "让 Mac 帮我打包",
+            defaultTarget: .local,
+            defaultCloudMainDialogue: false,
+            availability: localOnly
+        )
+        XCTAssertEqual(fallbackMac.target, .local)
+        XCTAssertFalse(fallbackMac.didOverride)
+        XCTAssertEqual(fallbackMac.requestedTarget, .mac)
+        XCTAssertNotNil(fallbackMac.unavailableNotice)
+        XCTAssertTrue(fallbackMac.unavailableNotice?.contains("Mac") == true)
+        let unavailableDefault = VoiceHostIntentRouter.resolve(
+            utterance: "帮我打包", defaultTarget: .cloud, defaultCloudMainDialogue: true, availability: localOnly
+        )
+        XCTAssertEqual(unavailableDefault.target, .local)
+        XCTAssertFalse(unavailableDefault.useCloudMainDialogue)
+    }
+
+    // MARK: - 7. Post-Call Digest, Todos, Memory Deduplication & Summary Card Persistence
+
+    func testPostCallExtractorAndTodoPersistenceDeduplicateAndRespectSummaryCardMetadata() throws {
+        let entries: [VoiceCallTranscriptEntry] = [
+            .init(id: "1", isUser: true, text: "记住我以后喝美式都不要加糖。另外明天记得给张总发项目进度邮件。", timestampLabel: "14:01"),
+            .init(id: "2", isUser: false, text: "好嘞，记下了，无糖美式，也帮你把给张总发进度邮件记成待办。", timestampLabel: "14:01"),
+            .init(id: "3", isUser: true, text: "待会儿提醒我买猫粮。", timestampLabel: "14:02"),
+            .init(id: "4", isUser: false, text: "没问题，待会儿提醒你买猫粮。", timestampLabel: "14:02"),
+            .init(id: "5", isUser: true, text: "不用提醒我买牛奶。", timestampLabel: "14:03")
+        ]
+
+        let digest = VoiceCallPostCallExtractor.extractLocally(from: entries)
+        XCTAssertFalse(digest.summaryPoints.isEmpty)
+        XCTAssertLessThanOrEqual(digest.summaryPoints.count, 4)
+        XCTAssertTrue(digest.todos.contains { $0.contains("买猫粮") })
+        XCTAssertTrue(digest.todos.contains { $0.contains("张总") })
+        XCTAssertFalse(digest.todos.contains { $0.contains("牛奶") })
+        XCTAssertTrue(digest.memories.contains { $0.content.contains("美式") && $0.content.contains("加糖") })
+
+        // Verify JSON parser handles fenced/wrapped JSON cleanly.
+        let parsed = VoiceCallPostCallExtractor.parseAuxSummary("""
+        ```json
+        {"summary_points":["确认偏好无糖美式","安排给张总发进度邮件"],"todos":["给张总发项目进度邮件","买猫粮"],"memories":["用户喝美式不加糖"]}
+        ```
+        """)
+        XCTAssertEqual(parsed, ["确认偏好无糖美式", "安排给张总发进度邮件"])
+
+        // Verify PersonalTodoStore deduplication across repeated post-call writes.
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice-postcall-todos-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+        let todoStore = PersonalTodoStore(storageFileURL: tempFile)
+
+        let firstSaved = VoiceCallPostCallDigestCoordinator.persistTodos(
+            ["买猫粮", "给张总发项目进度邮件"],
+            conversationId: "conv-1",
+            todoStore: todoStore
+        )
+        XCTAssertEqual(firstSaved.count, 2)
+
+        let secondSaved = VoiceCallPostCallDigestCoordinator.persistTodos(
+            ["买猫粮！", "给张总发项目进度邮件"],
+            conversationId: "conv-1",
+            todoStore: todoStore
+        )
+        XCTAssertTrue(secondSaved.isEmpty)
+        XCTAssertEqual(todoStore.list().count, 2)
+
+        // Verify extended summary card metadata round-trip & backward compatibility.
+        let metadata = ChatVoiceCallMetadata.makeSummaryCardMetadata(
+            callId: "call-42",
+            durationSeconds: 95,
+            turnCount: 2,
+            previewLines: [.init(speaker: .user, text: "待会儿提醒我买猫粮")],
+            summaryPoints: ["确认偏好无糖美式", "记录待办买猫粮"],
+            extractedTodos: ["买猫粮"],
+            extractedMemories: ["用户喝美式不加糖"]
+        )
+        let msg = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: .assistant,
+            parts: [IosToolOutputJsonBridge.shared.textPart(text: "📞 语音通话 · 01:35", metadata: metadata)],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: chatNowLocalDateTime(),
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        let card = ChatVoiceCallMetadata.summaryCard(for: msg)
+        XCTAssertEqual(card?.callId, "call-42")
+        XCTAssertEqual(card?.summaryPoints, ["确认偏好无糖美式", "记录待办买猫粮"])
+        XCTAssertEqual(card?.extractedTodos, ["买猫粮"])
+        XCTAssertEqual(card?.extractedMemories, ["用户喝美式不加糖"])
+    }
+
+    // MARK: - 1 & 4. VoiceCallSession Integration (Verbal Approval Sync + In-Call Image Handoff)
+
+    private func makeIsolatedSettingsStore() -> IOSSharedSettingsStore {
+        let suite = "VoiceEnhancementsTest-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        var memory: [String: String] = [:]
+        return IOSSharedSettingsStore(
+            userDefaults: defaults,
+            loadCredential: { memory[$0] },
+            storeCredential: { k, v in memory[k] = v; return true },
+            deleteCredential: { k in memory.removeValue(forKey: k); return true }
+        )
+    }
+
+    func testVoiceCallSessionVerbalApprovalUsesSpeechStartCardAndRequiresSuccessfulWriteback() async throws {
+        let settings = makeIsolatedSettingsStore()
+        var voicePrefs = settings.voiceSettings
+        voicePrefs.callEngineMode = .codexRealtime
+        settings.voiceSettings = voicePrefs
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+
+        let mockTransport = MockRealtimeVoiceTransport()
+        let session = VoiceCallSession(
+            permissionChecker: GrantedPermissionChecker(),
+            audioPipeline: NoopAudioPipeline(),
+            cuePlayer: NoopCuePlayer(),
+            realtimeTransportFactory: { _ in mockTransport },
+            postCallDigestEnabled: false
+        )
+
+        await session.startCall(viewModel: viewModel, sharedSettings: settings)
+        XCTAssertTrue(session.isActive)
+
+        // Simulate a pending low-risk search approval in the live conversation state.
+        viewModel.currentRun.state.pendingSearchApproval = SearchToolApprovalRequest(
+            id: "search-req-1",
+            toolName: "web_search",
+            target: "明天上海天气",
+            providerName: "Web",
+            providerType: "builtin",
+            reason: "查询实时天气"
+        )
+
+        session.pollPendingInteractionOnce()
+        XCTAssertNotNil(session.activePendingInteraction)
+        try await waitUntil {
+            mockTransport.injectedContexts.contains { $0.text.contains("执行网络搜索") }
+        }
+
+        mockTransport.emitUserSpeechStart()
+        viewModel.currentRun.state.pendingSearchApproval = nil
+        viewModel.currentRun.state.pendingAskUser = ChatAskUserRequest(id: "ask-2", question: "何时出发", options: ["上午", "下午"])
+        session.pollPendingInteractionOnce()
+        mockTransport.emitUserDelta("批")
+        mockTransport.emitUserTurn("批准")
+        try await waitUntil { mockTransport.injectedContexts.contains { $0.text.contains("确认内容已变化") } }
+
+        session.pollPendingInteractionOnce()
+        mockTransport.emitUserSpeechStart()
+        mockTransport.emitUserDelta("第")
+        mockTransport.emitUserTurn("第二项")
+        // A projected prompt alone does not mean there is a live run waiting for an answer.
+        try await waitUntil { mockTransport.injectedContexts.contains { $0.text.contains("未能提交") } }
+        XCTAssertEqual(viewModel.currentRun.state.pendingAskUser?.id, "ask-2")
+        session.endCall()
+    }
+
+    func testVoiceCallSessionSubmitCallImagesKeepsCallActive() async throws {
+        let settings = makeIsolatedSettingsStore()
+        var voicePrefs = settings.voiceSettings
+        voicePrefs.callEngineMode = .codexRealtime
+        settings.voiceSettings = voicePrefs
+        let viewModel = ChatViewModel(
+            settingsStore: SettingsStore(userDefaults: settings.defaults),
+            sharedSettings: settings,
+            autoGenerateResponses: false
+        )
+
+        let mockTransport = MockRealtimeVoiceTransport()
+        let session = VoiceCallSession(
+            permissionChecker: GrantedPermissionChecker(),
+            audioPipeline: NoopAudioPipeline(),
+            cuePlayer: NoopCuePlayer(),
+            realtimeTransportFactory: { _ in mockTransport },
+            postCallDigestEnabled: false
+        )
+
+        await session.startCall(viewModel: viewModel, sharedSettings: settings)
+        XCTAssertTrue(session.isActive)
+
+        let fakeImage = ChatViewModel.PendingChatImage(
+            dataUrl: "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+            previewData: Data([0xFF, 0xD8, 0xFF])
+        )
+        let beforeCount = viewModel.messages.count
+        session.submitCallImages([fakeImage], expectedCallId: "expired-call")
+        XCTAssertEqual(viewModel.messages.count, beforeCount)
+        session.submitCallImages([fakeImage], prompt: "看看这张咖啡菜单")
+
+        // Call stays connected and image message enters the main timeline.
+        XCTAssertTrue(session.isActive)
+        XCTAssertGreaterThan(viewModel.messages.count, beforeCount)
+        try await waitUntil {
+            mockTransport.injectedContexts.contains { $0.text.contains("发送了 1 张图片") }
+        }
+
+        session.endCall()
+    }
+
+    func testVoiceCallSessionPostCallDigestUpdatesSummaryCardAndPersistsDeduplicatedTodo() async throws {
+        let settings = makeIsolatedSettingsStore()
+        var voicePrefs = settings.voiceSettings
+        voicePrefs.callEngineMode = .codexRealtime
+        settings.voiceSettings = voicePrefs
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("voice-session-digest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        viewModel.conversationStore = store
+        viewModel.reloadFromStore()
+        let todoStore = PersonalTodoStore(storageFileURL: directory.appendingPathComponent("todos.json"))
+
+        let mockTransport = MockRealtimeVoiceTransport()
+        let session = VoiceCallSession(
+            permissionChecker: GrantedPermissionChecker(),
+            audioPipeline: NoopAudioPipeline(),
+            cuePlayer: NoopCuePlayer(),
+            realtimeTransportFactory: { _ in mockTransport },
+            postCallTodoStore: todoStore,
+            postCallDigestEnabled: true,
+            allowsGlobalMemoryProvider: { _ in false }
+        )
+
+        await session.startCall(viewModel: viewModel, sharedSettings: settings)
+        XCTAssertTrue(session.isActive)
+
+        mockTransport.emitUserTurn("待会儿提醒我给物业打电话报修。请记住我喜欢无糖拿铁。")
+        mockTransport.emitAssistantTurn("好的，待会儿提醒你给物业打电话报修。")
+
+        session.elapsedSeconds = 42
+        session.endCall()
+
+        try await waitUntil(timeoutMs: 2_000) {
+            guard let summaryMsg = store.currentMessages.last(where: ChatMessageProjector.isVoiceCallSummaryCard),
+                  let card = ChatVoiceCallMetadata.summaryCard(for: summaryMsg) else {
+                return false
+            }
+            return !card.summaryPoints.isEmpty && !card.extractedTodos.isEmpty
+        }
+
+        let summaryMsg = try XCTUnwrap(viewModel.messages.last(where: ChatMessageProjector.isVoiceCallSummaryCard))
+        let card = try XCTUnwrap(ChatVoiceCallMetadata.summaryCard(for: summaryMsg))
+        XCTAssertFalse(card.summaryPoints.isEmpty)
+        XCTAssertTrue(card.extractedTodos.contains { $0.contains("物业") })
+        XCTAssertTrue(card.extractedMemories.isEmpty)
+        XCTAssertEqual(todoStore.list().count, 1)
+    }
+
+    // MARK: - Helpers & Mocks
+
+    private func waitUntil(
+        timeoutMs: Int = 1_500,
+        condition: @escaping @MainActor () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1_000)
+        while Date() < deadline {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertTrue(condition(), "Timed out waiting for expected condition")
+    }
+
+    private func makeStubSignalingClient() -> (
+        client: CodexRealtimeSignalingClient,
+        socket: StubWebSocketConnection,
+        reconnectedSocket: StubWebSocketConnection
+    ) {
+        let socket = StubWebSocketConnection()
+        let reconnectedSocket = StubWebSocketConnection()
+        let cred = StubCredentialProvider()
+        let http = StubHTTPTransport()
+        let connector = StubWebSocketConnector(sockets: [socket, reconnectedSocket])
+        let client = CodexRealtimeSignalingClient(
+            credentialProvider: cred,
+            httpTransport: http,
+            webSocketConnector: connector,
+            retryDelaysMs: [10]
+        )
+        return (client, socket, reconnectedSocket)
+    }
+}
+
+// MARK: - Local Test Doubles
+
+private struct StubCredentialProvider: CodexRealtimeCredentialProviding {
+    func resolveCredentials(forceRefresh: Bool) async throws -> CodexRealtimeCredentials {
+        CodexRealtimeCredentials(accessToken: "tok-test", accountId: "acc-test", providerId: "codex-test")
+    }
+}
+
+private struct StubHTTPTransport: CodexRealtimeHTTPTransport {
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let url = request.url ?? URL(string: "https://chatgpt.com/backend-api/codex/realtime/calls")!
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: 201,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Location": "/v1/realtime/calls/rtc_test123"]
+        )!
+        return (Data("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n".utf8), response)
+    }
+}
+
+private final class StubWebSocketConnection: CodexRealtimeWebSocketConnection, @unchecked Sendable {
+    private let lock = NSLock()
+    private var incomingQueue: [String] = []
+    private var waiter: CheckedContinuation<String, Error>?
+    private var sent: [String] = []
+    var sentTexts: [String] { lock.withLock { sent } }
+    private var isClosed = false
+
+    func enqueueIncoming(_ text: String) {
+        let cont: CheckedContinuation<String, Error>? = lock.withLock {
+            if let waiter {
+                self.waiter = nil
+                return waiter
+            }
+            incomingQueue.append(text)
+            return nil
+        }
+        cont?.resume(returning: text)
+    }
+
+    func sendText(_ text: String) async throws {
+        lock.withLock { sent.append(text) }
+    }
+
+    func receiveText() async throws -> String {
+        try await withCheckedThrowingContinuation { cont in
+            let immediate: Result<String, Error>? = lock.withLock {
+                if isClosed { return .failure(CancellationError()) }
+                if !incomingQueue.isEmpty { return .success(incomingQueue.removeFirst()) }
+                waiter = cont
+                return nil
+            }
+            if let immediate { cont.resume(with: immediate) }
+        }
+    }
+
+    func close(code: URLSessionWebSocketTask.CloseCode) {
+        let cont: CheckedContinuation<String, Error>? = lock.withLock {
+            isClosed = true
+            let current = waiter
+            waiter = nil
+            return current
+        }
+        cont?.resume(throwing: CancellationError())
+    }
+}
+
+private actor StubWebSocketConnector: CodexRealtimeWebSocketConnector {
+    var sockets: [StubWebSocketConnection]
+    init(sockets: [StubWebSocketConnection]) { self.sockets = sockets }
+    func connect(request: URLRequest) async throws -> any CodexRealtimeWebSocketConnection {
+        guard !sockets.isEmpty else { throw CancellationError() }
+        return sockets.removeFirst()
+    }
+}
+
+@MainActor
+private final class MockPeerEngine: CodexRealtimePeerConnectionEngine {
+    var onConnectionLost: ((String) -> Void)?
+    var onRouteChanged: ((VoiceAudioRoute) -> Void)?
+    var onAudioInterruptionChanged: ((Bool) -> Void)?
+
+    func connect(direct: Bool, exchangeOffer: @escaping (_ offerSDP: String) async throws -> String) async throws {
+        _ = try await exchangeOffer("v=0\r\n")
+    }
+    func setInputMuted(_ muted: Bool) {}
+    func setRemoteVolume(_ value: Double) {}
+    func toggleSpeakerRoute() {}
+    func currentAudioRoute() -> VoiceAudioRoute { .speaker }
+    func pollAudioLevels() async -> CodexRealtimeAudioLevels { .init(inputLevel: 0, outputLevel: 0) }
+    func close() {}
+}
+
+@MainActor
+private final class MockDelegationExecutor: CodexRealtimeDelegationExecuting {
+    var startedItemIds: [String] = []
+    var steeredInstructions: [String] = []
+    var cancelledCount = 0
+    var allowsSteering = true
+
+    private var statusCallback: (@MainActor (String?) -> Void)?
+    private var continuation: CheckedContinuation<CodexRealtimeDelegationOutcome, Error>?
+
+    func executeDelegation(prompt: String, onStatus: @escaping @MainActor (String?) -> Void) async throws -> String {
+        try await executeDelegationWithOutcome(itemId: "default", prompt: prompt, onStatus: onStatus).text
+    }
+
+    func executeDelegationWithOutcome(
+        itemId: String,
+        prompt: String,
+        onStatus: @escaping @MainActor (String?) -> Void
+    ) async throws -> CodexRealtimeDelegationOutcome {
+        startedItemIds.append(itemId)
+        statusCallback = onStatus
+        return try await withCheckedThrowingContinuation { cont in
+            self.continuation = cont
+        }
+    }
+
+    func emitStatus(_ status: String?) {
+        statusCallback?(status)
+    }
+
+    func finish(with outcome: CodexRealtimeDelegationOutcome) {
+        let cont = continuation
+        continuation = nil
+        cont?.resume(returning: outcome)
+    }
+
+    func steerActiveDelegation(_ instruction: String) -> Bool {
+        guard allowsSteering else { return false }
+        steeredInstructions.append(instruction)
+        return true
+    }
+
+    func cancelActiveDelegation() {
+        if continuation != nil {
+            cancelledCount += 1
+        }
+        let cont = continuation
+        continuation = nil
+        cont?.resume(throwing: CancellationError())
+    }
+}
+
+@MainActor
+private final class MockRealtimeVoiceTransport: VoiceCallTransport {
+    let transportName = "mock-realtime"
+    let handlesFullDuplexAudio = true
+    var injectedContexts: [(text: String, channel: CodexRealtimeContextAppendChannel?)] = []
+    private var callbacks: VoiceCallTransportCallbacks?
+
+    func attach(callbacks: VoiceCallTransportCallbacks) { self.callbacks = callbacks }
+    func start() async throws { callbacks?.onRealtimePhaseChanged?(.listening) }
+    func submitUserUtterance(_ text: String) async throws {}
+    func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async {
+        injectedContexts.append((text, channel))
+    }
+    func emitUserTurn(_ text: String) {
+        callbacks?.onAudioLevelsChanged?(0, 0)
+        callbacks?.onUserTurnCompleted?(UUID().uuidString, text)
+    }
+    func emitUserSpeechStart() {
+        callbacks?.onAudioLevelsChanged?(0.3, 0)
+    }
+    func emitUserDelta(_ text: String) {
+        callbacks?.onUserTranscriptDelta?(UUID().uuidString, text)
+    }
+    func emitAssistantTurn(_ text: String) {
+        callbacks?.onAssistantTranscriptCompleted?(text, false)
+    }
+    func cancelCurrentTurn() {}
+    func stop() {}
+}
+
+@MainActor
+private struct GrantedPermissionChecker: VoiceCallPermissionChecking {
+    func ensurePermissions(requireSpeechRecognition: Bool) async -> (granted: Bool, message: String?, needsSettings: Bool) {
+        (true, nil, false)
+    }
+    func openAppSettings() {}
+}
+
+@MainActor
+private final class NoopAudioPipeline: VoiceAudioPipelineControlling {
+    var onAudioBuffer: ((AVAudioPCMBuffer) -> Void)?
+    var onInputLevelChanged: ((Float) -> Void)?
+    var onSpeechActivityChanged: ((Bool) -> Void)?
+    var onBargeInDetected: (() -> Void)?
+    var onRouteChanged: ((VoiceAudioRoute) -> Void)?
+    var onSessionInterrupted: ((Bool) -> Void)?
+    var currentRoute: VoiceAudioRoute = .speaker
+    var supportsAutomaticBargeIn: Bool = true
+    var isMuted: Bool = false
+    func start() async throws {}
+    func stop() {}
+    func resumeAfterInterruption() async throws {}
+    func setMuted(_ muted: Bool) {}
+    func setAgentSpeaking(_ speaking: Bool, allowAutoBargeIn: Bool) {}
+    func toggleSpeakerOverride() {}
+    func playReadyCue() {}
+    func playSubtleThinkingCue() {}
+}
+
+@MainActor
+private final class NoopCuePlayer: VoiceCallCuePlaying {
+    func play(_ tone: VoiceCallCueTone) {}
+    func stop() {}
+}

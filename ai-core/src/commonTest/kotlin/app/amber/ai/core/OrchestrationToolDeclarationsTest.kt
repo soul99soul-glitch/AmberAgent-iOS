@@ -200,6 +200,10 @@ class OrchestrationToolDeclarationsTest {
         ).forEach { field ->
             assertTrue("`$field`" in import.description, "新建说明必须列出字段: $field")
         }
+        for (field in listOf("dark_accent_hex", "dark_ink_hex")) {
+            val types = params.properties[field]!!.jsonObject["type"]!!.jsonArray.map { it.jsonPrimitive.content }
+            assertEquals(listOf("string", "null"), types)
+        }
         val paper = params.properties["paper"]!!.jsonObject
         val paperEnum = paper["enum"]!!.jsonArray.map { it.jsonPrimitive.content }
         assertEquals(listOf("paper", "neutral", "white", "pi", "notion"), paperEnum)

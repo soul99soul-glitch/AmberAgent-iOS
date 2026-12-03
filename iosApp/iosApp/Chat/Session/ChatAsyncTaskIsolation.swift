@@ -51,8 +51,11 @@ final class ChatAsyncTaskSlot {
                   return IOSIntelligentUIPayloadDetector(text: text.text).mayContainPayload
               }) else { return message }
         var marked = parts
+        let isVisibleResult = message.finishedAt != nil && VoiceDualTrackFormatter.format(
+            parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n")
+        ).hasRichScreenContent
         marked[index] = IosToolOutputJsonBridge.shared.mergeTextMetadata(part: firstText, updates: [
-            ChatVoiceCallMetadata.kindKey: ChatVoiceCallMetadata.transcriptKind,
+            ChatVoiceCallMetadata.kindKey: isVisibleResult ? ChatVoiceCallMetadata.visibleResultKind : ChatVoiceCallMetadata.transcriptKind,
             ChatVoiceCallMetadata.callIdKey: voiceCallId
         ])
         return UIMessage(id: message.id, role: message.role, parts: marked,

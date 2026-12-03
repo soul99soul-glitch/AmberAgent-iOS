@@ -548,14 +548,11 @@ struct AmberInlineCloudMainDialogueView: View {
         MacGatewayDialogueReadScope(store: store, conversationId: store.cloudMainConversationScope)
     }
 
-    private var visibleEvents: [MacGatewayCloudDialogueEvent] {
-        scopedHistory.mainTimeline(publicEvents: store.cloudDialogueVisibleEvents, scope: readScope)
-    }
-
     @Environment(\.scenePhase) private var scenePhase
 
     @ObservedObject private var proactiveStore = CloudProactiveStore.shared
     @State private var scrollCoordinator = AmberCloudTimelineScrollCoordinator()
+    @State private var hasCompletedInitialAppear = false
     @State private var reactionError: String?
     @State private var highlightedProactiveEventId: String?
     @State private var highlightClearTask: Task<Void, Never>?
@@ -564,9 +561,83 @@ struct AmberInlineCloudMainDialogueView: View {
         let id: String
     }
 
-    private var pendingTimelineEventId: String? {
+    private struct CloudDialogueRowLookup {
+        private let followupsByEventId: [String: MacGatewayCloudDialogueFollowupRecord]
+        private let followupsByRequestId: [String: MacGatewayCloudDialogueFollowupRecord]
+        private let mainSubmissionRequestIdByEventId: [String: String]
+
+        init(
+            followups: [MacGatewayCloudDialogueFollowupRecord],
+            submissions: [MacGatewayCloudDialoguePersistedSubmission]
+        ) {
+            var byEventId: [String: MacGatewayCloudDialogueFollowupRecord] = [:]
+            byEventId.reserveCapacity(followups.count)
+            var byRequestId: [String: MacGatewayCloudDialogueFollowupRecord] = [:]
+            byRequestId.reserveCapacity(followups.count)
+            for followup in followups {
+                if let eventId = followup.eventId, byEventId[eventId] == nil {
+                    byEventId[eventId] = followup
+                }
+                if byRequestId[followup.requestId] == nil {
+                    byRequestId[followup.requestId] = followup
+                }
+            }
+            var mainByEventId: [String: String] = [:]
+            mainByEventId.reserveCapacity(submissions.count)
+            for submission in submissions where submission.kind == .mainMessage {
+                if let eventId = submission.receipt?.eventId, mainByEventId[eventId] == nil {
+                    mainByEventId[eventId] = submission.requestId
+                }
+            }
+            self.followupsByEventId = byEventId
+            self.followupsByRequestId = byRequestId
+            self.mainSubmissionRequestIdByEventId = mainByEventId
+        }
+
+        func followup(for event: MacGatewayCloudDialogueEvent) -> MacGatewayCloudDialogueFollowupRecord? {
+            if let byEvent = followupsByEventId[event.id] {
+                return byEvent
+            }
+            if let rawRequestId = event.causedByRequestId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawRequestId.isEmpty,
+               let byRequest = followupsByRequestId[rawRequestId] {
+                return byRequest
+            }
+            return nil
+        }
+
+        func userSendEntranceKey(for event: MacGatewayCloudDialogueEvent) -> String? {
+            switch event.kind {
+            case .userMessage:
+                return mainSubmissionRequestIdByEventId[event.id].map { "cloud-user:\($0)" }
+            case .followup:
+                return followup(for: event).map { "cloud-user:\($0.requestId)" }
+            default:
+                return nil
+            }
+        }
+    }
+
+    private static func continuationEventIds(in publicEvents: [MacGatewayCloudDialogueEvent]) -> Set<String> {
+        var result = Set<String>()
+        var previousAssistantTopic: String?
+        for event in publicEvents {
+            if event.kind == .proactiveMessage {
+                continue
+            }
+            if event.role == "user" || event.kind == .userMessage || event.kind == .followup {
+                previousAssistantTopic = nil
+            } else if event.role == "assistant" {
+                if previousAssistantTopic == event.topicId { result.insert(event.id) }
+                previousAssistantTopic = event.topicId
+            }
+        }
+        return result
+    }
+
+    private func pendingTimelineEventId(in events: [MacGatewayCloudDialogueEvent]) -> String? {
         guard let signalId = proactiveStore.pendingSignalId else { return nil }
-        return visibleEvents.last(where: { $0.proactiveSignalId == signalId })?.timelineOrigin.canonicalKey
+        return events.last(where: { $0.proactiveSignalId == signalId })?.timelineOrigin.canonicalKey
     }
 
     private var pendingProactiveSheetBinding: Binding<PendingProactiveSheetItem?> {
@@ -593,9 +664,9 @@ struct AmberInlineCloudMainDialogueView: View {
         store.liveCloudDialogueProgressItems
     }
 
-    private var tailStatusItems: [CloudTailStatusRowItem] {
-        if !liveProgressItems.isEmpty {
-            return liveProgressItems.enumerated().map { index, progress in
+    private func tailStatusItems(for liveItems: [MacGatewayCloudDialogueWorkItemProgress]) -> [CloudTailStatusRowItem] {
+        if !liveItems.isEmpty {
+            return liveItems.enumerated().map { index, progress in
                 CloudTailStatusRowItem(
                     id: index == 0 ? "cloud-status-primary" : "cloud-status-\(progress.workItemId)",
                     headline: store.cloudPersonaHeadline(for: progress),
@@ -636,49 +707,75 @@ struct AmberInlineCloudMainDialogueView: View {
         store.unmergedCloudDialogueFollowups
     }
 
-    private var scrollTailToken: String {
-        let lastEvent = visibleEvents.last
-        let liveProgress = liveProgressItems.first
+    private func scrollTailToken(
+        lastEvent: MacGatewayCloudDialogueEvent?,
+        liveProgress: MacGatewayCloudDialogueWorkItemProgress?,
+        pendingMainCount: Int,
+        pendingFollowupCount: Int
+    ) -> String {
         let liveSeq = liveProgress?.lastEventSeq ?? 0
         let liveStatus = liveProgress?.displaySingleLine ?? ""
-        let pendingMainCount = unmergedMainSubmissions.count
-        return "\(lastEvent?.id ?? "none"):\(lastEvent?.seq ?? 0):\(pendingMainCount):\(unmergedFollowups.count):\(liveSeq):\(liveStatus):\(store.isAwaitingCloudMainReply):\(isInputFocused)"
+        return "\(lastEvent?.id ?? "none"):\(lastEvent?.seq ?? 0):\(pendingMainCount):\(pendingFollowupCount):\(liveSeq):\(liveStatus):\(store.isAwaitingCloudMainReply):\(isInputFocused)"
     }
 
     var body: some View {
-        let continuationIDs = store.cloudDialogueContinuationEventIds
+        let publicEvents = store.cloudDialogueVisibleEvents
+        let events = scopedHistory.mainTimeline(publicEvents: publicEvents, scope: readScope)
+        let continuationIDs = Self.continuationEventIds(in: publicEvents)
+        let pendingMain = unmergedMainSubmissions
+        let pendingFollowups = unmergedFollowups
+        let liveItems = liveProgressItems
+        let tailItems = tailStatusItems(for: liveItems)
+        let pendingEventId = pendingTimelineEventId(in: events)
+        let tailToken = scrollTailToken(
+            lastEvent: events.last,
+            liveProgress: liveItems.first,
+            pendingMainCount: pendingMain.count,
+            pendingFollowupCount: pendingFollowups.count
+        )
+        let rowLookup = CloudDialogueRowLookup(
+            followups: store.cloudDialogueFollowups,
+            submissions: store.cloudDialogueSubmissions
+        )
+        let visibleOriginSet = Set(events.map(\.timelineOrigin))
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     cloudHostHeaderBanner
 
-                    if visibleEvents.isEmpty
-                        && unmergedMainSubmissions.isEmpty
-                        && unmergedFollowups.isEmpty
-                        && liveProgressItems.isEmpty
+                    if events.isEmpty
+                        && pendingMain.isEmpty
+                        && pendingFollowups.isEmpty
+                        && liveItems.isEmpty
                         && !store.isAwaitingCloudMainReply {
                         emptyCloudConversationCard
                     } else {
-                        ForEach(visibleEvents, id: \.timelineOrigin) { event in
-                            cloudEventBubble(event, isAssistantContinuation: continuationIDs.contains(event.id), proxy: proxy)
+                        ForEach(events, id: \.timelineOrigin) { event in
+                            cloudEventBubble(
+                                event,
+                                isAssistantContinuation: continuationIDs.contains(event.id),
+                                rowLookup: rowLookup,
+                                visibleOrigins: visibleOriginSet,
+                                proxy: proxy
+                            )
                                 .chatLiveEntrance(key: "cloud-entry:\(event.id)", isLive: store.cloudDialogueEntranceEventIds.contains(event.id)) {
                                     store.cloudDialogueEntranceEventIds.remove(event.id)
                                 }
                                 .id(event.timelineOrigin.canonicalKey)
                         }
 
-                        ForEach(unmergedMainSubmissions) { submission in
+                        ForEach(pendingMain) { submission in
                             pendingMainSubmissionBubble(submission)
                                 .id("cloud-main-sub-\(submission.requestId)")
                         }
 
-                        ForEach(unmergedFollowups) { followup in
+                        ForEach(pendingFollowups) { followup in
                             followupBubble(followup)
                                 .id("cloud-followup-\(followup.requestId)")
                         }
 
-                        if !tailStatusItems.isEmpty {
-                            liveProgressSection
+                        if !tailItems.isEmpty {
+                            liveProgressSection(items: tailItems)
                                 .id("cloud-tail-status")
                         }
                     }
@@ -701,6 +798,8 @@ struct AmberInlineCloudMainDialogueView: View {
                     )
                 }
             }
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.top, for: .alignment)
             .modifier(
                 ChatSizeChangesPinModifier(
                     preservesScrollIdentity: true,
@@ -723,21 +822,24 @@ struct AmberInlineCloudMainDialogueView: View {
                     }
                     _ = await store.pollCloudDialogueEvents()
                 }
-                if let eventId = pendingTimelineEventId {
+                if let eventId = pendingEventId {
                     focusProactiveEvent(eventId, proxy: proxy)
-                } else if proactiveStore.pendingSignalId == nil {
-                    proxy.scrollTo("cloud-dialogue-bottom-anchor", anchor: .bottom)
-                    scrollCoordinator.scrollToBottom()
+                } else if !hasCompletedInitialAppear, proactiveStore.pendingSignalId == nil {
+                    // 首次出现依赖 .defaultScrollAnchor(.bottom, for: .initialOffset) 与
+                    // scrollCoordinator.resolve 落底；从设置等页返回时保留原滚动位置，
+                    // 不在 onAppear 中同步触发 LazyVStack 全量 scrollTo + layoutIfNeeded。
+                    scrollCoordinator.setHistoricalSignalFocused(false)
                 }
+                hasCompletedInitialAppear = true
             }
-            .onChange(of: scrollTailToken) { _, _ in
+            .onChange(of: tailToken) { _, _ in
                 guard proactiveStore.pendingSignalId == nil, scrollCoordinator.isPinnedToBottom else { return }
                 withAnimation(.easeOut(duration: 0.18)) {
                     proxy.scrollTo("cloud-dialogue-bottom-anchor", anchor: .bottom)
                 }
                 scrollCoordinator.scrollToBottom()
             }
-            .onChange(of: pendingTimelineEventId) { _, eventId in
+            .onChange(of: pendingEventId) { _, eventId in
                 if let eventId {
                     focusProactiveEvent(eventId, proxy: proxy)
                 } else {
@@ -845,9 +947,9 @@ struct AmberInlineCloudMainDialogueView: View {
         }
     }
 
-    private var liveProgressSection: some View {
+    private func liveProgressSection(items: [CloudTailStatusRowItem]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(tailStatusItems) { item in
+            ForEach(items) { item in
                 VStack(alignment: .leading, spacing: 6) {
                     AmberCloudTaskProgressRowView(
                         headline: item.headline,
@@ -1006,14 +1108,20 @@ struct AmberInlineCloudMainDialogueView: View {
     }
 
     @ViewBuilder
-    private func cloudEventBubble(_ event: MacGatewayCloudDialogueEvent, isAssistantContinuation: Bool, proxy: ScrollViewProxy) -> some View {
+    private func cloudEventBubble(
+        _ event: MacGatewayCloudDialogueEvent,
+        isAssistantContinuation: Bool,
+        rowLookup: CloudDialogueRowLookup,
+        visibleOrigins: Set<MacGatewayMessageOriginRef>,
+        proxy: ScrollViewProxy
+    ) -> some View {
         let originKey = event.timelineOrigin.canonicalKey
         let reactions = store.cloudReactions(for: event)
         let canReply = event.supportsMessageInteraction && event.timelineOrigin.conversationId == store.cloudMainConversationScope
             && store.cloudDialogueFeatureSupport.replyRef
         let canReact = [.assistantReply, .taskResult, .proactiveMessage].contains(event.kind) && store.cloudDialogueFeatureSupport.reaction
         let onTapQuote: (MacGatewayCloudDialogueReplyTo) -> Bool = { replyTo in
-            if visibleEvents.contains(where: { $0.timelineOrigin == replyTo.originRef }) {
+            if visibleOrigins.contains(replyTo.originRef) {
                 focusProactiveEvent(replyTo.originRef.canonicalKey, proxy: proxy)
                 return true
             }
@@ -1052,7 +1160,7 @@ struct AmberInlineCloudMainDialogueView: View {
                 onTapQuote: onTapQuote
             )
         } else {
-            let followup = store.cloudDialogueFollowup(for: event)
+            let followup = rowLookup.followup(for: event)
             CloudDialogueMessageRow(
                 event: event,
                 text: store.cloudDialogueDisplayText(for: event),
@@ -1062,7 +1170,7 @@ struct AmberInlineCloudMainDialogueView: View {
                 } : nil,
                 isFollowupCancelled: followup?.state == .cancelled,
                 isAssistantContinuation: isAssistantContinuation,
-                userSendEntranceKey: store.cloudUserSendEntranceKey(for: event),
+                userSendEntranceKey: rowLookup.userSendEntranceKey(for: event),
                 isHighlighted: highlightedProactiveEventId == originKey,
                 reactions: reactions,
                 targetCanonicalKey: originKey,

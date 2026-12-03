@@ -1056,6 +1056,22 @@ final class ChatKernelRunHost {
         answerPendingAskUser("")
     }
 
+    func resolvePendingVoiceInteraction(
+        decision: ChatKernelApprovalDecision,
+        category: ChatRunApprovalSession.Category,
+        requestId: String
+    ) -> Bool {
+        guard let prompt = approvalSession.prompt,
+              ChatRunApprovalSession.category(of: prompt) == category,
+              ChatRunApprovalSession.requestId(of: prompt) == requestId else { return false }
+        if case .approve = decision {
+            if case .ish(let request) = prompt,
+               !request.allowsApprove || request.requiresForegroundApproval { return false }
+            if case .webMount(let request) = prompt, request.requiresHumanHandoff { return false }
+        }
+        return resolvePendingApproval(decision: decision, category: category, requestId: requestId)
+    }
+
     func canApprovePendingToolFromWatch(
         runId: String,
         requestId: String

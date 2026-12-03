@@ -27,6 +27,7 @@ struct AmberDuetWorkspaceDrawerSheet: View {
     static let preferredPresentationDetents: Set<PresentationDetent> = [.large]
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showingPersonaStudio = false
     @State private var showingMoreSpacesAndThemes = false
 
@@ -402,8 +403,12 @@ struct AmberDuetWorkspaceDrawerSheet: View {
                     HStack(spacing: 8) {
                         ForEach(AmberArquielThemePresets.all, id: \.id) { preset in
                             let isSelected = preset.matches(runtime: runtime)
-                            let swatchHex = (try? AmberThemePackTransfer.parseHex(preset.accentHex)) ?? 0xC96442
+                            let swatchHex = preset.resolvedAccentHex(dark: colorScheme == .dark) ?? 0xC96442
                             Button {
+                                if let session = runtime.tryOnSession {
+                                    runtime.endTryOnWithoutRestore()
+                                    NotificationCenter.default.post(name: .amberThemeTryOnTakenOver, object: session.approval)
+                                }
                                 try? runtime.apply(preset)
                             } label: {
                                 HStack(spacing: 6) {

@@ -101,10 +101,10 @@ enum ChatActivityIslandTint: Equatable {
     }
 
     /// 辉光 hue 样式的颜色源（十六进制，供纯值 spec 使用）。
-    var glowHex: UInt {
+    func glowHex(dark: Bool) -> UInt {
         switch self {
         case .neutral: 0x6E6254
-        case .accent: UInt(AmberThemeRuntime.shared.accentHex)
+        case .accent: UInt(AmberThemeRuntime.shared.resolvedAccentHex(dark: dark))
         case .amber: 0xD98324
         case .cyan: 0x2AA0BC
         case .green: 0x3DA35D
@@ -144,10 +144,11 @@ enum ChatActivityIslandMapping {
     /// 转速即状态语言；terminalHold 覆盖为静态红边光。
     static func glowSpec(
         for state: ChatActivityIslandState,
-        terminalHold: Bool
+        terminalHold: Bool,
+        dark: Bool = false
     ) -> IslandGlowSpec? {
         if terminalHold {
-            return .terminal(hex: ChatActivityIslandTint.red.glowHex)
+            return .terminal(hex: ChatActivityIslandTint.red.glowHex(dark: dark))
         }
         switch state.kind {
         case .title:
@@ -159,9 +160,9 @@ enum ChatActivityIslandMapping {
         case .generating:
             return .spectral(rotationPeriod: 20, breathing: true)
         case .tool, .image:
-            return .hue(hex: state.tint.glowHex)
+            return .hue(hex: state.tint.glowHex(dark: dark))
         case .awaitingUser:
-            return .hue(hex: ChatActivityIslandTint.amber.glowHex)
+            return .hue(hex: ChatActivityIslandTint.amber.glowHex(dark: dark))
         }
     }
 
@@ -311,6 +312,7 @@ struct ChatActivityIslandView: View {
     var onAvatarTap: (() -> Void)? = nil
     var onAvatarFrameChange: ((CGRect) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage(IOSDisplayPreferenceKeys.activityIslandEdgeGlow) private var activityIslandEdgeGlow = false
 
     init(presentation: ChatIslandPresentation, maxWidth: CGFloat = ChatTopBarLayout.islandMaxWidth,
@@ -493,7 +495,8 @@ struct ChatActivityIslandView: View {
         if activityIslandEdgeGlow,
            let spec = ChatActivityIslandMapping.glowSpec(
             for: state,
-            terminalHold: presentation.isTerminalHold
+               terminalHold: presentation.isTerminalHold,
+               dark: colorScheme == .dark
         ) {
             IslandEdgeGlowView(
                 spec: spec,

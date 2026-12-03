@@ -211,16 +211,17 @@ enum VoiceCallPromptPolicy {
     static let sectionName = "voiceCall"
     static let realtimeHangupCommand = #"voice_call(action="end")"#
     static let realtimeHangupInstruction = """
-    - 当用户明确说“挂了吧”“拜拜”“先这样”或要求结束通话，先简短自然道别，随即发起 client 委派，委派 prompt 只填写 \\(realtimeHangupCommand)，请 Amber 主脑执行。挂断交给工具，别假装已经挂断。委派结果已安排挂断时，无需再播报。
+    - 当用户明确说“挂了吧”“拜拜”“先这样”或要求结束通话，先简短自然道别，随即发起 client 委派，委派 prompt 只填写 \(realtimeHangupCommand)，请 Amber 主脑执行。挂断交给工具，别假装已经挂断。委派结果已安排挂断时，无需再播报。
     """
 
     static let spokenStylePrompt = """
     【语音通话模式（仅本通电话生效）】
     你正在与用户进行实时语音通话。请遵守以下口语交流规则：
-    1. 像真人打电话一样自然简洁地说话，禁止念出或输出 Markdown 排版符号（如 #、**、列表编号、代码块标记、长链接）。
-    2. 每次先直接给核心结论，控制在 2–4 句短话内，留出对方接话和追问的呼吸感，不要一口气输出长篇大论。
-    3. 如果需要给出代码、链接、长清单或详细工具结果，口头提炼 1–2 句核心重点，并自然说明“完整内容我放到文字记录里了”。
+    1. 像真人打电话一样自然简洁地说话，禁止念出或输出 Markdown 排版符号（如 #、**、列表编号、代码块标记、表格线、裸网址）。
+    2. 每次先直接给核心结论，控制在 1–3 句短话内，留出对方接话和追问的呼吸感，不要一口气输出长篇大论。
+    3. 双轨交付：完整的代码、链接、图文、表格或长清单留在文字对话记录里，口头只提炼 1–2 句核心结论，并自然补一句“完整内容我发在对话里了”。
     4. 区分停顿指令与轻附和：若用户明确说“停”“先别发了”“先取消”，立即中止当前回复或任务并简短确认；若仅是极短附和（如“嗯”“好的”），保持自然节奏，不要把它当成打断或新需求反复追问。
+    5. 看图互动：当用户说要给你看照片、截图或随手拍东西时，自然提示对方直接点通话条里的拍照或选图按钮，发进来后你会立刻看图并口播结论。
     """
 }
 
@@ -466,6 +467,10 @@ struct VoiceCallTransportCallbacks {
     var onUnexpectedDisconnect: ((String, Bool) -> Void)? = nil
     /// Realtime caption delta with acknowledgement classification for transcript persistence.
     var onAssistantTranscriptDelta: ((String, Bool) -> Void)? = nil
+    /// Optional non-fatal host routing notice (e.g. requested Mac/Cloud not paired, gracefully falling back).
+    var onHostNotice: ((String) -> Void)? = nil
+    /// The local voice session is already handling this user utterance or a pending decision.
+    var shouldSuppressDelegation: (() -> Bool)? = nil
 }
 
 /// Minimal extensible transport seam for voice calls.
@@ -478,22 +483,32 @@ protocol VoiceCallTransport: AnyObject {
     /// True when the transport directly owns full-duplex audio I/O (such as WebRTC),
     /// instructing `VoiceCallSession` to skip local `VoiceAudioPipeline`, ASR, and TTS playback.
     var handlesFullDuplexAudio: Bool { get }
+    var hasActiveDelegation: Bool { get }
+    var canCancelActiveDelegation: Bool { get }
     func attach(callbacks: VoiceCallTransportCallbacks)
     func start() async throws
     func submitUserUtterance(_ text: String) async throws
+    func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async
+    func steerActiveDelegation(_ instruction: String) -> Bool
     func setInputMuted(_ muted: Bool)
     func setRemoteVolume(_ value: Double)
     func toggleSpeakerRoute()
     func cancelCurrentTurn()
+    func stopForReconnect()
     func stop()
 }
 
 extension VoiceCallTransport {
     var handlesFullDuplexAudio: Bool { false }
+    var hasActiveDelegation: Bool { false }
+    var canCancelActiveDelegation: Bool { true }
     func start() async throws {}
+    func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async {}
+    func steerActiveDelegation(_ instruction: String) -> Bool { false }
     func setInputMuted(_ muted: Bool) {}
     func setRemoteVolume(_ value: Double) {}
     func toggleSpeakerRoute() {}
+    func stopForReconnect() { stop() }
 }
 
 /// Formatting helper for call duration and lightweight timeline call-end summary.

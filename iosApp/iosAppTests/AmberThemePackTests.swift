@@ -9,6 +9,8 @@ final class AmberThemePackTests: XCTestCase {
     private var savedPaper: AmberThemeRuntime.Paper!
     private var savedAccent: UInt32 = 0
     private var savedInk: UInt32 = 0
+    private var savedDarkAccent: UInt32?
+    private var savedDarkInk: UInt32?
     private var savedCanvas: AmberCanvasStyle = .flat
     private var savedBrand: AmberBrandMarkStyle = .systemWordmark
     private var savedShortcut: AmberShortcutIconStyle = .phosphorFill
@@ -30,6 +32,8 @@ final class AmberThemePackTests: XCTestCase {
         savedPaper = runtime.paper
         savedAccent = runtime.accentHex
         savedInk = runtime.accentInkHex
+        savedDarkAccent = runtime.darkAccentHex
+        savedDarkInk = runtime.darkAccentInkHex
         savedCanvas = runtime.canvasStyle
         savedBrand = runtime.brandMarkStyle
         savedShortcut = runtime.shortcutIconStyle
@@ -52,6 +56,8 @@ final class AmberThemePackTests: XCTestCase {
         runtime.paper = savedPaper
         runtime.accentHex = savedAccent
         runtime.accentInkHex = savedInk
+        runtime.darkAccentHex = savedDarkAccent
+        runtime.darkAccentInkHex = savedDarkInk
         runtime.canvasStyle = savedCanvas
         runtime.brandMarkStyle = savedBrand
         runtime.shortcutIconStyle = savedShortcut
@@ -722,6 +728,8 @@ final class AmberThemePackTests: XCTestCase {
         runtime.paper = .white
         runtime.accentHex = 0x334455
         runtime.accentInkHex = 0xFFFFFF
+        runtime.darkAccentHex = nil
+        runtime.darkAccentInkHex = nil
         runtime.canvasStyle = .flat
         runtime.brandMarkStyle = .systemWordmark
         runtime.shortcutIconStyle = .phosphorFill
@@ -837,6 +845,7 @@ final class AmberThemePackTests: XCTestCase {
 
     func testDarkHomeChromeTracksNonNeutralPaperSurfaces() {
         let dark = UITraitCollection(userInterfaceStyle: .dark)
+        runtime.design = nil
 
         runtime.paper = .neutral
         XCTAssertEqual(resolvedHex(AmberTheme.avatarIdle, traits: dark), 0x2B2930)
@@ -871,8 +880,7 @@ final class AmberThemePackTests: XCTestCase {
 
     func testMiniAppThemeBridgeReadsPaletteHexNotNeutralFallback() throws {
         let text = try source("iosApp/MiniAppRunnerView.swift")
-        XCTAssertTrue(text.contains("IOSMiniAppThemeBridge.payload"))
-        XCTAssertTrue(text.contains("accentInkHex: AmberThemeRuntime.shared.accentInkHex"))
+        XCTAssertTrue(text.contains("IOSMiniAppThemeBridge.payload(runtime: .shared, dark: colorScheme == .dark)"))
         XCTAssertFalse(
             text.contains("return colorScheme == .dark ? \"#0E0D10\""),
             "MiniApp theme bridge must not fall back to neutral-only hex"
@@ -1372,6 +1380,178 @@ final class AmberThemePackTests: XCTestCase {
         XCTAssertFalse(runtime.isTryOnActive)
         XCTAssertEqual(UserDefaults.standard.string(forKey: paperKey), "paper")
         XCTAssertEqual(runtime.paper, .paper)
+    }
+
+    // MARK: - Starbucks Forest Oat & optional dark accent slots
+
+    func testStarbucksForestPresetValuesAndDarkAccentResolution() throws {
+        let preset = try XCTUnwrap(
+            AmberArquielThemePresets.all.first { $0.id == "arquiel-starbucks-forest" }
+        )
+        XCTAssertEqual(preset.displayName, "星巴克 · 森林燕麦")
+        XCTAssertEqual(preset.paper, AmberThemeRuntime.Paper.paper.rawValue)
+        XCTAssertEqual(preset.accentHex, "#006241")
+        XCTAssertEqual(preset.inkHex, "#F2F0EB")
+        XCTAssertEqual(preset.darkAccentHex, "#CBA258")
+        XCTAssertEqual(preset.darkInkHex, "#1E3932")
+        XCTAssertEqual(preset.canvasStyle, AmberCanvasStyle.flat.rawValue)
+        XCTAssertEqual(preset.brandMark, AmberBrandMarkStyle.serifWordmark.rawValue)
+        XCTAssertEqual(preset.shortcutIconStyle, AmberShortcutIconStyle.phosphorFill.rawValue)
+        XCTAssertEqual(preset.chromeTypeface, AmberChromeTypeface.system.rawValue)
+        XCTAssertEqual(preset.design?.light?.background, "#F2F0EB")
+        XCTAssertEqual(preset.design?.light?.surface, "#E9E5DC")
+        XCTAssertEqual(preset.design?.light?.foreground, "#1E3932")
+        XCTAssertEqual(preset.design?.light?.mutedForeground, "#556B63")
+        XCTAssertEqual(preset.design?.light?.border, "#D6D0C4")
+        XCTAssertEqual(preset.design?.dark?.background, "#11211D")
+        XCTAssertEqual(preset.design?.dark?.surface, "#1E3932")
+        XCTAssertEqual(preset.design?.dark?.foreground, "#F2F0EB")
+        XCTAssertEqual(preset.design?.dark?.mutedForeground, "#B0BEB7")
+        XCTAssertEqual(preset.design?.dark?.border, "#335248")
+        XCTAssertNil(preset.design?.gradient)
+        XCTAssertEqual(preset.design?.patterns, [])
+        XCTAssertEqual(preset.resolvedAccentHex(dark: false), 0x006241)
+        XCTAssertEqual(preset.resolvedAccentHex(dark: true), 0xCBA258)
+        XCTAssertEqual(preset.resolvedInkHex(dark: false), 0xF2F0EB)
+        XCTAssertEqual(preset.resolvedInkHex(dark: true), 0x1E3932)
+
+        try AmberThemePackTransfer.validate(preset)
+        try runtime.apply(preset)
+        XCTAssertTrue(preset.matches(runtime: runtime))
+        XCTAssertEqual(runtime.darkAccentHex, 0xCBA258)
+        XCTAssertEqual(runtime.darkAccentInkHex, 0x1E3932)
+
+        let light = UITraitCollection(userInterfaceStyle: .light)
+        let dark = UITraitCollection(userInterfaceStyle: .dark)
+        XCTAssertEqual(resolvedHex(AmberTheme.accent, traits: light), 0x006241)
+        XCTAssertEqual(resolvedHex(AmberTheme.accentInk, traits: light), 0xF2F0EB)
+        XCTAssertEqual(resolvedHex(AmberTheme.accentTint, traits: light), 0x006241)
+        XCTAssertEqual(resolvedHex(AmberTheme.focusRing, traits: light), 0x006241)
+        XCTAssertEqual(resolvedHex(AmberTheme.activeCard, traits: light), 0x006241)
+        XCTAssertEqual(resolvedHex(AmberTheme.avatarActive, traits: light), 0x006241)
+        XCTAssertEqual(resolvedHex(AmberTheme.avatarActiveInk, traits: light), 0x006241)
+        XCTAssertEqual(resolvedHex(AmberTheme.activeAvatarGlow, traits: light), 0x006241)
+
+        XCTAssertEqual(resolvedHex(AmberTheme.accent, traits: dark), 0xCBA258)
+        XCTAssertEqual(resolvedHex(AmberTheme.accentInk, traits: dark), 0x1E3932)
+        XCTAssertEqual(resolvedHex(AmberTheme.accentTint, traits: dark), 0xCBA258)
+        XCTAssertEqual(resolvedHex(AmberTheme.focusRing, traits: dark), 0xCBA258)
+        XCTAssertEqual(resolvedHex(AmberTheme.activeCard, traits: dark), 0xCBA258)
+        XCTAssertEqual(resolvedHex(AmberTheme.avatarActive, traits: dark), 0xCBA258)
+        XCTAssertEqual(resolvedHex(AmberTheme.avatarActiveInk, traits: dark), 0xCBA258)
+        XCTAssertEqual(resolvedHex(AmberTheme.activeAvatarGlow, traits: dark), 0xCBA258)
+
+        let tool = ChatActivityIslandState.activity(kind: .tool, title: "Tool", systemImage: "wrench", tint: .accent)
+        XCTAssertEqual(ChatActivityIslandMapping.glowSpec(for: tool, terminalHold: false, dark: false), .hue(hex: 0x006241))
+        XCTAssertEqual(ChatActivityIslandMapping.glowSpec(for: tool, terminalHold: false, dark: true), .hue(hex: 0xCBA258))
+
+        let lightMiniApp = IOSMiniAppThemeBridge.payload(runtime: runtime, dark: false)
+        XCTAssertEqual(lightMiniApp.background, "#F2F0EB")
+        XCTAssertEqual(lightMiniApp.primary, "#006241")
+        XCTAssertEqual(lightMiniApp.primaryInk, "#F2F0EB")
+        let darkMiniApp = IOSMiniAppThemeBridge.payload(runtime: runtime, dark: true)
+        XCTAssertEqual(darkMiniApp.background, "#11211D")
+        XCTAssertEqual(darkMiniApp.primary, "#CBA258")
+        XCTAssertEqual(darkMiniApp.primaryInk, "#1E3932")
+    }
+
+    func testDarkAccentFallbackAndNoBleedOnThemeOrAccentSwitch() throws {
+        let starbucks = try XCTUnwrap(
+            AmberArquielThemePresets.all.first { $0.id == "arquiel-starbucks-forest" }
+        )
+        let warmEditorial = try XCTUnwrap(
+            AmberArquielThemePresets.all.first { $0.id == "arquiel-warm-editorial" }
+        )
+        let darkAccentKey = "app.amber.ios.theme.darkAccentHex"
+        let darkInkKey = "app.amber.ios.theme.darkAccentInkHex"
+        let dark = UITraitCollection(userInterfaceStyle: .dark)
+
+        try runtime.apply(starbucks)
+        XCTAssertEqual(UserDefaults.standard.object(forKey: darkAccentKey) as? Int, 0xCBA258)
+        XCTAssertEqual(UserDefaults.standard.object(forKey: darkInkKey) as? Int, 0x1E3932)
+
+        // Switching to a preset without dark accent clears dark slots and falls back to accentHex/inkHex.
+        try runtime.apply(warmEditorial)
+        XCTAssertNil(runtime.darkAccentHex)
+        XCTAssertNil(runtime.darkAccentInkHex)
+        XCTAssertNil(UserDefaults.standard.object(forKey: darkAccentKey))
+        XCTAssertNil(UserDefaults.standard.object(forKey: darkInkKey))
+        XCTAssertTrue(warmEditorial.matches(runtime: runtime))
+        XCTAssertEqual(resolvedHex(AmberTheme.accent, traits: dark), 0xC96442)
+        XCTAssertEqual(resolvedHex(AmberTheme.accentInk, traits: dark), 0xFFFFFF)
+
+        // Switching to a builtin pack clears dark slots.
+        try runtime.apply(starbucks)
+        runtime.apply(AmberThemePack.builtins[0])
+        XCTAssertNil(runtime.darkAccentHex)
+        XCTAssertNil(runtime.darkAccentInkHex)
+        XCTAssertEqual(runtime.matchingPack?.id, AmberThemePack.builtins[0].id)
+
+        // Manually changing accent option clears dark slots and theme identity.
+        try runtime.apply(starbucks)
+        runtime.apply(.mistBlue)
+        XCTAssertNil(runtime.darkAccentHex)
+        XCTAssertNil(runtime.darkAccentInkHex)
+        XCTAssertNil(runtime.selectedThemeID)
+        XCTAssertEqual(resolvedHex(AmberTheme.accent, traits: dark), AmberAccentOption.mistBlue.accentHex)
+        XCTAssertEqual(resolvedHex(AmberTheme.accentInk, traits: dark), AmberAccentOption.mistBlue.inkHex)
+    }
+
+    func testDarkAccentImportExportCompatibilityAndValidation() throws {
+        let starbucks = try XCTUnwrap(
+            AmberArquielThemePresets.all.first { $0.id == "arquiel-starbucks-forest" }
+        )
+        try runtime.apply(starbucks)
+
+        let exportedData = try AmberThemePackTransfer.encode(AmberThemePackTransfer.document(from: runtime))
+        let decoded = try AmberThemePackTransfer.decode(exportedData)
+        XCTAssertEqual(decoded.darkAccentHex, "0xCBA258")
+        XCTAssertEqual(decoded.darkInkHex, "0x1E3932")
+
+        // Round-trip via apply matches the preset.
+        runtime.apply(AmberThemePack.builtins[0])
+        try runtime.apply(decoded)
+        XCTAssertTrue(starbucks.matches(runtime: runtime))
+
+        // Legacy v1 JSON without darkAccentHex/darkInkHex decodes cleanly as nil.
+        let legacyJSON = """
+        {
+          "format": "amber.theme.pack",
+          "version": 1,
+          "id": "legacy-no-dark-accent",
+          "displayName": "旧版配方",
+          "paper": "paper",
+          "accentHex": "#006241",
+          "inkHex": "#F2F0EB",
+          "canvasStyle": "flat",
+          "brandMark": "systemWordmark",
+          "shortcutIconStyle": "phosphorFill",
+          "chromeTypeface": "system"
+        }
+        """
+        let legacyDoc = try AmberThemePackTransfer.decode(Data(legacyJSON.utf8))
+        XCTAssertNil(legacyDoc.darkAccentHex)
+        XCTAssertNil(legacyDoc.darkInkHex)
+        try runtime.apply(legacyDoc)
+        XCTAssertNil(runtime.darkAccentHex)
+        XCTAssertNil(runtime.darkAccentInkHex)
+
+        // Invalid hex rejected.
+        var badHex = starbucks
+        badHex.darkAccentHex = "#ZZZZZZ"
+        XCTAssertThrowsError(try AmberThemePackTransfer.validate(badHex)) { error in
+            XCTAssertEqual(error as? AmberThemePackTransferError, .invalidHex("#ZZZZZZ"))
+        }
+
+        // Low contrast dark accent/ink pair rejected.
+        var lowContrast = starbucks
+        lowContrast.darkAccentHex = "#808080"
+        lowContrast.darkInkHex = "#909090"
+        XCTAssertThrowsError(try AmberThemePackTransfer.validate(lowContrast)) { error in
+            guard case .insufficientContrast = error as? AmberThemePackTransferError else {
+                return XCTFail("expected insufficientContrast, got \(error)")
+            }
+        }
     }
 
     private func source(_ relativePath: String) throws -> String {

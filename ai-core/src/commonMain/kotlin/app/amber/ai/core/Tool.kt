@@ -2215,8 +2215,9 @@ fun createThemePackImportToolDeclaration(): Tool = Tool(
         theme, including try-on) or an installed/builtin id from theme_pack_status. With `base_id`,
         every other field is a patch: omitted fields stay unchanged, and design/light/dark/gradient/
         components objects merge recursively. Supplying `patterns`, `gradient.colors`, or
-        `gradient.darkColors` replaces that whole array. `null` only clears optional design,
-        light/dark palette overrides, gradient, components, or a component property. A saved custom theme keeps its id and cannot
+        `gradient.darkColors` replaces that whole array. `null` clears optional design,
+        light/dark palette overrides, gradient, components, a component property, or either dark accent field.
+        A saved custom theme keeps its id and cannot
         be changed to another id. The first edit of a builtin derives a new custom id; use that
         returned id or `current` for later edits.
         Without `base_id`, create a new complete recipe and provide all nine fields: `id`,
@@ -2264,6 +2265,14 @@ fun createThemePackImportToolDeclaration(): Tool = Tool(
                 put("ink_hex", buildJsonObject {
                     put("type", "string")
                     put("description", "On-accent ink. Dark ink for bright accents; white/cream for dark accents.")
+                })
+                put("dark_accent_hex", buildJsonObject {
+                    put("type", buildJsonArray { add("string"); add("null") })
+                    put("description", "Optional dark-mode accent as #RRGGBB or 0xRRGGBB. Falls back to accent_hex.")
+                })
+                put("dark_ink_hex", buildJsonObject {
+                    put("type", buildJsonArray { add("string"); add("null") })
+                    put("description", "Optional dark-mode on-accent ink. Falls back to ink_hex. The resolved dark pair needs at least 3:1 contrast.")
                 })
                 put("canvas_style", buildJsonObject {
                     put("type", "string")

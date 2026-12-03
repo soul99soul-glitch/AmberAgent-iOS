@@ -10,6 +10,8 @@ final class IOSThemePackToolTests: XCTestCase {
     private var savedPaper: AmberThemeRuntime.Paper!
     private var savedAccent: UInt32 = 0
     private var savedInk: UInt32 = 0
+    private var savedDarkAccent: UInt32?
+    private var savedDarkInk: UInt32?
     private var savedCanvas: AmberCanvasStyle = .flat
     private var savedBrand: AmberBrandMarkStyle = .systemWordmark
     private var savedShortcut: AmberShortcutIconStyle = .phosphorFill
@@ -32,6 +34,8 @@ final class IOSThemePackToolTests: XCTestCase {
         savedPaper = runtime.paper
         savedAccent = runtime.accentHex
         savedInk = runtime.accentInkHex
+        savedDarkAccent = runtime.darkAccentHex
+        savedDarkInk = runtime.darkAccentInkHex
         savedCanvas = runtime.canvasStyle
         savedBrand = runtime.brandMarkStyle
         savedShortcut = runtime.shortcutIconStyle
@@ -56,6 +60,8 @@ final class IOSThemePackToolTests: XCTestCase {
         runtime.paper = savedPaper
         runtime.accentHex = savedAccent
         runtime.accentInkHex = savedInk
+        runtime.darkAccentHex = savedDarkAccent
+        runtime.darkAccentInkHex = savedDarkInk
         runtime.canvasStyle = savedCanvas
         runtime.brandMarkStyle = savedBrand
         runtime.shortcutIconStyle = savedShortcut
@@ -654,6 +660,52 @@ final class IOSThemePackToolTests: XCTestCase {
         defer { defaults.set(saved, forKey: IOSAppLanguagePreference.defaultsKey) }
         XCTAssertEqual(ChatToolStepModel(tool: makeTool("theme_pack_status")).title, "查看主题")
         XCTAssertEqual(ChatToolStepModel(tool: makeTool("theme_pack_import")).title, "试穿主题")
+    }
+
+    func testToolImportAndPatchSupportDarkAccentSlots() throws {
+        let library = makeLibrary()
+        let service = IOSThemePackToolService(runtime: runtime, library: library)
+
+        let created = try service.prepareImport(argumentsJSON: importJSON(
+            id: "starbucks-custom-tool",
+            displayName: "星巴克定制",
+            paper: "paper",
+            canvasStyle: "flat",
+            extra: [
+                "accent_hex": "#006241",
+                "ink_hex": "#F2F0EB",
+                "dark_accent_hex": "#CBA258",
+                "dark_ink_hex": "#1E3932",
+            ]
+        ))
+        XCTAssertEqual(created.darkAccentHex, "#CBA258")
+        XCTAssertEqual(created.darkInkHex, "#1E3932")
+        XCTAssertNil(created.design)
+        XCTAssertTrue(created.previewFollowsAppearance)
+        XCTAssertEqual(runtime.darkAccentHex, 0xCBA258)
+        XCTAssertEqual(runtime.darkAccentInkHex, 0x1E3932)
+
+        let status = parseJSON(service.status())
+        let tryOn = status["try_on"] as? [String: Any]
+        XCTAssertEqual(tryOn?["dark_accent_hex"] as? String, "#CBA258")
+        XCTAssertEqual(tryOn?["dark_ink_hex"] as? String, "#1E3932")
+
+        _ = try service.commitPreparedImport()
+        let cleared = try service.prepareImport(argumentsJSON: #"{"base_id":"starbucks-custom-tool","dark_accent_hex":null,"dark_ink_hex":null}"#)
+        XCTAssertNil(cleared.darkAccentHex)
+        XCTAssertNil(cleared.darkInkHex)
+        XCTAssertFalse(cleared.previewFollowsAppearance)
+        XCTAssertNil(runtime.darkAccentHex)
+        XCTAssertNil(runtime.darkAccentInkHex)
+        service.discardPreparedImport()
+        XCTAssertEqual(runtime.darkAccentHex, 0xCBA258)
+        XCTAssertEqual(runtime.darkAccentInkHex, 0x1E3932)
+
+        XCTAssertThrowsError(try service.prepareImport(argumentsJSON: importJSON(
+            id: "invalid-dark-accent", displayName: "无效深色", paper: "paper", canvasStyle: "flat",
+            extra: ["dark_accent_hex": 7]
+        )))
+        XCTAssertFalse(runtime.isTryOnActive)
     }
 
     private func makeTool(_ name: String) -> UIMessagePart.Tool {

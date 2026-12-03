@@ -9,12 +9,15 @@ struct VoiceCallTranscriptSheetTarget: Identifiable, Equatable, Sendable {
 }
 
 /// Compact timeline card rendered at the end of a voice call, replacing per-turn spoken bubbles
-/// with call duration, turn count, up to 2 lines of truncated transcript preview, and tap-to-open detail.
+/// with call duration, turn count, collapsible post-call summary bullets (or 2-line preview),
+/// extracted todo/memory badges, and tap-to-open full transcript detail.
 struct VoiceCallSummaryCardView: View {
     let card: VoiceCallSummaryCardModel
     let onTap: () -> Void
 
     @Environment(\.chatAgentDisplayNameOverride) private var agentDisplayNameOverride
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isSummaryExpanded = false
 
     private var resolvedAgentName: String {
         let base = agentDisplayNameOverride ?? AgentSoulStore.shared.displayName
@@ -29,9 +32,13 @@ struct VoiceCallSummaryCardView: View {
         return card.formattedDuration
     }
 
+    private var hasExpandableDigest: Bool {
+        !card.summaryPoints.isEmpty || !card.extractedTodos.isEmpty || !card.extractedMemories.isEmpty
+    }
+
     var body: some View {
-        Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: onTap) {
                 HStack(alignment: .center, spacing: 10) {
                     ZStack {
                         Circle()
@@ -43,7 +50,7 @@ struct VoiceCallSummaryCardView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("语音通话")
+                        Text(card.summaryPoints.isEmpty ? "语音通话" : "通话纪要")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(AmberTheme.foreground)
                             .lineLimit(1)
@@ -65,11 +72,103 @@ struct VoiceCallSummaryCardView: View {
                             .foregroundStyle(AmberTheme.muted2)
                     }
                 }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("点击查看完整语音通话记录")
 
-                if !card.previewLines.isEmpty {
-                    Divider()
-                        .overlay(AmberTheme.separator.opacity(0.65))
+            if !card.summaryPoints.isEmpty {
+                Divider()
+                    .overlay(AmberTheme.separator.opacity(0.65))
 
+                let visiblePoints = isSummaryExpanded ? card.summaryPoints : Array(card.summaryPoints.prefix(2))
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(visiblePoints.enumerated()), id: \.offset) { _, point in
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Circle()
+                                .fill(AmberTheme.accent.opacity(0.75))
+                                .frame(width: 4.5, height: 4.5)
+                                .offset(y: -1.5)
+                            Text(point)
+                                .font(.caption)
+                                .foregroundStyle(AmberTheme.foreground2)
+                                .lineLimit(isSummaryExpanded ? nil : 1)
+                                .fixedSize(horizontal: false, vertical: isSummaryExpanded)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+
+                    if isSummaryExpanded {
+                        if !card.extractedTodos.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(card.extractedTodos, id: \.self) { todo in
+                                    Label(todo, systemImage: "checklist")
+                                        .font(.caption2)
+                                        .foregroundStyle(AmberTheme.accent)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
+                        if !card.extractedMemories.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(card.extractedMemories, id: \.self) { memory in
+                                    Label(memory, systemImage: "sparkles")
+                                        .font(.caption2)
+                                        .foregroundStyle(AmberTheme.muted)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.top, 1)
+                        }
+                    }
+                }
+
+                if hasExpandableDigest {
+                    HStack(spacing: 8) {
+                        if !isSummaryExpanded {
+                            if !card.extractedTodos.isEmpty {
+                                Label("待办 +\(card.extractedTodos.count)", systemImage: "checklist")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(AmberTheme.accent)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(AmberTheme.accentTint, in: Capsule())
+                            }
+                            if !card.extractedMemories.isEmpty {
+                                Label("记忆 +\(card.extractedMemories.count)", systemImage: "sparkles")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(AmberTheme.foreground2)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(AmberTheme.surface2, in: Capsule())
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                                isSummaryExpanded.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(isSummaryExpanded ? "收起要点" : "展开纪要")
+                                    .font(.caption2.weight(.medium))
+                                Image(systemName: isSummaryExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                            }
+                            .foregroundStyle(AmberTheme.muted)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("chat.voiceCall.summaryCard.toggleExpand")
+                    }
+                }
+            } else if !card.previewLines.isEmpty {
+                Divider()
+                    .overlay(AmberTheme.separator.opacity(0.65))
+
+                Button(action: onTap) {
                     VStack(alignment: .leading, spacing: 5) {
                         ForEach(Array(card.previewLines.prefix(2).enumerated()), id: \.offset) { _, line in
                             HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -87,25 +186,25 @@ struct VoiceCallSummaryCardView: View {
                             }
                         }
                     }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(AmberTheme.surface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(AmberTheme.borderSoft, lineWidth: 0.75)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.985, haptic: .selection))
-        .accessibilityElement(children: .combine)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(AmberTheme.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(AmberTheme.borderSoft, lineWidth: 0.75)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.voiceCall.summaryCard")
-        .accessibilityHint("点击查看完整语音通话记录")
     }
 }
 
@@ -182,6 +281,37 @@ struct VoiceCallTranscriptSheetView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
+                        if !target.summary.summaryPoints.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("通话纪要")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(AmberTheme.accent)
+                                ForEach(Array(target.summary.summaryPoints.enumerated()), id: \.offset) { _, point in
+                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                        Circle()
+                                            .fill(AmberTheme.accent.opacity(0.75))
+                                            .frame(width: 4.5, height: 4.5)
+                                            .offset(y: -1.5)
+                                        Text(point)
+                                            .font(.footnote)
+                                            .foregroundStyle(AmberTheme.foreground)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(AmberTheme.surface)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(AmberTheme.borderSoft.opacity(0.8), lineWidth: 0.5)
+                            )
+                        }
+
                         ForEach(target.entries) { entry in
                             transcriptRow(entry)
                         }

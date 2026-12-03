@@ -70,29 +70,37 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
     private let voiceCallId: String?
     private let executionTarget: AmberComposerExecutionTarget
     private let isCloudMainDialogueActive: Bool
+    private let hostAvailabilityProvider: @MainActor () -> VoiceHostAvailability
     private var callbacks: VoiceCallTransportCallbacks?
 
     private var statusPollTask: Task<Void, Never>?
     private var remotePollTask: Task<Void, Never>?
     private var trackedAssistantMessageId: String?
+    private var remoteRequestId: String?
     private var localSlot: ChatAsyncTaskSlot?
     private(set) var finalLocalReply: String?
+    private var finalReplyIsVisible = false
     private var deliveredAssistantCharCount = 0
     private var lastObservedStatusLine: String?
     private var lastObservedActing = false
     private var isTurnActive = false
 
+    var hasActiveDelegation: Bool { isTurnActive }
+    var canCancelActiveDelegation: Bool { remoteRequestId == nil }
+
     init(
         viewModel: ChatViewModel,
         executionTarget: AmberComposerExecutionTarget,
         isCloudMainDialogueActive: Bool,
-        voiceCallId: String? = nil
+        voiceCallId: String? = nil,
+        hostAvailabilityProvider: (@MainActor () -> VoiceHostAvailability)? = nil
     ) {
         self.conversation = viewModel.currentRun.state
         self.voiceCallId = voiceCallId
         self.viewModel = viewModel
         self.executionTarget = executionTarget
         self.isCloudMainDialogueActive = isCloudMainDialogueActive
+        self.hostAvailabilityProvider = hostAvailabilityProvider ?? { VoiceHostAvailability.fromSharedGateway() }
     }
 
     func attach(callbacks: VoiceCallTransportCallbacks) {
@@ -107,6 +115,16 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
         try await submitUtteranceInternal(text, delegationItemId: delegationItemId)
     }
 
+    func steerActiveDelegation(_ instruction: String) -> Bool {
+        guard isTurnActive, let viewModel, viewModel.currentRun.state === conversation,
+              let localSlot, localSlot.isActiveOrQueued else {
+            return false
+        }
+        let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return viewModel.enqueueSteerMessage(text: trimmed, targetRunId: localSlot.runId, consumesComposer: false)
+    }
+
     private func submitUtteranceInternal(_ text: String, delegationItemId: String?) async throws {
         try Task.checkCancellation()
         guard let viewModel else { throw CodexRealtimeError.serverError(code: nil, message: "当前会话已关闭。") }
@@ -116,11 +134,29 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
         deliveredAssistantCharCount = 0
         trackedAssistantMessageId = nil
         finalLocalReply = nil
+        finalReplyIsVisible = false
         lastObservedStatusLine = nil
         lastObservedActing = false
 
-        if isCloudMainDialogueActive || executionTarget.endpointRole != nil {
-            try await submitRemoteUtterance(text, viewModel: viewModel, voiceCallId: delegationItemId == nil ? voiceCallId : nil)
+        // Per-delegation host intent routing without mutating persisted MacGatewayStore host selection.
+        let hostDecision = VoiceHostIntentRouter.resolve(
+            utterance: text,
+            defaultTarget: executionTarget,
+            defaultCloudMainDialogue: isCloudMainDialogueActive,
+            availability: hostAvailabilityProvider()
+        )
+        if let unavailableNotice = hostDecision.unavailableNotice {
+            callbacks?.onHostNotice?(unavailableNotice)
+        }
+
+        if hostDecision.useCloudMainDialogue || hostDecision.target.endpointRole != nil {
+            try await submitRemoteUtterance(
+                text,
+                viewModel: viewModel,
+                target: hostDecision.target,
+                useCloudMainDialogue: hostDecision.useCloudMainDialogue,
+                voiceCallId: delegationItemId == nil ? voiceCallId : nil
+            )
             return
         }
 
@@ -142,6 +178,7 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
         statusPollTask = nil
         remotePollTask?.cancel()
         remotePollTask = nil
+        remoteRequestId = nil
         trackedAssistantMessageId = nil
         deliveredAssistantCharCount = 0
         if let runToCancel {
@@ -184,9 +221,12 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
                 trackedAssistantMessageId = msgId
                 deliveredAssistantCharCount = 0
             }
-            let fullText = assistant.parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n")
+            let fullText = stripAssistantBubbleSplitMarkers(text: assistant.parts.compactMap {
+                ($0 as? UIMessagePart.Text)?.text
+            }.joined(separator: "\n"))
             finalLocalReply = fullText
-            if fullText.count > deliveredAssistantCharCount {
+            finalReplyIsVisible = !ChatMessageProjector.isVoiceCallTranscript(assistant)
+            if voiceCallId == nil, fullText.count > deliveredAssistantCharCount {
                 let startIdx = fullText.index(fullText.startIndex, offsetBy: deliveredAssistantCharCount)
                 let delta = String(fullText[startIdx...])
                 deliveredAssistantCharCount = fullText.count
@@ -249,6 +289,10 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
         isTurnActive = false
         cleanupObservers()
         callbacks?.onStatusChanged(nil, false)
+        if voiceCallId != nil, let finalLocalReply, !finalLocalReply.isEmpty {
+            let speech = VoiceDualTrackFormatter.format(finalLocalReply, producedVisibleTimelineReply: finalReplyIsVisible)
+            callbacks?.onAssistantTextDelta(speech.spokenSummary)
+        }
         callbacks?.onAssistantTurnCompleted()
     }
 
@@ -261,16 +305,24 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
 
     // MARK: - Mac / Cloud Target Support
 
-    private func submitRemoteUtterance(_ text: String, viewModel: ChatViewModel, voiceCallId: String?) async throws {
+    private func submitRemoteUtterance(
+        _ text: String,
+        viewModel: ChatViewModel,
+        target: AmberComposerExecutionTarget,
+        useCloudMainDialogue: Bool,
+        voiceCallId: String?
+    ) async throws {
         let gateway = MacGatewayStore.shared
-        let role = isCloudMainDialogueActive ? nil : executionTarget.endpointRole
+        let role = useCloudMainDialogue ? nil : target.endpointRole
         let store = role.map { gateway.slot(for: $0) } ?? gateway
         let spokenPrompt = "（语音通话）\(text)"
         let baselineSeq = store.cloudDialogueEvents.map(\.seq).max() ?? 0
         let requestId = UUID().uuidString.lowercased()
+        remoteRequestId = requestId
         let result: Result<MacGatewayCloudDialogueReceipt, Error>
 
-        callbacks?.onStatusChanged("正在转交 \(executionTarget.shortTitle) 处理…", true)
+        let targetTitle = useCloudMainDialogue ? "云端" : target.shortTitle
+        callbacks?.onStatusChanged("正在转交 \(targetTitle) 处理…", true)
 
         if let voiceCallId {
             viewModel.appendRealtimeVoiceTranscriptMessage(role: .user, text: text, voiceCallId: voiceCallId, in: conversation)
@@ -278,6 +330,7 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
         if let role {
             guard let convId = conversation.conversationId?.toHexDashString() else {
                 isTurnActive = false
+                remoteRequestId = nil
                 callbacks?.onAssistantTurnFailed("当前会话未就绪，无法委派到 \(role.displayName)。")
                 return
             }
@@ -296,19 +349,25 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
                 replyTo: nil
             )
         }
-        guard !Task.isCancelled, isTurnActive else { return }
-        let receipt = try result.get()
+        guard !Task.isCancelled, remoteRequestId == requestId else { return }
+        guard case .success(let receipt) = result else {
+            isTurnActive = false
+            remoteRequestId = nil
+            _ = try result.get()
+            return
+        }
 
         remotePollTask = Task { @MainActor [weak self] in
             let deadline = Date().addingTimeInterval(90)
             while !Task.isCancelled && Date() < deadline {
-                guard let self, self.isTurnActive else { return }
+                guard let self, self.remoteRequestId == requestId else { return }
                 _ = await store.pollCloudDialogueEvents()
-                guard !Task.isCancelled, self.isTurnActive else { return }
+                guard !Task.isCancelled, self.remoteRequestId == requestId else { return }
                 if let event = store.cloudDialogueEvents.first(where: {
                     $0.seq > baselineSeq && Self.isReply($0, to: receipt)
                 }) {
                     self.isTurnActive = false
+                    self.remoteRequestId = nil
                     self.callbacks?.onStatusChanged(nil, false)
                     let text = stripAssistantBubbleSplitMarkers(text: event.text)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -318,15 +377,18 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
                         if let voiceCallId {
                             viewModel.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: text, voiceCallId: voiceCallId, in: self.conversation)
                         }
-                        self.callbacks?.onAssistantTextDelta(text)
+                        let speech = voiceCallId == nil ? text
+                            : VoiceDualTrackFormatter.format(text, producedVisibleTimelineReply: true).spokenSummary
+                        self.callbacks?.onAssistantTextDelta(speech)
                         self.callbacks?.onAssistantTurnCompleted()
                     }
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(900))
             }
-            if let self, !Task.isCancelled, self.isTurnActive {
+            if let self, !Task.isCancelled, self.remoteRequestId == requestId {
                 self.isTurnActive = false
+                self.remoteRequestId = nil
                 self.callbacks?.onStatusChanged(nil, false)
                 self.callbacks?.onAssistantTurnFailed("远端回复超时，完整结果稍后会同步到聊天记录。")
             }
@@ -564,6 +626,8 @@ final class VoiceCallSession {
     var isPushToTalkActive = false
     var agentDisplayName = AgentSoulStore.defaultDisplayName
     var executionTargetLabel = "本机"
+    /// Active pending tool approval or `ask_user` gate observed during the call.
+    var activePendingInteraction: VoicePendingInteraction?
 
     var isRealtimeFullDuplex: Bool {
         activeCallUsesFullDuplexAudio || transport?.handlesFullDuplexAudio == true
@@ -582,6 +646,8 @@ final class VoiceCallSession {
     @ObservationIgnored private let ttsPlayer: IOSTTSPlayer
     @ObservationIgnored private let soulStore: AgentSoulStore
     @ObservationIgnored private let specialistBotStore: SpecialistBotStore
+    @ObservationIgnored private let postCallTodoStore: PersonalTodoStore
+    @ObservationIgnored private let postCallDigestEnabled: Bool
     @ObservationIgnored private let reconnectBackoffSeconds: [TimeInterval]
     @ObservationIgnored private var asrService: (any VoiceASRServiceProtocol)?
     @ObservationIgnored private var transport: (any VoiceCallTransport)?
@@ -605,12 +671,16 @@ final class VoiceCallSession {
     @ObservationIgnored private var submitTurnTask: Task<Void, Never>?
     @ObservationIgnored private var interruptionRecoveryTask: Task<Void, Never>?
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var interactionMonitorTask: Task<Void, Never>?
+    @ObservationIgnored private weak var callImageSlot: ChatAsyncTaskSlot?
+    @ObservationIgnored private var isAwaitingCallImageReply = false
     @ObservationIgnored private var reconnectAttemptError: String?
     @ObservationIgnored private var isAudioSessionInterrupted = false
     @ObservationIgnored private var resumeAudioAfterStart = false
     @ObservationIgnored private var customASRFactory: ((IOSVoiceASRMode) -> any VoiceASRServiceProtocol)?
     @ObservationIgnored private var customTransportFactory: (() -> any VoiceCallTransport)?
     @ObservationIgnored private var customRealtimeTransportFactory: ((RealtimeVoiceTransportBuildContext) -> any VoiceCallTransport)?
+    @ObservationIgnored private var hostAvailabilityProvider: (@MainActor () -> VoiceHostAvailability)?
     @ObservationIgnored private var memoryRecordsProvider: (() -> [MemoryRecord])?
     @ObservationIgnored private var memoryProfileProvider: (() -> IOSMemoryProfile?)?
     @ObservationIgnored private var allowsGlobalMemoryProvider: ((String?) -> Bool)?
@@ -628,6 +698,15 @@ final class VoiceCallSession {
     @ObservationIgnored private var realtimeAssistantBuffer = ""
     @ObservationIgnored private var isDelegationInFlight = false
     @ObservationIgnored private var realtimeAcknowledgementBuffer = ""
+    @ObservationIgnored private var announcedInteractionIds: Set<String> = []
+    @ObservationIgnored private var highRiskSecondConfirmInteractionId: String?
+    @ObservationIgnored private var didBeginUserUtterance = false
+    @ObservationIgnored private var interactionAtSpeechStart: VoicePendingInteraction?
+    @ObservationIgnored private var lastRealtimeMicActivity: TimeInterval?
+    @ObservationIgnored private var realtimeMicWasActive = false
+    @ObservationIgnored private var suppressRealtimeDelegationForUserTurn = false
+    @ObservationIgnored private var isSpeakingInteractionPrompt = false
+    @ObservationIgnored private var reconnectingTransport: CodexRealtimeVoiceTransport?
 
     var isActive: Bool { phase.isActive }
     var keepsCallSurfaceVisible: Bool { phase.keepsCallSurfaceVisible }
@@ -644,8 +723,11 @@ final class VoiceCallSession {
         asrFactory: ((IOSVoiceASRMode) -> any VoiceASRServiceProtocol)? = nil,
         transportFactory: (() -> any VoiceCallTransport)? = nil,
         realtimeTransportFactory: ((RealtimeVoiceTransportBuildContext) -> any VoiceCallTransport)? = nil,
+        hostAvailabilityProvider: (@MainActor () -> VoiceHostAvailability)? = nil,
         soulStore: AgentSoulStore = .shared,
         specialistBotStore: SpecialistBotStore = .shared,
+        postCallTodoStore: PersonalTodoStore = .shared,
+        postCallDigestEnabled: Bool? = nil,
         memoryRecordsProvider: (() -> [MemoryRecord])? = nil,
         memoryProfileProvider: (() -> IOSMemoryProfile?)? = nil,
         allowsGlobalMemoryProvider: ((String?) -> Bool)? = nil,
@@ -659,8 +741,11 @@ final class VoiceCallSession {
         self.customASRFactory = asrFactory
         self.customTransportFactory = transportFactory
         self.customRealtimeTransportFactory = realtimeTransportFactory
+        self.hostAvailabilityProvider = hostAvailabilityProvider
         self.soulStore = soulStore
         self.specialistBotStore = specialistBotStore
+        self.postCallTodoStore = postCallTodoStore
+        self.postCallDigestEnabled = postCallDigestEnabled ?? (NSClassFromString("XCTestCase") == nil)
         self.memoryRecordsProvider = memoryRecordsProvider
         self.memoryProfileProvider = memoryProfileProvider
         self.allowsGlobalMemoryProvider = allowsGlobalMemoryProvider
@@ -714,6 +799,18 @@ final class VoiceCallSession {
         realtimeAssistantBuffer = ""
         isDelegationInFlight = false
         realtimeAcknowledgementBuffer = ""
+        activePendingInteraction = nil
+        announcedInteractionIds.removeAll()
+        highRiskSecondConfirmInteractionId = nil
+        resetUserUtterance()
+        suppressRealtimeDelegationForUserTurn = false
+        lastRealtimeMicActivity = nil
+        realtimeMicWasActive = false
+        isSpeakingInteractionPrompt = false
+        reconnectingTransport = nil
+        interactionMonitorTask?.cancel()
+        interactionMonitorTask = nil
+        finishCallImageHandoff()
         presentationMode = .inlineTalkBar
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -807,6 +904,7 @@ final class VoiceCallSession {
 
             callStartedAt = Date()
             startDurationTimer()
+            startInteractionMonitor(generation: generation)
             if phase == .connecting { phase = .listening }
             readyHapticToken &+= 1
             return
@@ -839,6 +937,7 @@ final class VoiceCallSession {
 
         callStartedAt = Date()
         startDurationTimer()
+        startInteractionMonitor(generation: generation)
         enterListeningState()
         readyHapticToken &+= 1
         if resumeAudioAfterStart {
@@ -909,16 +1008,17 @@ final class VoiceCallSession {
         let finalTurns = turnCount
         cleanupRuntimeState(appendTimelineSummary: shouldAppendSummary, durationSeconds: finalDuration, turns: finalTurns)
         phase = .ended
+        let generation = callGeneration
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
-            if self?.phase == .ended {
-                self?.phase = .idle
-            }
+            guard let self, self.callGeneration == generation, self.phase == .ended else { return }
+            self.phase = .idle
         }
     }
 
     func toggleMute() {
         isMuted.toggle()
+        if isMuted { resetUserUtterance() }
         if isRealtimeFullDuplex {
             transport?.setInputMuted(isMuted)
             if isMuted && phase == .hearing {
@@ -937,8 +1037,8 @@ final class VoiceCallSession {
             }
         } else if phase == .speaking {
             updateSpeakingASR()
-        } else if phase.acceptsUserSpeech && interruptMode != .pushToTalk {
-            startASR()
+        } else {
+            resumeCascadedCapture()
         }
     }
 
@@ -986,7 +1086,8 @@ final class VoiceCallSession {
 
     func beginPushToTalk() {
         guard isActive, phase != .connecting, phase != .reconnecting, !isAudioSessionInterrupted else { return }
-        if phase == .speaking || phase == .thinking || phase == .acting {
+        guard !isSpeakingInteractionPrompt else { return }
+        if phase == .speaking || ((phase == .thinking || phase == .acting) && transport?.hasActiveDelegation != true) {
             interruptAndListen(startASRNatively: false)
         }
         isPushToTalkActive = true
@@ -995,6 +1096,7 @@ final class VoiceCallSession {
         liveUserTranscript = ""
         phase = .hearing
         startASR()
+        captureInteractionAtSpeechStart()
     }
 
     func endPushToTalk() {
@@ -1003,7 +1105,7 @@ final class VoiceCallSession {
         asrService?.commitNow()
     }
 
-    /// Barge-in: 50ms fade-out TTS, cancel current agent generation, show brief ~1.4s
+    /// Barge-in: fade out speech and keep an active task available for a spoken follow-up.
     /// `.interrupted` cue while immediately re-opening ASR to hear the user.
     func interruptAndListen(startASRNatively: Bool = true) {
         guard phase == .speaking || phase == .thinking || phase == .acting else { return }
@@ -1011,12 +1113,12 @@ final class VoiceCallSession {
         thinkingCueTask = nil
         interruptedSettleTask?.cancel()
         interruptedSettleTask = nil
+        let preservesDelegation = transport?.hasActiveDelegation == true
 
         if isRealtimeFullDuplex {
             phase = .interrupted
             interruptedHapticToken &+= 1
-            submitTurnTask?.cancel()
-            transport?.cancelCurrentTurn()
+            if !preservesDelegation { transport?.cancelCurrentTurn() }
             activeStatusLine = nil
             liveAgentCaption = ""
             liveUserTranscript = ""
@@ -1032,9 +1134,12 @@ final class VoiceCallSession {
         phase = .interrupted
         interruptedHapticToken &+= 1
         isTTSStillPlaying = false
+        isSpeakingInteractionPrompt = false
         ttsPlayer.interrupt(fadeOutMs: VoiceBargeInPolicy.interruptFadeOutMs)
-        submitTurnTask?.cancel()
-        transport?.cancelCurrentTurn()
+        if !preservesDelegation {
+            submitTurnTask?.cancel()
+            transport?.cancelCurrentTurn()
+        }
         activeStatusLine = nil
         liveAgentCaption = ""
         liveUserTranscript = ""
@@ -1058,12 +1163,70 @@ final class VoiceCallSession {
         permissionChecker.openAppSettings()
     }
 
-    /// Handles a committed user transcript with backchannel guard and explicit stop-command handling.
+    /// Handles a committed user transcript with verbal approval / `ask_user` resolution,
+    /// active-delegation 3-state routing, backchannel guard, and explicit stop-command handling.
     func handleCommittedUserTranscript(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isActive, !isAudioSessionInterrupted, !trimmed.isEmpty else { return }
+        defer { resetUserUtterance() }
+        guard isActive, !isMuted, !isAudioSessionInterrupted, !isSpeakingInteractionPrompt, !trimmed.isEmpty else { return }
 
-        // Explicit stop command ("停" / "先别发了") immediately aborts without spawning a new turn.
+        let interaction = interactionAtSpeechStart
+        resetUserUtterance()
+        if phase == .hearing, transport?.hasActiveDelegation == true {
+            phase = .acting
+        }
+        if tryResolvePendingInteraction(withUtterance: trimmed, boundTo: interaction) {
+            if let viewModel = boundViewModel, let callConversation,
+               viewModel.appendRealtimeVoiceTranscriptMessage(role: .user, text: trimmed, voiceCallId: activeCallId, in: callConversation) != nil {
+                turnCount += 1
+            }
+            return
+        }
+
+        if transport?.hasActiveDelegation == true {
+            let route = VoiceActiveDelegationRouter.route(utterance: trimmed)
+            switch route {
+            case .cancel:
+                guard transport?.canCancelActiveDelegation != false else {
+                    speakTransientPrompt("这项远端任务请在任务卡上停止。")
+                    return
+                }
+                thinkingCueTask?.cancel()
+                thinkingCueTask = nil
+                interruptedSettleTask?.cancel()
+                interruptedSettleTask = nil
+                ttsPlayer.interrupt(fadeOutMs: VoiceBargeInPolicy.interruptFadeOutMs)
+                submitTurnTask?.cancel()
+                transport?.cancelCurrentTurn()
+                liveUserTranscript = trimmed
+                liveAgentCaption = ""
+                activeStatusLine = "已停止"
+                interruptedHapticToken &+= 1
+                enterListeningState()
+                return
+            case .steer(let instruction):
+                if transport?.steerActiveDelegation(instruction) == true {
+                    liveUserTranscript = trimmed
+                    activeStatusLine = "已补充要求，继续处理中…"
+                    showTransientFallbackNotice("已将你的补充要求加入正在执行的任务")
+                } else {
+                    speakTransientPrompt("当前任务无法中途调整，会继续处理原请求。")
+                    return
+                }
+                resumeCascadedCapture()
+                return
+            case .sideChat:
+                liveUserTranscript = trimmed
+                if VoiceBargeInPolicy.isLightweightBackchannel(trimmed) {
+                    resumeCascadedCapture()
+                } else {
+                    speakTransientPrompt(activeStatusLine ?? "后台任务还在继续。")
+                }
+                return
+            }
+        }
+
+        // 3. Explicit stop command ("停" / "先别发了") immediately aborts without spawning a new turn.
         if VoiceBargeInPolicy.isExplicitStopCommand(trimmed) {
             thinkingCueTask?.cancel()
             thinkingCueTask = nil
@@ -1116,7 +1279,35 @@ final class VoiceCallSession {
         isTTSStillPlaying = false
         updatePipelineSpeakingGate()
 
-        // Start TTS streaming session immediately so first sentence chunk speaks with minimal latency.
+        // Prevent awkward dead silence when tools or reasoning take > 2.2s.
+        thinkingCueTask?.cancel()
+        thinkingCueTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(2200))
+            guard let self, !Task.isCancelled,
+                  (self.phase == .thinking || self.phase == .acting),
+                  !self.hasReceivedTextInCurrentTurn, !self.isSpeakingInteractionPrompt else { return }
+            self.audioPipeline.playSubtleThinkingCue()
+            if self.activeStatusLine == nil {
+                self.activeStatusLine = "正在为你查一下…"
+            }
+        }
+
+        submitTurnTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            do {
+                try await self.transport?.submitUserUtterance(trimmed)
+                if !Task.isCancelled, self.transport?.hasActiveDelegation == true, !self.didBeginUserUtterance {
+                    self.resumeCascadedCapture()
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.handleAssistantTurnFailed(error.localizedDescription)
+            }
+        }
+    }
+
+    private func beginReplySpeech() {
+        let generation = callGeneration
         let store = boundSettingsStore ?? IOSSharedSettingsStore()
         let profile = store.activeTtsProfile()
         let apiKey = store.resolvedTtsApiKey(for: profile)
@@ -1129,34 +1320,13 @@ final class VoiceCallSession {
             language: speechLanguageCode,
             manageAudioKeepAlive: false
         ) { [weak self] in
-            self?.handleTTSPlaybackFinishedAll()
+            guard let self, self.callGeneration == generation else { return }
+            self.handleTTSPlaybackFinishedAll()
         }
         if let notice = ttsPlayer.fallbackNotice {
             fallbackNotice = notice
         }
 
-        // Prevent awkward dead silence when tools or reasoning take > 2.2s.
-        thinkingCueTask?.cancel()
-        thinkingCueTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(2200))
-            guard let self, !Task.isCancelled,
-                  (self.phase == .thinking || self.phase == .acting),
-                  !self.hasReceivedTextInCurrentTurn else { return }
-            self.audioPipeline.playSubtleThinkingCue()
-            if self.activeStatusLine == nil {
-                self.activeStatusLine = "正在为你查一下…"
-            }
-        }
-
-        submitTurnTask = Task { @MainActor [weak self] in
-            guard let self, !Task.isCancelled else { return }
-            do {
-                try await self.transport?.submitUserUtterance(trimmed)
-            } catch {
-                guard !Task.isCancelled else { return }
-                self.handleAssistantTurnFailed(error.localizedDescription)
-            }
-        }
     }
 
     // MARK: - Internal Event Handling
@@ -1184,10 +1354,20 @@ final class VoiceCallSession {
     }
 
     private func startASR() {
-        guard !isAudioSessionInterrupted else { return }
+        guard !isAudioSessionInterrupted, !isSpeakingInteractionPrompt else { return }
         asrRestartTask?.cancel()
         detectedBargeIn = false
+        resetUserUtterance()
         asrService?.startListening(languageCode: speechLanguageCode)
+    }
+
+    private var acceptsCascadedSpeech: Bool {
+        phase.acceptsUserSpeech || isSpeakingASRActive ||
+            ((phase == .thinking || phase == .acting) && (transport?.hasActiveDelegation == true || activePendingInteraction != nil))
+    }
+
+    private func resumeCascadedCapture() {
+        if !isMuted && interruptMode != .pushToTalk && acceptsCascadedSpeech { startASR() }
     }
 
     private func updateSpeakingASR() {
@@ -1224,6 +1404,12 @@ final class VoiceCallSession {
 
     private func handleRealtimeUserTranscriptDelta(_ delta: String, id _: String?) {
         guard isActive, !delta.isEmpty else { return }
+        if !didBeginUserUtterance, !isMuted, !isAudioSessionInterrupted {
+            suppressRealtimeDelegationForUserTurn = false
+            // Transcription may arrive after the user has handled a card on-screen.
+            // A caption without local mic onset cannot authorize a pending decision.
+            didBeginUserUtterance = true
+        }
         clearFallbackNotice()
         interruptedSettleTask?.cancel()
         interruptedSettleTask = nil
@@ -1244,6 +1430,8 @@ final class VoiceCallSession {
         liveUserTranscript = ""
         let existingUserMsgId = provisionalUserMessageId
         provisionalUserMessageId = nil
+        let interaction = interactionAtSpeechStart
+        resetUserUtterance()
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedText = trimmed.isEmpty ? buffered.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
         if phase != .reconnecting {
@@ -1266,6 +1454,41 @@ final class VoiceCallSession {
                     voiceCallId: activeCallId,
                     in: callConversation
                 )
+            }
+        }
+
+        // 1. Check if this spoken turn answers a pending tool approval or `ask_user` gate.
+        guard !isMuted, !isAudioSessionInterrupted, phase != .reconnecting else { return }
+        suppressRealtimeDelegationForUserTurn = tryResolvePendingInteraction(withUtterance: resolvedText, boundTo: interaction)
+        if suppressRealtimeDelegationForUserTurn {
+            return
+        }
+
+        // 2. While a main-brain delegation is running in the background, classify user speech
+        // into cancel / steer / sideChat without interrupting background work on casual chatter.
+        if isDelegationInFlight, transport?.hasActiveDelegation == true {
+            suppressRealtimeDelegationForUserTurn = true
+            let route = VoiceActiveDelegationRouter.route(utterance: resolvedText)
+            switch route {
+            case .cancel:
+                guard transport?.canCancelActiveDelegation != false else {
+                    deliverInteractionFeedback("这项远端任务请在任务卡上停止。")
+                    return
+                }
+                transport?.cancelCurrentTurn()
+                isDelegationInFlight = false
+                activeStatusLine = "已停止任务"
+                deliverInteractionFeedback("已停止任务。")
+            case .steer(let instruction):
+                if transport?.steerActiveDelegation(instruction) == true {
+                    activeStatusLine = "已补充要求，继续处理中…"
+                    sendRealtimeContext("用户的补充要求已加入正在执行的任务，请简短回应。", channel: .commentary)
+                } else {
+                    deliverInteractionFeedback("当前任务无法中途调整，会继续处理原请求。")
+                }
+            case .sideChat:
+                // Leave background delegation running undisturbed while voice model chats naturally.
+                break
             }
         }
     }
@@ -1331,17 +1554,17 @@ final class VoiceCallSession {
             return
         }
 
-        flushPendingRealtimeTranscriptsOnDisconnect()
+        flushPendingRealtimeTranscriptsOnDisconnect(preserveDelegationState: true)
         if reconnectTask != nil {
             reconnectAttemptError = reason
-            detachRealtimeTransport()
+            detachRealtimeTransportForReconnect()
             return
         }
         startRealtimeAutoReconnect(initialReason: reason)
     }
 
     private func finishRealtimeDisconnect(_ reason: String) {
-        if isRealtimeFullDuplex { flushPendingRealtimeTranscriptsOnDisconnect() }
+        if isRealtimeFullDuplex { flushPendingRealtimeTranscriptsOnDisconnect(preserveDelegationState: false) }
         cleanupRuntimeState(
             appendTimelineSummary: turnCount > 0,
             durationSeconds: elapsedSeconds,
@@ -1355,7 +1578,11 @@ final class VoiceCallSession {
     /// Safely persists any in-flight spoken user or assistant fragment before tearing down
     /// the dropped transport so reconnect `initial_items` never loses the last half-sentence
     /// and never produces duplicate bubbles.
-    private func flushPendingRealtimeTranscriptsOnDisconnect() {
+    private func flushPendingRealtimeTranscriptsOnDisconnect(preserveDelegationState: Bool = false) {
+        resetUserUtterance()
+        suppressRealtimeDelegationForUserTurn = false
+        lastRealtimeMicActivity = nil
+        realtimeMicWasActive = false
         persistProvisionalUserTranscript()
         pendingUserTranscript = ""
         provisionalUserMessageId = nil
@@ -1365,7 +1592,9 @@ final class VoiceCallSession {
         realtimeAcknowledgementBuffer = ""
         realtimeAssistantBuffer = ""
         liveAgentCaption = ""
-        isDelegationInFlight = false
+        if !preserveDelegationState {
+            isDelegationInFlight = false
+        }
     }
 
     private func startRealtimeAutoReconnect(initialReason: String) {
@@ -1388,7 +1617,7 @@ final class VoiceCallSession {
         }
         // The cue acquires its audio-session activation before the old transport releases its own.
         cuePlayer.play(.reconnecting)
-        detachRealtimeTransport()
+        detachRealtimeTransportForReconnect()
         gracefulHangup.reset()
         levelMeter.inputLevel = 0
         levelMeter.outputLevel = 0
@@ -1444,9 +1673,11 @@ final class VoiceCallSession {
                         return
                     }
                     self.reconnectTask = nil
+                    self.reconnectingTransport = nil
                     self.teardownHandle?.endReconnectBackgroundTask()
                     self.activeStatusLine = nil
                     self.errorMessage = nil
+                    self.isDelegationInFlight = nextTransport.hasActiveDelegation
                     if self.isDelegationInFlight {
                         self.phase = .acting
                     } else if !self.realtimeAssistantBuffer.isEmpty {
@@ -1464,8 +1695,8 @@ final class VoiceCallSession {
                         return
                     }
                     if self.transport === nextTransport {
-                        self.flushPendingRealtimeTranscriptsOnDisconnect()
-                        self.detachRealtimeTransport()
+                        self.flushPendingRealtimeTranscriptsOnDisconnect(preserveDelegationState: true)
+                        self.detachRealtimeTransportForReconnect()
                     }
                     lastErrorMessage = self.reconnectAttemptError ?? error.localizedDescription
                     if self.reconnectAttemptError == nil, !VoiceCallReconnectPolicy.isRecoverable(error: error) {
@@ -1484,12 +1715,13 @@ final class VoiceCallSession {
         }
     }
 
-    private func detachRealtimeTransport() {
+    private func detachRealtimeTransportForReconnect() {
         transportGeneration &+= 1
         let detachedTransport = transport
         transport = nil
-        teardownHandle?.transport = nil
-        detachedTransport?.stop()
+        reconnectingTransport = detachedTransport as? CodexRealtimeVoiceTransport
+        teardownHandle?.transport = reconnectingTransport
+        detachedTransport?.stopForReconnect()
     }
 
     private func makeRealtimeTransportBuildContext(
@@ -1512,10 +1744,33 @@ final class VoiceCallSession {
             records: memoryRecordsProvider?(),
             profile: memoryProfileProvider?()
         )
+        let reconnectPendingState: VoiceReconnectPendingStateSummary?
+        if isReconnect {
+            let pending = callConversation.flatMap { VoicePendingInteraction.extract(from: $0) }
+            let recentHighlights: [String]
+            if let callId = activeCallId, let callConversation {
+                let entries = ChatVoiceCallMetadata.transcriptEntries(forCallId: callId, in: callConversation.messages)
+                recentHighlights = entries.suffix(2).map { entry in
+                    let who = entry.isUser ? "用户" : agentDisplayName
+                    return "\(who)说：\(String(VoiceDualTrackFormatter.stripFormatting(entry.text).prefix(48)))"
+                }
+            } else {
+                recentHighlights = []
+            }
+            let summary = VoiceReconnectPendingStateSummary(
+                pendingInteractionPrompt: pending?.spokenAnnouncementPrompt(),
+                activeDelegationPrompt: reconnectingTransport?.activeDelegationPrompt,
+                recentTurnHighlights: recentHighlights
+            )
+            reconnectPendingState = summary.isEmpty ? nil : summary
+        } else {
+            reconnectPendingState = nil
+        }
         let instructions = CodexRealtimePromptBuilder.buildInstructions(
             persona: persona,
             memoryContext: memoryContext,
-            isReconnectContinuation: isReconnect
+            isReconnectContinuation: isReconnect,
+            reconnectPendingState: reconnectPendingState
         )
         let initialItems = CodexRealtimePromptBuilder.buildInitialItems(from: viewModel.messages)
         return RealtimeVoiceTransportBuildContext(
@@ -1547,6 +1802,15 @@ final class VoiceCallSession {
             return customRealtimeTransportFactory(context)
         }
         if sharedSettings.voiceSettings.callEngineMode == .codexRealtime || isReconnect {
+            let context = makeRealtimeTransportBuildContext(
+                viewModel: viewModel,
+                sharedSettings: sharedSettings,
+                isReconnect: isReconnect
+            )
+            if isReconnect, let reconnectingTransport {
+                reconnectingTransport.prepareToReconnect(with: context)
+                return reconnectingTransport
+            }
             let credentialProvider = IOSCodexRealtimeCredentialProvider(settingsStore: sharedSettings)
             let signalingClient = CodexRealtimeSignalingClient(credentialProvider: credentialProvider)
             let conversationID = activeConversationId
@@ -1564,12 +1828,12 @@ final class VoiceCallSession {
                 viewModel: viewModel,
                 executionTarget: executionTarget,
                 isCloudMainDialogueActive: isCloudMainDialogueActive,
-                localHangupForRemoteHost: localHangup
-            )
-            let context = makeRealtimeTransportBuildContext(
-                viewModel: viewModel,
-                sharedSettings: sharedSettings,
-                isReconnect: isReconnect
+                hostAvailabilityProvider: hostAvailabilityProvider,
+                localHangupForRemoteHost: localHangup,
+                onHostNotice: { [weak self] notice in
+                    guard let self, self.callGeneration == generation else { return }
+                    self.handleHostRoutingNotice(notice)
+                }
             )
             return CodexRealtimeVoiceTransport(
                 signalingClient: signalingClient,
@@ -1583,7 +1847,8 @@ final class VoiceCallSession {
             viewModel: viewModel,
             executionTarget: executionTarget,
             isCloudMainDialogueActive: isCloudMainDialogueActive,
-            voiceCallId: activeCallId
+            voiceCallId: activeCallId,
+            hostAvailabilityProvider: hostAvailabilityProvider
         )
     }
 
@@ -1631,6 +1896,7 @@ final class VoiceCallSession {
                 self.levelMeter.outputLevel = outputLevel
                 if self.isRealtimeFullDuplex {
                     self.gracefulHangup.updateRealtimeOutput(level: outputLevel)
+                    self.noteRealtimeSpeechOnset(inputLevel: inputLevel, outputLevel: outputLevel)
                 }
             },
             onAudioRouteChanged: { [weak self] route in
@@ -1662,8 +1928,322 @@ final class VoiceCallSession {
             onAssistantTranscriptDelta: { [weak self] delta, acknowledgement in
                 guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen else { return }
                 self.handleAssistantTextDelta(delta, acknowledgement: acknowledgement)
+            },
+            onHostNotice: { [weak self] notice in
+                guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen else { return }
+                self.handleHostRoutingNotice(notice)
+            },
+            shouldSuppressDelegation: { [weak self] in
+                guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen else { return true }
+                return self.suppressRealtimeDelegationForUserTurn
+                    || self.interactionAtSpeechStart != nil
+                    || (self.didBeginUserUtterance && self.transport?.hasActiveDelegation == true)
+                    || self.callConversation.flatMap { VoicePendingInteraction.extract(from: $0) } != nil
             }
         ))
+    }
+
+    // MARK: - 1. Pending Tool Approval & ask_user Verbal Loop
+
+    private func captureInteractionAtSpeechStart() {
+        guard !didBeginUserUtterance else { return }
+        didBeginUserUtterance = true
+        guard let callConversation, let current = VoicePendingInteraction.extract(from: callConversation),
+              announcedInteractionIds.contains(current.id) else { return }
+        interactionAtSpeechStart = current
+    }
+
+    private func noteRealtimeSpeechOnset(inputLevel: Float, outputLevel: Float) {
+        guard !isMuted, !isAudioSessionInterrupted, phase != .reconnecting else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let micIsActive = inputLevel >= 0.04
+        if micIsActive {
+            lastRealtimeMicActivity = now
+            if !realtimeMicWasActive {
+                suppressRealtimeDelegationForUserTurn = false
+                if outputLevel < 0.04 { captureInteractionAtSpeechStart() }
+            }
+        } else if let lastRealtimeMicActivity, now - lastRealtimeMicActivity >= 2.5, pendingUserTranscript.isEmpty {
+            self.lastRealtimeMicActivity = nil
+            resetUserUtterance()
+        }
+        realtimeMicWasActive = micIsActive
+    }
+
+    private func resetUserUtterance() {
+        didBeginUserUtterance = false
+        interactionAtSpeechStart = nil
+    }
+
+    private func startInteractionMonitor(generation: Int) {
+        interactionMonitorTask?.cancel()
+        interactionMonitorTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.callGeneration == generation, self.isActive else { return }
+                self.pollPendingInteractionOnce()
+                try? await Task.sleep(for: .milliseconds(350))
+            }
+        }
+    }
+
+    /// Inspects the bound conversation state for pending approvals or `ask_user` prompts,
+    /// keeping voice state synchronized with manual screen interactions.
+    func pollPendingInteractionOnce() {
+        guard isActive, let callConversation else { return }
+        let current = VoicePendingInteraction.extract(from: callConversation)
+        if current != activePendingInteraction {
+            if let previous = activePendingInteraction, let status = activeStatusLine,
+               [previous.shortBannerLabel, "高风险操作，请再次确认", "请在屏幕确认"].contains(status) {
+                activeStatusLine = nil
+            }
+            activePendingInteraction = current
+            if current?.id != highRiskSecondConfirmInteractionId {
+                highRiskSecondConfirmInteractionId = nil
+            }
+        }
+        guard let interaction = current, phase != .reconnecting, !isAudioSessionInterrupted,
+              !isRealtimeFullDuplex || !didBeginUserUtterance, !announcedInteractionIds.contains(interaction.id) else {
+            return
+        }
+        announcedInteractionIds.insert(interaction.id)
+        activeStatusLine = interaction.shortBannerLabel
+        announcePendingInteraction(interaction)
+    }
+
+    private func announcePendingInteraction(_ interaction: VoicePendingInteraction) {
+        let prompt = interaction.spokenAnnouncementPrompt()
+        if isRealtimeFullDuplex {
+            sendRealtimeContext("【需要用户口头确认，请用简短口语复述】\(prompt)", channel: .speakable)
+        } else {
+            speakTransientPrompt(prompt)
+        }
+    }
+
+    private func tryResolvePendingInteraction(
+        withUtterance utterance: String,
+        boundTo interaction: VoicePendingInteraction?
+    ) -> Bool {
+        guard let callConversation, let viewModel = boundViewModel else { return false }
+        let pending = VoicePendingInteraction.extract(from: callConversation)
+        guard interaction != nil || pending != nil else { return false }
+        guard let current = interaction, current == pending, viewModel.currentRun.state === callConversation else {
+            deliverInteractionFeedback("确认内容已变化，听到当前提示后请再说一次。")
+            return true
+        }
+
+        let match = VoiceInteractiveDecisionMatcher.match(
+            utterance: utterance,
+            interaction: current,
+            awaitingHighRiskConfirmation: highRiskSecondConfirmInteractionId == current.id
+        )
+
+        switch match {
+        case .approve:
+            guard case .approval(let approval) = current else { return false }
+            apply(.approve, category: approval.category, requestId: approval.id,
+                  status: "已批准：\(approval.title)", feedback: "好的，已批准「\(approval.title)」，继续为你处理。")
+
+        case .deny:
+            guard case .approval(let approval) = current else { return false }
+            apply(.deny, category: approval.category, requestId: approval.id,
+                  status: "已拒绝：\(approval.title)", feedback: "好的，已拒绝「\(approval.title)」。")
+
+        case .selectOption(_, let value):
+            guard case .askUser(let ask) = current else { return false }
+            apply(.answer(value), category: .askUser, requestId: ask.id,
+                  status: "已回答：\(String(value.prefix(24)))", feedback: "好的，已经帮你选了「\(value)」。")
+
+        case .freeformAnswer(let answer):
+            guard case .askUser(let ask) = current else { return false }
+            apply(.answer(answer), category: .askUser, requestId: ask.id,
+                  status: "已提交回答", feedback: "收到，已把你的回答同步给任务。")
+
+        case .needsHighRiskSecondConfirmation(let reprompt):
+            highRiskSecondConfirmInteractionId = current.id
+            activeStatusLine = "高风险操作，请再次确认"
+            deliverInteractionFeedback(reprompt)
+
+        case .requiresScreenApproval(let notice):
+            activeStatusLine = "请在屏幕确认"
+            deliverInteractionFeedback(notice)
+
+        case .ambiguous(let reprompt):
+            deliverInteractionFeedback(reprompt)
+        }
+        return true
+
+        func apply(
+            _ decision: ChatKernelApprovalDecision,
+            category: ChatRunApprovalSession.Category,
+            requestId: String,
+            status: String,
+            feedback: String
+        ) {
+            guard viewModel.currentRun.allActiveHosts.contains(where: {
+                $0.resolvePendingVoiceInteraction(decision: decision, category: category, requestId: requestId)
+            }) else {
+                deliverInteractionFeedback("这次未能提交，请查看屏幕上的确认卡。")
+                return
+            }
+            activePendingInteraction = nil
+            highRiskSecondConfirmInteractionId = nil
+            activeStatusLine = status
+            deliverInteractionFeedback(feedback)
+        }
+    }
+
+    private func deliverInteractionFeedback(_ text: String) {
+        if isRealtimeFullDuplex {
+            sendRealtimeContext("【系统同步回执，请简短自然告知用户】\(text)", channel: .speakable)
+        } else {
+            speakTransientPrompt(text)
+        }
+    }
+
+    private func handleHostRoutingNotice(_ notice: String) {
+        showTransientFallbackNotice(notice)
+        if isRealtimeFullDuplex {
+            sendRealtimeContext("【多终端路由提示】\(notice)", channel: .commentary)
+        } else {
+            speakTransientPrompt(notice)
+        }
+    }
+
+    private func sendRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel) {
+        guard let transport else { return }
+        let generation = transportGeneration
+        Task { @MainActor [weak self] in
+            guard let self, self.transportGeneration == generation else { return }
+            await transport.injectRealtimeContext(text, channel: channel)
+        }
+    }
+
+    /// Speaks a short system prompt (approval announcement, reprompt, or image summary)
+    /// in cascaded mode without cancelling any underlying pending run, then returns to listening.
+    private func speakTransientPrompt(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isActive, !isRealtimeFullDuplex, !trimmed.isEmpty, !isAudioSessionInterrupted else { return }
+        let store = boundSettingsStore ?? IOSSharedSettingsStore()
+        let profile = store.activeTtsProfile()
+        let apiKey = store.resolvedTtsApiKey(for: profile)
+        let baseUrl = store.resolvedTtsBaseUrl(for: profile)
+        liveAgentCaption = String(trimmed.prefix(120))
+        let generation = callGeneration
+        asrService?.stopListening()
+        resetUserUtterance()
+        isSpeakingASRActive = false
+        isSpeakingInteractionPrompt = true
+        isTTSStillPlaying = true
+        updatePipelineSpeakingGate()
+        ttsPlayer.beginStreamingSession(
+            profile: profile,
+            apiKey: apiKey,
+            baseUrl: baseUrl,
+            language: speechLanguageCode,
+            manageAudioKeepAlive: false
+        ) { [weak self] in
+            guard let self, self.callGeneration == generation else { return }
+            self.isSpeakingInteractionPrompt = false
+            self.isTTSStillPlaying = false
+            self.updatePipelineSpeakingGate()
+            if self.phase == .acting || self.phase == .thinking {
+                self.resumeCascadedCapture()
+            } else {
+                self.enterListeningState()
+            }
+        }
+        ttsPlayer.feedStreamingDelta(trimmed)
+        ttsPlayer.finishStreamingSession()
+    }
+
+    // MARK: - 4. In-Call Vision Image Handoff (Without Hanging Up)
+
+    var imageHandoffCallId: String? { isActive ? activeCallId : nil }
+
+    func reportImageHandoffError(_ message: String) {
+        showTransientFallbackNotice(message)
+    }
+
+    func submitCallImages(
+        _ images: [ChatViewModel.PendingChatImage],
+        prompt: String = "帮我看看这张图",
+        expectedCallId: String? = nil
+    ) {
+        guard isActive, !images.isEmpty, expectedCallId == nil || expectedCallId == activeCallId,
+              let viewModel = boundViewModel, let callConversation,
+              viewModel.currentRun.state === callConversation else { return }
+        guard phase != .connecting, phase != .reconnecting, !isAwaitingCallImageReply else {
+            reportImageHandoffError(isAwaitingCallImageReply ? "上一张图片还在分析，请稍后再发。" : "通话连接后就可以发送图片。")
+            return
+        }
+
+        let generation = callGeneration
+        clearFallbackNotice()
+        isAwaitingCallImageReply = true
+        let error = viewModel.sendVoiceCallImages(images, text: prompt) { [weak self] slot, error in
+            guard let self, self.callGeneration == generation, self.isActive else { return }
+            guard let slot else {
+                self.isAwaitingCallImageReply = false
+                if let error { self.finishCallImageHandoff(error: error) }
+                return
+            }
+            self.callImageSlot = slot
+            slot.onVoiceUpdate = { [weak self, weak slot] reason in
+                guard let self, let slot, self.callGeneration == generation, self.isActive else { return }
+                switch reason {
+                case .generationCompleted:
+                    self.finishCallImageHandoff()
+                    self.deliverVisionReplySummary(for: slot, in: callConversation)
+                case .generationFailed, .generationCancelled, .generationHandedOffToBackground:
+                    self.finishCallImageHandoff(error: "暂时无法口播看图结果，请在文字对话中查看。")
+                default:
+                    break
+                }
+            }
+        }
+        if let error {
+            finishCallImageHandoff(error: error)
+            return
+        }
+
+        activeStatusLine = isAwaitingCallImageReply ? "已发送图片，正在看图分析…" : "已发送图片"
+        if isRealtimeFullDuplex {
+            sendRealtimeContext("【用户刚在通话中发送了 \(images.count) 张图片，请先简短回应收到图片，不要编造图片内容】",
+                                channel: .commentary)
+        }
+    }
+
+    private func finishCallImageHandoff(error: String? = nil) {
+        isAwaitingCallImageReply = false
+        callImageSlot?.onVoiceUpdate = nil
+        callImageSlot = nil
+        if activeStatusLine == "已发送图片，正在看图分析…" { activeStatusLine = nil }
+        if let error { reportImageHandoffError(error) }
+    }
+
+    private func deliverVisionReplySummary(for slot: ChatAsyncTaskSlot, in conversation: ChatConversationRunState) {
+        let candidate = conversation.messages.last {
+            $0.role == .assistant && slot.generatedMessageIds.contains(ChatMessageProjector.messageId(for: $0))
+        }
+        let fullText = candidate?.parts
+            .compactMap { ($0 as? UIMessagePart.Text)?.text }
+            .joined(separator: "\n") ?? ""
+        deliverVisionTextSummary(fullText)
+    }
+
+    private func deliverVisionTextSummary(_ rawText: String) {
+        let cleaned = stripAssistantBubbleSplitMarkers(text: rawText)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            reportImageHandoffError("这次看图没有返回文字结果。")
+            return
+        }
+        let dual = VoiceDualTrackFormatter.format(cleaned, producedVisibleTimelineReply: true)
+        if isRealtimeFullDuplex {
+            sendRealtimeContext("【看图已完成，请用简短口语告知用户】\n\(dual.spokenSummary)", channel: .speakable)
+        } else {
+            speakTransientPrompt(dual.spokenSummary)
+        }
     }
 
     private func handleAssistantTextDelta(_ delta: String, acknowledgement: Bool = false) {
@@ -1692,6 +2272,12 @@ final class VoiceCallSession {
             thinkingCueTask = nil
             phase = .speaking
             isTTSStillPlaying = true
+            if !isAudioSessionInterrupted {
+                isSpeakingInteractionPrompt = false
+                isSpeakingASRActive = false
+                asrService?.stopListening()
+                beginReplySpeech()
+            }
             updatePipelineSpeakingGate()
             updateSpeakingASR()
         }
@@ -1758,6 +2344,7 @@ final class VoiceCallSession {
         }
         thinkingCueTask?.cancel()
         thinkingCueTask = nil
+        isSpeakingInteractionPrompt = false
         ttsPlayer.interrupt(fadeOutMs: 0)
         errorMessage = message
         activeStatusLine = nil
@@ -1797,7 +2384,10 @@ final class VoiceCallSession {
     }
 
     private func updatePipelineSpeakingGate() {
-        audioPipeline.setAgentSpeaking(phase == .speaking, allowAutoBargeIn: allowsAutomaticBargeIn)
+        audioPipeline.setAgentSpeaking(
+            phase == .speaking || isSpeakingInteractionPrompt,
+            allowAutoBargeIn: allowsAutomaticBargeIn && !isSpeakingInteractionPrompt
+        )
     }
 
     private var allowsAutomaticBargeIn: Bool {
@@ -1821,17 +2411,18 @@ final class VoiceCallSession {
 
     private func wireAudioPipelineCallbacks() {
         audioPipeline.onAudioBuffer = { [weak self] buffer in
-            guard let self, !self.isAudioSessionInterrupted, self.phase.acceptsUserSpeech || self.isSpeakingASRActive else { return }
+            guard let self, !self.isAudioSessionInterrupted, !self.isSpeakingInteractionPrompt, self.acceptsCascadedSpeech else { return }
             self.asrService?.appendAudioBuffer(buffer)
         }
         audioPipeline.onInputLevelChanged = { [weak self] level in
             self?.levelMeter.inputLevel = level
         }
         audioPipeline.onSpeechActivityChanged = { [weak self] isSpeaking in
-            guard let self, !self.isMuted,
-                  self.phase.acceptsUserSpeech || self.isSpeakingASRActive,
+            guard let self, !self.isMuted, !self.isAudioSessionInterrupted, !self.isSpeakingInteractionPrompt,
+                  self.acceptsCascadedSpeech,
                   self.interruptMode != .pushToTalk || self.isPushToTalkActive else { return }
             if isSpeaking {
+                self.captureInteractionAtSpeechStart()
                 self.interruptedSettleTask?.cancel()
                 self.interruptedSettleTask = nil
                 if self.phase == .listening || self.phase == .interrupted {
@@ -1870,8 +2461,10 @@ final class VoiceCallSession {
             asrRestartTask = nil
             isSpeakingASRActive = false
             isPushToTalkActive = false
+            resetUserUtterance()
             asrService?.stopListening()
-            if phase == .speaking {
+            if phase == .speaking || isSpeakingInteractionPrompt {
+                isSpeakingInteractionPrompt = false
                 isTTSStillPlaying = false
                 ttsPlayer.interrupt(fadeOutMs: 0)
             }
@@ -1901,6 +2494,8 @@ final class VoiceCallSession {
                 self.updatePipelineSpeakingGate()
                 if self.phase == .speaking || self.phase == .listening || self.phase == .hearing || self.phase == .interrupted {
                     self.enterListeningState()
+                } else {
+                    self.resumeCascadedCapture()
                 }
             } catch {
                 guard !Task.isCancelled,
@@ -1920,8 +2515,11 @@ final class VoiceCallSession {
     }
 
     private func wireASRCallbacks() {
+        let generation = callGeneration
         asrService?.onPartialTranscript = { [weak self] partial in
-            guard let self, !self.isAudioSessionInterrupted, self.phase.acceptsUserSpeech else { return }
+            guard let self, self.callGeneration == generation, !self.isAudioSessionInterrupted,
+                  !self.isSpeakingInteractionPrompt, self.acceptsCascadedSpeech else { return }
+            if !partial.isEmpty { self.captureInteractionAtSpeechStart() }
             self.liveUserTranscript = partial
             if !partial.isEmpty && (self.phase == .listening || self.phase == .interrupted) {
                 self.interruptedSettleTask?.cancel()
@@ -1930,20 +2528,22 @@ final class VoiceCallSession {
             }
         }
         asrService?.onFinalTranscript = { [weak self] finalText in
-            self?.handleCommittedUserTranscript(finalText)
+            guard let self, self.callGeneration == generation else { return }
+            self.handleCommittedUserTranscript(finalText)
         }
         asrService?.onError = { [weak self] message in
-            guard let self, self.isActive else { return }
+            guard let self, self.callGeneration == generation, self.isActive, !self.isSpeakingInteractionPrompt else { return }
+            self.resetUserUtterance()
             self.errorMessage = message
             self.errorHapticToken &+= 1
             if self.interruptMode == .pushToTalk {
                 self.enterListeningState(autoStartASR: false)
-            } else if (self.phase.acceptsUserSpeech || self.isSpeakingASRActive) && !self.isMuted {
+            } else if self.acceptsCascadedSpeech && !self.isMuted {
                 self.asrRestartTask?.cancel()
                 self.asrRestartTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(600))
                     guard let self, !Task.isCancelled,
-                          self.phase.acceptsUserSpeech || self.isSpeakingASRActive,
+                          self.acceptsCascadedSpeech,
                           !self.isMuted, self.interruptMode != .pushToTalk else { return }
                     self.startASR()
                 }
@@ -1975,6 +2575,15 @@ final class VoiceCallSession {
         reconnectTask?.cancel()
         reconnectTask = nil
         reconnectAttemptError = nil
+        interactionMonitorTask?.cancel()
+        interactionMonitorTask = nil
+        finishCallImageHandoff()
+        activePendingInteraction = nil
+        announcedInteractionIds.removeAll()
+        highRiskSecondConfirmInteractionId = nil
+        resetUserUtterance()
+        suppressRealtimeDelegationForUserTurn = false
+        isSpeakingInteractionPrompt = false
         teardownHandle?.removeAudioInterruptionObserver()
         teardownHandle?.endReconnectBackgroundTask()
         asrRestartTask?.cancel()
@@ -2004,8 +2613,9 @@ final class VoiceCallSession {
         callStartedAt = nil
         asrService?.stopListening()
         asrService = nil
-        transport?.stop()
+        (transport ?? reconnectingTransport)?.stop()
         transport = nil
+        reconnectingTransport = nil
         cuePlayer.stop()
         if didStartCascadedAudioPipeline {
             didStartCascadedAudioPipeline = false
@@ -2024,12 +2634,50 @@ final class VoiceCallSession {
         teardownHandle = nil
 
         if appendTimelineSummary, let viewModel = boundViewModel, let callConversation {
-            viewModel.appendVoiceCallSummaryMarker(
+            let summaryInfo = viewModel.appendVoiceCallSummaryMarker(
                 durationSeconds: durationSeconds,
                 turnCount: turns,
                 voiceCallId: finishedCallId,
                 in: callConversation
             )
+            if postCallDigestEnabled,
+               let summaryInfo,
+               let sharedSettings = boundSettingsStore {
+                let convId = activeConversationId
+                let todoStore = postCallTodoStore
+                let allowsGlobalMemory = allowsGlobalMemoryProvider?(convId)
+                let auxModel = viewModel.resolveAuxModel(sharedSettings.snapshot.suggestionModelId)
+                let conversationUUID = callConversation.conversationId
+                var auxSummarizer: (@MainActor (String) async -> String?)? = nil
+                if let auxModel {
+                    auxSummarizer = { @MainActor [weak viewModel] (prompt: String) async -> String? in
+                        guard let viewModel else { return nil }
+                        return await viewModel.runAuxModel(
+                            model: auxModel,
+                            prompt: prompt,
+                            conversationId: conversationUUID,
+                            maxTokens: KotlinInt(value: 320)
+                        )
+                    }
+                }
+                Task { @MainActor [weak viewModel] in
+                    guard let viewModel, await summaryInfo.persistence.value else { return }
+                    let entries = ChatVoiceCallMetadata.transcriptEntries(forCallId: summaryInfo.callId, in: callConversation.messages)
+                    guard !entries.isEmpty else { return }
+                    _ = await VoiceCallPostCallDigestCoordinator.runPostCallDigest(
+                        callId: summaryInfo.callId,
+                        summaryMessageId: summaryInfo.messageId,
+                        entries: entries,
+                        conversationId: convId,
+                        conversation: callConversation,
+                        viewModel: viewModel,
+                        sharedSettings: sharedSettings,
+                        todoStore: todoStore,
+                        allowsGlobalMemory: allowsGlobalMemory,
+                        auxSummarizer: auxSummarizer
+                    )
+                }
+            }
         }
         callConversation = nil
         activeConversationId = nil
@@ -2037,6 +2685,7 @@ final class VoiceCallSession {
 
     deinit {
         reconnectTask?.cancel()
+        interactionMonitorTask?.cancel()
         asrRestartTask?.cancel()
         submitTurnTask?.cancel()
         interruptionRecoveryTask?.cancel()

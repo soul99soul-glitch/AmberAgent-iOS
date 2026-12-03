@@ -235,6 +235,27 @@ struct VoiceCallSummaryCardModel: Equatable, Identifiable, Sendable {
     let durationSeconds: Int
     let turnCount: Int
     let previewLines: [VoiceCallSummaryPreviewLine]
+    let summaryPoints: [String]
+    let extractedTodos: [String]
+    let extractedMemories: [String]
+
+    init(
+        callId: String,
+        durationSeconds: Int,
+        turnCount: Int,
+        previewLines: [VoiceCallSummaryPreviewLine],
+        summaryPoints: [String] = [],
+        extractedTodos: [String] = [],
+        extractedMemories: [String] = []
+    ) {
+        self.callId = callId
+        self.durationSeconds = durationSeconds
+        self.turnCount = turnCount
+        self.previewLines = previewLines
+        self.summaryPoints = summaryPoints
+        self.extractedTodos = extractedTodos
+        self.extractedMemories = extractedMemories
+    }
 
     var id: String { callId }
 
@@ -256,8 +277,12 @@ enum ChatVoiceCallMetadata {
     static let durationSecondsKey = "amber.voice_call_duration_seconds"
     static let turnCountKey = "amber.voice_call_turn_count"
     static let previewLinesKey = "amber.voice_call_preview_lines"
+    static let summaryPointsKey = "amber.voice_call_summary_points"
+    static let extractedTodosKey = "amber.voice_call_extracted_todos"
+    static let extractedMemoriesKey = "amber.voice_call_extracted_memories"
 
     static let transcriptKind = "transcript"
+    static let visibleResultKind = "visible_result"
     static let summaryCardKind = "summary_card"
 
     private static func jsonStringElement(_ value: String) -> Kotlinx_serialization_jsonJsonElement {
@@ -277,7 +302,10 @@ enum ChatVoiceCallMetadata {
         callId: String,
         durationSeconds: Int,
         turnCount: Int,
-        previewLines: [VoiceCallSummaryPreviewLine]
+        previewLines: [VoiceCallSummaryPreviewLine],
+        summaryPoints: [String] = [],
+        extractedTodos: [String] = [],
+        extractedMemories: [String] = []
     ) -> [String: Kotlinx_serialization_jsonJsonElement] {
         let normalized = callId.trimmingCharacters(in: .whitespacesAndNewlines)
         var result: [String: Kotlinx_serialization_jsonJsonElement] = [
@@ -290,13 +318,29 @@ enum ChatVoiceCallMetadata {
            let previewJSON = String(data: encodedPreview, encoding: .utf8) {
             result[previewLinesKey] = jsonStringElement(previewJSON)
         }
+        if !summaryPoints.isEmpty,
+           let encodedPoints = try? JSONEncoder().encode(summaryPoints),
+           let pointsJSON = String(data: encodedPoints, encoding: .utf8) {
+            result[summaryPointsKey] = jsonStringElement(pointsJSON)
+        }
+        if !extractedTodos.isEmpty,
+           let encodedTodos = try? JSONEncoder().encode(extractedTodos),
+           let todosJSON = String(data: encodedTodos, encoding: .utf8) {
+            result[extractedTodosKey] = jsonStringElement(todosJSON)
+        }
+        if !extractedMemories.isEmpty,
+           let encodedMemories = try? JSONEncoder().encode(extractedMemories),
+           let memoriesJSON = String(data: encodedMemories, encoding: .utf8) {
+            result[extractedMemoriesKey] = jsonStringElement(memoriesJSON)
+        }
         return result
     }
 
-    static func transcriptCallId(for message: UIMessage) -> String? {
+    static func transcriptCallId(for message: UIMessage, includesVisibleResults: Bool = false) -> String? {
         for part in message.parts {
             guard let textPart = part as? UIMessagePart.Text,
-                  IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: kindKey) == transcriptKind,
+                  let kind = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: kindKey),
+                  kind == transcriptKind || (includesVisibleResults && kind == visibleResultKind),
                   let callId = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: callIdKey)?
                       .trimmingCharacters(in: .whitespacesAndNewlines),
                   !callId.isEmpty else {
@@ -347,21 +391,36 @@ enum ChatVoiceCallMetadata {
             } else {
                 previewLines = []
             }
+            let summaryPoints = decodeStringArrayMetadata(part: textPart, key: summaryPointsKey)
+            let extractedTodos = decodeStringArrayMetadata(part: textPart, key: extractedTodosKey)
+            let extractedMemories = decodeStringArrayMetadata(part: textPart, key: extractedMemoriesKey)
             return VoiceCallSummaryCardModel(
                 callId: callId,
                 durationSeconds: max(0, duration),
                 turnCount: max(0, turns),
-                previewLines: previewLines
+                previewLines: previewLines,
+                summaryPoints: summaryPoints,
+                extractedTodos: extractedTodos,
+                extractedMemories: extractedMemories
             )
         }
         return nil
+    }
+
+    private static func decodeStringArrayMetadata(part: UIMessagePart.Text, key: String) -> [String] {
+        guard let raw = IosToolOutputJsonBridge.shared.metadataString(part: part, key: key),
+              let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return decoded
     }
 
     static func transcriptEntries(forCallId callId: String, in messages: [UIMessage]) -> [VoiceCallTranscriptEntry] {
         let targetId = callId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !targetId.isEmpty else { return [] }
         return messages.compactMap { message in
-            guard transcriptCallId(for: message) == targetId else { return nil }
+            guard transcriptCallId(for: message, includesVisibleResults: true) == targetId else { return nil }
             let rawText = message.parts
                 .compactMap { ($0 as? UIMessagePart.Text)?.text }
                 .joined(separator: "\n")

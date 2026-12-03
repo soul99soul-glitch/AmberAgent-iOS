@@ -269,6 +269,7 @@ struct AppearanceSettingsView: View {
             (colorScheme == .dark ? design.dark : design.light)?.resolving(basePalette) ?? basePalette
         } ?? basePalette
         let accent = (try? AmberThemePackTransfer.parseHex(document.accentHex)) ?? AmberAccentOption.amberGold.accentHex
+        let darkAccent = document.darkAccentHex.flatMap { try? AmberThemePackTransfer.parseHex($0) }
         let canvas = AmberCanvasStyle(rawValue: document.canvasStyle) ?? .flat
         let brand = AmberBrandMarkStyle(rawValue: document.brandMark) ?? .systemWordmark
         return Button {
@@ -286,6 +287,7 @@ struct AppearanceSettingsView: View {
                 AmberThemePackMiniPreview(
                     palette: palette,
                     accent: Color(hex: accent),
+                    darkAccent: darkAccent.map { Color(hex: $0) },
                     canvasStyle: canvas,
                     paintBrandHint: brand == .paintAMBER,
                     serifBrandHint: brand == .serifWordmark,
@@ -331,14 +333,12 @@ struct AppearanceSettingsView: View {
         let isActive = matchingThemeId == document.id
         let isPicked = selectedRemovableIds.contains(document.id)
         let paper = AmberThemeRuntime.Paper(rawValue: document.paper) ?? .neutral
-        // Legacy packs keep their light footer; authored designs follow the same
-        // resolved palette as the mini preview in the current appearance.
-        let followsAppearance = document.design?.light != nil || document.design?.dark != nil
-        let basePalette = followsAppearance && colorScheme == .dark ? paper.darkPalette : paper.lightPalette
-        let palette = document.design.map { design in
-            (colorScheme == .dark ? design.dark : design.light)?.resolving(basePalette) ?? basePalette
-        } ?? basePalette
+        let appearance = document.previewFollowsAppearance ? colorScheme : .light
+        let basePalette = appearance == .dark ? paper.darkPalette : paper.lightPalette
+        let palette = (appearance == .dark ? document.design?.dark : document.design?.light)?
+            .resolving(basePalette) ?? basePalette
         let accent = (try? AmberThemePackTransfer.parseHex(document.accentHex)) ?? AmberAccentOption.amberGold.accentHex
+        let darkAccent = document.darkAccentHex.flatMap { try? AmberThemePackTransfer.parseHex($0) }
         let canvas = AmberCanvasStyle(rawValue: document.canvasStyle) ?? .flat
         let brand = AmberBrandMarkStyle(rawValue: document.brandMark) ?? .systemWordmark
         return Button {
@@ -369,10 +369,12 @@ struct AppearanceSettingsView: View {
                 AmberThemePackMiniPreview(
                     palette: palette,
                     accent: Color(hex: accent),
+                    darkAccent: darkAccent.map { Color(hex: $0) },
                     canvasStyle: canvas,
                     paintBrandHint: brand == .paintAMBER,
                     serifBrandHint: brand == .serifWordmark,
-                    design: document.design
+                    design: document.design,
+                    appearance: appearance
                 )
             }
         }
@@ -541,7 +543,8 @@ struct AppearanceSettingsView: View {
     private var accentSwatches: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 56, maximum: 72), spacing: 0)], spacing: 0) {
             ForEach(AmberAccentOption.allCases) { option in
-                let isSel = runtime.accentHex == option.accentHex
+                let isSel = runtime.darkAccentHex == nil && runtime.darkAccentInkHex == nil
+                    && runtime.accentHex == option.accentHex && runtime.accentInkHex == option.inkHex
                 Button {
                     applyTakingOverTryOn { runtime.apply(option) }
                 } label: {

@@ -4,6 +4,7 @@ struct McpToolApprovalCard: View {
     let request: McpToolApprovalRequest
     let onApprove: () -> Void
     let onDeny: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showsFullSkillChanges = false
 
     var body: some View {
@@ -177,19 +178,23 @@ struct McpToolApprovalCard: View {
     }
 
     private func themePackPreview(_ document: AmberThemePackDocument) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let paper = AmberThemeRuntime.Paper(rawValue: document.paper) ?? .neutral
+        let appearance = document.previewFollowsAppearance ? colorScheme : .light
+        return VStack(alignment: .leading, spacing: 8) {
             Text(document.displayName)
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(AmberTheme.foreground2)
                 .lineLimit(2)
                 .minimumScaleFactor(0.85)
             AmberThemePackMiniPreview(
-                palette: (AmberThemeRuntime.Paper(rawValue: document.paper) ?? .neutral).lightPalette,
+                palette: appearance == .dark ? paper.darkPalette : paper.lightPalette,
                 accent: Color(hex: (try? AmberThemePackTransfer.parseHex(document.accentHex)) ?? AmberAccentOption.amberGold.accentHex),
+                darkAccent: document.darkAccentHex.flatMap { try? AmberThemePackTransfer.parseHex($0) }.map { Color(hex: $0) },
                 canvasStyle: AmberCanvasStyle(rawValue: document.canvasStyle) ?? .flat,
                 paintBrandHint: document.brandMark == AmberBrandMarkStyle.paintAMBER.rawValue,
                 serifBrandHint: document.brandMark == AmberBrandMarkStyle.serifWordmark.rawValue,
-                design: document.design
+                design: document.design,
+                appearance: appearance
             )
             .frame(width: 180, height: 120)
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))

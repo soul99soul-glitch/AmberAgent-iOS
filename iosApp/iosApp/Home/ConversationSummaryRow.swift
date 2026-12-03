@@ -402,19 +402,16 @@ private struct CurrentConversationAvatarGlow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        // 显式观察主题输入；UIColor 动态颜色闭包本身不会触发 SwiftUI Observation。
-        let accentHex = AmberThemeRuntime.shared.accentHex
-        let paper = AmberThemeRuntime.shared.paper
+        let glowColor = AmberTheme.activeAvatarGlow
         AvatarGlowOpacityHost(
             start: start,
             reduceMotion: reduceMotion,
-            accentHex: accentHex,
-            paper: paper
+            glowColor: glowColor
         ) {
             let diameter = 40 + HomeCurrentAvatarBreath.spread * 2
             // 单环 soft blur，去掉双层叠晕（叠晕在 accent 下易过曝）。
             Circle()
-                .fill(AmberTheme.activeAvatarGlow)
+                .fill(glowColor)
                 .frame(width: diameter, height: diameter)
                 .blur(radius: HomeCurrentAvatarBreath.blurRadius)
                 .allowsHitTesting(false)
@@ -451,27 +448,23 @@ struct AvatarGlowOpacityHost<Content: View>: UIViewControllerRepresentable {
     final class Coordinator {
         var start: Date?
         var reduceMotion: Bool?
-        var accentHex: UInt32?
-        var paper: AmberThemeRuntime.Paper?
+        var glowColor: Color?
     }
 
     let start: Date
     let reduceMotion: Bool
-    let accentHex: UInt32
-    let paper: AmberThemeRuntime.Paper
+    let glowColor: Color
     let content: Content
 
     init(
         start: Date,
         reduceMotion: Bool,
-        accentHex: UInt32,
-        paper: AmberThemeRuntime.Paper,
+        glowColor: Color,
         @ViewBuilder content: () -> Content
     ) {
         self.start = start
         self.reduceMotion = reduceMotion
-        self.accentHex = accentHex
-        self.paper = paper
+        self.glowColor = glowColor
         self.content = content()
     }
 
@@ -486,18 +479,16 @@ struct AvatarGlowOpacityHost<Content: View>: UIViewControllerRepresentable {
         controller.view.isUserInteractionEnabled = false
         context.coordinator.start = start
         context.coordinator.reduceMotion = reduceMotion
-        context.coordinator.accentHex = accentHex
-        context.coordinator.paper = paper
+        context.coordinator.glowColor = glowColor
         updateOpacityAnimation(on: controller.view.layer)
         return controller
     }
 
     func updateUIViewController(_ controller: UIHostingController<Content>, context: Context) {
         let coordinator = context.coordinator
-        if coordinator.accentHex != accentHex || coordinator.paper != paper {
+        if coordinator.glowColor != glowColor {
             controller.rootView = content
-            coordinator.accentHex = accentHex
-            coordinator.paper = paper
+            coordinator.glowColor = glowColor
         }
         let timingChanged = coordinator.start != start || coordinator.reduceMotion != reduceMotion
         let missingExpectedAnimation = !reduceMotion

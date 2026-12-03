@@ -93,6 +93,31 @@ enum IOSAppLanguagePreference {
 }
 
 enum IOSAppLocalization {
+    private static let bundleCacheLock = NSLock()
+    nonisolated(unsafe) private static var localizedBundleCache: [String: Bundle?] = [:]
+
+    private static func localizedBundle(for resolved: IOSAppLanguage, in bundle: Bundle) -> Bundle? {
+        let cacheKey = "\(bundle.bundlePath)|\(resolved.rawValue)"
+        bundleCacheLock.lock()
+        if let cached = localizedBundleCache[cacheKey] {
+            bundleCacheLock.unlock()
+            return cached
+        }
+        bundleCacheLock.unlock()
+
+        let resolvedBundle: Bundle?
+        if let localizationPath = bundle.path(forResource: resolved.rawValue, ofType: "lproj") {
+            resolvedBundle = Bundle(path: localizationPath)
+        } else {
+            resolvedBundle = nil
+        }
+
+        bundleCacheLock.lock()
+        localizedBundleCache[cacheKey] = .some(resolvedBundle)
+        bundleCacheLock.unlock()
+        return resolvedBundle
+    }
+
     static func string(
         _ key: String,
         table: String? = nil,
@@ -102,8 +127,7 @@ enum IOSAppLocalization {
         bundle: Bundle = .main
     ) -> String {
         let resolved = language.resolvedLanguage(preferredLanguages: preferredLanguages)
-        guard let localizationPath = bundle.path(forResource: resolved.rawValue, ofType: "lproj"),
-              let localizedBundle = Bundle(path: localizationPath) else {
+        guard let localizedBundle = localizedBundle(for: resolved, in: bundle) else {
             return defaultValue ?? key
         }
         return localizedBundle.localizedString(forKey: key, value: defaultValue, table: table)

@@ -99,13 +99,24 @@ struct IOSMiniAppThemePayload: Equatable, Hashable {
 
 /// Host → MiniApp theme snapshot (colors only; no canvas texture).
 enum IOSMiniAppThemeBridge {
+    static func payload(runtime: AmberThemeRuntime, dark: Bool) -> IOSMiniAppThemePayload {
+        payload(
+            paper: runtime.paper,
+            dark: dark,
+            accentHex: runtime.resolvedAccentHex(dark: dark),
+            accentInkHex: runtime.resolvedAccentInkHex(dark: dark),
+            design: runtime.design
+        )
+    }
+
     static func payload(
         paper: AmberThemeRuntime.Paper,
         dark: Bool,
         accentHex: UInt32,
-        accentInkHex: UInt32
+        accentInkHex: UInt32,
+        design: AmberThemeDesign? = nil
     ) -> IOSMiniAppThemePayload {
-        let palette = dark ? paper.darkPalette : paper.lightPalette
+        let palette = AmberTheme.resolvedCanvasPalette(paper: paper, design: design, dark: dark)
         return IOSMiniAppThemePayload(
             dark: dark,
             background: cssHex(palette.background),

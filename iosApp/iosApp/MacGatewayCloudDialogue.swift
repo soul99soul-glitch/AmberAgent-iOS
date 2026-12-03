@@ -5558,6 +5558,10 @@ final class ScopedCloudDialogueHistory {
         if result.conflict { throw MacGatewayError.conflict(macGatewayL("另一台设备已更改回应，已显示最新状态。")) }
     }
 
+    func matches(scope expected: MacGatewayDialogueReadScope?) -> Bool {
+        scope == expected
+    }
+
     func reset(to scope: MacGatewayDialogueReadScope?) {
         self.scope = scope
         cursor = 0
@@ -5633,7 +5637,10 @@ struct ScopedCloudDialoguePolling: ViewModifier {
     func body(content: Content) -> some View {
         let active = scenePhase == .active ? scope : nil
         content.task(id: active) {
-            history.reset(to: active)
+            guard !Task.isCancelled else { return }
+            if !history.matches(scope: active) {
+                history.reset(to: active)
+            }
             guard let active, let client = store.client else { return }
             while !Task.isCancelled {
                 do {

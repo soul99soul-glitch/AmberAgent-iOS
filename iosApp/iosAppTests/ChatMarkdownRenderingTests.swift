@@ -263,32 +263,35 @@ final class ChatMarkdownRenderingTests: ChatMessageProjectionTestCase {
         XCTAssertLessThan(abs(belowBoundary - aboveBoundary), 0.001)
     }
 
-    func testStreamingMarkdownConfigCacheKeyTracksPaperAndAccent() throws {
+    func testStreamingMarkdownConfigCacheKeyTracksResolvedTheme() throws {
         let testDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let source = try String(
             contentsOf: testDirectory.deletingLastPathComponent()
                 .appendingPathComponent("iosApp/Chat/Rendering/Markdown/ChatAssistantMarkdownView.swift"),
             encoding: .utf8
         )
-        let cache = try String(
-            contentsOf: testDirectory.deletingLastPathComponent()
-                .appendingPathComponent("iosApp/Chat/Rendering/Markdown/ChatStreamingMarkdownDetection.swift"),
-            encoding: .utf8
-        )
-
-        XCTAssertTrue(cache.contains("let themePaper: String"))
-        XCTAssertTrue(cache.contains("let themeAccentHex: UInt32"))
-        XCTAssertTrue(source.contains("themePaper: AmberThemeRuntime.shared.paper.rawValue"))
-        XCTAssertTrue(source.contains("themeAccentHex: AmberThemeRuntime.shared.accentHex"))
+        XCTAssertTrue(source.contains("themeRevision: AmberThemeRuntime.shared.resolvedTokensRevision"))
+        let runtime = AmberThemeRuntime.shared
+        let paper = runtime.paper
+        let accent = runtime.accentHex
+        let darkAccent = runtime.darkAccentHex
+        defer {
+            runtime.paper = paper
+            runtime.accentHex = accent
+            runtime.darkAccentHex = darkAccent
+        }
+        let initialRevision = runtime.resolvedTokensRevision
+        runtime.paper = paper == .paper ? .neutral : .paper
+        let newPaperRevision = runtime.resolvedTokensRevision
+        runtime.accentHex = accent == 0x006241 ? 0xC96442 : 0x006241
+        let newAccentRevision = runtime.resolvedTokensRevision
+        runtime.darkAccentHex = darkAccent == 0xCBA258 ? 0xC96442 : 0xCBA258
         XCTAssertEqual(
-            ChatStreamingMarkdownConfigCacheTestSupport.buildCount(themeKeys: [
-                (paper: "paper", accentHex: 0xB8623A),
-                (paper: "paper", accentHex: 0xB8623A),
-                (paper: "neutral", accentHex: 0xB8623A),
-                (paper: "neutral", accentHex: 0x5E9C6E),
+            ChatStreamingMarkdownConfigCacheTestSupport.buildCount(themeRevisions: [
+                initialRevision, initialRevision, newPaperRevision, newAccentRevision, runtime.resolvedTokensRevision,
             ]),
-            3,
-            "相同主题必须命中缓存，paper/accent 任一变化必须重建 config"
+            4,
+            "相同主题必须命中缓存，画布、浅色或深色强调色变化必须重建 config"
         )
     }
 

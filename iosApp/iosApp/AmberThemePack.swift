@@ -353,6 +353,8 @@ struct AmberThemePack: Identifiable, Equatable, Hashable {
             && runtime.design == nil
             && accent.accentHex == runtime.accentHex
             && accent.inkHex == runtime.accentInkHex
+            && runtime.darkAccentHex == nil
+            && runtime.darkAccentInkHex == nil
             && canvasStyle == runtime.canvasStyle
             && brandMark == runtime.brandMarkStyle
             && shortcutIconStyle == runtime.shortcutIconStyle
@@ -403,6 +405,8 @@ extension AmberThemeRuntime {
 
     func apply(_ pack: AmberThemePack) {
         design = nil
+        darkAccentHex = nil
+        darkAccentInkHex = nil
         paper = pack.paper
         apply(pack.accent)
         canvasStyle = pack.canvasStyle
@@ -450,6 +454,8 @@ struct AmberThemePackDocument: Codable, Equatable, Sendable {
     var paper: String
     var accentHex: String
     var inkHex: String
+    var darkAccentHex: String? = nil
+    var darkInkHex: String? = nil
     var canvasStyle: String
     var brandMark: String
     var shortcutIconStyle: String
@@ -464,6 +470,20 @@ struct AmberThemePackDocument: Codable, Equatable, Sendable {
     var assetMode: String?
     var immersivePolicy: String?
     var design: AmberThemeDesign? = nil
+
+    var previewFollowsAppearance: Bool {
+        design?.light != nil || design?.dark != nil || darkAccentHex != nil || darkInkHex != nil
+    }
+
+    func resolvedAccentHex(dark: Bool) -> UInt32? {
+        let raw = dark ? (darkAccentHex ?? accentHex) : accentHex
+        return try? AmberThemePackTransfer.parseHex(raw)
+    }
+
+    func resolvedInkHex(dark: Bool) -> UInt32? {
+        let raw = dark ? (darkInkHex ?? inkHex) : inkHex
+        return try? AmberThemePackTransfer.parseHex(raw)
+    }
 }
 
 enum AmberThemePackTransferError: LocalizedError, Equatable {
@@ -560,6 +580,8 @@ enum AmberThemePackTransfer {
             paper: runtime.paper.rawValue,
             accentHex: hexString(runtime.accentHex),
             inkHex: hexString(runtime.accentInkHex),
+            darkAccentHex: runtime.darkAccentHex.map(hexString),
+            darkInkHex: runtime.darkAccentInkHex.map(hexString),
             canvasStyle: runtime.canvasStyle.rawValue,
             brandMark: runtime.brandMarkStyle.rawValue,
             shortcutIconStyle: runtime.shortcutIconStyle.rawValue,
@@ -617,6 +639,11 @@ enum AmberThemePackTransfer {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
+        func optionalColor(_ key: String) throws -> String? {
+            guard let value = args[key], !(value is NSNull) else { return nil }
+            guard let color = value as? String else { throw AmberThemePackTransferError.invalidJSON }
+            return color.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let design: AmberThemeDesign?
         if let raw = args["design"], !(raw is NSNull) {
             do {
@@ -638,6 +665,8 @@ enum AmberThemePackTransfer {
             paper: try required("paper"),
             accentHex: try required("accent_hex"),
             inkHex: try required("ink_hex"),
+            darkAccentHex: try optionalColor("dark_accent_hex"),
+            darkInkHex: try optionalColor("dark_ink_hex"),
             canvasStyle: try required("canvas_style"),
             brandMark: try required("brand_mark"),
             shortcutIconStyle: try required("shortcut_icon_style"),
@@ -687,6 +716,14 @@ enum AmberThemePackTransfer {
         guard accentInkRatio >= AmberColorContrast.minimumAccentInkRatio else {
             throw AmberThemePackTransferError.insufficientContrast(accentInkRatio)
         }
+        let darkAccent = try document.darkAccentHex.map(parseHex)
+        let darkInk = try document.darkInkHex.map(parseHex)
+        if darkAccent != nil || darkInk != nil {
+            let darkAccentInkRatio = AmberColorContrast.contrastRatio(darkAccent ?? accent, darkInk ?? ink)
+            guard darkAccentInkRatio >= AmberColorContrast.minimumAccentInkRatio else {
+                throw AmberThemePackTransferError.insufficientContrast(darkAccentInkRatio)
+            }
+        }
         guard AmberCanvasStyle(rawValue: document.canvasStyle) != nil else {
             throw AmberThemePackTransferError.unknownCanvasStyle(document.canvasStyle)
         }
@@ -713,6 +750,8 @@ enum AmberThemePackTransfer {
         let paper = try resolvedPaper(document.paper)
         let accent = try parseHex(document.accentHex)
         let ink = try parseHex(document.inkHex)
+        let darkAccent = try document.darkAccentHex.map(parseHex)
+        let darkInk = try document.darkInkHex.map(parseHex)
         guard let canvas = AmberCanvasStyle(rawValue: document.canvasStyle) else {
             throw AmberThemePackTransferError.unknownCanvasStyle(document.canvasStyle)
         }
@@ -730,6 +769,8 @@ enum AmberThemePackTransfer {
         runtime.paper = paper
         runtime.accentHex = accent
         runtime.accentInkHex = ink
+        runtime.darkAccentHex = darkAccent
+        runtime.darkAccentInkHex = darkInk
         runtime.canvasStyle = canvas
         runtime.brandMarkStyle = brand
         runtime.shortcutIconStyle = shortcut
@@ -812,6 +853,7 @@ enum AmberThemePackTransfer {
 struct AmberThemePackMiniPreview: View {
     let palette: AmberPalette
     let accent: Color
+    var darkAccent: Color? = nil
     var canvasStyle: AmberCanvasStyle = .flat
     var paintBrandHint: Bool = false
     var serifBrandHint: Bool = false
@@ -822,10 +864,11 @@ struct AmberThemePackMiniPreview: View {
     var body: some View {
         let appearance = appearance ?? (design == nil ? .light : colorScheme)
         let palette = (appearance == .dark ? design?.dark : design?.light)?.resolving(palette) ?? palette
+        let resolvedAccent = appearance == .dark ? (darkAccent ?? accent) : accent
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 9) {
                 Circle()
-                    .fill(accent)
+                    .fill(resolvedAccent)
                     .frame(width: 15, height: 15)
                 VStack(alignment: .leading, spacing: 6) {
                     if let text = design?.components?.brandText {

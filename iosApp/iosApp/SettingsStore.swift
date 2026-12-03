@@ -14,6 +14,7 @@ private struct SettingsData: Codable {
 }
 
 protocol SettingsAPIKeyStore {
+    /// Empty means no saved key. Nil means the stored value could not be read.
     func loadApiKey() -> String?
     @discardableResult
     func saveApiKey(_ key: String) -> Bool
@@ -31,6 +32,7 @@ private struct KeychainSettingsAPIKeyStore: SettingsAPIKeyStore {
         ]
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return "" }
         guard status == errSecSuccess, let data = result as? Data else { return nil }
         return String(data: data, encoding: .utf8)
     }
@@ -59,19 +61,34 @@ private struct KeychainSettingsAPIKeyStore: SettingsAPIKeyStore {
 final class SettingsStore {
 
     var baseUrl: String {
-        didSet { save() }
+        didSet {
+            guard oldValue != baseUrl else { return }
+            save()
+        }
     }
     var apiKey: String {
-        didSet { saveApiKey() }
+        didSet {
+            guard oldValue != apiKey || apiKeyWritePending else { return }
+            apiKeyWritePending = !apiKeyStore.saveApiKey(apiKey)
+        }
     }
     var modelId: String {
-        didSet { save() }
+        didSet {
+            guard oldValue != modelId else { return }
+            save()
+        }
     }
     var terminalDefaultRuntime: IOSTerminalRuntimeKind {
-        didSet { save() }
+        didSet {
+            guard oldValue != terminalDefaultRuntime else { return }
+            save()
+        }
     }
     var terminalExperimentalRuntimesEnabled: Bool {
-        didSet { save() }
+        didSet {
+            guard oldValue != terminalExperimentalRuntimesEnabled else { return }
+            save()
+        }
     }
     var sshProfiles: [IOSSSHProfile] {
         didSet {
@@ -83,7 +100,10 @@ final class SettingsStore {
         }
     }
     var sshDefaultProfileId: String? {
-        didSet { save() }
+        didSet {
+            guard oldValue != sshDefaultProfileId else { return }
+            save()
+        }
     }
     var sshKeys: [IOSSSHKeyMetadata] {
         didSet { save() }
@@ -127,6 +147,7 @@ final class SettingsStore {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let storageKey: String
     @ObservationIgnored private let apiKeyStore: any SettingsAPIKeyStore
+    @ObservationIgnored private var apiKeyWritePending = false
     @ObservationIgnored let keyStore: IOSSSHKeyStore
     private static let chatMaxToolResumeCountKey = IOSExecutionPreferenceKeys.chatMaxToolResumeCount
     private static let execJavaScriptEnabledKey = IOSExecutionPreferenceKeys.execJavaScriptEnabled
@@ -170,8 +191,9 @@ final class SettingsStore {
             sshDefaultProfileId = nil
             sshKeys = []
         }
-        // Load the API key from Keychain (empty string if not found).
-        apiKey = self.apiKeyStore.loadApiKey() ?? ""
+        let storedAPIKey = self.apiKeyStore.loadApiKey()
+        apiKey = storedAPIKey ?? ""
+        apiKeyWritePending = storedAPIKey == nil
     }
 
     private func save() {
@@ -188,10 +210,6 @@ final class SettingsStore {
         if let encoded = try? JSONEncoder().encode(data) {
             defaults.set(encoded, forKey: storageKey)
         }
-    }
-
-    private func saveApiKey() {
-        apiKeyStore.saveApiKey(apiKey)
     }
 
     var defaultSSHProfile: IOSSSHProfile? {

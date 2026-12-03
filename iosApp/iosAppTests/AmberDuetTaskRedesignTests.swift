@@ -1007,7 +1007,7 @@ final class AmberDuetTaskRedesignTests: XCTestCase {
     @MainActor
     func testArquielThemePresetsAndPersonalAgentPersonaMedallion() throws {
         let presets = AmberArquielThemePresets.all
-        XCTAssertEqual(presets.count, 6)
+        XCTAssertEqual(presets.count, 7)
         let runtime = AmberThemeRuntime.shared
         let snapshot = AmberThemePackTransfer.document(from: runtime)
         defer {

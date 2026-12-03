@@ -109,6 +109,7 @@ final class IOSThemePackToolService {
     private static func patching(_ base: AmberThemePackDocument, with args: [String: Any]) throws -> AmberThemePackDocument {
         let names = [
             "display_name": "displayName", "paper": "paper", "accent_hex": "accentHex", "ink_hex": "inkHex",
+            "dark_accent_hex": "darkAccentHex", "dark_ink_hex": "darkInkHex",
             "canvas_style": "canvasStyle", "brand_mark": "brandMark", "shortcut_icon_style": "shortcutIconStyle",
             "chrome_typeface": "chromeTypeface", "canvas_scope": "canvasScope", "bubble_chrome": "bubbleChrome",
             "glass_chrome": "glassChrome", "empty_art": "emptyArt", "settings_chrome": "settingsChrome",
@@ -127,6 +128,12 @@ final class IOSThemePackToolService {
                 guard !(value is NSNull) else {
                     throw ThemeEditError.invalidPatch("字段 \(key) 不能设为 null。")
                 }
+            } else if key == "dark_accent_hex" || key == "dark_ink_hex" {
+                if value is NSNull { continue }
+                guard let text = value as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw ThemeEditError.invalidPatch("字段 \(key) 必须是非空字符串或 null。")
+                }
+                changes[key] = text.trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
                 guard let text = value as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw ThemeEditError.invalidPatch("字段 \(key) 必须是非空字符串。")
@@ -331,6 +338,8 @@ final class IOSThemePackToolService {
             "paper": document.paper,
             "accent_hex": document.accentHex,
             "ink_hex": document.inkHex,
+            "dark_accent_hex": document.darkAccentHex as Any? ?? NSNull(),
+            "dark_ink_hex": document.darkInkHex as Any? ?? NSNull(),
             "canvas_style": document.canvasStyle,
             "brand_mark": document.brandMark,
             "shortcut_icon_style": document.shortcutIconStyle,

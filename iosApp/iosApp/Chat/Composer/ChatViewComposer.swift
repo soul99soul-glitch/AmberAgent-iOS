@@ -486,7 +486,9 @@ extension ChatView {
                                     && !collapsesComposerForDuetPanel {
                                     VoiceCallTalkBarView(
                                         session: voiceCallSession,
-                                        ttsLevelMeter: IOSTTSPlayer.shared.levelMeter
+                                        ttsLevelMeter: IOSTTSPlayer.shared.levelMeter,
+                                        onTakePhoto: presentCamera,
+                                        onPickPhoto: presentPhotosPicker
                                     )
                                     .transition(.asymmetric(
                                         insertion: .opacity.combined(with: .scale(scale: 0.96)),

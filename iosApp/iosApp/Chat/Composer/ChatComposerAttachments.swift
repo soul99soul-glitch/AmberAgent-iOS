@@ -11,9 +11,12 @@ extension ChatViewModel {
     /// a recognition indicator runs on the user side while the vision model reads each
     /// image, then the main model responds. On failure the message stays and an error shows.
     func startVisionFallbackAndSend(
-        text: String, images: [PendingChatImage], metadata: [String: Kotlinx_serialization_jsonJsonElement]? = nil
+        text: String, images: [PendingChatImage], metadata: [String: Kotlinx_serialization_jsonJsonElement]? = nil,
+        consumesComposer: Bool = true, onResponseStarting: ((ChatAsyncTaskSlot?, String?) -> Void)? = nil
     ) {
-        let (digest, conversationId, userMessageId) = appendUserMessage(text: text, images: images, metadata: metadata)
+        let (digest, conversationId, userMessageId) = appendUserMessage(
+            text: text, images: images, metadata: metadata, consumesComposer: consumesComposer
+        )
         guard autoGenerateResponses else { return }
         let requestId = UUID()
         attachmentOperations.visionRequestId = requestId
@@ -28,11 +31,15 @@ extension ChatViewModel {
                 settings: snapshot,
                 conversationId: conversationId
             )
-            guard self.attachmentOperations.visionRequestId == requestId else { return }
+            guard self.attachmentOperations.visionRequestId == requestId else {
+                onResponseStarting?(nil, "图片识别已取消，请重新发送图片。")
+                return
+            }
             self.clearVisionRecognitionOperation()
             self.clearVisionRecognitionPendingPrompt()
             switch result {
             case .failure(let error):
+                onResponseStarting?(nil, error.message)
                 await self.applyVisionRecognitionFailure(
                     message: error.message,
                     conversationId: conversationId,
@@ -42,10 +49,17 @@ extension ChatViewModel {
                 guard self.shouldApplyVisionRecognitionResult(
                     conversationId: conversationId,
                     userMessageId: userMessageId
-                ) else { return }
+                ) else {
+                    onResponseStarting?(nil, "图片已发送，但未能继续分析，请稍后重试。")
+                    return
+                }
                 self.cacheVisionRecognitionTexts(texts)
                 self.generateResponse(inputDigest: digest, conversationId: conversationId, phoneControlUserInitiated: true,
-                                      personaMessage: text)
+                                      anchorUserMessageId: userMessageId, personaMessage: text)
+                if let onResponseStarting {
+                    let slot = self.currentRun.orderedSlots.last { $0.anchorUserMessageId == userMessageId }
+                    onResponseStarting(slot, slot == nil ? "图片已发送，但分析暂未启动，请稍后重试。" : nil)
+                }
             }
         }
     }
@@ -521,8 +535,12 @@ extension ChatViewModel {
     /// means the image is ready to send; otherwise a configured vision model is required,
     /// and failing that the send is blocked with a prompt (never silently dropped).
     var imageAttachmentState: ImageAttachmentState {
-        guard !pendingImages.isEmpty else { return .none }
-        if pendingImages.count > Self.maxImagesPerMessage {
+        imageAttachmentState(forImageCount: pendingImages.count)
+    }
+
+    func imageAttachmentState(forImageCount imageCount: Int) -> ImageAttachmentState {
+        guard imageCount > 0 else { return .none }
+        if imageCount > Self.maxImagesPerMessage {
             return .blocked(IOSAppLocalization.formatted(
                 "一次最多发送 %lld 张图片",
                 defaultValue: "一次最多发送 %lld 张图片",

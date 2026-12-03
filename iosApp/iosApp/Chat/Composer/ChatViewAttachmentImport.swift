@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import Shared
 import UIKit
@@ -85,35 +86,43 @@ extension ChatView {
     }
 
     func presentPhotosPicker() {
-        attachmentPickerState.photoPickerConversationId = currentConversationIdString
+        attachmentPickerState.photoSelection = imagePickerSelection()
         attachmentPickerState.isPhotoPickerPresented = true
     }
 
     func presentCamera() {
-        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
-            viewModel.selectedFileContextError = IOSAppLocalization.string(
-                "此设备不支持相机。",
-                defaultValue: "此设备不支持相机。"
-            )
-            return
+        guard attachmentPickerState.cameraSelection == nil else { return }
+        let selection = imagePickerSelection()
+        attachmentPickerState.cameraSelection = selection
+        Task { @MainActor in
+            guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+                attachmentPickerState.cameraSelection = nil
+                reportImagePickerError("此设备不支持相机。", for: selection)
+                return
+            }
+            let status = AVCaptureDevice.authorizationStatus(for: .video)
+            let authorized = status == .notDetermined
+                ? await AVCaptureDevice.requestAccess(for: .video) : status == .authorized
+            guard attachmentPickerState.cameraSelection == selection else { return }
+            guard imagePickerSelectionIsCurrent(selection), authorized else {
+                attachmentPickerState.cameraSelection = nil
+                if !authorized { reportImagePickerError("请在系统设置中允许 Amber 使用相机。", for: selection) }
+                return
+            }
+            attachmentPickerState.isCameraPresented = true
         }
-        attachmentPickerState.cameraPickerConversationId = currentConversationIdString
-        attachmentPickerState.isCameraPresented = true
     }
 
     func handlePhotoPickerSelection(_ items: [PhotosPickerItem]) {
-        let selectionConversationId = attachmentPickerState.photoPickerConversationId
-        attachmentPickerState.photoPickerConversationId = nil
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty, let selection = attachmentPickerState.photoSelection else { return }
+        attachmentPickerState.photoSelection = nil
+        attachmentPickerState.photoPickerItems = []
         let previousTask = attachmentPickerState.imageAttachmentTask
         let task = Task { @MainActor in
             await previousTask?.value
-            guard !Task.isCancelled else { return }
-            guard selectionConversationId == currentConversationIdString else {
-                attachmentPickerState.photoPickerItems = []
-                return
-            }
+            guard !Task.isCancelled, imagePickerSelectionIsCurrent(selection) else { return }
             var failedImageCount = 0
+            var images: [ChatViewModel.PendingChatImage] = []
             for item in items {
                 let encoded: (dataUrl: String, previewData: Data)?
                 do {
@@ -125,49 +134,74 @@ extension ChatView {
                 } catch {
                     encoded = nil
                 }
-                guard selectionConversationId == currentConversationIdString else {
-                    attachmentPickerState.photoPickerItems = []
-                    return
-                }
+                guard !Task.isCancelled, imagePickerSelectionIsCurrent(selection) else { return }
                 guard let encoded else {
                     failedImageCount += 1
                     continue
                 }
-                viewModel.addPendingImage(dataUrl: encoded.dataUrl, previewData: encoded.previewData)
+                images.append(ChatViewModel.PendingChatImage(dataUrl: encoded.dataUrl, previewData: encoded.previewData))
             }
-            attachmentPickerState.photoPickerItems = []
-            guard selectionConversationId == currentConversationIdString else { return }
+            deliverPickedImages(images, for: selection)
             if failedImageCount > 0 {
-                viewModel.selectedFileContextError = IOSAppLocalization.formatted(
+                let message = IOSAppLocalization.formatted(
                     "有 %lld 张图片处理失败。",
                     defaultValue: "有 %lld 张图片处理失败。",
                     arguments: [Int64(failedImageCount)]
                 )
+                reportImagePickerError(message, for: selection)
             }
         }
         attachmentPickerState.imageAttachmentTask = task
     }
 
-    func handleCameraImageSelection(_ image: UIImage) {
-        let selectionConversationId = attachmentPickerState.cameraPickerConversationId
-        attachmentPickerState.cameraPickerConversationId = nil
+    func handleCameraImageSelection(_ image: UIImage?, for selection: ChatAttachmentPickerState.ImageSelection?) {
+        guard let selection, attachmentPickerState.cameraSelection == selection else { return }
+        attachmentPickerState.cameraSelection = nil
+        attachmentPickerState.isCameraPresented = false
+        guard let image else { return }
         let previousTask = attachmentPickerState.imageAttachmentTask
         let task = Task { @MainActor in
             await previousTask?.value
-            guard !Task.isCancelled,
-                  selectionConversationId == currentConversationIdString else { return }
+            guard !Task.isCancelled, imagePickerSelectionIsCurrent(selection) else { return }
             let encoded = await ChatImageEncoder.encodeOffMain(image)
-            guard selectionConversationId == currentConversationIdString else { return }
+            guard !Task.isCancelled, imagePickerSelectionIsCurrent(selection) else { return }
             guard let encoded else {
-                viewModel.selectedFileContextError = IOSAppLocalization.string(
+                reportImagePickerError(IOSAppLocalization.string(
                     "图片处理失败。",
                     defaultValue: "图片处理失败。"
-                )
+                ), for: selection)
                 return
             }
-            viewModel.addPendingImage(dataUrl: encoded.dataUrl, previewData: encoded.previewData)
+            let captured = ChatViewModel.PendingChatImage(dataUrl: encoded.dataUrl, previewData: encoded.previewData)
+            deliverPickedImages([captured], for: selection)
         }
         attachmentPickerState.imageAttachmentTask = task
+    }
+
+    private func imagePickerSelection() -> ChatAttachmentPickerState.ImageSelection {
+        .init(conversationId: currentConversationIdString, voiceCallId: voiceCallSession.imageHandoffCallId)
+    }
+
+    private func imagePickerSelectionIsCurrent(_ selection: ChatAttachmentPickerState.ImageSelection) -> Bool {
+        selection.conversationId == currentConversationIdString &&
+            (selection.voiceCallId == nil || selection.voiceCallId == voiceCallSession.imageHandoffCallId)
+    }
+
+    private func deliverPickedImages(_ images: [ChatViewModel.PendingChatImage], for selection: ChatAttachmentPickerState.ImageSelection) {
+        if let callId = selection.voiceCallId {
+            voiceCallSession.submitCallImages(images, expectedCallId: callId)
+        } else {
+            for image in images { viewModel.addPendingImage(dataUrl: image.dataUrl, previewData: image.previewData) }
+        }
+    }
+
+    private func reportImagePickerError(_ message: String, for selection: ChatAttachmentPickerState.ImageSelection) {
+        guard imagePickerSelectionIsCurrent(selection) else { return }
+        if selection.voiceCallId != nil {
+            voiceCallSession.reportImageHandoffError(message)
+        } else {
+            viewModel.selectedFileContextError = message
+        }
     }
 
 }

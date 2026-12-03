@@ -200,10 +200,14 @@ extension AmberTheme {
             paper: AmberThemeRuntime.Paper,
             design: AmberThemeDesign?,
             accentHex: UInt32,
-            accentInkHex: UInt32
+            accentInkHex: UInt32,
+            darkAccentHex: UInt32? = nil,
+            darkAccentInkHex: UInt32? = nil
         ) {
             let lightPalette = AmberTheme.resolvedCanvasPalette(paper: paper, design: design, dark: false)
             let darkPalette = AmberTheme.resolvedCanvasPalette(paper: paper, design: design, dark: true)
+            let resolvedDarkAccentHex = darkAccentHex ?? accentHex
+            let resolvedDarkAccentInkHex = darkAccentInkHex ?? accentInkHex
 
             func paletteColor(_ key: KeyPath<AmberPalette, UInt32>, alpha: Double = 1) -> Color {
                 Self.dynamicHex(light: lightPalette[keyPath: key], dark: darkPalette[keyPath: key], alpha: alpha)
@@ -230,10 +234,10 @@ extension AmberTheme {
             border = paletteColor(\.border)
             borderSoft = paletteColor(\.borderSoft)
 
-            accent = Color(hex: accentHex)
-            accentTint = Color(hex: accentHex, alpha: 0.12)
-            accentInk = Color(hex: accentInkHex)
-            focusRing = Color(hex: accentHex, alpha: 0.55)
+            accent = Self.dynamicHex(light: accentHex, dark: resolvedDarkAccentHex)
+            accentTint = Self.dynamicHex(light: accentHex, dark: resolvedDarkAccentHex, alpha: 0.12)
+            accentInk = Self.dynamicHex(light: accentInkHex, dark: resolvedDarkAccentInkHex)
+            focusRing = Self.dynamicHex(light: accentHex, dark: resolvedDarkAccentHex, alpha: 0.55)
 
             glass = paletteColor(\.background, alpha: 0.72)
             glassStrong = paletteColor(\.background, alpha: 0.85)
@@ -269,21 +273,21 @@ extension AmberTheme {
             } else {
                 Self.dynamicColor(
                     light: UIColor(hex: accentHex, alpha: 0.09),
-                    dark: UIColor(hex: accentHex, alpha: 0.16)
+                    dark: UIColor(hex: resolvedDarkAccentHex, alpha: 0.16)
                 )
             }
             section = homeColor(\.section)
             avatarActive = Self.dynamicColor(
                 light: UIColor(hex: accentHex, alpha: 0.18),
-                dark: UIColor(hex: accentHex, alpha: 0.32)
+                dark: UIColor(hex: resolvedDarkAccentHex, alpha: 0.32)
             )
-            let r = Double((accentInkHex >> 16) & 0xFF)
-            let g = Double((accentInkHex >> 8) & 0xFF)
-            let b = Double(accentInkHex & 0xFF)
+            let r = Double((resolvedDarkAccentInkHex >> 16) & 0xFF)
+            let g = Double((resolvedDarkAccentInkHex >> 8) & 0xFF)
+            let b = Double(resolvedDarkAccentInkHex & 0xFF)
             let luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
             avatarActiveInk = Self.dynamicHex(
                 light: accentHex,
-                dark: luminance > 0.6 ? accentInkHex : accentHex
+                dark: luminance > 0.6 ? resolvedDarkAccentInkHex : resolvedDarkAccentHex
             )
             avatarIdle = homeColor(\.avatarIdle)
             avatarIdleInk = homeColor(\.avatarIdleInk)
@@ -296,7 +300,7 @@ extension AmberTheme {
             }
             activeAvatarGlow = Self.dynamicColor(
                 light: UIColor(hex: accentHex, alpha: lightGlowAlpha),
-                dark: UIColor(hex: accentHex, alpha: 0.14)
+                dark: UIColor(hex: resolvedDarkAccentHex, alpha: 0.14)
             )
 
             homeGlassTop = homeGlassWhite(\.glassTopAlpha)
