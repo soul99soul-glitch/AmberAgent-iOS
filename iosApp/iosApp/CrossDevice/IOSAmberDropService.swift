@@ -411,12 +411,12 @@ enum IOSRelayToolCatalog {
     nonisolated static var deviceScreenSnapshotDeclaration: Tool {
         makeTool(
             name: deviceScreenSnapshotToolName,
-            description: "获取指定在线设备的屏幕画面（如 Mac 或 Android 虚拟屏），并在当前对话中插入一张屏幕画面卡片。",
+            description: "获取指定在线设备的当前屏幕画面，返回一张可展开查看的截图。",
             schema: """
             {
               "type": "object",
               "properties": {
-                "deviceId": { "type": "string", "description": "可选：目标设备 ID；为空时查看本机虚拟屏" }
+                "deviceId": { "type": "string", "description": "目标在线设备 ID" }
               },
               "additionalProperties": false
             }
@@ -564,7 +564,7 @@ enum IOSRelayToolCatalog {
     nonisolated static var receiveDeclaration: Tool {
         makeTool(
             name: receiveToolName,
-            description: "（别名）按 id 接收跨端文件或文本；图片与文件会落盘并插入对话卡片，不会把原始 base64 塞入上下文。",
+            description: "按接力 ID 接收文件或文本。普通文件使用同一张文件卡，工具截图随该步结果显示。",
             schema: """
             {
               "type": "object",
@@ -873,7 +873,10 @@ enum IOSRelayToolService {
                 }
 
                 let response: CrossDeviceCallResponse
-                if let customClient = clientProvider?() {
+                let customClient = clientProvider?()
+                let receiver = store.connection?.deviceId
+                let screenshotClient = customClient ?? store.client
+                if let customClient {
                     response = try await customClient.invokeDeviceCall(
                         targetDeviceId: deviceId,
                         request: CrossDeviceCallRequest(
@@ -926,7 +929,18 @@ enum IOSRelayToolService {
                    ) {
                     _ = await resolvedInserter(updatedCard, conversationId)
                 }
-                guard let data = try? encoder.encode(response), let text = String(data: data, encoding: .utf8) else {
+                let output = await CrossDeviceScreenRelay.materializeToolScreenshot(
+                    response, tool: tool, defaults: store.defaults, deviceId: receiver,
+                    fetch: { id in
+                        guard let full = try? await screenshotClient?.getRelayItem(id: id),
+                              full.id == id, full.sourceDeviceId == deviceId,
+                              receiver == nil || full.targetDeviceId == nil || full.targetDeviceId == receiver,
+                              let base64 = full.dataBase64, !Task.isCancelled else { return nil }
+                        return (base64, full.mimeType, full.filename)
+                    },
+                    persist: { MacGatewayStore.persistCrossDeviceMedia(data: $0, mimeType: $1, preferredName: $2) }
+                )
+                guard let data = try? encoder.encode(output), let text = String(data: data, encoding: .utf8) else {
                     return encodeJSON(["callId": response.callId, "status": response.status])
                 }
                 return text
@@ -1005,6 +1019,9 @@ enum IOSRelayToolService {
                     let mime: String
                     if let relayId = resp.relayId {
                         let full = try await customClient.getRelayItem(id: relayId)
+                        CrossDeviceInboxCardHistory.recordScreenRelay(
+                            relayId, defaults: store.defaults, deviceId: store.connection?.deviceId, expiresAt: full.expiresAtMs
+                        )
                         b64 = full.dataBase64
                         mime = full.mimeType.isEmpty ? "image/jpeg" : full.mimeType
                     } else {
@@ -1015,34 +1032,23 @@ enum IOSRelayToolService {
                         return encodeJSON(["ok": false, "error": "invalid_image", "message": "未能解析屏幕画面"])
                     }
                     let saved = MacGatewayStore.persistCrossDeviceMedia(data: data, mimeType: mime, preferredName: "screen-\(sender.prefix(8))")
-                    snapshotResult = .success(.init(imageData: data, mimeType: mime, deviceId: sender, deviceName: resp.deviceName ?? "远程设备", savedPath: saved))
+                    snapshotResult = .success(.init(imageData: data, mimeType: mime, deviceId: sender, deviceName: resp.deviceName ?? "远程设备", savedPath: saved, relayId: resp.relayId))
                 } else {
                     snapshotResult = await store.requestRemoteScreenSnapshot(deviceId: normalizedDeviceId)
                 }
                 switch snapshotResult {
                 case .success(let snap):
-                    let card = CrossDeviceCard(
-                        kind: .screen,
-                        cardId: "screen:\(UUID().uuidString.lowercased())",
-                        sourceDeviceId: snap.deviceId,
-                        sourceDeviceName: snap.deviceName,
-                        title: "\(snap.deviceName) 屏幕画面",
-                        status: .done,
-                        createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
-                        payload: CrossDeviceCardPayload(imageRef: snap.savedPath)
-                    )
-                    if let resolvedInserter {
-                        _ = await resolvedInserter(card, conversationId)
+                    var output: [String: Any] = [
+                        "ok": true, "deviceId": snap.deviceId, "deviceName": snap.deviceName,
+                        "mimeType": snap.mimeType, "imageRef": snap.savedPath, "sizeBytes": snap.imageData.count
+                    ]
+                    if let relayId = snap.relayId {
+                        output["relayId"] = relayId
+                        output["duplicateScreenshotPreview"] = CrossDeviceInboxCardHistory.recordScreenRelay(
+                            relayId, defaults: store.defaults, deviceId: store.connection?.deviceId, includesPreview: true
+                        )
                     }
-                    return encodeJSON([
-                        "ok": true,
-                        "cardId": card.cardId,
-                        "deviceId": snap.deviceId,
-                        "deviceName": snap.deviceName,
-                        "mimeType": snap.mimeType,
-                        "imageRef": snap.savedPath,
-                        "sizeBytes": snap.imageData.count
-                    ])
+                    return encodeJSON(output)
                 case .failure(MacGatewayError.notFound):
                     return encodeJSON(["ok": false, "error": "unsupported", "message": "当前云端版本暂不支持远程看屏"])
                 case .failure(let error):
@@ -1360,28 +1366,28 @@ enum IOSRelayToolService {
                     }
                 }
                 let isImage = full.kind == "image" || full.mimeType.lowercased().hasPrefix("image/")
+                let receivingDevice = store.connection?.deviceId ?? store.mac.connection?.deviceId
+                let history = receivingDevice.map {
+                    CrossDeviceInboxCardHistory.load(defaults: store.defaults, deviceId: $0, now: Int64(Date().timeIntervalSince1970 * 1_000))
+                } ?? [:]
+                let isCapture = CrossDeviceScreenRelay.isCapture(id: full.id, mimeType: full.mimeType, filename: full.filename,
+                                                                 textPreview: full.textPreview, history: history)
                 var savedLocalPath: String? = nil
+                var duplicatePreview = false
                 let binary = full.dataBase64.flatMap { Data(base64Encoded: $0) }
                     ?? (full.kind == "file" ? full.text.map { Data($0.utf8) } : nil)
                 if let decoded = binary, !decoded.isEmpty {
                     let preferredName = full.filename ?? (isImage ? "relay-image-\(full.id.prefix(8))" : "relay-file-\(full.id.prefix(8))")
                     savedLocalPath = MacGatewayStore.persistCrossDeviceMedia(data: decoded, mimeType: full.mimeType, preferredName: preferredName)
-                    let card: CrossDeviceCard
-                    if isImage {
-                        card = CrossDeviceCard(
-                            kind: .screen,
-                            cardId: "screen:relay:\(full.id)",
-                            sourceDeviceId: full.sourceDeviceId,
-                            sourceDeviceName: full.sourceDeviceName,
-                            title: full.filename ?? "来自 \(full.sourceDeviceName) 的图片",
-                            status: .done,
-                            createdAt: full.createdAtMs,
-                            payload: CrossDeviceCardPayload(imageRef: savedLocalPath)
+                    if isCapture {
+                        duplicatePreview = CrossDeviceInboxCardHistory.recordScreenRelay(
+                            full.id, defaults: store.defaults, deviceId: receivingDevice, expiresAt: full.expiresAtMs,
+                            includesPreview: isImage && savedLocalPath?.isEmpty == false
                         )
-                    } else {
-                        card = CrossDeviceCard(
+                    } else if let resolvedInserter {
+                        let card = CrossDeviceCard(
                             kind: .file,
-                            cardId: "file:relay:\(full.id)",
+                            cardId: "file:in:\(full.id)",
                             sourceDeviceId: full.sourceDeviceId,
                             sourceDeviceName: full.sourceDeviceName,
                             title: full.filename ?? "跨设备文件",
@@ -1395,9 +1401,11 @@ enum IOSRelayToolService {
                                 localPath: savedLocalPath
                             )
                         )
-                    }
-                    if let resolvedInserter {
-                        _ = await resolvedInserter(card, conversationId)
+                        if await resolvedInserter(card, conversationId) {
+                            CrossDeviceInboxCardHistory.recordRelayCard(
+                                full.id, defaults: store.defaults, deviceId: receivingDevice, expiresAt: full.expiresAtMs
+                            )
+                        }
                     }
                 }
                 // Intentionally omit `dataBase64` from model-visible output!
@@ -1418,6 +1426,10 @@ enum IOSRelayToolService {
                     "createdAtMs": full.createdAtMs
                 ]
                 if let filename = full.filename { safeItem["filename"] = filename }
+                if isCapture {
+                    safeItem["processScreenshot"] = true
+                    safeItem["duplicateScreenshotPreview"] = duplicatePreview
+                }
                 if let textPreview = full.textPreview { safeItem["summary"] = textPreview }
                 if let text = full.text, !text.isEmpty, full.kind == "clipboard" || full.dataBase64 == nil {
                     safeItem["text"] = String(text.prefix(8_000))

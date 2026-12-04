@@ -248,6 +248,8 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
     @ObservationIgnored var livePresenceMutation: Task<Bool, Never>?
     var incomingHandoffs: [HandoffItem] = []
     var remoteScreenPeekImageData: Data? = nil
+    var remoteScreenPeekDeviceID: String? = nil
+    var activeRemoteScreenCardID: String? = nil
     var remoteScreenPeekDeviceName: String? = nil
     var remoteScreenPeekStatus: String? = nil
     var isPeekingRemoteScreen: Bool = false
@@ -455,6 +457,8 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         busyCrossDeviceApprovalIds = []
         incomingHandoffs = []
         remoteScreenPeekImageData = nil
+        remoteScreenPeekDeviceID = nil
+        activeRemoteScreenCardID = nil
         remoteScreenPeekStatus = nil
         remoteScreenPeekDeviceName = nil
         isPeekingRemoteScreen = false
@@ -1336,7 +1340,20 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                         response: callResponse,
                         errorMessage: callResponse.error?.message
                     )
-                    guard let data = try? encoder.encode(callResponse), let text = String(data: data, encoding: .utf8) else {
+                    let receiver = connection?.deviceId
+                    let screenshotClient = activeCloudClient
+                    let output = await CrossDeviceScreenRelay.materializeToolScreenshot(
+                        callResponse, tool: tool, defaults: defaults, deviceId: receiver,
+                        fetch: { id in
+                            guard let full = try? await screenshotClient?.getRelayItem(id: id),
+                                  full.id == id, full.sourceDeviceId == deviceId,
+                                  receiver == nil || full.targetDeviceId == nil || full.targetDeviceId == receiver,
+                                  let base64 = full.dataBase64, !Task.isCancelled else { return nil }
+                            return (base64, full.mimeType, full.filename)
+                        },
+                        persist: { Self.persistCrossDeviceMedia(data: $0, mimeType: $1, preferredName: $2) }
+                    )
+                    guard let data = try? encoder.encode(output), let text = String(data: data, encoding: .utf8) else {
                         return encodeResult(["callId": callResponse.callId, "status": callResponse.status])
                     }
                     return text
@@ -1373,26 +1390,17 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                 let snapResult = await requestRemoteScreenSnapshot(deviceId: normalizedDeviceId)
                 switch snapResult {
                 case .success(let snap):
-                    let card = CrossDeviceCard(
-                        kind: .screen,
-                        cardId: "screen:\(UUID().uuidString.lowercased())",
-                        sourceDeviceId: snap.deviceId,
-                        sourceDeviceName: snap.deviceName,
-                        title: "\(snap.deviceName) 屏幕画面",
-                        status: .done,
-                        createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
-                        payload: CrossDeviceCardPayload(imageRef: snap.savedPath)
-                    )
-                    _ = await resolvedInserter?(card, conversationId)
-                    return encodeResult([
-                        "ok": true,
-                        "cardId": card.cardId,
-                        "deviceId": snap.deviceId,
-                        "deviceName": snap.deviceName,
-                        "mimeType": snap.mimeType,
-                        "imageRef": snap.savedPath,
-                        "sizeBytes": snap.imageData.count
-                    ])
+                    var output: [String: Any] = [
+                        "ok": true, "deviceId": snap.deviceId, "deviceName": snap.deviceName,
+                        "mimeType": snap.mimeType, "imageRef": snap.savedPath, "sizeBytes": snap.imageData.count
+                    ]
+                    if let relayId = snap.relayId {
+                        output["relayId"] = relayId
+                        output["duplicateScreenshotPreview"] = CrossDeviceInboxCardHistory.recordScreenRelay(
+                            relayId, defaults: defaults, deviceId: connection?.deviceId, includesPreview: true
+                        )
+                    }
+                    return encodeResult(output)
                 case .failure(DesktopCloudError.notFound):
                     return encodeResult(["ok": false, "error": "unsupported", "message": "当前云端版本暂不支持远程看屏"])
                 case .failure(let err):
@@ -1674,28 +1682,28 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                     NSPasteboard.general.setString(text, forType: .string)
                 }
                 let isImage = full.kind == "image" || full.mimeType.lowercased().hasPrefix("image/")
+                let receivingDevice = connection?.deviceId
+                let history = receivingDevice.map {
+                    CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: $0, now: Int64(Date().timeIntervalSince1970 * 1_000))
+                } ?? [:]
+                let isCapture = CrossDeviceScreenRelay.isCapture(id: full.id, mimeType: full.mimeType, filename: full.filename,
+                                                                 textPreview: full.textPreview, history: history)
                 var savedLocalPath: String? = nil
+                var duplicatePreview = false
                 let binary = full.dataBase64.flatMap { Data(base64Encoded: $0) }
                     ?? (full.kind == "file" ? full.text.map { Data($0.utf8) } : nil)
                 if let decoded = binary, !decoded.isEmpty {
                     let preferredName = full.filename ?? (isImage ? "relay-image-\(full.id.prefix(8))" : "relay-file-\(full.id.prefix(8))")
                     savedLocalPath = Self.persistCrossDeviceMedia(data: decoded, mimeType: full.mimeType, preferredName: preferredName)
-                    let card: CrossDeviceCard
-                    if isImage {
-                        card = CrossDeviceCard(
-                            kind: .screen,
-                            cardId: "screen:relay:\(full.id)",
-                            sourceDeviceId: full.sourceDeviceId,
-                            sourceDeviceName: full.sourceDeviceName,
-                            title: full.filename ?? "来自 \(full.sourceDeviceName) 的图片",
-                            status: .done,
-                            createdAt: full.createdAtMs,
-                            payload: CrossDeviceCardPayload(imageRef: savedLocalPath)
+                    if isCapture {
+                        duplicatePreview = CrossDeviceInboxCardHistory.recordScreenRelay(
+                            full.id, defaults: defaults, deviceId: receivingDevice, expiresAt: full.expiresAtMs,
+                            includesPreview: isImage && savedLocalPath?.isEmpty == false
                         )
-                    } else {
-                        card = CrossDeviceCard(
+                    } else if let resolvedInserter {
+                        let card = CrossDeviceCard(
                             kind: .file,
-                            cardId: "file:relay:\(full.id)",
+                            cardId: "file:in:\(full.id)",
                             sourceDeviceId: full.sourceDeviceId,
                             sourceDeviceName: full.sourceDeviceName,
                             title: full.filename ?? "跨设备文件",
@@ -1709,8 +1717,12 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                                 localPath: savedLocalPath
                             )
                         )
+                        if await resolvedInserter(card, conversationId) {
+                            CrossDeviceInboxCardHistory.recordRelayCard(
+                                full.id, defaults: defaults, deviceId: receivingDevice, expiresAt: full.expiresAtMs
+                            )
+                        }
                     }
-                    _ = await resolvedInserter?(card, conversationId)
                 }
                 if full.kind == "file", !isImage {
                     return encodeResult(["ok": true, "item": [
@@ -1729,6 +1741,10 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
                     "createdAtMs": full.createdAtMs
                 ]
                 if let filename = full.filename { safeItem["filename"] = filename }
+                if isCapture {
+                    safeItem["processScreenshot"] = true
+                    safeItem["duplicateScreenshotPreview"] = duplicatePreview
+                }
                 if let textPreview = full.textPreview { safeItem["summary"] = textPreview }
                 if let text = full.text, !text.isEmpty, full.kind == "clipboard" || full.dataBase64 == nil {
                     safeItem["text"] = String(text.prefix(8_000))
@@ -1913,6 +1929,8 @@ struct DesktopCloudImportPlan: Equatable, Sendable {
         todoSyncTask?.cancel()
         todoSyncTask = nil
         remoteScreenPeekImageData = nil
+        remoteScreenPeekDeviceID = nil
+        activeRemoteScreenCardID = nil
         remoteScreenPeekStatus = nil
         remoteScreenPeekDeviceName = nil
         isPeekingRemoteScreen = false

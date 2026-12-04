@@ -221,9 +221,25 @@ struct DesktopTurnToolProgressBar: View {
     @Binding var expanded: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
+    @State private var screenshotsExpanded = false
 
     private var allImages: [DesktopMessageImage] {
-        progress.tools.flatMap(\.resolvedImages)
+        progress.tools.filter {
+            CrossDeviceToolNames.processScreenshot($0.name, output: $0.output) == nil
+        }.flatMap(\.resolvedImages)
+    }
+
+    private var screenshots: [DesktopMessageImage] {
+        var seen = Set<String>()
+        return progress.tools.flatMap { tool -> [DesktopMessageImage] in
+            guard let shot = CrossDeviceToolNames.processScreenshot(tool.name, output: tool.output), !shot.isDuplicate else {
+                return []
+            }
+            let images = tool.resolvedImages
+            guard !images.isEmpty else { return [] }
+            if let relayId = shot.relayId, !seen.insert(relayId).inserted { return [] }
+            return images
+        }
     }
 
     private var allVideos: [DesktopVideoMedia] {
@@ -284,6 +300,16 @@ struct DesktopTurnToolProgressBar: View {
 
             if !allImages.isEmpty {
                 DesktopMessageImageGallery(images: allImages, maxWidth: 480, alignment: .leading)
+            }
+            let shots = screenshots
+            if !shots.isEmpty {
+                DisclosureGroup(isExpanded: $screenshotsExpanded) {
+                    DesktopMessageImageGallery(images: shots, maxWidth: 320, alignment: .leading)
+                } label: {
+                    Label("过程截图 · \(shots.count) 张", systemImage: "photo.on.rectangle")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                }
             }
             ForEach(Array(allVideos.enumerated()), id: \.offset) { _, video in
                 DesktopVideoCard(video: video, maxWidth: 380)

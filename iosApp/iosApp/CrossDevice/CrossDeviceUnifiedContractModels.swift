@@ -457,6 +457,123 @@ enum CrossDeviceInboxCardHistory {
     static func save(_ history: [String: Int64], defaults: UserDefaults, deviceId: String) {
         defaults.set(history, forKey: "crossDevice.inboxCards.\(deviceId)")
     }
+
+    /// A relay used to transport screen media is not an incoming Amber Drop card.
+    @discardableResult
+    static func recordScreenRelay(_ relayId: String, defaults: UserDefaults, deviceId: String?, expiresAt: Int64? = nil, includesPreview: Bool = false) -> Bool {
+        guard let deviceId, !relayId.isEmpty else { return false }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        var history = load(defaults: defaults, deviceId: deviceId, now: now)
+        let key = screenRelayKey(relayId)
+        history[key] = max(history[key] ?? 0, expiresAt ?? (now + 86_400_000))
+        let previewKey = "screen:preview:\(relayId)"
+        let alreadyPresented = history[previewKey] != nil
+        if includesPreview { history[previewKey] = history[key] }
+        save(history, defaults: defaults, deviceId: deviceId)
+        return alreadyPresented
+    }
+
+    static func screenRelayKey(_ relayId: String) -> String { "screen:transport:\(relayId)" }
+
+    static func recordRelayCard(_ relayId: String, defaults: UserDefaults, deviceId: String?, expiresAt: Int64) {
+        guard let deviceId else { return }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        var history = load(defaults: defaults, deviceId: deviceId, now: now)
+        history["file:in:\(relayId)"] = expiresAt
+        save(history, defaults: defaults, deviceId: deviceId)
+    }
+}
+
+enum CrossDeviceScreenRelay {
+    private static let maxScreenshotBytes = 8 * 1_024 * 1_024
+
+    static func isCapture(id: String, mimeType: String, filename: String?, textPreview: String?, history: [String: Int64] = [:]) -> Bool {
+        if history[CrossDeviceInboxCardHistory.screenRelayKey(id)] != nil { return true }
+        guard mimeType.lowercased().hasPrefix("image/") else { return false }
+        if textPreview == "amber:tool-screen-capture" { return true }
+        guard let filename else { return false }
+        // Older senders only identify their capture by the reserved name.
+        let name = filename.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return name.range(of: #"^(?:virtual-screen(?:-amber-tool|-[a-f0-9]{8}|--?\d+)?(?:-poster)?|screen-(?:[a-f0-9]{8}|\d+|poster)|amber-screen|video-poster|mac-screen-poster)\.(?:jpg|jpeg|png|webp)$"#,
+                          options: .regularExpression) != nil
+    }
+
+    static func captureFields(in result: [String: CrossDeviceJSONValue]?, remoteTool: String) -> [String: CrossDeviceJSONValue]? {
+        switch remoteTool {
+        case "android_virtual_screen_run": return result?["screenshot"]?.objectValue
+        case "android_virtual_screen_screenshot", "screen.snapshot", "screen_screenshot":
+            return result?["screenshot"]?.objectValue ?? result
+        default: return nil
+        }
+    }
+
+    static func recordCallResult(_ result: CrossDeviceJSONValue?, tool: String, defaults: UserDefaults, deviceId: String?) {
+        let fields = result?.objectValue
+        let relayId = tool == "screen.record" ? fields?["posterRef"]?.stringValue
+            : captureFields(in: fields, remoteTool: tool)?["relayId"]?.stringValue
+        if let relayId {
+            CrossDeviceInboxCardHistory.recordScreenRelay(relayId, defaults: defaults, deviceId: deviceId)
+        }
+    }
+
+    @MainActor
+    static func materializeToolScreenshot(
+        _ response: CrossDeviceCallResponse, tool: String, defaults: UserDefaults, deviceId: String?,
+        fetch: (String) async -> (base64: String, mimeType: String, filename: String?)?,
+        persist: (Data, String, String) -> String
+    ) async -> CrossDeviceCallResponse {
+        guard var result = response.result?.objectValue else { return response }
+        var sanitized = response
+        // A remote result never supplies an image path on this device.
+        if var nested = result["screenshot"]?.objectValue, nested.removeValue(forKey: "imageRef") != nil {
+            result["screenshot"] = .object(nested)
+            sanitized.result = .object(result)
+        }
+        guard response.status == "completed" || response.status == "ok",
+              var fields = captureFields(in: result, remoteTool: tool) else { return sanitized }
+        let relayId = fields["relayId"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+        let source: (base64: String, mimeType: String, filename: String?)?
+        if let relayId {
+            recordCallResult(response.result, tool: tool, defaults: defaults, deviceId: deviceId)
+            source = await fetch(relayId)
+        } else {
+            source = (fields["dataBase64"] ?? fields["thumbnailBase64"])?.stringValue.map {
+                ($0, fields["mimeType"]?.stringValue ?? "image/jpeg", fields["filename"]?.stringValue)
+            }
+        }
+        guard let source, ["image/jpeg", "image/png", "image/webp"].contains(source.mimeType.lowercased()),
+              source.base64.utf8.count <= 4 * ((maxScreenshotBytes + 2) / 3),
+              let data = Data(base64Encoded: source.base64), !data.isEmpty,
+              data.count <= maxScreenshotBytes, !Task.isCancelled else { return sanitized }
+        let filename = source.filename ?? "virtual-screen.jpg"
+        let mimeType = source.mimeType.lowercased()
+        let path = persist(data, mimeType, filename)
+        guard !path.isEmpty else { return sanitized }
+        fields["dataBase64"] = nil
+        fields["thumbnailBase64"] = nil
+        fields["imageRef"] = .string(path)
+        fields["mimeType"] = .string(mimeType)
+        fields["filename"] = .string(filename)
+        if let relayId {
+            fields["duplicateScreenshotPreview"] = .bool(CrossDeviceInboxCardHistory.recordScreenRelay(
+                relayId, defaults: defaults, deviceId: deviceId, includesPreview: true
+            ))
+        }
+        result["dataBase64"] = nil
+        result["thumbnailBase64"] = nil
+        result["screenshot"] = .object(fields)
+        var updated = response
+        updated.result = .object(result)
+        return updated
+    }
+
+    static func legacyCardRelayID(_ card: CrossDeviceCard) -> String? {
+        if card.kind == .file, card.cardId.hasPrefix("file:in:") { return card.payload.relayId }
+        if card.kind == .screen, card.cardId.hasPrefix("screen:relay:") {
+            return String(card.cardId.dropFirst("screen:relay:".count))
+        }
+        return nil
+    }
 }
 
 /// Deduplicates inbox events by stable ID when cloud replays the cursor millisecond (`since - 1`).
@@ -563,15 +680,49 @@ enum CrossDeviceToolNames {
 
     static let allToolNames: Set<String> = unifiedToolNames.union(legacyAliasToolNames)
 
+    private static func imageOutputFields(_ name: String, output: String) -> [String: Any]? {
+        guard name == deviceScreenSnapshot || name == relayReceiveItem || name == deviceCall,
+              let response = (try? JSONSerialization.jsonObject(with: Data(output.utf8))) as? [String: Any] else { return nil }
+        if name == deviceCall {
+            guard let result = response["result"] as? [String: Any] else { return nil }
+            return result["screenshot"] as? [String: Any]
+        }
+        guard response["ok"] as? Bool == true else { return nil }
+        return name == relayReceiveItem ? response["item"] as? [String: Any] : response
+    }
+
     static func imageOutputURL(_ name: String, output: String) -> String? {
-        guard name == deviceScreenSnapshot || name == relayReceiveItem,
-              let response = (try? JSONSerialization.jsonObject(with: Data(output.utf8))) as? [String: Any],
-              response["ok"] as? Bool == true else { return nil }
-        let image = name == relayReceiveItem ? response["item"] as? [String: Any] : response
+        let image = imageOutputFields(name, output: output)
         guard let path = image?["imageRef"] as? String, !path.isEmpty,
-              let mime = image?["mimeType"] as? String, mime.hasPrefix("image/"),
-              let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+              let mime = image?["mimeType"] as? String, mime.hasPrefix("image/") else { return nil }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        #if os(macOS)
+        let mediaDirectory = base.appendingPathComponent("AmberMacCrossDeviceMedia", isDirectory: true)
+        #else
+        let mediaDirectory = base.appendingPathComponent("AmberCrossDeviceMedia", isDirectory: true)
+        #endif
+        let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+        guard url.path.hasPrefix(mediaDirectory.standardizedFileURL.resolvingSymlinksInPath().path + "/"),
+              let data = try? Data(contentsOf: url) else { return nil }
         return "data:\(mime);base64,\(data.base64EncodedString())"
+    }
+
+    struct ScreenshotPreview {
+        let relayId: String?
+        let legacyCardId: String?
+        let isDuplicate: Bool
+    }
+
+    static func processScreenshot(_ name: String, output: String) -> ScreenshotPreview? {
+        guard let fields = imageOutputFields(name, output: output) else { return nil }
+        let relayId = (fields["relayId"] ?? fields["id"]) as? String
+        guard name == deviceScreenSnapshot || name == deviceCall || fields["processScreenshot"] as? Bool == true ||
+                CrossDeviceScreenRelay.isCapture(id: relayId ?? "", mimeType: fields["mimeType"] as? String ?? "",
+                                                 filename: fields["filename"] as? String, textPreview: nil) else { return nil }
+        let legacyCardId = name == deviceScreenSnapshot ? fields["cardId"] as? String : nil
+        return ScreenshotPreview(relayId: relayId.flatMap { $0.isEmpty ? nil : $0 }, legacyCardId: legacyCardId,
+                                 isDuplicate: fields["duplicateScreenshotPreview"] as? Bool == true)
     }
 
     static func requiresSingleApproval(_ name: String, arguments: String) -> Bool {
@@ -885,6 +1036,13 @@ struct CrossDeviceCardPayload: Codable, Equatable, Hashable, Sendable {
 struct CrossDeviceCard: Codable, Equatable, Hashable, Identifiable, Sendable {
     static let partType = "crossDeviceCard"
     static let metadataKey = "crossDeviceCard"
+
+    static let refreshScreenTitle = "刷新画面"
+
+    func canRefreshScreen(activeCardID: String?) -> Bool {
+        kind == .screen && cardId == activeCardID && cardId.hasPrefix("screen:")
+            && status == .done && !sourceDeviceId.isEmpty && (payload.videoRef?.isEmpty ?? true)
+    }
 
     enum Kind: String, Codable, Equatable, Hashable, Sendable {
         case screen

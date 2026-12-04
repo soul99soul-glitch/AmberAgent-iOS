@@ -280,10 +280,17 @@ extension DesktopCloudSelfStore {
                 key: \.id,
                 orderBy: { $0.createdAtMs > $1.createdAtMs }
             )
-            if item.kind == "file" || item.kind == "image" {
+            let receivingDevice = connection?.deviceId
+            let history = receivingDevice.map {
+                CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: $0, now: Int64(Date().timeIntervalSince1970 * 1_000))
+            } ?? [:]
+            let cardId = "file:in:\(item.id)"
+            let isCapture = CrossDeviceScreenRelay.isCapture(id: item.id, mimeType: item.mimeType, filename: item.filename,
+                                                             textPreview: item.textPreview, history: history)
+            if (item.kind == "file" || item.kind == "image"), !isCapture, history[cardId] == nil {
                 let card = CrossDeviceCard(
                     kind: .file,
-                    cardId: "file:in:\(item.id)",
+                    cardId: cardId,
                     sourceDeviceId: item.sourceDeviceId,
                     sourceDeviceName: item.sourceDeviceName,
                     title: item.filename ?? "跨设备文件",
@@ -296,9 +303,13 @@ extension DesktopCloudSelfStore {
                         relayId: item.id
                     )
                 )
-                _ = await activeCrossDeviceCardInserter?(card, nil)
+                if await activeCrossDeviceCardInserter?(card, conversationId) == true {
+                    CrossDeviceInboxCardHistory.recordRelayCard(
+                        item.id, defaults: defaults, deviceId: receivingDevice, expiresAt: item.expiresAtMs
+                    )
+                }
             }
-            if NSApp?.isActive != true {
+            if !isCapture, NSApp?.isActive != true {
                 _ = await notifications?.notifyCrossDeviceRelay(
                     relayId: item.id,
                     sourceDeviceName: item.sourceDeviceName
@@ -344,6 +355,7 @@ extension DesktopCloudSelfStore {
             if let connection {
                 let pendingCalls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
                 if let owner = pendingCalls[callResp.callId] {
+                    CrossDeviceScreenRelay.recordCallResult(callResp.result, tool: owner.tool, defaults: defaults, deviceId: connection.deviceId)
                     if await insertDeviceCallReceipt(receipt, owner: owner, now: nowMs) {
                         var updated = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
                         updated.removeValue(forKey: callResp.callId)

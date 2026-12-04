@@ -780,6 +780,7 @@ extension DesktopCloudSelfStore {
             )
             guard activeCloudClient === client else { return .failure(DesktopCloudError.unauthorized) }
             cloudFeatureAvailability.deviceCallsSupported = true
+            CrossDeviceScreenRelay.recordCallResult(response.result, tool: tool, defaults: defaults, deviceId: connection?.deviceId)
             let deviceName = pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName
             if let conversationId, !response.callId.isEmpty, response.status == "pending", let connection {
                 var calls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
@@ -871,6 +872,7 @@ extension DesktopCloudSelfStore {
         let deviceId: String
         let deviceName: String
         let savedPath: String
+        var relayId: String? = nil
     }
 
     func requestRemoteScreenSnapshot(deviceId: String? = nil) async -> Result<RemoteScreenSnapshotResult, Error> {
@@ -903,6 +905,7 @@ extension DesktopCloudSelfStore {
                             preferredName: "screen-\(requestedId.prefix(8))"
                         )
                         if !saved.isEmpty {
+                            remoteScreenPeekDeviceID = requestedId
                             remoteScreenPeekDeviceName = peer.deviceName
                             remoteScreenPeekImageData = lanData
                             remoteScreenPeekStatus = "已更新 \(peer.deviceName) 画面"
@@ -948,6 +951,9 @@ extension DesktopCloudSelfStore {
                       full.byteSize > 0 && full.byteSize <= RelayStore.maxItemBytes else {
                     throw DesktopCloudError.invalidResponse
                 }
+                CrossDeviceInboxCardHistory.recordScreenRelay(
+                    relayId, defaults: defaults, deviceId: connection.deviceId, expiresAt: full.expiresAtMs
+                )
                 base64 = full.dataBase64
                 if !full.mimeType.isEmpty { resolvedMime = full.mimeType }
             } else {
@@ -969,10 +975,11 @@ extension DesktopCloudSelfStore {
                 ?? "远程设备"
             let saved = Self.persistCrossDeviceMedia(data: data, mimeType: resolvedMime, preferredName: "screen-\(sender.prefix(8))")
             guard !saved.isEmpty else { throw DesktopCloudError.invalidResponse }
+            remoteScreenPeekDeviceID = sender
             remoteScreenPeekDeviceName = name
             remoteScreenPeekImageData = data
             remoteScreenPeekStatus = "已更新 \(name) 画面"
-            return .success(RemoteScreenSnapshotResult(imageData: data, mimeType: resolvedMime, deviceId: sender, deviceName: name, savedPath: saved))
+            return .success(RemoteScreenSnapshotResult(imageData: data, mimeType: resolvedMime, deviceId: sender, deviceName: name, savedPath: saved, relayId: response.relayId))
         } catch DesktopCloudError.notFound {
             guard activeCloudClient === client else { return .failure(DesktopCloudError.notFound) }
             cloudFeatureAvailability.screenPeekSupported = false
@@ -1003,6 +1010,11 @@ extension DesktopCloudSelfStore {
         do {
             let response = try await client.fetchCrossDeviceInbox(since: lastCrossDeviceInboxCursorMs)
             guard activeCloudClient === client, !Task.isCancelled else { return false }
+            for receipt in response.callReceipts {
+                if let tool = receipt.tool {
+                    CrossDeviceScreenRelay.recordCallResult(receipt.result, tool: tool, defaults: defaults, deviceId: connection.deviceId)
+                }
+            }
             cloudFeatureAvailability.crossDeviceInboxSupported = true
             guard let inserter = activeCrossDeviceCardInserter else { return false }
             var cardsSaved = true
@@ -1106,7 +1118,14 @@ extension DesktopCloudSelfStore {
                 }
                 for item in response.relayItems where item.kind == "file" || item.kind == "image" {
                     let cardId = "file:in:\(item.id)"
-                    guard cardHistory[cardId] == nil else { continue }
+                    let latestHistory = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: response.now)
+                    guard cardHistory[cardId] == nil, latestHistory[cardId] == nil,
+                          !CrossDeviceScreenRelay.isCapture(id: item.id, mimeType: item.mimeType, filename: item.filename,
+                                                           textPreview: item.textPreview, history: latestHistory) else { continue }
+                    if isPeekingRemoteScreen, item.filename == nil, item.kind == "image" {
+                        cardsSaved = false
+                        continue
+                    }
                     let card = CrossDeviceCard(
                         kind: .file,
                         cardId: cardId,
@@ -1144,6 +1163,8 @@ extension DesktopCloudSelfStore {
                     cardsSaved = false
                 }
             }
+            let latestHistory = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: response.now)
+            cardHistory.merge(latestHistory, uniquingKeysWith: max)
             CrossDeviceInboxCardHistory.save(cardHistory, defaults: defaults, deviceId: connection.deviceId)
             if cardsSaved {
                 lastCrossDeviceInboxCursorMs = max(lastCrossDeviceInboxCursorMs, response.now)
@@ -1382,7 +1403,9 @@ struct DesktopRemoteScreenPeekSheet: View {
                 Text(store.remoteScreenPeekDeviceName ?? "远程看屏")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
-                Button("再看一次") { Task { _ = await store.requestRemoteScreenSnapshot(deviceId: targetDeviceId) } }
+                Button(store.isPeekingRemoteScreen ? "刷新中…" : CrossDeviceCard.refreshScreenTitle) {
+                    Task { _ = await store.requestRemoteScreenSnapshot(deviceId: targetDeviceId) }
+                }
                     .buttonStyle(.desktopActionPill)
                     .disabled(store.isPeekingRemoteScreen)
                 if let data = store.remoteScreenPeekImageData {
@@ -1395,7 +1418,7 @@ struct DesktopRemoteScreenPeekSheet: View {
                         let card = CrossDeviceCard(
                             kind: .screen,
                             cardId: "screen:\(UUID().uuidString.lowercased())",
-                            sourceDeviceId: targetDeviceId ?? "",
+                            sourceDeviceId: store.remoteScreenPeekDeviceID ?? targetDeviceId ?? "",
                             sourceDeviceName: store.remoteScreenPeekDeviceName ?? "其他设备",
                             title: "\(store.remoteScreenPeekDeviceName ?? "其他设备") 屏幕画面",
                             status: .done,
@@ -1403,7 +1426,9 @@ struct DesktopRemoteScreenPeekSheet: View {
                             payload: CrossDeviceCardPayload(imageRef: saved)
                         )
                         Task {
-                            _ = await store.activeCrossDeviceCardInserter?(card, nil)
+                            if await store.activeCrossDeviceCardInserter?(card, nil) == true {
+                                store.activeRemoteScreenCardID = card.cardId
+                            }
                             dismiss()
                         }
                     }
@@ -1424,7 +1449,7 @@ struct DesktopRemoteScreenPeekSheet: View {
                     Image(systemName: "display")
                         .font(.system(size: 28))
                         .foregroundStyle(DesktopTheme.inkTertiary)
-                    Text(store.remoteScreenPeekStatus ?? "点击再看一次查看在线设备的屏幕画面")
+                    Text(store.remoteScreenPeekStatus ?? "点击「刷新画面」查看在线设备的屏幕")
                         .font(.system(size: 12))
                         .foregroundStyle(DesktopTheme.inkSecondary)
                         .multilineTextAlignment(.center)

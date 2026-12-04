@@ -1287,9 +1287,9 @@ private struct MessageBubbleStatefulContent: View {
                 )
             }
         } else {
-            let inlineShots = tools.flatMap {
+            let inlineShots = ChatAutomationScreenshotGrouping.uniqueShots(tools.flatMap {
                 ChatAutomationScreenshotGrouping.screenshotItems(for: $0, messageID: messageID, allowDiskLookup: false)
-            }
+            })
             if !inlineShots.isEmpty {
                 ChatAutomationScreenshotAlbumView(
                     items: inlineShots,

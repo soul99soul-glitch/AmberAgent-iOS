@@ -53,6 +53,7 @@ struct DesktopCrossDeviceCardView: View, Equatable {
     let assistantDisplayName: String
     let highlighted: Bool
     var videoPayload: DesktopScreenCardVideoPayload? = nil
+    var canRefreshScreen = false
 
     @State private var isExpanded = false
     @State private var isBusy = false
@@ -68,6 +69,7 @@ struct DesktopCrossDeviceCardView: View, Equatable {
             && lhs.assistantDisplayName == rhs.assistantDisplayName
             && lhs.highlighted == rhs.highlighted
             && lhs.videoPayload == rhs.videoPayload
+            && lhs.canRefreshScreen == rhs.canRefreshScreen
     }
 
     private var effectiveStatus: CrossDeviceCard.Status {
@@ -351,16 +353,18 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                         Button("查看大图") { showingFullImage = true }
                             .buttonStyle(.desktopActionPill)
                     }
-                    Button(isBusy ? "刷新中…" : "再看一次") {
-                        guard !isBusy else { return }
-                        isBusy = true
-                        Task {
-                            await DesktopCrossDeviceCardActionRouter.shared.onRefreshScreen?(card)
-                            isBusy = false
+                    if canRefreshScreen {
+                        Button(isBusy ? "刷新中…" : CrossDeviceCard.refreshScreenTitle) {
+                            guard !isBusy else { return }
+                            isBusy = true
+                            Task {
+                                await DesktopCrossDeviceCardActionRouter.shared.onRefreshScreen?(card)
+                                isBusy = false
+                            }
                         }
+                        .buttonStyle(.desktopProminent)
+                        .disabled(isBusy)
                     }
-                    .buttonStyle(.desktopProminent)
-                    .disabled(isBusy)
                 }
             }
 

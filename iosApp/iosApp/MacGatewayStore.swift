@@ -321,6 +321,8 @@ final class MacGatewayStore {
     @ObservationIgnored var lastLivePresenceState: String? = nil
     var incomingHandoffs: [IOSHandoffItem] = []
     var remoteScreenPeekImageData: Data? = nil
+    var remoteScreenPeekDeviceID: String? = nil
+    var activeRemoteScreenCardID: String? = nil
     var remoteScreenPeekDeviceName: String? = nil
     var remoteScreenPeekStatus: String? = nil
     var isPeekingRemoteScreen: Bool = false
@@ -388,6 +390,8 @@ final class MacGatewayStore {
             todoSyncTask?.cancel()
             todoSyncTask = nil
             remoteScreenPeekImageData = nil
+            remoteScreenPeekDeviceID = nil
+            activeRemoteScreenCardID = nil
             remoteScreenPeekDeviceName = nil
             remoteScreenPeekStatus = nil
             isPeekingRemoteScreen = false

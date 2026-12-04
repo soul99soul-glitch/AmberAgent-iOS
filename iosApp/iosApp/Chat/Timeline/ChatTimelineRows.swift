@@ -124,7 +124,8 @@ struct NativeTimelineMessageBubble: View, @MainActor Equatable {
         let _ = ChatRenderProbe.record("row", id: model.row.messageId)
         ChatTimelineRowLayout(
             messageID: model.row.messageId,
-            tracksRowInvalidation: true,
+            // Result cards can resize from expansion, native task controls or loaded attachments.
+            tracksRowInvalidation: model.row.crossDeviceCard?.kind != .result,
             layoutSignature: rowLayoutSignature
         ) {
             ChatMessageHostedBubble(

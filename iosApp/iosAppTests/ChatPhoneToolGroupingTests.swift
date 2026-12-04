@@ -61,6 +61,49 @@ final class ChatPhoneToolGroupingTests: XCTestCase {
         projection.entries.filter { $0.kind == .message }
     }
 
+    func testStoredScreenRelayRendersAsOneCollapsedScreenshotAndKeepsOrdinaryFile() throws {
+        let shot = UIMessagePart.Tool(
+            toolCallId: "receive-screen", toolName: CrossDeviceToolNames.relayReceiveItem, input: "{}",
+            output: [
+                UIMessagePart.Text(text: #"{"ok":true,"item":{"id":"shot","filename":"virtual-screen.jpg","mimeType":"image/jpeg"}}"#, metadata: nil),
+                UIMessagePart.Image(url: "data:image/jpeg;base64,/9j/2Q==", metadata: nil)
+            ], approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        )
+        func card(_ id: String, kind: CrossDeviceCard.Kind, relayId: String?) -> UIMessage {
+            ChatCrossDeviceCardMetadata.makeMessage(for: .init(
+                kind: kind, cardId: id, sourceDeviceId: "xiaomi", sourceDeviceName: "小米",
+                title: "截图", status: .done, createdAt: 1, payload: .init(relayId: relayId)
+            ))
+        }
+        let messages = [
+            UIMessage.companion.user(prompt: "看看虚拟屏"),
+            assistant([shot]),
+            card("file:in:shot", kind: .file, relayId: "shot"),
+            card("screen:relay:shot", kind: .screen, relayId: nil),
+            card("file:in:photo", kind: .file, relayId: "photo"),
+        ]
+        let entries = messageEntries(project(messages))
+        let album = try XCTUnwrap(entries[1].automationScreenshotGroup?.headSummary)
+        XCTAssertEqual(album.items.map(\.id), ["screen-relay:shot"])
+        XCTAssertFalse(album.isExpanded)
+        XCTAssertTrue(entries[2].isCollapsedGroupMember)
+        XCTAssertTrue(entries[3].isCollapsedGroupMember)
+        XCTAssertFalse(entries[4].isCollapsedGroupMember)
+        let expanded = messageEntries(project(messages, expanded: [album.toggleID]))
+        XCTAssertTrue(expanded[1].automationScreenshotGroup?.headSummary?.isExpanded == true)
+        XCTAssertTrue(expanded[2].isCollapsedGroupMember)
+        XCTAssertTrue(expanded[3].isCollapsedGroupMember)
+
+        let oldPeek = UIMessagePart.Tool(
+            toolCallId: "old-peek", toolName: CrossDeviceToolNames.deviceScreenSnapshot, input: "{}",
+            output: [UIMessagePart.Text(text: #"{"ok":true,"cardId":"screen:old-peek","mimeType":"image/jpeg"}"#, metadata: nil), shot.output[1]],
+            approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        )
+        let storedPeek = messageEntries(project([messages[0], assistant([oldPeek]), card("screen:old-peek", kind: .screen, relayId: nil)]))
+        XCTAssertEqual(storedPeek[1].automationScreenshotGroup?.headSummary?.items.count, 1)
+        XCTAssertTrue(storedPeek[2].isCollapsedGroupMember)
+    }
+
     func testGroupingBoundaries() throws {
         let messages = [
             UIMessage.companion.user(prompt: "打开设置"),

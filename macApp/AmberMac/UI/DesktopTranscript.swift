@@ -97,7 +97,9 @@ struct DesktopTranscript: View {
                                 card: crossDeviceCard,
                                 assistantDisplayName: resolvedAssistantName,
                                 highlighted: highlighted,
-                                videoPayload: message.crossDeviceScreenVideoPayload
+                                videoPayload: message.crossDeviceScreenVideoPayload,
+                                canRefreshScreen: crossDeviceCard.canRefreshScreen(activeCardID: workspace.cloudSelf?.activeRemoteScreenCardID)
+                                    && workspace.cloudSelf?.cloudFeatureAvailability.screenPeekSupported == true
                             )
                             .equatable()
                             .onGeometryChange(for: DesktopRowHeights.Measurement.self) {

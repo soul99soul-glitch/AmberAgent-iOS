@@ -164,6 +164,9 @@ enum ChatAutomationScreenshotGrouping {
     }
 
     static func isAutomationScreenshotTool(_ tool: UIMessagePart.Tool, allowDiskLookup: Bool = true) -> Bool {
+        if processScreenshot(for: tool) != nil {
+            return tool.output.contains { $0 is UIMessagePart.Image }
+        }
         guard isAutomationToolName(tool.toolName) else { return false }
         guard !tool.output.contains(where: { $0 is UIMessagePart.Video }) else { return false }
         for part in tool.output {
@@ -172,6 +175,18 @@ enum ChatAutomationScreenshotGrouping {
             }
         }
         return !screenshotItems(for: tool, messageID: "probe", allowDiskLookup: allowDiskLookup).isEmpty
+    }
+
+    static func processScreenshot(for tool: UIMessagePart.Tool) -> CrossDeviceToolNames.ScreenshotPreview? {
+        guard tool.toolName == CrossDeviceToolNames.deviceCall || tool.toolName == CrossDeviceToolNames.deviceScreenSnapshot
+                || tool.toolName == CrossDeviceToolNames.relayReceiveItem,
+              let result = tool.output.lazy.compactMap({ $0 as? UIMessagePart.Text }).first else { return nil }
+        return CrossDeviceToolNames.processScreenshot(tool.toolName, output: result.text)
+    }
+
+    static func uniqueShots(_ items: [ChatMediaItem]) -> [ChatMediaItem] {
+        var seen = Set<String>()
+        return items.filter { seen.insert($0.id).inserted }
     }
 
     static func defaultSourceLabel(for toolName: String) -> String {
@@ -192,14 +207,20 @@ enum ChatAutomationScreenshotGrouping {
         messageID: String,
         allowDiskLookup: Bool = true
     ) -> [ChatMediaItem] {
-        guard isAutomationToolName(tool.toolName),
+        let screenshot = processScreenshot(for: tool)
+        guard screenshot != nil || isAutomationToolName(tool.toolName),
+              screenshot?.isDuplicate != true,
               !tool.output.contains(where: { $0 is UIMessagePart.Video }) else { return [] }
-        let fallbackTitle = defaultSourceLabel(for: tool.toolName)
+        let fallbackTitle = screenshot == nil ? defaultSourceLabel(for: tool.toolName) : "远程屏幕截图"
+        func shotID(_ offset: Int) -> String {
+            if let relayId = screenshot?.relayId, offset == 0 { return "screen-relay:\(relayId)" }
+            return "\(messageID):\(tool.toolCallId):shot:\(offset)"
+        }
         if !allowDiskLookup {
             // Fast in-memory path safe for SwiftUI body: inspect only UIMessagePart.Image without JSON/disk I/O.
             let directImages = tool.output.compactMap { $0 as? UIMessagePart.Image }
             return directImages.enumerated().map { offset, image in
-                let rawItem = ChatMediaItem.image(image, id: "\(messageID):\(tool.toolCallId):shot:\(offset)")
+                let rawItem = ChatMediaItem.image(image, id: shotID(offset))
                 let trimmedTitle = rawItem.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 return ChatMediaItem(
                     id: rawItem.id,
@@ -216,7 +237,7 @@ enum ChatAutomationScreenshotGrouping {
             return rawItems.enumerated().map { offset, item in
                 let trimmedTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 return ChatMediaItem(
-                    id: "\(messageID):\(tool.toolCallId):shot:\(offset)",
+                    id: shotID(offset),
                     url: item.url,
                     title: trimmedTitle.isEmpty ? fallbackTitle : trimmedTitle,
                     sourceURL: item.sourceURL,
@@ -273,7 +294,7 @@ enum ChatAutomationScreenshotGrouping {
                 let shots = screenshotItems(for: tool, messageID: resolvedID)
                 if !shots.isEmpty {
                     collected.append(contentsOf: shots)
-                } else if ChatTaskStreamGrouping.isMediaBearing(tool) {
+                } else if ChatTaskStreamGrouping.isMediaBearing(tool), !isAutomationScreenshotTool(tool, allowDiskLookup: false) {
                     return .breaking
                 }
             default:
@@ -289,6 +310,7 @@ enum ChatAutomationScreenshotGrouping {
         items: [ChatMediaItem],
         expandedGroupIDs: Set<String>
     ) -> ChatAutomationScreenshotBatchSummary {
+        let items = uniqueShots(items)
         let toggleID = "automation-shots-\(id)"
         let isExpanded = expandedGroupIDs.contains(toggleID)
         var hasher = Hasher()
@@ -625,6 +647,36 @@ enum ChatPhoneToolGrouping {
                 roles[memberIndex] = memberIndex == headIndex
                     ? .head(summary)
                     : .member(groupID: groupID)
+            }
+        }
+        let relayCards = entries.indices.filter { index in
+            guard let card = entries[index].crossDeviceCard else { return false }
+            return card.kind == .screen || CrossDeviceScreenRelay.legacyCardRelayID(card) != nil
+        }
+        if !relayCards.isEmpty {
+            let presentedShots = entries.flatMap { entry -> [CrossDeviceToolNames.ScreenshotPreview] in
+                let tools = entry.message.flatMap { factsByObjectID?[ObjectIdentifier($0)]?.turnToolParts }
+                    ?? entry.message?.parts.compactMap { $0 as? UIMessagePart.Tool } ?? []
+                return tools.compactMap {
+                    guard $0.output.contains(where: { $0 is UIMessagePart.Image }),
+                          let shot = ChatAutomationScreenshotGrouping.processScreenshot(for: $0), !shot.isDuplicate else { return nil }
+                    return shot
+                }
+            }
+            let toolRelayIDs = Set(presentedShots.compactMap(\.relayId))
+            let toolCardIDs = Set(presentedShots.compactMap(\.legacyCardId))
+            let fileRelayIDs = Set(relayCards.compactMap { index -> String? in
+                guard let card = entries[index].crossDeviceCard, card.kind == .file else { return nil }
+                return card.payload.relayId
+            })
+            for index in relayCards where index >= fromEntryIndex {
+                guard let card = entries[index].crossDeviceCard else { continue }
+                if card.kind == .screen, toolCardIDs.contains(card.cardId) {
+                    roles[index] = .member(groupID: card.cardId)
+                } else if let relayId = CrossDeviceScreenRelay.legacyCardRelayID(card),
+                          toolRelayIDs.contains(relayId) || (card.kind == .screen && fileRelayIDs.contains(relayId)) {
+                    roles[index] = .member(groupID: "screen-relay:\(relayId)")
+                }
             }
         }
         return roles

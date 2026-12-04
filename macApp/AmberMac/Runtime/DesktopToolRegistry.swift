@@ -152,7 +152,7 @@ enum DesktopToolRegistry {
 
     static let deviceScreenSnapshotDeclaration = DesktopToolDeclaration(
         name: CrossDeviceToolNames.deviceScreenSnapshot,
-        description: "获取指定在线设备的屏幕画面，并在当前对话中插入屏幕画面卡片。",
+        description: "获取指定在线设备的当前屏幕画面，返回一张可展开查看的截图。",
         parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"}},"additionalProperties":false}"#,
         needsApproval: true
     )
@@ -201,7 +201,7 @@ enum DesktopToolRegistry {
 
     static let relayReceiveItemDeclaration = DesktopToolDeclaration(
         name: "relay_receive_item",
-        description: "按 id 拉取一条跨端接力（Amber Drop）完整内容，可选自动写入本机剪贴板。",
+        description: "按接力 ID 接收文件或文本。普通文件使用同一张文件卡，工具截图随该步结果显示。",
         parametersJSON: #"{"type":"object","properties":{"id":{"type":"string"},"copyToClipboard":{"type":"boolean"}},"required":["id"],"additionalProperties":false}"#,
         needsApproval: false
     )

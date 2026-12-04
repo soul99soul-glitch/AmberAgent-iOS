@@ -196,6 +196,69 @@ final class ChatTimelineRowLayoutTests: ChatNativeTimelineReplayTestCase {
         XCTAssertEqual(movedDocument.height, initialDocument.height, accuracy: 1)
     }
 
+    func testReturnedTaskCardAndMalformedJSONKeepTheNextMessageClear() throws {
+        var toggleResult: (() -> Void)?
+        IOSCrossDeviceCardView.onResultToggleAvailableForTesting = { _, toggle in toggleResult = toggle }
+        defer {
+            IOSCrossDeviceCardView.onResultToggleAvailableForTesting = nil
+            ChatTimelineRowLayoutInvalidation.resetDebugGeometry()
+        }
+
+        let rows = (1...12).map { #"{"label":"项目 \#($0)","cells":["第 \#($0)项","主机、PC"]}"# }.joined(separator: ",")
+        let valid = """
+        已完成查询。
+        ```task-ui
+        {"version":1,"card_id":"remote-game-table","kind":"explore","goal":"游戏清单",
+         "components":[{"id":"table","kind":"table","items":["名称","平台"],"rows":[\(rows)]}],
+         "submit":{"label":"继续","intent":"continue"}}
+        ```
+        """
+        let malformed = "```task-ui\n" + String(repeating: #"{"unrendered_raw_json":"不要展开到时间线"}"# + "\n", count: 300)
+
+        for (detail, validCard) in [(valid, true), (malformed, false)] {
+            toggleResult = nil
+            ChatTimelineRowLayoutInvalidation.resetDebugGeometry()
+            let result = ChatCrossDeviceCardMetadata.makeMessage(for: .init(
+                kind: .result, cardId: "device-call:\(UUID())", sourceDeviceId: "mac",
+                sourceDeviceName: "Mac mini", title: "查询游戏", status: .done, createdAt: 1,
+                payload: .init(summary: String(detail.prefix(160)), detailText: detail)
+            ))
+            let next = makeUserMessage("然后呢")
+            let resultID = result.id.toHexDashString()
+            let nextID = next.id.toHexDashString()
+            let fixture = makeFixture(exclusiveWindow: true) {
+                $0.currentConversationID = UUID().uuidString
+                $0.messages = [makeUserMessage("查询游戏"), result, next]
+            }
+            defer { fixture.tearDown() }
+            XCTAssertTrue(pumpUntil(timeout: 3) {
+                toggleResult != nil && ChatTimelineRowLayoutInvalidation.placedRowBounds[nextID] != nil
+            })
+
+            func bounds(_ id: String) throws -> CGRect {
+                try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedRowBounds[id])
+            }
+            let collapsed = try bounds(resultID)
+            let followingBefore = try bounds(nextID)
+            try XCTUnwrap(toggleResult)()
+            pump(seconds: 0.45)
+            let expanded = try bounds(resultID)
+            let followingAfter = try bounds(nextID)
+            if validCard {
+                XCTAssertGreaterThan(expanded.height, collapsed.height + 110, "The returned table must use the native card renderer")
+            } else {
+                XCTAssertLessThan(expanded.height, 260, "An unfinished task-ui block must have a compact error state")
+            }
+            XCTAssertGreaterThanOrEqual(followingAfter.minY, expanded.maxY - 1)
+            XCTAssertEqual(followingAfter.minY - followingBefore.minY, expanded.height - collapsed.height, accuracy: 1)
+
+            try XCTUnwrap(toggleResult)()
+            pump(seconds: 0.45)
+            XCTAssertEqual(try bounds(resultID).height, collapsed.height, accuracy: 1)
+            XCTAssertEqual(try bounds(nextID).minY, followingBefore.minY, accuracy: 1)
+        }
+    }
+
     func testSubAgentResultCardExpandCollapseAndConsecutiveArrivalMaintainNonOverlappingLayoutAndBottomScrollReachability() throws {
         ChatTimelineRowLayoutInvalidation.resetDebugGeometry()
         defer { ChatTimelineRowLayoutInvalidation.resetDebugGeometry() }

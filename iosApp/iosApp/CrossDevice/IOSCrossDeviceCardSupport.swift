@@ -75,8 +75,41 @@ final class IOSCrossDeviceCardActionRouter {
 
 // MARK: - Unified Interactive `crossDeviceCard` SwiftUI View (iOS)
 
+private struct CrossDeviceTaskCardPreview: View {
+    let definition: IOSIntelligentUICardDefinition
+    @State private var values: [String: String] = [:]
+
+    var body: some View {
+        // Browsing a returned results card stays local to the preview.
+        IOSIntelligentUICard(definition: definition, selectedOptionID: .constant(nil), values: $values,
+                             isEditable: definition.kind == "explore", showsSubmitButton: false)
+    }
+}
+
 struct IOSCrossDeviceCardView: View {
     let card: CrossDeviceCard
+    #if DEBUG
+    static var onResultToggleAvailableForTesting: ((String, @escaping () -> Void) -> Void)?
+    #endif
+
+    private struct TaskResult {
+        let source: String
+        let segments: [IOSIntelligentUISegment]
+
+        var hasTaskCard: Bool {
+            segments.contains {
+                if case .text = $0 { return false }
+                return true
+            }
+        }
+
+        var preview: String {
+            for segment in segments {
+                if case .card(let definition) = segment { return definition.goal }
+            }
+            return "任务卡暂时无法显示"
+        }
+    }
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.chatAgentDisplayNameOverride) private var displayNameOverride
@@ -93,6 +126,7 @@ struct IOSCrossDeviceCardView: View {
     @State private var presentingVideoPlayer = false
     @State private var isLoadingVideo = false
     @State private var resultImages: [String: UIImage] = [:]
+    @State private var parsedTaskResult: TaskResult?
     @State private var loadedFilePreview: (key: String, url: URL, image: UIImage)?
     @State private var openedFileImage: ChatMediaItem?
 
@@ -400,6 +434,10 @@ struct IOSCrossDeviceCardView: View {
             screenBody
         case .result:
             resultBody
+                .task(id: resultTaskSource) {
+                    guard let source = resultTaskSource else { return }
+                    parsedTaskResult = TaskResult(source: source, segments: IOSIntelligentUIProtocol.parse(source, isStreaming: false))
+                }
         case .file:
             fileBody
         case .approval:
@@ -413,6 +451,11 @@ struct IOSCrossDeviceCardView: View {
 
     private var hasVideoRef: Bool {
         card.payload.videoRef?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    private var canRefreshScreen: Bool {
+        let store = MacGatewayStore.shared
+        return store.cloudFeatureAvailability.screenPeekSupported && card.canRefreshScreen(activeCardID: store.activeRemoteScreenCardID)
     }
 
     private var formattedVideoDuration: String? {
@@ -533,9 +576,8 @@ struct IOSCrossDeviceCardView: View {
 
             HStack(spacing: 8) {
                 secondaryCapsuleButton("查看大图") { presentingFullScreenImage = true }
-                if card.payload.imageRef?.isEmpty == false,
-                   MacGatewayStore.shared.cloudFeatureAvailability.screenPeekSupported {
-                    primaryCapsuleButton(isBusy ? "刷新中…" : "再看一次", disabled: isBusy) {
+                if canRefreshScreen {
+                    primaryCapsuleButton(isBusy ? "刷新中…" : CrossDeviceCard.refreshScreenTitle, disabled: isBusy) {
                         guard !isBusy else { return }
                         isBusy = true
                         Task {
@@ -559,9 +601,9 @@ struct IOSCrossDeviceCardView: View {
             .padding(.vertical, 12)
             .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-            if MacGatewayStore.shared.cloudFeatureAvailability.screenPeekSupported {
+            if canRefreshScreen {
                 HStack(spacing: 8) {
-                    primaryCapsuleButton(isBusy ? "刷新中…" : "再看一次", disabled: isBusy) {
+                    primaryCapsuleButton(isBusy ? "刷新中…" : CrossDeviceCard.refreshScreenTitle, disabled: isBusy) {
                         guard !isBusy else { return }
                         isBusy = true
                         Task {
@@ -574,19 +616,66 @@ struct IOSCrossDeviceCardView: View {
         }
     }
 
+    private var resultSummary: String {
+        card.payload.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var resultDetail: String {
+        card.payload.detailText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var resultTaskSource: String? {
+        let source = resultDetail.isEmpty ? resultSummary : resultDetail
+        return source.contains("task-ui") ? source : nil
+    }
+
     @ViewBuilder
     private var resultBody: some View {
-        let summary = card.payload.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let detail = card.payload.detailText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let hasMoreDetail = (!detail.isEmpty && detail != summary) || (summary.isEmpty && detail.count > 120)
-        if !summary.isEmpty && !isExpanded {
-            Text(verbatim: summary)
+        let taskSource = resultTaskSource
+        let taskResult = parsedTaskResult.flatMap { $0.source == taskSource ? $0 : nil }
+        let hasTaskCard = taskResult?.hasTaskCard ?? false
+        let hasMoreDetail = hasTaskCard || (!resultDetail.isEmpty && resultDetail != resultSummary)
+            || (resultSummary.isEmpty && resultDetail.count > 120)
+        if taskSource != nil && taskResult == nil {
+            Text("正在整理设备返回的结果…")
+                .font(.footnote)
+                .foregroundStyle(AmberTheme.muted)
+        } else if let taskResult, hasTaskCard, isExpanded {
+            ForEach(Array(taskResult.segments.enumerated()), id: \.offset) { _, segment in
+                switch segment {
+                case .text(let text):
+                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        AmberMarkdownView(markdown: text, style: .compact)
+                    }
+                case .card(let definition):
+                    CrossDeviceTaskCardPreview(definition: definition)
+                case .invalid(let raw, let reason):
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("任务卡无法显示", systemImage: "exclamationmark.circle")
+                            .font(.subheadline.weight(.medium))
+                        Text(verbatim: reason)
+                            .font(.footnote)
+                            .foregroundStyle(AmberTheme.muted)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("复制原始内容") { UIPasteboard.general.string = raw }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.plain)
+                            .foregroundStyle(AmberTheme.accent)
+                    }
+                    .accessibilityIdentifier("chat.crossDeviceResult.invalidTaskCard")
+                case .loading:
+                    EmptyView()
+                }
+            }
+        } else if !isExpanded && (hasTaskCard || !resultSummary.isEmpty) {
+            Text(verbatim: hasTaskCard ? taskResult?.preview ?? "" : resultSummary)
                 .font(.footnote)
                 .foregroundStyle(AmberTheme.foreground2)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
-        } else if !detail.isEmpty {
-            Text(verbatim: detail)
+        } else if !resultDetail.isEmpty {
+            Text(verbatim: resultDetail)
                 .font(.footnote)
                 .foregroundStyle(AmberTheme.foreground)
                 .lineLimit(isExpanded ? nil : 3)
@@ -639,12 +728,8 @@ struct IOSCrossDeviceCardView: View {
                 }
             }
         }
-        if hasMoreDetail {
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    isExpanded.toggle()
-                }
-            } label: {
+        if hasMoreDetail, taskSource == nil || taskResult != nil {
+            Button(action: toggleResultExpansion) {
                 HStack(spacing: 4) {
                     Text(verbatim: isExpanded ? "收起全文" : "展开全文")
                     Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
@@ -656,6 +741,16 @@ struct IOSCrossDeviceCardView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("chat.crossDeviceResult.toggle")
+            #if DEBUG
+            .onAppear { Self.onResultToggleAvailableForTesting?(card.cardId, toggleResultExpansion) }
+            #endif
+        }
+    }
+
+    private func toggleResultExpansion() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isExpanded.toggle()
         }
     }
 

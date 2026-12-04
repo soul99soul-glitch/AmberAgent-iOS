@@ -273,11 +273,40 @@ enum DesktopTranscriptTurnGrouping {
             }
         }
 
+        let relayCards = messages.compactMap { message -> (id: UUID, card: CrossDeviceCard, relayID: String?)? in
+            guard let card = message.crossDeviceCard else { return nil }
+            let relayID = CrossDeviceScreenRelay.legacyCardRelayID(card)
+            guard card.kind == .screen || relayID != nil else { return nil }
+            return (message.id, card, relayID)
+        }
+        var redundantCards = Set<UUID>()
+        if !relayCards.isEmpty {
+            let visibleTools = hidesToolCalls ? [] : messages.flatMap(\.tools)
+            let presentedShots = visibleTools.compactMap { tool -> CrossDeviceToolNames.ScreenshotPreview? in
+                guard !tool.images.isEmpty, let shot = CrossDeviceToolNames.processScreenshot(tool.name, output: tool.output),
+                      !shot.isDuplicate else { return nil }
+                return shot
+            }
+            let toolRelayIDs = Set(presentedShots.compactMap(\.relayId))
+            let toolCardIDs = Set(presentedShots.compactMap(\.legacyCardId))
+            let fileIDs = Set(relayCards.filter { $0.card.kind == .file }.compactMap { $0.relayID })
+            redundantCards = Set(relayCards.filter { entry in
+                if entry.card.kind == .screen, toolCardIDs.contains(entry.card.cardId) { return true }
+                guard let relayID = entry.relayID else { return false }
+                return toolRelayIDs.contains(relayID) || (entry.card.kind == .screen && fileIDs.contains(relayID))
+            }.map { $0.id })
+        }
+
         var result: [(offset: Int, element: DesktopMessage)] = []
         var index = 0
         while index < messages.count {
             let current = messages[index]
-            if current.isHiddenFromTimeline || current.isVoiceCallTranscript {
+            if current.isHiddenFromTimeline || current.isVoiceCallTranscript || redundantCards.contains(current.id) {
+                index += 1
+                continue
+            }
+            if isStandaloneMediaCard(current) {
+                result.append((offset: index, element: current))
                 index += 1
                 continue
             }
@@ -302,8 +331,13 @@ enum DesktopTranscriptTurnGrouping {
             var lookahead = index + 1
             while lookahead < messages.count {
                 let candidate = messages[lookahead]
+                if redundantCards.contains(candidate.id) {
+                    lookahead += 1
+                    continue
+                }
                 guard candidate.role == .assistant,
                       !candidate.isHiddenFromTimeline,
+                      !isStandaloneMediaCard(candidate),
                       !candidate.isVoiceCallTranscript,
                       !candidate.isVoiceCallSummary else { break }
                 let candidateGroup = groupByMessageID[candidate.id]
@@ -327,6 +361,11 @@ enum DesktopTranscriptTurnGrouping {
             index = lookahead
         }
         return result
+    }
+
+    private static func isStandaloneMediaCard(_ message: DesktopMessage) -> Bool {
+        guard let kind = message.crossDeviceCard?.kind else { return false }
+        return kind == .file || kind == .screen
     }
 
     private static func mergeAssistantTurn(

@@ -7,6 +7,7 @@ struct IOSIntelligentUICard: View {
     @Binding var values: [String: String]
     var isEditable = true
     var isSubmitEnabled = false
+    var showsSubmitButton = true
     var status: String?
     var error: String?
     var onSubmit: () -> Void = {}
@@ -80,16 +81,18 @@ struct IOSIntelligentUICard: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("task-ui-error")
             }
-            Button(action: submitIfReady) {
-                Text(definition.submit.label)
-                    .font(.subheadline.weight(.semibold))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, minHeight: 44)
+            if showsSubmitButton {
+                Button(action: submitIfReady) {
+                    Text(definition.submit.label)
+                        .font(.subheadline.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AmberTheme.accent)
+                .disabled(!isEditable || !isSubmitEnabled || !hasRequiredInput || !hasValidNumericInput)
+                .accessibilityIdentifier("task-ui-submit-\(definition.cardID)")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(AmberTheme.accent)
-            .disabled(!isEditable || !isSubmitEnabled || !hasRequiredInput || !hasValidNumericInput)
-            .accessibilityIdentifier("task-ui-submit-\(definition.cardID)")
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)

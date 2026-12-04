@@ -936,6 +936,7 @@ extension MacGatewayStore {
             )
             guard self.client === client else { return .failure(MacGatewayError.unauthorized) }
             cloudFeatureAvailability.deviceCallsSupported = true
+            CrossDeviceScreenRelay.recordCallResult(response.result, tool: tool, defaults: defaults, deviceId: connection?.deviceId)
             let deviceName = pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName
             if let conversationId, !response.callId.isEmpty, response.status == "pending", let connection {
                 var calls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
@@ -1037,6 +1038,7 @@ extension MacGatewayStore {
         let deviceId: String
         let deviceName: String
         let savedPath: String
+        var relayId: String? = nil
     }
 
     func requestRemoteScreenSnapshot(deviceId: String? = nil) async -> Result<RemoteScreenSnapshotResult, Error> {
@@ -1062,6 +1064,7 @@ extension MacGatewayStore {
                 preferredName: "screen-\(lanFrame.deviceId.prefix(8))"
             )
             if !savedPath.isEmpty {
+                remoteScreenPeekDeviceID = lanFrame.deviceId
                 remoteScreenPeekDeviceName = lanFrame.deviceName
                 remoteScreenPeekImageData = lanFrame.data
                 remoteScreenPeekStatus = localized("已更新 \(lanFrame.deviceName) 画面")
@@ -1105,6 +1108,9 @@ extension MacGatewayStore {
                       full.byteSize > 0 && full.byteSize <= MacGatewayClient.relayMaxDecodedBytes else {
                     throw MacGatewayError.invalidResponse
                 }
+                CrossDeviceInboxCardHistory.recordScreenRelay(
+                    relayId, defaults: defaults, deviceId: connection.deviceId, expiresAt: full.expiresAtMs
+                )
                 base64 = full.dataBase64
                 if !full.mimeType.isEmpty { resolvedMimeType = full.mimeType }
             } else {
@@ -1126,6 +1132,7 @@ extension MacGatewayStore {
                 ?? "远程设备"
             let savedPath = Self.persistCrossDeviceMedia(data: data, mimeType: resolvedMimeType, preferredName: "screen-\(sender.prefix(8))")
             guard !savedPath.isEmpty else { throw MacGatewayError.invalidResponse }
+            remoteScreenPeekDeviceID = sender
             remoteScreenPeekDeviceName = name
             remoteScreenPeekImageData = data
             remoteScreenPeekStatus = localized("已更新 \(name) 画面")
@@ -1135,7 +1142,8 @@ extension MacGatewayStore {
                     mimeType: resolvedMimeType,
                     deviceId: sender,
                     deviceName: name,
-                    savedPath: savedPath
+                    savedPath: savedPath,
+                    relayId: response.relayId
                 )
             )
         } catch MacGatewayError.notFound {
@@ -1168,6 +1176,11 @@ extension MacGatewayStore {
         do {
             let response = try await client.fetchCrossDeviceInbox(since: lastCrossDeviceInboxCursorMs)
             guard self.client === client, !Task.isCancelled else { return false }
+            for receipt in response.callReceipts {
+                if let tool = receipt.tool {
+                    CrossDeviceScreenRelay.recordCallResult(receipt.result, tool: tool, defaults: defaults, deviceId: connection.deviceId)
+                }
+            }
             cloudFeatureAvailability.crossDeviceInboxSupported = true
             guard let inserter = activeCrossDeviceCardInserter else { return false }
             var cardsSaved = true
@@ -1284,7 +1297,15 @@ extension MacGatewayStore {
                 }
                 for item in response.relayItems where item.kind == "file" || item.kind == "image" || item.mimeType.lowercased().hasPrefix("video/") {
                     let cardId = "file:in:\(item.id)"
-                    guard cardHistory[cardId] == nil else { continue }
+                    let latestHistory = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: response.now)
+                    guard cardHistory[cardId] == nil, latestHistory[cardId] == nil,
+                          !CrossDeviceScreenRelay.isCapture(id: item.id, mimeType: item.mimeType, filename: item.filename,
+                                                           textPreview: item.textPreview, history: latestHistory) else { continue }
+                    // The cloud peek endpoint can place its unnamed image in the inbox before returning its relay ID.
+                    if isPeekingRemoteScreen, item.filename == nil, item.kind == "image" {
+                        cardsSaved = false
+                        continue
+                    }
                     let isVideo = item.mimeType.lowercased().hasPrefix("video/")
                     let card: CrossDeviceCard
                     if isVideo {
@@ -1655,7 +1676,7 @@ struct IOSRemoteScreenPeekSheet: View {
                     Button {
                         Task { _ = await store.requestRemoteScreenSnapshot(deviceId: targetDeviceId) }
                     } label: {
-                        Label(store.isPeekingRemoteScreen ? "刷新中…" : "再看一次", systemImage: "arrow.clockwise")
+                        Label(store.isPeekingRemoteScreen ? "刷新中…" : CrossDeviceCard.refreshScreenTitle, systemImage: "arrow.clockwise")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
@@ -1671,7 +1692,7 @@ struct IOSRemoteScreenPeekSheet: View {
                             let card = CrossDeviceCard(
                                 kind: .screen,
                                 cardId: "screen:\(UUID().uuidString.lowercased())",
-                                sourceDeviceId: targetDeviceId ?? "",
+                                sourceDeviceId: store.remoteScreenPeekDeviceID ?? targetDeviceId ?? "",
                                 sourceDeviceName: store.remoteScreenPeekDeviceName ?? "其他设备",
                                 title: "\(store.remoteScreenPeekDeviceName ?? "其他设备") 屏幕画面",
                                 status: .done,
@@ -1679,7 +1700,9 @@ struct IOSRemoteScreenPeekSheet: View {
                                 payload: CrossDeviceCardPayload(imageRef: savedPath)
                             )
                             Task {
-                                _ = await store.activeCrossDeviceCardInserter?(card, nil)
+                                if await store.activeCrossDeviceCardInserter?(card, nil) == true {
+                                    store.activeRemoteScreenCardID = card.cardId
+                                }
                                 dismiss()
                             }
                         } label: {

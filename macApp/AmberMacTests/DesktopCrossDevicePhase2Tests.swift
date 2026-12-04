@@ -6,6 +6,50 @@ import XCTest
 @MainActor
 final class DesktopCrossDevicePhase2Tests: XCTestCase {
 
+    func testScreenRelayEventsAndHistoricalProjectionKeepOnlyTheScreenshot() async throws {
+        let suite = "amber.screen-relay.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let store = DesktopCloudSelfStore(settings: settings, searchSettings: DesktopSearchSettings(defaults: defaults),
+                                          defaults: defaults, tokens: MemoryCloudTokens())
+        var cards: [CrossDeviceCard] = []
+        store.activeCrossDeviceCardInserter = { card, _ in cards.append(card); return true }
+        func event(_ id: String, filename: String) -> DesktopCloudSSEFrame {
+            let json = """
+            {"type":"relay.created","payload":{"id":"\(id)","kind":"image","sourceDeviceId":"xiaomi",
+            "sourceDeviceName":"小米","sourcePlatform":"android","mimeType":"image/jpeg","filename":"\(filename)",
+            "byteSize":4,"createdAtMs":1,"expiresAtMs":9999999999000}}
+            """
+            return .init(id: id, event: "relay.created", data: json)
+        }
+        await store.handleSSEFrame(event("shot", filename: "virtual-screen-amber-tool.jpg"))
+        await store.handleSSEFrame(event("photo", filename: "screen-vacation.jpg"))
+        XCTAssertEqual(cards.map(\.cardId), ["file:in:photo"])
+
+        let tool = DesktopToolCall(
+            id: "capture", name: CrossDeviceToolNames.relayReceiveItem,
+            output: #"{"ok":true,"item":{"id":"shot","filename":"virtual-screen.jpg","mimeType":"image/jpeg"}}"#,
+            images: [DesktopMessageImage(url: "data:image/jpeg;base64,/9j/2Q==")]
+        )
+        var file = try XCTUnwrap(cards.first)
+        file.cardId = "file:in:shot"
+        file.payload.relayId = "shot"
+        var screen = file
+        screen.kind = .screen
+        screen.cardId = "screen:relay:shot"
+        XCTAssertFalse(screen.canRefreshScreen(activeCardID: nil))
+        let rows = DesktopTranscriptTurnGrouping.projectRows(messages: [
+            .init(role: .assistant, text: "", tools: [tool]),
+            .crossDeviceCardMessage(card: file),
+            .crossDeviceCardMessage(card: screen),
+            .crossDeviceCardMessage(card: try XCTUnwrap(cards.first)),
+        ], hidesToolCalls: false)
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows[0].element.tools.map(\.id), [tool.id])
+        XCTAssertEqual(rows[1].element.crossDeviceCard?.cardId, "file:in:photo")
+    }
+
     // MARK: - 1. §1 Handoff Phase 2 (kind, targetConversationId, source pointer, return_result)
 
     func testHandoffPhase2RequestEncodingSourcePointerAndReturnResultWriteBack() async throws {

@@ -558,8 +558,10 @@ extension MacGatewayStore {
             if (item.kind == "file" || item.kind == "image" || item.mimeType.lowercased().hasPrefix("video/")),
                let inserter = activeCrossDeviceCardInserter {
                 let cardId = "file:in:\(item.id)"
-                var history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: envelope.occurredAtMs)
-                if history[cardId] == nil {
+                let history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: envelope.occurredAtMs)
+                if history[cardId] == nil,
+                   !CrossDeviceScreenRelay.isCapture(id: item.id, mimeType: item.mimeType, filename: item.filename,
+                                                    textPreview: item.textPreview, history: history) {
                     let isVideo = item.mimeType.lowercased().hasPrefix("video/")
                     let card: CrossDeviceCard
                     if isVideo {
@@ -591,8 +593,9 @@ extension MacGatewayStore {
                         )
                     }
                     if await inserter(card, envelope.conversationId) {
-                        history[cardId] = item.expiresAtMs
-                        CrossDeviceInboxCardHistory.save(history, defaults: defaults, deviceId: connection.deviceId)
+                        CrossDeviceInboxCardHistory.recordRelayCard(
+                            item.id, defaults: defaults, deviceId: connection.deviceId, expiresAt: item.expiresAtMs
+                        )
                     }
                 }
             }
@@ -620,6 +623,9 @@ extension MacGatewayStore {
         case "device_call.completed":
             guard let completed = try? decoder.decode(CrossDeviceDeviceCallCompletedPayload.self, from: envelope.payloadData) else { return }
             let owner = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)[completed.callId]
+            if let tool = completed.tool ?? owner?.tool {
+                CrossDeviceScreenRelay.recordCallResult(completed.result, tool: tool, defaults: defaults, deviceId: connection.deviceId)
+            }
             let receipt = CrossDeviceInboxCallReceipt(
                 callId: completed.callId,
                 targetDeviceId: completed.targetDeviceId ?? owner?.deviceId,

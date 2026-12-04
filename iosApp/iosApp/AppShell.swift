@@ -350,6 +350,7 @@ struct AppShell: View {
 
         let router = IOSCrossDeviceCardActionRouter.shared
         router.onRefreshScreen = { [chatViewModel] card in
+            guard card.canRefreshScreen(activeCardID: MacGatewayStore.shared.activeRemoteScreenCardID) else { return }
             let owner = chatViewModel.currentConversationId?.toHexDashString()
             let targetId = card.sourceDeviceId.isEmpty ? nil : card.sourceDeviceId
             if case .success(let snap) = await MacGatewayStore.shared.requestRemoteScreenSnapshot(deviceId: targetId) {

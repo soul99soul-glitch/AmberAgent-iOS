@@ -742,7 +742,8 @@ struct DesktopWorkspaceView: View {
 
         let router = DesktopCrossDeviceCardActionRouter.shared
         router.onRefreshScreen = { [weak workspace, weak store] card in
-            guard let store, let owner = workspace?.selectedID else { return }
+            guard let store, card.canRefreshScreen(activeCardID: store.activeRemoteScreenCardID),
+                  let owner = workspace?.selectedID else { return }
             let targetId = card.sourceDeviceId.isEmpty ? nil : card.sourceDeviceId
             if case .success(let snap) = await store.requestRemoteScreenSnapshot(deviceId: targetId) {
                 var refreshed = card

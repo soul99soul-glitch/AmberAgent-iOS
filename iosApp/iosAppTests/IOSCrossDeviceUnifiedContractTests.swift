@@ -273,6 +273,82 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertEqual(insertedCards.last?.payload.direction, "out")
     }
 
+    func testScreenRelayStaysInToolOutputAcrossEventsPollingAndExplicitReceive() async throws {
+        let suite = "test.screen-relay.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let expiry = now + 900_000
+        let jpeg = "/9j/2Q=="
+        func item(_ id: String, _ filename: String) -> IOSRelayItemMetadata {
+            .init(id: id, kind: "image", sourceDeviceId: "xiaomi", sourceDeviceName: "小米",
+                  sourcePlatform: "android", mimeType: "image/jpeg", filename: filename, byteSize: 4,
+                  createdAtMs: now, expiresAtMs: expiry)
+        }
+        let legacy = item("legacy-shot", "virtual-screen.jpg")
+        let captured = item("opaque-shot", "frame.jpg")
+        let shared = item("shared-photo", "screen-vacation.jpg")
+        let items = [legacy, captured, shared]
+        let client = makeStubClient { request in
+            switch request.url?.path {
+            case "/v2/devices/xiaomi/calls":
+                return (200, Data(#"{"callId":"call-shot","status":"completed","result":{"screenshot":{"relayId":"opaque-shot","mimeType":"image/jpeg"}}}"#.utf8))
+            case "/v2/cross-device/inbox":
+                let payload = try JSONEncoder().encode(items)
+                return (200, Data("{\"now\":\(now),\"approvals\":[],\"handoffs\":[],\"callReceipts\":[],\"relayItems\":\(String(decoding: payload, as: UTF8.self))}".utf8))
+            default:
+                guard let item = items.first(where: { $0.id == request.url?.lastPathComponent }) else {
+                    return (404, Data())
+                }
+                var full = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(item)) as? [String: Any])
+                full["dataBase64"] = jpeg
+                return (200, try JSONSerialization.data(withJSONObject: full))
+            }
+        }
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        store.loadBoardFixture()
+        store.client = client
+        var cards: [String: CrossDeviceCard] = [:]
+        store.activeCrossDeviceCardInserter = { card, _ in cards[card.cardId] = card; return true }
+        for (index, item) in [legacy, shared].enumerated() {
+            let event = CrossDeviceEventEnvelope(eventSeq: Int64(index + 1), eventId: item.id, type: "relay.created",
+                                                 occurredAtMs: now, conversationId: nil, payloadData: try JSONEncoder().encode(item))
+            await store.handleCrossDeviceStreamEvent(event)
+        }
+        XCTAssertEqual(cards.keys.sorted(), ["file:in:shared-photo"])
+
+        let direct = await IOSRelayToolService.execute(
+            name: CrossDeviceToolNames.deviceCall,
+            arguments: #"{"deviceId":"xiaomi","tool":"android_virtual_screen_run"}"#, store: store
+        )
+        XCTAssertEqual(CrossDeviceToolNames.processScreenshot(CrossDeviceToolNames.deviceCall, output: direct)?.relayId, captured.id)
+        XCTAssertNotNil(CrossDeviceToolNames.imageOutputURL(CrossDeviceToolNames.deviceCall, output: direct))
+        XCTAssertFalse(direct.contains(jpeg))
+        let polled = await store.pollCrossDeviceInboxOnce()
+        XCTAssertTrue(polled)
+        XCTAssertEqual(Set(store.relayInboxItems.map(\.id)), Set(items.map(\.id)))
+        XCTAssertEqual(cards.keys.sorted(), ["file:in:shared-photo"])
+
+        for item in items {
+            let received = await IOSRelayToolService.execute(
+                name: CrossDeviceToolNames.relayReceiveItem, arguments: #"{"id":"\#(item.id)"}"#, store: store
+            )
+            let shot = CrossDeviceToolNames.processScreenshot(CrossDeviceToolNames.relayReceiveItem, output: received)
+            XCTAssertEqual(shot?.relayId, item.id == shared.id ? nil : item.id)
+            XCTAssertEqual(shot?.isDuplicate, item.id == shared.id ? nil : item.id == captured.id)
+            XCTAssertNotNil(CrossDeviceToolNames.imageOutputURL(CrossDeviceToolNames.relayReceiveItem, output: received))
+        }
+        XCTAssertEqual(cards.keys.sorted(), ["file:in:shared-photo"])
+        XCTAssertEqual(cards["file:in:shared-photo"]?.kind, .file)
+        XCTAssertNotNil(cards["file:in:shared-photo"]?.payload.localPath)
+        var live = try XCTUnwrap(cards["file:in:shared-photo"])
+        live.kind = .screen
+        live.cardId = "screen:active"
+        XCTAssertTrue(live.canRefreshScreen(activeCardID: live.cardId))
+        XCTAssertFalse(live.canRefreshScreen(activeCardID: nil))
+        XCTAssertEqual(CrossDeviceCard.refreshScreenTitle, "刷新画面")
+    }
+
     // MARK: - 3. §4 Card Persistence & Restart Survival + Local Agent Readability
 
     func testAllFiveCrossDeviceCardKindsPersistAndSurviveStoreRestart() async throws {
