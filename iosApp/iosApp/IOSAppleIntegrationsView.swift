@@ -650,7 +650,7 @@ enum IOSEventKitAgentToolExecutor {
     /// 写入后附带时间重叠提示（不阻断：写入已获批准）。只写权限读不到其他日程，此时不提示。
     private static func withConflicts(_ payload: [String: Any], event: EKEvent, store: EKEventStore) -> [String: Any] {
         let status = EKEventStore.authorizationStatus(for: .event)
-        guard status == .fullAccess || status == .authorized,
+        guard status == .fullAccess,
               !event.isAllDay,
               event.endDate > event.startDate,
               event.endDate.timeIntervalSince(event.startDate) <= IOSCalendarConflictCandidate.maxConflictSpan else {
@@ -972,7 +972,7 @@ enum IOSEventKitAgentToolExecutor {
         let resolveEvent: (String) -> IOSEventKitSnapshotRecord? = eventLookup ?? { identifier in
             #if canImport(EventKit)
             let status = EKEventStore.authorizationStatus(for: .event)
-            guard status == .fullAccess || status == .authorized else { return nil }
+            guard status == .fullAccess else { return nil }
             let store = EKEventStore()
             guard let event = store.event(withIdentifier: identifier) else { return nil }
             return IOSEventKitSnapshotRecord(
@@ -992,7 +992,7 @@ enum IOSEventKitAgentToolExecutor {
         let resolveReminder: (String) -> IOSEventKitSnapshotRecord? = reminderLookup ?? { identifier in
             #if canImport(EventKit)
             let status = EKEventStore.authorizationStatus(for: .reminder)
-            guard status == .fullAccess || status == .authorized else { return nil }
+            guard status == .fullAccess else { return nil }
             let store = EKEventStore()
             guard let reminder = store.calendarItem(withIdentifier: identifier) as? EKReminder else { return nil }
             return IOSEventKitSnapshotRecord(
@@ -1112,7 +1112,7 @@ enum IOSEventKitAgentToolExecutor {
         let removeEvent: (String) throws -> Void = eventRemover ?? { identifier in
             #if canImport(EventKit)
             let status = EKEventStore.authorizationStatus(for: .event)
-            guard status == .fullAccess || status == .authorized else {
+            guard status == .fullAccess else {
                 throw IOSAppleAgentToolError.permissionDenied("日历")
             }
             let store = EKEventStore()
@@ -1127,7 +1127,7 @@ enum IOSEventKitAgentToolExecutor {
         let removeReminder: (String) throws -> Void = reminderRemover ?? { identifier in
             #if canImport(EventKit)
             let status = EKEventStore.authorizationStatus(for: .reminder)
-            guard status == .fullAccess || status == .authorized else {
+            guard status == .fullAccess else {
                 throw IOSAppleAgentToolError.permissionDenied("提醒事项")
             }
             let store = EKEventStore()

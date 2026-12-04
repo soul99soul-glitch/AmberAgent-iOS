@@ -77,13 +77,63 @@ struct DesktopFoundationProcessExecutor: DesktopDirectProcessExecuting {
                 process.standardOutput = stdoutPipe
                 process.standardError = stderrPipe
 
-                let lock = NSLock()
-                var stdoutBuf = Data()
-                var stderrBuf = Data()
-                var stdoutTruncated = false
-                var timedOut = false
-                var finished = false
+                final class DrainState: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var stdoutBuf = Data()
+                    private var stderrBuf = Data()
+                    private var stdoutTruncated = false
+                    private var timedOut = false
+                    private var finished = false
 
+                    func appendStdout(_ chunk: Data, limit: Int) {
+                        lock.lock()
+                        let remaining = limit - stdoutBuf.count
+                        if remaining > 0 {
+                            stdoutBuf.append(chunk.prefix(remaining))
+                        }
+                        if chunk.count > max(0, remaining) {
+                            stdoutTruncated = true
+                        }
+                        lock.unlock()
+                    }
+
+                    func appendStderr(_ chunk: Data, limit: Int) {
+                        lock.lock()
+                        let remaining = limit - stderrBuf.count
+                        if remaining > 0 {
+                            stderrBuf.append(chunk.prefix(remaining))
+                        }
+                        lock.unlock()
+                    }
+
+                    func markTimedOutIfNotFinished() -> Bool {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        if finished { return false }
+                        timedOut = true
+                        return true
+                    }
+
+                    func markFinished() {
+                        lock.lock()
+                        finished = true
+                        lock.unlock()
+                    }
+
+                    func snapshot(exitCode: Int32) -> DesktopProcessOutput {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        return DesktopProcessOutput(
+                            exitCode: exitCode,
+                            stdout: stdoutBuf,
+                            stderr: stderrBuf,
+                            timedOut: timedOut,
+                            stdoutTruncated: stdoutTruncated
+                        )
+                    }
+                }
+
+                let state = DrainState()
                 let readGroup = DispatchGroup()
                 func startBoundedDrain(_ handle: FileHandle, limit: Int, isStdout: Bool) {
                     readGroup.enter()
@@ -92,22 +142,11 @@ struct DesktopFoundationProcessExecutor: DesktopDirectProcessExecuting {
                         while true {
                             let chunk = handle.availableData
                             if chunk.isEmpty { break }
-                            lock.lock()
                             if isStdout {
-                                let remaining = limit - stdoutBuf.count
-                                if remaining > 0 {
-                                    stdoutBuf.append(chunk.prefix(remaining))
-                                }
-                                if chunk.count > max(0, remaining) {
-                                    stdoutTruncated = true
-                                }
+                                state.appendStdout(chunk, limit: limit)
                             } else {
-                                let remaining = limit - stderrBuf.count
-                                if remaining > 0 {
-                                    stderrBuf.append(chunk.prefix(remaining))
-                                }
+                                state.appendStderr(chunk, limit: limit)
                             }
-                            lock.unlock()
                         }
                     }
                 }
@@ -125,11 +164,7 @@ struct DesktopFoundationProcessExecutor: DesktopDirectProcessExecuting {
                 let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
                 timer.schedule(deadline: .now() + invocation.timeoutSeconds)
                 timer.setEventHandler {
-                    lock.lock()
-                    let alreadyDone = finished
-                    if !alreadyDone { timedOut = true }
-                    lock.unlock()
-                    guard !alreadyDone else { return }
+                    guard state.markTimedOutIfNotFinished() else { return }
                     if process.isRunning {
                         process.terminate()
                         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3) {
@@ -142,21 +177,11 @@ struct DesktopFoundationProcessExecutor: DesktopDirectProcessExecuting {
                 timer.resume()
 
                 process.waitUntilExit()
-                lock.lock()
-                finished = true
-                lock.unlock()
+                state.markFinished()
                 timer.cancel()
                 readGroup.wait()
 
-                lock.lock()
-                let output = DesktopProcessOutput(
-                    exitCode: process.terminationStatus,
-                    stdout: stdoutBuf,
-                    stderr: stderrBuf,
-                    timedOut: timedOut,
-                    stdoutTruncated: stdoutTruncated
-                )
-                lock.unlock()
+                let output = state.snapshot(exitCode: process.terminationStatus)
                 continuation.resume(returning: output)
             }
         }

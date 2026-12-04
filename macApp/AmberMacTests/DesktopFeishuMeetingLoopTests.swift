@@ -34,7 +34,7 @@ import XCTest
 
     private func call(_ store: DesktopPluginStore, _ tool: String, _ arguments: [String: Any]) async throws -> [String: Any] {
         let output = try await store.executeTool(qualifiedName: "plugin__feishu_calendar__\(tool)",
-            argumentsJSON: try DesktopAppleScheduleTools.json(arguments))
+            argumentsJSON: DesktopAppleScheduleTools.json(arguments))
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
     }
 
@@ -97,7 +97,7 @@ import XCTest
 
     /// The key survives a relaunch: the replay check must read storage, not an in-memory cache.
     func testKeySurvivesStoreReload() async throws {
-        let first = try await store()
+        let first = try store()
         _ = try await call(first, "bot_create_doc", ["title": "T", "content": "c", "idempotency_key": "meeting:persist"])
         let restored = try store()
         let replay = try await call(restored, "bot_create_doc", ["title": "T", "content": "c", "idempotency_key": "meeting:persist"])
@@ -191,7 +191,7 @@ import XCTest
 
     func testConcurrentCallsWithSameIdempotencyKeySerializeAndWriteOnlyOnce() async throws {
         let store = try store()
-        let argsJSON = try DesktopAppleScheduleTools.json([
+        let argsJSON = DesktopAppleScheduleTools.json([
             "title": "并发测试会议", "minutes": "只写一次", "idempotency_key": "meeting:concurrent-1"
         ])
         async let firstRaw = store.executeTool(

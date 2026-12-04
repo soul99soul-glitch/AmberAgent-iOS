@@ -50,6 +50,7 @@ class CommitmentExtractor(
     queueCapacity: Int = DEFAULT_QUEUE_CAPACITY,
     private val onOptionalReaction: (suspend (conversationId: String, anchorEventId: String, userText: String, assistantText: String, emoji: String) -> Unit)? = null,
     private val openLoopScorer: OpenLoopScorer? = null,
+    private val onExtractionError: ((conversationId: String, errorType: String) -> Unit)? = null,
 ) : Closeable {
 
     private sealed interface QueueCommand {
@@ -105,8 +106,9 @@ class CommitmentExtractor(
                         processTurn(cmd)
                     } catch (ce: CancellationException) {
                         throw ce
-                    } catch (_: Throwable) {
-                        // 后台异步抽取异常不得影响主对话或中断消费循环
+                    } catch (e: Exception) {
+                        // 后台异步抽取异常不得影响主对话或中断消费循环，但保留脱敏错误类型回调以便诊断
+                        runCatching { onExtractionError?.invoke(cmd.conversationId, e::class.simpleName ?: "Exception") }
                     } finally {
                         if (cmd.scoreOnly) scoreOnlyPending.set(false)
                     }
@@ -293,11 +295,11 @@ class CommitmentExtractor(
                 )
             }
         }
-        if (allowScore && prepared != null) {
+        if (allowScore) {
             val score = parsed.openLoop?.let {
                 runCatching { json.decodeFromJsonElement(OpenLoopScoreDto.serializer(), it) }.getOrNull()
             }
-            if (score != null) openLoopScorer?.apply(prepared, score, turn.userText, turn.assistantText, turn.conversationId)
+            if (score != null) openLoopScorer.apply(prepared, score, turn.userText, turn.assistantText, turn.conversationId)
         }
     }
 

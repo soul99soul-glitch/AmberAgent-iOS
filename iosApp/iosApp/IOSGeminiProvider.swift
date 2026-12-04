@@ -49,12 +49,22 @@ enum IOSGeminiError: LocalizedError, Equatable {
             return "\(modelId) 不是可用的 Gemini 模型，请检查模型 ID。"
         case .httpStatus(let status, let detail):
             if status == 401 || status == 403 {
-                let suffix = detail.isEmpty ? "" : " \(detail)"
+                let suffix = detail.isEmpty ? "" : "（\(detail)）"
                 return "Gemini 凭据未被服务器接受。API Key 模式请检查 Key；Antigravity 模式请重新登录。\(suffix)"
             }
+            if status == 429 {
+                return detail.isEmpty
+                    ? "Gemini 请求过于频繁或额度已达上限，请稍后再试。"
+                    : "Gemini 请求过于频繁或额度已达上限：\(detail)"
+            }
+            if (500...599).contains(status) {
+                return detail.isEmpty
+                    ? "Gemini 服务暂时不可用，请稍后重试。"
+                    : "Gemini 服务暂时不可用：\(detail)"
+            }
             return detail.isEmpty
-                ? "Gemini 请求失败：HTTP \(status)"
-                : "Gemini 请求失败：HTTP \(status) \(detail)"
+                ? "Gemini 请求未能完成，请检查网络或模型配置后重试。"
+                : "Gemini 请求未能完成：\(detail)"
         case .stream(let message):
             return message
         }

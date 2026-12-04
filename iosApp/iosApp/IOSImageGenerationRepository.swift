@@ -756,7 +756,7 @@ final class IOSImageGenerationRepository {
         pollDelayNanoseconds: UInt64 = 2_000_000_000,
         diagnosticId: String? = nil
     ) async throws -> String {
-        var extraction = Self.codexImageExtraction(from: data)
+        let extraction = Self.codexImageExtraction(from: data)
         if let image = extraction.images.first {
             if let diagnosticId {
                 writeCodexImageDiagnostic(id: diagnosticId, "initial extraction imageChars=\(image.count)")

@@ -63,7 +63,7 @@ struct DesktopCloudClientSoulSync: DesktopCloudSoulSync {
             if let mapped = DesktopCloudClient.responseError(status: status, data: data) {
                 throw mapped
             }
-            throw DesktopCloudError.server("HTTP \(status)")
+            throw DesktopCloudError.server("云端服务暂时不可用，请稍后重试")
         }
     }
 }

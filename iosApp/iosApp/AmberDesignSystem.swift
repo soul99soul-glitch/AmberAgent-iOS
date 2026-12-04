@@ -803,7 +803,13 @@ final class IOSChatRenderPreferences {
         return effectiveAutoExpandThinking(replyDeliveryMode: mode, autoExpandThinking: stored)
     }
 
-    @ObservationIgnored private var defaultsObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var defaultsObserver: NSObjectProtocol?
+
+    deinit {
+        if let observer = defaultsObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     private init(defaults: UserDefaults = .standard) {
         self.fontScale = Self.readDouble(from: defaults, key: IOSDisplayPreferenceKeys.fontScale, defaultValue: 1.0)

@@ -423,12 +423,13 @@ class CloudSoulStore(
     companion object {
         private val grapheme = java.util.regex.Pattern.compile("\\X")
         private const val STATE_FILENAME = "agent_soul.json"
+        private val stateJson = Json { ignoreUnknownKeys = true }
 
         // Reading a pairing hint from the CLI must not migrate or rewrite the running daemon's SOUL files.
         fun persistedRevision(dataDir: File): Long {
             val state = File(dataDir, STATE_FILENAME)
             if (!state.exists()) return 0L
-            return Json { ignoreUnknownKeys = true }.decodeFromString<SoulStateDto>(state.readText()).revision
+            return stateJson.decodeFromString<SoulStateDto>(state.readText()).revision
         }
 
         const val DEFAULT_DISPLAY_NAME = "Amber"

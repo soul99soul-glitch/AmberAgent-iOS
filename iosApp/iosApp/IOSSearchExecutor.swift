@@ -904,10 +904,8 @@ struct IOSSearchExecutor {
     ) async throws -> [String: Any] {
         let (response, data) = try await transport.send(request)
         guard (200...299).contains(response.statusCode) else {
-#if DEBUG && os(iOS)
-            NSLog("[AmberSearch] \(provider) HTTP \(response.statusCode) body=\(String(data: data, encoding: .utf8)?.prefix(400) ?? "")")
-#elseif DEBUG
-            NSLog("[AmberSearch] \(provider) HTTP \(response.statusCode)")
+#if DEBUG
+            NSLog("[AmberSearch] \(provider) HTTP \(response.statusCode) bodyBytes=\(data.count)")
 #endif
             throw IOSSearchExecutorError.httpStatus(provider, response.statusCode)
         }

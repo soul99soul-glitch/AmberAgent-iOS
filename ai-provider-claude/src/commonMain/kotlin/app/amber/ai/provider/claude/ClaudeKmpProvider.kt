@@ -266,8 +266,7 @@ class ClaudeKmpProvider internal constructor(
                 val bodyRaw = message.substring(bodyStart + 2).trim()
                 if (bodyRaw.isNotBlank()) {
                     val bodyElement = Json.parseToJsonElement(bodyRaw)
-                    val parsed = bodyElement.parseErrorDetail()
-                    if (parsed != null) return parsed
+                    return bodyElement.parseErrorDetail()
                 }
             }
         } catch (_: Throwable) {

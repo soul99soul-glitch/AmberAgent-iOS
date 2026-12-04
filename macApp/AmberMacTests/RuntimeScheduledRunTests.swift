@@ -156,12 +156,16 @@ import XCTest
         // Stand in for the agent engine: open a run, ask for approval, then wait like DesktopAgentProvider does.
         provider.onStart = { run, context, _ in
             Task { @MainActor in
-                let id = try await tasks.begin(conversationID: context.conversationID, title: "写文件", cancel: { run.cancel() })
-                try await tasks.requestApproval(runID: id, approval: DesktopToolApproval(id: "call-1",
-                    name: "workspace_file_write", arguments: "{}", reason: "写入"))
-                let allowed = await tasks.awaitDecision(runID: id, toolID: "call-1")
-                XCTAssertFalse(allowed)
-                await tasks.finish(id, status: .cancelled)
+                do {
+                    let id = try await tasks.begin(conversationID: context.conversationID, title: "写文件", cancel: { run.cancel() })
+                    try await tasks.requestApproval(runID: id, approval: DesktopToolApproval(id: "call-1",
+                        name: "workspace_file_write", arguments: "{}", reason: "写入"))
+                    let allowed = await tasks.awaitDecision(runID: id, toolID: "call-1")
+                    XCTAssertFalse(allowed)
+                    await tasks.finish(id, status: .cancelled)
+                } catch {
+                    XCTFail("Unexpected error in approval simulation: \(error)")
+                }
             }
         }
         var scheduled = task()

@@ -319,7 +319,7 @@ struct AgentSoulIdeasSection: View {
     private static func upcomingEventsDigest() async -> String {
         let store = EKEventStore()
         let status = EKEventStore.authorizationStatus(for: .event)
-        guard status == .fullAccess || status == .authorized else { return "" }
+        guard status == .fullAccess else { return "" }
         let start = Date()
         guard let end = Calendar.current.date(byAdding: .day, value: 7, to: start) else { return "" }
         let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)

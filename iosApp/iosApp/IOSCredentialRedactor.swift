@@ -20,6 +20,34 @@ enum IOSCredentialRedactor {
     // legacy raw strings, including strings that happen to contain valid JSON.
     private static let jsonMask = "__MASKED_BY_AMBERAGENT_IOS_JSON__"
 
+    /// Redacts credential-like tokens (Bearer tokens, key=value secrets, sk-* API keys)
+    /// from free-form diagnostic or log text.
+    static func redactLogText(_ raw: String) -> String {
+        guard !raw.isEmpty else { return raw }
+        let patterns: [(NSRegularExpression?, String)] = [
+            (Self.bearerTokenRegex, "$1[REDACTED]"),
+            (Self.keyValueSecretRegex, "$1[REDACTED]"),
+            (Self.skApiKeyRegex, "[REDACTED]"),
+        ]
+        var result = raw
+        for (regex, template) in patterns {
+            guard let regex else { continue }
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: template)
+        }
+        return result
+    }
+
+    private static let bearerTokenRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b(bearer\s+)[^\s"',;})]+"#
+    )
+    private static let keyValueSecretRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|secret|password|authorization)\s*[:=]\s*["']?)[^\s"',;})]+"#
+    )
+    private static let skApiKeyRegex = try? NSRegularExpression(
+        pattern: #"\bsk-[A-Za-z0-9_-]{8,}\b"#
+    )
+
     /// Returns a redacted copy of a Settings JSON string. Credentials are
     /// replaced with `mask`; all other content is preserved.
     static func redact(

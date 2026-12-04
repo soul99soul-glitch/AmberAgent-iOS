@@ -545,7 +545,7 @@ class FeishuChannel(
             cachedTenantToken?.wipe()
             cachedTenantToken = tokenSecret
             cachedTenantTokenExpiresAtMs = clockMs() + (expireSec * 1000L)
-            logger.info("已刷新飞书 tenant_access_token: token=$tokenSecret")
+            logger.info("已刷新飞书 tenant_access_token (expiresIn=${expireSec}s)")
             return tokenSecret
         }
     }

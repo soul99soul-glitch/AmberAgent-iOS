@@ -46,17 +46,19 @@ struct ConversationSummaryRow: View, Equatable {
     ///   title 的闭包，所以点击时拿到的必然是当前 title，不存在“旧闭包捕获旧标题”的
     ///   过期风险，不需要额外改成点击时按 id 现查。
     nonisolated static func == (lhs: ConversationSummaryRow, rhs: ConversationSummaryRow) -> Bool {
-        lhs.summary.id == rhs.summary.id
-            && lhs.summary.title == rhs.summary.title
-            && lhs.summary.isPinned == rhs.summary.isPinned
-            && lhs.summary.messageCount == rhs.summary.messageCount
-            && lhs.summary.updateAt == rhs.summary.updateAt
-            && lhs.isCurrent == rhs.isCurrent
-            && lhs.isGenerating == rhs.isGenerating
-            && lhs.listPreview == rhs.listPreview
-            && lhs.listIconKey == rhs.listIconKey
-            && lhs.slice == rhs.slice
-            && lhs.hidesSeparator == rhs.hidesSeparator
+        MainActor.assumeIsolated {
+            lhs.summary.id == rhs.summary.id
+                && lhs.summary.title == rhs.summary.title
+                && lhs.summary.isPinned == rhs.summary.isPinned
+                && lhs.summary.messageCount == rhs.summary.messageCount
+                && lhs.summary.updateAt == rhs.summary.updateAt
+                && lhs.isCurrent == rhs.isCurrent
+                && lhs.isGenerating == rhs.isGenerating
+                && lhs.listPreview == rhs.listPreview
+                && lhs.listIconKey == rhs.listIconKey
+                && lhs.slice == rhs.slice
+                && lhs.hidesSeparator == rhs.hidesSeparator
+        }
     }
 
     var body: some View {

@@ -964,9 +964,6 @@ extension ChatViewModel {
 
     // MARK: - Steer 队列（P1-a）
 
-    /// 生成激活期间把 composer 内容入队（文本 / 图 / 选中文件）；队列满返回 false。
-    /// 与 appendUserMessage 的输入收尾一致：清空输入框、建议与附件预览。
-    @discardableResult
     func approvePendingMemoryTool() {
         kernelRunHost.approvePendingMemoryTool()
     }

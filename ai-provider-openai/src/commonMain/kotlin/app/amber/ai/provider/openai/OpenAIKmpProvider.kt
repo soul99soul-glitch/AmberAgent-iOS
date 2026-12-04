@@ -630,14 +630,14 @@ class OpenAIKmpProvider internal constructor(
         echoEmptyToolReasoning: Boolean = false,
     ): JsonObject? {
         val hasText = contentParts.any { it is UIMessagePart.Text && it.text.isNotBlank() }
-        val hasReasoning = includeReasoning && !reasoningPart?.reasoning.isNullOrBlank()
-        if (!hasText && !hasReasoning && tools.isEmpty()) return null
+        val reasoningText = if (includeReasoning) reasoningPart?.reasoning?.takeIf { it.isNotBlank() } else null
+        if (!hasText && reasoningText == null && tools.isEmpty()) return null
 
         return buildJsonObject {
             put("role", "assistant")
 
-            if (hasReasoning) {
-                put("reasoning_content", reasoningPart?.reasoning.orEmpty())
+            if (reasoningText != null) {
+                put("reasoning_content", reasoningText)
             } else if (echoEmptyToolReasoning && tools.isNotEmpty()) {
                 put("reasoning_content", "")
             }

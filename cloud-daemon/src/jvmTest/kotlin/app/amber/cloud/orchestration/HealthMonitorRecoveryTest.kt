@@ -39,7 +39,7 @@ class HealthMonitorRecoveryTest {
         val concurrentRunners = AtomicInteger()
         val maxConcurrentRunners = AtomicInteger()
         val settlements = CopyOnWriteArrayList<WorkerSettlementReport>()
-        lateinit var kernel: CloudAgentKernel
+        val kernel: CloudAgentKernel
         val api: AgentCentricApi
         val device: app.amber.cloud.gateway.PairedDevice
 

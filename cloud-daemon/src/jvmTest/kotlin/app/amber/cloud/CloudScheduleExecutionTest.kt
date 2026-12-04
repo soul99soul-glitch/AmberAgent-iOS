@@ -129,11 +129,11 @@ class CloudScheduleExecutionTest {
             val settled = awaitScheduleTerminal(kernel, created.id)
             assertEquals("completed", settled.lastStatus)
             assertFalse(settled.running)
-            assertNotNull(settled.lastWorkItemId)
+            val workItemId = assertNotNull(settled.lastWorkItemId)
             assertNotNull(settled.lastSlotEpochSec)
             assertNull(settled.lastError)
 
-            val workItem = kernel.orchestrationStore.getWorkItem(settled.lastWorkItemId!!)
+            val workItem = kernel.orchestrationStore.getWorkItem(workItemId)
             assertNotNull(workItem)
             assertEquals(WorkItemState.COMPLETED, workItem.state)
 

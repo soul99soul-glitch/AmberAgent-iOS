@@ -92,10 +92,10 @@ class JsonConversationStorageTest {
 
         val first = storage.loadConversation(id)
         assertNotNull(first)
-        assertNotNull(decodeThread)
+        val resolvedDecodeThread = assertNotNull(decodeThread)
         assertNotEquals(
-            callerThread.id,
-            decodeThread!!.id,
+            callerThread.threadId(),
+            resolvedDecodeThread.threadId(),
             "会话文件读取和 JSON 解码必须离开调用方线程",
         )
 

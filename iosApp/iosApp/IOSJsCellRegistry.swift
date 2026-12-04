@@ -229,7 +229,7 @@ actor IOSJsCellRegistry {
         let base = state.cells[index]
         let record: IOSJsCellRecord
         switch result {
-        case .success(let value, let logs):
+        case .success(_, let logs):
             record = IOSJsCellRecord(
                 cellId: cellId,
                 status: .completed,

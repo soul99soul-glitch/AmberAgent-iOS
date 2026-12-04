@@ -67,7 +67,7 @@ extension ChatViewModel {
             let persistable = source.filter { !queuedPlaceholderIds.contains(ChatMessageProjector.messageId(for: $0)) }
             let baseline: IOSConversationWriteBaseline?
             if usesLiveMessages, let previous,
-               writeBaseline.map { previous.acceptedBaselines.contains($0) } == true || writeBaseline == previous.after {
+               writeBaseline.map({ previous.acceptedBaselines.contains($0) }) == true || writeBaseline == previous.after {
                 baseline = previous.after
             } else {
                 baseline = writeBaseline

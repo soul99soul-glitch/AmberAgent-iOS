@@ -956,10 +956,7 @@ final class IOSThreadOrchestrationToolService {
                 reason: "会话存储不可用，无法派发任务。"
             )
         }
-        let targetId: KotlinUuid
-        do {
-            targetId = try KotlinUuid.companion.parse(uuidString: target.hex)
-        } catch {
+        guard let targetId = KotlinUuid.companion.parseOrNull(uuidString: target.hex) else {
             return Self.errorJSON(
                 toolName: "followup_task",
                 code: ErrorCode.unknownTarget,

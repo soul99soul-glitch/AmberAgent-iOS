@@ -79,7 +79,7 @@ struct DesktopCollaborationsView: View {
                             HStack {
                                 if workspace.savingCollaborationRuns.contains(run.id) { ProgressView().controlSize(.small) }
                                 Button(workspace.savedCollaborationRuns.contains(run.id) ? "已保存到原会话" : "保存到原会话") {
-                                    workspace.saveCollaborationResult(runID: run.id)
+                                    _ = workspace.saveCollaborationResult(runID: run.id)
                                 }
                                 .disabled(!run.status.isTerminal || workspace.savingCollaborationRuns.contains(run.id)
                                     || workspace.savedCollaborationRuns.contains(run.id) || run.outputs.allSatisfy { $0.text.isEmpty })

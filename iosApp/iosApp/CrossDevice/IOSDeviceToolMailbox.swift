@@ -655,7 +655,7 @@ final class IOSDeviceToolExecutor {
 
     private static func fetchCalendarEvents(fromMs: Int64, toMs: Int64) -> Result<[[String: Any]], DenialError> {
         let status = EKEventStore.authorizationStatus(for: .event)
-        guard status == .fullAccess || status == .authorized else {
+        guard status == .fullAccess else {
             return .failure(DenialError(reason: "calendar_denied"))
         }
         let store = EKEventStore()

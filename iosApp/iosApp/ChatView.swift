@@ -529,7 +529,7 @@ struct ChatView: View {
                 sharedSettings: sharedSettings,
                 onStartConversation: { prompt in
                     viewModel.inputText = prompt
-                    Task { await viewModel.sendMessage() }
+                    viewModel.sendMessage()
                 }
             )
             .amberFloatingSheet(detents: [.large])

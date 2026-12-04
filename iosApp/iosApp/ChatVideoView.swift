@@ -300,7 +300,7 @@ final class ChatVideoPlayback {
             }
             failureObservation = NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
-            ) { [weak self] notification in
+            ) { [weak self, weak item] notification in
                 let reason = (notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
                     ?? "视频播放中断，请重试"
                 Task { @MainActor [weak self, weak item] in

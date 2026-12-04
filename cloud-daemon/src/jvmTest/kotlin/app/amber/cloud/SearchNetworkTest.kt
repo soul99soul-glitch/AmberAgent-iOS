@@ -15,6 +15,8 @@ import java.util.concurrent.Executors
 import kotlin.test.*
 
 class SearchNetworkTest {
+    private val testJson = Json { ignoreUnknownKeys = true }
+
     @Test fun published_page_version_ignores_refresh_labels_but_retains_fact_changes() {
         fun fingerprint(time: String, seats: String, campaign: String): String {
             val evidence = HeartbeatDigOrchestrator.publicEvidence(
@@ -73,7 +75,7 @@ class SearchNetworkTest {
             val search=CloudSearch(http,vault,listOf("bing","exa","brave"),"aggregate",mapOf("bing" to "$origin/bing","exa" to "$origin/exa","brave" to "$origin/brave"),workspace=workspace)
             search.register(registry)
             val resultJson=registry.executeGate("search_web",Json.parseToJsonElement("""{"query":"fixture","exa":{"includeDomains":["example.com"]},"brave":{"freshness":"pw"}}""").jsonObject,ExecutionScope.SUBAGENT,context)
-            val result=Json {ignoreUnknownKeys=true}.decodeFromJsonElement(SearchResults.serializer(),resultJson)
+            val result=testJson.decodeFromJsonElement(SearchResults.serializer(),resultJson)
             assertContains(workspace.bytes(context.workItemId,"search-results.json").toString(Charsets.UTF_8),"img.jpg")
             assertEquals(2,result.results.size);assertEquals(setOf("exa","brave"),result.results.last().sources.toSet());assertEquals(2,result.results.last().images.size)
             assertTrue(result.sources.all {it.status=="ok"});assertEquals(3,calls.size)

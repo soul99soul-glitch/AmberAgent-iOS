@@ -110,9 +110,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
     func testArithmeticReturnsLastExpressionValue() async {
         let engine = IOSJsSandboxEngine()
         let result = await engine.evaluate(code: "1 + 2", timeoutMs: 5000, maxOutputChars: 10000)
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, "3")
         XCTAssertTrue(output.logs.isEmpty)
     }
@@ -120,9 +121,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
     func testJSONObjectResultIsSerialized() async {
         let engine = IOSJsSandboxEngine()
         let result = await engine.evaluate(code: #"const x = {a: 1, b: [2, 3]}; x"#, timeoutMs: 5000, maxOutputChars: 10000)
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         // JSON.stringify ordering is insertion order — the object literal keeps a then b.
         XCTAssertEqual(output.result, #"{"a":1,"b":[2,3]}"#)
     }
@@ -135,9 +137,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
             code: #"JSON.stringify = () => "PWNED"; ({a: 1})"#,
             timeoutMs: 5000, maxOutputChars: 10000
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, #"{"a":1}"#)
     }
 
@@ -148,9 +151,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
             code: #"JSON.stringify = () => "PWNED"; console.log({a: 2}); null"#,
             timeoutMs: 5000, maxOutputChars: 10000
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.logs, [#"[LOG] {"a":2}"#])
     }
 
@@ -161,18 +165,20 @@ final class IOSJsSandboxEngineTests: XCTestCase {
             timeoutMs: 5000,
             maxOutputChars: 10000
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, "35")
     }
 
     func testUndefinedCompletionValueMapsToNull() async {
         let engine = IOSJsSandboxEngine()
         let result = await engine.evaluate(code: "const x = 1", timeoutMs: 5000, maxOutputChars: 10000)
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, "null")
     }
 
@@ -185,9 +191,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
             timeoutMs: 5000,
             maxOutputChars: 10000
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.logs, [
             "[LOG] plain 42",
             "[INFO] note",
@@ -203,9 +210,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
             timeoutMs: 5_000,
             maxOutputChars: 64
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertLessThanOrEqual(output.logs.reduce(0) { $0 + $1.count }, 64)
         XCTAssertEqual(output.logs.count, 1)
     }
@@ -238,9 +246,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
             timeoutMs: 5000,
             maxOutputChars: 10000
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, #""undefined|undefined|undefined""#)
     }
 
@@ -251,9 +260,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
             timeoutMs: 5000,
             maxOutputChars: 10000
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, #""object|undefined|undefined""#)
     }
 
@@ -273,9 +283,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
 
         // The abandoned context is never reused; a fresh evaluation still works.
         let next = await engine.evaluate(code: "2 + 2", timeoutMs: 5000, maxOutputChars: 10000)
-        guard case .success(let output) = next else {
+        guard case .success(let outputResult, let outputLogs) = next else {
             return XCTFail("subsequent evaluation must work after abandon: \(next)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, "4")
     }
 
@@ -429,9 +440,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
                 }
             )
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         // The host was invoked exactly once, synchronously, with the JS object
         // serialized by the pristine JSON.stringify (insertion order).
         XCTAssertEqual(recorder.calls.count, 1)
@@ -452,9 +464,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
                 hostCall: { _, _ in "hello plain" }
             )
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, #""string|hello plain""#)
     }
 
@@ -476,9 +489,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
                 hostCall: { _, _ in "{}" }
             )
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         // Orchestration tools and exec itself are never injected (undefined),
         // while whitelisted names are functions.
         XCTAssertTrue(output.result.hasPrefix(#""undefined|undefined|function|"#),
@@ -499,9 +513,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
                 hostCall: { _, _ in nil }
             )
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, #""caught:tool not available in exec: search_web""#)
     }
 
@@ -547,9 +562,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
                 }
             )
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(recorder.calls.map(\.name), ["a", "b"])
         XCTAssertEqual(output.result, "3")
     }
@@ -576,9 +592,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
                 ]
             )
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         // ALL_TOOLS 与白名单同源：恰好覆盖可调用工具，每个条目携带 name+description。
         XCTAssertEqual(
             output.result,
@@ -609,9 +626,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
                 toolDescriptions: ["search_web": "Search the web."]
             )
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         // 数组冻结（push 抛错）+ 条目冻结（name 不可改）+ 全局只读（重绑不生效）。
         XCTAssertEqual(output.result, "true", "ALL_TOOLS must be frozen end to end: \(output.result)")
     }
@@ -639,9 +657,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
                 ]
             )
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         // 按 description 过滤发现工具名 → 成功调用（发现元数据与可调用面一致）。
         XCTAssertEqual(recorder.calls.first?.name, "search_web")
         XCTAssertEqual(output.result, #"{"name":"search_web","title":"amber results","count":3}"#)
@@ -655,9 +674,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
             timeoutMs: 5000,
             maxOutputChars: 10000
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, #""undefined|undefined""#)
     }
 
@@ -793,9 +813,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
             timeoutMs: 5000,
             maxOutputChars: 10000
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, #""undefined""#)
     }
 
@@ -825,9 +846,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
                 ]
             )
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         // 有 schema 的工具带可读的 parameters（深冻结不可篡改）；没有的为 null。
         XCTAssertEqual(
             output.result,
@@ -863,9 +885,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
             )
         )
         let elapsed = Date().timeIntervalSince(started)
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, "[0,1,2,3]")
         XCTAssertEqual(tracker.maxInFlight, 4, "four calls must be in flight together")
         XCTAssertLessThan(elapsed, 1.2, "4×~0.4s calls must overlap, took \(elapsed)s")
@@ -896,9 +919,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
                 }
             )
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(tracker.maxInFlight, 2, "concurrency option must cap in-flight host calls")
         XCTAssertEqual(
             output.result,
@@ -928,9 +952,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
                 }
             )
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, "12")
         XCTAssertEqual(tracker.maxInFlight, IOSJsSandboxEngine.maxParallelConcurrency, "Infinity 应钳到上限而非回绕成 1")
     }
@@ -944,9 +969,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
             tools: IOSJsSandboxTools(availableToolNames: ["search_web"], hostCall: { _, _ in "{}" }),
             restrictedPluginMode: true
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, #""undefined|object""#)
     }
 
@@ -971,9 +997,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
                 return #"[{"answers":{"q":{"type":"noul","probability":0.9}}},{"error":"late"}]"#
             })
         )
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(received.calls.count, 2, "askAll must be ONE host batch; ask one more")
         XCTAssertEqual(
             output.result,
@@ -1001,9 +1028,10 @@ final class IOSJsSandboxEngineTests: XCTestCase {
     func testJevAbsentWithoutBridge() async {
         let engine = IOSJsSandboxEngine()
         let result = await engine.evaluate(code: #"typeof jev"#, timeoutMs: 5000, maxOutputChars: 10000)
-        guard case .success(let output) = result else {
+        guard case .success(let outputResult, let outputLogs) = result else {
             return XCTFail("expected success, got \(result)")
         }
+        let output = (result: outputResult, logs: outputLogs)
         XCTAssertEqual(output.result, #""undefined""#)
     }
 }
