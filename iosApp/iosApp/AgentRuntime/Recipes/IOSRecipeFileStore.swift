@@ -428,109 +428,62 @@ struct IOSRecipeFileStore {
     }
 
     private func stageLivePackage(_ package: IOSRecipePackage) throws -> URL {
-        try fileManager.createDirectory(at: recipesDirectory, withIntermediateDirectories: true)
-        let stagingDirectory = recipesDirectory.appendingPathComponent(
-            ".\(package.name)-staging-\(UUID().uuidString)",
-            isDirectory: true
-        )
-        try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-        try package.canonicalJSON.write(
-            to: stagingDirectory.appendingPathComponent("recipe.json"),
-            options: .atomic
-        )
-        return stagingDirectory
+        try IOSAtomicPackageSlotOps.stageDirectory(
+            in: recipesDirectory,
+            name: package.name,
+            fileManager: fileManager
+        ) { stagingDirectory in
+            try package.canonicalJSON.write(
+                to: stagingDirectory.appendingPathComponent("recipe.json"),
+                options: .atomic
+            )
+        }
     }
 
     private func promoteStagedLivePackage(_ stagingDirectory: URL, name: String) throws {
-        let liveDirectory = try resolveRecipeDirectory(name: name)
-        if fileManager.fileExists(atPath: liveDirectory.path) {
-            // 原子替换：失败或进程强杀时原目录始终在位（replaceItemAt 先把
-            // 新目录就位再移除旧的），没有「旧目录已移成 backup 后被杀」的窗口。
-            _ = try fileManager.replaceItemAt(
-                liveDirectory,
-                withItemAt: stagingDirectory,
-                backupItemName: nil,
-                options: []
-            )
-        } else {
-            try fileManager.moveItem(at: stagingDirectory, to: liveDirectory)
-        }
+        try IOSAtomicPackageSlotOps.promote(
+            stagingDirectory: stagingDirectory,
+            to: try resolveRecipeDirectory(name: name),
+            fileManager: fileManager
+        )
     }
 
     private func backupPreviousSlotIfPresent(name: String) throws -> URL? {
-        let slotDirectory = previousSlotDirectory(name: name)
-        guard fileManager.fileExists(atPath: slotDirectory.path) else { return nil }
-        try fileManager.createDirectory(at: previousDirectory, withIntermediateDirectories: true)
-        let backupDirectory = previousDirectory.appendingPathComponent(
-            ".\(name)-backup-\(UUID().uuidString)",
-            isDirectory: true
+        try IOSAtomicPackageSlotOps.backupPreviousSlotIfPresent(
+            previousDirectory: previousDirectory,
+            slotDirectory: previousSlotDirectory(name: name),
+            name: name,
+            fileManager: fileManager
         )
-        try fileManager.moveItem(at: slotDirectory, to: backupDirectory)
-        return backupDirectory
     }
 
     private func restorePreviousSlot(name: String, from backupDirectory: URL?) throws {
-        let slotDirectory = previousSlotDirectory(name: name)
-        if let backupDirectory {
-            if fileManager.fileExists(atPath: slotDirectory.path) {
-                _ = try fileManager.replaceItemAt(
-                    slotDirectory,
-                    withItemAt: backupDirectory,
-                    backupItemName: nil,
-                    options: []
-                )
-            } else {
-                try fileManager.moveItem(at: backupDirectory, to: slotDirectory)
-            }
-        } else if fileManager.fileExists(atPath: slotDirectory.path) {
-            try fileManager.removeItem(at: slotDirectory)
-        }
+        try IOSAtomicPackageSlotOps.restorePreviousSlot(
+            slotDirectory: previousSlotDirectory(name: name),
+            from: backupDirectory,
+            fileManager: fileManager
+        )
     }
 
     private func publishPreviousSlot(
         manifest: IOSRecipePreviousManifest,
         base: IOSRecipePackage?
     ) throws {
-        try fileManager.createDirectory(at: previousDirectory, withIntermediateDirectories: true)
-        let slotDirectory = previousSlotDirectory(name: manifest.name)
-        let stagingDirectory = previousDirectory.appendingPathComponent(
-            ".\(manifest.name)-staging-\(UUID().uuidString)",
-            isDirectory: true
-        )
-        try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-        var shouldRemoveStaging = true
-        defer {
-            if shouldRemoveStaging {
-                try? fileManager.removeItem(at: stagingDirectory)
+        try IOSAtomicPackageSlotOps.publishPreviousSlot(
+            previousDirectory: previousDirectory,
+            slotDirectory: previousSlotDirectory(name: manifest.name),
+            name: manifest.name,
+            manifest: manifest,
+            fileManager: fileManager,
+            writeBasePackage: base.map { base in
+                { packageDirectory in
+                    try base.canonicalJSON.write(
+                        to: packageDirectory.appendingPathComponent("recipe.json"),
+                        options: .atomic
+                    )
+                }
             }
-        }
-
-        if let base {
-            let packageDirectory = stagingDirectory.appendingPathComponent("package", isDirectory: true)
-            try fileManager.createDirectory(at: packageDirectory, withIntermediateDirectories: true)
-            try base.canonicalJSON.write(
-                to: packageDirectory.appendingPathComponent("recipe.json"),
-                options: .atomic
-            )
-        }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        try encoder.encode(manifest).write(
-            to: stagingDirectory.appendingPathComponent("manifest.json"),
-            options: .atomic
         )
-
-        if fileManager.fileExists(atPath: slotDirectory.path) {
-            _ = try fileManager.replaceItemAt(
-                slotDirectory,
-                withItemAt: stagingDirectory,
-                backupItemName: nil,
-                options: []
-            )
-        } else {
-            try fileManager.moveItem(at: stagingDirectory, to: slotDirectory)
-        }
-        shouldRemoveStaging = false
     }
 
     private func previousSlotDirectory(name: String) -> URL {
@@ -663,14 +616,9 @@ struct IOSRecipeFileStore {
     private static func canonicalPackageHash(_ canonicalJSON: Data) -> String {
         var hasher = SHA256()
         hasher.update(data: IOSRecipeLimits.packageHashDomain)
-        hasher.update(data: encodedLength(canonicalJSON.count))
+        hasher.update(data: IOSAtomicPackageSlotOps.encodedLength(canonicalJSON.count))
         hasher.update(data: canonicalJSON)
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func encodedLength(_ length: Int) -> Data {
-        var value = UInt64(length).bigEndian
-        return Data(bytes: &value, count: MemoryLayout<UInt64>.size)
     }
 }
 

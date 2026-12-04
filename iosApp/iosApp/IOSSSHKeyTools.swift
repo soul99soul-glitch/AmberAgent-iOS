@@ -34,35 +34,7 @@ enum IOSSSHKeyToolCatalog {
     }
 
     static func redactedApprovalMessages(_ messages: [UIMessage]) -> [UIMessage] {
-        messages.map { message in
-            var changed = false
-            let parts = message.parts.map { part -> UIMessagePart in
-                guard let tool = part as? UIMessagePart.Tool,
-                      toolNames.contains(tool.toolName) else {
-                    return part
-                }
-                let redacted = redactedArgumentsJSON(tool.input)
-                guard redacted != tool.input else { return part }
-                changed = true
-                return PromptTranscript.shared.doCopyTool(
-                    tool: tool,
-                    input: redacted,
-                    output: tool.output
-                )
-            }
-            guard changed else { return message }
-            return UIMessage(
-                id: message.id,
-                role: message.role,
-                parts: parts,
-                annotations: message.annotations,
-                createdAt: message.createdAt,
-                finishedAt: message.finishedAt,
-                modelId: message.modelId,
-                usage: message.usage,
-                translation: message.translation
-            )
-        }
+        IOSSSHRedactionAndToolSupport.redactedApprovalMessages(messages, toolNames: toolNames)
     }
 
     static func approvalPreview(
@@ -119,14 +91,11 @@ enum IOSSSHKeyToolCatalog {
     }
 
     private static func nonEmpty(_ value: String?) -> String? {
-        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else { return nil }
-        return trimmed
+        IOSSSHRedactionAndToolSupport.nonEmpty(value)
     }
 
     private static func truncated(_ text: String, maxLength: Int) -> String {
-        guard text.count > maxLength else { return text }
-        return String(text.prefix(maxLength)) + "…"
+        IOSSSHRedactionAndToolSupport.truncated(text, maxLength: maxLength)
     }
 }
 
@@ -376,23 +345,59 @@ enum IOSSSHKeyToolExecutor {
     }
 
     private static func statusForPrivateKeyError(_ error: IOSSSHPrivateKeyError) -> String {
-        switch error {
-        case .passphraseRequired:
-            return "passphrase_required"
-        case .incorrectPassphrase:
-            return "incorrect_passphrase"
-        case .unsupportedAlgorithm:
-            return "unsupported_algorithm"
-        case .keyTooLarge:
-            return "invalid_arguments"
-        case .invalidFormat, .missingPrivateKey:
-            return "invalid_private_key"
-        case .secureEnclaveUnavailable:
-            return "secure_enclave_unavailable"
-        }
+        IOSSSHRedactionAndToolSupport.statusForPrivateKeyError(error)
     }
 
     private static func fail(
+        _ toolName: String,
+        _ reason: String,
+        status: String = "failed",
+        extraFields: [String: Any] = [:]
+    ) -> String {
+        IOSSSHRedactionAndToolSupport.fail(toolName, reason, status: status, extraFields: extraFields)
+    }
+}
+
+enum IOSSSHRedactionAndToolSupport {
+    static func redactedApprovalMessages(_ messages: [UIMessage], toolNames: Set<String>) -> [UIMessage] {
+        messages.map { message in
+            var changed = false
+            let parts = message.parts.map { part -> UIMessagePart in
+                guard let tool = part as? UIMessagePart.Tool,
+                      toolNames.contains(tool.toolName) else { return part }
+                let redacted = IOSSecretArgumentRedaction.redactedArgumentsJSON(tool.input)
+                guard redacted != tool.input else { return part }
+                changed = true
+                return PromptTranscript.shared.doCopyTool(tool: tool, input: redacted, output: tool.output)
+            }
+            guard changed else { return message }
+            return UIMessage(
+                id: message.id,
+                role: message.role,
+                parts: parts,
+                annotations: message.annotations,
+                createdAt: message.createdAt,
+                finishedAt: message.finishedAt,
+                modelId: message.modelId,
+                usage: message.usage,
+                translation: message.translation
+            )
+        }
+    }
+
+    static func statusForPrivateKeyError(_ error: IOSSSHPrivateKeyError) -> String {
+        switch error {
+        case .passphraseRequired: return "passphrase_required"
+        case .incorrectPassphrase: return "incorrect_passphrase"
+        case .unsupportedAlgorithm: return "unsupported_algorithm"
+        case .keyTooLarge: return "invalid_arguments"
+        case .invalidFormat, .missingPrivateKey: return "invalid_private_key"
+        case .secureEnclaveUnavailable: return "secure_enclave_unavailable"
+        }
+    }
+
+    @MainActor
+    static func fail(
         _ toolName: String,
         _ reason: String,
         status: String = "failed",
@@ -406,10 +411,19 @@ enum IOSSSHKeyToolExecutor {
             "reason": reason,
             "message": reason,
         ]
-        for (key, value) in extraFields {
-            payload[key] = value
-        }
+        for (key, value) in extraFields { payload[key] = value }
         return IOSWorkspaceStore.json(payload)
+    }
+
+    static func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func truncated(_ text: String, maxLength: Int) -> String {
+        text.count > maxLength ? String(text.prefix(maxLength)) + "…" : text
     }
 }
 

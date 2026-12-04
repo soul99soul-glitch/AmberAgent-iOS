@@ -68,75 +68,157 @@ struct IOSAntigravityAuthTokens: Codable, Equatable {
     var onboardedTier: String?
 }
 
-enum IOSAntigravityAuthStore {
-    private static let cacheLock = NSLock()
-    nonisolated(unsafe) private static var decodedCache: [String: (raw: String, tokens: IOSAntigravityAuthTokens)] = [:]
-
-    static func credentialKey(providerId: String) -> String { "antigravity.\(providerId).tokens" }
-
-    static func load(providerId: String) -> IOSAntigravityAuthTokens? {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        guard let raw = IOSCredentialSideTable.load(key: credentialKey(providerId: providerId)) else {
-            decodedCache.removeValue(forKey: providerId)
-            return nil
-        }
-        if let cached = decodedCache[providerId], cached.raw == raw {
-            return cached.tokens
-        }
-        guard let data = raw.data(using: .utf8),
-              let tokens = try? JSONDecoder().decode(IOSAntigravityAuthTokens.self, from: data) else {
-            decodedCache.removeValue(forKey: providerId)
-            return nil
-        }
-        decodedCache[providerId] = (raw, tokens)
-        return tokens
+/// Shared PKCE primitive generator used by Antigravity and Grok OAuth clients.
+enum IOSOAuthPKCE {
+    static func generateCodeVerifier() -> String {
+        let symbols = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        return String((0..<64).map { _ in symbols[Int(UInt8.random(in: 0...255)) % symbols.count] })
     }
 
-    @discardableResult
-    static func save(providerId: String, tokens: IOSAntigravityAuthTokens) -> Bool {
-        guard let data = try? JSONEncoder().encode(tokens),
-              let raw = String(data: data, encoding: .utf8) else { return false }
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        let saved = IOSCredentialSideTable.store(key: credentialKey(providerId: providerId), value: raw)
-        if saved {
-            decodedCache[providerId] = (raw, tokens)
-        } else {
-            decodedCache.removeValue(forKey: providerId)
-        }
-        return saved
+    static func s256Challenge(verifier: String) -> String {
+        Data(SHA256.hash(data: Data(verifier.utf8))).base64URLEncodedString()
     }
 
-    static func clear(providerId: String) {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        decodedCache.removeValue(forKey: providerId)
-        IOSCredentialSideTable.delete(key: credentialKey(providerId: providerId))
+    static func randomState() -> String {
+        Data((0..<16).map { _ in UInt8.random(in: 0...255) }).base64URLEncodedString()
     }
 }
 
-/// One OAuth actor per provider id so refresh/onboard/logout share a generation.
-enum IOSAntigravityOAuthClients {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var clients: [String: IOSAntigravityOAuthClient] = [:]
-    nonisolated(unsafe) private static var generations: [String: Int] = [:]
+/// Thread-safe per-provider OAuth actor registry + generation fence shared by
+/// Antigravity and Grok so logout/refresh/persist coordinate cleanly.
+final class IOSOAuthClientRegistry<Client: AnyObject, Tokens: Codable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var clients: [String: Client] = [:]
+    private var generations: [String: Int] = [:]
+    private let makeClient: (String) -> Client
+    private let loadTokens: (String) -> Tokens?
+    private let saveTokens: (String, Tokens) -> Bool
+    private let clearTokens: (String) -> Void
+    private let tokensMatch: (Tokens, Tokens) -> Bool
+    private let mergePreserved: (inout Tokens, Tokens) -> Void
+    private let saveError: () -> Error
 
-    static func shared(providerId: String) -> IOSAntigravityOAuthClient {
+    init(
+        makeClient: @escaping (String) -> Client,
+        loadTokens: @escaping (String) -> Tokens?,
+        saveTokens: @escaping (String, Tokens) -> Bool,
+        clearTokens: @escaping (String) -> Void,
+        tokensMatch: @escaping (Tokens, Tokens) -> Bool,
+        mergePreserved: @escaping (inout Tokens, Tokens) -> Void,
+        saveError: @escaping () -> Error
+    ) {
+        self.makeClient = makeClient
+        self.loadTokens = loadTokens
+        self.saveTokens = saveTokens
+        self.clearTokens = clearTokens
+        self.tokensMatch = tokensMatch
+        self.mergePreserved = mergePreserved
+        self.saveError = saveError
+    }
+
+    func shared(providerId: String) -> Client {
         lock.lock()
         defer { lock.unlock() }
         if let existing = clients[providerId] { return existing }
-        let created = IOSAntigravityOAuthClient(providerId: providerId)
+        let created = makeClient(providerId)
         clients[providerId] = created
         return created
     }
 
-    static func logout(providerId: String) {
+    func generation(providerId: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return generations[providerId, default: 0]
+    }
+
+    func logout(providerId: String) {
         lock.lock()
         defer { lock.unlock() }
         generations[providerId, default: 0] += 1
-        IOSAntigravityAuthStore.clear(providerId: providerId)
+        clearTokens(providerId)
     }
+
+    func persist(
+        providerId: String,
+        tokens: Tokens,
+        generation: Int,
+        replacing expected: Tokens? = nil,
+        startsNewSession: Bool = false
+    ) throws -> Tokens {
+        try Task.checkCancellation()
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == generations[providerId, default: 0] else { throw CancellationError() }
+        var merged = tokens
+        if let expected {
+            guard let latest = loadTokens(providerId), tokensMatch(latest, expected) else {
+                throw CancellationError()
+            }
+            mergePreserved(&merged, latest)
+        }
+        guard saveTokens(providerId, merged) else { throw saveError() }
+        if startsNewSession { generations[providerId, default: 0] += 1 }
+        return merged
+    }
+
+    func mutateIfCurrent(
+        providerId: String,
+        generation: Int,
+        mutate: (inout Tokens) -> Void
+    ) throws -> Tokens {
+        try Task.checkCancellation()
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == generations[providerId, default: 0],
+              var current = loadTokens(providerId) else { throw CancellationError() }
+        mutate(&current)
+        guard saveTokens(providerId, current) else { throw saveError() }
+        return current
+    }
+
+    func invalidate(providerId: String, generation: Int, expected: Tokens) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == generations[providerId, default: 0],
+              let current = loadTokens(providerId),
+              tokensMatch(current, expected) else { return }
+        generations[providerId, default: 0] += 1
+        clearTokens(providerId)
+    }
+}
+
+enum IOSAntigravityAuthStore {
+    private static let store = IOSCachedCredentialStore<IOSAntigravityAuthTokens> { "antigravity.\($0).tokens" }
+
+    static func credentialKey(providerId: String) -> String { store.key(for: providerId) }
+    static func load(providerId: String) -> IOSAntigravityAuthTokens? { store.load(id: providerId) }
+
+    @discardableResult
+    static func save(providerId: String, tokens: IOSAntigravityAuthTokens) -> Bool {
+        store.save(id: providerId, value: tokens)
+    }
+
+    static func clear(providerId: String) { store.clear(id: providerId) }
+}
+
+/// One OAuth actor per provider id so refresh/onboard/logout share a generation.
+enum IOSAntigravityOAuthClients {
+    private static let registry = IOSOAuthClientRegistry<IOSAntigravityOAuthClient, IOSAntigravityAuthTokens>(
+        makeClient: { IOSAntigravityOAuthClient(providerId: $0) },
+        loadTokens: { IOSAntigravityAuthStore.load(providerId: $0) },
+        saveTokens: { IOSAntigravityAuthStore.save(providerId: $0, tokens: $1) },
+        clearTokens: { IOSAntigravityAuthStore.clear(providerId: $0) },
+        tokensMatch: { $0.accessToken == $1.accessToken && $0.refreshToken == $1.refreshToken },
+        mergePreserved: { merged, latest in
+            merged.projectId = latest.projectId ?? merged.projectId
+            merged.onboardedTier = latest.onboardedTier ?? merged.onboardedTier
+        },
+        saveError: { IOSAntigravityOAuthError(message: "无法保存 Antigravity 登录状态，请重试。") }
+    )
+
+    static func shared(providerId: String) -> IOSAntigravityOAuthClient { registry.shared(providerId: providerId) }
+    static func logout(providerId: String) { registry.logout(providerId: providerId) }
+    static func generation(providerId: String) -> Int { registry.generation(providerId: providerId) }
 
     static func persist(
         providerId: String,
@@ -145,23 +227,13 @@ enum IOSAntigravityOAuthClients {
         replacing expected: IOSAntigravityAuthTokens? = nil,
         startsNewSession: Bool = false
     ) throws -> IOSAntigravityAuthTokens {
-        try Task.checkCancellation()
-        lock.lock()
-        defer { lock.unlock() }
-        guard generation == generations[providerId, default: 0] else { throw CancellationError() }
-        var merged = tokens
-        if let expected {
-            guard let latest = IOSAntigravityAuthStore.load(providerId: providerId),
-                  latest.accessToken == expected.accessToken,
-                  latest.refreshToken == expected.refreshToken else { throw CancellationError() }
-            merged.projectId = latest.projectId ?? merged.projectId
-            merged.onboardedTier = latest.onboardedTier ?? merged.onboardedTier
-        }
-        guard IOSAntigravityAuthStore.save(providerId: providerId, tokens: merged) else {
-            throw IOSAntigravityOAuthError(message: "无法保存 Antigravity 登录状态，请重试。")
-        }
-        if startsNewSession { generations[providerId, default: 0] += 1 }
-        return merged
+        try registry.persist(
+            providerId: providerId,
+            tokens: tokens,
+            generation: generation,
+            replacing: expected,
+            startsNewSession: startsNewSession
+        )
     }
 
     static func persistOnboarding(
@@ -170,36 +242,16 @@ enum IOSAntigravityOAuthClients {
         projectId: String,
         tier: String
     ) throws -> IOSAntigravityAuthTokens {
-        try Task.checkCancellation()
-        lock.lock()
-        defer { lock.unlock() }
-        guard generation == generations[providerId, default: 0],
-              var current = IOSAntigravityAuthStore.load(providerId: providerId) else { throw CancellationError() }
-        // Refresh may have rotated credentials while onboarding was in flight.
-        // Only the onboarding-owned fields belong to this response.
-        current.projectId = projectId
-        current.onboardedTier = tier
-        guard IOSAntigravityAuthStore.save(providerId: providerId, tokens: current) else {
-            throw IOSAntigravityOAuthError(message: "无法保存 Antigravity 登录状态，请重试。")
+        try registry.mutateIfCurrent(providerId: providerId, generation: generation) { current in
+            // Refresh may have rotated credentials while onboarding was in flight.
+            // Only the onboarding-owned fields belong to this response.
+            current.projectId = projectId
+            current.onboardedTier = tier
         }
-        return current
     }
 
     static func invalidate(providerId: String, generation: Int, expected: IOSAntigravityAuthTokens) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard generation == generations[providerId, default: 0],
-              let current = IOSAntigravityAuthStore.load(providerId: providerId),
-              current.accessToken == expected.accessToken,
-              current.refreshToken == expected.refreshToken else { return }
-        generations[providerId, default: 0] += 1
-        IOSAntigravityAuthStore.clear(providerId: providerId)
-    }
-
-    static func generation(providerId: String) -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return generations[providerId, default: 0]
+        registry.invalidate(providerId: providerId, generation: generation, expected: expected)
     }
 }
 
@@ -210,24 +262,9 @@ struct IOSAntigravityOAuthError: LocalizedError, Equatable {
 
 /// PKCE helpers shared by the login flow and the tests.
 enum IOSAntigravityPKCE {
-    static func generateCodeVerifier() -> String {
-        let symbols = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
-        let bytes = (0..<64).map { _ in UInt8.random(in: 0...255) }
-        let source = bytes.map { byte in
-            symbols[symbols.index(symbols.startIndex, offsetBy: Int(byte) % symbols.count)]
-        }
-        return String(source)
-    }
-
-    static func s256Challenge(verifier: String) -> String {
-        let digest = SHA256.hash(data: Data(verifier.utf8))
-        return Data(digest).base64URLEncodedString()
-    }
-
-    static func randomState() -> String {
-        let bytes = (0..<16).map { _ in UInt8.random(in: 0...255) }
-        return Data(bytes).base64URLEncodedString()
-    }
+    static func generateCodeVerifier() -> String { IOSOAuthPKCE.generateCodeVerifier() }
+    static func s256Challenge(verifier: String) -> String { IOSOAuthPKCE.s256Challenge(verifier: verifier) }
+    static func randomState() -> String { IOSOAuthPKCE.randomState() }
 
     static func buildAuthorizationURL(state: String, codeChallenge: String) -> URL {
         var components = URLComponents(string: IOSAntigravityOAuthConstants.authorizationEndpoint)!
@@ -609,44 +646,25 @@ actor IOSAntigravityOAuthClient {
     }
 
     private func postForm(url: String, form: String) async throws -> (Data, Int) {
-        var request = URLRequest(url: URL(string: url)!)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.httpBody = form.data(using: .utf8)
-        let (data, urlResponse) = try await dataWithRetry(for: request)
-        return (data, (urlResponse as? HTTPURLResponse)?.statusCode ?? 0)
+        try await IOSOAuthSupport.postForm(
+            session: session,
+            url: url,
+            form: form,
+            fallbackError: { IOSAntigravityOAuthError(message: "网络请求失败") }
+        )
     }
 
     private func dataWithRetry(for request: URLRequest, attempts: Int = 3) async throws -> (Data, URLResponse) {
-        var lastError: Error?
-        for attempt in 0..<max(attempts, 1) {
-            do {
-                return try await session.data(for: request)
-            } catch let error as URLError where Self.isTransientTransport(error) {
-                lastError = error
-                if attempt < attempts - 1 {
-                    try await Task.sleep(nanoseconds: 800_000_000)
-                }
-            }
-        }
-        throw lastError ?? IOSAntigravityOAuthError(message: "网络请求失败")
-    }
-
-    private static func isTransientTransport(_ error: URLError) -> Bool {
-        switch error.code {
-        case .networkConnectionLost, .timedOut, .cannotConnectToHost,
-             .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet,
-             .secureConnectionFailed:
-            return true
-        default:
-            return false
-        }
+        try await IOSOAuthSupport.dataWithRetry(
+            session: session,
+            for: request,
+            attempts: attempts,
+            fallbackError: { IOSAntigravityOAuthError(message: "网络请求失败") }
+        )
     }
 
     private func oauthError(_ prefix: String, _ status: Int, _ body: Data) -> IOSAntigravityOAuthError {
-        let detail = Self.safeOAuthError(body)
-        return IOSAntigravityOAuthError(message: detail.isEmpty ? "\(prefix): HTTP \(status)" : "\(prefix): \(detail)")
+        IOSAntigravityOAuthError(message: IOSOAuthSupport.formattedError(prefix, status: status, body: body))
     }
 
     // MARK: - Token building
@@ -674,62 +692,14 @@ actor IOSAntigravityOAuthClient {
         )
     }
 
-    /// Decodes a JWT payload (middle segment, base64url) into a claims dictionary.
-    static func jwtPayload(_ jwt: String) -> [String: Any]? {
-        let segments = jwt.split(separator: ".", omittingEmptySubsequences: false)
-        guard segments.count >= 2 else { return nil }
-        var base64 = String(segments[1])
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let padding = (4 - base64.count % 4) % 4
-        if padding > 0 { base64 += String(repeating: "=", count: padding) }
-        guard let data = Data(base64Encoded: base64),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return obj
-    }
-
-    private static func oauthErrorCode(_ body: Data) -> String? {
-        guard let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { return nil }
-        return (obj["error"] as? String).nonBlank
-    }
-
-    private static func safeOAuthError(_ body: Data) -> String {
-        guard !body.isEmpty else { return "" }
-        if let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
-            if let v = obj["error_description"] as? String { return v }
-            if let v = obj["error"] as? String { return v }
-            if let v = obj["message"] as? String { return v }
-        }
-        let text = String(data: body, encoding: .utf8) ?? ""
-        return String(text.prefix(240))
-    }
-
-    private static func nowMillis() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
-
-    private static func formEncode(_ params: [String: String]) -> String {
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-._~")
-        return params.map { key, value in
-            let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
-            let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
-            return "\(k)=\(v)"
-        }.joined(separator: "&")
-    }
+    static func jwtPayload(_ jwt: String) -> [String: Any]? { IOSOAuthSupport.jwtPayload(jwt) }
+    private static func oauthErrorCode(_ body: Data) -> String? { IOSOAuthSupport.oauthErrorCode(body) }
+    private static func nowMillis() -> Int64 { IOSOAuthSupport.nowMillis() }
+    private static func formEncode(_ params: [String: String]) -> String { IOSOAuthSupport.formEncode(params) }
 }
 
 private extension Int {
     var isHTTPSuccess: Bool { (200..<300).contains(self) }
-}
-
-private extension Data {
-    func base64URLEncodedString() -> String {
-        base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-    }
 }
 
 private extension Optional where Wrapped == String {
