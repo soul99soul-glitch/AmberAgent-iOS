@@ -197,17 +197,24 @@ import Foundation
         // Listening is harmless when the gateway is off (nobody connects), and it means enabling needs no restart.
         control.start()
         // The phone can only reach Amber through this socket; take the path back whenever Amber comes to front.
-        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        appDidBecomeActiveObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self, weak control] _ in
             MainActor.assumeIsolated {
-                control.ensureListening()
+                control?.ensureListening()
                 if self?.cloudSelf?.connection != nil {
                     Task { @MainActor [weak self] in await self?.cloudSelf?.refresh() }
                 }
             }
         }
-        Task { @MainActor in
-            while true {
-                try? await Task.sleep(for: .seconds(30))
+        gatewayControlKeepAliveTask = Task { @MainActor [weak control] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                } catch is CancellationError {
+                    break
+                } catch {
+                    break
+                }
+                guard let control else { break }
                 control.ensureListening()
             }
         }

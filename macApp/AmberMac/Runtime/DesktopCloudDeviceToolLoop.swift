@@ -1,5 +1,8 @@
 import Foundation
 import Observation
+import OSLog
+
+private let deviceToolLoopLogger = Logger(subsystem: "app.amber.macos", category: "DeviceToolLoop")
 
 /// Transport seam for P3 `/v2/devices/self/*` endpoints so the long-poll loop can be unit-tested cleanly.
 protocol DesktopCloudDeviceToolTransport: Sendable {
@@ -242,7 +245,9 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
                     _ = try await transport.submitDeviceCallResult(callId: item.callId, payload: payload)
                 } catch DesktopCloudError.unauthorized {
                     handleRevoked(generation: generation)
-                } catch { }
+                } catch {
+                    deviceToolLoopLogger.error("Replay submitDeviceCallResult failed for tool \(item.tool, privacy: .public): \(String(describing: type(of: error)), privacy: .public)")
+                }
             }
         }
         if item.tool == "mac_run_task", payload.status == "accepted",

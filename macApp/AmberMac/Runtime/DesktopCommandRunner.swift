@@ -17,6 +17,7 @@ enum DesktopCommandRunner {
         let execution = Execution()
         let deadline = Task {
             do { try await Task.sleep(for: timeout); execution.stop(timedOut: true) }
+            catch is CancellationError { /* Command finished before deadline. */ }
             catch {}
         }
         defer { deadline.cancel() }

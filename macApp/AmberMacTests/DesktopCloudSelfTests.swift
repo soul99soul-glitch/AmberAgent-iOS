@@ -128,7 +128,7 @@ final class DesktopCloudSelfTests: XCTestCase {
             XCTAssertEqual(message, "version mismatch")
         } else { XCTFail("409 必须映射为 conflict") }
         XCTAssertEqual(DesktopCloudClient.responseError(status: 410, data: Data()), .envelopeExpired)
-        XCTAssertEqual(DesktopCloudClient.responseError(status: 500, data: Data()), .server("HTTP 500"))
+        XCTAssertEqual(DesktopCloudClient.responseError(status: 500, data: Data()), .server("云端服务暂时不可用，请稍后重试"))
     }
 
     // MARK: restore

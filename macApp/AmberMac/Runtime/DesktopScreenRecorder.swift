@@ -223,12 +223,11 @@ struct SystemDesktopScreenRecordingBackend: DesktopScreenRecordingBackend {
         guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetMediumQuality) else {
             throw DesktopScreenRecordError.exceedsSizeLimit
         }
-        session.outputURL = destinationURL
-        session.outputFileType = .mp4
         session.shouldOptimizeForNetworkUse = true
         session.fileLengthLimit = maxBytes
-        await session.export()
-        guard session.status == .completed else {
+        do {
+            try await session.export(to: destinationURL, as: .mp4)
+        } catch {
             throw DesktopScreenRecordError.exceedsSizeLimit
         }
         let size = Self.fileSize(of: destinationURL)

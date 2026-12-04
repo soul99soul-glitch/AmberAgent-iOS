@@ -24,7 +24,7 @@ import XCTest
 
     private func snapshot(_ store: DesktopPluginStore, url: String, content: String) async throws -> [String: Any] {
         let output = try await store.executeTool(qualifiedName: "plugin__watchtower__snapshot",
-            argumentsJSON: try DesktopAppleScheduleTools.json(["url": url, "content": content]))
+            argumentsJSON: DesktopAppleScheduleTools.json(["url": url, "content": content]))
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
     }
 

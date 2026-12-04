@@ -314,10 +314,10 @@ struct DesktopVideoCard: View {
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: 760, height: 440)
             let time = CMTime(seconds: 0.5, preferredTimescale: 600)
-            if let cgImage = try? generator.copyCGImage(at: time, actualTime: nil) {
+            if let (cgImage, _) = try? await generator.image(at: time) {
                 return (NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height)), durationSec)
             }
-            if let cgImage0 = try? generator.copyCGImage(at: .zero, actualTime: nil) {
+            if let (cgImage0, _) = try? await generator.image(at: .zero) {
                 return (NSImage(cgImage: cgImage0, size: NSSize(width: cgImage0.width, height: cgImage0.height)), durationSec)
             }
             return (nil, durationSec)

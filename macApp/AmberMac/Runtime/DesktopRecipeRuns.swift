@@ -31,34 +31,35 @@ final class DesktopRecipeRuns {
     func start(name: String, inputs: [String: DesktopRecipeJSONValue], conversationID: UUID) -> UUID {
         let id = UUID()
         operations.insert(DesktopRecipeOperation(id: id, owner: conversationID, name: name), at: 0)
-        running[id] = Task {
+        running[id] = Task { [weak self] in
+            guard let self else { return }
             defer {
-                running[id] = nil
-                if let index = operations.firstIndex(where: { $0.id == id }) { operations[index].isRunning = false }
+                self.running[id] = nil
+                if let index = self.operations.firstIndex(where: { $0.id == id }) { self.operations[index].isRunning = false }
             }
             do {
-                _ = try await tasks.begin(id: id, conversationID: conversationID, title: "Recipe · \(name)", cancel: { [weak self] in self?.cancel(id) })
+                _ = try await self.tasks.begin(id: id, conversationID: conversationID, title: "Recipe · \(name)", cancel: { [weak self] in self?.cancel(id) })
                 try Task.checkCancellation()
-                let result = await store.run(name: name, inputs: inputs) { [execute] tool, arguments in
+                let result = await self.store.run(name: name, inputs: inputs) { [execute = self.execute] tool, arguments in
                     try await execute(id, conversationID, tool, arguments)
                 }
-                if let index = operations.firstIndex(where: { $0.id == id }) { operations[index].result = result }
+                if let index = self.operations.firstIndex(where: { $0.id == id }) { self.operations[index].result = result }
                 let resultData = try JSONEncoder().encode(DesktopRecipeJSONValue.object([
                     "outputs": .object(result.outputs), "completed_steps": .array(result.completedSteps.map(DesktopRecipeJSONValue.string)),
                     "error": result.error.map(DesktopRecipeJSONValue.string) ?? .null
                 ]))
                 let resultText = String(decoding: resultData, as: UTF8.self)
-                let stored = try await tasks.journal.change(id) { $0.resultText = resultText }
-                tasks.publish(stored)
+                let stored = try await self.tasks.journal.change(id) { $0.resultText = resultText }
+                self.tasks.publish(stored)
                 let unknown = stored.transactions.contains { ["started", "outcome_unknown"].contains($0.state) }
-                await tasks.finish(id, status: unknown ? .outcomeUnknown : Task.isCancelled ? .cancelled : result.succeeded ? .completed : .failed,
+                await self.tasks.finish(id, status: unknown ? .outcomeUnknown : Task.isCancelled ? .cancelled : result.succeeded ? .completed : .failed,
                     error: result.error)
             } catch {
-                errorMessage = error is DesktopRuntimeError ? error.localizedDescription : "Recipe任务无法启动或保存，请检查配置与存储权限。"
-                if let index = operations.firstIndex(where: { $0.id == id }) { operations[index].error = errorMessage }
-                if let record = tasks.records.first(where: { $0.id == id }) {
+                self.errorMessage = error is DesktopRuntimeError ? error.localizedDescription : "Recipe任务无法启动或保存，请检查配置与存储权限。"
+                if let index = self.operations.firstIndex(where: { $0.id == id }) { self.operations[index].error = self.errorMessage }
+                if let record = self.tasks.records.first(where: { $0.id == id }) {
                     let unknown = record.transactions.contains { ["started", "outcome_unknown"].contains($0.state) }
-                    await tasks.finish(id, status: unknown ? .outcomeUnknown : Task.isCancelled ? .cancelled : .failed, error: errorMessage)
+                    await self.tasks.finish(id, status: unknown ? .outcomeUnknown : Task.isCancelled ? .cancelled : .failed, error: self.errorMessage)
                 }
             }
         }

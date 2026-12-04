@@ -127,6 +127,15 @@ final class DesktopWorkspace {
     var boardWriter: DesktopBoardWriter?
     /// Outbound pairing to a cloud amberd; a different slot from the local `gateway` server above.
     var cloudSelf: DesktopCloudSelfStore?
+    @ObservationIgnored nonisolated(unsafe) var appDidBecomeActiveObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) var gatewayControlKeepAliveTask: Task<Void, Never>?
+
+    deinit {
+        if let observer = appDidBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        gatewayControlKeepAliveTask?.cancel()
+    }
 
     @ObservationIgnored var registryCache: (modified: Date, sessions: [SessionRecord])?
 

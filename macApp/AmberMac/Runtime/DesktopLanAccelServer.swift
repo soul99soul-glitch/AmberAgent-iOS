@@ -659,7 +659,7 @@ final class DesktopLanAccelServer: @unchecked Sendable {
                 }
                 var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                 if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                    let ip = String(cString: host)
+                    let ip = String(decoding: host.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
                     let fields = ip.split(separator: ".").compactMap { UInt8($0) }
                     if fields.count == 4,
                        fields[0] == 10 || (fields[0] == 172 && (16...31).contains(fields[1]))
