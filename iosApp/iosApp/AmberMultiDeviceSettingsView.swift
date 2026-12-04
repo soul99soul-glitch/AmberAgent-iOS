@@ -143,8 +143,6 @@ private struct AmberMacSlotSettingsContent: View {
     @State private var screenPeekDeviceId: String?
     @State private var showAdvanced = false
     @State private var activeApprovalCard: MacGatewayApprovalCardItem?
-    @State private var copiedFingerprint = false
-    @State private var copyFingerprintResetTask: Task<Void, Never>?
 
     private let cloudStore = MacGatewayStore.shared
     private static let refreshInterval: Duration = .seconds(10)
@@ -250,9 +248,9 @@ private struct AmberMacSlotSettingsContent: View {
                             }
                             if let health = macStore.status?.health {
                                 MacGatewayRowDivider()
-                                valueRow(icon: "memorychip", title: macGatewayL("内存压力"), value: Self.levelLabel(health.memoryPressure))
+                                MacGatewayValueRow(icon: "memorychip", title: macGatewayL("内存压力"), value: macGatewayHealthLevelLabel(health.memoryPressure))
                                 MacGatewayRowDivider()
-                                valueRow(icon: "thermometer.medium", title: macGatewayL("温度"), value: Self.levelLabel(health.thermal))
+                                MacGatewayValueRow(icon: "thermometer.medium", title: macGatewayL("温度"), value: macGatewayHealthLevelLabel(health.thermal))
                             }
                             MacGatewayRowDivider()
                             MacGatewayRow(
@@ -261,7 +259,7 @@ private struct AmberMacSlotSettingsContent: View {
                                 detail: "\(connection.addrs.joined(separator: " · ")):\(connection.port)"
                             ) { EmptyView() }
                             MacGatewayRowDivider()
-                            actionRow(macGatewayL("停用旧版 Mac 直连"), color: MacDelegationSemanticInk.danger, isBusy: macStore.isBusy) {
+                            MacGatewayActionRow(title: macGatewayL("停用旧版 Mac 直连"), color: MacDelegationSemanticInk.danger, isBusy: macStore.isBusy) {
                                 confirmsUnpair = true
                             }
                         }
@@ -334,8 +332,7 @@ private struct AmberMacSlotSettingsContent: View {
             }
         }
         .onDisappear {
-            copyFingerprintResetTask?.cancel()
-            copyFingerprintResetTask = nil
+            // Cleanup handled inside MacGatewayFingerprintCopyButton
         }
         .confirmationDialog(macGatewayL("取消与这台 Mac 的配对？"), isPresented: $confirmsUnpair, titleVisibility: .visible) {
             Button(macGatewayL("取消配对"), role: .destructive) {
@@ -481,81 +478,28 @@ private struct AmberMacSlotSettingsContent: View {
     }
 
     private func confirmSection(_ payload: MacGatewayPairingPayload) -> some View {
-        VStack(spacing: 0) {
-            AmberSectionLabel(text: "确认 Mac 配对")
-            AmberFormGroup {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 12) {
-                        MacGatewayIconPlate(icon: "desktopcomputer")
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(verbatim: payload.name)
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(AmberTheme.foreground)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Text(verbatim: "\(payload.addrs.joined(separator: " · ")):\(payload.port)")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(AmberTheme.muted)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-
+        MacGatewayPairingConfirmSection(
+            sectionTitle: "确认 Mac 配对",
+            payload: payload,
+            addressDetail: "\(payload.addrs.joined(separator: " · ")):\(payload.port)",
+            confirmTitle: macGatewayL("配对 Mac"),
+            confirmBusyTitle: macGatewayL("正在配对 Mac…"),
+            buttonGroupTopPadding: 16,
+            isBusy: macStore.isBusy,
+            notice: macStore.notice,
+            onConfirm: {
+                Task { await macStore.confirmPairing(for: .mac, sharedSettings: sharedSettings) }
+            },
+            onCancel: { macStore.pendingPairing = nil }
+        ) {
+            if payload.bootstrap != nil {
                 MacGatewayRowDivider()
-
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 12) {
-                        MacGatewayIconPlate(icon: "checkmark.shield")
-                        Text(verbatim: macGatewayL("TLS 证书指纹"))
-                            .font(.body)
-                            .foregroundStyle(AmberTheme.foreground)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        fingerprintCopyButton(payload.fp)
-                    }
-                    Text(verbatim: payload.fp)
-                        .font(.footnote.monospaced())
-                        .foregroundStyle(AmberTheme.foreground)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5)
-                        )
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-
-                if payload.bootstrap != nil {
-                    MacGatewayRowDivider()
-                    MacGatewayRow(
-                        icon: "lock.shield",
-                        title: macGatewayL("支持单次扫码加密同步"),
-                        detail: macGatewayL("配对时将通过临时 RSA 密钥验证并同步非敏感摘要，不覆盖云端连接。")
-                    ) { EmptyView() }
-                }
+                MacGatewayRow(
+                    icon: "lock.shield",
+                    title: macGatewayL("支持单次扫码加密同步"),
+                    detail: macGatewayL("配对时将通过临时 RSA 密钥验证并同步非敏感摘要，不覆盖云端连接。")
+                ) { EmptyView() }
             }
-            MacGatewaySectionFooter(text: macGatewayL("请完整核对与 Mac 终端显示的 TLS 证书指纹一致后再确认配对。"))
-            AmberFormGroup {
-                actionRow(macGatewayL("配对 Mac"), busyTitle: macGatewayL("正在配对 Mac…"), color: AmberTheme.accent, isBusy: macStore.isBusy) {
-                    Task {
-                        await macStore.confirmPairing(for: .mac, sharedSettings: sharedSettings)
-                    }
-                }
-                Divider().overlay(AmberTheme.borderSoft)
-                actionRow(macGatewayL("取消"), color: AmberTheme.muted, isBusy: false) {
-                    macStore.pendingPairing = nil
-                }
-                .opacity(macStore.isBusy ? 0.45 : 1)
-                .disabled(macStore.isBusy)
-            }
-            .padding(.top, 16)
-            noticeFooter(fallback: nil)
         }
     }
 
@@ -566,112 +510,5 @@ private struct AmberMacSlotSettingsContent: View {
         return macStore.status?.device.pushRegistered == true
             ? macGatewayL("已开启，任务需要你时会通知")
             : macGatewayL("未开启")
-    }
-
-    private func fingerprintCopyButton(_ fingerprint: String) -> some View {
-        Button {
-            copyFingerprint(fingerprint)
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: copiedFingerprint ? "checkmark" : "doc.on.doc")
-                    .font(.caption.weight(.semibold))
-                Text(verbatim: copiedFingerprint ? macGatewayL("已复制") : macGatewayL("复制"))
-                    .font(.subheadline.weight(.semibold))
-            }
-            .foregroundStyle(copiedFingerprint ? MacDelegationSemanticInk.success : AmberTheme.accent)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 34)
-            .background(
-                copiedFingerprint
-                    ? MacDelegationSemanticInk.success.opacity(colorScheme == .dark ? 0.18 : 0.11)
-                    : AmberTheme.accentTint,
-                in: Capsule()
-            )
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private func copyFingerprint(_ fingerprint: String) {
-        UIPasteboard.general.string = fingerprint
-        copiedFingerprint = true
-        copyFingerprintResetTask?.cancel()
-        copyFingerprintResetTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.8))
-            guard !Task.isCancelled else { return }
-            copiedFingerprint = false
-        }
-    }
-
-    private static func levelLabel(_ level: String) -> String {
-        switch level {
-        case "normal", "nominal": macGatewayL("正常")
-        case "warning", "fair": macGatewayL("偏高")
-        case "serious": macGatewayL("过高")
-        default: macGatewayL("严重")
-        }
-    }
-
-    private func actionRow(
-        _ title: String,
-        busyTitle: String? = nil,
-        color: Color,
-        isBusy: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                if isBusy {
-                    ProgressView().controlSize(.small).tint(color)
-                    if let busyTitle {
-                        Text(verbatim: busyTitle)
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(color)
-                    }
-                } else {
-                    Text(verbatim: title)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(color)
-                }
-            }
-            .frame(maxWidth: .infinity, minHeight: 52)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(isBusy)
-    }
-
-    private func valueRow(icon: String, title: String, value: String) -> some View {
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
-            : AnyLayout(HStackLayout(spacing: 12))
-        return layout {
-            HStack(spacing: 12) {
-                MacGatewayIconPlate(icon: icon)
-                Text(verbatim: title).font(.body).foregroundStyle(AmberTheme.foreground)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            Text(verbatim: value).font(.subheadline).foregroundStyle(AmberTheme.muted)
-                .multilineTextAlignment(dynamicTypeSize.isAccessibilitySize ? .leading : .trailing)
-                .padding(.leading, dynamicTypeSize.isAccessibilitySize ? 40 : 0)
-        }
-        .frame(minHeight: 52)
-        .padding(.horizontal, 14)
-        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 8 : 0)
-        .accessibilityElement(children: .combine)
-    }
-
-    @ViewBuilder
-    private func noticeFooter(fallback: String?) -> some View {
-        if let notice = macStore.notice {
-            MacGatewaySectionFooter(
-                text: notice.text,
-                color: notice.isError ? MacDelegationSemanticInk.warning : AmberTheme.muted
-            )
-        } else if let fallback {
-            MacGatewaySectionFooter(text: fallback)
-        }
     }
 }
