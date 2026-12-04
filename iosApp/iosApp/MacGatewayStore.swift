@@ -1209,17 +1209,22 @@ final class MacGatewayStore {
             return true
         } catch {
             guard self.client === client else { return false }
-            if case MacGatewayError.forbidden = error, endpointRole == .mac {
-                localApprovalOnlyCallIds.insert(toolCallId)
-                notice = Notice(text: localized("此高危操作请在 Mac 上批准"), isError: true)
-            } else if !forgetIfRevoked(error, for: client) {
-                let message: String
-                if case MacGatewayError.forbidden = error {
-                    message = localized("这次批准未通过安全验证，请在 App 内重新核对")
+            if case MacGatewayError.forbidden(let serverMessage) = error {
+                if endpointRole == .mac {
+                    localApprovalOnlyCallIds.insert(toolCallId)
+                    notice = Notice(text: localized("此高危操作请在 Mac 上批准"), isError: true)
+                } else if serverMessage.contains("remote_l3_approval_suspended")
+                    || serverMessage.contains("暂挂")
+                    || serverMessage.contains("保持等待")
+                    || serverMessage.contains("本机确认")
+                    || serverMessage.contains("目标设备本机") {
+                    localApprovalOnlyCallIds.insert(toolCallId)
+                    notice = Notice(text: localized("远程高危批准已暂挂，任务保持等待，请在目标设备本机确认或直接拒绝"), isError: true)
                 } else {
-                    message = localized("暂时无法提交确认，请重试")
+                    notice = Notice(text: localized("这次批准未通过安全验证，请在 App 内重新核对"), isError: true)
                 }
-                notice = Notice(text: message, isError: true)
+            } else if !forgetIfRevoked(error, for: client) {
+                notice = Notice(text: localized("暂时无法提交确认，请重试"), isError: true)
             }
             if refreshAfterDecision { await refresh() }
             return false

@@ -687,6 +687,89 @@ final class CrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(recorder.lastBody?["trustedForeground"] as? Bool, false)
     }
 
+    func testH02SuspendedRemoteL3ApprovalGivesExplicitFeedbackAndPreservesDeny() async throws {
+        let suite = "test.h02.suspended.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let client = makeStubClient { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/resolve") {
+                let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                if body["decision"] as? String == "deny" {
+                    return (200, Data(#"{"resolved":true,"id":"apr-l3-susp","status":"denied"}"#.utf8))
+                }
+                return (403, Data(#"{"error":"操作（L3）远程批准已暂挂，任务保持等待，请在目标设备本机确认或直接拒绝","code":"remote_l3_approval_suspended","requiresLocalApproval":true,"riskLevel":"L3"}"#.utf8))
+            }
+            if path == "/v1/amber/decision" {
+                let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                if body["allow"] as? Bool == false {
+                    return (200, Data("{}".utf8))
+                }
+                return (403, Data(#"{"error":"操作（L3）远程批准已暂挂，任务保持等待，请在目标设备本机确认或直接拒绝","code":"remote_l3_approval_suspended","requiresLocalApproval":true,"riskLevel":"L3"}"#.utf8))
+            }
+            return (200, Data("{}".utf8))
+        }
+
+        let store = makeStore(defaults: defaults, biometric: true, foreground: true)
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios-self"),
+            client: client
+        )
+
+        // 1) Unified /v2/approvals/{id}/resolve returns 403 suspended -> explicit suspended/waiting feedback & item stays pending
+        let l3Item = IOSPendingApprovalItem(
+            id: "apr-l3-susp",
+            kind: "tool_approval",
+            toolCallId: "tc-l3-susp",
+            toolName: "ssh_profile_create",
+            detail: "add host",
+            highRisk: true,
+            riskLevel: "L3",
+            requiresLocalApproval: false,
+            sourceDeviceId: "cloud",
+            sourcePlatform: "linux",
+            createdAtMs: 1_765_000_000_000,
+            expiresAtMs: 9_999_999_999_000,
+            endpointRole: .cloud,
+            pairingDeviceId: "ios-self"
+        )
+        store.pendingCrossDeviceApprovals = [l3Item]
+        let resolveOk = await store.resolveCrossDeviceApproval(item: l3Item, decision: "approve")
+        XCTAssertFalse(resolveOk)
+        XCTAssertEqual(store.notice?.isError, true)
+        XCTAssertTrue(store.notice?.text.contains("暂挂") == true)
+        XCTAssertTrue(store.notice?.text.contains("等待") == true)
+        XCTAssertEqual(store.pendingCrossDeviceApprovals.count, 1)
+
+        // Deny still works
+        let denyOk = await store.resolveCrossDeviceApproval(item: l3Item, decision: "deny")
+        XCTAssertTrue(denyOk)
+        XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty)
+
+        // 2) Legacy /v1/amber/decision returns 403 suspended -> explicit suspended/waiting feedback; deny still works
+        let legacyAllow = await store.decide(
+            sessionKey: "amber:run-l3",
+            toolCallId: "tc-l3-legacy",
+            allow: true,
+            source: .foregroundApp,
+            refreshAfterDecision: false
+        )
+        XCTAssertFalse(legacyAllow)
+        XCTAssertEqual(store.notice?.isError, true)
+        XCTAssertTrue(store.notice?.text.contains("暂挂") == true)
+        XCTAssertTrue(store.notice?.text.contains("等待") == true)
+
+        let legacyDeny = await store.decide(
+            sessionKey: "amber:run-l3",
+            toolCallId: "tc-l3-legacy",
+            allow: false,
+            source: .foregroundApp,
+            refreshAfterDecision: false
+        )
+        XCTAssertTrue(legacyDeny)
+    }
+
     func testLanAccelSuccessFallbackAndOver8MBError() async throws {
         let suite = "test.xdev2.lan.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

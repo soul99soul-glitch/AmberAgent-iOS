@@ -273,6 +273,137 @@ class Wave2CrossDeviceTest {
     }
 
     @Test
+    fun h02SuspendsRemoteL3SelfDeclaredHeadersBlocksLinuxSurfaceForgeAndPreservesDenyAndLocal() = testApplication {
+        val nowSec = 1_765_000_000.0
+        val dir = tempDir("w2-h02-containment")
+        val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec })
+        val (_, iosToken) = pairDevice(state, "ios", "Owner iPhone")
+
+        // Non-native platform cannot forge trustedApprovalSurface=true at pairing time
+        val linuxSecret = state.issuePairingTicket()
+        val linuxPair = state.pairDevice(
+            secret = linuxSecret,
+            platform = "linux",
+            deviceName = "Linux Script",
+            trustedApprovalSurface = true,
+        ) as CloudGatewayState.PairResult.Success
+        val linuxDevice = state.findDeviceById(linuxPair.deviceId)!!
+        assertEquals(false, linuxDevice.trustedApprovalSurface)
+        assertEquals(false, state.isTrustedNativeApprovalSurface(linuxDevice))
+
+        val decisions = mutableListOf<Triple<String, String, Boolean>>()
+        state.registerDecisionListener { sessionKey, toolCallId, allow ->
+            decisions += Triple(sessionKey, toolCallId, allow)
+            state.getSession(sessionKey)?.let {
+                state.upsertSession(it.copy(state = "running", pendingApproval = null))
+            }
+            true
+        }
+
+        // L3 approval with requiresLocalApproval=false still cannot be approved remotely via self-declared headers
+        state.upsertSession(
+            SessionDto(
+                key = "amber:run-l3-remote",
+                subject = "高危操作",
+                state = "waiting",
+                waitReason = "permission",
+                updatedAt = nowSec,
+                pendingApproval = PendingApprovalDto(
+                    toolCallId = "tc-l3-remote",
+                    tool = "ssh_profile_create",
+                    detail = "prod",
+                    highRisk = true,
+                    riskLevel = "L3",
+                    requiresLocalApproval = false,
+                ),
+            ),
+        )
+        // Second L3 approval to verify remote deny remains available
+        state.upsertSession(
+            SessionDto(
+                key = "amber:run-l3-deny",
+                subject = "高危拒绝",
+                state = "waiting",
+                waitReason = "permission",
+                updatedAt = nowSec + 1,
+                pendingApproval = PendingApprovalDto(
+                    toolCallId = "tc-l3-deny",
+                    tool = "ssh_profile_create",
+                    detail = "prod2",
+                    highRisk = true,
+                    riskLevel = "L3",
+                    requiresLocalApproval = false,
+                ),
+            ),
+        )
+
+        application { configureCloudGateway(state) }
+
+        val pending = json.decodeFromString<PendingApprovalsResponse>(
+            client.get("/v2/approvals/pending") {
+                header(HttpHeaders.Authorization, "Bearer $iosToken")
+            }.bodyAsText(),
+        )
+        val remoteL3 = pending.items.first { it.toolCallId == "tc-l3-remote" }
+        val denyL3 = pending.items.first { it.toolCallId == "tc-l3-deny" }
+
+        // /v2/approvals/{id}/resolve with self-declared headers -> 403 remote_l3_approval_suspended
+        val v2Resp = client.post("/v2/approvals/${remoteL3.id}/resolve") {
+            header(HttpHeaders.Authorization, "Bearer $iosToken")
+            header("X-Amber-Trusted-Foreground", "true")
+            header("X-Amber-Biometric-Verified", "true")
+            contentType(ContentType.Application.Json)
+            setBody(
+                json.encodeToString(
+                    ApprovalResolveRequest(
+                        decision = "approve",
+                        trustedForeground = true,
+                        biometricVerified = true,
+                    ),
+                ),
+            )
+        }
+        assertEquals(HttpStatusCode.Forbidden, v2Resp.status)
+        val v2Err = json.parseToJsonElement(v2Resp.bodyAsText()).jsonObject
+        assertEquals("remote_l3_approval_suspended", v2Err["code"]?.jsonPrimitive?.content)
+        assertEquals("true", v2Err["requiresLocalApproval"]?.jsonPrimitive?.content)
+        assertEquals(0, decisions.size)
+
+        // /v1/amber/decision with self-declared headers -> 403 remote_l3_approval_suspended
+        val v1Resp = client.post("/v1/amber/decision") {
+            header(HttpHeaders.Authorization, "Bearer $iosToken")
+            header("X-Amber-Trusted-Foreground", "true")
+            header("X-Amber-Biometric-Verified", "true")
+            contentType(ContentType.Application.Json)
+            setBody("""{"sessionKey":"amber:run-l3-remote","toolCallId":"tc-l3-remote","allow":true,"trustedForeground":true,"biometricVerified":true}""")
+        }
+        assertEquals(HttpStatusCode.Forbidden, v1Resp.status)
+        assertEquals(0, decisions.size)
+
+        // Remote deny on L3 still works
+        val denyResp = client.post("/v2/approvals/${denyL3.id}/resolve") {
+            header(HttpHeaders.Authorization, "Bearer $iosToken")
+            contentType(ContentType.Application.Json)
+            setBody(json.encodeToString(ApprovalResolveRequest(decision = "deny")))
+        }
+        assertEquals(HttpStatusCode.OK, denyResp.status)
+        assertEquals(1, decisions.size)
+        assertEquals(false, decisions.single().third)
+
+        // Local host confirmation on L3 still works
+        val localOk = state.processDecision(
+            sessionKey = "amber:run-l3-remote",
+            toolCallId = "tc-l3-remote",
+            allow = true,
+            actorDevice = "local-host",
+            trustedForegroundSource = true,
+        )
+        assertEquals(200, localOk.status)
+        assertEquals(2, decisions.size)
+        assertEquals(true, decisions.last().third)
+    }
+
+    @Test
     fun fourPlatformLiveDeviceContextAndSmartActivePushRouting() = testApplication {
         var nowSec = 1_765_000_000.0
         val dir = tempDir("w2-live-ctx")

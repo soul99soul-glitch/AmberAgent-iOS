@@ -307,21 +307,13 @@ fun Application.configureCloudGateway(
             val toolCallId = body["toolCallId"]?.jsonPrimitive?.contentOrNull
             val allow = body["allow"]?.jsonPrimitive?.booleanOrNull
 
-            // C3 v2 rule: High-risk `allow=true` is ONLY permitted when the request originates from
-            // a paired native App that explicitly proves unlocked foreground state
-            // (`X-Amber-Trusted-Foreground: true` or `trustedForeground: true`) and is not from
-            // lockscreen / notification / watch / dynamic_island / IM surface.
+            // H-02 temporary containment: client self-reported foreground/biometric headers and
+            // JSON booleans are no longer accepted as proof. Remote L3 approval stays suspended;
+            // denials and ordinary native L1/L2 approvals remain available.
             val surfaceHeader = call.request.header("X-Amber-Surface")?.trim()?.lowercase()
             val isUntrustedSurface = surfaceHeader in UNTRUSTED_SURFACES
-            val foregroundHeader = call.request.header("X-Amber-Trusted-Foreground")?.equals("true", ignoreCase = true) == true
-            val foregroundBody = body["trustedForeground"]?.jsonPrimitive?.booleanOrNull == true
-            val biometricHeader = call.request.header("X-Amber-Biometric-Verified")?.lowercase()
-            val biometricBody = body["biometricVerified"]?.jsonPrimitive?.booleanOrNull
-            val biometricVerified = (biometricHeader == "true" || biometricBody == true) && biometricHeader != "false" && biometricBody != false
-            val trustedForeground = device.trustedApprovalSurface &&
-                !isUntrustedSurface &&
-                biometricVerified &&
-                (foregroundHeader || foregroundBody)
+            val trustedForeground = false
+            val trustedNativeSurface = state.isTrustedNativeApprovalSurface(device) && !isUntrustedSurface
 
             val decisionResult = state.processDecision(
                 sessionKey = sessionKey,
@@ -329,11 +321,13 @@ fun Application.configureCloudGateway(
                 allow = allow,
                 actorDevice = device.id,
                 trustedForegroundSource = trustedForeground,
+                trustedNativeSurface = trustedNativeSurface,
             )
             if (decisionResult.error != null) {
-                if (decisionResult.requiresLocalApproval != null || decisionResult.riskLevel != null) {
+                if (decisionResult.requiresLocalApproval != null || decisionResult.riskLevel != null || decisionResult.errorCode != null) {
                     val payload = buildJsonObject {
                         put("error", decisionResult.error)
+                        decisionResult.errorCode?.let { put("code", it) }
                         decisionResult.requiresLocalApproval?.let { put("requiresLocalApproval", it) }
                         decisionResult.riskLevel?.let { put("riskLevel", it) }
                         decisionResult.targetDevice?.let { put("targetDevice", it) }

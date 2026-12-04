@@ -369,15 +369,31 @@ class CloudDaemonE2ETest {
         assertEquals(403, noBiometricResp.status.value)
         assertTrue(kernel.vault.hasPendingToolArgs("call-highrisk-1"))
 
-        // 8. Trusted unlocked foreground App with biometric verification -> 200!
-        val trustedApproveResp = client.post("/v1/amber/decision") {
+        // 8. H-02 temporary containment: self-reported foreground/biometric HTTP headers no longer
+        // authorize remote L3 approvals -> 403 suspended while keeping ephemeral secret intact;
+        // local host confirmation still succeeds!
+        val remoteSelfDeclaredResp = client.post("/v1/amber/decision") {
             header(HttpHeaders.Authorization, "Bearer $bearerToken")
             header("X-Amber-Trusted-Foreground", "true")
             header("X-Amber-Biometric-Verified", "true")
             contentType(ContentType.Application.Json)
-            setBody("""{"sessionKey":"${card.sessionKey}","toolCallId":"${card.toolCallId}","allow":true}""")
+            setBody("""{"sessionKey":"${card.sessionKey}","toolCallId":"${card.toolCallId}","allow":true,"trustedForeground":true,"biometricVerified":true}""")
         }
-        assertEquals(200, trustedApproveResp.status.value)
+        assertEquals(403, remoteSelfDeclaredResp.status.value)
+        assertEquals(
+            "remote_l3_approval_suspended",
+            testJson.parseToJsonElement(remoteSelfDeclaredResp.bodyAsText()).jsonObject["code"]?.jsonPrimitive?.contentOrNull,
+        )
+        assertTrue(kernel.vault.hasPendingToolArgs("call-highrisk-1"))
+
+        val localApproveOutcome = kernel.gatewayState.processDecision(
+            sessionKey = card.sessionKey,
+            toolCallId = card.toolCallId,
+            allow = true,
+            actorDevice = "local-host",
+            trustedForegroundSource = true,
+        )
+        assertEquals(200, localApproveOutcome.status)
 
         // Ephemeral pending tool secret is immediately wiped after execution (Defect #2)
         assertFalse(kernel.vault.hasPendingToolArgs("call-highrisk-1"))
@@ -906,15 +922,30 @@ class CloudDaemonE2ETest {
             }
             assertEquals(403, bioFailedResp.status.value)
 
-            // Unlocked foreground App + biometric verified -> 200 OK!
+            // H-02 temporary containment: self-reported HTTP headers/booleans cannot remotely approve L3 -> 403 suspended
             val appApproveResp = client.post("/v1/amber/decision") {
                 header(HttpHeaders.Authorization, "Bearer $appToken")
                 header("X-Amber-Trusted-Foreground", "true")
                 header("X-Amber-Biometric-Verified", "true")
                 contentType(ContentType.Application.Json)
-                setBody("""{"sessionKey":"$waitingSessionKey","toolCallId":"call-e2e-ssh-1","allow":true,"biometricVerified":true}""")
+                setBody("""{"sessionKey":"$waitingSessionKey","toolCallId":"call-e2e-ssh-1","allow":true,"trustedForeground":true,"biometricVerified":true}""")
             }
-            assertEquals(200, appApproveResp.status.value)
+            assertEquals(403, appApproveResp.status.value)
+            assertEquals(
+                "remote_l3_approval_suspended",
+                testJson.parseToJsonElement(appApproveResp.bodyAsText()).jsonObject["code"]?.jsonPrimitive?.contentOrNull,
+            )
+            assertTrue(kernel1.vault.hasPendingToolArgs("call-e2e-ssh-1"))
+
+            // Local host confirmation remains available and wipes ephemeral credentials on execution
+            val localApprove = kernel1.gatewayState.processDecision(
+                sessionKey = waitingSessionKey,
+                toolCallId = "call-e2e-ssh-1",
+                allow = true,
+                actorDevice = "local-host",
+                trustedForegroundSource = true,
+            )
+            assertEquals(200, localApprove.status)
             assertFalse(kernel1.vault.hasPendingToolArgs("call-e2e-ssh-1"), "Stashed credentials must be wiped immediately after execution")
             assertEquals(fakeSshPass, kernel1.vault.getSecret("ssh:10.88.0.1:password"))
 

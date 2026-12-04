@@ -397,7 +397,7 @@ class CloudGatewayState(
             lastSeenAt = nowSeconds,
             protocolVersion = protocolVersion,
             nodeRole = nodeRole,
-            trustedApprovalSurface = trustedApprovalSurface ?: (normalizedPlatform in NATIVE_PLATFORMS),
+            trustedApprovalSurface = (normalizedPlatform in NATIVE_PLATFORMS) && (trustedApprovalSurface != false),
         )
         try {
             val current = loadDevicesStrict().toMutableList()
@@ -896,9 +896,13 @@ class CloudGatewayState(
         return BoardResponseDto(board = sorted)
     }
 
+    fun isTrustedNativeApprovalSurface(device: PairedDevice): Boolean =
+        device.trustedApprovalSurface && device.platform.trim().lowercase() in NATIVE_PLATFORMS
+
     /**
-     * Mac-local approval stays on the target. A paired, biometrically verified foreground
-     * client may approve ordinary or cloud operations. Remote denial is always available.
+     * Mac-local approval stays on the target. Remote L3 approval is temporarily suspended until
+     * hardware-bound challenge-response attestation replaces self-declared headers. Local host
+     * confirmation, ordinary native L1/L2 approval, and remote denial remain available.
      */
     suspend fun processDecision(
         sessionKey: String?,
@@ -906,6 +910,7 @@ class CloudGatewayState(
         allow: Boolean?,
         actorDevice: String,
         trustedForegroundSource: Boolean,
+        trustedNativeSurface: Boolean = false,
     ): DecisionHttpResult {
         if (sessionKey.isNullOrBlank() || !sessionKey.startsWith("amber:") || toolCallId.isNullOrBlank() || allow == null) {
             return DecisionHttpResult(400, "需要 sessionKey、toolCallId 与 allow")
@@ -944,9 +949,17 @@ class CloudGatewayState(
             return DecisionHttpResult(409, "这次审批已经结束", outcome = "stale")
         }
 
+        val resolvedRiskLevel = pending.riskLevel?.uppercase()?.takeIf { it in setOf("L1", "L2", "L3") }
+            ?: if (pending.highRisk) "L3" else "L2"
+        val isHighRiskL3 = pending.highRisk || resolvedRiskLevel == "L3"
         val requiresLocal = pending.needsLocalDecision
-        if (allow && (requiresLocal || !trustedForegroundSource)) {
-            val resolvedRiskLevel = pending.riskLevel ?: if (pending.highRisk) "L3" else "L2"
+        val missingProof = if (isHighRiskL3) {
+            !trustedForegroundSource
+        } else {
+            !(trustedForegroundSource || trustedNativeSurface)
+        }
+        if (allow && (requiresLocal || missingProof)) {
+            val remoteL3Suspended = !requiresLocal && isHighRiskL3
             recordAudit(
                 "amber-decision-result",
                 mapOf(
@@ -957,21 +970,29 @@ class CloudGatewayState(
                     "allow" to "true",
                     "decision" to "allow",
                     "riskLevel" to resolvedRiskLevel,
-                    "requiresLocalApproval" to requiresLocal.toString(),
-                    "outcome" to "rejected_high_risk",
+                    "requiresLocalApproval" to (requiresLocal || remoteL3Suspended).toString(),
+                    "outcome" to if (remoteL3Suspended) "remote_l3_approval_suspended" else "rejected_high_risk",
                     "device" to actorDevice,
                 ),
             )
             return DecisionHttpResult(
                 status = 403,
-                error = if (requiresLocal) "操作（$resolvedRiskLevel）只能在目标设备本机核对后批准"
-                    else "操作（$resolvedRiskLevel）需要已配对、解锁且经过生物识别的原生 App 前台核对批准",
+                error = when {
+                    requiresLocal -> "操作（$resolvedRiskLevel）只能在目标设备本机核对后批准"
+                    remoteL3Suspended -> "操作（$resolvedRiskLevel）远程批准已暂挂，任务保持等待，请在目标设备本机确认或直接拒绝"
+                    else -> "操作（$resolvedRiskLevel）需要已配对原生 App 核对批准"
+                },
                 outcome = "rejected_high_risk",
                 riskLevel = resolvedRiskLevel,
                 targetDevice = pending.targetDevice,
                 targetSummary = pending.targetSummary,
                 diffPreview = pending.diffPreview,
-                requiresLocalApproval = requiresLocal,
+                requiresLocalApproval = requiresLocal || remoteL3Suspended,
+                errorCode = when {
+                    requiresLocal -> "requires_local_approval"
+                    remoteL3Suspended -> "remote_l3_approval_suspended"
+                    else -> null
+                },
             )
         }
 
@@ -1094,6 +1115,7 @@ class CloudGatewayState(
         val approvalId: String? = null,
         val toolCallId: String? = null,
         val topicId: String? = null,
+        val errorCode: String? = null,
     ) {
         val statusCode: Int get() = httpStatus
     }
@@ -1185,19 +1207,13 @@ class CloudGatewayState(
         }
         val (session, pending) = matchedSession
         val allow = normalizedDecision == "approve"
-        val resolvedRisk = pending.riskLevel?.uppercase()?.takeIf { it in setOf("L1", "L2", "L3") }
-            ?: if (pending.highRisk) "L3" else "L2"
-        val effectiveTrusted = if (pending.highRisk || resolvedRisk == "L3") {
-            trustedForegroundSource
-        } else {
-            trustedForegroundSource || trustedNativeSurface
-        }
         val dec = processDecision(
             sessionKey = session.key,
             toolCallId = pending.toolCallId,
             allow = allow,
             actorDevice = actorDeviceId,
-            trustedForegroundSource = effectiveTrusted,
+            trustedForegroundSource = trustedForegroundSource,
+            trustedNativeSurface = trustedNativeSurface,
         )
         val canonicalId = unifiedApprovalId(session.key, pending.toolCallId)
         if (dec.error != null) {
@@ -1213,6 +1229,7 @@ class CloudGatewayState(
                 targetSummary = dec.targetSummary,
                 diffPreview = dec.diffPreview,
                 requiresLocalApproval = dec.requiresLocalApproval,
+                errorCode = dec.errorCode,
             )
         }
         val resolvedStatus = if (allow) "approved" else "denied"
@@ -1289,6 +1306,7 @@ class CloudGatewayState(
         val targetSummary: String? = null,
         val diffPreview: String? = null,
         val requiresLocalApproval: Boolean? = null,
+        val errorCode: String? = null,
     )
 
     @Synchronized
