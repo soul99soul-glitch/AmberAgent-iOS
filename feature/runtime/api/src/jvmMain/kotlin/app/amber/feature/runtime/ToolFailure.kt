@@ -26,8 +26,8 @@ private fun Throwable.sanitizedToolFailureMessage(): String {
         .ifBlank { "Tool execution failed" }
 }
 
-private fun Throwable.isRecoverableToolFailure(): Boolean = when (this) {
-    is VirtualMachineError -> false
-    is ThreadDeath -> false
+private fun Throwable.isRecoverableToolFailure(): Boolean = when {
+    this is VirtualMachineError -> false
+    this is Error && javaClass.name == "java.lang.ThreadDeath" -> false
     else -> true
 }
