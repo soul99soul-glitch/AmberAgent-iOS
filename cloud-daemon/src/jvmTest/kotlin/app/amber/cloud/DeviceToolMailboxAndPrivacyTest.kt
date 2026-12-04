@@ -853,6 +853,13 @@ class DeviceToolMailboxAndPrivacyTest {
             assertTrue(kernel.conversationStorage.listSummaries().isEmpty())
             assertTrue(kernel.router.outboundLog.isEmpty())
 
+            events.append(reply.copy(id = "private-without-source", mailConsentReceipt = null))
+            val unknown = kernel.nativeDialogue.submit(origin, "private-unknown", "解释引用", conversationId = conv,
+                replyToRef = DialogueReplyRefInput(conv, DEFAULT_CLOUD_ORIGIN_LEDGER_ID, "private-without-source"))
+            withTimeout(5_000) { while (!events.isConsumed(unknown.eventId)) delay(10) }
+            assertEquals(1, requests.size)
+            assertTrue(events.findEvent("reply:${unknown.eventId}:0")!!.privateAudienceOnly)
+
             model.mailDestination = "claude https://new-private-model.invalid/v1"
             val blocked = kernel.nativeDialogue.submit(origin, "quoted-after-endpoint-change", "again", conversationId = conv,
                 replyToRef = DialogueReplyRefInput(conv, DEFAULT_CLOUD_ORIGIN_LEDGER_ID, reply.id))
@@ -956,6 +963,7 @@ class DeviceToolMailboxAndPrivacyTest {
         val dir = Files.createTempDirectory("h06-history-privacy").toFile()
         val toolOutputs = CopyOnWriteArrayList<String>()
         val memoryWriteOutputs = CopyOnWriteArrayList<String>()
+        val followUpOutputs = CopyOnWriteArrayList<String>()
         var round = 0
         // Intentionally NO mailDestination configured on the model client (must NOT require mail account/credentials!)
         val model = CloudModelClient { messages, tools ->
@@ -963,7 +971,12 @@ class DeviceToolMailboxAndPrivacyTest {
             if (executed.isEmpty()) {
                 val userText = messages.lastOrNull { it.role == MessageRole.USER }?.toText().orEmpty()
                 if (userText.contains("追问刚才的历史")) {
-                    return@CloudModelClient UIMessage.assistant("基于私密历史的追问回复")
+                    return@CloudModelClient UIMessage(role = MessageRole.ASSISTANT, parts = listOf(
+                        UIMessagePart.Tool(toolCallId = "other-history", toolName = "device_tool_invoke",
+                            input = """{"targetDeviceId":"different","tool":"local_history_search","args":{"query":"事项"}}"""),
+                        UIMessagePart.Tool(toolCallId = "other-source", toolName = "device_tool_invoke",
+                            input = """{"tool":"local_mail_search","args":{"query":"事项"}}"""),
+                    ))
                 }
                 round += 1
                 UIMessage(
@@ -972,7 +985,7 @@ class DeviceToolMailboxAndPrivacyTest {
                         UIMessagePart.Tool(
                             toolCallId = "hist-call-$round",
                             toolName = "device_tool_invoke",
-                            input = """{"tool":"local_history_search","args":{"query":"隐私合同"}}""",
+                            input = """{"tool":" local_history_search ","args":{"query":"隐私合同"}}""",
                         ),
                         UIMessagePart.Tool(
                             toolCallId = "mem-call-$round",
@@ -982,6 +995,10 @@ class DeviceToolMailboxAndPrivacyTest {
                     ),
                 )
             } else {
+                if (executed.any { it.toolCallId == "other-history" }) {
+                    followUpOutputs += executed.map { t -> t.output.filterIsInstance<UIMessagePart.Text>().joinToString { it.text } }
+                    return@CloudModelClient UIMessage.assistant("基于私密历史的追问回复")
+                }
                 executed.forEach { t ->
                     val text = t.output.filterIsInstance<UIMessagePart.Text>().joinToString { it.text }
                     if (t.toolName == "memory_write") memoryWriteOutputs += text else toolOutputs += text
@@ -1082,6 +1099,7 @@ class DeviceToolMailboxAndPrivacyTest {
                 assertEquals(requester.id, reply.audienceOwnerId)
                 assertEquals(conv, reply.conversationId)
                 assertEquals(null, reply.mailConsentReceipt)
+                assertEquals(macDevice.id, reply.historyDeviceId)
 
                 // Audience isolation: requester sees it, other paired device does NOT see it, public storage has 0 leakage
                 val requesterPage = kernel.orchestrationStore.dialogue.page(0, 100, conversationId = conv, viewerDeviceId = requester.id)
@@ -1112,6 +1130,9 @@ class DeviceToolMailboxAndPrivacyTest {
                 assertEquals(requester.id, followReply.audienceOwnerId)
                 assertEquals("基于私密历史的追问回复", followReply.text)
                 assertEquals(null, followReply.mailConsentReceipt)
+                assertEquals(macDevice.id, followReply.historyDeviceId)
+                assertTrue(followUpOutputs.any { "device_denied" in it })
+                assertTrue(followUpOutputs.any { "private_source_tool_forbidden" in it })
             } finally {
                 macPoller.cancel()
             }

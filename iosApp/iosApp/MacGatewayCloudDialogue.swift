@@ -511,7 +511,7 @@ extension MacGatewayStore {
 
         for session in status?.sessions ?? [] {
             guard let pending = session.pendingApproval else { continue }
-            let requiresLocal = pending.requiresLocalApproval || localApprovalOnlyCallIds.contains(pending.toolCallId)
+            let requiresLocal = pending.requiresLocalApproval || wasRejectedAsLocalOnly(sessionKey: session.key, toolCallId: pending.toolCallId)
             let card = MacGatewayApprovalCardItem(
                 sessionKey: session.key,
                 toolCallId: pending.toolCallId,

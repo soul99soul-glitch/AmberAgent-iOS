@@ -311,6 +311,7 @@ extension ChatToolRuntime {
     func finishMcpApproval(
         pending: ChatPendingToolApproval,
         allow: Bool,
+        egressAuthorization: CrossDeviceEgressAuthorization? = nil,
         preparedSkillImport: IOSPreparedSkillImport? = nil,
         preparedSoulImport: IOSPreparedSoulImport? = nil,
         preparedMcpImport: IOSPreparedMcpImport? = nil
@@ -442,24 +443,6 @@ extension ChatToolRuntime {
                 let executionCall = rawSSHArguments.map {
                     PromptTranscript.shared.doCopyTool(tool: pending.toolCall, input: $0, output: pending.toolCall.output)
                 } ?? pending.toolCall
-                let egressAuthorization: CrossDeviceEgressAuthorization?
-                if CrossDeviceToolNames.isEgressTool(executionCall.toolName) {
-                    let convId = pending.conversationId?.toHexDashString()
-                    let resolved = resolveCrossDeviceEgressTarget(
-                        toolName: executionCall.toolName,
-                        arguments: executionCall.input,
-                        conversationId: convId
-                    )
-                    egressAuthorization = CrossDeviceEgressAuthorization.forApprovedToolCall(
-                        name: executionCall.toolName,
-                        arguments: executionCall.input,
-                        conversationId: convId,
-                        resolvedTargetDeviceId: resolved.deviceId,
-                        resolvedTargetConversationId: resolved.targetConversationId
-                    )
-                } else {
-                    egressAuthorization = nil
-                }
                 resultText = await dispatchAdvancedToolCall(
                     executionCall,
                     providerSetting: pending.providerSetting,

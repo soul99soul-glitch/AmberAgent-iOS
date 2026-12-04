@@ -16,6 +16,7 @@ import app.amber.cloud.gateway.CloudGatewayState
 import app.amber.cloud.runtime.CloudContextManager
 import app.amber.cloud.runtime.CloudMemoryStore
 import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
+import app.amber.cloud.runtime.ToolRiskPolicy
 import app.amber.cloud.runtime.TurnPrivacyState
 import app.amber.cloud.runtime.appendConnectedDevicesToLastUserMessage
 import app.amber.cloud.runtime.appendCurrentTimeToLastUserMessage
@@ -90,9 +91,9 @@ class ModelRouterBrain(
                     ?: return RouterDecision(reply = "当前无法确认这条私人引用的邮件授权。请重新查询所需邮件。", containsPrivateDeviceData = true)
                 turnPrivacyState.pinMailSource(source.first, source.second)
             } else {
-                // H-06: Private non-mail quote (e.g. local_history_search) retains private isolation
-                // without imposing mail account or consent-receipt requirements.
-                turnPrivacyState.markPrivateHistoryAccessed()
+                val historyDevice = input.nativeOwnerInput?.historyDeviceId
+                    ?: return RouterDecision(reply = "无法核对这条私人引用的来源，请重新查询。", containsPrivateDeviceData = true)
+                turnPrivacyState.markPrivateHistoryAccessed(historyDevice)
             }
         }
         fun availableInTurn(name: String): Boolean {
@@ -147,7 +148,8 @@ class ModelRouterBrain(
             RouterDecision(
                 reply = reply,
                 containsPrivateDeviceData = true,
-                mailConsentReceipt = if (turnPrivacyState.usedPrivateMailSource.get()) mailReceipt() else null,
+                mailConsentReceipt = mailReceipt(),
+                historyDeviceId = turnPrivacyState.historyDeviceId,
             )
         } else {
             RouterDecision(reply, dispatch, steer, proposal, cancel)
@@ -179,21 +181,21 @@ class ModelRouterBrain(
                     .getOrDefault(JsonObject(emptyMap()))
                 call to args
             }
-            fun readsPrivateMail(call: UIMessagePart.Tool, args: JsonObject) =
-                call.toolName == "device_tool_invoke" && (args["tool"] as? JsonPrimitive)?.content in MAIL_READ_TOOLS
-            fun readsPrivateHistory(call: UIMessagePart.Tool, args: JsonObject) =
-                call.toolName == "device_tool_invoke" && (args["tool"] as? JsonPrimitive)?.content in HISTORY_READ_TOOLS
-            fun readsPrivateDeviceTool(call: UIMessagePart.Tool, args: JsonObject) =
-                readsPrivateMail(call, args) || readsPrivateHistory(call, args)
+            fun deviceTool(call: UIMessagePart.Tool, args: JsonObject): String? =
+                if (call.toolName == "device_tool_invoke") (args["tool"] as? JsonPrimitive)?.content?.trim() else null
 
-            if (nativePrivateOwnerTurn && parsedCalls.any { (call, args) -> readsPrivateMail(call, args) }) {
-                turnPrivacyState.markPrivateMailAccessed()
-            }
-            if (nativePrivateOwnerTurn && parsedCalls.any { (call, args) -> readsPrivateHistory(call, args) }) {
-                turnPrivacyState.markPrivateHistoryAccessed()
+            // Select the private source before executing any sibling call in the model's batch.
+            if (nativePrivateOwnerTurn && !turnPrivacyState.usedPrivateDeviceData) {
+                val firstPrivate = parsedCalls.firstNotNullOfOrNull { (call, args) ->
+                    deviceTool(call, args)?.takeIf { it in ToolRiskPolicy.P3_PRIVATE_DATA_TOOLS }
+                }
+                if (firstPrivate in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS) turnPrivacyState.markPrivateMailAccessed()
+                if (firstPrivate in ToolRiskPolicy.P3_PRIVATE_HISTORY_TOOLS) turnPrivacyState.markPrivateHistoryAccessed()
             }
             val executed = parsedCalls.map { (call, args) ->
-                if (turnPrivacyState.usedPrivateDeviceData && !readsPrivateDeviceTool(call, args)) {
+                val innerTool = deviceTool(call, args)
+                if ((turnPrivacyState.usedPrivateMailSource.get() && innerTool !in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS) ||
+                    (turnPrivacyState.usedPrivateHistorySource.get() && innerTool !in ToolRiskPolicy.P3_PRIVATE_HISTORY_TOOLS)) {
                     needsFollowup = true
                     return@map call.copy(output = listOf(UIMessagePart.Text("""{"ok":false,"error":"private_source_tool_forbidden"}""")))
                 }
@@ -239,8 +241,6 @@ class ModelRouterBrain(
     }
 
     companion object {
-        private val MAIL_READ_TOOLS = setOf("local_mail_search", "local_mail_read")
-        private val HISTORY_READ_TOOLS = setOf("local_history_search")
         const val DEFAULT_ROUTER_SYSTEM_PROMPT = """你是云端主对话协调层（请全程使用 <agent-soul> 设定的身份、称呼与口吻和用户自然交流）。你负责对话交流、更新形象人设、派单与汇报：
 - 当用户要求更换人设、性格、称呼或说话口吻时，直接调用 agent_soul_update 更新全端共享形象人设，不要派给后台 Worker；
 - 主人要求到点提醒、查看或取消提醒时，直接使用 proactive_wakeup_create、proactive_wakeup_list 或 proactive_wakeup_cancel；

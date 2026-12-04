@@ -141,6 +141,7 @@ data class RouterDecision(
     val containsPrivateDeviceData: Boolean = false,
     val completedTextTurn: Boolean = true,
     val mailConsentReceipt: String? = null,
+    val historyDeviceId: String? = null,
 )
 
 fun interface RouterBrain {

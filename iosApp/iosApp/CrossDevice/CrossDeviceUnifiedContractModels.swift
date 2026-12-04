@@ -725,8 +725,11 @@ enum CrossDeviceToolNames {
                                  isDuplicate: fields["duplicateScreenshotPreview"] as? Bool == true)
     }
 
-    static func isEgressTool(_ name: String) -> Bool {
-        name == handoffToDevice || name == delegateTo
+    static func isEgressTool(_ name: String, arguments: String) -> Bool {
+        if name == handoffToDevice || name == delegateTo { return true }
+        guard name == deviceCall,
+              let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] else { return false }
+        return (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == "mac_run_task"
     }
 
     static func egressApprovalReason(
@@ -749,19 +752,18 @@ enum CrossDeviceToolNames {
             }
             return "将当前本地对话最近消息及附件接力发送到 \(targetLabel)（经云端中转），请确认目标与发送范围。"
         }
+        if name == deviceCall {
+            let device = targetDeviceName ?? (args["deviceId"] as? String) ?? "目标 Mac"
+            return "将任务正文及指定附件委派给 \(device)，请确认发送范围。"
+        }
         if name == delegateTo {
             let rawTarget = (args["target"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
-            let targetLabel = rawTarget == "mac" ? "Mac" : (rawTarget == "cloud" ? "Amber 云端" : "远端执行目标")
+            let targetLabel = targetDeviceName ?? (rawTarget == "mac" ? "Mac" : "Amber 云端")
             return "将当前轮次的任务正文委派给 \(targetLabel) 执行，请确认目标与发送范围。"
         }
         return "请确认这一次跨设备发送的目标与范围。"
-    }
-
-    static func egressBackgroundPendingReason(for name: String, arguments: String) -> String {
-        let detail = egressApprovalReason(for: name, arguments: arguments)
-        return "后台未获本轮出端授权，已停在待确认：\(detail)"
     }
 
     static func requiresSingleApproval(_ name: String, arguments: String) -> Bool {
@@ -781,133 +783,34 @@ enum CrossDeviceToolNames {
 
 /// Host-held authorization required before any local conversation content, attachment, or
 /// delegation body leaves the device via `handoff_to_device` or `delegate_to`.
-struct CrossDeviceEgressAuthorization: Equatable, Sendable {
-    enum Scope: String, Equatable, Sendable {
-        case handoffContinue = "handoff_continue"
-        case handoffReturnResult = "handoff_return_result"
-        case delegateTask = "delegate_task"
-    }
-
+final class CrossDeviceEgressAuthorization: Equatable, Sendable {
     let conversationId: String
-    let scope: Scope
-    let target: String?
+    let name: String
+    let arguments: String
+    let target: String
+    let pairingDeviceId: String?
     let targetConversationId: String?
+    @MainActor private var consumed = false
 
-    init(
-        conversationId: String,
-        scope: Scope,
-        target: String?,
-        targetConversationId: String? = nil
-    ) {
-        self.conversationId = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.scope = scope
-        let trimmedTarget = target?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.target = trimmedTarget?.isEmpty == false ? trimmedTarget : nil
-        let trimmedTargetConv = targetConversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.targetConversationId = trimmedTargetConv?.isEmpty == false ? trimmedTargetConv : nil
+    init?(name: String, arguments: String, conversationId: String?, target: String?, targetConversationId: String? = nil, pairingDeviceId: String? = nil) {
+        guard let conversationId, !conversationId.isEmpty, let target, !target.isEmpty else { return nil }
+        self.conversationId = conversationId
+        self.name = name
+        self.arguments = arguments
+        self.pairingDeviceId = pairingDeviceId
+        self.target = target
+        self.targetConversationId = targetConversationId
     }
 
-    func permits(
-        conversationId: String?,
-        scope: Scope,
-        target: String?,
-        targetConversationId: String? = nil
-    ) -> Bool {
-        guard !self.conversationId.isEmpty,
-              let conv = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !conv.isEmpty,
-              conv.caseInsensitiveCompare(self.conversationId) == .orderedSame,
-              self.scope == scope else {
-            return false
-        }
-        let requestedTarget = target?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedRequestedTarget = requestedTarget?.isEmpty == false ? requestedTarget : nil
-        switch scope {
-        case .handoffContinue:
-            if let authorizedTarget = self.target {
-                guard let normalizedRequestedTarget,
-                      normalizedRequestedTarget.caseInsensitiveCompare(authorizedTarget) == .orderedSame else {
-                    return false
-                }
-            } else if normalizedRequestedTarget != nil {
-                return false
-            }
-        case .handoffReturnResult:
-            guard let authorizedTarget = self.target,
-                  let normalizedRequestedTarget,
-                  normalizedRequestedTarget.caseInsensitiveCompare(authorizedTarget) == .orderedSame else {
-                return false
-            }
-            let requestedConv = targetConversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let normalizedRequestedConv = requestedConv?.isEmpty == false ? requestedConv : nil
-            if let authorizedConv = self.targetConversationId {
-                guard let normalizedRequestedConv,
-                      normalizedRequestedConv.caseInsensitiveCompare(authorizedConv) == .orderedSame else {
-                    return false
-                }
-            } else if normalizedRequestedConv != nil {
-                return false
-            }
-        case .delegateTask:
-            guard let authorizedTarget = self.target,
-                  let normalizedRequestedTarget,
-                  normalizedRequestedTarget.caseInsensitiveCompare(authorizedTarget) == .orderedSame else {
-                return false
-            }
-        }
-        return true
-    }
+    static func == (lhs: CrossDeviceEgressAuthorization, rhs: CrossDeviceEgressAuthorization) -> Bool { lhs === rhs }
 
-    static func forApprovedToolCall(
-        name: String,
-        arguments: String,
-        conversationId: String?,
-        resolvedTargetDeviceId: String? = nil,
-        resolvedTargetConversationId: String? = nil
-    ) -> CrossDeviceEgressAuthorization? {
-        guard let conv = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !conv.isEmpty else {
-            return nil
-        }
-        let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] ?? [:]
-        if name == CrossDeviceToolNames.handoffToDevice {
-            let kind = (args["kind"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            if kind == "return_result" {
-                let target = resolvedTargetDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let target, !target.isEmpty else { return nil }
-                return CrossDeviceEgressAuthorization(
-                    conversationId: conv,
-                    scope: .handoffReturnResult,
-                    target: target,
-                    targetConversationId: resolvedTargetConversationId
-                )
-            }
-            let explicit = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolved = resolvedTargetDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let target = (resolved?.isEmpty == false ? resolved : nil)
-                ?? (explicit?.isEmpty == false ? explicit : nil)
-            return CrossDeviceEgressAuthorization(
-                conversationId: conv,
-                scope: .handoffContinue,
-                target: target
-            )
-        }
-        if name == CrossDeviceToolNames.delegateTo {
-            guard let rawTarget = (args["target"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased(),
-                  rawTarget == "mac" || rawTarget == "cloud" else {
-                return nil
-            }
-            return CrossDeviceEgressAuthorization(
-                conversationId: conv,
-                scope: .delegateTask,
-                target: rawTarget
-            )
-        }
-        return nil
+    /// The approval card and the executor share this one-use grant. Consume it before any asynchronous I/O.
+    @MainActor
+    func consume(name: String, arguments: String, conversationId: String?, target: String?, targetConversationId: String? = nil, pairingDeviceId: String? = nil) -> Bool {
+        guard !consumed else { return false }
+        consumed = true
+        return self.name == name && self.arguments == arguments && self.conversationId == conversationId
+            && self.target == target && self.targetConversationId == targetConversationId && self.pairingDeviceId == pairingDeviceId
     }
 }
 

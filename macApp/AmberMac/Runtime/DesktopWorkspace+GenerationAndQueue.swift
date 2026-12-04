@@ -489,7 +489,7 @@ extension DesktopWorkspace {
             let isSpecialistBotSession = specialistBots.find(conversationID: conversationID) != nil
             let executeVoiceCall = isSpecialistBotSession ? nil : voiceCallExecutor(for: conversationID)
             let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
-            let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?))?
+            let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?
             if cloudSelf != nil {
                 let ownerHex = conversationID.uuidString.lowercased()
                 executeRelayTool = { [weak self] toolName, argsJSON, egressAuthorization in
@@ -504,11 +504,15 @@ extension DesktopWorkspace {
                     )
                 }
                 resolveEgressTarget = { [weak self] toolName, argsJSON in
-                    guard let store = self?.cloudSelf,
-                          toolName == CrossDeviceToolNames.handoffToDevice else {
-                        return (nil, nil, nil)
-                    }
+                    guard let store = self?.cloudSelf else { return (nil, nil, nil, nil) }
                     let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8))) as? [String: Any] ?? [:]
+                    if toolName == CrossDeviceToolNames.delegateTo {
+                        return (store.connection?.gatewayId, store.connection?.name, nil, store.connection?.deviceId)
+                    }
+                    if toolName == CrossDeviceToolNames.deviceCall {
+                        let id = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return (id, store.pairedDevicesCapabilities.first { $0.deviceId == id }?.deviceName ?? id, nil, store.connection?.deviceId)
+                    }
                     let rawKind = (args["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     if rawKind == DesktopHandoffKind.returnResult.rawValue {
                         if let pointer = DesktopHandoffSourcePointer.pointer(for: conversationID, defaults: store.defaults) {
@@ -519,9 +523,9 @@ extension DesktopWorkspace {
                             let resolvedName = sourceName.isEmpty
                                 ? resolvedId.flatMap { id in store.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName }
                                 : sourceName
-                            return (resolvedId, resolvedName, sourceConv.isEmpty ? nil : sourceConv)
+                            return sourceConv.isEmpty ? (nil, nil, nil, nil) : (resolvedId, resolvedName, sourceConv, store.connection?.deviceId)
                         }
-                        return (nil, nil, nil)
+                        return (nil, nil, nil, nil)
                     }
                     let explicit = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                     var resolvedId = (explicit?.isEmpty == false) ? explicit : nil
@@ -532,7 +536,7 @@ extension DesktopWorkspace {
                     let displayName = resolvedId.flatMap { id in
                         store.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
                     }
-                    return (resolvedId, displayName, nil)
+                    return (resolvedId, displayName ?? resolvedId, nil, store.connection?.deviceId)
                 }
             } else {
                 executeRelayTool = nil
@@ -1332,7 +1336,8 @@ extension DesktopWorkspace {
                     sourceDeviceName: sourceName,
                     sourceConversationId: sourceConvId,
                     handoffId: handoff.id,
-                    acceptedAtMs: Int64(Date().timeIntervalSince1970 * 1_000)
+                    acceptedAtMs: Int64(Date().timeIntervalSince1970 * 1_000),
+                    importedThroughMessageId: messages.last?.id
                 ),
                 for: conversation.id,
                 defaults: cloudSelf?.defaults ?? .standard
@@ -1346,9 +1351,11 @@ extension DesktopWorkspace {
 
     /// §1.3: Handles an incoming `kind == "return_result"` handoff by downloading referenced attachments
     /// and inserting a `crossDeviceCard(kind="result")` directly into the original `targetConversationId`
-    /// (or the currently selected conversation if the original conversation was deleted).
+    /// Missing destinations leave the result in the inbox.
     @discardableResult
     func applyReturnResultHandoff(_ handoff: DesktopUnifiedHandoffItem) async -> Bool {
+        guard let localDeviceId = cloudSelf?.connection?.deviceId, handoff.targetDeviceId == localDeviceId,
+              let targetHex = handoff.targetConversationId, UUID(uuidString: targetHex) != nil else { return false }
         let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "另一台设备"
             : handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1390,28 +1397,6 @@ extension DesktopWorkspace {
         let title = (handoff.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? "来自 \(sourceName) 的处理结果"
 
-        var targetHex = handoff.targetConversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        var fellBackToCurrent = false
-        if let hex = targetHex, !hex.isEmpty, let parsed = UUID(uuidString: hex) {
-            let existsInMemory = conversations.contains(where: { $0.id == parsed })
-            let existsInStorage: Bool
-            if existsInMemory {
-                existsInStorage = true
-            } else {
-                existsInStorage = (try? await storage.load(parsed)) != nil
-            }
-            if !existsInStorage {
-                targetHex = nil
-                fellBackToCurrent = true
-            }
-        } else {
-            targetHex = nil
-        }
-
-        if targetHex == nil && selectedID == nil {
-            createConversation()
-        }
-
         let card = CrossDeviceCard(
             kind: .result,
             cardId: "handoff:return:\(handoff.id)",
@@ -1427,10 +1412,6 @@ extension DesktopWorkspace {
                 attachments: attachments.isEmpty ? nil : attachments
             )
         )
-        let persisted = await persistCrossDeviceCard(card, conversationIdHex: targetHex)
-        if persisted && fellBackToCurrent {
-            cloudSelf?.notice = .init(text: "原会话已删除，来自 \(sourceName) 的处理结果已放入当前对话", isError: false)
-        }
-        return persisted
+        return await persistCrossDeviceCard(card, conversationIdHex: targetHex)
     }
 }

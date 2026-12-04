@@ -223,6 +223,21 @@ struct DesktopHandoffSourcePointer: Codable, Equatable, Sendable {
     var sourceConversationId: String
     var handoffId: String
     var acceptedAtMs: Int64
+    var importedThroughMessageId: UUID? = nil
+
+    func resultMessages(in messages: [DesktopMessage]) -> [DesktopMessage] {
+        let boundary: Int
+        if let importedThroughMessageId {
+            guard let index = messages.firstIndex(where: { $0.id == importedThroughMessageId }) else { return [] }
+            boundary = index + 1
+        } else {
+            guard let index = messages.firstIndex(where: { $0.crossDeviceCard?.cardId == "handoff:accepted:\(handoffId)" }),
+                  let payload = messages[index].crossDeviceCard?.payload, let count = payload.messageCount,
+                  (0...messages.count).contains(count) else { return [] }
+            boundary = index + 1 + count + (payload.pendingTask == nil ? 0 : 1)
+        }
+        return Array(messages.dropFirst(boundary).filter { $0.role == .assistant && $0.crossDeviceCard == nil }.suffix(3))
+    }
 
     private static let storageKey = "desktop.crossDevice.handoffSources.v1"
 

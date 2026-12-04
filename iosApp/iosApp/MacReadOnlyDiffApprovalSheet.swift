@@ -45,7 +45,7 @@ struct MacReadOnlyDiffApprovalSheet: View {
     /// Phase 2 D6: Remote L3 approval is permitted in foreground with biometric verification.
     /// Only fall back to local-only notice if a legacy gateway explicitly rejected this callId with HTTP 403.
     private var isLocalApprovalRequired: Bool {
-        store.localApprovalOnlyCallIds.contains(item.toolCallId)
+        store.wasRejectedAsLocalOnly(sessionKey: item.sessionKey, toolCallId: item.toolCallId)
             || (item.endpointRole == .mac && item.requiresLocalApproval)
     }
 

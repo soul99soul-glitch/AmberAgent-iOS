@@ -3,14 +3,34 @@ import Foundation
 
 @MainActor
 extension ChatToolRuntime {
-    func resolveCrossDeviceEgressTarget(
+    func egressApprovalRequest(for tool: UIMessagePart.Tool, conversationId: String?) -> McpToolApprovalRequest? {
+        let resolved = resolveCrossDeviceEgressTarget(toolName: tool.toolName, arguments: tool.input, conversationId: conversationId)
+        guard let grant = CrossDeviceEgressAuthorization(name: tool.toolName, arguments: tool.input, conversationId: conversationId,
+            target: resolved.deviceId, targetConversationId: resolved.targetConversationId,
+            pairingDeviceId: MacGatewayStore.shared.connection?.deviceId) else { return nil }
+        return McpToolApprovalRequest(id: UUID().uuidString, serverName: "local", toolName: tool.toolName,
+            argumentsPreview: ChatToolCallParsing.truncatedMcpArguments(ChatToolCallParsing.jsonObject(tool.input)),
+            reason: CrossDeviceToolNames.egressApprovalReason(for: tool.toolName, arguments: tool.input, targetDeviceName: resolved.displayName),
+            egressAuthorization: grant)
+    }
+
+    private func resolveCrossDeviceEgressTarget(
         toolName: String,
         arguments: String,
         conversationId: String?
     ) -> (deviceId: String?, displayName: String?, targetConversationId: String?) {
         let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] ?? [:]
+        let store = MacGatewayStore.shared
+        if toolName == CrossDeviceToolNames.delegateTo {
+            let target = (args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let route = store.delegationTarget(target)
+            return (route.id, route.name, nil)
+        }
+        if toolName == CrossDeviceToolNames.deviceCall {
+            let id = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (id, store.pairedDevicesCapabilities.first { $0.deviceId == id }?.deviceName ?? id, nil)
+        }
         if toolName == IOSRelayToolCatalog.handoffToDeviceToolName {
-            let store = MacGatewayStore.shared
             let kind = (args["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if kind == "return_result" {
                 if let convId = conversationId,
@@ -22,7 +42,7 @@ extension ChatToolRuntime {
                     let resolvedName = name.isEmpty
                         ? resolvedId.flatMap { id in store.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName }
                         : name
-                    return (resolvedId, resolvedName, originConv.isEmpty ? nil : originConv)
+                    return originConv.isEmpty ? (nil, nil, nil) : (resolvedId, resolvedName, originConv)
                 }
                 return (nil, nil, nil)
             }
@@ -38,7 +58,7 @@ extension ChatToolRuntime {
             let displayName = resolvedId.flatMap { id in
                 store.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
             }
-            return (resolvedId, displayName, nil)
+            return (resolvedId, displayName ?? resolvedId, nil)
         }
         return (nil, nil, nil)
     }

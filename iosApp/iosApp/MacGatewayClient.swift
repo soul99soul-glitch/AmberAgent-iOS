@@ -469,6 +469,7 @@ enum MacGatewayError: LocalizedError, Equatable {
     case unauthorized
     /// Remote approval or privileged action rejected by Mac policy (HTTP 403).
     case forbidden(String)
+    case localApprovalRequired(suspended: Bool)
     case conflict(String)
     case notFound
     case server(String)
@@ -487,6 +488,9 @@ enum MacGatewayError: LocalizedError, Equatable {
             message.isEmpty
                 ? IOSAppLocalization.string("此高危操作请在 Mac 上批准", defaultValue: "此高危操作请在 Mac 上批准")
                 : message
+        case .localApprovalRequired(let suspended):
+            suspended ? macGatewayL("远程高危批准已暂挂，任务保持等待，请在目标设备本机确认或直接拒绝")
+                : macGatewayL("该操作需在目标设备确认")
         case .conflict(let message), .server(let message):
             message
         case .notFound:
@@ -709,6 +713,12 @@ actor MacGatewayClient {
         case 401:
             return .unauthorized
         case 403:
+            if let fields = (try? JSONSerialization.jsonObject(with: response.data)) as? [String: Any] {
+                if fields["code"] as? String == "remote_l3_approval_suspended" { return .localApprovalRequired(suspended: true) }
+                if fields["code"] as? String == "requires_local_approval" || fields["requiresLocalApproval"] as? Bool == true {
+                    return .localApprovalRequired(suspended: false)
+                }
+            }
             let message = extractErrorMessage(from: response.data) ?? response.errorCode
             return .forbidden(message ?? humanReadableHTTPFallback(for: response.status))
         case 409:

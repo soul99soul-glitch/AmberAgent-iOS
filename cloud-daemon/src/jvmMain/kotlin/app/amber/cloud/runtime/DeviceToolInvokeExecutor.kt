@@ -41,6 +41,8 @@ private const val CONNECTED_DEVICES_OPEN_TAG = "<connected-devices>"
 class TurnPrivacyState(privateSource: Boolean = false, val mailDestination: String? = null) {
     val usedPrivateMailSource = AtomicBoolean(privateSource)
     val usedPrivateHistorySource = AtomicBoolean(false)
+    var historyDeviceId: String? = null
+        private set
     val usedPrivateDeviceData: Boolean
         get() = usedPrivateMailSource.get() || usedPrivateHistorySource.get()
     private val mailReadCount = AtomicInteger(0)
@@ -58,8 +60,9 @@ class TurnPrivacyState(privateSource: Boolean = false, val mailDestination: Stri
         usedPrivateMailSource.set(true)
     }
 
-    fun markPrivateHistoryAccessed() {
+    fun markPrivateHistoryAccessed(deviceId: String? = null) {
         usedPrivateHistorySource.set(true)
+        if (deviceId != null) historyDeviceId = deviceId
     }
 
     fun tryConsumeMailReadSlot(maxPerTurn: Int = DeviceToolInvokeExecutor.MAX_MAIL_READS_PER_TURN): Boolean {
@@ -211,7 +214,11 @@ class DeviceToolInvokeExecutor(
         if (pinned != null && requestedDevice != "auto" && requestedDevice != pinned.first) {
             return errorResponse("device_denied", "本轮邮件查询已绑定其他设备")
         }
-        val target = pinned?.first ?: requestedDevice
+        val historyDevice = turnAuth.turnPrivacyState.historyDeviceId.takeIf { isHistoryTool }
+        if (historyDevice != null && requestedDevice != "auto" && requestedDevice != historyDevice) {
+            return errorResponse("device_denied", "本轮历史查询已绑定其他设备")
+        }
+        val target = historyDevice ?: pinned?.first ?: requestedDevice
         val fallbackDevices = if (targetPlatform == null) pairedDevices
             else pairedDevices.filter { it.platform.trim().equals(targetPlatform, ignoreCase = true) }
         return when (val selection = mailbox.selectTargetDevice(target, toolName, pairedDevices, pinned?.second, targetPlatform = targetPlatform)) {
@@ -247,6 +254,7 @@ class DeviceToolInvokeExecutor(
                         !turnAuth.turnPrivacyState.pinMailSource(selection.deviceId, selection.accountBinding))) {
                     return errorResponse("device_denied", "本轮邮件查询的账号绑定已变化")
                 }
+                if (isHistoryTool) turnAuth.turnPrivacyState.markPrivateHistoryAccessed(selection.deviceId)
                 val defaultTimeout = if (toolName in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS) {
                     val requestedSec = validatedArgs["timeoutSeconds"]?.jsonPrimitive?.longOrNull
                     requestedSec?.let { it * 1_000L } ?: DeviceToolMailbox.DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS

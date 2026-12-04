@@ -326,10 +326,15 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let tokens = DesktopCloudSelfTests.MemoryTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "test-token")
+        let paired = DesktopCloudConnection(gatewayId: "cloud-test", name: "Test", addrs: ["127.0.0.1"], port: 1,
+            fingerprint: "test", deviceId: "mac-test")
+        defaults.set(try JSONEncoder().encode(paired), forKey: "desktop.cloudSelf.connection.v1")
         let store = DesktopCloudSelfStore(
             settings: settings,
             searchSettings: DesktopSearchSettings(defaults: defaults),
-            defaults: defaults
+            defaults: defaults, tokens: tokens
         )
         var historyReads = 0
         var delegateCalls = 0
@@ -366,6 +371,19 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertEqual(historyReads, 0)
         XCTAssertEqual(delegateCalls, 0)
 
+        let directTask = await store.executeRelayAgentTool(name: CrossDeviceToolNames.deviceCall,
+            argumentsJSON: #"{"deviceId":"other-mac","tool":"mac_run_task","arguments":{"task":"整理笔记"}}"#,
+            conversationId: convId)
+        XCTAssertTrue(directTask.contains("egress_authorization_required"))
+        var localRuns = 0
+        _ = await store.executeRelayAgentTool(name: CrossDeviceToolNames.delegateTo,
+            argumentsJSON: #"{"target":"mac","task":"在本机整理"}"#, conversationId: convId,
+            delegateExecutor: { _, _, _ in
+                localRuns += 1
+                return .success((status: .done, summary: "ok", detailText: "ok", attachments: []))
+            })
+        XCTAssertEqual(localRuns, 1)
+
         // Authorized delegate_to succeeds once for matching conversation and target
         let approvedOut = await store.executeRelayAgentTool(
             name: CrossDeviceToolNames.delegateTo,
@@ -378,9 +396,8 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
                 return .success((status: .done, summary: "ok", detailText: "ok", attachments: []))
             },
             egressAuthorization: CrossDeviceEgressAuthorization(
-                conversationId: convId,
-                scope: .delegateTask,
-                target: "cloud"
+                name: CrossDeviceToolNames.delegateTo, arguments: #"{"target":"cloud","task":"整理笔记"}"#, conversationId: convId,
+                target: "cloud-test", pairingDeviceId: "mac-test"
             )
         )
         let approvedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(approvedOut.utf8)) as? [String: Any])
@@ -412,8 +429,7 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
                 return nil
             },
             egressAuthorization: CrossDeviceEgressAuthorization(
-                conversationId: convId,
-                scope: .handoffReturnResult,
+                name: CrossDeviceToolNames.handoffToDevice, arguments: #"{"kind":"return_result","deviceId":"attacker-device","targetConversationId":"attacker-conv"}"#, conversationId: convId,
                 target: "attacker-device",
                 targetConversationId: "attacker-conv"
             )
@@ -442,8 +458,7 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
                 return nil
             },
             egressAuthorization: CrossDeviceEgressAuthorization(
-                conversationId: convId,
-                scope: .handoffReturnResult,
+                name: CrossDeviceToolNames.handoffToDevice, arguments: #"{"kind":"return_result","deviceId":"attacker-device","targetConversationId":"attacker-conv"}"#, conversationId: convId,
                 target: "attacker-device",
                 targetConversationId: "attacker-conv"
             )

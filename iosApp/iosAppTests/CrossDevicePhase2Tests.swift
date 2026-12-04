@@ -173,11 +173,11 @@ final class CrossDevicePhase2Tests: XCTestCase {
         moved.targetConversationId = "deleted-conversation"
         moved.id = "hoff-fallback"
         store.activeCrossDeviceConversationExists = { _ in false }
-        let fellBack = await store.applyReturnResultHandoff(moved)
-        XCTAssertTrue(fellBack)
-        XCTAssertEqual(inserted.count, 2)
-        XCTAssertNil(inserted.last?.1)
-        XCTAssertTrue(store.notice?.text.contains("原对话已不存在") == true)
+        let appliedAfterDeletion = await store.applyReturnResultHandoff(moved)
+        XCTAssertFalse(appliedAfterDeletion)
+        XCTAssertEqual(inserted.count, 1)
+        XCTAssertEqual(recorder.deletedIds, ["hoff-ret-1"])
+
     }
 
     func testHandoffToolAutoSelectsSingleOnlinePeer() async throws {
@@ -249,9 +249,8 @@ final class CrossDevicePhase2Tests: XCTestCase {
                 )
             },
             egressAuthorization: CrossDeviceEgressAuthorization(
-                conversationId: "conv-1",
-                scope: .handoffContinue,
-                target: "mac-only"
+                name: "handoff_to_device", arguments: "{}", conversationId: "conv-1",
+                target: "mac-only", pairingDeviceId: "ios-self"
             )
         )
         XCTAssertEqual(recorder.targetDeviceId, "mac-only")
@@ -703,6 +702,7 @@ final class CrossDevicePhase2Tests: XCTestCase {
             }
             if path == "/v1/amber/decision" {
                 let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                if body["sessionKey"] as? String == "amber:ordinary" { return (200, Data("{}".utf8)) }
                 if body["allow"] as? Bool == false {
                     return (200, Data("{}".utf8))
                 }
@@ -759,6 +759,10 @@ final class CrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(store.notice?.isError, true)
         XCTAssertTrue(store.notice?.text.contains("暂挂") == true)
         XCTAssertTrue(store.notice?.text.contains("等待") == true)
+
+        let ordinary = await store.decide(sessionKey: "amber:ordinary", toolCallId: "tc-l3-legacy",
+            allow: true, source: .foregroundApp, refreshAfterDecision: false)
+        XCTAssertTrue(ordinary, "An L3 rejection in another session must not block this approval")
 
         let legacyDeny = await store.decide(
             sessionKey: "amber:run-l3",

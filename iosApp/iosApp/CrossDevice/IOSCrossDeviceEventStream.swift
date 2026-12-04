@@ -690,6 +690,12 @@ extension MacGatewayStore {
             return true
         }
 
+        guard item.targetDeviceId == connection.deviceId,
+              let targetConvId = item.targetConversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !targetConvId.isEmpty, await activeCrossDeviceConversationExists?(targetConvId) != false else {
+            notice = Notice(text: localized("找不到接力的原设备或原对话，结果已保留在收件箱"), isError: true)
+            return false
+        }
         var downloadedAttachments: [CrossDeviceCardAttachment] = []
         for message in item.resolvedMessages {
             for attachment in message.attachments ?? [] {
@@ -738,17 +744,7 @@ extension MacGatewayStore {
         )
 
         guard !Task.isCancelled, client === targetClient else { return false }
-        let targetConvId = item.targetConversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let targetConvId, !targetConvId.isEmpty {
-            if await activeCrossDeviceConversationExists?(targetConvId) == false {
-                guard await inserter(card, nil) else { return false }
-                notice = Notice(text: localized("原对话已不存在，来自 \(sourceName) 的结果已写入当前对话"), isError: false)
-            } else {
-                guard await inserter(card, targetConvId) else { return false }
-            }
-        } else {
-            guard await inserter(card, nil) else { return false }
-        }
+        guard await inserter(card, targetConvId) else { return false }
 
         var updatedHistory = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: nowMs)
         updatedHistory[cardId] = max(item.expiresAtMs, nowMs + 900_000)

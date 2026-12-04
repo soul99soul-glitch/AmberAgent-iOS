@@ -1,15 +1,51 @@
 @preconcurrency import BackgroundTasks
 import Foundation
 import OSLog
+import Observation
 import UIKit
 @preconcurrency import Shared
 
 @MainActor
 extension IOSChatBackgroundGenerationCoordinator: IOSThreadOrchestrationToolService.BackgroundScheduling {}
 
+/// A live background job can wait for the same in-app confirmation as a foreground job.
+@MainActor @Observable
+final class IOSBackgroundEgressApprovals {
+    private struct Pending {
+        let request: McpToolApprovalRequest
+        let conversationId: String
+        let waiter: CheckedContinuation<Bool, Never>
+    }
+    private var pending: [Pending] = []
+
+    func request(for conversationId: String?) -> McpToolApprovalRequest? {
+        pending.first { $0.conversationId == conversationId }?.request
+    }
+
+    func wait(for request: McpToolApprovalRequest, conversationId: String) async -> Bool {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { waiter in
+                if Task.isCancelled { waiter.resume(returning: false) }
+                else { pending.append(Pending(request: request, conversationId: conversationId, waiter: waiter)) }
+            }
+        } onCancel: {
+            Task { @MainActor in _ = self.resolve(request.id, conversationId: conversationId, allow: false) }
+        }
+    }
+
+    @discardableResult
+    func resolve(_ id: String, conversationId: String?, allow: Bool) -> Bool {
+        guard let index = pending.firstIndex(where: { $0.request.id == id && $0.conversationId == conversationId }) else { return false }
+        let entry = pending.remove(at: index)
+        entry.waiter.resume(returning: allow)
+        return true
+    }
+}
+
 @MainActor
 final class IOSChatBackgroundGenerationCoordinator {
     static let shared = IOSChatBackgroundGenerationCoordinator()
+    let egressApprovals = IOSBackgroundEgressApprovals()
 
     /// Background continuations need enough rounds for a child-agent tool
     /// chain to finish. Keep this separate from the user-configurable

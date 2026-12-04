@@ -235,9 +235,12 @@ struct AppShell: View {
         }
         store.macSlot?.activeCrossDeviceCardStatusUpdater = store.activeCrossDeviceCardStatusUpdater
         store.activeConversationFullHandoffProvider = { [chatViewModel, conversationStore] targetDeviceId, pendingTask, sourceId, returningResult in
-            let convId = sourceId.flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0) } ?? chatViewModel.currentConversationId
+            guard let client = MacGatewayStore.shared.client else { return nil }
+            let sourceConversation = if let sourceId { KotlinUuid.companion.parseOrNull(uuidString: sourceId) }
+                else { chatViewModel.currentConversationId }
+            guard let convId = sourceConversation else { return nil }
             let source: [UIMessage]
-            if let convId, convId != chatViewModel.currentConversationId {
+            if convId != chatViewModel.currentConversationId {
                 guard let saved = try? await conversationStore.loadConversationForOrchestration(convId) else { return nil }
                 source = saved.currentMessages
             } else {
@@ -245,7 +248,7 @@ struct AppShell: View {
             }
             let messagesToSend: ArraySlice<UIMessage>
             if returningResult {
-                guard targetDeviceId != nil, let convId,
+                guard targetDeviceId != nil,
                       let origin = IOSHandoffOriginStore.origin(for: convId.toHexDashString()) else { return nil }
                 let importedBoundary: Int
                 if let marker = origin.importedThroughMessageId {
@@ -272,7 +275,7 @@ struct AppShell: View {
                     : CrossDeviceHandoffFile.preservedFiles(in: text, directory: "AmberCrossDeviceMedia")
                 var attachments: [CrossDeviceHandoffAttachment] = []
                 for file in (images + files).prefix(6) {
-                    guard let client = MacGatewayStore.shared.client,
+                    guard MacGatewayStore.shared.client === client,
                           let item = try? await client.createRelayItem(IOSRelayItemCreateRequest(
                             kind: file.mimeType.hasPrefix("image/") ? "image" : "file",
                             targetDeviceId: targetDeviceId, targetPlatform: nil, mimeType: file.mimeType,
@@ -284,12 +287,10 @@ struct AppShell: View {
                     messages.append(.init(role: msg.role == .user ? "user" : "assistant", text: text, attachments: attachments))
                 }
             }
-            guard !returningResult || !messages.isEmpty else { return nil }
+            guard MacGatewayStore.shared.client === client, !returningResult || !messages.isEmpty else { return nil }
             let currentTitle = conversationStore.currentConversation
                 .flatMap { $0.id == convId ? $0.title.trimmingCharacters(in: .whitespacesAndNewlines) : nil }
-            let summaryTitle = convId.flatMap { id in
-                conversationStore.summaries.first(where: { $0.id == id })?.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+            let summaryTitle = conversationStore.summaries.first { $0.id == convId }?.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let title = (currentTitle?.isEmpty == false ? currentTitle : nil)
                 ?? (summaryTitle?.isEmpty == false ? summaryTitle : nil)
                 ?? "对话接力"
@@ -300,7 +301,7 @@ struct AppShell: View {
             return CrossDeviceHandoffBuilder.buildRequest(
                 targetDeviceId: targetDeviceId,
                 sourceDeviceName: UIDevice.current.name,
-                sourceConversationId: convId?.toHexDashString() ?? UUID().uuidString.lowercased(),
+                sourceConversationId: convId.toHexDashString(),
                 title: title,
                 summary: summary,
                 messages: messages,
@@ -330,9 +331,7 @@ struct AppShell: View {
             }
             let convId = chatViewModel.currentConversationId
             let currentTitle = conversationStore.currentConversation?.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let summaryTitle = convId.flatMap { id in
-                conversationStore.summaries.first(where: { $0.id == id })?.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+            let summaryTitle = conversationStore.summaries.first { $0.id == convId }?.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let title: String? = {
                 if let currentTitle, !currentTitle.isEmpty { return currentTitle }
                 if let summaryTitle, !summaryTitle.isEmpty { return summaryTitle }
@@ -461,20 +460,17 @@ struct AppShell: View {
             let store = MacGatewayStore.shared
             guard let currentConvId = chatViewModel.currentConversationId?.toHexDashString() else { return }
             let origin = IOSHandoffOriginStore.origin(for: currentConvId)
-            let targetDeviceId = (origin?.sourceDeviceId.isEmpty == false ? origin?.sourceDeviceId : nil)
-                ?? (card.sourceDeviceId.isEmpty ? nil : card.sourceDeviceId)
-            let targetConversationId = origin?.sourceConversationId.isEmpty == false ? origin?.sourceConversationId : nil
-            let sourceName = origin?.sourceDeviceName ?? card.sourceDeviceName
-            guard let targetDeviceId,
-                  var req = await store.activeConversationFullHandoffProvider?(targetDeviceId, nil, currentConvId, true) else {
+            guard let origin, !origin.sourceDeviceId.isEmpty, !origin.sourceConversationId.isEmpty,
+                  origin.handoffId == card.payload.handoffId,
+                  var req = await store.activeConversationFullHandoffProvider?(origin.sourceDeviceId, nil, currentConvId, true) else {
                 store.notice = .init(text: "当前对话暂无可带回的结果", isError: true)
                 return
             }
             req.kind = "return_result"
-            req.targetDeviceId = targetDeviceId
-            req.targetConversationId = targetConversationId
+            req.targetDeviceId = origin.sourceDeviceId
+            req.targetConversationId = origin.sourceConversationId
             if await store.createUnifiedConversationHandoff(req) != nil {
-                store.notice = .init(text: "已把处理结果带回 \(sourceName)", isError: false)
+                store.notice = .init(text: "已把处理结果带回 \(origin.sourceDeviceName)", isError: false)
             }
         }
     }

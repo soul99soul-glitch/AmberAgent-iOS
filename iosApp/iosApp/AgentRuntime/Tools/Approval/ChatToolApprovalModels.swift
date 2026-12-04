@@ -225,6 +225,7 @@ struct McpImportPreview: Codable, Equatable {
 }
 
 struct McpToolApprovalRequest: Identifiable, Equatable {
+    let egressAuthorization: CrossDeviceEgressAuthorization?
     let id: String
     let serverName: String
     let toolName: String
@@ -244,8 +245,10 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
         skillImportPreview: McpSkillImportPreview? = nil,
         soulImportPreview: SoulImportPreview? = nil,
         mcpImportPreview: McpImportPreview? = nil,
-        themePackPreview: AmberThemePackDocument? = nil
+        themePackPreview: AmberThemePackDocument? = nil,
+        egressAuthorization: CrossDeviceEgressAuthorization? = nil
     ) {
+        self.egressAuthorization = egressAuthorization
         self.id = id
         self.serverName = serverName
         self.toolName = toolName
@@ -258,7 +261,9 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
     }
 
     var title: String {
-        if serverName == "iPhone" {
+        if egressAuthorization != nil {
+            "确认跨设备发送"
+        } else if serverName == "iPhone" {
             switch toolName {
             case "phone_add_app": "确认扩展可控应用"
             case let name where name.hasPrefix("calendar_"): "确认日历操作"

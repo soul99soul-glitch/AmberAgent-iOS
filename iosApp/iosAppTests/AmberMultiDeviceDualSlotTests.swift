@@ -628,8 +628,8 @@ struct AmberMultiDeviceDualSlotTests {
         await macOnlyStore.refresh(role: .mac)
         let allowed = await macOnlyStore.decide(sessionKey: "amber:mac-run-1", toolCallId: "call-mac-403", allow: true, source: .foregroundApp, role: .mac)
         #expect(allowed == false)
-        #expect(macOnlyStore.localApprovalOnlyCallIds.contains("call-mac-403"))
-        #expect(!store.localApprovalOnlyCallIds.contains("call-mac-403"))
+        #expect(macOnlyStore.wasRejectedAsLocalOnly(sessionKey: "amber:mac-run-1", toolCallId: "call-mac-403"))
+        #expect(!store.wasRejectedAsLocalOnly(sessionKey: "amber:mac-run-1", toolCallId: "call-mac-403"))
     }
 
     // MARK: - 5. Three-Way Routing & Card Attribution Badges

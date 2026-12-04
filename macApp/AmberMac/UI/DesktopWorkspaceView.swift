@@ -108,11 +108,11 @@ struct DesktopWorkspaceView: View {
                     .transition(.opacity)
                 } else {
                     VStack(spacing: 0) {
-                        if let pointer = workspace.handoffSourcePointer(for: workspace.selectedID),
+                        if let source = workspace.selectedID, let pointer = workspace.handoffSourcePointer(for: source),
                            let store = workspace.cloudSelf,
                            store.connection != nil,
                            store.cloudFeatureAvailability.handoffSupported {
-                            handoffReturnResultBar(pointer: pointer, store: store)
+                            handoffReturnResultBar(source: source, pointer: pointer, store: store)
                         }
                         if workspace.isLoading {
                             ProgressView("正在读取会话…").frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -674,10 +674,11 @@ struct DesktopWorkspaceView: View {
         store.activeCrossDeviceCardStatusUpdater = { [weak workspace] cardId, status in
             workspace?.updateCrossDeviceCardStatus(cardId: cardId, status: status)
         }
-        store.activeConversationFullHandoffProvider = { [weak workspace, weak store] targetDeviceId, pendingTask, sourceId in
-            guard let workspace, let store else { return nil }
+        store.activeConversationFullHandoffProvider = { [weak workspace, weak store] targetDeviceId, pendingTask, sourceId, kind in
+            guard let workspace, let store, let client = store.activeCloudClient else { return nil }
             let conv: DesktopConversation?
-            if let sourceId, let id = UUID(uuidString: sourceId) {
+            if let sourceId {
+                guard let id = UUID(uuidString: sourceId) else { return nil }
                 if let loaded = workspace.conversations.first(where: { $0.id == id }) {
                     conv = loaded
                 } else {
@@ -688,14 +689,23 @@ struct DesktopWorkspaceView: View {
             }
             guard let conv else { return nil }
             var messages: [CrossDeviceHandoffMessage] = []
-            for msg in conv.messages.filter({ $0.role == .user || $0.role == .assistant }).suffix(CrossDeviceHandoffBuilder.maxMessageCount) {
+            let selectedMessages: [DesktopMessage]
+            if kind == .returnResult {
+                guard let pointer = workspace.handoffSourcePointer(for: conv.id),
+                      pointer.sourceDeviceId == targetDeviceId, !pointer.sourceConversationId.isEmpty else { return nil }
+                selectedMessages = pointer.resultMessages(in: conv.messages)
+                guard !selectedMessages.isEmpty else { return nil }
+            } else {
+                selectedMessages = Array(conv.messages.filter { $0.role == .user || $0.role == .assistant }.suffix(CrossDeviceHandoffBuilder.maxMessageCount))
+            }
+            for msg in selectedMessages {
                 let text = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 let images = msg.images.compactMap { CrossDeviceHandoffFile(dataURL: $0.url, name: $0.displayTitle) }
                 let files = msg.role == .user
                     ? CrossDeviceHandoffFile.preservedFiles(in: text, directory: "AmberMacAttachments") : []
                 var attachments: [CrossDeviceHandoffAttachment] = []
                 for file in (images + files).prefix(6) {
-                    guard let client = store.activeCloudClient,
+                    guard store.activeCloudClient === client,
                           let item = try? await client.createRelayItem(.init(
                             kind: file.mimeType.hasPrefix("image/") ? "image" : "file",
                             targetDeviceId: targetDeviceId, targetPlatform: nil, mimeType: file.mimeType,
@@ -707,6 +717,7 @@ struct DesktopWorkspaceView: View {
                     messages.append(.init(role: msg.role == .user ? "user" : "assistant", text: text, attachments: attachments))
                 }
             }
+            guard store.activeCloudClient === client, kind != .returnResult || !messages.isEmpty else { return nil }
             let summaryLines = messages.suffix(3).map {
                 "\($0.role == "user" ? "用户" : "助手")：\($0.text.prefix(200))"
             }.joined(separator: "\n")
@@ -861,8 +872,9 @@ struct DesktopWorkspaceView: View {
     }
 
     private func handoffCurrentConversation(to targetDeviceId: String?, store: DesktopCloudSelfStore) {
+        guard let source = workspace.selectedID else { return }
         Task {
-            guard let base = await store.activeConversationFullHandoffProvider?(targetDeviceId, nil, workspace.selectedID?.uuidString.lowercased()) else {
+            guard let base = await store.activeConversationFullHandoffProvider?(targetDeviceId, nil, source.uuidString.lowercased(), .continue) else {
                 store.notice = .init(text: "暂时无法准备当前对话的接力内容", isError: true)
                 return
             }
@@ -872,7 +884,7 @@ struct DesktopWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func handoffReturnResultBar(pointer: DesktopHandoffSourcePointer, store: DesktopCloudSelfStore) -> some View {
+    private func handoffReturnResultBar(source: UUID, pointer: DesktopHandoffSourcePointer, store: DesktopCloudSelfStore) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "arrow.triangle.branch")
                 .font(.system(size: 11.5, weight: .semibold))
@@ -883,8 +895,7 @@ struct DesktopWorkspaceView: View {
             Spacer()
             Button("把结果带回 \(pointer.sourceDeviceName)") {
                 Task {
-                    guard let convId = workspace.selectedID?.uuidString.lowercased(),
-                          let base = await store.activeConversationFullHandoffProvider?(pointer.sourceDeviceId, nil, convId) else {
+                    guard let base = await store.activeConversationFullHandoffProvider?(pointer.sourceDeviceId, nil, source.uuidString.lowercased(), .returnResult) else {
                         store.notice = .init(text: "暂时无法整理结果，请重试", isError: true)
                         return
                     }

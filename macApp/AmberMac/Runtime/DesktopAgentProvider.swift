@@ -609,7 +609,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
     let executeVoiceCall: (@MainActor @Sendable (String) async -> String)?
     let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
-    let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?))?
+    @MainActor private var pendingEgress: (callId: String, grant: CrossDeviceEgressAuthorization)?
+    let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?
     /// Only for conversation runs; nil makes `schedule_*` unavailable even if a model names them.
     weak var scheduler: DesktopScheduler?
 
@@ -644,7 +645,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)? = nil,
         executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil,
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
-        resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?))? = nil) {
+        resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))? = nil) {
         self.approvalPolicy = approvalPolicy
         self.isSpecialistBot = isSpecialistBot
         self.relayHop = relayHop
@@ -706,9 +707,11 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
         )
         let singleApproval = DesktopCrossDevicePhase2ToolNames.requiresSingleApproval(tool.toolName, arguments: tool.input)
-        let egressApproval = CrossDeviceToolNames.isEgressTool(tool.toolName)
+        let localDelegation = tool.toolName == CrossDeviceToolNames.delegateTo
+            && DesktopCloudSelfStore.delegateTarget(tool.input) == "mac"
+        let egressApproval = !localDelegation && CrossDeviceToolNames.isEgressTool(tool.toolName, arguments: tool.input)
         let approval = singleApproval || egressApproval || ((effect == .sideEffect || effect == .idempotent)
-            && !Self.approvalFreeResidentTools.contains(tool.toolName))
+            && !Self.approvalFreeResidentTools.contains(tool.toolName) && !localDelegation)
         let autoApproved = approval && !singleApproval && !egressApproval
             ? await MainActor.run { tasks.autoApproves(tool.toolName, policy: policy) } : false
         if approval, autoApproved, policy != nil {
@@ -722,16 +725,12 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             if let decision = await tasks.decision(runID: runID, toolID: tool.toolCallId) {
                 if !decision { return .denied("用户拒绝了这一次工具调用。") }
                 if egressApproval {
-                    let resolved = await MainActor.run {
-                        resolveEgressTarget?(tool.toolName, tool.input)
+                    approvedEgressAuthorization = await MainActor.run {
+                        guard pendingEgress?.callId == tool.toolCallId else { return nil }
+                        defer { pendingEgress = nil }
+                        return pendingEgress?.grant
                     }
-                    approvedEgressAuthorization = CrossDeviceEgressAuthorization.forApprovedToolCall(
-                        name: tool.toolName,
-                        arguments: tool.input,
-                        conversationId: owner.uuidString.lowercased(),
-                        resolvedTargetDeviceId: resolved?.deviceId,
-                        resolvedTargetConversationId: resolved?.targetConversationId
-                    )
+                    guard approvedEgressAuthorization != nil else { return .denied("这次发送授权已失效。") }
                 }
             } else {
                 var approvalReason = "请核对操作内容后允许一次或拒绝。"
@@ -739,6 +738,11 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     let resolved = await MainActor.run {
                         resolveEgressTarget?(tool.toolName, tool.input)
                     }
+                    guard let grant = CrossDeviceEgressAuthorization(
+                        name: tool.toolName, arguments: tool.input, conversationId: owner.uuidString.lowercased(),
+                        target: resolved?.deviceId, targetConversationId: resolved?.targetConversationId, pairingDeviceId: resolved?.pairingDeviceId
+                    ) else { return .failed("请先选择可用的接力或委派目标，再发起发送。") }
+                    await MainActor.run { pendingEgress = (tool.toolCallId, grant) }
                     approvalReason = CrossDeviceToolNames.egressApprovalReason(
                         for: tool.toolName,
                         arguments: tool.input,

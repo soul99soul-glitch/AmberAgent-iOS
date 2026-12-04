@@ -100,6 +100,11 @@ import Foundation
         }
     }
 
+    nonisolated static func delegateTarget(_ arguments: String) -> String? {
+        let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any]
+        return (args?["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
     func executeRelayAgentTool(
         name: String,
         argumentsJSON: String,
@@ -152,6 +157,10 @@ import Foundation
                 guard let deviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceId.isEmpty,
                       let tool = (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !tool.isEmpty else {
                     return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "invalid_args", "message": "请选择要调用的设备和能力"]])
+                }
+                if tool == "mac_run_task",
+                   egressAuthorization?.consume(name: name, arguments: argumentsJSON, conversationId: conversationId, target: deviceId, pairingDeviceId: connection?.deviceId) != true {
+                    return encodeResult(["ok": false, "status": "pending_confirmation", "error": "egress_authorization_required"])
                 }
                 let rawArgs = (args["arguments"] as? [String: Any]) ?? [:]
                 let jsonArgs = rawArgs.mapValues(CrossDeviceJSONValue.fromAny)
@@ -369,7 +378,10 @@ import Foundation
                     }
                     rawDeviceId = pointer.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
                     let originConv = pointer.sourceConversationId.trimmingCharacters(in: .whitespacesAndNewlines)
-                    targetConversationId = originConv.isEmpty ? nil : originConv
+                    guard !originConv.isEmpty else {
+                        return encodeResult(["ok": false, "error": "missing_origin", "message": "找不到接力来源对话"])
+                    }
+                    targetConversationId = originConv
                 } else if rawDeviceId?.isEmpty != false {
                     let otherOnline = pairedDevicesCapabilities.filter { $0.live && $0.deviceId != connection?.deviceId }
                     if otherOnline.count == 1 {
@@ -384,16 +396,8 @@ import Foundation
                 let pendingTask = (rawPending?.isEmpty == false) ? rawPending : nil
                 // H-01: Require explicit host authorization bound to this conversation, scope, and target
                 // BEFORE reading local conversation history or uploading any attachments.
-                let egressScope: CrossDeviceEgressAuthorization.Scope = (handoffKind == .returnResult)
-                    ? .handoffReturnResult
-                    : .handoffContinue
-                guard let egressAuthorization,
-                      egressAuthorization.permits(
-                        conversationId: conversationId,
-                        scope: egressScope,
-                        target: targetDeviceId,
-                        targetConversationId: resolvedTargetConvId
-                      ) else {
+                guard egressAuthorization?.consume(name: name, arguments: argumentsJSON, conversationId: conversationId,
+                    target: targetDeviceId, targetConversationId: resolvedTargetConvId, pairingDeviceId: connection?.deviceId) == true else {
                     return encodeResult([
                         "ok": false,
                         "status": "pending_confirmation",
@@ -404,7 +408,7 @@ import Foundation
                 let baseRequest = if let handoffProvider {
                     await handoffProvider(targetDeviceId, pendingTask)
                 } else {
-                    await activeConversationFullHandoffProvider?(targetDeviceId, pendingTask, conversationId)
+                    await activeConversationFullHandoffProvider?(targetDeviceId, pendingTask, conversationId, handoffKind)
                 }
                 guard let baseRequest else {
                     return encodeResult(["ok": false, "error": "handoff_failed", "message": "暂时无法准备对话接力内容，请重试"])
@@ -452,12 +456,8 @@ import Foundation
                 }
                 // H-01: Require explicit host authorization bound to this conversation and target
                 // BEFORE emitting delegation text.
-                guard let egressAuthorization,
-                      egressAuthorization.permits(
-                        conversationId: conversationId,
-                        scope: .delegateTask,
-                        target: rawTarget
-                      ) else {
+                guard rawTarget == "mac" || egressAuthorization?.consume(name: name, arguments: argumentsJSON,
+                    conversationId: conversationId, target: connection?.gatewayId, pairingDeviceId: connection?.deviceId) == true else {
                     return encodeResult([
                         "ok": false,
                         "status": "pending_confirmation",

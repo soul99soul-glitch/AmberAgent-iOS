@@ -1033,10 +1033,19 @@ extension ChatViewModel {
     }
 
     func approvePendingMcpTool(requestId: String) {
+        let background = IOSChatBackgroundGenerationCoordinator.shared.egressApprovals
+        let owner = currentConversationId?.toHexDashString()
+        if background.request(for: owner)?.id == requestId {
+            guard UIApplication.shared.applicationState == .active else { return }
+            background.resolve(requestId, conversationId: owner, allow: true)
+            return
+        }
         kernelRunHost.approvePendingMcpTool(requestId: requestId)
     }
 
     func denyPendingMcpTool(requestId: String) {
+        if IOSChatBackgroundGenerationCoordinator.shared.egressApprovals.resolve(requestId,
+            conversationId: currentConversationId?.toHexDashString(), allow: false) { return }
         kernelRunHost.denyPendingMcpTool(requestId: requestId)
     }
 

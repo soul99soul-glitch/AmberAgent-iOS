@@ -231,7 +231,11 @@ final class MacGatewayStore {
     private(set) var decidingCalls: Set<String> = []
     /// Tool call IDs whose remote approval was explicitly rejected with HTTP 403 by the Mac.
     /// Once marked, iOS locks the approval card to Mac-local-only approval and hides remote approve.
-    private(set) var localApprovalOnlyCallIds: Set<String> = []
+    private var localOnlyCallsBySession: [String: Set<String>] = [:]
+
+    func wasRejectedAsLocalOnly(sessionKey: String, toolCallId: String) -> Bool {
+        localOnlyCallsBySession[sessionKey]?.contains(toolCallId) == true
+    }
     /// Amber scheduled tasks on the Mac; nil until fetched, or when Amber isn't running there.
     private(set) var schedules: [MacGatewaySchedule]?
     private(set) var schedulesError: String?
@@ -638,7 +642,7 @@ final class MacGatewayStore {
         self.connection = tagged
         self.client = client
         self.isReachable = true
-        self.localApprovalOnlyCallIds = []
+        self.localOnlyCallsBySession = [:]
         self.cloudDialogueTransportState = .unknown
         self.hasCheckedCloudSoulOnConnect = false
         if endpointRole == .cloud {
@@ -1147,7 +1151,7 @@ final class MacGatewayStore {
         }
         // Phase 2 D6: Foreground App with biometric verification may remotely approve Mac L3 (`requiresLocalApproval`).
         // Only block upfront if the server explicitly rejected this callId with HTTP 403 or if triggered from a notification.
-        if allow, localApprovalOnlyCallIds.contains(toolCallId)
+        if allow, wasRejectedAsLocalOnly(sessionKey: sessionKey, toolCallId: toolCallId)
             || (endpointRole == .mac && requiresLocalApprovalOnly(sessionKey: sessionKey, toolCallId: toolCallId)) {
             notice = Notice(text: localized("该操作需在目标设备确认"), isError: true)
             return false
@@ -1186,7 +1190,7 @@ final class MacGatewayStore {
                     notice = Notice(text: localized("前台或配对状态已变化，请重新核对批准"), isError: true)
                     return false
                 }
-                guard !localApprovalOnlyCallIds.contains(toolCallId) else {
+                guard !wasRejectedAsLocalOnly(sessionKey: sessionKey, toolCallId: toolCallId) else {
                     notice = Notice(text: localized("该操作需在目标设备确认"), isError: true)
                     return false
                 }
@@ -1209,17 +1213,13 @@ final class MacGatewayStore {
             return true
         } catch {
             guard self.client === client else { return false }
-            if case MacGatewayError.forbidden(let serverMessage) = error {
+            if case MacGatewayError.localApprovalRequired = error {
+                localOnlyCallsBySession[sessionKey, default: []].insert(toolCallId)
+                notice = Notice(text: error.localizedDescription, isError: true)
+            } else if case MacGatewayError.forbidden = error {
                 if endpointRole == .mac {
-                    localApprovalOnlyCallIds.insert(toolCallId)
+                    localOnlyCallsBySession[sessionKey, default: []].insert(toolCallId)
                     notice = Notice(text: localized("此高危操作请在 Mac 上批准"), isError: true)
-                } else if serverMessage.contains("remote_l3_approval_suspended")
-                    || serverMessage.contains("暂挂")
-                    || serverMessage.contains("保持等待")
-                    || serverMessage.contains("本机确认")
-                    || serverMessage.contains("目标设备本机") {
-                    localApprovalOnlyCallIds.insert(toolCallId)
-                    notice = Notice(text: localized("远程高危批准已暂挂，任务保持等待，请在目标设备本机确认或直接拒绝"), isError: true)
                 } else {
                     notice = Notice(text: localized("这次批准未通过安全验证，请在 App 内重新核对"), isError: true)
                 }
@@ -1232,7 +1232,7 @@ final class MacGatewayStore {
     }
 
     func requiresLocalApprovalOnly(sessionKey: String, toolCallId: String) -> Bool {
-        if localApprovalOnlyCallIds.contains(toolCallId) {
+        if wasRejectedAsLocalOnly(sessionKey: sessionKey, toolCallId: toolCallId) {
             return true
         }
         if boardItems.contains(where: {
@@ -1548,7 +1548,7 @@ final class MacGatewayStore {
         cloudTasks = []
         busyCloudTaskIds = []
         terminalCloudTaskDetailRetryState.removeAll()
-        localApprovalOnlyCallIds = []
+        localOnlyCallsBySession = [:]
         cloudConfig = nil
         cloudConfigError = nil
         cloudConfigLoading = false

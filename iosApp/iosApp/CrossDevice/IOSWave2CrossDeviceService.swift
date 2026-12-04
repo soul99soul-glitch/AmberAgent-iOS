@@ -255,16 +255,8 @@ extension MacGatewayClient {
         case 200..<300: return try JSONDecoder().decode(IOSApprovalResolveResponse.self, from: response.data)
         case 401: throw MacGatewayError.unauthorized
         case 403:
-            let payload = (try? JSONSerialization.jsonObject(with: response.data) as? [String: Any]) ?? [:]
-            let code = payload["code"] as? String
-            let errorText = payload["error"] as? String ?? ""
-            let requiresLocal = payload["requiresLocalApproval"] as? Bool == true
-            if code == "remote_l3_approval_suspended"
-                || errorText.contains("暂挂")
-                || errorText.contains("保持等待")
-                || requiresLocal {
-                throw MacGatewayError.forbidden(macGatewayL("远程高危批准已暂挂，任务保持等待，请在目标设备本机确认或直接拒绝"))
-            }
+            let error = Self.mappedHTTPError(from: response)
+            if case .localApprovalRequired = error { throw error }
             throw MacGatewayError.forbidden(macGatewayL("这次批准未通过安全验证，请在 App 内重新核对"))
         case 404: throw MacGatewayError.notFound
         default: throw MacGatewayError.server(macGatewayL("暂时无法提交确认，请重试"))

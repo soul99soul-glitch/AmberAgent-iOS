@@ -368,23 +368,39 @@ extension ChatToolRuntime {
             .union(PersonalTodoToolCatalog.toolNames)
             .union([LeaveNoteToolCatalog.toolName])
             .union(IOSRelayToolCatalog.toolNames) where availableToolNames.contains(name) {
-            executors[name] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] toolName, arguments, _ in
+            executors[name] = IOSToolCallClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] call in
                 guard let self else { return .failed("Chat runtime is unavailable.") }
-                if CrossDeviceToolNames.isEgressTool(toolName) {
-                    return .denied(CrossDeviceToolNames.egressBackgroundPendingReason(for: toolName, arguments: arguments))
-                }
-                if !self.effectiveHighRiskAutoApproveEnabled,
-                   CrossDeviceToolNames.requiresSingleApproval(toolName, arguments: arguments) {
+                let toolName = call.toolName
+                let arguments = call.input
+                var grant: CrossDeviceEgressAuthorization?
+                if CrossDeviceToolNames.isEgressTool(toolName, arguments: arguments) {
+                    guard let owner = conversationId?.toHexDashString(),
+                          let request = self.egressApprovalRequest(for: call, conversationId: owner) else {
+                        return .failed("请先选择可用的接力或委派目标，再发起发送。")
+                    }
+                    let coordinator = IOSChatBackgroundGenerationCoordinator.shared
+                    let ledger = coordinator.toolLedger
+                    guard await ledger.recordToolCallFinished(runId: runId, toolCallId: call.toolCallId, outcome: "paused_for_approval"),
+                          (try? await coordinator.runStore.transition(runId: runId, expected: .running, to: .awaitingPermission,
+                            inputSnapshotRef: "tool_call:\(call.toolCallId)")) == true else {
+                        return .durabilityFailure("无法保存跨设备发送的待确认状态。")
+                    }
+                    let allow = await coordinator.egressApprovals.wait(for: request, conversationId: owner)
+                    guard !Task.isCancelled else { return .denied("任务已取消。") }
+                    guard (try? await coordinator.runStore.transition(runId: runId, expected: .awaitingPermission, to: .running)) == true,
+                          await ledger.recordToolCallStarted(runId: runId, toolCallId: call.toolCallId, toolName: toolName,
+                            argsDigest: chatInputDigest(for: arguments), effectClass: .sideEffect) else {
+                        return .durabilityFailure("无法恢复这次跨设备发送。")
+                    }
+                    guard allow, !Task.isCancelled else { return .denied("此次跨设备发送未获准。") }
+                    grant = request.egressAuthorization
+                } else if !self.effectiveHighRiskAutoApproveEnabled,
+                          CrossDeviceToolNames.requiresSingleApproval(toolName, arguments: arguments) {
                     return .denied("请回到 App 前台确认这一次跨设备操作。")
                 }
-                let result = await self.dispatchAdvancedToolCall(
-                    self.toolCall(name: toolName, input: arguments),
-                    providerSetting: providerSetting,
-                    params: params,
-                    runId: runId,
-                    conversationId: conversationId,
-                    baseMessages: messages
-                )
+                let executionCall = grant == nil ? self.toolCall(name: toolName, input: arguments) : call
+                let result = await self.dispatchAdvancedToolCall(executionCall, providerSetting: providerSetting, params: params,
+                    runId: runId, conversationId: conversationId, baseMessages: messages, egressAuthorization: grant)
                 if let image = CrossDeviceToolNames.imageOutputURL(toolName, output: result) {
                     return .filledParts([UIMessagePart.Text(text: result, metadata: nil), UIMessagePart.Image(url: image, metadata: nil)])
                 }

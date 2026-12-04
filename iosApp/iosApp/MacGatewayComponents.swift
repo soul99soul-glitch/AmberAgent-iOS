@@ -134,7 +134,7 @@ struct MacGatewayApprovalRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var isLocalOnly: Bool {
-        store.localApprovalOnlyCallIds.contains(approval.toolCallId)
+        store.wasRejectedAsLocalOnly(sessionKey: approval.sessionKey, toolCallId: approval.toolCallId)
             || (store.endpointRole == .mac && store.requiresLocalApprovalOnly(sessionKey: approval.sessionKey, toolCallId: approval.toolCallId))
     }
 

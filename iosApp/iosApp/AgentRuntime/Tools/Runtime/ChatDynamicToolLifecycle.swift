@@ -57,23 +57,13 @@ final class ChatDynamicToolLifecycle {
         // H-01: Local chat model suggestions for `handoff_to_device` / `delegate_to`
         // must always require explicit host confirmation stating target & scope before
         // reading local history, uploading attachments, or emitting delegation text.
-        if CrossDeviceToolNames.isEgressTool(toolName) {
-            let resolved = runtime.resolveCrossDeviceEgressTarget(
-                toolName: toolName,
-                arguments: pending.toolCall.input,
-                conversationId: pending.conversationId?.toHexDashString()
-            )
-            let reason = CrossDeviceToolNames.egressApprovalReason(
-                for: toolName,
-                arguments: pending.toolCall.input,
-                targetDeviceName: resolved.displayName
-            )
-            if let request = ChatToolApprovalRequestBuilder.extensionMutation(
-                for: pending.toolCall,
-                reason: reason
-            ) {
-                return .waitingForApproval(.mcp(request))
+        if CrossDeviceToolNames.isEgressTool(toolName, arguments: pending.toolCall.input) {
+            guard let request = runtime.egressApprovalRequest(for: pending.toolCall, conversationId: pending.conversationId?.toHexDashString()) else {
+                return .completed(runtime.messagesByFinishingToolCall(pending.toolCall,
+                    outputText: IOSWorkspaceStore.json(["ok": false, "message": "请先选择可用的接力或委派目标，再发起发送。"]),
+                    in: pending.baseMessages))
             }
+            return .waitingForApproval(.mcp(request))
         }
 
         if !runtime.effectiveHighRiskAutoApproveEnabled,

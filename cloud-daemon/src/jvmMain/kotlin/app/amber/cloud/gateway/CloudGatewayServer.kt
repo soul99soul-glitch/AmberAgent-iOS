@@ -307,20 +307,22 @@ fun Application.configureCloudGateway(
             val toolCallId = body["toolCallId"]?.jsonPrimitive?.contentOrNull
             val allow = body["allow"]?.jsonPrimitive?.booleanOrNull
 
-            // H-02 temporary containment: client self-reported foreground/biometric headers and
-            // JSON booleans are no longer accepted as proof. Remote L3 approval stays suspended;
-            // denials and ordinary native L1/L2 approvals remain available.
-            val surfaceHeader = call.request.header("X-Amber-Surface")?.trim()?.lowercase()
-            val isUntrustedSurface = surfaceHeader in UNTRUSTED_SURFACES
-            val trustedForeground = false
-            val trustedNativeSurface = state.isTrustedNativeApprovalSurface(device) && !isUntrustedSurface
+            // Keep the legacy foreground/biometric contract for ordinary approvals only.
+            val surface = call.request.header("X-Amber-Surface")?.trim()?.lowercase()
+            val foreground = call.request.header("X-Amber-Trusted-Foreground").equals("true", ignoreCase = true) ||
+                body["trustedForeground"]?.jsonPrimitive?.booleanOrNull == true
+            val biometricHeader = call.request.header("X-Amber-Biometric-Verified")?.lowercase()
+            val biometricBody = body["biometricVerified"]?.jsonPrimitive?.booleanOrNull
+            val biometric = (biometricHeader == "true" || biometricBody == true) && biometricHeader != "false" && biometricBody != false
+            val trustedNativeSurface = state.isTrustedNativeApprovalSurface(device) && surface !in UNTRUSTED_SURFACES &&
+                foreground && biometric
 
             val decisionResult = state.processDecision(
                 sessionKey = sessionKey,
                 toolCallId = toolCallId,
                 allow = allow,
                 actorDevice = device.id,
-                trustedForegroundSource = trustedForeground,
+                trustedForegroundSource = false,
                 trustedNativeSurface = trustedNativeSurface,
             )
             if (decisionResult.error != null) {

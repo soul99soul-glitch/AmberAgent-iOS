@@ -145,6 +145,7 @@ object DialogueEventKinds {
     internal val closedOnArrival: Boolean = false,
     val privateAudienceOnly: Boolean = false,
     val mailConsentReceipt: String? = null,
+    val historyDeviceId: String? = null,
 )
 
 @Serializable data class DialogueReceipt(
@@ -214,6 +215,7 @@ object DialogueEventKinds {
     val audienceOwnerId: String? = null,
     val privateAudienceOnly: Boolean = false,
     val mailConsentReceipt: String? = null,
+    val historyDeviceId: String? = null,
 )
 
 internal fun DialogueEvent.isVisibleTo(deviceId: String): Boolean =
@@ -477,6 +479,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         privateAudienceOnly = privateAudienceOnly,
         audienceOwnerId = if (privateAudienceOnly) deviceId else null,
         mailConsentReceipt = mailConsentReceipt,
+        historyDeviceId = historyDeviceId,
     )
 
     fun find(deviceId: String, requestId: String): DialogueInput? = synchronized(lock) {
@@ -666,6 +669,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         replies: List<String>,
         privateAudienceOnly: Boolean = false,
         mailConsentReceipt: String? = null,
+        historyDeviceId: String? = null,
     ) = transaction {
         replies.forEachIndexed { n, text ->
             appendEventRawLocked(
@@ -687,6 +691,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
                     audienceOwnerId = if (privateAudienceOnly) input.deviceId else null,
                     privateAudienceOnly = privateAudienceOnly,
                     mailConsentReceipt = mailConsentReceipt,
+                    historyDeviceId = historyDeviceId,
                 )
             )
         }
@@ -860,7 +865,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         var duplicated = 0
         for (rawEvent in events) {
             require(rawEvent.id.isNotBlank()) { "invalid_event_id" }
-            val normalized = rawEvent.copy(seq = 0L, ledgerId = rawEvent.ledgerId ?: ledgerId, mailConsentReceipt = null)
+            val normalized = rawEvent.copy(seq = 0L, ledgerId = rawEvent.ledgerId ?: ledgerId, mailConsentReceipt = null, historyDeviceId = null)
             val existingPayload = db.prepare("SELECT payload FROM dialogue_events WHERE id=?").use {
                 it.bindText(1, normalized.id)
                 if (it.step()) it.getText(0) else null
@@ -871,6 +876,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
                     seq = 0L,
                     ledgerId = existing.ledgerId ?: normalized.ledgerId,
                     mailConsentReceipt = null,
+                    historyDeviceId = null,
                     createdAtMs = if (normalized.createdAtMs == null) null else existing.createdAtMs,
                 )
                 val canonicalIncoming = normalized.copy(seq = 0L, ledgerId = normalized.ledgerId ?: existing.ledgerId)

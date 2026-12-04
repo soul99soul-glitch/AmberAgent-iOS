@@ -87,11 +87,16 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
             }
         }
         let workspace = DesktopWorkspace(settings: settings, storage: storage, provider: NoopProvider(), initialConversations: [origConv])
+        let tokens = MemoryCloudTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "test-token")
+        let connection = DesktopCloudConnection(gatewayId: "cloud-test", name: "Test", addrs: ["127.0.0.1"], port: 1,
+            fingerprint: "test", deviceId: "mac-test")
+        defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
         let cloudStore = DesktopCloudSelfStore(
             settings: settings,
             searchSettings: DesktopSearchSettings(defaults: defaults),
             defaults: defaults,
-            tokens: MemoryCloudTokens()
+            tokens: tokens
         )
         workspace.cloudSelf = cloudStore
 
@@ -116,6 +121,12 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(pointer.sourceDeviceName, "iPhone 18 Pro")
         XCTAssertEqual(pointer.sourceConversationId, origConv.id.uuidString.lowercased())
 
+        let imported = try XCTUnwrap(workspace.conversations.first { $0.id == newConvID }).messages
+        XCTAssertTrue(pointer.resultMessages(in: imported).isEmpty)
+        let afterImport = imported + [DesktopMessage(role: .user, text: "继续处理", state: .complete),
+                                     DesktopMessage(role: .assistant, text: "已整理", state: .complete)]
+        XCTAssertEqual(pointer.resultMessages(in: afterImport).map(\.text), ["已整理"])
+
         // Incoming return_result writes CrossDeviceCard(kind: .result) into origConv
         let returned = DesktopUnifiedHandoffItem(
             id: "hoff-ret-1",
@@ -128,11 +139,17 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
             sourceDeviceId: "mac-2",
             sourceDeviceName: "Mac Studio",
             sourcePlatform: "macos",
+            targetDeviceId: "mac-test",
             createdAtMs: 6_000,
             expiresAtMs: 9_999_999_999_000
         )
         let applied = await workspace.applyReturnResultHandoff(returned)
         XCTAssertTrue(applied)
+        var orphan = returned
+        orphan.targetConversationId = UUID().uuidString
+        let appliedOrphan = await workspace.applyReturnResultHandoff(orphan)
+        XCTAssertFalse(appliedOrphan)
+        XCTAssertEqual(workspace.selectedID, newConvID)
         let updatedOrig = try XCTUnwrap(workspace.conversations.first(where: { $0.id == origConv.id }))
         let card = try XCTUnwrap(updatedOrig.messages.last?.crossDeviceCard)
         XCTAssertEqual(card.kind, .result)

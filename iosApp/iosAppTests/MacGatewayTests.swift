@@ -165,7 +165,7 @@ struct MacGatewayTests {
                                           source: .notification, role: .cloud, refreshAfterDecision: false)
         #expect(!accepted)
         #expect(store.notice?.text == "请在 App 前台核对批准")
-        #expect(!store.localApprovalOnlyCallIds.contains("foreground-only"))
+        #expect(!store.wasRejectedAsLocalOnly(sessionKey: sharedKey, toolCallId: "foreground-only"))
     }
 
     @Test @MainActor func restoresPersistedPairingWhenKeychainBecomesReadableAfterColdLaunch() throws {

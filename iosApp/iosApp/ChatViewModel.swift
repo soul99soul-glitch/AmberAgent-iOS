@@ -183,7 +183,7 @@ final class ChatViewModel {
         set { currentRun.state.pendingIshHandoffApproval = newValue }
     }
     var pendingMcpApproval: McpToolApprovalRequest? {
-        get { currentRun.state.pendingMcpApproval }
+        get { currentRun.state.pendingMcpApproval ?? IOSChatBackgroundGenerationCoordinator.shared.egressApprovals.request(for: currentConversationId?.toHexDashString()) }
         set { currentRun.state.pendingMcpApproval = newValue }
     }
     var pendingCouncilApproval: CouncilToolApprovalRequest? {

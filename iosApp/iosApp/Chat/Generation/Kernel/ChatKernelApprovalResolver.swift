@@ -362,10 +362,11 @@ final class ChatKernelApprovalResolver {
                 allow: allow,
                 approvalRequest: request
             )
-        case .mcp:
+        case .mcp(let approval):
             return await runtime.finishMcpApproval(
                 pending: pending,
                 allow: allow,
+                egressAuthorization: approval.egressAuthorization,
                 preparedSkillImport: candidates.skillImport,
                 preparedSoulImport: candidates.soulImport,
                 preparedMcpImport: candidates.mcpImport

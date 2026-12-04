@@ -79,7 +79,7 @@ import Observation
     var lastUnifiedSyncSummary: String? = nil
     @ObservationIgnored weak var boundPersonalTodoStore: DesktopPersonalTodoStore?
     @ObservationIgnored var activeConversationHandoffProvider: (@MainActor () -> HandoffCreateRequest?)? = nil
-    @ObservationIgnored var activeConversationFullHandoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?, _ conversationId: String?) async -> CrossDeviceHandoffCreateRequest?)? = nil
+    @ObservationIgnored var activeConversationFullHandoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?, _ conversationId: String?, _ kind: DesktopHandoffKind) async -> CrossDeviceHandoffCreateRequest?)? = nil
     /// P0 Cross-Device Unified Contract state (404 degradation, inbox polling, recent activities, card insertion).
     var cloudFeatureAvailability = CrossDeviceCloudFeatureAvailability()
     var unifiedIncomingHandoffs: [DesktopUnifiedHandoffItem] = []

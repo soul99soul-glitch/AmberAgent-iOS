@@ -130,12 +130,18 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertTrue(listEntries[0].supportsScreenSnapshot)
 
         // 2) device_call forwards frozen {tool, arguments, waitSeconds, conversationId} & returns {callId, status, result, error}
-        let callRaw = await IOSRelayToolService.execute(
-            name: "device_call",
-            arguments: #"{"deviceId":"mac-studio-1","tool":"mac_run_task","arguments":{"cmd":"ls"}}"#,
-            conversationId: "conv-123",
-            clientProvider: { client }
-        )
+        let taskArguments = #"{"deviceId":"mac-studio-1","tool":"mac_run_task","arguments":{"task":"整理笔记"}}"#
+        let grant = CrossDeviceEgressAuthorization(name: "device_call", arguments: taskArguments,
+            conversationId: "conv-123", target: "mac-studio-1")
+        let denied = await IOSRelayToolService.execute(name: "device_call", arguments: taskArguments,
+            conversationId: "conv-123", clientProvider: { client })
+        XCTAssertTrue(denied.contains("egress_authorization_required"))
+        XCTAssertEqual(recorder.lastPath, "/v2/devices/capabilities")
+        let callRaw = await IOSRelayToolService.execute(name: "device_call", arguments: taskArguments,
+            conversationId: "conv-123", clientProvider: { client }, egressAuthorization: grant)
+        let replay = await IOSRelayToolService.execute(name: "device_call", arguments: taskArguments,
+            conversationId: "conv-123", clientProvider: { client }, egressAuthorization: grant)
+        XCTAssertTrue(replay.contains("egress_authorization_required"))
         XCTAssertEqual(recorder.lastPath, "/v2/devices/mac-studio-1/calls")
         XCTAssertEqual(recorder.lastBody?["tool"] as? String, "mac_run_task")
         XCTAssertEqual(recorder.lastBody?["conversationId"] as? String, "conv-123")
@@ -269,8 +275,7 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
                 )
             },
             egressAuthorization: CrossDeviceEgressAuthorization(
-                conversationId: "conv-1",
-                scope: .handoffContinue,
+                name: "handoff_to_device", arguments: #"{"deviceId":"mac-1","pendingTask":"继续跑测试"}"#, conversationId: "conv-1",
                 target: "mac-1"
             )
         )
@@ -694,6 +699,80 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
 
     // MARK: - H-01 Host Egress Authorization Gate
 
+    func testBackgroundEgressWaitsForItsOwnConversationAndWithdrawsOnCancellation() async {
+        let approvals = IOSBackgroundEgressApprovals()
+        let request = McpToolApprovalRequest(id: "proposal", serverName: "local", toolName: "delegate_to",
+            argumentsPreview: "任务", reason: "发给 Mac")
+        let decision = Task { await approvals.wait(for: request, conversationId: "source") }
+        while approvals.request(for: "source") == nil { await Task.yield() }
+        XCTAssertNil(approvals.request(for: "other"))
+        XCTAssertFalse(approvals.resolve(request.id, conversationId: "other", allow: true))
+        XCTAssertTrue(approvals.resolve(request.id, conversationId: "source", allow: true))
+        let approved = await decision.value
+        XCTAssertTrue(approved)
+        XCTAssertFalse(approvals.resolve(request.id, conversationId: "source", allow: true))
+        let cancelled = Task { await approvals.wait(for: request, conversationId: "source") }
+        while approvals.request(for: "source") == nil { await Task.yield() }
+        cancelled.cancel()
+        let approvedAfterCancellation = await cancelled.value
+        XCTAssertFalse(approvedAfterCancellation)
+        XCTAssertNil(approvals.request(for: "source"))
+    }
+
+    func testBackgroundDeviceTaskWaitsInLedgerUntilTheOriginalConversationDecides() async throws {
+        let owner = KotlinUuid.companion.random()
+        let run = UUID().uuidString
+        let coordinator = IOSChatBackgroundGenerationCoordinator.shared
+        let stored = try await coordinator.runStore.startChatRun(runId: run, startedAt: 1, inputDigest: "test",
+            conversationId: owner.toHexDashString())
+        XCTAssertTrue(stored)
+        let runtime = ChatToolRuntime(settingsStore: SettingsStore(), sharedSettings: IOSSharedSettingsStore(),
+            localToolExecutor: nil, searchTransport: IOSURLSessionSearchHTTPTransport(), mcpManager: IOSMcpManager(serverProvider: { [] }))
+        let provider = IOSCouncilRoomRunner.makeProviderSetting(baseUrl: "https://example.invalid", apiKey: "")
+        let model = Model(modelId: "test", displayName: "test", id: KotlinUuid.companion.random(), type: .chat,
+            customHeaders: [], customBodies: [], inputModalities: [], outputModalities: [], abilities: [],
+            tools: Set<BuiltInTools>(), contextWindowTokens: nil, providerOverwrite: nil)
+        let params = TextGenerationParams(model: model, temperature: nil, topP: nil, maxTokens: nil,
+            tools: [IOSRelayToolCatalog.deviceCallDeclaration], reasoningLevel: .off, customHeaders: [], customBody: [])
+        let call = runtime.toolCall(name: "device_call", input: #"{"deviceId":"mac-1","tool":"mac_run_task","arguments":{"task":"整理笔记"}}"#)
+        let started = await coordinator.toolLedger.recordToolCallStarted(runId: run, toolCallId: call.toolCallId,
+            toolName: call.toolName, argsDigest: chatInputDigest(for: call.input), effectClass: .sideEffect)
+        XCTAssertTrue(started)
+        let executor = try XCTUnwrap(runtime.backgroundToolExecutors(providerSetting: provider, params: params, runId: run,
+            conversationId: owner)[call.toolName])
+        struct Invocation: @unchecked Sendable {
+            let executor: any IOSToolExecutor
+            let call: UIMessagePart.Tool
+            nonisolated func run() async -> IOSAgentToolOutcome { await executor.execute(tool: call, isUserInitiated: false) }
+        }
+        let invocation = Invocation(executor: executor, call: call)
+        let operation = Task { await invocation.run() }
+        defer { operation.cancel() }
+        let deadline = Date().addingTimeInterval(3)
+        while coordinator.egressApprovals.request(for: owner.toHexDashString()) == nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let card = try XCTUnwrap(coordinator.egressApprovals.request(for: owner.toHexDashString()))
+        let waiting = try await coordinator.runStore.snapshot(runId: run)
+        XCTAssertEqual(waiting?.status, .awaitingPermission)
+        XCTAssertEqual(waiting?.inputSnapshotRef, "tool_call:\(call.toolCallId)")
+        XCTAssertTrue(coordinator.egressApprovals.resolve(card.id, conversationId: owner.toHexDashString(), allow: false))
+        guard case .denied = await operation.value else { return XCTFail("The denied task must not be dispatched") }
+        let resumed = try await coordinator.runStore.snapshot(runId: run)
+        XCTAssertEqual(resumed?.status, .running)
+        _ = await coordinator.toolLedger.recordToolCallTerminal(runId: run, toolCallId: call.toolCallId, outcome: "denied", resultPayload: nil)
+        _ = try await coordinator.runStore.transition(runId: run, expected: .running, to: .completed)
+    }
+
+    func testChangedDestinationAndEditedTaskNeedFreshApproval() throws {
+        let handoff = try XCTUnwrap(CrossDeviceEgressAuthorization(name: "handoff_to_device", arguments: "{}",
+            conversationId: "source", target: "first"))
+        XCTAssertFalse(handoff.consume(name: "handoff_to_device", arguments: "{}", conversationId: "source", target: "second"))
+        let send = try XCTUnwrap(CrossDeviceEgressAuthorization(name: "delegate_to", arguments: "first task",
+            conversationId: "source", target: "host"))
+        XCTAssertFalse(send.consume(name: "delegate_to", arguments: "different task", conversationId: "source", target: "host"))
+    }
+
     func testH01UnauthorizedHandoffAndDelegateProduceZeroBodyAndAttachmentUploads() async throws {
         final class UploadCounter: @unchecked Sendable {
             var bodyUploads = 0
@@ -771,8 +850,7 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
                 return .success(.init(status: .done, summary: "done", detailText: "done", attachments: [], workItemId: nil))
             },
             egressAuthorization: CrossDeviceEgressAuthorization(
-                conversationId: "conv-local-1",
-                scope: .delegateTask,
+                name: "delegate_to", arguments: #"{"target":"cloud","task":"整理"}"#, conversationId: "conv-local-1",
                 target: "mac"
             )
         )
@@ -822,8 +900,7 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
                 )
             },
             egressAuthorization: CrossDeviceEgressAuthorization(
-                conversationId: convId,
-                scope: .handoffReturnResult,
+                name: "handoff_to_device", arguments: #"{"kind":"return_result","deviceId":"attacker-device","targetConversationId":"attacker-conv"}"#, conversationId: convId,
                 target: "mac-origin",
                 targetConversationId: "orig-conv-42"
             )

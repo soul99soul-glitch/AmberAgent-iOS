@@ -462,10 +462,8 @@ struct MacGatewaySettingsView: View {
         let peers = otherOnlineDevices
         if peers.count == 1 {
             initiateConversationHandoff(targetDeviceId: peers[0].deviceId)
-        } else if peers.count > 1 {
-            presentingHandoffTargetPicker = true
         } else {
-            initiateConversationHandoff(targetDeviceId: nil)
+            presentingHandoffTargetPicker = true
         }
     }
 

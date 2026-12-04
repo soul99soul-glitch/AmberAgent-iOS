@@ -265,6 +265,15 @@ extension MacGatewayStore {
         hasCloudConnection && cloudFeatureAvailability.deviceCallsSupported && onlineCloudMacDevice != nil
     }
 
+    func delegationTarget(_ target: String?) -> (id: String?, name: String?) {
+        if target == "mac", shouldRouteMacThroughCloud, let mac = onlineCloudMacDevice {
+            return (mac.deviceId, mac.deviceName)
+        }
+        guard target == "mac" || target == "cloud" else { return (nil, nil) }
+        let connection = slot(for: target == "mac" ? .mac : .cloud).connection
+        return (connection?.gatewayId, connection?.name)
+    }
+
     /// Whether the composer & delegation surfaces can target Mac (either via Cloud Mac device or legacy direct Mac slot).
     var hasEffectiveMacTarget: Bool {
         hasMacConnection || shouldRouteMacThroughCloud

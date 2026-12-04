@@ -273,6 +273,47 @@ class Wave2CrossDeviceTest {
     }
 
     @Test
+    fun ordinaryApprovalsHonorNativePlatformAndRouteContracts() = testApplication {
+        val state = CloudGatewayState(tempDir("ordinary-native"))
+        application { configureCloudGateway(state) }
+        state.registerDecisionListener { _, _, _ -> true }
+        for ((platform, level) in listOf("android" to "L1", "harmony" to "L2")) {
+            val (_, token) = pairDevice(state, platform, platform)
+            for (legacy in listOf(true, false)) {
+                val callId = "call-$platform-$legacy"
+                val key = "amber:run-$callId"
+                state.upsertSession(SessionDto(key = key, subject = "普通操作", state = "waiting", updatedAt = 1.0,
+                    pendingApproval = PendingApprovalDto(toolCallId = callId, tool = "workspace_file_read", detail = "",
+                        highRisk = false, riskLevel = level)))
+                if (legacy) {
+                    val body = """{"sessionKey":"$key","toolCallId":"$callId","allow":true}"""
+                    val background = client.post("/v1/amber/decision") {
+                        header(HttpHeaders.Authorization, "Bearer $token")
+                        contentType(ContentType.Application.Json)
+                        setBody(body)
+                    }
+                    assertEquals(HttpStatusCode.Forbidden, background.status)
+                    val foreground = client.post("/v1/amber/decision") {
+                        header(HttpHeaders.Authorization, "Bearer $token")
+                        header("X-Amber-Trusted-Foreground", "true")
+                        header("X-Amber-Biometric-Verified", "true")
+                        contentType(ContentType.Application.Json)
+                        setBody(body)
+                    }
+                    assertEquals(HttpStatusCode.OK, foreground.status)
+                } else {
+                    val response = client.post("/v2/approvals/$callId/resolve") {
+                        header(HttpHeaders.Authorization, "Bearer $token")
+                        contentType(ContentType.Application.Json)
+                        setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+                    }
+                    assertEquals(HttpStatusCode.OK, response.status)
+                }
+            }
+        }
+    }
+
+    @Test
     fun h02SuspendsRemoteL3SelfDeclaredHeadersBlocksLinuxSurfaceForgeAndPreservesDenyAndLocal() = testApplication {
         val nowSec = 1_765_000_000.0
         val dir = tempDir("w2-h02-containment")
@@ -290,6 +331,15 @@ class Wave2CrossDeviceTest {
         val linuxDevice = state.findDeviceById(linuxPair.deviceId)!!
         assertEquals(false, linuxDevice.trustedApprovalSurface)
         assertEquals(false, state.isTrustedNativeApprovalSurface(linuxDevice))
+
+        for (platform in listOf("android", "harmony")) {
+            for (requested in listOf(null, true, false)) {
+                val pair = state.pairDevice(state.issuePairingTicket(), platform, platform,
+                    trustedApprovalSurface = requested) as CloudGatewayState.PairResult.Success
+                val device = state.findDeviceById(pair.deviceId)!!
+                assertEquals(requested != false, state.isTrustedNativeApprovalSurface(device))
+            }
+        }
 
         val decisions = mutableListOf<Triple<String, String, Boolean>>()
         state.registerDecisionListener { sessionKey, toolCallId, allow ->

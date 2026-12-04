@@ -485,7 +485,7 @@ enum IOSRelayToolCatalog {
               "additionalProperties": false
             }
             """,
-            effectClass: "idempotent",
+            effectClass: "side_effect",
             needsApproval: true,
             allowsAutoApproval: false
         )
@@ -835,6 +835,10 @@ enum IOSRelayToolService {
                 guard let deviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceId.isEmpty,
                       let tool = (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !tool.isEmpty else {
                     return encodeJSON(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "invalid_args", "message": "缺少 deviceId 或 tool 参数"]])
+                }
+                if tool == "mac_run_task",
+                   egressAuthorization?.consume(name: name, arguments: arguments, conversationId: conversationId, target: deviceId, pairingDeviceId: store.connection?.deviceId) != true {
+                    return encodeJSON(["ok": false, "status": "pending_confirmation", "error": "egress_authorization_required"])
                 }
                 let rawArgs = (args["arguments"] as? [String: Any]) ?? [:]
                 let jsonArgs = rawArgs.mapValues(CrossDeviceJSONValue.fromAny)
@@ -1186,7 +1190,10 @@ enum IOSRelayToolService {
                     }
                     targetDeviceId = origin.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
                     let originConv = origin.sourceConversationId.trimmingCharacters(in: .whitespacesAndNewlines)
-                    targetConversationId = originConv.isEmpty ? nil : originConv
+                    guard !originConv.isEmpty else {
+                        return encodeJSON(["ok": false, "error": "missing_origin", "message": "找不到接力来源对话"])
+                    }
+                    targetConversationId = originConv
                 } else if targetDeviceId == nil {
                     let selfId = store.connection?.deviceId
                     let onlinePeers = store.pairedDevicesCapabilities.filter { $0.live && $0.deviceId != selfId }
@@ -1199,16 +1206,8 @@ enum IOSRelayToolService {
 
                 // H-01: Require explicit host authorization bound to this conversation, scope, and target
                 // BEFORE reading local conversation history or uploading any attachments.
-                let egressScope: CrossDeviceEgressAuthorization.Scope = (kind == "return_result")
-                    ? .handoffReturnResult
-                    : .handoffContinue
-                guard let egressAuthorization,
-                      egressAuthorization.permits(
-                        conversationId: conversationId,
-                        scope: egressScope,
-                        target: targetDeviceId,
-                        targetConversationId: targetConversationId
-                      ) else {
+                guard egressAuthorization?.consume(name: name, arguments: arguments, conversationId: conversationId,
+                    target: targetDeviceId, targetConversationId: targetConversationId, pairingDeviceId: store.connection?.deviceId) == true else {
                     return encodeJSON([
                         "ok": false,
                         "status": "pending_confirmation",
@@ -1277,12 +1276,8 @@ enum IOSRelayToolService {
                 }
                 // H-01: Require host authorization bound to this conversation and delegation target
                 // BEFORE sending delegation text to Cloud or Mac.
-                guard let egressAuthorization,
-                      egressAuthorization.permits(
-                        conversationId: conversationId,
-                        scope: .delegateTask,
-                        target: rawTarget
-                      ) else {
+                guard egressAuthorization?.consume(name: name, arguments: arguments, conversationId: conversationId,
+                    target: store.delegationTarget(rawTarget).id, pairingDeviceId: store.connection?.deviceId) == true else {
                     return encodeJSON([
                         "ok": false,
                         "status": "pending_confirmation",

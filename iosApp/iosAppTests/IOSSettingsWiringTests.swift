@@ -5,7 +5,7 @@ import SwiftUI
 
 final class IOSSettingsWiringTests: XCTestCase {
     @MainActor
-    func testAutoExpandThinkingIsPersistedAndWiredToAllReasoningCards() throws {
+    func testAutoExpandThinkingSettingIsPersistedAndReadByRenderPreferences() throws {
         let suite = "AutoExpandThinking-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -18,11 +18,10 @@ final class IOSSettingsWiringTests: XCTestCase {
         XCTAssertTrue(AppStorage(wrappedValue: true, key, store: defaults).wrappedValue)
 
         let settings = try source("iosApp/DisplayFontSettingsView.swift")
-        let bubble = try source("iosApp/Chat/Message/MessageBubbleView.swift")
-        let prefs = try source("iosApp/AmberDesignSystem.swift")
         XCTAssertTrue(settings.contains("@AppStorage(IOSDisplayPreferenceKeys.autoExpandThinking) private var autoExpandThinking = true"))
-        XCTAssertTrue(bubble.contains("IOSChatRenderPreferences.shared"))
-        XCTAssertTrue(prefs.contains("key: IOSDisplayPreferenceKeys.autoExpandThinking, defaultValue: true"))
+        XCTAssertTrue(IOSChatRenderPreferences.effectiveAutoExpandThinking(defaults: defaults))
+        preference.wrappedValue = false
+        XCTAssertFalse(IOSChatRenderPreferences.effectiveAutoExpandThinking(defaults: defaults))
         let section = try XCTUnwrap(settings.range(of: "private var messageSection"))
         let nextSection = try XCTUnwrap(settings.range(of: "private var activitySection"))
         XCTAssertTrue(settings[section.lowerBound..<nextSection.lowerBound].contains("自动展开思考内容"))
@@ -280,7 +279,8 @@ final class IOSSettingsWiringTests: XCTestCase {
         XCTAssertTrue(send.contains("composerInputController.committedText()"))
         let dismiss = try XCTUnwrap(send.range(of: "dismissKeyboard()"))
         XCTAssertLessThan(dispatch.lowerBound, dismiss.lowerBound)
-        XCTAssertTrue(send[dispatch.upperBound...].contains("dismissKeyboard()"))
+        // Dismissal is the last statement inside the successful send branch, including quoted replies.
+        XCTAssertTrue(send[dismiss.upperBound...].drop(while: { $0.isWhitespace }).hasPrefix("}\n    }"))
         let cloud = try XCTUnwrap(chat.range(of: #"ChatUserSendEntranceGate.arm("\(scopedDraft == nil ? "cloud" : "unified")-user:\(submission.requestId)")"#))
         XCTAssertTrue(chat[cloud.upperBound...].drop(while: { $0.isWhitespace }).hasPrefix("dismissKeyboard()"))
         XCTAssertTrue(chat.contains("return viewModel.composerSendBlockReason(for: text) == nil"))
