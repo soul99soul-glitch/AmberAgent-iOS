@@ -486,8 +486,8 @@ enum IOSRelayToolCatalog {
             }
             """,
             effectClass: "idempotent",
-            needsApproval: false,
-            allowsAutoApproval: true
+            needsApproval: true,
+            allowsAutoApproval: false
         )
     }
 
@@ -507,8 +507,8 @@ enum IOSRelayToolCatalog {
             }
             """,
             effectClass: "side_effect",
-            needsApproval: false,
-            allowsAutoApproval: true
+            needsApproval: true,
+            allowsAutoApproval: false
         )
     }
 
@@ -796,7 +796,8 @@ enum IOSRelayToolService {
         cardInserter: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil,
         handoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?) async -> CrossDeviceHandoffCreateRequest?)? = nil,
         delegateExecutor: (@MainActor (_ target: String, _ task: String, _ conversationId: String?) async -> Result<DelegateExecutionOutcome, Error>)? = nil,
-        clipboardWriter: ((String) -> Void)? = nil
+        clipboardWriter: ((String) -> Void)? = nil,
+        egressAuthorization: CrossDeviceEgressAuthorization? = nil
     ) async -> String {
         let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any]) ?? [:]
         let resolvedInserter = cardInserter ?? store.activeCrossDeviceCardInserter
@@ -1171,18 +1172,22 @@ enum IOSRelayToolService {
                 let kind = (rawKind == "return_result") ? "return_result" : "continue"
                 let rawDeviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 var targetDeviceId = (rawDeviceId?.isEmpty == false) ? rawDeviceId : nil
-                let rawTargetConvId = (args["targetConversationId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                var targetConversationId = (rawTargetConvId?.isEmpty == false) ? rawTargetConvId : nil
+                var targetConversationId: String? = nil
                 let rawPendingTask = (args["pendingTask"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let pendingTask = (rawPendingTask?.isEmpty == false) ? rawPendingTask : nil
 
-                // Phase 2 §1.3: Auto-fill origin pointer for `return_result`, or pre-select the sole online peer for `continue`.
-                if kind == "return_result",
-                   let convId = conversationId,
-                   let origin = IOSHandoffOriginStore.origin(for: convId) {
-                    targetDeviceId = origin.sourceDeviceId.isEmpty ? nil : origin.sourceDeviceId
-                    targetConversationId = origin.sourceConversationId.isEmpty ? nil : origin.sourceConversationId
-                } else if kind == "continue" && targetDeviceId == nil {
+                // Phase 2 §1.3 & H-01: `return_result` MUST bind strictly to the stored origin device & conversation
+                // (never letting model arguments redirect it); `continue` pre-selects the sole online peer if omitted.
+                if kind == "return_result" {
+                    guard let convId = conversationId,
+                          let origin = IOSHandoffOriginStore.origin(for: convId),
+                          !origin.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        return encodeJSON(["ok": false, "error": "missing_origin", "message": "找不到接力来源，无法把结果带回原设备"])
+                    }
+                    targetDeviceId = origin.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let originConv = origin.sourceConversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    targetConversationId = originConv.isEmpty ? nil : originConv
+                } else if targetDeviceId == nil {
                     let selfId = store.connection?.deviceId
                     let onlinePeers = store.pairedDevicesCapabilities.filter { $0.live && $0.deviceId != selfId }
                     if onlinePeers.count == 1 {
@@ -1192,8 +1197,24 @@ enum IOSRelayToolService {
                     }
                 }
 
-                if kind == "return_result", targetDeviceId == nil {
-                    return encodeJSON(["ok": false, "error": "missing_origin", "message": "找不到接力来源，无法把结果带回原设备"])
+                // H-01: Require explicit host authorization bound to this conversation, scope, and target
+                // BEFORE reading local conversation history or uploading any attachments.
+                let egressScope: CrossDeviceEgressAuthorization.Scope = (kind == "return_result")
+                    ? .handoffReturnResult
+                    : .handoffContinue
+                guard let egressAuthorization,
+                      egressAuthorization.permits(
+                        conversationId: conversationId,
+                        scope: egressScope,
+                        target: targetDeviceId,
+                        targetConversationId: targetConversationId
+                      ) else {
+                    return encodeJSON([
+                        "ok": false,
+                        "status": "pending_confirmation",
+                        "error": "egress_authorization_required",
+                        "message": "需要确认目标设备与发送范围后，才能发送本机对话内容。"
+                    ])
                 }
                 var request = if let handoffProvider {
                     await handoffProvider(targetDeviceId, pendingTask)
@@ -1204,7 +1225,7 @@ enum IOSRelayToolService {
                     if kind == "return_result" {
                         built.kind = "return_result"
                         if let targetDeviceId { built.targetDeviceId = targetDeviceId }
-                        if let targetConversationId { built.targetConversationId = targetConversationId }
+                        built.targetConversationId = targetConversationId
                     } else {
                         built.kind = "continue"
                         if let targetDeviceId { built.targetDeviceId = targetDeviceId }
@@ -1253,6 +1274,21 @@ enum IOSRelayToolService {
                       let task = (args["task"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !task.isEmpty else {
                     return encodeJSON(["ok": false, "error": "invalid_args", "message": "请提供 target（mac 或 cloud）和 task"])
+                }
+                // H-01: Require host authorization bound to this conversation and delegation target
+                // BEFORE sending delegation text to Cloud or Mac.
+                guard let egressAuthorization,
+                      egressAuthorization.permits(
+                        conversationId: conversationId,
+                        scope: .delegateTask,
+                        target: rawTarget
+                      ) else {
+                    return encodeJSON([
+                        "ok": false,
+                        "status": "pending_confirmation",
+                        "error": "egress_authorization_required",
+                        "message": "需要确认目标端与任务内容后，才能委派到远端执行。"
+                    ])
                 }
                 let targetLabel = rawTarget == "mac" ? "Mac" : "云端"
                 let execResult: Result<DelegateExecutionOutcome, Error>

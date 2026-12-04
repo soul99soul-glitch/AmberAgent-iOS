@@ -488,21 +488,55 @@ extension DesktopWorkspace {
         do {
             let isSpecialistBotSession = specialistBots.find(conversationID: conversationID) != nil
             let executeVoiceCall = isSpecialistBotSession ? nil : voiceCallExecutor(for: conversationID)
-            let executeRelayTool: (@MainActor @Sendable (String, String) async -> String)?
+            let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
+            let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?))?
             if cloudSelf != nil {
                 let ownerHex = conversationID.uuidString.lowercased()
-                executeRelayTool = { [weak self] toolName, argsJSON in
+                executeRelayTool = { [weak self] toolName, argsJSON, egressAuthorization in
                     guard let store = self?.cloudSelf else {
                         return #"{"ok":false,"error":"cloud_not_paired"}"#
                     }
                     return await store.executeRelayAgentTool(
                         name: toolName,
                         argumentsJSON: argsJSON,
-                        conversationId: ownerHex
+                        conversationId: ownerHex,
+                        egressAuthorization: egressAuthorization
                     )
+                }
+                resolveEgressTarget = { [weak self] toolName, argsJSON in
+                    guard let store = self?.cloudSelf,
+                          toolName == CrossDeviceToolNames.handoffToDevice else {
+                        return (nil, nil, nil)
+                    }
+                    let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8))) as? [String: Any] ?? [:]
+                    let rawKind = (args["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if rawKind == DesktopHandoffKind.returnResult.rawValue {
+                        if let pointer = DesktopHandoffSourcePointer.pointer(for: conversationID, defaults: store.defaults) {
+                            let sourceId = pointer.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let resolvedId = sourceId.isEmpty ? nil : sourceId
+                            let sourceConv = pointer.sourceConversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let sourceName = pointer.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let resolvedName = sourceName.isEmpty
+                                ? resolvedId.flatMap { id in store.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName }
+                                : sourceName
+                            return (resolvedId, resolvedName, sourceConv.isEmpty ? nil : sourceConv)
+                        }
+                        return (nil, nil, nil)
+                    }
+                    let explicit = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    var resolvedId = (explicit?.isEmpty == false) ? explicit : nil
+                    if resolvedId == nil {
+                        let otherOnline = store.pairedDevicesCapabilities.filter { $0.live && $0.deviceId != store.connection?.deviceId }
+                        if otherOnline.count == 1 { resolvedId = otherOnline[0].deviceId }
+                    }
+                    let displayName = resolvedId.flatMap { id in
+                        store.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
+                    }
+                    return (resolvedId, displayName, nil)
                 }
             } else {
                 executeRelayTool = nil
+                resolveEgressTarget = nil
             }
             let relayHop = DesktopBotCollaborationCoordinator.extractRelayHop(from: resolvedUserMessage)
             let run = try provider.start(
@@ -570,6 +604,7 @@ extension DesktopWorkspace {
                     },
                     executeVoiceCall: executeVoiceCall,
                     executeRelayTool: executeRelayTool,
+                    resolveEgressTarget: resolveEgressTarget,
                     onlineDevicesForToolSpecs: cloudSelf?.pairedDevicesCapabilities ?? []
                 )
             )

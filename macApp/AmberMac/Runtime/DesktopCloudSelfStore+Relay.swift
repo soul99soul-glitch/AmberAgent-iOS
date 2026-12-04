@@ -106,7 +106,8 @@ import Foundation
         conversationId: String? = nil,
         cardInserter: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil,
         handoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?) async -> CrossDeviceHandoffCreateRequest?)? = nil,
-        delegateExecutor: (@MainActor (_ target: String, _ task: String, _ conversationId: String?) async -> Result<(status: CrossDeviceCard.Status, summary: String, detailText: String, attachments: [CrossDeviceCardAttachment]), Error>)? = nil
+        delegateExecutor: (@MainActor (_ target: String, _ task: String, _ conversationId: String?) async -> Result<(status: CrossDeviceCard.Status, summary: String, detailText: String, attachments: [CrossDeviceCardAttachment]), Error>)? = nil,
+        egressAuthorization: CrossDeviceEgressAuthorization? = nil
     ) async -> String {
         let args = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any]) ?? [:]
         let encoder = JSONEncoder()
@@ -356,22 +357,50 @@ import Foundation
                 let rawKind = (args["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let handoffKind: DesktopHandoffKind = rawKind == DesktopHandoffKind.returnResult.rawValue ? .returnResult : .continue
                 var rawDeviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                var targetConversationId = (args["targetConversationId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                if handoffKind == .returnResult,
-                   let convHex = conversationId,
-                   let convUUID = UUID(uuidString: convHex),
-                   let pointer = DesktopHandoffSourcePointer.pointer(for: convUUID, defaults: defaults) {
-                    if rawDeviceId?.isEmpty != false { rawDeviceId = pointer.sourceDeviceId }
-                    if targetConversationId?.isEmpty != false { targetConversationId = pointer.sourceConversationId }
-                }
-                if handoffKind == .continue, rawDeviceId?.isEmpty != false {
+                var targetConversationId: String? = nil
+                // H-01: `return_result` MUST bind strictly to the stored origin pointer (device & conversation);
+                // never allow model arguments to redirect or forge the return destination.
+                if handoffKind == .returnResult {
+                    guard let convHex = conversationId,
+                          let convUUID = UUID(uuidString: convHex),
+                          let pointer = DesktopHandoffSourcePointer.pointer(for: convUUID, defaults: defaults),
+                          !pointer.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        return encodeResult(["ok": false, "error": "missing_origin", "message": "找不到接力来源，无法把结果带回原设备"])
+                    }
+                    rawDeviceId = pointer.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let originConv = pointer.sourceConversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    targetConversationId = originConv.isEmpty ? nil : originConv
+                } else if rawDeviceId?.isEmpty != false {
                     let otherOnline = pairedDevicesCapabilities.filter { $0.live && $0.deviceId != connection?.deviceId }
-                    if otherOnline.count == 1 { rawDeviceId = otherOnline[0].deviceId }
+                    if otherOnline.count == 1 {
+                        rawDeviceId = otherOnline[0].deviceId
+                    } else if otherOnline.count > 1 {
+                        return encodeResult(["ok": false, "error": "target_required", "message": "请选择一台设备接力"])
+                    }
                 }
                 let targetDeviceId = (rawDeviceId?.isEmpty == false) ? rawDeviceId : nil
                 let resolvedTargetConvId = (targetConversationId?.isEmpty == false) ? targetConversationId : nil
                 let rawPending = (args["pendingTask"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let pendingTask = (rawPending?.isEmpty == false) ? rawPending : nil
+                // H-01: Require explicit host authorization bound to this conversation, scope, and target
+                // BEFORE reading local conversation history or uploading any attachments.
+                let egressScope: CrossDeviceEgressAuthorization.Scope = (handoffKind == .returnResult)
+                    ? .handoffReturnResult
+                    : .handoffContinue
+                guard let egressAuthorization,
+                      egressAuthorization.permits(
+                        conversationId: conversationId,
+                        scope: egressScope,
+                        target: targetDeviceId,
+                        targetConversationId: resolvedTargetConvId
+                      ) else {
+                    return encodeResult([
+                        "ok": false,
+                        "status": "pending_confirmation",
+                        "error": "egress_authorization_required",
+                        "message": "需要确认目标设备与发送范围后，才能发送本机对话内容。"
+                    ])
+                }
                 let baseRequest = if let handoffProvider {
                     await handoffProvider(targetDeviceId, pendingTask)
                 } else {
@@ -420,6 +449,21 @@ import Foundation
                 let targetLabel = rawTarget == "mac" ? "Mac" : "云端"
                 guard let conversationId, !conversationId.isEmpty else {
                     return encodeResult(["ok": false, "error": "missing_conversation", "message": "请先打开一个对话再委派任务"])
+                }
+                // H-01: Require explicit host authorization bound to this conversation and target
+                // BEFORE emitting delegation text.
+                guard let egressAuthorization,
+                      egressAuthorization.permits(
+                        conversationId: conversationId,
+                        scope: .delegateTask,
+                        target: rawTarget
+                      ) else {
+                    return encodeResult([
+                        "ok": false,
+                        "status": "pending_confirmation",
+                        "error": "egress_authorization_required",
+                        "message": "需要确认目标端与任务内容后，才能委派到远端执行。"
+                    ])
                 }
                 let requestId = UUID().uuidString.lowercased()
                 let execOutcome: Result<(status: CrossDeviceCard.Status, summary: String, detailText: String, attachments: [CrossDeviceCardAttachment]), Error>

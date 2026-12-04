@@ -27,7 +27,8 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         }
 
         XCTAssertEqual(byName["device_list"]?.needsApproval, false)
-        XCTAssertEqual(byName["handoff_to_device"]?.needsApproval, false)
+        XCTAssertEqual(byName["handoff_to_device"]?.needsApproval, true)
+        XCTAssertEqual(byName["delegate_to"]?.needsApproval, true)
         XCTAssertEqual(byName["device_screen_snapshot"]?.needsApproval, true)
         XCTAssertEqual(byName["device_send_file"]?.needsApproval, true)
 
@@ -316,5 +317,138 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
             ]
         )
         XCTAssertEqual(req.messages.map(\.role), ["user", "assistant"])
+    }
+
+    // MARK: - H-01 Host Egress Authorization Gate
+
+    func testH01MacUnauthorizedHandoffAndDelegateProduceZeroUploadsAndHistoryReads() async throws {
+        let suite = "test.h01.mac.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults
+        )
+        var historyReads = 0
+        var delegateCalls = 0
+        let convId = UUID().uuidString.lowercased()
+
+        let handoffOut = await store.executeRelayAgentTool(
+            name: CrossDeviceToolNames.handoffToDevice,
+            argumentsJSON: #"{"deviceId":"ios-1","pendingTask":"继续处理"}"#,
+            conversationId: convId,
+            handoffProvider: { _, _ -> CrossDeviceHandoffCreateRequest? in
+                historyReads += 1
+                return nil
+            }
+        )
+        let handoffObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(handoffOut.utf8)) as? [String: Any])
+        XCTAssertEqual(handoffObj["ok"] as? Bool, false)
+        XCTAssertEqual(handoffObj["status"] as? String, "pending_confirmation")
+        XCTAssertEqual(handoffObj["error"] as? String, "egress_authorization_required")
+
+        let delegateOut = await store.executeRelayAgentTool(
+            name: CrossDeviceToolNames.delegateTo,
+            argumentsJSON: #"{"target":"cloud","task":"把本机聊天摘要发去云端"}"#,
+            conversationId: convId,
+            delegateExecutor: { _, _, _ in
+                delegateCalls += 1
+                return .success((status: .done, summary: "done", detailText: "done", attachments: []))
+            }
+        )
+        let delegateObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(delegateOut.utf8)) as? [String: Any])
+        XCTAssertEqual(delegateObj["ok"] as? Bool, false)
+        XCTAssertEqual(delegateObj["status"] as? String, "pending_confirmation")
+        XCTAssertEqual(delegateObj["error"] as? String, "egress_authorization_required")
+
+        XCTAssertEqual(historyReads, 0)
+        XCTAssertEqual(delegateCalls, 0)
+
+        // Authorized delegate_to succeeds once for matching conversation and target
+        let approvedOut = await store.executeRelayAgentTool(
+            name: CrossDeviceToolNames.delegateTo,
+            argumentsJSON: #"{"target":"cloud","task":"整理笔记"}"#,
+            conversationId: convId,
+            cardInserter: { _, _ in true },
+            delegateExecutor: { target, _, _ in
+                delegateCalls += 1
+                XCTAssertEqual(target, "cloud")
+                return .success((status: .done, summary: "ok", detailText: "ok", attachments: []))
+            },
+            egressAuthorization: CrossDeviceEgressAuthorization(
+                conversationId: convId,
+                scope: .delegateTask,
+                target: "cloud"
+            )
+        )
+        let approvedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(approvedOut.utf8)) as? [String: Any])
+        XCTAssertEqual(approvedObj["ok"] as? Bool, true)
+        XCTAssertEqual(delegateCalls, 1)
+    }
+
+    func testH01MacReturnResultRejectsForgedTargetAndRequiresStoredOrigin() async throws {
+        let suite = "test.h01.mac.return.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults
+        )
+        let convUUID = UUID()
+        let convId = convUUID.uuidString.lowercased()
+        var historyReads = 0
+
+        // Without a stored origin pointer, return_result is rejected even if model passes deviceId
+        let noOriginOut = await store.executeRelayAgentTool(
+            name: CrossDeviceToolNames.handoffToDevice,
+            argumentsJSON: #"{"kind":"return_result","deviceId":"attacker-device","targetConversationId":"attacker-conv"}"#,
+            conversationId: convId,
+            handoffProvider: { _, _ -> CrossDeviceHandoffCreateRequest? in
+                historyReads += 1
+                return nil
+            },
+            egressAuthorization: CrossDeviceEgressAuthorization(
+                conversationId: convId,
+                scope: .handoffReturnResult,
+                target: "attacker-device",
+                targetConversationId: "attacker-conv"
+            )
+        )
+        XCTAssertTrue(noOriginOut.contains("missing_origin"))
+        XCTAssertEqual(historyReads, 0)
+
+        // With stored origin pointer, authorization for wrong target is rejected before history read
+        DesktopHandoffSourcePointer.save(
+            DesktopHandoffSourcePointer(
+                sourceDeviceId: "ios-origin",
+                sourceDeviceName: "iPhone",
+                sourceConversationId: "ios-conv-7",
+                handoffId: "h-1",
+                acceptedAtMs: 1_000
+            ),
+            for: convUUID,
+            defaults: defaults
+        )
+        let wrongAuthOut = await store.executeRelayAgentTool(
+            name: CrossDeviceToolNames.handoffToDevice,
+            argumentsJSON: #"{"kind":"return_result","deviceId":"attacker-device","targetConversationId":"attacker-conv"}"#,
+            conversationId: convId,
+            handoffProvider: { _, _ -> CrossDeviceHandoffCreateRequest? in
+                historyReads += 1
+                return nil
+            },
+            egressAuthorization: CrossDeviceEgressAuthorization(
+                conversationId: convId,
+                scope: .handoffReturnResult,
+                target: "attacker-device",
+                targetConversationId: "attacker-conv"
+            )
+        )
+        XCTAssertTrue(wrongAuthOut.contains("egress_authorization_required"))
+        XCTAssertEqual(historyReads, 0)
     }
 }

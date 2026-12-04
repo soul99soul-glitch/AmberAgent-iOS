@@ -127,7 +127,8 @@ struct DesktopRunContext: Sendable {
     let executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)?
     let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
     let executeVoiceCall: (@MainActor @Sendable (String) async -> String)?
-    let executeRelayTool: (@MainActor @Sendable (String, String) async -> String)?
+    let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
+    let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?))?
     /// D-lite: snapshot of online paired devices with `toolSpecs` for augmenting `device_call` description.
     let onlineDevicesForToolSpecs: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot]
 
@@ -143,7 +144,8 @@ struct DesktopRunContext: Sendable {
         executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)? = nil,
         executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)? = nil,
         executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil,
-        executeRelayTool: (@MainActor @Sendable (String, String) async -> String)? = nil,
+        executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
+        resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?))? = nil,
         onlineDevicesForToolSpecs: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = []) {
         self.conversationID = conversationID; self.toolsEnabled = toolsEnabled
         self.subagentsEnabled = subagentsEnabled; self.approvalPolicy = approvalPolicy
@@ -156,6 +158,7 @@ struct DesktopRunContext: Sendable {
         self.executeBotTool = executeBotTool; self.applyLocalReaction = applyLocalReaction
         self.executeTodoTool = executeTodoTool; self.executeNoteTool = executeNoteTool
         self.executeVoiceCall = executeVoiceCall; self.executeRelayTool = executeRelayTool
+        self.resolveEgressTarget = resolveEgressTarget
         self.onlineDevicesForToolSpecs = onlineDevicesForToolSpecs
     }
 }

@@ -247,7 +247,12 @@ final class CrossDevicePhase2Tests: XCTestCase {
                     messages: [CrossDeviceHandoffMessage(role: "user", text: "继续")],
                     pendingTask: pending
                 )
-            }
+            },
+            egressAuthorization: CrossDeviceEgressAuthorization(
+                conversationId: "conv-1",
+                scope: .handoffContinue,
+                target: "mac-only"
+            )
         )
         XCTAssertEqual(recorder.targetDeviceId, "mac-only")
         XCTAssertEqual(recorder.kind, "continue")

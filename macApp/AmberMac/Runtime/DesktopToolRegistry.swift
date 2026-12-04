@@ -175,14 +175,14 @@ enum DesktopToolRegistry {
         name: CrossDeviceToolNames.handoffToDevice,
         description: "将当前对话的完整上下文与附件接力到指定目标设备继续（kind=continue），或把接力处理后的结论与产出带回原设备原对话（kind=return_result）。",
         parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"},"pendingTask":{"type":"string"},"kind":{"type":"string","enum":["continue","return_result"]},"targetConversationId":{"type":"string"}},"additionalProperties":false}"#,
-        needsApproval: false
+        needsApproval: true
     )
 
     static let delegateToDeclaration = DesktopToolDeclaration(
         name: CrossDeviceToolNames.delegateTo,
         description: "将任务委派给 Mac 或云端执行，完成后把执行结果卡片写回当前本机对话。",
         parametersJSON: #"{"type":"object","properties":{"target":{"type":"string","enum":["mac","cloud"]},"task":{"type":"string"}},"required":["target","task"],"additionalProperties":false}"#,
-        needsApproval: false
+        needsApproval: true
     )
 
     static let relaySendToDeviceDeclaration = DesktopToolDeclaration(

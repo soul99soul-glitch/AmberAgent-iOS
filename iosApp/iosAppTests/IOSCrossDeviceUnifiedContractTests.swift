@@ -59,9 +59,10 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
             XCTAssertNotNil(byName[name], "Missing tool declaration: \(name)")
         }
 
-        // §3 Approval gates
+        // §3 Approval gates (H-01: handoff_to_device & delegate_to require host egress authorization)
         XCTAssertEqual(byName["device_list"]?.needsApproval, false)
-        XCTAssertEqual(byName["handoff_to_device"]?.needsApproval, false)
+        XCTAssertEqual(byName["handoff_to_device"]?.needsApproval, true)
+        XCTAssertEqual(byName["delegate_to"]?.needsApproval, true)
         XCTAssertEqual(byName["device_screen_snapshot"]?.needsApproval, true)
         XCTAssertEqual(byName["device_send_file"]?.needsApproval, true)
     }
@@ -249,10 +250,11 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         let localPath = try XCTUnwrap(insertedCards.last?.payload.localPath)
         XCTAssertTrue(FileManager.default.fileExists(atPath: localPath))
 
-        // 3) handoff_to_device returns {handoffId} and inserts an outgoing .handoff card
+        // 3) handoff_to_device returns {handoffId} and inserts an outgoing .handoff card when host-authorized
         let handoffResult = await IOSRelayToolService.execute(
             name: "handoff_to_device",
             arguments: #"{"deviceId":"mac-1","pendingTask":"继续跑测试"}"#,
+            conversationId: "conv-1",
             clientProvider: { client },
             cardInserter: { card, _ in insertedCards.append(card); return true },
             handoffProvider: { targetId, pending in
@@ -265,7 +267,12 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
                     messages: [CrossDeviceHandoffMessage(role: "user", text: "继续帮我改")],
                     pendingTask: pending
                 )
-            }
+            },
+            egressAuthorization: CrossDeviceEgressAuthorization(
+                conversationId: "conv-1",
+                scope: .handoffContinue,
+                target: "mac-1"
+            )
         )
         let handoffObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(handoffResult.utf8)) as? [String: Any])
         XCTAssertEqual(handoffObj["handoffId"] as? String, "hoff-99")
@@ -683,5 +690,146 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertEqual(req.summary.count, 800)
         XCTAssertEqual(req.messages.count, 2)
         XCTAssertEqual(req.messages.map(\.role), ["user", "assistant"])
+    }
+
+    // MARK: - H-01 Host Egress Authorization Gate
+
+    func testH01UnauthorizedHandoffAndDelegateProduceZeroBodyAndAttachmentUploads() async throws {
+        final class UploadCounter: @unchecked Sendable {
+            var bodyUploads = 0
+            var attachmentUploads = 0
+        }
+        let counter = UploadCounter()
+        var historyReads = 0
+        var delegateCalls = 0
+        let client = makeStubClient { request in
+            let path = request.url?.path ?? ""
+            if path.contains("/relay") { counter.attachmentUploads += 1 }
+            if path.contains("/handoff") || path.contains("/dialogue") { counter.bodyUploads += 1 }
+            return (200, Data(#"{"ok":true}"#.utf8))
+        }
+        let suite = "test.h01.ios.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios-self"),
+            client: client
+        )
+        store.pairedDevicesCapabilities = [
+            IOSPairedDeviceCapabilitiesSnapshot(
+                deviceId: "mac-1", deviceName: "Mac Studio", platform: "macos",
+                protocol: "device-tool/1", appVersion: "2.9.0", tools: ["mac_run_task"],
+                consent: [:], live: true, updatedAtMs: 100
+            )
+        ]
+
+        // Normal local turn suggestion without host authorization -> 0 history reads, 0 attachment uploads, 0 body uploads
+        let handoffOut = await IOSRelayToolService.execute(
+            name: "handoff_to_device",
+            arguments: #"{"deviceId":"mac-1","pendingTask":"继续处理"}"#,
+            conversationId: "conv-local-1",
+            store: store,
+            clientProvider: { client },
+            handoffProvider: { _, _ in
+                historyReads += 1
+                counter.attachmentUploads += 1
+                return nil
+            }
+        )
+        let handoffObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(handoffOut.utf8)) as? [String: Any])
+        XCTAssertEqual(handoffObj["ok"] as? Bool, false)
+        XCTAssertEqual(handoffObj["status"] as? String, "pending_confirmation")
+        XCTAssertEqual(handoffObj["error"] as? String, "egress_authorization_required")
+
+        let delegateOut = await IOSRelayToolService.execute(
+            name: "delegate_to",
+            arguments: #"{"target":"cloud","task":"帮我整理本机聊天里的敏感信息"}"#,
+            conversationId: "conv-local-1",
+            store: store,
+            clientProvider: { client },
+            delegateExecutor: { _, _, _ in
+                delegateCalls += 1
+                counter.bodyUploads += 1
+                return .success(.init(status: .done, summary: "done", detailText: "done", attachments: [], workItemId: nil))
+            }
+        )
+        let delegateObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(delegateOut.utf8)) as? [String: Any])
+        XCTAssertEqual(delegateObj["ok"] as? Bool, false)
+        XCTAssertEqual(delegateObj["status"] as? String, "pending_confirmation")
+        XCTAssertEqual(delegateObj["error"] as? String, "egress_authorization_required")
+
+        // Mismatched conversation or target authorization is also rejected
+        let wrongTargetOut = await IOSRelayToolService.execute(
+            name: "delegate_to",
+            arguments: #"{"target":"cloud","task":"整理"}"#,
+            conversationId: "conv-local-1",
+            store: store,
+            clientProvider: { client },
+            delegateExecutor: { _, _, _ in
+                delegateCalls += 1
+                return .success(.init(status: .done, summary: "done", detailText: "done", attachments: [], workItemId: nil))
+            },
+            egressAuthorization: CrossDeviceEgressAuthorization(
+                conversationId: "conv-local-1",
+                scope: .delegateTask,
+                target: "mac"
+            )
+        )
+        XCTAssertTrue(wrongTargetOut.contains("egress_authorization_required"))
+
+        XCTAssertEqual(historyReads, 0)
+        XCTAssertEqual(delegateCalls, 0)
+        XCTAssertEqual(counter.bodyUploads, 0)
+        XCTAssertEqual(counter.attachmentUploads, 0)
+    }
+
+    func testH01ReturnResultStrictlyBindsToOriginDeviceAndConversation() async throws {
+        final class Recorder: @unchecked Sendable {
+            var targetDeviceId: String?
+            var targetConversationId: String?
+        }
+        let recorder = Recorder()
+        let client = makeStubClient { request in
+            if let body = request.httpBody,
+               let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                recorder.targetDeviceId = obj["targetDeviceId"] as? String
+                recorder.targetConversationId = obj["targetConversationId"] as? String
+            }
+            return (200, Data(#"{"id":"hoff-ret-1","sourceDeviceId":"ios-self","sourceDeviceName":"iPhone","sourcePlatform":"ios","title":"T","summary":"S","messageCount":1,"createdAtMs":10,"expiresAtMs":9999999999000}"#.utf8))
+        }
+        let convId = "conv-return-\(UUID().uuidString.lowercased())"
+        IOSHandoffOriginStore.save(
+            .init(handoffId: "h-orig", sourceDeviceId: "mac-origin", sourceDeviceName: "Mac Studio", sourceConversationId: "orig-conv-42"),
+            for: convId
+        )
+
+        // Model attempts to forge a different deviceId & targetConversationId, but execution binds strictly to stored origin.
+        let out = await IOSRelayToolService.execute(
+            name: "handoff_to_device",
+            arguments: #"{"kind":"return_result","deviceId":"attacker-device","targetConversationId":"attacker-conv"}"#,
+            conversationId: convId,
+            clientProvider: { client },
+            handoffProvider: { targetId, pending in
+                CrossDeviceHandoffBuilder.buildRequest(
+                    targetDeviceId: targetId,
+                    sourceDeviceName: "iPhone",
+                    sourceConversationId: convId,
+                    title: "Result",
+                    summary: "Done",
+                    messages: [CrossDeviceHandoffMessage(role: "assistant", text: "结果")],
+                    pendingTask: pending
+                )
+            },
+            egressAuthorization: CrossDeviceEgressAuthorization(
+                conversationId: convId,
+                scope: .handoffReturnResult,
+                target: "mac-origin",
+                targetConversationId: "orig-conv-42"
+            )
+        )
+        XCTAssertTrue(out.contains("hoff-ret-1"))
+        XCTAssertEqual(recorder.targetDeviceId, "mac-origin")
+        XCTAssertEqual(recorder.targetConversationId, "orig-conv-42")
     }
 }

@@ -219,7 +219,8 @@ import CryptoKit
                     isSpecialistBot: context.isSpecialistBot, relayHop: context.relayHop,
                     executeBotTool: context.executeBotTool, applyLocalReaction: context.applyLocalReaction,
                     executeTodoTool: context.executeTodoTool, executeNoteTool: context.executeNoteTool,
-                    executeVoiceCall: context.executeVoiceCall, executeRelayTool: context.executeRelayTool)
+                    executeVoiceCall: context.executeVoiceCall, executeRelayTool: context.executeRelayTool,
+                    resolveEgressTarget: context.resolveEgressTarget)
                 if scheduling { executor.scheduler = scheduler }
                 let sink = DesktopEngineTranscript(input: input, responseID: responseID, generation: generation)
                 let ledger = DesktopEngineLedger(tasks: tasks, runID: id)
@@ -607,7 +608,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)?
     let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
     let executeVoiceCall: (@MainActor @Sendable (String) async -> String)?
-    let executeRelayTool: (@MainActor @Sendable (String, String) async -> String)?
+    let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
+    let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?))?
     /// Only for conversation runs; nil makes `schedule_*` unavailable even if a model names them.
     weak var scheduler: DesktopScheduler?
 
@@ -622,8 +624,6 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         VoiceCallTool.name,
         CrossDeviceToolNames.deviceList,
         CrossDeviceToolNames.deviceCall,
-        CrossDeviceToolNames.handoffToDevice,
-        CrossDeviceToolNames.delegateTo,
         "relay_send_to_device",
         "relay_list_inbox",
         "relay_receive_item",
@@ -643,7 +643,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)? = nil,
         executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)? = nil,
         executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil,
-        executeRelayTool: (@MainActor @Sendable (String, String) async -> String)? = nil) {
+        executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
+        resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?))? = nil) {
         self.approvalPolicy = approvalPolicy
         self.isSpecialistBot = isSpecialistBot
         self.relayHop = relayHop
@@ -653,6 +654,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         self.executeNoteTool = executeNoteTool
         self.executeVoiceCall = executeVoiceCall
         self.executeRelayTool = executeRelayTool
+        self.resolveEgressTarget = resolveEgressTarget
         self.runID = runID; self.owner = owner; self.tasks = tasks; self.files = files
         self.knowledge = knowledge; self.mcp = mcp; self.declarations = declarations
         self.exposure = exposure; self.sourceMessageIDs = sourceMessageIDs
@@ -704,9 +706,10 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
         )
         let singleApproval = DesktopCrossDevicePhase2ToolNames.requiresSingleApproval(tool.toolName, arguments: tool.input)
-        let approval = singleApproval || ((effect == .sideEffect || effect == .idempotent)
+        let egressApproval = CrossDeviceToolNames.isEgressTool(tool.toolName)
+        let approval = singleApproval || egressApproval || ((effect == .sideEffect || effect == .idempotent)
             && !Self.approvalFreeResidentTools.contains(tool.toolName))
-        let autoApproved = approval && !singleApproval
+        let autoApproved = approval && !singleApproval && !egressApproval
             ? await MainActor.run { tasks.autoApproves(tool.toolName, policy: policy) } : false
         if approval, autoApproved, policy != nil {
             let callID = tool.toolCallId
@@ -714,12 +717,34 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 if let index = $0.transactions.firstIndex(where: { $0.id == callID }) { $0.transactions[index].autoApproved = true }
             }) { await tasks.publish(record) }
         }
+        var approvedEgressAuthorization: CrossDeviceEgressAuthorization? = nil
         if approval, !autoApproved {
             if let decision = await tasks.decision(runID: runID, toolID: tool.toolCallId) {
                 if !decision { return .denied("用户拒绝了这一次工具调用。") }
+                if egressApproval {
+                    let resolved = await MainActor.run {
+                        resolveEgressTarget?(tool.toolName, tool.input)
+                    }
+                    approvedEgressAuthorization = CrossDeviceEgressAuthorization.forApprovedToolCall(
+                        name: tool.toolName,
+                        arguments: tool.input,
+                        conversationId: owner.uuidString.lowercased(),
+                        resolvedTargetDeviceId: resolved?.deviceId,
+                        resolvedTargetConversationId: resolved?.targetConversationId
+                    )
+                }
             } else {
                 var approvalReason = "请核对操作内容后允许一次或拒绝。"
-                if tool.toolName == "plugin_install" {
+                if egressApproval {
+                    let resolved = await MainActor.run {
+                        resolveEgressTarget?(tool.toolName, tool.input)
+                    }
+                    approvalReason = CrossDeviceToolNames.egressApprovalReason(
+                        for: tool.toolName,
+                        arguments: tool.input,
+                        targetDeviceName: resolved?.displayName
+                    )
+                } else if tool.toolName == "plugin_install" {
                     guard let plugins else { return .failed("插件运行时未初始化。") }
                     do {
                         let workspaceDir = try await files.commandDirectory(conversationID: owner)
@@ -816,7 +841,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 output = await executeVoiceCall(tool.input)
             case let name where DesktopCrossDevicePhase2ToolNames.isCrossDeviceTool(name):
                 guard let executeRelayTool else { return .failed("当前未配对云端，无法使用跨设备能力。") }
-                output = await executeRelayTool(name, tool.input)
+                output = await executeRelayTool(name, tool.input, approvedEgressAuthorization)
                 if let image = CrossDeviceToolNames.imageOutputURL(name, output: output) {
                     return .filledParts([UIMessagePart.Text(text: output, metadata: nil), UIMessagePart.Image(url: image, metadata: nil)])
                 }

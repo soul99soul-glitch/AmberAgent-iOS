@@ -3,6 +3,46 @@ import Foundation
 
 @MainActor
 extension ChatToolRuntime {
+    func resolveCrossDeviceEgressTarget(
+        toolName: String,
+        arguments: String,
+        conversationId: String?
+    ) -> (deviceId: String?, displayName: String?, targetConversationId: String?) {
+        let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] ?? [:]
+        if toolName == IOSRelayToolCatalog.handoffToDeviceToolName {
+            let store = MacGatewayStore.shared
+            let kind = (args["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if kind == "return_result" {
+                if let convId = conversationId,
+                   let origin = IOSHandoffOriginStore.origin(for: convId) {
+                    let sourceId = origin.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let resolvedId = sourceId.isEmpty ? nil : sourceId
+                    let originConv = origin.sourceConversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let name = origin.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let resolvedName = name.isEmpty
+                        ? resolvedId.flatMap { id in store.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName }
+                        : name
+                    return (resolvedId, resolvedName, originConv.isEmpty ? nil : originConv)
+                }
+                return (nil, nil, nil)
+            }
+            let explicit = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            var resolvedId = (explicit?.isEmpty == false) ? explicit : nil
+            if resolvedId == nil {
+                let selfId = store.connection?.deviceId
+                let onlinePeers = store.pairedDevicesCapabilities.filter { $0.live && $0.deviceId != selfId }
+                if onlinePeers.count == 1 {
+                    resolvedId = onlinePeers[0].deviceId
+                }
+            }
+            let displayName = resolvedId.flatMap { id in
+                store.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
+            }
+            return (resolvedId, displayName, nil)
+        }
+        return (nil, nil, nil)
+    }
+
     func dispatchAdvancedToolCall(
         _ toolCall: UIMessagePart.Tool,
         providerSetting: ProviderSetting,
@@ -13,7 +53,8 @@ extension ChatToolRuntime {
         nestedTools: IOSJsSandboxTools? = nil,
         toolExposureBridge: IosToolExposureBridge? = nil,
         execStoreScope: IOSJsStoreScope? = nil,
-        phoneControlOverride: IOSPhoneControlController? = nil
+        phoneControlOverride: IOSPhoneControlController? = nil,
+        egressAuthorization: CrossDeviceEgressAuthorization? = nil
     ) async -> String {
         guard isAdvancedToolEnabled(toolCall.toolName) else {
             return IOSWorkspaceStore.json([
@@ -332,7 +373,8 @@ extension ChatToolRuntime {
             return await IOSRelayToolService.execute(
                 name: name,
                 arguments: toolCall.input,
-                conversationId: conversationId?.toHexDashString()
+                conversationId: conversationId?.toHexDashString(),
+                egressAuthorization: egressAuthorization
             )
         case let name where IOSSkillToolCatalog.toolNames.contains(name)
             || IOSMcpManagementToolCatalog.toolNames.contains(name):

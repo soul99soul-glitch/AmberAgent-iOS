@@ -370,6 +370,9 @@ extension ChatToolRuntime {
             .union(IOSRelayToolCatalog.toolNames) where availableToolNames.contains(name) {
             executors[name] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] toolName, arguments, _ in
                 guard let self else { return .failed("Chat runtime is unavailable.") }
+                if CrossDeviceToolNames.isEgressTool(toolName) {
+                    return .denied(CrossDeviceToolNames.egressBackgroundPendingReason(for: toolName, arguments: arguments))
+                }
                 if !self.effectiveHighRiskAutoApproveEnabled,
                    CrossDeviceToolNames.requiresSingleApproval(toolName, arguments: arguments) {
                     return .denied("请回到 App 前台确认这一次跨设备操作。")
