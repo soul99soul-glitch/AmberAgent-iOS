@@ -1533,3 +1533,12 @@ enum DesktopVoiceCallCardModel {
         return max(reportedTurnCount, inferred)
     }
 }
+
+extension DesktopMessage {
+    /// Visible plain/markdown text with explicit assistant bubble split markers cleanly stripped.
+    var plainDisplayText: String {
+        role == .assistant
+            ? stripAssistantBubbleSplitMarkers(text: text, stripIncompleteStreamingTail: state == .streaming)
+            : text
+    }
+}
