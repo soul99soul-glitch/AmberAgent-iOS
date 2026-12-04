@@ -685,19 +685,38 @@ actor MacGatewayClient {
         return false
     }
 
-    private static func mappedHTTPError(from response: MacGatewayRawResponse) -> MacGatewayError {
+    static func humanReadableHTTPFallback(for status: Int) -> String {
+        switch status {
+        case 403:
+            return "没有权限执行此操作"
+        case 404:
+            return "请求的目标不存在或已过期"
+        case 408:
+            return "请求超时，请稍后重试"
+        case 409:
+            return "状态已被其他设备更新，请刷新后重试"
+        case 429:
+            return "请求过于频繁，请稍后再试"
+        case 500...599:
+            return "服务暂时不可用，请稍后重试"
+        default:
+            return "请求未能完成，请稍后重试"
+        }
+    }
+
+    static func mappedHTTPError(from response: MacGatewayRawResponse) -> MacGatewayError {
         switch response.status {
         case 401:
             return .unauthorized
         case 403:
             let message = extractErrorMessage(from: response.data) ?? response.errorCode
-            return .forbidden(message ?? "HTTP \(response.status)")
+            return .forbidden(message ?? humanReadableHTTPFallback(for: response.status))
         case 409:
             let message = extractErrorMessage(from: response.data) ?? response.errorCode
-            return .conflict(message ?? "HTTP \(response.status)")
+            return .conflict(message ?? humanReadableHTTPFallback(for: response.status))
         default:
             let message = extractErrorMessage(from: response.data) ?? response.errorCode
-            return .server(message ?? "HTTP \(response.status)")
+            return .server(message ?? humanReadableHTTPFallback(for: response.status))
         }
     }
 
@@ -866,21 +885,10 @@ actor MacGatewayClient {
         slow: Bool = false
     ) async throws -> Data {
         let response = try await requestData(method, path, bodyData: bodyData, headers: headers, slow: slow)
-        switch response.status {
-        case 200..<300:
+        if (200..<300).contains(response.status) {
             return response.data
-        case 401:
-            throw MacGatewayError.unauthorized
-        case 403:
-            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode
-            throw MacGatewayError.forbidden(message ?? "HTTP \(response.status)")
-        case 409:
-            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode
-            throw MacGatewayError.conflict(message ?? "HTTP \(response.status)")
-        default:
-            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode
-            throw MacGatewayError.server(message ?? "HTTP \(response.status)")
         }
+        throw Self.mappedHTTPError(from: response)
     }
 
     func requestData(

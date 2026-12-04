@@ -176,7 +176,22 @@ struct IOSWebDAVClient: Sendable {
 
     private func validate(response: HTTPURLResponse, accepted codes: Int...) throws {
         guard codes.contains(response.statusCode) || (200...299).contains(response.statusCode) else {
-            throw IOSSyncBackupError.remoteProviderUnavailable("WebDAV 请求失败：HTTP \(response.statusCode)")
+            let reason: String
+            switch response.statusCode {
+            case 401, 403:
+                reason = "WebDAV 账号或密码无效，请重新核对配置。"
+            case 404:
+                reason = "WebDAV 远端目录不存在，请检查路径配置。"
+            case 409, 412:
+                reason = "WebDAV 远端文件状态发生冲突，请稍后重试。"
+            case 429:
+                reason = "WebDAV 请求过于频繁，请稍后再试。"
+            case 500...599:
+                reason = "WebDAV 服务器暂时不可用，请稍后重试。"
+            default:
+                reason = "WebDAV 同步请求未能完成，请检查网络与服务器配置。"
+            }
+            throw IOSSyncBackupError.remoteProviderUnavailable(reason)
         }
     }
 }

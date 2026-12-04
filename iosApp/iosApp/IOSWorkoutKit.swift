@@ -654,9 +654,15 @@ enum IOSWorkoutAgentToolExecutor {
               optionalNumber(arguments["cooldown_minutes"]) != .invalid else {
             throw IOSWorkoutServiceError.invalidArguments
         }
-        let location = (arguments["location"] as? String).flatMap(IOSWorkoutLocation.init(rawValue:)) ?? .outdoor
-        guard arguments["location"] == nil || IOSWorkoutLocation(rawValue: arguments["location"] as! String) != nil else {
-            throw IOSWorkoutServiceError.invalidArguments
+        let location: IOSWorkoutLocation
+        if let rawLocation = arguments["location"] {
+            guard let locationString = rawLocation as? String,
+                  let parsedLocation = IOSWorkoutLocation(rawValue: locationString) else {
+                throw IOSWorkoutServiceError.invalidArguments
+            }
+            location = parsedLocation
+        } else {
+            location = .outdoor
         }
         let goalType = (arguments["goal_type"] as? String).flatMap(IOSWorkoutGoalType.init(rawValue:))
         guard arguments["goal_type"] == nil || goalType != nil else { throw IOSWorkoutServiceError.invalidArguments }

@@ -49,7 +49,7 @@ final class BackgroundGenerationKeepAlive {
         case location
     }
 
-    typealias BeginBackgroundTask = (String, @escaping () -> Void) -> UIBackgroundTaskIdentifier
+    typealias BeginBackgroundTask = (String, @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier
     typealias EndBackgroundTask = (UIBackgroundTaskIdentifier) -> Void
     typealias SubmitTaskRequest = (BGContinuedProcessingTaskRequest) throws -> Void
     typealias CancelTaskRequest = (String) -> Void
@@ -119,10 +119,20 @@ final class BackgroundGenerationKeepAlive {
     private var registeredIdentifiers: Set<String> = []
     /// One deferred resubmit per lease after a transient submit refusal (e.g. Code=1).
     private var systemSubmitRetryScheduled: Set<String> = []
-    private var systemSubmitRetryTasks: [String: Task<Void, Never>] = [:]
+    private nonisolated(unsafe) var systemSubmitRetryTasks: [String: Task<Void, Never>] = [:]
     private var didInstallForegroundObserver = false
-    private var idleReleaseTask: Task<Void, Never>?
-    private var livenessHeartbeatTasks: [String: Task<Void, Never>] = [:]
+    private nonisolated(unsafe) var notificationObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var idleReleaseTask: Task<Void, Never>?
+    private nonisolated(unsafe) var livenessHeartbeatTasks: [String: Task<Void, Never>] = [:]
+
+    deinit {
+        for observer in notificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        idleReleaseTask?.cancel()
+        for task in systemSubmitRetryTasks.values { task.cancel() }
+        for task in livenessHeartbeatTasks.values { task.cancel() }
+    }
 
     private let beginBackgroundTask: BeginBackgroundTask
     private let endBackgroundTask: EndBackgroundTask
@@ -962,7 +972,7 @@ final class BackgroundGenerationKeepAlive {
     private func installForegroundObserverIfNeeded() {
         guard !didInstallForegroundObserver else { return }
         didInstallForegroundObserver = true
-        NotificationCenter.default.addObserver(
+        let foregroundToken = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
@@ -972,9 +982,10 @@ final class BackgroundGenerationKeepAlive {
                 self?.resubmitSystemTasksAfterForeground()
             }
         }
+        notificationObservers.append(foregroundToken)
         for name in [Notification.Name.amberBackgroundAudioKeepAliveChanged,
                      .amberBackgroundLocationKeepAliveChanged] {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            let token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     // Audio just became active marks UIKit-released leases as
                     // audio-held; a lease that still owes a system task (e.g. a
@@ -983,6 +994,7 @@ final class BackgroundGenerationKeepAlive {
                     self?.resubmitSystemTasksAfterForeground()
                 }
             }
+            notificationObservers.append(token)
         }
     }
 
