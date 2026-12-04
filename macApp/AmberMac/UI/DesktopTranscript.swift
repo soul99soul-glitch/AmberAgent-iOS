@@ -7,6 +7,75 @@ struct DesktopTranscriptFocus: Equatable {
     let messageID: UUID
 }
 
+@MainActor
+private final class DesktopTranscriptScrollBox {
+    var followsBottom = true
+    var userScrolling = false
+    var visibleRect = CGRect.zero
+}
+
+@MainActor
+private final class DesktopTranscriptScrollPositionController {
+    var scrollToY: ((CGFloat) -> Void)?
+
+    func scroll(toY y: CGFloat) {
+        scrollToY?(y)
+    }
+}
+
+private struct DesktopTranscriptScrollPositionModifier: ViewModifier {
+    let controller: DesktopTranscriptScrollPositionController
+    @State private var position = ScrollPosition(edge: .bottom)
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($position)
+            .onAppear {
+                controller.scrollToY = { y in
+                    position.scrollTo(y: y)
+                }
+            }
+            .onDisappear {
+                controller.scrollToY = nil
+            }
+    }
+}
+
+@MainActor
+private final class DesktopVisibleRowsCache {
+    private var messages: [DesktopMessage]?
+    private var hidesToolCalls: Bool?
+    private var activeOwnedGroups: [[UUID]]?
+    private var activeVoiceCallID: String?
+    private var cached: [(offset: Int, element: DesktopMessage)] = []
+
+    func rows(
+        messages: [DesktopMessage],
+        hidesToolCalls: Bool,
+        activeOwnedGroups: [[UUID]],
+        activeVoiceCallID: String?
+    ) -> [(offset: Int, element: DesktopMessage)] {
+        if self.messages == messages,
+           self.hidesToolCalls == hidesToolCalls,
+           self.activeOwnedGroups == activeOwnedGroups,
+           self.activeVoiceCallID == activeVoiceCallID {
+            return cached
+        }
+        let projected = DesktopTranscriptTurnGrouping.projectRows(
+            messages: messages,
+            hidesToolCalls: hidesToolCalls,
+            activeOwnedGroups: activeOwnedGroups,
+            activeVoiceCallID: activeVoiceCallID
+        )
+        self.messages = messages
+        self.hidesToolCalls = hidesToolCalls
+        self.activeOwnedGroups = activeOwnedGroups
+        self.activeVoiceCallID = activeVoiceCallID
+        self.cached = projected
+        return projected
+    }
+}
+
 struct DesktopTranscript: View {
     let conversation: DesktopConversation
     @Bindable var workspace: DesktopWorkspace
@@ -49,11 +118,11 @@ struct DesktopTranscript: View {
             switch self { case .regenerate(let id, _, _), .delete(let id, _, _): id }
         }
     }
-    @State private var followsBottom = true
-    @State private var userScrolling = false
     @State private var nearBottom = true
-    /// The one writer of the transcript offset while following (iOS「仲裁者」): see DesktopScrollFollower.
-    @State private var position = ScrollPosition(edge: .bottom)
+    /// Non-observable scroll bookkeeping so per-pixel scroll events and 120Hz follower ticks never re-evaluate body.
+    @State private var scrollBox = DesktopTranscriptScrollBox()
+    /// Isolated ScrollPosition writer (iOS「仲裁者」): avoids invalidating DesktopTranscript.body at 120Hz.
+    @State private var scrollPositionController = DesktopTranscriptScrollPositionController()
     @State private var follower = DesktopScrollFollower()
     /// Rows far outside the viewport render as fixed-height placeholders using their last exact measurement, so a
     /// streaming snapshot only lays out the rows near the reader (lazy-stack estimates would make the bottom jump).
@@ -61,38 +130,30 @@ struct DesktopTranscript: View {
     @State private var reasoningExpansion = DesktopReasoningExpansion()
     @State private var liveRows: DesktopLiveRows?
     @State private var layoutWidth = 0
-    @State private var visibleRect = CGRect.zero
+    @State private var visibleRowsCache = DesktopVisibleRowsCache()
 
     var body: some View {
+        let rows = visibleRows
+        let isMutationsDisabled = mutationsDisabled
+        let specialistBot = workspace.specialistBots.find(conversationID: conversation.id)
+        let resolvedAssistantName = specialistBot?.name
+            ?? (workspace.agentSoul.isDefault ? workspace.settings.assistantDisplayName : workspace.agentSoul.displayName)
+        let isWindowed = false
+        let isGeneratingOrMutating = workspace.isConversationGenerating(conversation.id) || workspace.isConversationMutatingBranch(conversation.id)
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
-            if findPresented { findBar }
+            if findPresented {
+                findBar
+                    .onChange(of: conversation.messages) { updateFind() }
+                    .onChange(of: workspace.voiceCall.activeCallID) { updateFind() }
+            }
             ScrollView {
-                DesktopTranscriptStack(eager: windowed) {
-                    ForEach(visibleRows, id: \.element.rowIdentity) { index, message in
+                DesktopTranscriptStack(eager: isWindowed) {
+                    ForEach(rows, id: \.element.rowIdentity) { index, message in
                         let following = conversation.messages.count - index - 1
                         let highlighted = (findPresented && find.currentMessageID == message.id)
                             || quoteHighlightedMessageID == message.id
-                        let layout = rowLayout(message)
-                        // A streaming reply out of the window keeps its last height until the reader comes back
-                        // (growth below the viewport is invisible), so history reading costs no per-chunk layout.
-                        // Lazy stacks virtualize themselves; image rows reload (and change height) when remounted.
-                        if windowed, message.images.isEmpty, message.videos.isEmpty, message.audios.isEmpty,
-                           message.voiceCallSummary == nil,
-                           !message.isCrossDeviceCard,
-                           !IOSIntelligentUIPayloadDetector.mayContainTaskUI(in: message.text),
-                           !highlighted, !(liveRows?.contains(index) ?? true),
-                           let height = message.state == .streaming ? rowHeights.anyHeight(message.rowIdentity)
-                            : (rowHeights.height(message.rowIdentity, layout: layout) ?? rowHeights.anyHeight(message.rowIdentity)) {
-                            Color.clear.frame(maxWidth: .infinity).frame(height: height)
-                                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.contentSpace)) } action: {
-                                    rowHeights.place(message.rowIdentity, $0)
-                                }
-                                .id(message.rowIdentity)
-                        } else if let crossDeviceCard = message.crossDeviceCard, crossDeviceCard.kind != .orchestration {
-                            let specialistBot = workspace.specialistBots.find(conversationID: conversation.id)
-                            let resolvedAssistantName = specialistBot?.name
-                                ?? (workspace.agentSoul.isDefault ? workspace.settings.assistantDisplayName : workspace.agentSoul.displayName)
+                        if let crossDeviceCard = message.crossDeviceCard, crossDeviceCard.kind != .orchestration {
                             DesktopCrossDeviceCardView(
                                 card: crossDeviceCard,
                                 assistantDisplayName: resolvedAssistantName,
@@ -102,32 +163,16 @@ struct DesktopTranscript: View {
                                     && workspace.cloudSelf?.cloudFeatureAvailability.screenPeekSupported == true
                             )
                             .equatable()
-                            .onGeometryChange(for: DesktopRowHeights.Measurement.self) {
-                                .init(layout: layout, frame: $0.frame(in: .named(Self.contentSpace)))
-                            } action: {
-                                if rowHeights.record(message.rowIdentity, $0) { repickLiveRows() }
-                            }
                             .id(message.rowIdentity)
                         } else if let orchestrationCard = message.orchestrationCard {
-                            let specialistBot = workspace.specialistBots.find(conversationID: conversation.id)
-                            let resolvedAssistantName = specialistBot?.name
-                                ?? (workspace.agentSoul.isDefault ? workspace.settings.assistantDisplayName : workspace.agentSoul.displayName)
                             DesktopOrchestrationCardView(
                                 card: orchestrationCard,
                                 assistantDisplayName: resolvedAssistantName,
                                 highlighted: highlighted
                             )
                             .equatable()
-                            .onGeometryChange(for: DesktopRowHeights.Measurement.self) {
-                                .init(layout: layout, frame: $0.frame(in: .named(Self.contentSpace)))
-                            } action: {
-                                if rowHeights.record(message.rowIdentity, $0) { repickLiveRows() }
-                            }
                             .id(message.rowIdentity)
                         } else if let voiceCallSummary = message.voiceCallSummary {
-                            let specialistBot = workspace.specialistBots.find(conversationID: conversation.id)
-                            let resolvedAssistantName = specialistBot?.name
-                                ?? (workspace.agentSoul.isDefault ? workspace.settings.assistantDisplayName : workspace.agentSoul.displayName)
                             DesktopVoiceCallSummaryCard(
                                 summary: voiceCallSummary,
                                 transcriptEntries: DesktopVoiceCallCardModel.transcriptEntries(
@@ -146,11 +191,6 @@ struct DesktopTranscript: View {
                                 }
                             )
                             .equatable()
-                            .onGeometryChange(for: DesktopRowHeights.Measurement.self) {
-                                .init(layout: layout, frame: $0.frame(in: .named(Self.contentSpace)))
-                            } action: {
-                                if rowHeights.record(message.rowIdentity, $0) { repickLiveRows() }
-                            }
                             .id(message.rowIdentity)
                         } else {
                         let matchedTask = workspace.activeTask(forMessageID: message.id)
@@ -159,13 +199,10 @@ struct DesktopTranscript: View {
                         let taskStopping = taskToken.map(workspace.isTaskStopping) ?? false
                         let status = message.state == .streaming
                             ? matchedTask?.personaStatus ?? workspace.dialoguePersonaStatus[conversation.id] : nil
-                        let specialistBot = workspace.specialistBots.find(conversationID: conversation.id)
-                        let resolvedAssistantName = specialistBot?.name
-                            ?? (workspace.agentSoul.isDefault ? workspace.settings.assistantDisplayName : workspace.agentSoul.displayName)
                         DesktopMessageRow(message: message, conversationID: conversation.id, settings: workspace.settings,
                             speech: workspace.speech, shelf: workspace.artifactShelf, reasoningExpansion: reasoningExpansion,
                             layoutWidth: CGFloat(max(240, layoutWidth)),
-                            mutationsDisabled: mutationsDisabled, highlighted: highlighted, followingCount: following,
+                            mutationsDisabled: isMutationsDisabled, highlighted: highlighted, followingCount: following,
                             activeTaskToken: taskToken,
                             personaPhrase: workspace.settings.hidesToolCalls && status?.toolActive == true
                                 ? "正在使用工具…" : status?.phrase,
@@ -210,16 +247,10 @@ struct DesktopTranscript: View {
                             .modifier(DesktopRiseIn(enabled: message.id == conversation.messages.last?.id
                                 && message.state == .streaming && message.text.isEmpty))
                             .modifier(DesktopStreamingEdge(active: message.state == .streaming))
-                            .onGeometryChange(for: DesktopRowHeights.Measurement.self) {
-                                .init(layout: layout, frame: $0.frame(in: .named(Self.contentSpace)))
-                            } action: {
-                                // A height change moves every row below it: the window must follow the real layout.
-                                if rowHeights.record(message.rowIdentity, $0) { repickLiveRows() }
-                            }
                             .id(message.rowIdentity)
                         }
                     }
-                    if !mutationsDisabled, let last = conversation.messages.last, last.role == .assistant,
+                    if !isMutationsDisabled, let last = conversation.messages.last, last.role == .assistant,
                        last.state == .cancelled || last.state == .failed {
                         Button("重新生成", systemImage: "arrow.clockwise") { workspace.retry() }
                             .buttonStyle(.bordered)
@@ -234,50 +265,51 @@ struct DesktopTranscript: View {
                 .padding(.bottom, 32)
                 .frame(maxWidth: .infinity)
                 // Streaming text growth is not an animatable event for the list; only explicit withAnimation moves rows.
-                .transaction(value: conversation.messages.last?.text) { $0.animation = nil }
-                .transaction(value: conversation.messages.last?.reasoning) { $0.animation = nil }
+                .transaction(value: conversation.messages.last?.text.utf8.count) { $0.animation = nil }
+                .transaction(value: conversation.messages.last?.reasoning.utf8.count) { $0.animation = nil }
                 .transaction(value: conversation.messages.last?.tools.count) { $0.animation = nil }
                 .environment(\.desktopIntelligentUIHost, workspace.intelligentUIHost)
                 .environment(\.desktopIntelligentUIConversationID, conversation.id.uuidString)
-                .environment(\.desktopIntelligentUIBusy, workspace.isConversationGenerating(conversation.id) || workspace.isConversationMutatingBranch(conversation.id))
+                .environment(\.desktopIntelligentUIBusy, isGeneratingOrMutating)
                 .environment(\.desktopIntelligentUIEnabled, workspace.settings.intelligentUIEnabled)
             }
-            .scrollPosition($position)
+            .modifier(DesktopTranscriptScrollPositionModifier(controller: scrollPositionController))
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             // Growth never moves what the reader sees; the follower alone glides the view down.
             .defaultScrollAnchor(.top, for: .sizeChanges)
             .onScrollGeometryChange(for: DesktopScrollFollower.Geometry.self) { geometry in
                 .init(offset: geometry.contentOffset.y, bottom: max(0, geometry.contentSize.height - geometry.containerSize.height))
             } action: { _, value in
-                nearBottom = value.bottom - value.offset < 80
-                if userScrolling { followsBottom = nearBottom && workspace.settings.automaticallyFollowGeneration }
+                let nextNearBottom = value.bottom - value.offset < 80
+                if nearBottom != nextNearBottom { nearBottom = nextNearBottom }
+                if scrollBox.userScrolling { scrollBox.followsBottom = nextNearBottom && workspace.settings.automaticallyFollowGeneration }
                 follower.update(target: value.bottom, actual: value.offset,
-                    following: followsBottom && workspace.settings.automaticallyFollowGeneration && !userScrolling,
-                    streaming: workspace.isSelectedConversationGenerating) { position.scrollTo(y: $0) }
+                    following: scrollBox.followsBottom && workspace.settings.automaticallyFollowGeneration && !scrollBox.userScrolling,
+                    streaming: workspace.isSelectedConversationGenerating) { scrollPositionController.scroll(toY: $0) }
             }
-            .onScrollGeometryChange(for: DesktopLiveRows.Viewport.self) { geometry in
-                .init(visible: geometry.visibleRect,
-                      width: DesktopLiveRows.contentWidth(forContainerWidth: geometry.containerSize.width,
-                                                          maxWidth: DesktopTheme.contentWidth))
-            } action: { _, viewport in
-                visibleRect = viewport.visible
-                if layoutWidth != viewport.width {
-                    layoutWidth = viewport.width
-                    repickLiveRows()
-                    return
+            .onScrollGeometryChange(for: Int.self) { geometry in
+                DesktopLiveRows.contentWidth(
+                    forContainerWidth: geometry.containerSize.width,
+                    maxWidth: DesktopTheme.contentWidth
+                )
+            } action: { _, width in
+                if layoutWidth != width {
+                    layoutWidth = width
                 }
-                updateLiveRows(viewport.visible)
             }
             .onScrollPhaseChange { _, phase in
-                userScrolling = phase == .interacting || phase == .decelerating
-                workspace.transcriptIsUserScrolling = userScrolling
-                if phase == .interacting { followsBottom = false; follower.stop() }
-                if phase == .idle, nearBottom { followsBottom = workspace.settings.automaticallyFollowGeneration }
+                let isScrolling = phase == .interacting || phase == .decelerating
+                scrollBox.userScrolling = isScrolling
+                if workspace.transcriptIsUserScrolling != isScrolling {
+                    workspace.transcriptIsUserScrolling = isScrolling
+                }
+                if phase == .interacting { scrollBox.followsBottom = false; follower.stop() }
+                if phase == .idle, nearBottom { scrollBox.followsBottom = workspace.settings.automaticallyFollowGeneration }
             }
             .onChange(of: conversation.messages.count) {
                 // Row indices shifted: the window must be re-picked now, not on the next scroll.
                 repickLiveRows()
-                if followsBottom, workspace.settings.automaticallyFollowGeneration {
+                if scrollBox.followsBottom, workspace.settings.automaticallyFollowGeneration {
                     withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("conversation-bottom", anchor: .bottom) }
                 }
             }
@@ -285,10 +317,10 @@ struct DesktopTranscript: View {
                 rowHeights = DesktopRowHeights()
                 liveRows = nil
                 if let focusRequest, focusRequest.conversationID == conversation.id {
-                    followsBottom = false
+                    scrollBox.followsBottom = false
                     proxy.scrollTo(rowID(for: focusRequest.messageID), anchor: .center)
                 } else {
-                    followsBottom = workspace.settings.automaticallyFollowGeneration
+                    scrollBox.followsBottom = workspace.settings.automaticallyFollowGeneration
                     proxy.scrollTo("conversation-bottom", anchor: .bottom)
                 }
             }
@@ -300,12 +332,12 @@ struct DesktopTranscript: View {
                 if findPresented, let id { reveal(id, proxy: proxy) }
             }
             .onChange(of: workspace.settings.automaticallyFollowGeneration) { _, enabled in
-                followsBottom = enabled && nearBottom
+                scrollBox.followsBottom = enabled && nearBottom
             }
             .overlay(alignment: .bottomTrailing) {
                 if !nearBottom {
                     Button {
-                        followsBottom = workspace.settings.automaticallyFollowGeneration
+                        scrollBox.followsBottom = workspace.settings.automaticallyFollowGeneration
                         // Render everything for the jump: a placeholder streaming reply would end the scroll mid-reply.
                         liveRows = nil
                         withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("conversation-bottom", anchor: .bottom) }
@@ -332,8 +364,6 @@ struct DesktopTranscript: View {
             findFocused = true
         }
         .onChange(of: findQuery) { updateFind() }
-        .onChange(of: conversation.messages) { if findPresented { updateFind() } }
-        .onChange(of: workspace.voiceCall.activeCallID) { if findPresented { updateFind() } }
         .onDisappear { workspace.transcriptIsUserScrolling = false }
         .accessibilityIdentifier("conversation-transcript")
         .sheet(item: $selectedVoiceCallSheet) { item in
@@ -429,7 +459,7 @@ struct DesktopTranscript: View {
     /// Rows keep their index in `conversation.messages`; multi-step assistant tool rounds coalesce into one row
     /// so progress updates in-place instead of emitting a separate row or card per tool round.
     private var visibleRows: [(offset: Int, element: DesktopMessage)] {
-        DesktopTranscriptTurnGrouping.projectRows(
+        visibleRowsCache.rows(
             messages: conversation.messages,
             hidesToolCalls: workspace.settings.hidesToolCalls,
             activeOwnedGroups: workspace.activeOwnedMessageGroups(in: conversation.id),
@@ -447,8 +477,8 @@ struct DesktopTranscript: View {
     }
 
     private func repickLiveRows() {
-        guard windowed, visibleRect.height > 0 else { return }
-        let next = DesktopLiveRows(visible: visibleRect, rowIDs: visibleRows.map(\.element.rowIdentity), heights: rowHeights)
+        guard windowed, scrollBox.visibleRect.height > 0 else { return }
+        let next = DesktopLiveRows(visible: scrollBox.visibleRect, rowIDs: visibleRows.map(\.element.rowIdentity), heights: rowHeights)
         if next != liveRows { liveRows = next }
     }
 
@@ -468,7 +498,7 @@ struct DesktopTranscript: View {
     }
 
     private func reveal(_ messageID: UUID, proxy: ScrollViewProxy) {
-        followsBottom = false
+        scrollBox.followsBottom = false
         withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(rowID(for: messageID), anchor: .center) }
     }
 
@@ -683,9 +713,9 @@ private struct DesktopMessageRow: View, Equatable {
                         }
                     }
                     Spacer().overlay(alignment: .leading) {
-                        if hasVisibleAssistantText, !isTaskStopping {
+                        if message.state == .streaming, hasVisibleAssistantText, !isTaskStopping {
                             DesktopPacedInlineStatusText(
-                                active: message.state == .streaming && !isTaskStopping,
+                                active: true,
                                 rawStatus: personaPhrase
                             )
                             .lineLimit(1)
@@ -694,8 +724,9 @@ private struct DesktopMessageRow: View, Equatable {
                         }
                     }
                     let isReadingThisMessage = speech.isSpeaking && speech.currentMessageID == message.id
-                    actionButtons.opacity(hovering || menuOpen || isReadingThisMessage ? 1 : 0)
-                        .allowsHitTesting(hovering || menuOpen || isReadingThisMessage)
+                    if hovering || menuOpen || isReadingThisMessage {
+                        actionButtons
+                    }
                 }
                 .frame(height: 24)
             }
@@ -745,8 +776,9 @@ private struct DesktopMessageRow: View, Equatable {
                     HStack(alignment: .bottom, spacing: 8) {
                         Spacer(minLength: 40)
                         let isReadingThisMessage = speech.isSpeaking && speech.currentMessageID == message.id
-                    actionButtons.opacity(hovering || menuOpen || isReadingThisMessage ? 1 : 0)
-                        .allowsHitTesting(hovering || menuOpen || isReadingThisMessage)
+                    if hovering || menuOpen || isReadingThisMessage {
+                        actionButtons
+                    }
                         VStack(alignment: .trailing, spacing: 10) {
                             ForEach(Array(orderedBlocks.enumerated()), id: \.offset) { _, block in
                                 userBlockView(block)
@@ -1025,6 +1057,9 @@ private struct DesktopMessageRow: View, Equatable {
 
     private var codePinning: DesktopCodePinning {
         DesktopCodePinning(
+            messageID: message.id,
+            conversationID: conversationID,
+            shelf: shelf,
             isPinned: { shelf.pinnedSnippet(messageID: message.id, kind: .code, text: $0, in: conversationID) != nil },
             toggle: { code, language in
                 if let pin = shelf.pinnedSnippet(messageID: message.id, kind: .code, text: code, in: conversationID) {

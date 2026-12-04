@@ -59,6 +59,9 @@ func splitExplicitAssistantBubbles(
     stripIncompleteStreamingTail: Bool = false
 ) -> [String] {
     if isBlank(text) { return [] }
+    if !text.utf8.contains(0x3C) && !text.utf8.contains(0x0D) {
+        return [text.trimmingCharacters(in: .whitespacesAndNewlines)]
+    }
     let rawSegments = scanExplicitSegments(
         text: text,
         stripIncompleteStreamingTail: stripIncompleteStreamingTail
@@ -107,7 +110,7 @@ func stripAssistantBubbleSplitMarkers(
     stripIncompleteStreamingTail: Bool = false
 ) -> String {
     if text.isEmpty { return text }
-    if !text.contains("<") { return text }
+    if !text.utf8.contains(0x3C) { return text }
     let segments = scanExplicitSegments(
         text: text,
         stripIncompleteStreamingTail: stripIncompleteStreamingTail,

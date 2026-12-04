@@ -2,9 +2,16 @@ import AppKit
 import SwiftUI
 
 /// Lets the transcript offer pinning for code blocks without coupling Markdown rendering to the shelf.
-struct DesktopCodePinning {
+struct DesktopCodePinning: Equatable {
+    let messageID: UUID
+    let conversationID: UUID
+    let shelf: DesktopArtifactShelf
     let isPinned: @MainActor (String) -> Bool
     let toggle: @MainActor (_ code: String, _ language: String) -> Void
+
+    static func == (lhs: DesktopCodePinning, rhs: DesktopCodePinning) -> Bool {
+        lhs.messageID == rhs.messageID && lhs.conversationID == rhs.conversationID && lhs.shelf === rhs.shelf
+    }
 }
 
 extension EnvironmentValues {
@@ -102,7 +109,37 @@ struct DesktopMarkdown: View {
     }
 }
 
+/// Shared bounded parse cache so rows remounted during scrolling hit in O(1) without re-parsing.
+@MainActor
+private enum DesktopMarkdownSharedParseCache {
+    private struct Key: Hashable {
+        let text: String
+        let streaming: Bool
+    }
+
+    private static var entries: [Key: [DesktopMarkdownBlock]] = [:]
+    private static var order: [Key] = []
+    private static let limit = 96
+
+    static func blocks(for text: String, streaming: Bool) -> [DesktopMarkdownBlock] {
+        guard !streaming, text.utf8.count <= 65_536 else {
+            return DesktopMarkdownParser.parse(text, streaming: streaming)
+        }
+        let key = Key(text: text, streaming: false)
+        if let hit = entries[key] { return hit }
+        let parsed = DesktopMarkdownParser.parse(text, streaming: false)
+        if order.count >= limit, let evicted = order.first {
+            order.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+        order.append(key)
+        entries[key] = parsed
+        return parsed
+    }
+}
+
 /// Holds the last parse so unchanged text is not re-parsed; reference type so reads don't invalidate the view.
+@MainActor
 private final class DesktopMarkdownCache {
     private var text: String?
     private var streaming: Bool?
@@ -116,7 +153,7 @@ private final class DesktopMarkdownCache {
 
     func blocks(for text: String, streaming: Bool = false) -> [DesktopMarkdownBlock] {
         if text != self.text || streaming != self.streaming {
-            value = DesktopMarkdownParser.parse(text, streaming: streaming)
+            value = DesktopMarkdownSharedParseCache.blocks(for: text, streaming: streaming)
             self.text = text
             self.streaming = streaming
         }
@@ -210,7 +247,7 @@ private struct DesktopMarkdownBlockView: View, Equatable {
                 .textSelection(.enabled)
                 .padding(.top, level <= 2 ? 12 : 6)
         case .code(let text, let language):
-            DesktopCodeBlock(text: text, language: language, fontSize: fontSize)
+            DesktopCodeBlock(text: text, language: language, fontSize: fontSize, maxWidth: maxWidth)
         case .math(let source):
             ScrollView(.horizontal) {
                 DesktopMathBlock(source: source, fontSize: fontSize + 3)
@@ -219,7 +256,7 @@ private struct DesktopMarkdownBlockView: View, Equatable {
             }
             .fixedSize(horizontal: false, vertical: true)
         case .table(let rows, let alignments):
-            DesktopMarkdownTable(rows: rows, alignments: alignments, fontFamily: fontFamily, fontSize: fontSize)
+            DesktopMarkdownTable(rows: rows, alignments: alignments, fontFamily: fontFamily, fontSize: fontSize, maxWidth: maxWidth)
         case .list(let items):
             DesktopMarkdownList(items: items, fontFamily: fontFamily, fontSize: fontSize, streaming: tail)
         case .quote(let blocks):
@@ -308,10 +345,27 @@ private struct DesktopCodeBlock: View {
     let text: String
     let language: String
     let fontSize: Double
+    var maxWidth: CGFloat = 680
     @Environment(\.colorScheme) private var scheme
     @Environment(\.desktopCodePinning) private var pinning
     @State private var copied = false
     @State private var highlightCache = DesktopCodeHighlightCache()
+
+    private var needsHorizontalScroll: Bool {
+        let codeFontSize = max(10, fontSize - 2)
+        let availableWidth = max(160, maxWidth - 32)
+        // Conservative character width upper bound (handles CJK wide glyphs at ~1.05em) so wrapping is never clipped.
+        var lineWidth: CGFloat = 0
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" {
+                lineWidth = 0
+                continue
+            }
+            lineWidth += scalar.value > 0x7F ? codeFontSize * 1.05 : codeFontSize * 0.68
+            if lineWidth > availableWidth { return true }
+        }
+        return false
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -350,16 +404,22 @@ private struct DesktopCodeBlock: View {
             }
             let highlighted = highlightCache.value(text: text.isEmpty ? " " : text,
                 language: language, fontSize: fontSize - 2, dark: scheme == .dark)
-            ScrollView(.horizontal) {
-                Text(highlighted)
-                    .lineSpacing(3.5)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: true, vertical: true)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                    .padding(.bottom, 14)
+            let codeText = Text(highlighted)
+                .lineSpacing(3.5)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: true, vertical: true)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 14)
+            if needsHorizontalScroll {
+                ScrollView(.horizontal) {
+                    codeText
+                }
+                .scrollIndicators(.automatic)
+            } else {
+                codeText
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .scrollIndicators(.automatic)
         }
         .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 11))
         .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 0.75))
@@ -373,53 +433,89 @@ private struct DesktopMarkdownTable: View {
     let alignments: [DesktopMarkdownColumnAlignment]
     var fontFamily: DesktopMessageFontFamily = .system
     var fontSize: Double = 15
+    var maxWidth: CGFloat = 680
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let widths = columnWidths
+        let totalWidth = widths.reduce(0, +)
+        let columnCount = rows.map(\.count).max() ?? 0
         let rowCount = rows.count
-        ScrollView(.horizontal) {
-            DesktopMarkdownTableLayout(widths: widths) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
-                        ForEach(0..<(rows.map(\.count).max() ?? 0), id: \.self) { column in
-                            DesktopMathTextView(source: column < row.count ? row[column] : "", fontSize: fontSize - 1)
-                                .font(fontFamily.swiftUIFont(size: fontSize - 1, weight: rowIndex == 0 ? .semibold : .regular))
-                                .textSelection(.enabled)
-                                .multilineTextAlignment(textAlignment(column))
-                                .foregroundStyle(rowIndex == 0 ? DesktopTheme.inkSecondary : DesktopTheme.ink)
-                                .frame(width: widths[column] - 32, alignment: alignment(column))
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 11)
-                                .frame(width: widths[column], alignment: alignment(column))
-                                .frame(maxHeight: .infinity, alignment: alignment(column))
-                                .background(rowIndex == 0 ? DesktopTheme.paperDeep.opacity(0.65) : DesktopTheme.card.opacity(0.6))
-                                .overlay(alignment: .bottom) {
-                                    if rowIndex < rowCount - 1 {
-                                        Rectangle().fill(rowIndex == 0 ? DesktopTheme.hairlineStrong : DesktopTheme.hairline).frame(height: 1)
-                                    }
-                                }
+        let tableContent = DesktopMarkdownTableLayout(widths: widths) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+                ForEach(0..<columnCount, id: \.self) { column in
+                    DesktopMathTextView(source: column < row.count ? row[column] : "", fontSize: fontSize - 1)
+                        .font(fontFamily.swiftUIFont(size: fontSize - 1, weight: rowIndex == 0 ? .semibold : .regular))
+                        .multilineTextAlignment(textAlignment(column))
+                        .foregroundStyle(rowIndex == 0 ? DesktopTheme.inkSecondary : DesktopTheme.ink)
+                        .frame(width: widths[column] - 32, alignment: alignment(column))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .frame(width: widths[column], alignment: alignment(column))
+                        .frame(maxHeight: .infinity, alignment: alignment(column))
+                        .background(rowIndex == 0 ? DesktopTheme.paperDeep.opacity(0.65) : DesktopTheme.card.opacity(0.6))
+                        .overlay(alignment: .bottom) {
+                            if rowIndex < rowCount - 1 {
+                                Rectangle().fill(rowIndex == 0 ? DesktopTheme.hairlineStrong : DesktopTheme.hairline).frame(height: 1)
+                            }
                         }
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 0.75)
-            )
         }
-        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 0.75)
+        )
+
+        Group {
+            if totalWidth > maxWidth {
+                ScrollView(.horizontal) {
+                    tableContent
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                tableContent
+            }
+        }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private struct ColumnWidthsKey: Hashable {
+        let rows: [[String]]
+        let fontFamily: DesktopMessageFontFamily
+        let fontSize: Double
+    }
+
+    @MainActor private static var columnWidthsCache: [ColumnWidthsKey: [CGFloat]] = [:]
+    @MainActor private static var columnWidthsOrder: [ColumnWidthsKey] = []
+
     private var columnWidths: [CGFloat] {
-        (0..<(rows.map(\.count).max() ?? 0)).map { column in
-            let ideal = rows.enumerated().map { index, row in
-                let text = column < row.count ? String(DesktopMarkdownInline.parse(row[column]).characters) : ""
-                return NSAttributedString(string: text, attributes: [.font: tableFont(bold: index == 0)]).size().width
-            }.max() ?? 0
+        let key = ColumnWidthsKey(rows: rows, fontFamily: fontFamily, fontSize: fontSize)
+        if let cached = Self.columnWidthsCache[key] { return cached }
+        let columnCount = rows.map(\.count).max() ?? 0
+        let headerFont = tableFont(bold: true)
+        let bodyFont = tableFont(bold: false)
+        let widths: [CGFloat] = (0..<columnCount).map { column in
+            var ideal: CGFloat = 0
+            for (index, row) in rows.enumerated() {
+                guard column < row.count else { continue }
+                let raw = row[column]
+                let text = raw.isEmpty ? "" : String(DesktopMarkdownInline.parse(raw).characters)
+                let w = NSAttributedString(string: text, attributes: [.font: index == 0 ? headerFont : bodyFont]).size().width
+                if w > ideal { ideal = w }
+            }
             return min(280, max(116, ceil(ideal) + 40))
         }
+        if Self.columnWidthsOrder.count >= 64, let evicted = Self.columnWidthsOrder.first {
+            Self.columnWidthsOrder.removeFirst()
+            Self.columnWidthsCache.removeValue(forKey: evicted)
+        }
+        Self.columnWidthsOrder.append(key)
+        Self.columnWidthsCache[key] = widths
+        return widths
     }
 
     private func tableFont(bold: Bool) -> NSFont {
@@ -455,12 +551,27 @@ private struct DesktopMarkdownTable: View {
 private struct DesktopMarkdownTableLayout: Layout {
     let widths: [CGFloat]
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        CGSize(width: widths.reduce(0, +), height: rowHeights(subviews).reduce(0, +))
+    struct Cache {
+        var rowHeights: [CGFloat]?
+        var subviewCount = 0
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let heights = rowHeights(subviews)
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache(rowHeights: nil, subviewCount: subviews.count)
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.rowHeights = nil
+        cache.subviewCount = subviews.count
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        let heights = resolvedRowHeights(subviews, cache: &cache)
+        return CGSize(width: widths.reduce(0, +), height: heights.reduce(0, +))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let heights = resolvedRowHeights(subviews, cache: &cache)
         var y = bounds.minY
         for (row, height) in heights.enumerated() {
             var x = bounds.minX
@@ -472,6 +583,16 @@ private struct DesktopMarkdownTableLayout: Layout {
             }
             y += height
         }
+    }
+
+    private func resolvedRowHeights(_ subviews: Subviews, cache: inout Cache) -> [CGFloat] {
+        if let cached = cache.rowHeights, cache.subviewCount == subviews.count {
+            return cached
+        }
+        let heights = rowHeights(subviews)
+        cache.rowHeights = heights
+        cache.subviewCount = subviews.count
+        return heights
     }
 
     private func rowHeights(_ subviews: Subviews) -> [CGFloat] {

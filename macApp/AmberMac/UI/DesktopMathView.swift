@@ -66,6 +66,35 @@ private final class DesktopMathBlockValidityCache {
     }
 }
 
+@MainActor
+private enum DesktopMathTextSharedCache {
+    struct Key: Hashable {
+        let source: String
+        let fontSize: Double
+        let dark: Bool
+    }
+
+    private static var entries: [Key: Text] = [:]
+    private static var order: [Key] = []
+    private static let limit = 256
+
+    static func render(source: String, fontSize: Double, dark: Bool) -> Text {
+        guard source.utf8.count <= 8_192 else {
+            return DesktopMathText.render(source, fontSize: fontSize, scheme: dark ? .dark : .light)
+        }
+        let key = Key(source: source, fontSize: fontSize, dark: dark)
+        if let hit = entries[key] { return hit }
+        let rendered = DesktopMathText.render(source, fontSize: fontSize, scheme: dark ? .dark : .light)
+        if order.count >= limit, let evicted = order.first {
+            order.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+        order.append(key)
+        entries[key] = rendered
+        return rendered
+    }
+}
+
 private final class DesktopMathTextCache {
     private struct Key: Equatable {
         let source: String
@@ -80,7 +109,7 @@ private final class DesktopMathTextCache {
     func render(source: String, fontSize: Double, dark: Bool) -> Text {
         let next = Key(source: source, fontSize: fontSize, dark: dark)
         if key == next, let value { return value }
-        let rendered = DesktopMathText.render(source, fontSize: fontSize, scheme: dark ? .dark : .light)
+        let rendered = DesktopMathTextSharedCache.render(source: source, fontSize: fontSize, dark: dark)
         key = next
         value = rendered
         return rendered

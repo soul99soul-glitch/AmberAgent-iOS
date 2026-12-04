@@ -317,6 +317,11 @@ enum DesktopMarkdownParser {
     }
 
     static func splitParagraphMedia(_ text: String, streaming: Bool = false) -> [DesktopMarkdownBlock] {
+        guard !text.isEmpty else { return [] }
+        // Every media syntax ([![, ![, [title](url)) requires '[' (0x5B); skip Array(text) + char scan for plain prose.
+        if !text.utf8.contains(0x5B) {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : [.paragraph(text)]
+        }
         let chars = Array(text)
         guard !chars.isEmpty else { return [] }
 
@@ -646,6 +651,10 @@ extension DesktopMessage {
 }
 
 extension DesktopToolCall {
+    private static func mayContainMarkdownMedia(_ text: String) -> Bool {
+        text.utf8.contains(0x5B) && text.utf8.contains(0x28)
+    }
+
     /// Combines explicit tool media images with any Markdown images or JSON `images` arrays in `output`.
     var resolvedImages: [DesktopMessageImage] {
         var result: [DesktopMessageImage] = []
@@ -657,12 +666,15 @@ extension DesktopToolCall {
         for image in images { add(image) }
         guard !output.isEmpty else { return result }
 
-        for block in DesktopMarkdownParser.parse(output) {
-            if case .images(let imgs) = block {
-                for img in imgs { add(img) }
+        if Self.mayContainMarkdownMedia(output) {
+            for block in DesktopMarkdownParser.parse(output) {
+                if case .images(let imgs) = block {
+                    for img in imgs { add(img) }
+                }
             }
         }
-        if let data = output.data(using: .utf8),
+        if output.contains("\"images\""),
+           let data = output.data(using: .utf8),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let rawImages = json["images"] as? [Any] {
             for item in rawImages {
@@ -683,6 +695,7 @@ extension DesktopToolCall {
 
     var resolvedVideos: [DesktopVideoMedia] {
         var result = videos
+        guard !output.isEmpty, Self.mayContainMarkdownMedia(output) else { return result }
         var seen = Set(result.map(\.url))
         for block in DesktopMarkdownParser.parse(output) {
             if case .video(let video) = block, seen.insert(video.url).inserted {
@@ -694,6 +707,7 @@ extension DesktopToolCall {
 
     var resolvedAudios: [DesktopAudioMedia] {
         var result = audios
+        guard !output.isEmpty, Self.mayContainMarkdownMedia(output) else { return result }
         var seen = Set(result.map(\.url))
         for block in DesktopMarkdownParser.parse(output) {
             if case .audio(let audio) = block, seen.insert(audio.url).inserted {
