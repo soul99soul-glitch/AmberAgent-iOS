@@ -557,17 +557,9 @@ struct ChatActivityIslandView: View {
                         .foregroundStyle(AmberTheme.foreground)
                         .lineLimit(1)
                         .truncationMode(.tail)
-
-                    if state.kind == .title && backgroundRunningCount > 0 {
-                        Text("· \(backgroundRunningCount) 项后台运行")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(AmberTheme.accent)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
                 }
                 // Cap long titles only; short titles stay content-width (no min stretch).
-                .frame(maxWidth: min(ChatTopBarLayout.islandTitleMaxWidth + (backgroundRunningCount > 0 ? 76 : 0),
+                .frame(maxWidth: min(ChatTopBarLayout.islandTitleMaxWidth,
                                      max(0, maxWidth - 26 - (state.kind == .title ? (backgroundRunningCount > 0 ? 12 : 0) : 33))),
                        alignment: .leading)
                 .contentTransition(.opacity)
