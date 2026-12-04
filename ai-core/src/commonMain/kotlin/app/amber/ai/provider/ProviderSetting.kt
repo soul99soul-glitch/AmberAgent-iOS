@@ -242,10 +242,18 @@ sealed class ProviderSetting {
     abstract val descriptionText: String?
     abstract val shortDescriptionText: String?
 
-    abstract fun addModel(model: Model): ProviderSetting
-    abstract fun editModel(model: Model): ProviderSetting
-    abstract fun delModel(model: Model): ProviderSetting
-    abstract fun moveMove(from: Int, to: Int): ProviderSetting
+    fun addModel(model: Model): ProviderSetting = copyProvider(models = models + model)
+
+    fun editModel(model: Model): ProviderSetting =
+        copyProvider(models = models.map { if (it.id == model.id) model.copy() else it })
+
+    fun delModel(model: Model): ProviderSetting =
+        copyProvider(models = models.filter { it.id != model.id })
+
+    fun moveMove(from: Int, to: Int): ProviderSetting = copyProvider(
+        models = models.toMutableList().apply { add(to, removeAt(from)) }
+    )
+
     abstract fun copyProvider(
         id: Uuid = this.id,
         enabled: Boolean = this.enabled,
@@ -282,28 +290,6 @@ sealed class ProviderSetting {
          */
         var brand: OpenAIBrand = OpenAIBrand.GENERIC,
     ) : ProviderSetting() {
-        override fun addModel(model: Model): ProviderSetting {
-            return copy(models = models + model)
-        }
-
-        override fun editModel(model: Model): ProviderSetting {
-            return copy(models = models.map { if (it.id == model.id) model.copy() else it })
-        }
-
-        override fun delModel(model: Model): ProviderSetting {
-            return copy(models = models.filter { it.id != model.id })
-        }
-
-        override fun moveMove(
-            from: Int,
-            to: Int
-        ): ProviderSetting {
-            return copy(models = models.toMutableList().apply {
-                val model = removeAt(from)
-                add(to, model)
-            })
-        }
-
         override fun copyProvider(
             id: Uuid,
             enabled: Boolean,
@@ -313,18 +299,11 @@ sealed class ProviderSetting {
             builtIn: Boolean,
             descriptionText: String?,
             shortDescriptionText: String?,
-        ): ProviderSetting {
-            return this.copy(
-                id = id,
-                enabled = enabled,
-                name = name,
-                models = models,
-                builtIn = builtIn,
-                descriptionText = descriptionText,
-                balanceOption = balanceOption,
-                shortDescriptionText = shortDescriptionText
-            )
-        }
+        ): ProviderSetting = copy(
+            id = id, enabled = enabled, name = name, models = models,
+            balanceOption = balanceOption, builtIn = builtIn,
+            descriptionText = descriptionText, shortDescriptionText = shortDescriptionText,
+        )
     }
 
     @Serializable
@@ -354,28 +333,6 @@ sealed class ProviderSetting {
          */
         var authMode: GoogleAuthMode = GoogleAuthMode.API_KEY,
     ) : ProviderSetting() {
-        override fun addModel(model: Model): ProviderSetting {
-            return copy(models = models + model)
-        }
-
-        override fun editModel(model: Model): ProviderSetting {
-            return copy(models = models.map { if (it.id == model.id) model.copy() else it })
-        }
-
-        override fun delModel(model: Model): ProviderSetting {
-            return copy(models = models.filter { it.id != model.id })
-        }
-
-        override fun moveMove(
-            from: Int,
-            to: Int
-        ): ProviderSetting {
-            return copy(models = models.toMutableList().apply {
-                val model = removeAt(from)
-                add(to, model)
-            })
-        }
-
         override fun copyProvider(
             id: Uuid,
             enabled: Boolean,
@@ -385,18 +342,11 @@ sealed class ProviderSetting {
             builtIn: Boolean,
             descriptionText: String?,
             shortDescriptionText: String?,
-        ): ProviderSetting {
-            return this.copy(
-                id = id,
-                enabled = enabled,
-                name = name,
-                models = models,
-                builtIn = builtIn,
-                descriptionText = descriptionText,
-                shortDescriptionText = shortDescriptionText,
-                balanceOption = balanceOption
-            )
-        }
+        ): ProviderSetting = copy(
+            id = id, enabled = enabled, name = name, models = models,
+            balanceOption = balanceOption, builtIn = builtIn,
+            descriptionText = descriptionText, shortDescriptionText = shortDescriptionText,
+        )
     }
 
     @Serializable
@@ -414,28 +364,6 @@ sealed class ProviderSetting {
         var baseUrl: String = "https://api.anthropic.com/v1",
         var promptCaching: Boolean = false,
     ) : ProviderSetting() {
-        override fun addModel(model: Model): ProviderSetting {
-            return copy(models = models + model)
-        }
-
-        override fun editModel(model: Model): ProviderSetting {
-            return copy(models = models.map { if (it.id == model.id) model.copy() else it })
-        }
-
-        override fun delModel(model: Model): ProviderSetting {
-            return copy(models = models.filter { it.id != model.id })
-        }
-
-        override fun moveMove(
-            from: Int,
-            to: Int
-        ): ProviderSetting {
-            return copy(models = models.toMutableList().apply {
-                val model = removeAt(from)
-                add(to, model)
-            })
-        }
-
         override fun copyProvider(
             id: Uuid,
             enabled: Boolean,
@@ -445,18 +373,11 @@ sealed class ProviderSetting {
             builtIn: Boolean,
             descriptionText: String?,
             shortDescriptionText: String?,
-        ): ProviderSetting {
-            return this.copy(
-                id = id,
-                enabled = enabled,
-                name = name,
-                models = models,
-                balanceOption = balanceOption,
-                builtIn = builtIn,
-                descriptionText = descriptionText,
-                shortDescriptionText = shortDescriptionText,
-            )
-        }
+        ): ProviderSetting = copy(
+            id = id, enabled = enabled, name = name, models = models,
+            balanceOption = balanceOption, builtIn = builtIn,
+            descriptionText = descriptionText, shortDescriptionText = shortDescriptionText,
+        )
     }
 
     companion object {

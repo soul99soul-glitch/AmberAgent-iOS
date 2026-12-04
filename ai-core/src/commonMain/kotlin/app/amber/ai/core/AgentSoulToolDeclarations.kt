@@ -48,14 +48,8 @@ fun createAgentSoulUpdateToolDeclaration(): Tool = Tool(
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                put("displayName", buildJsonObject {
-                    put("type", "string")
-                    put("description", "How the user calls you, e.g. 赵大哥. Header and messages use it.")
-                })
-                put("tagline", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional one-line vibe signature shown under the avatar.")
-                })
+                strProp("displayName", "How the user calls you, e.g. 赵大哥. Header and messages use it.")
+                strProp("tagline", "Optional one-line vibe signature shown under the avatar.")
                 put("soulPrompt", buildJsonObject {
                     put("type", "string")
                     put(
@@ -64,10 +58,7 @@ fun createAgentSoulUpdateToolDeclaration(): Tool = Tool(
                             "This is injected into the system prompt on every turn."
                     )
                 })
-                put("summary", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional short label for the history snapshot list.")
-                })
+                strProp("summary", "Optional short label for the history snapshot list.")
             },
             required = listOf("displayName", "soulPrompt")
         )
