@@ -587,7 +587,7 @@ final class WatchTaskViewModel: ObservableObject {
     private func feedback(_ kind: Feedback) {
         guard store.settings.hapticsEnabled else { return }
         #if os(watchOS)
-        guard WKExtension.shared().applicationState == .active else { return }
+        guard WKApplication.shared().applicationState == .active else { return }
         WKInterfaceDevice.current().play(kind == .success ? .success : kind == .failure ? .failure : .notification)
         #endif
     }

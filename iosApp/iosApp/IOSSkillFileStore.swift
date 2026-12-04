@@ -103,7 +103,7 @@ private final class IOSSkillFileStoreCache: @unchecked Sendable {
     }
 
     func invalidateListing(directoryPath: String) {
-        lock.withLock { listings.removeValue(forKey: directoryPath) }
+        _ = lock.withLock { listings.removeValue(forKey: directoryPath) }
     }
 
     func markdownContent(filePath: String, modified: Date) -> String? {
@@ -118,7 +118,7 @@ private final class IOSSkillFileStoreCache: @unchecked Sendable {
     }
 
     func invalidateMarkdown(filePath: String) {
-        lock.withLock { markdown.removeValue(forKey: filePath) }
+        _ = lock.withLock { markdown.removeValue(forKey: filePath) }
     }
 }
 

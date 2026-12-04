@@ -873,7 +873,7 @@ private final class IOSJsEvalBox: @unchecked Sendable {
         }
         if let resume {
             resume.resume(returning: result)
-        } else if let storeDelivered {
+        } else if storeDelivered != nil {
             lock.lock()
             delivered = result
             lock.unlock()

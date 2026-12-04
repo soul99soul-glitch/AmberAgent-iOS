@@ -164,7 +164,6 @@ enum ChatStreamingMarkdownBlockParser {
         var rows: [[String]] = []
         var renderedLines: [String] = [lines[start], lines[start + 1]]
         var index = start + 2
-        var renderedEndIndex = start + 2
         let headerUsesLeadingPipe = lines[start]
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .hasPrefix("|")
@@ -198,7 +197,6 @@ enum ChatStreamingMarkdownBlockParser {
                     renderedLines.append(
                         renderedRowLine(line, columnCount: headers.count, leadingPipe: headerUsesLeadingPipe)
                     )
-                    renderedEndIndex = index + 1
                 }
                 index += 1
                 break
@@ -215,7 +213,6 @@ enum ChatStreamingMarkdownBlockParser {
             renderedLines.append(
                 renderedRowLine(line, columnCount: headers.count, leadingPipe: headerUsesLeadingPipe)
             )
-            renderedEndIndex = index + 1
             index += 1
         }
         let consumedLineCount = index - start

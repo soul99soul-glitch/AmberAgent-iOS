@@ -625,7 +625,7 @@ final class IOSJevClient {
         request.timeoutInterval = max(deadline + 0.5, 1.0)
 
         let startedAt = now()
-        let (data, http) = try await executeWithRetry(
+        let (data, _) = try await executeWithRetry(
             request: request,
             deadline: startedAt.addingTimeInterval(deadline)
         )

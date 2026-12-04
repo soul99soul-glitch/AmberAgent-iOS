@@ -161,10 +161,13 @@ struct IOSRequestPhoneHumanTakeoverIntent: LiveActivityIntent {
             }
             try controller.requestHumanTakeover(runID: runId)
         }
-        #else
-        throw AgentActivityControlIntentError.unavailable
-        #endif
         return .result()
+        #else
+        if ProcessInfo.processInfo.processIdentifier >= 0 {
+            throw AgentActivityControlIntentError.unavailable
+        }
+        return .result()
+        #endif
     }
 }
 
@@ -188,9 +191,12 @@ struct IOSResumePhoneAutomationIntent: LiveActivityIntent {
             }
             try controller.resumeAutomation(runID: runId)
         }
-        #else
-        throw AgentActivityControlIntentError.unavailable
-        #endif
         return .result()
+        #else
+        if ProcessInfo.processInfo.processIdentifier >= 0 {
+            throw AgentActivityControlIntentError.unavailable
+        }
+        return .result()
+        #endif
     }
 }

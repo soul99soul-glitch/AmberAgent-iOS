@@ -94,7 +94,7 @@ enum IOSPublicURLPolicy {
                     0,
                     NI_NUMERICHOST
                 ) == 0 {
-                    addresses.append(String(cString: buffer))
+                    addresses.append(String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self))
                 }
             }
             cursor = info.ai_next

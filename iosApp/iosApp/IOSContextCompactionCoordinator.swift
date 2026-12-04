@@ -536,7 +536,7 @@ final class IOSContextCompactionCoordinator {
             }
             return (selected, truncated)
         }
-        var fitting = fittingInputs(for: compressionModel)
+        let fitting = fittingInputs(for: compressionModel)
         var sourceInputs = fitting.inputs
         var sourceWasTruncated = fitting.truncated
         if sourceInputs.count < min(candidates.count, 2), compressionModel.id != model.id {

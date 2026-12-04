@@ -126,7 +126,7 @@ enum IOSPhoneControlServiceAddressCodec {
         guard data.count >= MemoryLayout<sockaddr>.size else { return nil }
 
         var header = sockaddr()
-        withUnsafeMutableBytes(of: &header) { destination in
+        _ = withUnsafeMutableBytes(of: &header) { destination in
             data.copyBytes(to: destination, count: MemoryLayout<sockaddr>.size)
         }
         let family = header.sa_family
@@ -146,7 +146,7 @@ enum IOSPhoneControlServiceAddressCodec {
 
         var storage = sockaddr_storage()
         let copyCount = min(addressLength, MemoryLayout<sockaddr_storage>.size)
-        withUnsafeMutableBytes(of: &storage) { destination in
+        _ = withUnsafeMutableBytes(of: &storage) { destination in
             data.copyBytes(to: destination, count: copyCount)
         }
 
@@ -307,7 +307,7 @@ enum IOSPhoneControlServiceAddressCodec {
     }
 
     private static func normalize(_ host: [CChar]) -> String {
-        let value = String(cString: host)
+        let value = String(decoding: host.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         // getnameinfo may append an interface scope to an IPv6 literal. The
