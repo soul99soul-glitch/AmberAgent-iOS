@@ -345,6 +345,41 @@ extension IOSConversationStore {
         return acceptsImportEpoch(operationImportEpoch)
     }
 
+    /// Drops only generated Cloud reply copies whose original reply was verified at startup.
+    func removeLegacyCloudReplyCards(_ replies: [String: Set<String>], from id: KotlinUuid) async {
+        guard !replies.isEmpty, beginBranchMutation(for: id) else { return }
+        defer { finishBranchMutation(for: id) }
+        let epoch = importEpoch
+        let baseline = writeBaseline(for: id)
+        guard acceptsImportEpoch(epoch),
+              let conversation = await conversationForMessageMutation(id: id, operation: "整理云端回复卡片"),
+              !Task.isCancelled else { return }
+
+        var removedIDs = Set<String>()
+        let nodes = conversation.messageNodes.compactMap { node -> MessageNode? in
+            let retained = node.messages.enumerated().filter { _, message in
+                guard message.role == .assistant, message.parts.count == 1,
+                      let card = ChatCrossDeviceCardMetadata.card(for: message), card.kind == .result,
+                      (card.payload.attachments ?? []).isEmpty, let detail = card.payload.detailText,
+                      replies[card.cardId]?.contains(detail) == true,
+                      message.toText() == card.agentReadableText() else { return true }
+                removedIDs.insert(message.id.toHexDashString())
+                return false
+            }
+            if retained.count == node.messages.count { return node }
+            guard !retained.isEmpty else { return nil }
+            let selected = retained.lastIndex { $0.offset <= Int(node.selectIndex) } ?? 0
+            return MessageNode(id: node.id, messages: retained.map(\.element), selectIndex: Int32(selected),
+                               isFavorite: node.isFavorite)
+        }
+        guard !removedIDs.isEmpty else { return }
+        let updated = conversationWithNodes(conversation, nodes: nodes, preserveUpdateTime: true)
+        guard let persisted = await persist(updated, ifUnchangedSince: baseline, expectedImportEpoch: epoch,
+                                            ownsBranchMutation: true) else { return }
+        interactionStore.removeMessages(removedIDs, in: id.toHexDashString())
+        if currentConversation?.id == id { setCurrent(persisted) }
+    }
+
     /// Truncate the conversation to end at (and include) the given node index.
     /// Used by regenerate-from-USER-message: Android drops everything after the
     /// user turn, then re-runs generation. Mirrors `ChatService.regenerateAtMessage`
@@ -384,8 +419,8 @@ extension IOSConversationStore {
     }
 
     /// Rebuild a Conversation with a different `messageNodes` list (full-field
-    /// constructor, same pattern as `retitledCopy`). updateAt refreshed.
-    func conversationWithNodes(_ conversation: Conversation, nodes: [MessageNode]) -> Conversation {
+    /// constructor, same pattern as `retitledCopy`). User edits refresh updateAt.
+    func conversationWithNodes(_ conversation: Conversation, nodes: [MessageNode], preserveUpdateTime: Bool = false) -> Conversation {
         Conversation(
             id: conversation.id,
             assistantId: conversation.assistantId,
@@ -396,7 +431,7 @@ extension IOSConversationStore {
             autoApproveToolCalls: conversation.autoApproveToolCalls,
             memoryMode: conversation.memoryMode,
             createAt: conversation.createAt,
-            updateAt: nowInstant(),
+            updateAt: preserveUpdateTime ? conversation.updateAt : nowInstant(),
             newConversation: conversation.newConversation
         )
     }

@@ -672,6 +672,10 @@ struct AppShell: View {
             // 会话引导是首帧内容的唯一前置：先于其它恢复任务加载摘要并选中
             // 最近会话，根聊天页才能不等整条 recovery 链就能落位。
             await conversationStore.bootstrap()
+            for (conversationId, replies) in MacGatewayStore.shared.legacyCloudReplyCardsByConversation() {
+                guard let id = KotlinUuid.companion.parseOrNull(uuidString: conversationId) else { continue }
+                await conversationStore.removeLegacyCloudReplyCards(replies, from: id)
+            }
             didBootstrapConversations = true
             let interruptedCouncilTaskIds = IOSAdvancedTaskStore.shared.markInterruptedCouncilTasks()
             IOSAdvancedTaskStore.shared.markInterruptedRemoteCommandTasks()
@@ -1269,16 +1273,8 @@ struct AppShell: View {
         case .cloudDialogue:
             let gateway = MacGatewayStore.shared
             gateway.restorePairingIfNeeded()
-            if gateway.hasCloudConnection {
-                gateway.setCloudMainDialogueSelected(true)
-                rootRouter.path = [.chat]
-                Task { @MainActor in
-                    await gateway.triggerCrossDeviceFallbackSync(includeCloudDialogue: true)
-                }
-            } else {
-                gateway.preferredMultiDeviceTab = .cloud
-                rootRouter.path = [.settings, .macGateway]
-            }
+            gateway.preferredMultiDeviceTab = .cloud
+            rootRouter.path = [.settings, .macGateway]
         case .shareInbox(let handoffID):
             if let payload = AmberShareHandoffStore.shared?.consume(id: handoffID),
                let prefill = payload.formattedPrefillText {

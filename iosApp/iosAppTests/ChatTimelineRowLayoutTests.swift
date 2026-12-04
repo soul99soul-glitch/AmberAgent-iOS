@@ -79,6 +79,60 @@ final class ChatTimelineRowLayoutTests: ChatNativeTimelineReplayTestCase {
         XCTAssertEqual(host.sizeThatFits(in: proposal), long)
     }
 
+    func testInlineAutomationScreenshotExpansionPushesTheNextBubbleDownAndCollapsesInPlace() throws {
+        ChatTimelineRowLayoutInvalidation.resetDebugGeometry()
+        var toggleAlbum: (() -> Void)?
+        ChatAutomationScreenshotAlbumView.onToggleAvailableForTesting = { _, toggle in
+            toggleAlbum = toggle
+        }
+        defer {
+            ChatAutomationScreenshotAlbumView.onToggleAvailableForTesting = nil
+            ChatTimelineRowLayoutInvalidation.resetDebugGeometry()
+        }
+
+        let size = CGSize(width: 120, height: 240)
+        let png = UIGraphicsImageRenderer(size: size).pngData { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+        let screenshot = UIMessagePart.Tool(toolCallId: "android-shot", toolName: "device_call",
+            input: #"{"tool":"android_virtual_screen_screenshot"}"#,
+            output: [UIMessagePart.Image(url: "data:image/png;base64,\(png.base64EncodedString())", metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        let screenshotMessage = UIMessage(id: KotlinUuid.companion.random(), role: .assistant,
+            parts: [UIMessagePart.Text(text: "先取一张屏幕画面。", metadata: nil), screenshot],
+            annotations: [], createdAt: chatNowLocalDateTime(), finishedAt: chatNowLocalDateTime(),
+            modelId: nil, usage: nil, translation: nil)
+        let nextMessage = makeAssistantMessage(text: "截图已返回，接着核对虚拟屏。", finished: true)
+        let screenshotID = screenshotMessage.id.toHexDashString()
+        let nextID = nextMessage.id.toHexDashString()
+        let fixture = makeFixture(exclusiveWindow: true) {
+            $0.currentConversationID = UUID().uuidString
+            $0.messages = [makeUserMessage("看看屏幕"), screenshotMessage, nextMessage]
+        }
+        defer { fixture.tearDown() }
+        XCTAssertTrue(pumpUntil(timeout: 2) {
+            toggleAlbum != nil && ChatTimelineRowLayoutInvalidation.placedRowBounds[nextID] != nil
+        })
+        let collapsed = try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedRowBounds[screenshotID])
+        let nextCollapsed = try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedRowBounds[nextID])
+
+        try XCTUnwrap(toggleAlbum)()
+        pump(seconds: 0.45)
+        let expanded = try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedRowBounds[screenshotID])
+        let nextExpanded = try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedRowBounds[nextID])
+        XCTAssertGreaterThanOrEqual(expanded.height - collapsed.height, 204, "The row must reserve the full image height")
+        XCTAssertGreaterThanOrEqual(nextExpanded.minY, expanded.maxY - 1)
+        XCTAssertEqual(nextExpanded.minY - nextCollapsed.minY, expanded.height - collapsed.height, accuracy: 1)
+
+        try XCTUnwrap(toggleAlbum)()
+        pump(seconds: 0.45)
+        XCTAssertEqual(try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedRowBounds[screenshotID]).height,
+                       collapsed.height, accuracy: 1)
+        XCTAssertEqual(try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedRowBounds[nextID]).minY,
+                       nextCollapsed.minY, accuracy: 1)
+    }
+
     func testSubAgentResultCardExpandCollapseAndConsecutiveArrivalMaintainNonOverlappingLayoutAndBottomScrollReachability() throws {
         ChatTimelineRowLayoutInvalidation.resetDebugGeometry()
         defer { ChatTimelineRowLayoutInvalidation.resetDebugGeometry() }

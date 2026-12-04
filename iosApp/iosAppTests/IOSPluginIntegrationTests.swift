@@ -1025,6 +1025,50 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
         XCTAssertTrue(store.isPluginEnabled(id: "text_metrics"))
     }
 
+    func testCrossDeviceCallsHonorExecutionApprovalMode() async throws {
+        let root = tempRoot()
+        let (_, dao) = makeDatabase(root: root)
+        let runId = "cross-device-approval-\(UUID().uuidString)"
+        try await seedDurableRun(runId, dao: dao)
+        let runtime = makeRuntime(root: root, ledger: IOSAgentRunLedger(dao: dao),
+                                  workspaceStore: makeWorkspaceStore(root: root),
+                                  recipeRegistry: IOSDynamicToolRegistry(baseDirectory: root))
+        // The missing device ID proves execution reached argument validation without contacting a device.
+        let call = makeRecipeToolCall(name: "device_call", input: #"{"tool":"android_virtual_screen_screenshot","arguments":{}}"#)
+        let params = makeParams(tools: [IOSRelayToolCatalog.deviceCallDeclaration])
+        for mode in IOSExecutionApprovalMode.allCases {
+            let flags = mode.storageFlags
+            let policy = IOSExecutionPolicySnapshot(capabilityPolicies: [:],
+                globalAutoApproveEnabled: flags.globalAutoApprove, highRiskAutoApproveEnabled: flags.highRiskAutoApprove,
+                execJavaScriptEnabled: false, webSearchEnabled: false)
+
+            let foreground = await executeRecipeCall(runtime: runtime, toolCall: call, snapshot: nil,
+                                                      bridge: nil, runId: runId, executionPolicy: policy)
+            let executors = runtime.backgroundToolExecutors(providerSetting: makeProviderSetting(), params: params,
+                                                             runId: runId, executionPolicy: policy)
+            let executor = RecipeUncheckedToolExecutorBox(try XCTUnwrap(executors[call.toolName]))
+            let background = await executor.execute(name: call.toolName, arguments: call.input, isUserInitiated: false)
+            if mode == .fullAutonomy {
+                guard case .completed(let messages) = foreground else {
+                    return XCTFail("完全托管应跳过前台跨设备批准卡：\(foreground)")
+                }
+                let output = try XCTUnwrap(toolOutputText(in: messages, toolCallId: call.toolCallId))
+                XCTAssertTrue(output.contains("invalid_args"), output)
+                guard case .filled(let backgroundOutput) = background else {
+                    return XCTFail("完全托管应允许后台跨设备调用到达执行器：\(background)")
+                }
+                XCTAssertTrue(backgroundOutput.contains("invalid_args"), backgroundOutput)
+            } else {
+                guard case .waitingForApproval(.mcp) = foreground else {
+                    return XCTFail("\(mode.title) 应要求前台确认：\(foreground)")
+                }
+                guard case .denied = background else {
+                    return XCTFail("\(mode.title) 的后台运行应要求回到前台确认：\(background)")
+                }
+            }
+        }
+    }
+
     func testAppleWriteToolHonorsFullAutonomyAndDisabledPolicy() async throws {
         let root = tempRoot()
         let workspace = makeWorkspaceStore(root: root)

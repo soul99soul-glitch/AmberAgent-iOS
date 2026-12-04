@@ -431,6 +431,122 @@ final class CrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(defaults.object(forKey: "crossDevice.eventCursor.resume.ios-self") as? Int64, 42)
     }
 
+    func testCloudDialogueLiveEventsAndHistoryOnlyWriteBackOwnedTaskResults() async throws {
+        let suite = "test.xdev2.cloud-history.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let localID = UUID().uuidString.lowercased()
+        let cloudID = MacGatewayMessageReactionConstants.primaryConversationId
+        let store = makeStore(defaults: defaults)
+        let history = [
+            MacGatewayCloudDialogueEvent(seq: 2, id: "old-chat-reply", kind: .assistantReply, role: "assistant",
+                text: "Earlier cloud chat reply", topicId: "old-chat", workItemId: nil, conversationId: localID,
+                causedByRequestId: "old-chat-request"),
+            MacGatewayCloudDialogueEvent(seq: 3, id: "other-result", kind: .taskResult, role: "assistant",
+                text: "Standalone cloud result", topicId: "other-task", workItemId: "work:other", conversationId: cloudID,
+                causedByRequestId: "local-task-request"),
+            MacGatewayCloudDialogueEvent(seq: 4, id: "local-result", kind: .taskResult, role: "assistant",
+                text: "Task delegated from this conversation", topicId: "local-task", workItemId: "work:local",
+                conversationId: localID, causedByRequestId: "local-task-request"),
+        ]
+        let page = try JSONEncoder().encode(MacGatewayCloudDialogueEventsPage(items: history, nextCursor: 4))
+        let client = makeStubClient { request in
+            switch request.url?.path {
+            case "/v2/cross-device/inbox":
+                return (200, Data(#"{"now":1234,"approvals":[],"handoffs":[],"relayItems":[],"callReceipts":[]}"#.utf8))
+            case "/v2/dialogue/events": return (200, page)
+            default: return (404, Data())
+            }
+        }
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw", name: "Cloud", addrs: ["127.0.0.1"], port: 443,
+                              fingerprint: "fp", deviceId: "ios-self"),
+            client: client
+        )
+        store.isCloudMainDialogueSelected = true
+        store.cloudDialogueConversationId = cloudID
+        for (id, conversationID, workID, unified) in [
+            ("old-chat-request", localID, nil as String?, true),
+            ("local-task-request", localID, "work:local", true),
+            ("standalone-request", cloudID, nil as String?, false),
+        ] {
+            store.cloudDialogueSubmissions.append(.init(gatewayId: "gw", deviceId: "ios-self", kind: .mainMessage,
+                requestId: id, workItemId: workID, text: id, receipt: nil, lastError: nil,
+                updatedAt: Date(), conversationId: conversationID, isUnifiedDelegation: unified))
+        }
+        var inserted: [CrossDeviceCard] = []
+        var targets: [String?] = []
+        let saved = expectation(description: "Owned task result is written back")
+        store.activeCrossDeviceCardInserter = { card, target in
+            inserted.append(card)
+            targets.append(target)
+            if card.cardId == "result:cloud:local-task-request" { saved.fulfill() }
+            return true
+        }
+        let liveEvent = MacGatewayCloudDialogueEvent(seq: 1, id: "standalone-reply", kind: .assistantReply,
+            role: "assistant", text: "Standalone cloud chat", topicId: "standalone", workItemId: nil,
+            conversationId: cloudID, causedByRequestId: "standalone-request")
+        await store.handleCrossDeviceStreamEvent(.init(eventSeq: 100, eventId: liveEvent.id, type: "dialogue.event",
+            occurredAtMs: 1000, conversationId: cloudID, payloadData: try JSONEncoder().encode(liveEvent)))
+        await store.handleCrossDeviceStreamEvent(.init(eventSeq: 1, eventId: "reset", type: "stream.reset",
+            occurredAtMs: 1001, conversationId: nil, payloadData: Data(#"{"latestEventSeq":1}"#.utf8)))
+        await fulfillment(of: [saved], timeout: 1)
+
+        XCTAssertEqual(store.lastCrossDeviceEventSeq, 1)
+        XCTAssertTrue(store.cloudDialogueEvents.contains { $0.id == liveEvent.id })
+        XCTAssertEqual(inserted.map(\.payload.detailText), [history[2].text])
+        XCTAssertEqual(targets, [localID])
+        XCTAssertFalse(store.allUnifiedDelegatedRuns(for: localID).contains { $0.workItemId == "work:other" })
+    }
+
+    func testStartupCleanupRemovesOnlyVerifiedCopiesAndPreservesMessageVariants() async throws {
+        let suite = "test.xdev2.cloud-cleanup.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let conversations = IOSConversationStore(baseDirectory: directory)
+        await conversations.bootstrap()
+        let id = try XCTUnwrap(conversations.currentConversation?.id)
+        let conversationId = id.toHexDashString()
+        let gateway = makeStore(defaults: defaults)
+        let receipt = MacGatewayCloudDialogueReceipt(eventId: "input", requestId: "chat", topicId: "topic",
+            workItemIds: [], state: .consumed, replayed: false, conversationId: conversationId)
+        gateway.cloudDialogueSubmissions = [.init(gatewayId: "gw", deviceId: "ios-self", kind: .mainMessage,
+            requestId: "chat", workItemId: nil, text: "Earlier chat", receipt: receipt, lastError: nil,
+            updatedAt: Date(), conversationId: conversationId, isUnifiedDelegation: true)]
+        let original = MacGatewayCloudDialogueEvent(seq: 2, id: "reply", kind: .assistantReply, role: "assistant",
+            text: "Earlier reply", topicId: "topic", workItemId: nil, conversationId: conversationId,
+            causedByInputId: receipt.eventId, causedByRequestId: receipt.requestId)
+        gateway.cloudDialogueEvents = [original]
+
+        let user = UIMessage.companion.user(prompt: "Local user message")
+        let assistant = UIMessage.companion.assistant(prompt: "Local assistant variant")
+        let duplicate = CrossDeviceCard(kind: .result, cardId: "result:cloud:chat", sourceDeviceId: "ios-self",
+            sourceDeviceName: "Cloud", title: "Earlier chat", status: .done, createdAt: 1,
+            payload: .init(targetLabel: "云端", summary: original.text, detailText: original.text))
+        var task = duplicate
+        task.cardId = "result:cloud:task"
+        let taskMessage = ChatCrossDeviceCardMetadata.makeMessage(for: task)
+        let saved = await conversations.save(messages: [user, assistant, taskMessage], to: id)
+        XCTAssertTrue(saved)
+        let branch = await conversations.appendVariant(messageIndex: 1, message: ChatCrossDeviceCardMetadata.makeMessage(for: duplicate))
+        XCTAssertEqual(branch, 1)
+        let originalUpdateTime = try XCTUnwrap(conversations.currentConversation?.updateAt)
+
+        let copies = try XCTUnwrap(gateway.legacyCloudReplyCardsByConversation()[conversationId])
+        await conversations.removeLegacyCloudReplyCards(copies, from: id)
+        let stored = try await conversations.loadConversationForOrchestration(id)
+        let reloaded = try XCTUnwrap(stored)
+        XCTAssertEqual(reloaded.currentMessages.map(\.id), [user.id, assistant.id, taskMessage.id])
+        XCTAssertEqual(reloaded.messageNodes[1].messages.count, 1)
+        XCTAssertEqual(reloaded.updateAt, originalUpdateTime)
+        XCTAssertEqual(gateway.cloudDialogueEvents, [original])
+    }
+
     func testAPNsDeepLinksAndPushTokenUnregister() async throws {
         // New §2.3 APNs deep links round-trip cleanly
         let cases: [(String, IOSAppDeepLink.Destination)] = [

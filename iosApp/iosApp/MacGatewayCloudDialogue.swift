@@ -3946,13 +3946,20 @@ extension MacGatewayStore {
         inserterOverride: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil
     ) -> Bool {
         guard event.isUnifiedDelegationTerminal else { return false }
+        // A direct Cloud reply belongs to the dialogue timeline. Only Cloud task results
+        // are also persisted as local cards, including when replaying cached history.
+        guard endpointRole != .cloud || event.kind == .taskResult else { return false }
         let matchingSubmission = cloudDialogueSubmissions.first { sub in
             guard sub.isUnifiedDelegation, let convId = sub.conversationId, !convId.isEmpty else { return false }
+            let eventConversationId = Self.nonEmptyTrimmed(event.conversationId)
+            if endpointRole == .cloud, let eventConversationId,
+               eventConversationId.caseInsensitiveCompare(convId) != .orderedSame { return false }
             if let reqId = event.causedByRequestId, sub.requestId == reqId { return true }
             if let wid = event.workItemId, sub.workItemId == wid || (sub.receipt?.workItemIds.contains(wid) == true) {
                 return true
             }
             if event.causedByRequestId == nil, event.workItemId == nil,
+               (endpointRole != .cloud || eventConversationId != nil),
                !event.topicId.isEmpty, sub.receipt?.topicId == event.topicId { return true }
             return false
         }
@@ -4004,6 +4011,29 @@ extension MacGatewayStore {
             }
         }
         return true
+    }
+
+    /// Identifies old generated cards whose original direct reply is still in the paired Cloud history.
+    func legacyCloudReplyCardsByConversation() -> [String: [String: Set<String>]] {
+        guard endpointRole == .cloud else { return [:] }
+        let replies = Dictionary(grouping: cloudDialogueEvents.filter {
+            $0.isUnifiedDelegationTerminal && $0.kind == .assistantReply && ($0.attachments ?? []).isEmpty
+        }, by: \.causedByRequestId)
+        var cards: [String: [String: Set<String>]] = [:]
+        for submission in cloudDialogueSubmissions where submission.isUnifiedDelegation && submission.kind == .mainMessage {
+            guard let conversationId = submission.conversationId, let receipt = submission.receipt,
+                  receipt.workItemIds.isEmpty, submission.workItemId == nil,
+                  receipt.conversationId == conversationId else { continue }
+            let originals = (replies[submission.requestId] ?? []).filter {
+                $0.conversationId == conversationId && $0.topicId == receipt.topicId && $0.causedByInputId == receipt.eventId
+            }
+            if !originals.isEmpty {
+                cards[conversationId, default: [:]]["result:cloud:\(submission.requestId)"] = Set(
+                    originals.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                )
+            }
+        }
+        return cards
     }
 
     private func resolveWorkItemProgress(

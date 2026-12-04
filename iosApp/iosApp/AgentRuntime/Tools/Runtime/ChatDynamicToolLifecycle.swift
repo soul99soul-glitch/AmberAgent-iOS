@@ -54,7 +54,8 @@ final class ChatDynamicToolLifecycle {
     ) async -> ChatToolRuntimeResult {
         let toolName = pending.toolCall.toolName
 
-        if CrossDeviceToolNames.requiresSingleApproval(toolName, arguments: pending.toolCall.input),
+        if !runtime.effectiveHighRiskAutoApproveEnabled,
+           CrossDeviceToolNames.requiresSingleApproval(toolName, arguments: pending.toolCall.input),
            let request = ChatToolApprovalRequestBuilder.extensionMutation(
                for: pending.toolCall, reason: "请确认这一次跨设备看屏、录屏或发送文件的操作。"
            ) {

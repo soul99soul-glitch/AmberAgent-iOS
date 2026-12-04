@@ -309,9 +309,14 @@ struct ChatAutomationScreenshotAlbumView: View {
     let toggleID: String
     var controlledExpanded: Bool? = nil
 
+    #if DEBUG
+    static var onToggleAvailableForTesting: ((String, @escaping () -> Void) -> Void)?
+    #endif
+
     @Environment(\.chatPhoneToolGroupToggle) private var toggleHandler
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
     @State private var localExpanded = false
     @State private var previewSelection: ChatMediaItem?
 
@@ -326,6 +331,10 @@ struct ChatAutomationScreenshotAlbumView: View {
         if let toggleHandler, controlledExpanded != nil {
             toggleHandler(toggleID)
         } else {
+            // Inline albums update their own state without changing the parent row's layout signature.
+            if let layoutInvalidationID {
+                ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
+            }
             withAnimation(reduceMotion ? nil : ChatPhoneToolGroupHeader.expansionAnimation) {
                 localExpanded.toggle()
             }
@@ -364,6 +373,9 @@ struct ChatAutomationScreenshotAlbumView: View {
     }
 
     var body: some View {
+        #if DEBUG
+        let _ = Self.onToggleAvailableForTesting?(toggleID, toggleExpansion)
+        #endif
         VStack(alignment: .leading, spacing: isExpanded ? 10 : 0) {
             Button(action: toggleExpansion) {
                 headerContent
