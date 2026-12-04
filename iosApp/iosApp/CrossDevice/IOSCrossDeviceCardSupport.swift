@@ -80,6 +80,7 @@ struct IOSCrossDeviceCardView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.chatAgentDisplayNameOverride) private var displayNameOverride
+    @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
     @State private var isExpanded = false
     @State private var isBusy = false
     @State private var presentingFullScreenImage = false
@@ -90,6 +91,8 @@ struct IOSCrossDeviceCardView: View {
     @State private var presentingVideoPlayer = false
     @State private var isLoadingVideo = false
     @State private var resultImages: [String: UIImage] = [:]
+    @State private var loadedFilePreview: (key: String, url: URL, image: UIImage)?
+    @State private var openedFileImage: ChatMediaItem?
 
     private var baseAgentName: String {
         displayNameOverride ?? AgentSoulStore.shared.displayName
@@ -147,6 +150,9 @@ struct IOSCrossDeviceCardView: View {
         .task(id: screenAssetTaskKey) {
             await loadScreenMediaAssets()
         }
+        .fullScreenCover(item: $openedFileImage) { item in
+            ChatMediaGalleryPreview(items: [item], initialID: item.id)
+        }
         .sheet(isPresented: $presentingFullScreenImage) {
             if let image = loadedScreenImage ?? loadedPosterImage {
                 NavigationStack {
@@ -191,6 +197,30 @@ struct IOSCrossDeviceCardView: View {
 
     private var screenAssetTaskKey: String {
         "\(card.cardId)|\(card.payload.imageRef ?? "")|\(card.payload.videoRef ?? "")|\(card.payload.posterRef ?? "")"
+    }
+
+    private var fileImageTaskKey: String {
+        "\(card.cardId)|\(card.payload.localPath ?? "")|\(card.payload.relayId ?? "")"
+    }
+
+    private var isImageFile: Bool {
+        card.payload.mimeType?.lowercased().hasPrefix("image/") == true
+    }
+
+    private var filePreview: (key: String, url: URL, image: UIImage)? {
+        guard isImageFile, let loadedFilePreview, loadedFilePreview.key == fileImageTaskKey else { return nil }
+        return loadedFilePreview
+    }
+
+    private func loadFileImagePreview(key: String) async {
+        guard filePreview == nil,
+              let url = await IOSCrossDeviceCardActionRouter.shared.onLoadFile?(card),
+              let image = try? await ChatMediaImageLoader.shared.image(urlString: url.absoluteString, pixelLimit: 1_200),
+              !Task.isCancelled else { return }
+        if let layoutInvalidationID {
+            ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
+        }
+        loadedFilePreview = (key, url, image)
     }
 
     private func loadScreenMediaAssets() async {
@@ -399,6 +429,22 @@ struct IOSCrossDeviceCardView: View {
         }
     }
 
+    private func imagePreviewButton(_ image: UIImage, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5)
+                )
+                .frame(maxWidth: .infinity, maxHeight: 240, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("查看大图")
+    }
+
     @ViewBuilder
     private var screenBody: some View {
         if hasVideoRef {
@@ -467,20 +513,9 @@ struct IOSCrossDeviceCardView: View {
                 }
             }
         } else if let image = loadedScreenImage ?? loadedPosterImage {
-            Button {
+            imagePreviewButton(image) {
                 presentingFullScreenImage = true
-            } label: {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5)
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: 240, alignment: .leading)
             }
-            .buttonStyle(.plain)
 
             HStack(spacing: 8) {
                 secondaryCapsuleButton("查看大图") { presentingFullScreenImage = true }
@@ -633,19 +668,35 @@ struct IOSCrossDeviceCardView: View {
                 }
             }
         }
+        if let preview = filePreview {
+            imagePreviewButton(preview.image) {
+                openedFileImage = ChatMediaItem(id: card.cardId, url: preview.url.absoluteString, title: name)
+            }
+        }
         HStack(spacing: 8) {
             secondaryCapsuleButton("打开") {
-                IOSCrossDeviceCardActionRouter.shared.onOpenFile?(card)
+                IOSCrossDeviceCardActionRouter.shared.onOpenFile?(fileActionCard)
             }
             primaryCapsuleButton(isBusy ? "处理中…" : "交给 Agent 处理", disabled: isBusy) {
                 guard !isBusy else { return }
                 isBusy = true
                 Task {
-                    await IOSCrossDeviceCardActionRouter.shared.onSendFileToAgent?(card)
+                    await IOSCrossDeviceCardActionRouter.shared.onSendFileToAgent?(fileActionCard)
                     isBusy = false
                 }
             }
         }
+        .task(id: isImageFile ? fileImageTaskKey : nil) {
+            guard isImageFile else { return }
+            await loadFileImagePreview(key: fileImageTaskKey)
+        }
+    }
+
+    private var fileActionCard: CrossDeviceCard {
+        guard let preview = filePreview else { return card }
+        var localCard = card
+        localCard.payload.localPath = preview.url.path
+        return localCard
     }
 
     @ViewBuilder

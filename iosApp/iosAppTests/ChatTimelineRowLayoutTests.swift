@@ -133,6 +133,69 @@ final class ChatTimelineRowLayoutTests: ChatNativeTimelineReplayTestCase {
                        nextCollapsed.minY, accuracy: 1)
     }
 
+    func testCrossDeviceImageFileLoadsInlineAndResizesOnlyItsTimelineRow() throws {
+        let router = IOSCrossDeviceCardActionRouter.shared
+        let previousLoader = router.onLoadFile
+        let (imageURLs, source) = AsyncStream<URL>.makeStream()
+        let imageURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).jpg")
+        defer {
+            source.finish()
+            router.onLoadFile = previousLoader
+            ChatTimelineRowLayoutInvalidation.resetDebugGeometry()
+            try? FileManager.default.removeItem(at: imageURL)
+        }
+        ChatTimelineRowLayoutInvalidation.resetDebugGeometry()
+        let size = CGSize(width: 200, height: 400)
+        try UIGraphicsImageRenderer(size: size).jpegData(withCompressionQuality: 0.8) { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }.write(to: imageURL)
+
+        func fileMessage(_ name: String, mimeType: String) -> UIMessage {
+            ChatCrossDeviceCardMetadata.makeMessage(for: CrossDeviceCard(
+                kind: .file, cardId: name, sourceDeviceId: "mac", sourceDeviceName: "Mac mini",
+                title: name, status: .done, createdAt: 0,
+                payload: .init(name: name, mimeType: mimeType, sizeBytes: 99_328, relayId: name)
+            ))
+        }
+        let image = fileMessage("mac-screen.jpg", mimeType: "image/jpeg")
+        let document = fileMessage("report.pdf", mimeType: "application/pdf")
+        let imageID = image.id.toHexDashString()
+        let documentID = document.id.toHexDashString()
+        var requested: [String] = []
+        router.onLoadFile = { card in
+            requested.append(card.cardId)
+            var iterator = imageURLs.makeAsyncIterator()
+            return await iterator.next(isolation: #isolation)
+        }
+
+        let fixture = makeFixture(exclusiveWindow: true) {
+            $0.currentConversationID = UUID().uuidString
+            $0.messages = [makeUserMessage("看看 Mac 屏幕"), image, document]
+        }
+        defer { fixture.tearDown() }
+        XCTAssertTrue(pumpUntil(timeout: 2) {
+            ChatTimelineRowLayoutInvalidation.placedRowBounds[documentID] != nil
+                && (fixture.scrollView?.contentSize.height ?? 0) > 0
+        })
+        let initialImage = try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedRowBounds[imageID])
+        let initialDocument = try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedRowBounds[documentID])
+        let scroll = try XCTUnwrap(fixture.scrollView)
+        let initialContentHeight = scroll.contentSize.height
+        source.yield(imageURL)
+        source.finish()
+        XCTAssertTrue(pumpUntil(timeout: 2) {
+            (ChatTimelineRowLayoutInvalidation.placedRowBounds[imageID]?.height ?? 0) > initialImage.height + 100
+                && scroll.contentSize.height > initialContentHeight + 100
+        }, "The image must reserve space without tapping Open")
+        let loadedImage = try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedRowBounds[imageID])
+        let movedDocument = try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedRowBounds[documentID])
+        XCTAssertEqual(requested, ["mac-screen.jpg"])
+        XCTAssertEqual(loadedImage.height - initialImage.height, 250, accuracy: 1)
+        XCTAssertEqual(scroll.contentSize.height - initialContentHeight, loadedImage.height - initialImage.height, accuracy: 1)
+        XCTAssertEqual(movedDocument.height, initialDocument.height, accuracy: 1)
+    }
+
     func testSubAgentResultCardExpandCollapseAndConsecutiveArrivalMaintainNonOverlappingLayoutAndBottomScrollReachability() throws {
         ChatTimelineRowLayoutInvalidation.resetDebugGeometry()
         defer { ChatTimelineRowLayoutInvalidation.resetDebugGeometry() }
