@@ -194,4 +194,24 @@ struct ChatTimelineRowLayout: Layout {
         #endif
         subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: proposal)
     }
+
+    func explicitAlignment(
+        of guide: HorizontalAlignment,
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout Cache
+    ) -> CGFloat? {
+        nil
+    }
+
+    func explicitAlignment(
+        of guide: VerticalAlignment,
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout Cache
+    ) -> CGFloat? {
+        nil
+    }
 }

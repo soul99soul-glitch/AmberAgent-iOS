@@ -14,63 +14,187 @@ import UIKit
 /// Use `MarkdownRenderConfig.default` or the `with…` builders on the type for
 /// incremental overrides.
 public struct MarkdownRenderConfig: Hashable, Sendable {
+  private final class Storage: Hashable, @unchecked Sendable {
+    let shouldAnimateText: Bool
+    let blockQuoteStyle: MarkdownTextStyle
+    let headingStyle: MarkdownHeadingTextStyle
+    let orderedListStyle: MarkdownTextStyle
+    let paragraphStyle: MarkdownTextStyle
+    let tableStyle: MarkdownTableTextStyle
+    let inlineStyle: MarkdownInlineTextStyle
+    let textContextMenu: TextContextMenu?
+    let citationConfig: CitationConfig
+    let blockSpacing: CGFloat
+    let paragraphLineSpacing: CGFloat
+    let tableCellHorizontalPadding: CGFloat
+    let tableCellVerticalPadding: CGFloat
+    let listItemSpacing: CGFloat
+    let headingLineSpacing: CGFloat?
+    let tableMaxColumnWidth: CGFloat
+    let unorderedListBulletWidth: CGFloat
+    let collapsesSoftBreaks: Bool
+    let coalescesAdjacentTextBlocks: Bool
+    let animatesAppendedTailAsUnit: Bool
+
+    init(
+      shouldAnimateText: Bool,
+      blockQuoteStyle: MarkdownTextStyle,
+      headingStyle: MarkdownHeadingTextStyle,
+      orderedListStyle: MarkdownTextStyle,
+      paragraphStyle: MarkdownTextStyle,
+      tableStyle: MarkdownTableTextStyle,
+      inlineStyle: MarkdownInlineTextStyle,
+      textContextMenu: TextContextMenu?,
+      citationConfig: CitationConfig,
+      blockSpacing: CGFloat,
+      paragraphLineSpacing: CGFloat,
+      tableCellHorizontalPadding: CGFloat,
+      tableCellVerticalPadding: CGFloat,
+      listItemSpacing: CGFloat,
+      headingLineSpacing: CGFloat?,
+      tableMaxColumnWidth: CGFloat,
+      unorderedListBulletWidth: CGFloat,
+      collapsesSoftBreaks: Bool,
+      coalescesAdjacentTextBlocks: Bool,
+      animatesAppendedTailAsUnit: Bool
+    ) {
+      self.shouldAnimateText = shouldAnimateText
+      self.blockQuoteStyle = blockQuoteStyle
+      self.headingStyle = headingStyle
+      self.orderedListStyle = orderedListStyle
+      self.paragraphStyle = paragraphStyle
+      self.tableStyle = tableStyle
+      self.inlineStyle = inlineStyle
+      self.textContextMenu = textContextMenu
+      self.citationConfig = citationConfig
+      self.blockSpacing = blockSpacing
+      self.paragraphLineSpacing = paragraphLineSpacing
+      self.tableCellHorizontalPadding = tableCellHorizontalPadding
+      self.tableCellVerticalPadding = tableCellVerticalPadding
+      self.listItemSpacing = listItemSpacing
+      self.headingLineSpacing = headingLineSpacing
+      self.tableMaxColumnWidth = tableMaxColumnWidth
+      self.unorderedListBulletWidth = unorderedListBulletWidth
+      self.collapsesSoftBreaks = collapsesSoftBreaks
+      self.coalescesAdjacentTextBlocks = coalescesAdjacentTextBlocks
+      self.animatesAppendedTailAsUnit = animatesAppendedTailAsUnit
+    }
+
+    static func == (lhs: Storage, rhs: Storage) -> Bool {
+      if lhs === rhs { return true }
+      return lhs.shouldAnimateText == rhs.shouldAnimateText
+        && lhs.blockSpacing == rhs.blockSpacing
+        && lhs.paragraphLineSpacing == rhs.paragraphLineSpacing
+        && lhs.tableCellHorizontalPadding == rhs.tableCellHorizontalPadding
+        && lhs.tableCellVerticalPadding == rhs.tableCellVerticalPadding
+        && lhs.listItemSpacing == rhs.listItemSpacing
+        && lhs.headingLineSpacing == rhs.headingLineSpacing
+        && lhs.tableMaxColumnWidth == rhs.tableMaxColumnWidth
+        && lhs.unorderedListBulletWidth == rhs.unorderedListBulletWidth
+        && lhs.collapsesSoftBreaks == rhs.collapsesSoftBreaks
+        && lhs.coalescesAdjacentTextBlocks == rhs.coalescesAdjacentTextBlocks
+        && lhs.animatesAppendedTailAsUnit == rhs.animatesAppendedTailAsUnit
+        && lhs.blockQuoteStyle == rhs.blockQuoteStyle
+        && lhs.headingStyle == rhs.headingStyle
+        && lhs.orderedListStyle == rhs.orderedListStyle
+        && lhs.paragraphStyle == rhs.paragraphStyle
+        && lhs.tableStyle == rhs.tableStyle
+        && lhs.inlineStyle == rhs.inlineStyle
+        && lhs.textContextMenu == rhs.textContextMenu
+        && lhs.citationConfig == rhs.citationConfig
+    }
+
+    func hash(into hasher: inout Hasher) {
+      hasher.combine(shouldAnimateText)
+      hasher.combine(blockQuoteStyle)
+      hasher.combine(headingStyle)
+      hasher.combine(orderedListStyle)
+      hasher.combine(paragraphStyle)
+      hasher.combine(tableStyle)
+      hasher.combine(inlineStyle)
+      hasher.combine(textContextMenu)
+      hasher.combine(citationConfig)
+      hasher.combine(blockSpacing)
+      hasher.combine(paragraphLineSpacing)
+      hasher.combine(tableCellHorizontalPadding)
+      hasher.combine(tableCellVerticalPadding)
+      hasher.combine(listItemSpacing)
+      hasher.combine(headingLineSpacing)
+      hasher.combine(tableMaxColumnWidth)
+      hasher.combine(unorderedListBulletWidth)
+      hasher.combine(collapsesSoftBreaks)
+      hasher.combine(coalescesAdjacentTextBlocks)
+      hasher.combine(animatesAppendedTailAsUnit)
+    }
+  }
+
+  private let storage: Storage
+
+  public static func == (lhs: MarkdownRenderConfig, rhs: MarkdownRenderConfig) -> Bool {
+    lhs.storage === rhs.storage || lhs.storage == rhs.storage
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    storage.hash(into: &hasher)
+  }
+
   /// When `true`, newly appended text fades in instead of appearing instantly.
-  public let shouldAnimateText: Bool
+  public var shouldAnimateText: Bool { storage.shouldAnimateText }
   /// Styling applied to block-quote content.
-  public let blockQuoteStyle: MarkdownTextStyle
+  public var blockQuoteStyle: MarkdownTextStyle { storage.blockQuoteStyle }
   /// Per-level heading styling.
-  public let headingStyle: MarkdownHeadingTextStyle
+  public var headingStyle: MarkdownHeadingTextStyle { storage.headingStyle }
   /// Styling applied to ordered list items.
-  public let orderedListStyle: MarkdownTextStyle
+  public var orderedListStyle: MarkdownTextStyle { storage.orderedListStyle }
   /// Styling applied to paragraph text.
-  public let paragraphStyle: MarkdownTextStyle
+  public var paragraphStyle: MarkdownTextStyle { storage.paragraphStyle }
   /// Styling applied to tables.
-  public let tableStyle: MarkdownTableTextStyle
+  public var tableStyle: MarkdownTableTextStyle { storage.tableStyle }
   /// Styling applied to inline runs such as bold, links, and inline code.
-  public let inlineStyle: MarkdownInlineTextStyle
+  public var inlineStyle: MarkdownInlineTextStyle { storage.inlineStyle }
   /// Optional context-menu provider invoked on text selection. `nil` disables
   /// the custom menu and falls back to the system menu.
-  public let textContextMenu: TextContextMenu?
+  public var textContextMenu: TextContextMenu? { storage.textContextMenu }
   /// Configuration that controls inline citation parsing and rendering.
-  public let citationConfig: CitationConfig
+  public var citationConfig: CitationConfig { storage.citationConfig }
   /// Vertical spacing between adjacent blocks (paragraphs, headings,
   /// code blocks, lists, etc.). Defaults to 30.
-  public let blockSpacing: CGFloat
+  public var blockSpacing: CGFloat { storage.blockSpacing }
   /// Extra line spacing applied within a paragraph's `UITextView`, on top of
   /// each glyph run's natural line height. Defaults to 5.
-  public let paragraphLineSpacing: CGFloat
+  public var paragraphLineSpacing: CGFloat { storage.paragraphLineSpacing }
   /// Horizontal padding applied inside each table cell (header and body). Defaults to 12.
-  public let tableCellHorizontalPadding: CGFloat
+  public var tableCellHorizontalPadding: CGFloat { storage.tableCellHorizontalPadding }
   /// Vertical padding applied inside each table cell (header and body). Defaults to 12.
-  public let tableCellVerticalPadding: CGFloat
+  public var tableCellVerticalPadding: CGFloat { storage.tableCellVerticalPadding }
   /// Vertical spacing between items in an ordered/unordered list. Defaults to 8.
-  public let listItemSpacing: CGFloat
+  public var listItemSpacing: CGFloat { storage.listItemSpacing }
   /// Extra line spacing applied to heading paragraphs. `nil` (default) keeps
   /// the font's natural line height.
-  public let headingLineSpacing: CGFloat?
+  public var headingLineSpacing: CGFloat? { storage.headingLineSpacing }
   /// Maximum width a table column may grow to before its content wraps.
   /// Defaults to 200.
-  public let tableMaxColumnWidth: CGFloat
+  public var tableMaxColumnWidth: CGFloat { storage.tableMaxColumnWidth }
   /// Width reserved for the bullet glyph column in unordered lists (the item
   /// content starts after this width plus the item spacing). Defaults to 22.
-  public let unorderedListBulletWidth: CGFloat
+  public var unorderedListBulletWidth: CGFloat { storage.unorderedListBulletWidth }
   /// When `true`, soft breaks (single newlines inside a paragraph) collapse to
   /// a space per CommonMark — or to nothing between CJK characters — instead
   /// of rendering as hard line breaks. Defaults to `false` (hard line breaks).
-  public let collapsesSoftBreaks: Bool
+  public var collapsesSoftBreaks: Bool { storage.collapsesSoftBreaks }
   /// Vendored addition (AmberAgent). When `true`, runs of adjacent
   /// attachment-free paragraphs are merged into a single `.coalescedText`
   /// renderable backed by one text view instead of one view per paragraph.
   /// Defaults to `false`, which keeps upstream's one-view-per-block behavior.
   /// See `RenderableDocument+Coalescing.swift`.
-  public let coalescesAdjacentTextBlocks: Bool
+  public var coalescesAdjacentTextBlocks: Bool { storage.coalescesAdjacentTextBlocks }
   /// Vendored addition (AmberAgent). When `true`, streaming append fades the
   /// whole appended tail as a single unit instead of one animation per word,
   /// and animates even before the view is attached to a window (streaming
   /// publishes land during cell configuration). Both cut main-thread work and
   /// stop beats from popping in unfaded. Defaults to `false` (upstream
   /// per-word, window-gated behavior).
-  public let animatesAppendedTailAsUnit: Bool
+  public var animatesAppendedTailAsUnit: Bool { storage.animatesAppendedTailAsUnit }
 
   /// Font and color style for a uniformly-styled run of markdown text.
   public struct MarkdownTextStyle: Hashable, Sendable {
@@ -309,26 +433,28 @@ public struct MarkdownRenderConfig: Hashable, Sendable {
     coalescesAdjacentTextBlocks: Bool = false,
     animatesAppendedTailAsUnit: Bool = false
   ) {
-    self.shouldAnimateText = shouldAnimateText
-    self.blockQuoteStyle = blockQuoteStyle
-    self.headingStyle = headingStyle
-    self.orderedListStyle = orderedListStyle
-    self.paragraphStyle = paragraphStyle
-    self.tableStyle = tableStyle
-    self.inlineStyle = inlineStyle
-    self.textContextMenu = textContextMenu
-    self.citationConfig = citationConfig
-    self.blockSpacing = blockSpacing
-    self.paragraphLineSpacing = paragraphLineSpacing
-    self.tableCellHorizontalPadding = tableCellHorizontalPadding
-    self.tableCellVerticalPadding = tableCellVerticalPadding
-    self.listItemSpacing = listItemSpacing
-    self.headingLineSpacing = headingLineSpacing
-    self.tableMaxColumnWidth = tableMaxColumnWidth
-    self.unorderedListBulletWidth = unorderedListBulletWidth
-    self.collapsesSoftBreaks = collapsesSoftBreaks
-    self.coalescesAdjacentTextBlocks = coalescesAdjacentTextBlocks
-    self.animatesAppendedTailAsUnit = animatesAppendedTailAsUnit
+    self.storage = Storage(
+      shouldAnimateText: shouldAnimateText,
+      blockQuoteStyle: blockQuoteStyle,
+      headingStyle: headingStyle,
+      orderedListStyle: orderedListStyle,
+      paragraphStyle: paragraphStyle,
+      tableStyle: tableStyle,
+      inlineStyle: inlineStyle,
+      textContextMenu: textContextMenu,
+      citationConfig: citationConfig,
+      blockSpacing: blockSpacing,
+      paragraphLineSpacing: paragraphLineSpacing,
+      tableCellHorizontalPadding: tableCellHorizontalPadding,
+      tableCellVerticalPadding: tableCellVerticalPadding,
+      listItemSpacing: listItemSpacing,
+      headingLineSpacing: headingLineSpacing,
+      tableMaxColumnWidth: tableMaxColumnWidth,
+      unorderedListBulletWidth: unorderedListBulletWidth,
+      collapsesSoftBreaks: collapsesSoftBreaks,
+      coalescesAdjacentTextBlocks: coalescesAdjacentTextBlocks,
+      animatesAppendedTailAsUnit: animatesAppendedTailAsUnit
+    )
   }
 
   /// The default render config, equivalent to calling `init()` with no

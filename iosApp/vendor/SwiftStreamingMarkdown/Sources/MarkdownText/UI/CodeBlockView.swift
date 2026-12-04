@@ -5,6 +5,7 @@
 
 import Foundation
 import HighlightSwift
+import JavaScriptCore
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -108,6 +109,7 @@ private actor HighlightTaskManager: ObservableObject {
   /// When multiple CodeBlockViews render concurrently, N separate JSContexts cause
   /// JavaScriptCore OOM crashes (COPILOT-IOS-3F9C, 3F7Z, 3FSQ).
   private static let sharedHighlight = Highlight()
+  private static let offMainHighlighter = OffMainHLJSHighlighter()
   private static let minimumHighlightIntervalNs: UInt64 = 90_000_000
 
   struct Request: Sendable {
@@ -121,8 +123,11 @@ private actor HighlightTaskManager: ObservableObject {
   private var isProcessing = false
   private var lastHighlightFinishedUptimeNs: UInt64 = 0
 
-  static func highlightText(_ code: String, css: String) async throws -> AttributedString {
-    try await sharedHighlight.attributedText(code, colors: .custom(css: css, background: ""))
+  static func highlightText(_ code: String, language: String = "", css: String) async throws -> AttributedString {
+    if let rendered = await offMainHighlighter.highlight(code: code, language: language, css: css) {
+      return rendered
+    }
+    return try await sharedHighlight.attributedText(code, colors: .custom(css: css, background: ""))
   }
 
   func enqueue(
@@ -183,7 +188,7 @@ private actor HighlightTaskManager: ObservableObject {
         continue
       }
 
-      if let result = try? await Self.highlightText(request.code, css: request.css) {
+      if let result = try? await Self.highlightText(request.code, language: request.language, css: request.css) {
         cache.store(
           result,
           for: request.code,
@@ -304,7 +309,7 @@ public struct CodeBlockView: View {
     ) {
       return cached
     }
-    guard let result = try? await HighlightTaskManager.highlightText(code, css: resolvedCss) else {
+    guard let result = try? await HighlightTaskManager.highlightText(code, language: language, css: resolvedCss) else {
       return nil
     }
     cache.store(result, for: code, language: language, css: resolvedCss, appearance: appearance)
@@ -548,3 +553,257 @@ public struct CodeBlockView: View {
 }
 
 #endif
+
+/// Runs highlight.js in a shared background JSContext and converts its
+/// `<span class="hljs-...">` HTML directly into an `AttributedString` using the
+/// parsed CSS color table — completely off the main thread. This avoids
+/// `NSAttributedString(documentType: .html)` / `-[NSHTMLReader _loadUsingWebKit]`,
+/// which dispatches WebKit onto the main thread and stalls scroll frames.
+private actor OffMainHLJSHighlighter {
+  private struct Palette {
+    var baseColor: UIColor?
+    var classColors: [String: UIColor] = [:]
+    var descendantColors: [(ancestor: String, child: String, color: UIColor)] = []
+
+    func color(forStack classStack: [[String]]) -> UIColor? {
+      for depth in stride(from: classStack.count - 1, through: 0, by: -1) {
+        let classes = classStack[depth]
+        for rule in descendantColors {
+          if classes.contains(rule.child), depth > 0 {
+            var hasAncestor = false
+            for ancDepth in 0..<depth {
+              if classStack[ancDepth].contains(rule.ancestor) {
+                hasAncestor = true
+                break
+              }
+            }
+            if hasAncestor {
+              return rule.color
+            }
+          }
+        }
+        for cls in classes {
+          if let color = classColors[cls] {
+            return color
+          }
+        }
+      }
+      return baseColor
+    }
+  }
+
+  private var hljsValue: JSValue?
+  private var didAttemptLoad = false
+  private var paletteCache: [String: Palette] = [:]
+
+  func highlight(code: String, language: String, css: String) -> AttributedString? {
+    guard let hljs = loadHLJS() else { return nil }
+    let trimmedLang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let jsResult: JSValue?
+    if !trimmedLang.isEmpty,
+       hljs.invokeMethod("getLanguage", withArguments: [trimmedLang])?.isUndefined == false {
+      jsResult = hljs.invokeMethod(
+        "highlight",
+        withArguments: [code, ["language": trimmedLang, "ignoreIllegals": true]]
+      )
+    } else {
+      jsResult = hljs.invokeMethod("highlightAuto", withArguments: [code])
+    }
+    guard let htmlValue = jsResult?.objectForKeyedSubscript("value")?.toString(),
+          htmlValue != "undefined" else {
+      return nil
+    }
+    let palette = palette(for: css)
+    return Self.attributedString(fromHLJSHTML: htmlValue, palette: palette)
+  }
+
+  private func loadHLJS() -> JSValue? {
+    if let hljsValue { return hljsValue }
+    guard !didAttemptLoad else { return nil }
+    didAttemptLoad = true
+    guard let path = Self.locateHighlightMinJS(),
+          let script = try? String(contentsOfFile: path, encoding: .utf8),
+          let context = JSContext() else {
+      return nil
+    }
+    context.evaluateScript(script)
+    guard let hljs = context.objectForKeyedSubscript("hljs"), !hljs.isUndefined else {
+      return nil
+    }
+    self.hljsValue = hljs
+    return hljs
+  }
+
+  private static func locateHighlightMinJS() -> String? {
+    let bundleCandidates: [Bundle?] = [
+      Bundle.main.url(forResource: "HighlightSwift_HighlightSwift", withExtension: "bundle").flatMap(Bundle.init(url:)),
+      Bundle(for: Highlight.self).url(forResource: "HighlightSwift_HighlightSwift", withExtension: "bundle").flatMap(Bundle.init(url:)),
+      Bundle(for: Highlight.self),
+      Bundle.main
+    ]
+    for candidate in bundleCandidates {
+      if let path = candidate?.path(forResource: "highlight.min", ofType: "js") {
+        return path
+      }
+    }
+    for bundle in Bundle.allBundles + Bundle.allFrameworks {
+      if let path = bundle.path(forResource: "highlight.min", ofType: "js") {
+        return path
+      }
+      if let url = bundle.url(forResource: "HighlightSwift_HighlightSwift", withExtension: "bundle"),
+         let nested = Bundle(url: url),
+         let path = nested.path(forResource: "highlight.min", ofType: "js") {
+        return path
+      }
+    }
+    return nil
+  }
+
+  private func palette(for css: String) -> Palette {
+    if let cached = paletteCache[css] { return cached }
+    let parsed = Self.parseCSS(css)
+    paletteCache[css] = parsed
+    return parsed
+  }
+
+  private static func parseCSS(_ css: String) -> Palette {
+    var palette = Palette()
+    var cursor = css.startIndex
+    while let openBrace = css[cursor...].firstIndex(of: "{"),
+          let closeBrace = css[openBrace...].firstIndex(of: "}") {
+      let selectorBlock = css[cursor..<openBrace]
+      let body = css[css.index(after: openBrace)..<closeBrace]
+      cursor = css.index(after: closeBrace)
+
+      guard let color = extractColor(from: body) else { continue }
+      for rawSelector in selectorBlock.split(separator: ",") {
+        let trimmed = rawSelector.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "code" {
+          palette.baseColor = color
+          continue
+        }
+        let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        if tokens.count == 1, tokens[0].hasPrefix(".") {
+          palette.classColors[String(tokens[0].dropFirst())] = color
+        } else if tokens.count == 2, tokens[0].hasPrefix("."), tokens[1].hasPrefix(".") {
+          palette.descendantColors.append((
+            ancestor: String(tokens[0].dropFirst()),
+            child: String(tokens[1].dropFirst()),
+            color: color
+          ))
+        }
+      }
+    }
+    return palette
+  }
+
+  private static func extractColor(from body: Substring) -> UIColor? {
+    for decl in body.split(separator: ";") {
+      let parts = decl.split(separator: ":", maxSplits: 1)
+      guard parts.count == 2 else { continue }
+      let prop = parts[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      guard prop == "color" else { continue }
+      let hex = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+      if let color = parseHexColor(hex) {
+        return color
+      }
+    }
+    return nil
+  }
+
+  private static func parseHexColor(_ raw: String) -> UIColor? {
+    let cleaned = raw.hasPrefix("#") ? String(raw.dropFirst()) : raw
+    guard cleaned.count == 6, let value = UInt32(cleaned, radix: 16) else { return nil }
+    let r = CGFloat((value >> 16) & 0xFF) / 255.0
+    let g = CGFloat((value >> 8) & 0xFF) / 255.0
+    let b = CGFloat(value & 0xFF) / 255.0
+    return UIColor(red: r, green: g, blue: b, alpha: 1.0)
+  }
+
+  private static func attributedString(fromHLJSHTML html: String, palette: Palette) -> AttributedString {
+    let result = NSMutableAttributedString()
+    var classStack: [[String]] = []
+    let bytes = Array(html.utf8)
+    let count = bytes.count
+    var i = 0
+    var textBuffer: [UInt8] = []
+    textBuffer.reserveCapacity(min(count, 4096))
+
+    func flushText() {
+      guard !textBuffer.isEmpty else { return }
+      let chunk = String(decoding: textBuffer, as: UTF8.self)
+      textBuffer.removeAll(keepingCapacity: true)
+      if let color = palette.color(forStack: classStack) {
+        result.append(NSAttributedString(string: chunk, attributes: [.foregroundColor: color]))
+      } else {
+        result.append(NSAttributedString(string: chunk))
+      }
+    }
+
+    while i < count {
+      let b = bytes[i]
+      if b == 0x3C { // '<'
+        flushText()
+        var j = i + 1
+        while j < count && bytes[j] != 0x3E { j += 1 }
+        if j < count {
+          let tag = String(decoding: bytes[(i + 1)..<j], as: UTF8.self)
+          if tag.hasPrefix("/span") {
+            if !classStack.isEmpty { classStack.removeLast() }
+          } else if tag.hasPrefix("span") {
+            let classes = extractClasses(from: tag)
+            classStack.append(classes)
+          }
+          i = j + 1
+          continue
+        }
+      } else if b == 0x26 { // '&'
+        if let (decoded, nextIndex) = decodeEntity(in: bytes, startingAt: i) {
+          textBuffer.append(contentsOf: decoded.utf8)
+          i = nextIndex
+          continue
+        }
+      }
+      textBuffer.append(b)
+      i += 1
+    }
+    flushText()
+
+    return (try? AttributedString(result, including: \.uiKit)) ?? AttributedString(result.string)
+  }
+
+  private static func extractClasses(from tag: String) -> [String] {
+    guard let range = tag.range(of: "class=\"") else { return [] }
+    let rest = tag[range.upperBound...]
+    guard let endQuote = rest.firstIndex(of: "\"") else { return [] }
+    return rest[..<endQuote].split(whereSeparator: \.isWhitespace).map(String.init)
+  }
+
+  private static func decodeEntity(in bytes: [UInt8], startingAt start: Int) -> (String, Int)? {
+    let limit = min(bytes.count, start + 12)
+    var end = start + 1
+    while end < limit && bytes[end] != 0x3B { end += 1 }
+    guard end < limit, bytes[end] == 0x3B else { return nil }
+    let entity = String(decoding: bytes[(start + 1)..<end], as: UTF8.self)
+    switch entity {
+    case "lt": return ("<", end + 1)
+    case "gt": return (">", end + 1)
+    case "amp": return ("&", end + 1)
+    case "quot": return ("\"", end + 1)
+    case "apos": return ("'", end + 1)
+    case "nbsp": return ("\u{00A0}", end + 1)
+    default:
+      if entity.hasPrefix("#x") || entity.hasPrefix("#X"),
+         let code = UInt32(entity.dropFirst(2), radix: 16),
+         let scalar = UnicodeScalar(code) {
+        return (String(scalar), end + 1)
+      }
+      if entity.hasPrefix("#"),
+         let code = UInt32(entity.dropFirst(1), radix: 10),
+         let scalar = UnicodeScalar(code) {
+        return (String(scalar), end + 1)
+      }
+      return nil
+    }
+  }
+}

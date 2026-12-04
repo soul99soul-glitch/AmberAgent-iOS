@@ -50,8 +50,9 @@ struct NativeChatTimelineView: View {
     @State private var chunkCallbacks = ChatTimelineChunkCallbacks()
     @State private var scrollMotionBox = ChatTimelineScrollMotionBox()
     @State private var timelineStreamOwner = UUID()
-    @State private var viewportState = ChatViewportState()
-    @State private var scrollPosition = ScrollPosition()
+    @State private var viewportStateBox = ChatViewportStateBox()
+    @State private var isBottomPinnedForSizeChanges = true
+    @State private var scrollPosition = NativeTimelineScrollPositionController()
     @State private var lastScrollToBottomTrigger = 0
     @State private var streamedMessageIDs: Set<String> = []
     @State private var renderStateStore = ChatRenderStateStore()
@@ -63,15 +64,34 @@ struct NativeChatTimelineView: View {
     @State private var timelineGrowth = ChatTimelineGrowth()
     @State private var turnStage: ChatTurnStage?
     @State private var turnStageMetrics = ChatTurnStageMetrics()
-    @State private var nativeUserScrollActive = false
-    @State private var nativeTouchStartedWhileFollowing = false
-    @State private var nativeDragPhaseOccurredDuringTouch = false
-    @State private var nativeTouchStartOffsetY: CGFloat?
     @State private var nativeScrollFallbackReason: NativeTimelineScrollFallbackReason?
     @State private var nativeScrollFallbackShouldReplayBottom = false
     @State private var nativeScrollFallbackReplayToken: UInt64 = 0
     @State private var isNativeScrollSurfaceVisible = false
-    @State private var nativeStreamingTailVisibility = ChatSwiftUIStreamingTailVisibilityState()
+    private var viewportState: ChatViewportState {
+        get { viewportStateBox.value }
+        nonmutating set { viewportStateBox.value = newValue }
+    }
+    private var nativeUserScrollActive: Bool {
+        get { scrollMotionBox.nativeUserScrollActive }
+        nonmutating set { scrollMotionBox.nativeUserScrollActive = newValue }
+    }
+    private var nativeTouchStartedWhileFollowing: Bool {
+        get { scrollMotionBox.nativeTouchStartedWhileFollowing }
+        nonmutating set { scrollMotionBox.nativeTouchStartedWhileFollowing = newValue }
+    }
+    private var nativeDragPhaseOccurredDuringTouch: Bool {
+        get { scrollMotionBox.nativeDragPhaseOccurredDuringTouch }
+        nonmutating set { scrollMotionBox.nativeDragPhaseOccurredDuringTouch = newValue }
+    }
+    private var nativeTouchStartOffsetY: CGFloat? {
+        get { scrollMotionBox.nativeTouchStartOffsetY }
+        nonmutating set { scrollMotionBox.nativeTouchStartOffsetY = newValue }
+    }
+    private var nativeStreamingTailVisibility: ChatSwiftUIStreamingTailVisibilityState {
+        get { scrollMotionBox.streamingTailVisibility }
+        nonmutating set { scrollMotionBox.streamingTailVisibility = newValue }
+    }
     @State private var consumedMessageAnchor: ChatMessageAnchor?
     @State private var scheduledMessageAnchor: ChatMessageAnchor?
     @State private var awaitingMessageAnchorLayout = false
@@ -112,7 +132,7 @@ struct NativeChatTimelineView: View {
             messages: messages
         )
         let renderViewportState = {
-            var state = viewportState
+            var state = ChatViewportState()
             // Keep the eager timeline's existing Markdown tree while history is visible;
             // pause model publications instead of replacing that tree.
             state.liveRenderingFarFromBottom = false
@@ -168,7 +188,7 @@ struct NativeChatTimelineView: View {
             turnStageAnchorID: effectiveStage?.anchorMessageID,
             displaySettingSignature: displaySettingSignature,
             generativeUiSettingSignature: generativeUiSettingSignature,
-            liveRenderingFarFromBottom: viewportState.liveRenderingFarFromBottom,
+            liveRenderingFarFromBottom: false,
             consumedMessageAnchor: consumedMessageAnchor,
             imageAccessibilityFocusToolCallID: imageAccessibilityFocusToolCallID,
             islandToolHighlight: islandToolHighlight,
@@ -210,7 +230,7 @@ struct NativeChatTimelineView: View {
                         // Only materialize the loaded history window. Its eager height model
                         // keeps the existing live-tail and bottom-follow geometry stable.
                         ForEach(placement.leading, content: delegatedRowView)
-                        ForEach(NativeTimelineChunk.group(projection.entries)) { chunk in
+                        ForEach(projectionCache.chunks(for: projection)) { chunk in
                             let chunkActivity = activity.flatMap { value in
                                 chunk.messageIDs.contains(value.anchorMessageID) ||
                                     (!hasActivityAnchor && chunk.entries.contains { $0.kind == .bottomAnchor }) ? value : nil
@@ -289,14 +309,9 @@ struct NativeChatTimelineView: View {
                 preservesScrollIdentity: followGeneration,
                 // 流式贴底与底部键盘高度变化时把底部锚点交给 SwiftUI 自身的 .sizeChanges；
                 // 用户上滑进入历史阅读态时关闭，防止键盘弹起/收起把历史位置强行拉回底部。
-                enabled: layoutHasBottomOwner && Self.shouldPinBottomOnSizeChanges(
-                    followGeneration: followGeneration,
-                    viewportState: viewportState,
-                    driverPausedForUser: isNativeScrollDriverActive && scrollDriver.isPausedForUser,
-                    turnStagePushing: effectiveStage?.pushingRevision != nil
-                )
+                enabled: layoutHasBottomOwner && isBottomPinnedForSizeChanges && effectiveStage?.pushingRevision == nil
             ))
-            .nativeTimelineScrollPosition($scrollPosition)
+            .nativeTimelineScrollPosition(scrollPosition)
             .transaction { transaction in
                 if preservesRestingHistory { transaction.scrollContentOffsetAdjustmentBehavior = .disabled }
             }
@@ -539,6 +554,7 @@ struct NativeChatTimelineView: View {
                     historyBoundaryIDs.removeAll()
                     historyStartIndex = max(0, messagesProvider().count - Self.historyPageSize)
                     historyResetRevision = newSignal.revision
+                    updateGrowthFollowState()
                 }
                 updateRendererMemory(event: newSignal.event, messages: messagesProvider())
                 submitNativeScrollIntent(for: newSignal.event, lagAllowance: newSignal.lagAllowance,
@@ -954,9 +970,6 @@ struct NativeChatTimelineView: View {
         hash.combine(isGenerationActive && chunk.entries.contains(where: \.observesGenerationState))
         hash.combine(usesIndependentTasks && chunk.entries.contains(where: \.observesIndependentTaskMode))
         hash.combine(reasoningLevelLabel); hash.combine(reduceMotion)
-        if chunk.entries.contains(where: { $0.isLastMessage || $0.isStreaming || $0.isTaskLive }) {
-            hash.combine(viewportState.liveRenderingFarFromBottom)
-        }
         hash.combine(ObjectIdentifier(workspaceStore))
         if let activity, chunk.messageIDs.contains(activity.anchorMessageID) {
             // The task slot is a stable reference; its round changes independently
@@ -1572,11 +1585,16 @@ struct NativeChatTimelineView: View {
 
     private func updateGrowthFollowState(viewport: ChatViewportState? = nil) {
         let currentViewport = viewport ?? viewportState
-        let layoutPinsBottom = !nativeUserScrollActive &&
-            Self.shouldPinBottomOnSizeChanges(followGeneration: followGeneration,
-                viewportState: currentViewport,
-                driverPausedForUser: isNativeScrollDriverActive && scrollDriver.isPausedForUser,
-                turnStagePushing: turnStage?.pushingRevision != nil)
+        let sizeChangesPin = Self.shouldPinBottomOnSizeChanges(
+            followGeneration: followGeneration,
+            viewportState: currentViewport,
+            driverPausedForUser: isNativeScrollDriverActive && scrollDriver.isPausedForUser,
+            turnStagePushing: turnStage?.pushingRevision != nil
+        )
+        if isBottomPinnedForSizeChanges != sizeChangesPin {
+            isBottomPinnedForSizeChanges = sizeChangesPin
+        }
+        let layoutPinsBottom = !nativeUserScrollActive && sizeChangesPin
         timelineGrowth.onContentGrew = { [weak scrollDriver] _ in
             scrollDriver?.syncBottomLockDuringLayoutIfNeeded()
         }
@@ -1708,9 +1726,35 @@ private struct ChatConfigurationNoticeCard: View {
 
 private struct HistoryRevealAnchor { let id: String; let position: UnitPoint }
 
+@MainActor
+private final class NativeTimelineScrollPositionController {
+    var scrollToHandler: ((String, UnitPoint?) -> Void)?
+
+    func scrollTo(id: String, anchor: UnitPoint? = nil) {
+        scrollToHandler?(id, anchor)
+    }
+}
+
+private struct NativeTimelineScrollPositionModifier: ViewModifier {
+    let controller: NativeTimelineScrollPositionController
+    @State private var scrollPosition = ScrollPosition()
+
+    func body(content: Content) -> some View {
+        let _ = {
+            controller.scrollToHandler = { id, anchor in
+                scrollPosition.scrollTo(id: id, anchor: anchor)
+            }
+        }()
+        content
+            .scrollPosition($scrollPosition)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.top, for: .alignment)
+    }
+}
+
 private extension View {
-    func nativeTimelineScrollPosition(_ position: Binding<ScrollPosition>) -> some View {
-        self.scrollPosition(position).defaultScrollAnchor(.bottom, for: .initialOffset).defaultScrollAnchor(.top, for: .alignment)
+    func nativeTimelineScrollPosition(_ controller: NativeTimelineScrollPositionController) -> some View {
+        modifier(NativeTimelineScrollPositionModifier(controller: controller))
     }
 }
 

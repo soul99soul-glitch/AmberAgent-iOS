@@ -130,6 +130,11 @@ enum NativeTimelineStreamingTailUpdatePolicy {
 @MainActor
 final class ChatTimelineScrollMotionBox {
     var isScrolling = false
+    var nativeUserScrollActive = false
+    var nativeTouchStartedWhileFollowing = false
+    var nativeDragPhaseOccurredDuringTouch = false
+    var nativeTouchStartOffsetY: CGFloat?
+    var streamingTailVisibility = ChatSwiftUIStreamingTailVisibilityState()
     private(set) var deferredTail: (message: UIMessage, signal: ChatMessageUpdateSignal)?
 
     func deferTail(message: UIMessage, signal: ChatMessageUpdateSignal) {
@@ -142,6 +147,11 @@ final class ChatTimelineScrollMotionBox {
 
     func reset() {
         isScrolling = false
+        nativeUserScrollActive = false
+        nativeTouchStartedWhileFollowing = false
+        nativeDragPhaseOccurredDuringTouch = false
+        nativeTouchStartOffsetY = nil
+        streamingTailVisibility = ChatSwiftUIStreamingTailVisibilityState()
         deferredTail = nil
     }
 }

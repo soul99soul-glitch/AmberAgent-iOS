@@ -3,7 +3,11 @@ import Shared
 
 /// Reference callbacks stay current when an unchanged history chunk skips body.
 @MainActor
-final class ChatTimelineChunkCallbacks {
+final class ChatTimelineChunkCallbacks: Equatable {
+    nonisolated static func == (lhs: ChatTimelineChunkCallbacks, rhs: ChatTimelineChunkCallbacks) -> Bool {
+        lhs === rhs
+    }
+
     var boundary: (String, CGFloat?, CGFloat?) -> Void = { _, _, _ in }
     var openLoadedReply: (MacGatewayCloudDialogueReplyTo) -> Bool = { _ in false }
     var action: (ChatListAction) -> Void = { _ in }

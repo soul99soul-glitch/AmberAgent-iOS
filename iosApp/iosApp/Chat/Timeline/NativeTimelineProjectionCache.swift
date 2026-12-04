@@ -7,6 +7,8 @@ import Combine
 @MainActor
 final class NativeTimelineProjectionCache {
     private var cachedProjection: NativeTimelineProjection?
+    private var cachedChunks: [NativeTimelineChunk]?
+    private var cachedChunksProjectionToken: String?
     private var structuralKey: Int?
     private var cachedBaseConfigKey: Int?
     let settings = NativeTimelineSettingsCache()
@@ -29,7 +31,33 @@ final class NativeTimelineProjectionCache {
     /// Called by the message-event owner, before publishing any render signal.
     /// Reuse the existing facts/identity cache; body-side projection only reads prepared text.
     func prepareDisplayTexts(messages: [UIMessage]) {
+        if messages.count == sourceMessages.count,
+           !sourceMessages.isEmpty {
+            var allUnchanged = true
+            for index in messages.indices {
+                let message = messages[index]
+                let key = ObjectIdentifier(message)
+                if sourceMessages[index] === message,
+                   let cached = factsByObjectID[key],
+                   cached.hasPreparedDisplayTexts,
+                   cached.identity.matches(message) {
+                    continue
+                }
+                allUnchanged = false
+                ChatRenderProbe.record("display-facts:visit")
+                factsByObjectID.removeValue(forKey: ObjectIdentifier(sourceMessages[index]))
+                factsByObjectID[key] = NativeTimelineMessageFacts(
+                    message: message,
+                    identity: ChatMessageContentIdentity(message, index: index),
+                    displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message)
+                )
+            }
+            if allUnchanged || factsByObjectID.count <= messages.count + 8 {
+                return
+            }
+        }
         var prepared: [ObjectIdentifier: NativeTimelineMessageFacts] = [:]
+        prepared.reserveCapacity(messages.count)
         for (index, message) in messages.enumerated() {
             ChatRenderProbe.record("display-facts:visit")
             let key = ObjectIdentifier(message)
@@ -43,6 +71,19 @@ final class NativeTimelineProjectionCache {
             }
         }
         factsByObjectID = prepared
+    }
+
+    func chunks(for projection: NativeTimelineProjection) -> [NativeTimelineChunk] {
+        if let cachedChunks,
+           cachedChunksProjectionToken == projection.latestRenderToken,
+           let cachedProjection,
+           cachedProjection.entries.count == projection.entries.count {
+            return cachedChunks
+        }
+        let grouped = NativeTimelineChunk.group(projection.entries)
+        cachedChunks = grouped
+        cachedChunksProjectionToken = projection.latestRenderToken
+        return grouped
     }
 
     func prepareTailDisplayTexts(_ message: UIMessage, replacing previous: UIMessage) {
@@ -363,6 +404,8 @@ final class NativeTimelineProjectionCache {
         isGenerationActive: Bool
     ) {
         self.cachedProjection = projection
+        self.cachedChunks = nil
+        self.cachedChunksProjectionToken = nil
         self.structuralKey = structuralKey
         self.cachedBaseConfigKey = baseConfigKey
         self.messageCount = messages.count
@@ -546,6 +589,8 @@ final class NativeTimelineProjectionCache {
 
     func reset(forRevision revision: Int? = nil, preservingPreparedFacts: Bool = false) {
         cachedProjection = nil
+        cachedChunks = nil
+        cachedChunksProjectionToken = nil
         structuralKey = nil
         cachedBaseConfigKey = nil
         messageCount = 0
