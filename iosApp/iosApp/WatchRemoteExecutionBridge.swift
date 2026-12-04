@@ -22,6 +22,8 @@ struct WatchRemotePendingDecision: Equatable, Sendable {
     var localApprovalOnly: Bool
     var workItemId: String?
     var conversationId: String?
+    /// False when the underlying request body was truncated or cannot be read completely on Watch.
+    var isBodyComplete: Bool = true
 }
 
 /// Decoupled, read-only task projection coming from a paired Cloud or Mac host.
@@ -53,8 +55,15 @@ struct WatchRemoteExecutionProjection: Equatable, Sendable {
     var selectedExecutionTarget: WatchExecutionOrigin = .local
     /// Highest-priority remote task (pending decision > active running > recent terminal).
     var primaryTask: WatchRemoteTaskProjection? = nil
+    /// All active, waiting, and recent remote tasks across paired Cloud/Mac slots.
+    var tasks: [WatchRemoteTaskProjection] = []
     /// Recent completed/failed Cloud or Mac task summaries for the Watch activity feed.
     var recentActivities: [WatchRecentActivity] = []
+
+    var allTasks: [WatchRemoteTaskProjection] {
+        if !tasks.isEmpty { return tasks }
+        return primaryTask.map { [$0] } ?? []
+    }
 
     static let unpaired = WatchRemoteExecutionProjection()
 }
@@ -76,6 +85,13 @@ protocol WatchRemoteExecutionRouting: AnyObject {
         text: String,
         requestId: String,
         origin: WatchExecutionOrigin
+    ) async -> WatchRemoteDispatchOutcome
+    func replyToRemoteTask(
+        origin: WatchExecutionOrigin,
+        workItemId: String?,
+        conversationId: String?,
+        text: String,
+        requestId: String
     ) async -> WatchRemoteDispatchOutcome
     func resolveApproval(
         origin: WatchExecutionOrigin,
@@ -99,6 +115,34 @@ protocol WatchRemoteExecutionRouting: AnyObject {
         workItemId: String?,
         origin: WatchExecutionOrigin
     ) -> IOSAppDeepLink.Destination
+}
+
+extension WatchRemoteExecutionRouting {
+    func replyToRemoteTask(
+        origin: WatchExecutionOrigin,
+        workItemId: String?,
+        conversationId: String?,
+        text: String,
+        requestId: String
+    ) async -> WatchRemoteDispatchOutcome {
+        if let workItemId, !workItemId.isEmpty {
+            let outcome = await submitAskUserReply(
+                origin: origin,
+                workItemId: workItemId,
+                conversationId: conversationId,
+                text: text,
+                requestId: requestId
+            )
+            return WatchRemoteDispatchOutcome(
+                accepted: outcome.accepted,
+                message: outcome.message,
+                runId: outcome.accepted ? "remote:\(origin.rawValue):\(workItemId)" : nil,
+                conversationId: conversationId,
+                deliveryUnknown: false
+            )
+        }
+        return await submitQuestion(text: text, requestId: requestId, origin: origin)
+    }
 }
 
 /// Dual-slot adapter backed by `MacGatewayStore` (Cloud slot + independent Mac slot).
@@ -147,7 +191,8 @@ final class MacGatewayWatchExecutionAdapter: WatchRemoteExecutionRouting {
             return .unpaired
         }
         let onlineSlots = slots.filter(\.isOnline)
-        let primaryTask = selectPrimaryTask(from: onlineSlots)
+        let allTasks = collectRemoteTasks(from: onlineSlots)
+        let primaryTask = allTasks.first(where: \.isLive)
         let activities = buildRecentActivities(from: slots)
 
         let selectedTarget: WatchExecutionOrigin = if store.isCloudMainDialogueSelected && store.hasCloudConnection {
@@ -171,6 +216,7 @@ final class MacGatewayWatchExecutionAdapter: WatchRemoteExecutionRouting {
             remoteHostName: preferredSlot.hostName,
             selectedExecutionTarget: selectedTarget,
             primaryTask: primaryTask,
+            tasks: allTasks,
             recentActivities: activities
         )
     }
@@ -216,6 +262,69 @@ final class MacGatewayWatchExecutionAdapter: WatchRemoteExecutionRouting {
         }
     }
 
+    func replyToRemoteTask(
+        origin: WatchExecutionOrigin,
+        workItemId: String?,
+        conversationId: String?,
+        text: String,
+        requestId: String
+    ) async -> WatchRemoteDispatchOutcome {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return WatchRemoteDispatchOutcome(
+                accepted: false,
+                message: "请输入问题",
+                runId: nil,
+                conversationId: conversationId
+            )
+        }
+        guard let targetSlot = pairedSlot(for: origin)?.slot else {
+            return WatchRemoteDispatchOutcome(
+                accepted: false,
+                message: "所属终端未配对，请在 iPhone 多终端设置中核对",
+                runId: nil,
+                conversationId: nil
+            )
+        }
+        let normalizedRequestId = requestId.lowercased()
+        let result: Result<MacGatewayCloudDialogueReceipt, Error>
+        if let workItemId, !workItemId.isEmpty {
+            result = await targetSlot.sendCloudWorkItemInput(
+                workItemId: workItemId,
+                text: trimmed,
+                requestId: normalizedRequestId,
+                conversationId: conversationId
+            )
+        } else {
+            result = await targetSlot.sendCloudDialogueMessage(
+                text: trimmed,
+                requestId: normalizedRequestId,
+                conversationId: conversationId
+            )
+        }
+        switch result {
+        case .success(let receipt):
+            let primaryId = receipt.workItemIds.first ?? workItemId ?? receipt.requestId
+            return WatchRemoteDispatchOutcome(
+                accepted: true,
+                message: origin == .mac ? "已发送到 Mac" : "已发送到云端",
+                runId: "remote:\(origin.rawValue):\(primaryId)",
+                conversationId: receipt.conversationId ?? conversationId ?? targetSlot.cloudDialogueConversationId,
+                deliveryUnknown: false
+            )
+        case .failure(let error):
+            let isDeterministic = MacGatewayStore.isDeterministicNonExecutionError(error)
+            let friendly = targetSlot.cloudDialogueFriendlyErrorMessage(for: error)
+            return WatchRemoteDispatchOutcome(
+                accepted: false,
+                message: friendly.isEmpty ? "远端发送失败，请稍后重试" : friendly,
+                runId: nil,
+                conversationId: conversationId ?? targetSlot.cloudDialogueConversationId,
+                deliveryUnknown: !isDeterministic
+            )
+        }
+    }
+
     func resolveApproval(
         origin: WatchExecutionOrigin,
         sessionKey: String,
@@ -239,6 +348,10 @@ final class MacGatewayWatchExecutionAdapter: WatchRemoteExecutionRouting {
                 || targetSlot.isKnownHighRiskApproval(sessionKey: sessionKey, toolCallId: toolCallId)
             if isL3 {
                 return (false, "高危操作请在 iPhone 或 Mac 上核对批准")
+            }
+            let rawBody = Self.rawApprovalBody(summary: card.summary, preview: card.effectivePreviewText)
+            guard WatchTaskSnapshotBuilder.isReadableInFullOnWatch(rawBody) else {
+                return (false, "请求无法在手表完整阅读，请去 iPhone 处理")
             }
         }
 
@@ -330,13 +443,32 @@ final class MacGatewayWatchExecutionAdapter: WatchRemoteExecutionRouting {
 
     // MARK: - Projection builders
 
-    private func selectPrimaryTask(from onlineSlots: [PairedSlot]) -> WatchRemoteTaskProjection? {
-        guard !onlineSlots.isEmpty else { return nil }
+    private static func rawApprovalBody(summary: String, preview: String?) -> String {
+        let parts = [
+            summary.trimmingCharacters(in: .whitespacesAndNewlines),
+            preview?.trimmingCharacters(in: .whitespacesAndNewlines)
+        ].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.joined(separator: "\n")
+    }
+
+    private func collectRemoteTasks(from onlineSlots: [PairedSlot]) -> [WatchRemoteTaskProjection] {
+        guard !onlineSlots.isEmpty else { return [] }
+        var tasks: [WatchRemoteTaskProjection] = []
+        var seenRunIds = Set<String>()
+        var seenWorkItems = Set<String>()
+
+        func appendIfUnique(_ task: WatchRemoteTaskProjection) {
+            guard seenRunIds.insert(task.runId).inserted else { return }
+            if let workItemId = task.workItemId, !workItemId.isEmpty {
+                let key = "\(task.origin.rawValue):\(workItemId)"
+                guard seenWorkItems.insert(key).inserted else { return }
+            }
+            tasks.append(task)
+        }
 
         // 1. Highest priority across all paired slots: pending approvals (L1/L2/L3).
         for entry in onlineSlots {
-            let approvals = entry.slot.activeMacApprovalCardItems()
-            if let card = approvals.first {
+            for card in entry.slot.activeMacApprovalCardItems() {
                 let isL3 = card.riskTier == .l3 || card.requiresLocalApproval || card.highRisk
                     || entry.slot.isKnownHighRiskApproval(sessionKey: card.sessionKey, toolCallId: card.toolCallId)
                 let watchRisk: WatchRiskLevel = switch card.riskTier {
@@ -344,26 +476,28 @@ final class MacGatewayWatchExecutionAdapter: WatchRemoteExecutionRouting {
                 case .l2: card.highRisk ? .high : .medium
                 case .l3: .high
                 }
-                let bodyParts = [
-                    card.summary,
-                    card.effectivePreviewText.flatMap { WatchTaskText.singleLine($0, maxLength: 100) }
-                ].compactMap { $0 }.filter { !$0.isEmpty }
+                let rawBody = Self.rawApprovalBody(summary: card.summary, preview: card.effectivePreviewText)
+                let isBodyComplete = WatchTaskSnapshotBuilder.isReadableInFullOnWatch(rawBody)
+                let decisionBody = isBodyComplete
+                    ? rawBody
+                    : (WatchTaskText.clipped(rawBody, maxLength: WatchTaskSnapshotBuilder.maxWatchReadableApprovalLength) ?? card.tool)
                 let decision = WatchRemotePendingDecision(
                     id: card.id,
                     origin: entry.origin,
                     hostName: entry.hostName,
                     kind: .approval(sessionKey: card.sessionKey, toolCallId: card.toolCallId, tool: card.tool),
                     title: card.tool,
-                    body: bodyParts.joined(separator: "\n"),
+                    body: decisionBody,
                     riskLevel: watchRisk,
                     localApprovalOnly: isL3,
                     workItemId: card.workItemId,
-                    conversationId: card.conversationId
+                    conversationId: card.conversationId,
+                    isBodyComplete: isBodyComplete
                 )
                 let updatedAt = entry.slot.boardItems.first(where: {
                     $0.approval?.sessionKey == card.sessionKey && $0.approval?.toolCallId == card.toolCallId
                 })?.updatedAt ?? Date()
-                return WatchRemoteTaskProjection(
+                appendIfUnique(WatchRemoteTaskProjection(
                     runId: "remote:\(entry.origin.rawValue):approval:\(card.toolCallId)",
                     origin: entry.origin,
                     hostName: entry.hostName,
@@ -379,13 +513,13 @@ final class MacGatewayWatchExecutionAdapter: WatchRemoteExecutionRouting {
                     needsAttention: true,
                     canCancel: false,
                     decision: decision
-                )
+                ))
             }
         }
 
         // 2. Waiting-for-reply items on board (e.g. ask_user / session waiting for user reply).
         for entry in onlineSlots {
-            if let waitingBoardItem = entry.slot.needsYouItems.first(where: { $0.waitingForReply }) {
+            for waitingBoardItem in entry.slot.needsYouItems where waitingBoardItem.waitingForReply {
                 let decision = WatchRemotePendingDecision(
                     id: "remote-reply:\(waitingBoardItem.id)",
                     origin: entry.origin,
@@ -399,7 +533,7 @@ final class MacGatewayWatchExecutionAdapter: WatchRemoteExecutionRouting {
                     workItemId: nil,
                     conversationId: waitingBoardItem.conversationId
                 )
-                return WatchRemoteTaskProjection(
+                appendIfUnique(WatchRemoteTaskProjection(
                     runId: "remote:\(entry.origin.rawValue):\(waitingBoardItem.id)",
                     origin: entry.origin,
                     hostName: entry.hostName,
@@ -415,16 +549,20 @@ final class MacGatewayWatchExecutionAdapter: WatchRemoteExecutionRouting {
                     needsAttention: true,
                     canCancel: false,
                     decision: decision
-                )
+                ))
             }
         }
 
         // 3. Live Cloud/Mac Dialogue work items.
         for entry in onlineSlots {
-            if let liveProgress = entry.slot.liveCloudDialogueProgressItems.first {
+            for liveProgress in entry.slot.liveCloudDialogueProgressItems {
                 let latestEvent = entry.slot.cloudDialogueEvents.last(where: { $0.workItemId == liveProgress.workItemId })
                 let updatedAt = latestEvent.flatMap { entry.slot.cloudDialogueFirstSeenAtByEventId[$0.id] } ?? Date()
-                return WatchRemoteTaskProjection(
+                let latestExcerpt = latestEvent.flatMap { event -> String? in
+                    let text = event.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return text.isEmpty ? nil : WatchTaskText.clipped(text, maxLength: 160)
+                }
+                appendIfUnique(WatchRemoteTaskProjection(
                     runId: "remote:\(entry.origin.rawValue):\(liveProgress.workItemId)",
                     origin: entry.origin,
                     hostName: entry.hostName,
@@ -435,21 +573,21 @@ final class MacGatewayWatchExecutionAdapter: WatchRemoteExecutionRouting {
                     headline: WatchTaskText.singleLine(liveProgress.topicId, maxLength: 60)
                         ?? (entry.origin == .mac ? "Mac 任务" : "云端任务"),
                     detail: liveProgress.displaySingleLine,
-                    summary: nil,
+                    summary: latestExcerpt,
                     updatedAt: updatedAt,
                     isLive: true,
                     needsAttention: liveProgress.needsOutcomeUnknownAction,
                     canCancel: liveProgress.isLive && !liveProgress.isStopRequested && !liveProgress.needsOutcomeUnknownAction,
                     decision: nil
-                )
+                ))
             }
         }
 
         // 4. Active native Cloud/Mac tasks (`/v2/work-items`).
         for entry in onlineSlots {
-            if let activeCloudTask = entry.slot.cloudTasks.first(where: { $0.workItemId != nil && !$0.isTerminal }) {
+            for activeCloudTask in entry.slot.cloudTasks where activeCloudTask.workItemId != nil && !activeCloudTask.isTerminal {
                 let item = activeCloudTask.effectiveWorkItem
-                return WatchRemoteTaskProjection(
+                appendIfUnique(WatchRemoteTaskProjection(
                     runId: "remote:\(entry.origin.rawValue):\(activeCloudTask.workItemId ?? activeCloudTask.requestId)",
                     origin: entry.origin,
                     hostName: entry.hostName,
@@ -465,14 +603,14 @@ final class MacGatewayWatchExecutionAdapter: WatchRemoteExecutionRouting {
                     needsAttention: item?.state == .waiting,
                     canCancel: activeCloudTask.canCancel,
                     decision: nil
-                )
+                ))
             }
         }
 
         // 5. Running board items.
         for entry in onlineSlots {
-            if let runningBoard = entry.slot.boardItems.first(where: { $0.column == .running }) {
-                return WatchRemoteTaskProjection(
+            for runningBoard in entry.slot.boardItems where runningBoard.column == .running {
+                appendIfUnique(WatchRemoteTaskProjection(
                     runId: "remote:\(entry.origin.rawValue):\(runningBoard.id)",
                     origin: entry.origin,
                     hostName: entry.hostName,
@@ -488,11 +626,68 @@ final class MacGatewayWatchExecutionAdapter: WatchRemoteExecutionRouting {
                     needsAttention: false,
                     canCancel: false,
                     decision: nil
-                )
+                ))
             }
         }
 
-        return nil
+        // 6. Recent idle/terminal remote tasks so paired Cloud/Mac agents remain visible and replyable.
+        for entry in onlineSlots {
+            var idleAddedForSlot = 0
+            for record in entry.slot.cloudTasks where record.isTerminal {
+                guard let item = record.effectiveWorkItem else { continue }
+                let phase = item.state == .failed ? "failed" : "completed"
+                let excerpt = record.detail?.resultMarkdown ?? record.detail?.failure ?? item.progress ?? item.state.displayTitle
+                let beforeCount = tasks.count
+                appendIfUnique(WatchRemoteTaskProjection(
+                    runId: "remote:\(entry.origin.rawValue):task:\(item.id)",
+                    origin: entry.origin,
+                    hostName: entry.hostName,
+                    workItemId: item.id,
+                    sessionKey: nil,
+                    conversationId: item.conversationId,
+                    phase: phase,
+                    headline: WatchTaskText.singleLine(record.displayTitle, maxLength: 60) ?? entry.hostName,
+                    detail: nil,
+                    summary: WatchTaskText.clipped(excerpt, maxLength: 160),
+                    updatedAt: item.updatedAtDate,
+                    isLive: false,
+                    needsAttention: false,
+                    canCancel: false,
+                    decision: nil
+                ))
+                if tasks.count > beforeCount {
+                    idleAddedForSlot += 1
+                    if idleAddedForSlot >= 2 { break }
+                }
+            }
+            if idleAddedForSlot == 0,
+               let latestReply = entry.slot.cloudDialogueEvents.last(where: {
+                   ($0.kind == .taskResult || $0.kind == .assistantReply)
+                       && !$0.isUpfrontAcknowledgement
+                       && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+               }) {
+                let phase = latestReply.outcome == .failed ? "failed" : "completed"
+                appendIfUnique(WatchRemoteTaskProjection(
+                    runId: "remote:\(entry.origin.rawValue):dialogue:\(latestReply.id)",
+                    origin: entry.origin,
+                    hostName: entry.hostName,
+                    workItemId: latestReply.workItemId,
+                    sessionKey: nil,
+                    conversationId: latestReply.conversationId ?? entry.slot.cloudDialogueConversationId,
+                    phase: phase,
+                    headline: entry.hostName,
+                    detail: nil,
+                    summary: WatchTaskText.clipped(latestReply.text, maxLength: 160),
+                    updatedAt: entry.slot.cloudDialogueFirstSeenAtByEventId[latestReply.id] ?? Date(),
+                    isLive: false,
+                    needsAttention: false,
+                    canCancel: false,
+                    decision: nil
+                ))
+            }
+        }
+
+        return Array(tasks.prefix(8))
     }
 
     private func buildRecentActivities(from slots: [PairedSlot]) -> [WatchRecentActivity] {

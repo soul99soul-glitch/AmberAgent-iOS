@@ -8,6 +8,7 @@ import WatchKit
 enum WatchRoute: Hashable {
     case compose(String)
     case task(String)
+    case agent(String)
     case recent
     case activity(WatchRecentActivity)
     case conversation(String)
@@ -71,6 +72,18 @@ final class WatchTaskViewModel: ObservableObject {
     }
     var activities: [WatchRecentActivity] {
         WatchActivityPresentation.activities(library: library, notes: store.notes)
+    }
+    var agents: [WatchAgentSummary] {
+        library?.agents ?? []
+    }
+    var waitingAgentsCount: Int {
+        agents.filter { $0.status == .waiting }.count
+    }
+    var workingAgentsCount: Int {
+        agents.filter { $0.status == .working }.count
+    }
+    func agent(id: String) -> WatchAgentSummary? {
+        agents.first { $0.id == id }
     }
     var showsCurrentTask: Bool {
         WatchActivityPresentation.showsCurrentTask(snapshot, activities: activities)
@@ -191,12 +204,18 @@ final class WatchTaskViewModel: ObservableObject {
         mode: WatchComposerMode,
         conversationId: String? = nil,
         quickAction: WatchQuickAction? = nil,
-        targetOrigin: WatchExecutionOrigin? = nil
+        targetOrigin: WatchExecutionOrigin? = nil,
+        workItemId: String? = nil,
+        replyTargetName: String? = nil,
+        replyRunId: String? = nil,
+        replyDecisionId: String? = nil,
+        customKey: String? = nil
     ) {
         // A template draft holds only the fill-in under its own key, so it
         // survives prompt edits and never inherits a full-prompt draft.
-        let key = mode == .note ? "note" : quickAction.map { ($0.isTemplate ? "quick-fill:" : "quick:") + $0.id }
-            ?? conversationId.map { "ask:\($0)" } ?? "ask"
+        let key = customKey
+            ?? (mode == .note ? "note" : quickAction.map { ($0.isTemplate ? "quick-fill:" : "quick:") + $0.id }
+            ?? conversationId.map { "ask:\($0)" } ?? "ask")
         if let quickAction, let old = store.draft(forKey: "quick:\(quickAction.id)"),
            old.pendingRequest == nil, quickAction.isTemplate || old.text != quickAction.prompt {
             store.removeDraft(key: "quick:\(quickAction.id)")
@@ -207,7 +226,11 @@ final class WatchTaskViewModel: ObservableObject {
             conversationId: conversationId,
             quickActionId: quickAction?.id,
             initialText: quickAction.map { $0.isTemplate ? "" : $0.prompt } ?? "",
-            targetOrigin: targetOrigin ?? quickAction?.targetOrigin
+            targetOrigin: targetOrigin ?? quickAction?.targetOrigin,
+            workItemId: workItemId,
+            replyTargetName: replyTargetName,
+            replyRunId: replyRunId,
+            replyDecisionId: replyDecisionId
         )
         guard store.draft(forKey: key) != nil else {
             setStatus(localized(store.storageError ?? "手表本地缓存保存失败，请稍后重试"))
@@ -215,6 +238,83 @@ final class WatchTaskViewModel: ObservableObject {
         }
         clearStatus()
         path.append(.compose(key))
+    }
+
+    /// Opens the Watch dictation/reply composer targeting a specific agent session or remote task.
+    func replyToAgent(_ agent: WatchAgentSummary) {
+        let isVoiceDecision = agent.decision?.allowsVoice == true
+            && (agent.decision?.type == .askUser || agent.decision?.type == .voiceReply)
+        compose(
+            mode: .ask,
+            conversationId: agent.conversationId,
+            targetOrigin: agent.origin,
+            workItemId: agent.workItemId,
+            replyTargetName: agent.name,
+            replyRunId: isVoiceDecision ? agent.runId : nil,
+            replyDecisionId: isVoiceDecision ? agent.decision?.id : nil,
+            customKey: "agent:\(agent.id)"
+        )
+    }
+
+    /// Dispatches an approval or choice decision for any agent listed in the overview,
+    /// reusing `handleWatchAction` with strict `runId` / `decisionId` validation.
+    func performForAgent(
+        _ agent: WatchAgentSummary,
+        action: WatchInboundAction,
+        optionId: String? = nil
+    ) {
+        guard let current = self.agent(id: agent.id),
+              current.runId == agent.runId,
+              current.decision?.id == agent.decision?.id else {
+            setStatus(localized("这个操作已过期，请从手表重新打开"))
+            return
+        }
+        guard canControl else {
+            setStatus(localized("连接 iPhone 后可继续操作"))
+            return
+        }
+        if action == .approve {
+            guard current.decision?.canApproveOnWatch == true else {
+                setStatus(localized("此请求请去 iPhone 处理"))
+                return
+            }
+        }
+        dispatch(WatchTaskActionRequest(
+            requestId: UUID().uuidString,
+            runId: current.runId ?? "",
+            conversationId: current.conversationId,
+            decisionId: current.decision?.id,
+            action: action,
+            optionId: optionId,
+            text: nil,
+            createdAt: Date(),
+            targetOrigin: current.origin,
+            workItemId: current.workItemId
+        ))
+    }
+
+    /// Hands off the selected agent (L3 approval, unreadable request, or detail) to iPhone.
+    func openAgentOnPhone(_ agent: WatchAgentSummary) {
+        guard isPhoneReachable, !isSending else {
+            setStatus(localized("连接 iPhone 后可继续操作"))
+            return
+        }
+        if agent.origin == .local, agent.runId == nil, let conversationId = agent.conversationId {
+            openConversation(conversationId)
+            return
+        }
+        dispatch(WatchTaskActionRequest(
+            requestId: UUID().uuidString,
+            runId: agent.runId ?? "",
+            conversationId: agent.conversationId,
+            decisionId: agent.decision?.id,
+            action: .openOnPhone,
+            optionId: nil,
+            text: nil,
+            createdAt: Date(),
+            targetOrigin: agent.origin,
+            workItemId: agent.workItemId
+        ))
     }
 
     /// Siri / Shortcuts: open the new-question composer, optionally prefilled.
@@ -359,16 +459,23 @@ final class WatchTaskViewModel: ObservableObject {
         }
         let target = effectiveTargetOrigin(for: draft)
         let remoteOverrideReady = draft.quickActionId == nil && target != .local
-            && library?.remoteTargetOrigin == target && library?.remoteTargetOnline == true
+            && (library?.remoteTargetOnline == true || draft.workItemId != nil)
         guard library?.isConfigured == true || remoteOverrideReady || draft.pendingRequest != nil else {
             setStatus(localized(library?.configurationMessage ?? "请先在 iPhone 完成模型配置"))
             return
         }
+        let isDecisionReply = draft.replyRunId != nil && draft.replyDecisionId != nil
         let request = draft.pendingRequest ?? WatchTaskActionRequest(
-            requestId: draft.requestId, runId: "", conversationId: draft.conversationId,
-            decisionId: nil, action: draft.quickActionId == nil ? .ask : .runQuickAction,
-            optionId: draft.quickActionId, text: draft.text, createdAt: Date(),
-            targetOrigin: draft.quickActionId == nil ? target : draft.targetOrigin
+            requestId: draft.requestId,
+            runId: isDecisionReply ? (draft.replyRunId ?? "") : "",
+            conversationId: draft.conversationId,
+            decisionId: isDecisionReply ? draft.replyDecisionId : nil,
+            action: isDecisionReply ? .answer : (draft.quickActionId == nil ? .ask : .runQuickAction),
+            optionId: draft.quickActionId,
+            text: draft.text,
+            createdAt: Date(),
+            targetOrigin: draft.quickActionId == nil ? target : draft.targetOrigin,
+            workItemId: draft.workItemId
         )
         guard store.beginSending(key: key, request: request) else {
             setStatus(localized(store.storageError ?? "手表本地缓存保存失败，请稍后重试"))
@@ -512,9 +619,18 @@ final class WatchTaskViewModel: ObservableObject {
         setStatus(result.message.map(localized))
         receive(bridge.latestSnapshot, completesRefresh: false)
         if result.accepted {
-            if draft != nil {
+            if let draft {
                 path = []
-                if !result.runId.isEmpty { path = [.task(result.runId)] }
+                if draft.key.hasPrefix("agent:") {
+                    let agentId = String(draft.key.dropFirst("agent:".count))
+                    if self.agent(id: agentId) != nil {
+                        path = [.agent(agentId)]
+                    } else if !result.runId.isEmpty {
+                        path = [.task(result.runId)]
+                    } else if let id = result.conversationId {
+                        path = [.conversation(id)]
+                    }
+                } else if !result.runId.isEmpty { path = [.task(result.runId)] }
                 else if let id = result.conversationId { path = [.conversation(id)] }
             } else if answeredRequest?.runId == snapshot.runId,
                       answeredRequest?.decisionId == snapshot.decision?.id {
@@ -747,6 +863,85 @@ final class WatchTaskViewModel: ObservableObject {
         } else if state == "compose" {
             _ = store.ensureDraft(key: "preview-ask", mode: .ask, initialText: "帮我想一个轻松的周末安排")
             path = [.compose("preview-ask")]
+        } else if ["home-agents", "agent-detail", "agent-approval", "agent-phone-only"].contains(state) {
+            let now = Date()
+            let readableApproval = WatchDecision(
+                id: "preview-approval-1",
+                type: .approval,
+                title: "执行网络搜索",
+                body: "发送内容：Apple Watch watchOS 11 设计规范\n服务：Bing\n服务类型：bing",
+                options: [
+                    WatchDecisionOption(id: "deny", title: "拒绝", style: .deny),
+                    WatchDecisionOption(id: "approve", title: "允许", style: .approve),
+                    WatchDecisionOption(id: "open-phone", title: "在 iPhone 查看", style: .openOnPhone)
+                ],
+                riskLevel: .low,
+                allowsVoice: false,
+                localApprovalOnly: false,
+                origin: .local
+            )
+            let agents: [WatchAgentSummary] = [
+                WatchAgentSummary(
+                    id: "local:research",
+                    name: "Research",
+                    origin: .local,
+                    status: .waiting,
+                    updatedAt: now.addingTimeInterval(-120),
+                    excerpt: "发送内容：Apple Watch watchOS 11 设计规范\n服务：Bing\n服务类型：bing",
+                    runId: "preview-run-research",
+                    conversationId: "conv-research",
+                    decision: readableApproval,
+                    canReply: true
+                ),
+                WatchAgentSummary(
+                    id: "remote:mac:build",
+                    name: "Studio Mac",
+                    origin: .mac,
+                    status: .working,
+                    updatedAt: now.addingTimeInterval(-300),
+                    excerpt: "正在整理构建产物并核对单元测试结果…",
+                    runId: "remote:mac:wi-build",
+                    workItemId: "wi-build",
+                    canReply: true
+                ),
+                WatchAgentSummary(
+                    id: "remote:cloud:l3",
+                    name: "Amber Cloud",
+                    origin: .cloud,
+                    status: .waiting,
+                    updatedAt: now.addingTimeInterval(-420),
+                    excerpt: "高危操作，请去 iPhone 处理",
+                    runId: "remote:cloud:approval:l3",
+                    workItemId: "wi-l3",
+                    decision: nil,
+                    requiresPhoneAction: true,
+                    canReply: false
+                ),
+                WatchAgentSummary(
+                    id: "local:daily",
+                    name: "周末助手",
+                    origin: .local,
+                    status: .idle,
+                    updatedAt: now.addingTimeInterval(-1800),
+                    excerpt: "告诉我主题或问题，我会帮你查找资料、对比要点并整理成清单。",
+                    conversationId: "conv-daily",
+                    canReply: true
+                )
+            ]
+            sample.library?.agents = agents
+            sample.library?.remoteTargetOrigin = .mac
+            sample.library?.remoteTargetName = "Studio Mac"
+            sample.library?.remoteTargetOnline = true
+            snapshot = sample
+            isPhoneReachable = true
+            if state == "agent-detail" {
+                path = [.agent("local:daily")]
+            } else if state == "agent-approval" {
+                path = [.agent("local:research")]
+            } else if state == "agent-phone-only" {
+                path = [.agent("remote:cloud:l3")]
+            }
+            return
         }
         setStatus("界面预览 · 示例数据")
     }

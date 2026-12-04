@@ -48,6 +48,8 @@ struct WatchTaskRootView: View {
                     case .compose(let key): page { composer(key: key) }.navigationTitle(composerTitle(key))
                     case .task(let runId): page { task(runId: runId) }.navigationTitle(t("任务"))
                         .onDisappear { speech.stop() }
+                    case .agent(let id): agentDetailScreen(id: id)
+                        .onDisappear { speech.stop() }
                     case .recent: page { recent }.navigationTitle(t("近期动态"))
                     case .activity(let entry): page { activity(entry) }.navigationTitle(t("成果详情"))
                         .onAppear { store.markViewed(entry) }
@@ -118,7 +120,14 @@ struct WatchTaskRootView: View {
     }
 
     @ViewBuilder private var home: some View {
-        if model.showsCurrentTask {
+        if !model.agents.isEmpty {
+            agentOverviewHeader
+            VStack(spacing: 6) {
+                ForEach(model.agents) { agent in
+                    agentRow(agent)
+                }
+            }
+        } else if model.showsCurrentTask {
             Button { model.path.append(.task(model.snapshot.runId)) } label: {
                 WatchResultCard(status: currentTaskCardStatus, symbol: phaseSymbol,
                     title: model.snapshot.headline,
@@ -234,7 +243,16 @@ struct WatchTaskRootView: View {
 
     @ViewBuilder private func composer(key: String) -> some View {
         if let draft = store.draft(forKey: key) {
-            if draft.conversationId != nil {
+            if let targetName = draft.replyTargetName, !targetName.isEmpty {
+                let target = model.effectiveTargetOrigin(for: draft)
+                Label(
+                    "\(t("回复")) \(targetName)",
+                    systemImage: target.symbolName
+                )
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            } else if draft.conversationId != nil {
                 sectionTitle("继续原对话")
             } else if draft.composerMode == .ask {
                 let target = model.effectiveTargetOrigin(for: draft)
@@ -371,37 +389,50 @@ struct WatchTaskRootView: View {
                 }
             }
             Text(decision.body).font(.body).fixedSize(horizontal: false, vertical: true)
-            if decision.blocksWatchApproval {
-                Text(t("高危操作不支持手表批准，请前往 iPhone / Mac 核对。"))
+            if decision.type == .approval && !decision.canApproveOnWatch {
+                Text(t(decision.blocksWatchApproval
+                       ? "高危操作不支持手表批准，请去 iPhone 处理。"
+                       : "此请求无法在手表完整显示，请去 iPhone 处理。"))
                     .font(.caption2).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-            ForEach(visibleOptions) { option in
-                Button {
-                    switch option.style {
-                    case .approve:
-                        guard !decision.blocksWatchApproval else { return }
-                        model.perform(.approve, optionId: option.id, expectedRunId: runId, expectedDecisionId: decision.id)
-                    case .deny:
-                        model.perform(decision.type == .approval ? .deny : .choose, optionId: option.id, expectedRunId: runId, expectedDecisionId: decision.id)
-                    case .choice:
-                        model.perform(.choose, optionId: option.id, expectedRunId: runId, expectedDecisionId: decision.id)
-                    case .openOnPhone:
+                if let openOption = visibleOptions.first(where: { $0.style == .openOnPhone }) {
+                    Button {
                         model.perform(.openOnPhone, expectedRunId: runId, expectedDecisionId: decision.id)
-                    case .dictate: break
+                    } label: {
+                        Text(openOption.title).font(.caption.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity)
                     }
-                } label: {
-                    Text(option.title).font(.caption.weight(.medium))
-                        .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.canControl)
                 }
-                .handGestureShortcut(
-                    .primaryAction,
-                    isEnabled: model.path.last == .task(runId)
-                        && !decision.blocksWatchApproval
-                        && doubleTapOptionId != nil
-                        && option.id == doubleTapOptionId
-                )
-                .disabled(!model.canControl)
+            } else {
+                ForEach(visibleOptions) { option in
+                    Button {
+                        switch option.style {
+                        case .approve:
+                            guard decision.canApproveOnWatch else { return }
+                            model.perform(.approve, optionId: option.id, expectedRunId: runId, expectedDecisionId: decision.id)
+                        case .deny:
+                            model.perform(decision.type == .approval ? .deny : .choose, optionId: option.id, expectedRunId: runId, expectedDecisionId: decision.id)
+                        case .choice:
+                            model.perform(.choose, optionId: option.id, expectedRunId: runId, expectedDecisionId: decision.id)
+                        case .openOnPhone:
+                            model.perform(.openOnPhone, expectedRunId: runId, expectedDecisionId: decision.id)
+                        case .dictate: break
+                        }
+                    } label: {
+                        Text(option.title).font(.caption.weight(.medium))
+                            .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity)
+                    }
+                    .handGestureShortcut(
+                        .primaryAction,
+                        isEnabled: model.path.last == .task(runId)
+                            && !decision.blocksWatchApproval
+                            && doubleTapOptionId != nil
+                            && option.id == doubleTapOptionId
+                    )
+                    .disabled(!model.canControl)
+                }
             }
             if decision.allowsVoice {
                 TextField(t("输入或听写回答"), text: $model.draftAnswer, axis: .vertical)
@@ -687,7 +718,404 @@ struct WatchTaskRootView: View {
         Text(date.formatted(date: .abbreviated, time: .shortened)).font(.caption2).foregroundStyle(.secondary)
     }
     private func composerTitle(_ key: String) -> String {
-        t(store.draft(forKey: key)?.composerMode == .note ? "随手记" : "问 Amber")
+        if let draft = store.draft(forKey: key), draft.replyTargetName != nil {
+            return t("回复")
+        }
+        return t(store.draft(forKey: key)?.composerMode == .note ? "随手记" : "问 Amber")
+    }
+
+    @ViewBuilder private var agentOverviewHeader: some View {
+        let waiting = model.waitingAgentsCount
+        let working = model.workingAgentsCount
+        if waiting > 0 || working > 0 {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(waiting > 0 ? model.accentPalette.cardAccent.color : model.accentPalette.accent.color)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Text(agentOverviewSummaryText(waiting: waiting, working: working))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(waiting > 0 ? model.accentPalette.cardAccent.color : .secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .padding(.horizontal, 4)
+            .padding(.bottom, 2)
+        } else {
+            sectionTitle("智能体")
+                .padding(.horizontal, 4)
+        }
+    }
+
+    private func agentOverviewSummaryText(waiting: Int, working: Int) -> String {
+        var parts: [String] = []
+        if waiting > 0 {
+            parts.append("\(waiting) \(t("等你处理"))")
+        }
+        if working > 0 {
+            parts.append("\(working) \(t("工作中"))")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func agentRow(_ agent: WatchAgentSummary) -> some View {
+        let highlighted = agent.status == .waiting || agent.status == .working
+        let statusColor = agentStatusColor(agent.status)
+        let statusText = "\(agent.status.localizedTitle(languageCode: model.snapshot.languageCode)) · \(shortTime(agent.updatedAt))"
+        return Button { model.path.append(.agent(agent.id)) } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    if agent.origin != .local {
+                        Image(systemName: agent.origin.symbolName)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(highlighted ? model.accentPalette.cardAccent.color : .secondary)
+                            .accessibilityHidden(true)
+                    } else {
+                        Circle()
+                            .fill(highlighted ? model.accentPalette.accent.color : Color.white.opacity(0.35))
+                            .frame(width: 5, height: 5)
+                            .accessibilityHidden(true)
+                    }
+                    Text(agent.name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                HStack(spacing: 4) {
+                    Image(systemName: agent.status.symbolName)
+                        .font(.system(size: 10, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text(statusText)
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                .foregroundStyle(statusColor)
+                if !agent.excerpt.isEmpty {
+                    Text(agent.excerpt)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .privacySensitive()
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background {
+                if highlighted {
+                    RoundedRectangle(cornerRadius: 14)
+                        .fill(LinearGradient(
+                            colors: model.accentPalette.cardGradient.map(\.color),
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ))
+                } else {
+                    RoundedRectangle(cornerRadius: 14)
+                        .fill(Color.white.opacity(0.07))
+                }
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(
+                        highlighted
+                            ? model.accentPalette.cardAccent.color.opacity(0.55)
+                            : Color.white.opacity(0.09),
+                        lineWidth: 0.7
+                    )
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
+        .multilineTextAlignment(.leading)
+        .accessibilityIdentifier("watch.agent.\(agent.id)")
+    }
+
+    @ViewBuilder private func agentDetailScreen(id: String) -> some View {
+        if let agent = model.agent(id: id) {
+            let showBottomPhoneHandoff = agent.needsPhoneHandoff
+            let showBottomReply = agent.supportsReply
+                && !showBottomPhoneHandoff
+                && agent.decision?.type != .approval
+            let hasPinnedBottom = showBottomReply || showBottomPhoneHandoff
+            VStack(spacing: 4) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if isLuminanceReduced && !store.settings.showContentPreview {
+                            Label(
+                                agent.status.localizedTitle(languageCode: model.snapshot.languageCode),
+                                systemImage: agent.status.symbolName
+                            ).font(.headline)
+                            Label(t("抬腕查看内容"), systemImage: "lock.fill").font(.caption)
+                        } else {
+                            if model.isRefreshing { ProgressView(t("正在同步")) }
+                            agentDetailContent(agent)
+                            if let message = model.statusMessage {
+                                Text(message).font(.caption2).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityIdentifier("watch.status")
+                            }
+                            if let error = store.storageError {
+                                Label(t(error), systemImage: "exclamationmark.triangle")
+                                    .font(.caption2).foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 4)
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, hasPinnedBottom ? 6 : 16)
+                }
+                .contentMargins(.top, 0, for: .scrollContent)
+                .clipped()
+                if showBottomPhoneHandoff {
+                    Button { model.openAgentOnPhone(agent) } label: {
+                        Text(t("去 iPhone 处理"))
+                            .font(.callout.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .foregroundStyle(model.accentPalette.onAccent.color)
+                            .background(model.accentPalette.accent.color, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!model.isPhoneReachable || model.isSending)
+                    .padding(.horizontal, 9)
+                    .padding(.bottom, 10)
+                    .accessibilityIdentifier("watch.agent.open-phone-only")
+                } else if showBottomReply {
+                    Button { model.replyToAgent(agent) } label: {
+                        Label(t("回复"), systemImage: "mic.fill")
+                            .font(.callout.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .foregroundStyle(model.accentPalette.onAccent.color)
+                            .background(model.accentPalette.accent.color, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .handGestureShortcut(
+                        .primaryAction,
+                        isEnabled: model.path.last == .agent(id)
+                            && agent.decision?.doubleTapPrimaryOptionId == nil
+                    )
+                    .padding(.horizontal, 9)
+                    .padding(.bottom, 10)
+                    .accessibilityIdentifier("watch.agent.reply")
+                }
+            }
+            .padding(.top, 36)
+            .ignoresSafeArea(.container, edges: [.top, .bottom])
+            .navigationTitle("")
+        } else {
+            page {
+                Text(t("这个智能体已不在当前列表中")).font(.headline)
+                Text(t("请返回首页刷新，或在 iPhone 中查看。")).font(.caption).foregroundStyle(.secondary)
+                actionButton(t("刷新")) { model.refresh() }.disabled(model.isBusy)
+            }
+            .navigationTitle(t("智能体"))
+        }
+    }
+
+    @ViewBuilder private func agentDetailContent(_ agent: WatchAgentSummary) -> some View {
+        let statusColor = agentStatusColor(agent.status)
+        let statusText = "\(agent.status.localizedTitle(languageCode: model.snapshot.languageCode)) · \(shortTime(agent.updatedAt))"
+        let badgeBreathes = agent.status == .working && !reduceMotion && !isLuminanceReduced
+
+        VStack(spacing: 4) {
+            ZStack {
+                Circle()
+                    .fill(LinearGradient(
+                        colors: model.accentPalette.cardGradient.map(\.color),
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ))
+                    .overlay {
+                        Circle()
+                            .strokeBorder(model.accentPalette.cardAccent.color.opacity(0.6), lineWidth: 0.9)
+                    }
+                if agent.origin == .local {
+                    ZStack {
+                        Capsule().frame(width: 4, height: 10).rotationEffect(.degrees(35)).offset(x: -2, y: -0.8)
+                        Circle().frame(width: 6, height: 6).offset(x: 3, y: 2)
+                    }
+                    .foregroundStyle(model.accentPalette.accent.color)
+                } else {
+                    Image(systemName: agent.origin.symbolName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(model.accentPalette.cardAccent.color)
+                }
+            }
+            .frame(width: 28, height: 28)
+            .phaseAnimator(badgeBreathes ? [1, 0.45] : [1]) { badge, opacity in
+                badge.opacity(opacity)
+            } animation: { _ in .easeInOut(duration: 1.2) }
+            .accessibilityHidden(true)
+
+            Text(agent.name)
+                .font(.subheadline.weight(.semibold))
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .privacySensitive()
+
+            HStack(spacing: 4) {
+                Image(systemName: agent.status.symbolName)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .accessibilityHidden(true)
+                Text(statusText)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundStyle(statusColor)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(Color.white.opacity(0.08), in: Capsule())
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.bottom, 1)
+
+        if agent.needsPhoneHandoff {
+            card {
+                Label(t("需要在 iPhone 处理"), systemImage: "iphone")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+                Text(agent.excerpt.isEmpty ? t("此请求无法在手表完整显示，请去 iPhone 处理。") : agent.excerpt)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else if let decision = agent.decision {
+            agentDecisionSection(agent, decision: decision)
+        } else {
+            if !agent.excerpt.isEmpty {
+                card {
+                    Text(agent.excerpt)
+                        .font(.footnote)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .privacySensitive()
+                speakButton(agent.excerpt)
+            }
+            if model.isPhoneReachable {
+                actionButton(t("在 iPhone 查看")) { model.openAgentOnPhone(agent) }
+                    .disabled(model.isSending)
+            }
+        }
+        if model.isSending { ProgressView(t("正在发送")) }
+        if !model.isPhoneReachable {
+            Text(t("连接 iPhone 后可继续操作")).font(.caption2).foregroundStyle(.orange)
+        }
+    }
+
+    @ViewBuilder private func agentDecisionSection(_ agent: WatchAgentSummary, decision: WatchDecision) -> some View {
+        let visibleOptions = decision.visibleOptionsForWatch
+        let doubleTapOptionId = decision.doubleTapPrimaryOptionId
+        card {
+            if !decision.title.isEmpty {
+                Text(decision.title)
+                    .font(.caption.weight(.semibold))
+            }
+            if decision.type == .approval {
+                HStack(spacing: 6) {
+                    Label(
+                        t(decision.riskLevel == .low ? "低风险" : decision.riskLevel == .medium ? "中等风险" : "高风险"),
+                        systemImage: "shield.lefthalf.filled"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(decision.blocksWatchApproval ? .orange : .secondary)
+                    if agent.origin != .local {
+                        Label(
+                            agent.origin.localizedTitle(languageCode: model.snapshot.languageCode),
+                            systemImage: agent.origin.symbolName
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Text(decision.body)
+                .font(.footnote)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .privacySensitive()
+
+        if decision.type == .approval {
+            if decision.canApproveOnWatch {
+                if let approve = visibleOptions.first(where: { $0.style == .approve }) {
+                    Button {
+                        model.performForAgent(agent, action: .approve, optionId: approve.id)
+                    } label: {
+                        Text(approve.title).font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .handGestureShortcut(
+                        .primaryAction,
+                        isEnabled: model.path.last == .agent(agent.id)
+                            && doubleTapOptionId != nil
+                            && approve.id == doubleTapOptionId
+                    )
+                    .disabled(!model.canControl)
+                    .accessibilityIdentifier("watch.agent.approve")
+                }
+                if let deny = visibleOptions.first(where: { $0.style == .deny }) {
+                    Button(role: .destructive) {
+                        model.performForAgent(agent, action: .deny, optionId: deny.id)
+                    } label: {
+                        Text(deny.title).font(.caption.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(!model.canControl)
+                }
+                actionButton(t("在 iPhone 查看")) { model.openAgentOnPhone(agent) }
+                    .disabled(!model.isPhoneReachable || model.isSending)
+            } else {
+                actionButton(t("去 iPhone 处理")) { model.openAgentOnPhone(agent) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.isPhoneReachable || model.isSending)
+            }
+        } else {
+            speakButton(decision.body)
+            ForEach(visibleOptions.filter { $0.style == .choice || $0.style == .deny }) { option in
+                Button {
+                    model.performForAgent(agent, action: .choose, optionId: option.id)
+                } label: {
+                    Text(option.title).font(.caption.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity)
+                }
+                .handGestureShortcut(
+                    .primaryAction,
+                    isEnabled: model.path.last == .agent(agent.id)
+                        && doubleTapOptionId != nil
+                        && option.id == doubleTapOptionId
+                )
+                .disabled(!model.canControl)
+            }
+            if visibleOptions.contains(where: { $0.style == .openOnPhone }) {
+                actionButton(t("在 iPhone 查看")) { model.openAgentOnPhone(agent) }
+                    .disabled(!model.isPhoneReachable || model.isSending)
+            }
+        }
+    }
+
+    private func agentStatusColor(_ status: WatchAgentStatus) -> Color {
+        switch status {
+        case .waiting: model.accentPalette.cardAccent.color
+        case .working: model.accentPalette.accent.color
+        case .failed: .orange
+        case .idle: .secondary
+        }
+    }
+
+    private func shortTime(_ date: Date) -> String {
+        date.formatted(date: .omitted, time: .shortened)
     }
     private var phaseTitle: String {
         switch model.snapshot.phase {
