@@ -35,11 +35,14 @@ private const val CONNECTED_DEVICES_OPEN_TAG = "<connected-devices>"
 
 /**
  * Per-turn privacy state shared across tool calls within a single Router turn.
- * Once a personal mail tool is accessed, automatic memory writes, conversation tagging,
- * commitment extraction, and cross-channel/IM fanout are blocked for that turn.
+ * Once a personal mail or local history tool is accessed, automatic memory writes, conversation
+ * tagging, commitment extraction, and cross-channel/IM fanout are blocked for that turn.
  */
 class TurnPrivacyState(privateSource: Boolean = false, val mailDestination: String? = null) {
     val usedPrivateMailSource = AtomicBoolean(privateSource)
+    val usedPrivateHistorySource = AtomicBoolean(false)
+    val usedPrivateDeviceData: Boolean
+        get() = usedPrivateMailSource.get() || usedPrivateHistorySource.get()
     private val mailReadCount = AtomicInteger(0)
     @Volatile var mailSource: Pair<String, String>? = null
         private set
@@ -53,6 +56,10 @@ class TurnPrivacyState(privateSource: Boolean = false, val mailDestination: Stri
 
     fun markPrivateMailAccessed() {
         usedPrivateMailSource.set(true)
+    }
+
+    fun markPrivateHistoryAccessed() {
+        usedPrivateHistorySource.set(true)
     }
 
     fun tryConsumeMailReadSlot(maxPerTurn: Int = DeviceToolInvokeExecutor.MAX_MAIL_READS_PER_TURN): Boolean {
@@ -153,9 +160,14 @@ class DeviceToolInvokeExecutor(
         }
 
         val isMailTool = toolName in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS
+        val isHistoryTool = toolName in ToolRiskPolicy.P3_PRIVATE_HISTORY_TOOLS
         if (isMailTool && !turnAuth.nativePrivateOwnerTurn) {
             gatewayState.recordAudit("device-call", mapOf("tool" to toolName, "status" to "forbidden_non_native"))
             return errorResponse("device_tool_forbidden", "私人邮件查询仅限已认证主人的原生私聊会话")
+        }
+        if (isHistoryTool && !turnAuth.nativePrivateOwnerTurn) {
+            gatewayState.recordAudit("device-call", mapOf("tool" to toolName, "status" to "forbidden_non_native"))
+            return errorResponse("device_tool_forbidden", "本机历史检索仅限已认证主人的原生私聊会话")
         }
 
         val deviceArg = rawArgs["targetDeviceId"] ?: rawArgs["device"]
@@ -188,6 +200,10 @@ class DeviceToolInvokeExecutor(
                     return errorResponse("mail_read_limit_exceeded", "单轮对话最多读取 $MAX_MAIL_READS_PER_TURN 封邮件摘录")
                 }
             }
+        } else if (isHistoryTool) {
+            // H-06: Mark private history access BEFORE dispatching so results stay audience-scoped and
+            // excluded from auto memory extraction/tagging/IM fanout, without adding mail account/credential checks.
+            turnAuth.turnPrivacyState.markPrivateHistoryAccessed()
         }
 
         val pairedDevices = runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList())
@@ -338,7 +354,7 @@ class DeviceToolInvokeExecutor(
             put("source", "live")
             put("capturedAtMs", effectiveCapturedAt)
             put("truncated", truncated)
-            put("privateData", toolName in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS)
+            put("privateData", toolName in ToolRiskPolicy.P3_PRIVATE_DATA_TOOLS)
             put("untrusted_device_data", fenced)
         }
     }

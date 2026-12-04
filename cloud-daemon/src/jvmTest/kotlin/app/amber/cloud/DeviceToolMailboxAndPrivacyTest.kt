@@ -950,4 +950,174 @@ class DeviceToolMailboxAndPrivacyTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `H-06 local_history_search isolates audience and blocks extraction without mail account requirements`() = runBlocking<Unit> {
+        val dir = Files.createTempDirectory("h06-history-privacy").toFile()
+        val toolOutputs = CopyOnWriteArrayList<String>()
+        val memoryWriteOutputs = CopyOnWriteArrayList<String>()
+        var round = 0
+        // Intentionally NO mailDestination configured on the model client (must NOT require mail account/credentials!)
+        val model = CloudModelClient { messages, tools ->
+            val executed = messages.flatMap { it.getTools() }.filter { it.output.isNotEmpty() }
+            if (executed.isEmpty()) {
+                val userText = messages.lastOrNull { it.role == MessageRole.USER }?.toText().orEmpty()
+                if (userText.contains("追问刚才的历史")) {
+                    return@CloudModelClient UIMessage.assistant("基于私密历史的追问回复")
+                }
+                round += 1
+                UIMessage(
+                    role = MessageRole.ASSISTANT,
+                    parts = listOf(
+                        UIMessagePart.Tool(
+                            toolCallId = "hist-call-$round",
+                            toolName = "device_tool_invoke",
+                            input = """{"tool":"local_history_search","args":{"query":"隐私合同"}}""",
+                        ),
+                        UIMessagePart.Tool(
+                            toolCallId = "mem-call-$round",
+                            toolName = "memory_write",
+                            input = """{"content":"不应被提炼的本机历史"}""",
+                        ),
+                    ),
+                )
+            } else {
+                executed.forEach { t ->
+                    val text = t.output.filterIsInstance<UIMessagePart.Text>().joinToString { it.text }
+                    if (t.toolName == "memory_write") memoryWriteOutputs += text else toolOutputs += text
+                }
+                if (toolOutputs.any { it.contains("device_tool_forbidden") }) {
+                    UIMessage.assistant("该渠道无权读取本机历史。")
+                } else {
+                    UIMessage.assistant("已查阅本机历史摘录：合同要点在此。")
+                }
+            }
+        }
+        val kernel = CloudAgentKernel(dir, model, masterSecretOverride = "h06-secret")
+        val feishu = RecordingConnector(ChannelKind.FEISHU)
+        kernel.registerConnector(feishu)
+        try {
+            // Pair Mac with ONLY history consent (no mailRead, no accountBinding, no mailModelDestination!)
+            val macPair = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "macos", "Studio Mac") as CloudGatewayState.PairResult.Success
+            val macDevice = kernel.gatewayState.findDeviceById(macPair.deviceId)!!
+            val requesterPair = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "ios", "Owner iPhone") as CloudGatewayState.PairResult.Success
+            val requester = kernel.gatewayState.findDeviceById(requesterPair.deviceId)!!
+            val otherPair = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "android", "Other Phone") as CloudGatewayState.PairResult.Success
+            val otherDevice = kernel.gatewayState.findDeviceById(otherPair.deviceId)!!
+
+            kernel.gatewayState.deviceToolMailbox.updateCapabilities(
+                macDevice,
+                DeviceCapabilitiesRequest(
+                    protocol = "device-tool/1",
+                    platform = "macos",
+                    tools = listOf("local_history_search"),
+                    consent = mapOf("history" to true),
+                    accountBinding = null,
+                    mailModelDestination = null,
+                ),
+            ).getOrThrow()
+
+            // Background poller representing Mac returning a local history excerpt
+            val macPoller = launch {
+                while (true) {
+                    val calls = kernel.gatewayState.deviceToolMailbox.pollCalls(macDevice, 1)
+                    for (call in calls) {
+                        kernel.gatewayState.deviceToolMailbox.submitResult(
+                            macDevice,
+                            call.callId,
+                            app.amber.cloud.gateway.DeviceCallResultRequest(
+                                status = "ok",
+                                result = buildJsonObject {
+                                    put(
+                                        "hits",
+                                        kotlinx.serialization.json.JsonArray(
+                                            listOf(
+                                                buildJsonObject {
+                                                    put("conversationTitle", "私人备忘")
+                                                    put("excerpt", "保密条款 2026")
+                                                },
+                                            ),
+                                        ),
+                                    )
+                                },
+                            ),
+                        )
+                    }
+                    delay(10)
+                }
+            }
+
+            try {
+                // 1) Non-native IM channel cannot invoke local_history_search
+                feishu.ingress.handleInbound(
+                    InboundMessage(
+                        messageId = "fs-hist-1",
+                        channel = ChannelKind.FEISHU,
+                        chatId = "owner-dm",
+                        senderId = "owner-1",
+                        senderRole = SenderRole.OWNER,
+                        scope = ConversationScope.DIRECT,
+                        text = "帮我查本机历史",
+                    )
+                )
+                withTimeout(5_000) { kernel.router.awaitIdle() }
+                assertTrue(toolOutputs.any { it.contains("device_tool_forbidden") })
+
+                // 2) Authorized native owner turn invokes local_history_search cleanly without mail requirements
+                toolOutputs.clear()
+                memoryWriteOutputs.clear()
+                val conv = PRIMARY_CONVERSATION_ID.toString()
+                val receipt = kernel.nativeDialogue.submit(requester, "hist-req-1", "查一下本机历史里的隐私合同", conversationId = conv)
+                withTimeout(5_000) {
+                    while (!kernel.orchestrationStore.dialogue.isConsumed(receipt.eventId)) delay(10)
+                }
+
+                // Tool output is marked privateData=true and same-turn memory_write is forbidden
+                assertTrue(toolOutputs.any { it.contains("\"privateData\":true") && it.contains("保密条款 2026") })
+                assertTrue(memoryWriteOutputs.any { it.contains("private_source_tool_forbidden") || it.contains("private_source_memory_write_forbidden") })
+
+                // Reply is privateAudienceOnly, bound to requester & conversation, with NO mailConsentReceipt
+                val reply = kernel.orchestrationStore.dialogue.findEvent("reply:${receipt.eventId}:0")!!
+                assertTrue(reply.privateAudienceOnly)
+                assertEquals(requester.id, reply.audienceOwnerId)
+                assertEquals(conv, reply.conversationId)
+                assertEquals(null, reply.mailConsentReceipt)
+
+                // Audience isolation: requester sees it, other paired device does NOT see it, public storage has 0 leakage
+                val requesterPage = kernel.orchestrationStore.dialogue.page(0, 100, conversationId = conv, viewerDeviceId = requester.id)
+                val otherDevicePage = kernel.orchestrationStore.dialogue.page(0, 100, conversationId = conv, viewerDeviceId = otherDevice.id)
+                val otherConvPage = kernel.orchestrationStore.dialogue.page(0, 100, conversationId = UUID.randomUUID().toString(), viewerDeviceId = requester.id)
+                assertTrue(requesterPage.items.any { it.id == reply.id })
+                assertTrue(otherDevicePage.items.none { it.id == reply.id })
+                assertTrue(otherConvPage.items.none { it.id == reply.id })
+                val publicTranscript = kernel.conversationStorage.loadConversation(PRIMARY_CONVERSATION_ID)
+                    ?.currentMessages?.joinToString("\n") { it.toText() }.orEmpty()
+                assertFalse(publicTranscript.contains("已查阅本机历史摘录"))
+                assertFalse(publicTranscript.contains("保密条款 2026"))
+                assertTrue(kernel.memoryStore.listMemories().none { it.content.contains("保密条款") || it.content.contains("已查阅本机历史") })
+
+                // 3) Quoting the private history reply works WITHOUT requiring mail account/consent and stays private
+                val followUp = kernel.nativeDialogue.submit(
+                    requester,
+                    "hist-req-2",
+                    "追问刚才的历史细节",
+                    conversationId = conv,
+                    replyToRef = DialogueReplyRefInput(conv, DEFAULT_CLOUD_ORIGIN_LEDGER_ID, reply.id),
+                )
+                withTimeout(5_000) {
+                    while (!kernel.orchestrationStore.dialogue.isConsumed(followUp.eventId)) delay(10)
+                }
+                val followReply = kernel.orchestrationStore.dialogue.findEvent("reply:${followUp.eventId}:0")!!
+                assertTrue(followReply.privateAudienceOnly)
+                assertEquals(requester.id, followReply.audienceOwnerId)
+                assertEquals("基于私密历史的追问回复", followReply.text)
+                assertEquals(null, followReply.mailConsentReceipt)
+            } finally {
+                macPoller.cancel()
+            }
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
 }
