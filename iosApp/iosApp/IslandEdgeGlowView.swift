@@ -128,48 +128,27 @@ private enum IslandGlowGradientCache {
 // MARK: - UIKit canvas
 
 @MainActor
-private final class IslandGlowLinkProxy: NSObject {
-    weak var view: IslandGlowCanvasView?
-    init(_ view: IslandGlowCanvasView) { self.view = view }
-    @objc func tick(_ link: CADisplayLink) {
-        guard let view else { link.invalidate(); return }
-        view.tickFromProxy()
-    }
-}
-
-@MainActor
-final class IslandGlowCanvasView: UIView {
+final class IslandGlowCanvasView: AmberDisplayLinkCanvasView {
     /// 胶囊相对画布边界的内缩，给 wash 外溢留出空间；外部用负 padding 放大画布。
     static let canvasMargin: CGFloat = 8
 
     private var spec = IslandGlowSpec.terminal(hex: 0x000000)
     private var effOpacity: Double = 1
-    private var isPaused = false
-    private var isReduceMotion = false
-    private var isSceneBackgrounded = false
     private var gradientImage: CGImage?
-    private var displayLink: CADisplayLink?
     private var cachedStrokeBounds: CGRect = .null
     private var cachedStrokePaths: [CGPath?] = []
 
-    var isDisplayLinkRunningForTesting: Bool {
-        displayLink != nil && displayLink?.isPaused == false
+    override var shouldAnimateDisplayLink: Bool {
+        spec.rotationPeriod > 0 || spec.breathing
     }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .clear
-        isOpaque = false
-        contentScaleFactor = 2
         // Static tool/terminal glows have no display link to redraw a resize.
         contentMode = .redraw
     }
 
     required init?(coder: NSCoder) { nil }
-
-    deinit {
-        NotificationCenter.default.removeObserver(self)
-    }
 
     func configure(spec: IslandGlowSpec, opacity: Double, paused: Bool, reduceMotion: Bool) {
         let specChanged = self.spec != spec
@@ -184,89 +163,11 @@ final class IslandGlowCanvasView: UIView {
             gradientImage = IslandGlowGradientCache.image(for: spec.stops)
         }
         if specChanged || pausedChanged || motionChanged {
-            updateRunning()
+            updateDisplayLinkRunning()
         }
-        // SwiftUI can update the representable for unrelated chat changes.
-        // Avoid scheduling an extra Core Graphics frame when the render inputs
-        // are identical; the CADisplayLink already invalidates animated frames.
         if specChanged || opacityChanged || pausedChanged || motionChanged {
             setNeedsDisplay()
         }
-    }
-
-    // MARK: Display link lifecycle
-
-    private var isAnimated: Bool {
-        spec.rotationPeriod > 0 || spec.breathing
-    }
-
-    private func updateRunning() {
-        let shouldRun = isAnimated && !isPaused && !isReduceMotion && !isSceneBackgrounded && window != nil && !isHidden && alpha > 0.01
-        if shouldRun {
-            if displayLink == nil {
-                let proxy = IslandGlowLinkProxy(self)
-                let link = CADisplayLink(target: proxy, selector: #selector(IslandGlowLinkProxy.tick(_:)))
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
-                link.add(to: .main, forMode: .common)
-                displayLink = link
-            } else {
-                displayLink?.isPaused = false
-            }
-        } else {
-            displayLink?.isPaused = true
-        }
-    }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        NotificationCenter.default.removeObserver(self, name: UIScene.didEnterBackgroundNotification, object: nil)
-        NotificationCenter.default.removeObserver(self, name: UIScene.willEnterForegroundNotification, object: nil)
-        if let window {
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(handleSceneDidEnterBackground(_:)),
-                name: UIScene.didEnterBackgroundNotification, object: nil
-            )
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(handleSceneWillEnterForeground(_:)),
-                name: UIScene.willEnterForegroundNotification, object: nil
-            )
-            isSceneBackgrounded = window.windowScene?.activationState == .background
-            updateRunning()
-            setNeedsDisplay()
-        } else {
-            isSceneBackgrounded = false
-            displayLink?.invalidate()
-            displayLink = nil
-        }
-    }
-
-    @objc private func handleSceneDidEnterBackground(_ notification: Notification) {
-        if let scene = notification.object as? UIScene, let myScene = window?.windowScene, scene !== myScene {
-            return
-        }
-        isSceneBackgrounded = true
-        updateRunning()
-    }
-
-    @objc private func handleSceneWillEnterForeground(_ notification: Notification) {
-        if let scene = notification.object as? UIScene, let myScene = window?.windowScene, scene !== myScene {
-            return
-        }
-        isSceneBackgrounded = false
-        updateRunning()
-        if window != nil { setNeedsDisplay() }
-    }
-
-    override var isHidden: Bool {
-        didSet { updateRunning() }
-    }
-
-    override var alpha: CGFloat {
-        didSet { updateRunning() }
-    }
-
-    @objc func tickFromProxy() {
-        setNeedsDisplay()
     }
 
     // MARK: Drawing

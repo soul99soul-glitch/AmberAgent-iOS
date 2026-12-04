@@ -381,28 +381,6 @@ struct IOSRecipeToolService {
         ])
     }
 
-    /// Model-facing preview payload for `recipe_import` (mirrors the skill
-    /// import preview shape: `requires_approval` + hashes + summaries).
-    func recipeImportPreviewJSON(_ prepared: IOSPreparedRecipeImport) -> String {
-        let preview = prepared.preview
-        return Self.json([
-            "ok": true,
-            "status": "preview",
-            "requires_approval": true,
-            "name": preview.name,
-            "version": preview.version,
-            "kind": preview.kind.rawValue,
-            "base_hash": preview.baseHash as Any? ?? NSNull(),
-            "candidate_hash": preview.candidateHash,
-            "description": preview.description,
-            "permission_envelope": preview.effectClassRawValue,
-            "permission_summary": preview.permissionSummary,
-            "inputs": preview.inputsSummary,
-            "steps": preview.stepsSummary,
-            "outputs": preview.outputsSummary,
-        ])
-    }
-
     // MARK: Private
 
     private func recipesListJSON() -> String {
@@ -902,27 +880,6 @@ struct IOSPluginToolService {
             "trust": receipt.trust.tier.rawValue,
             "signer": receipt.trust.keyId as Any? ?? NSNull(),
             "catalog_revision": snapshot?.revision as Any? ?? NSNull(),
-        ])
-    }
-
-    func importPreviewJSON(_ prepared: IOSPreparedPluginImport) -> String {
-        let preview = prepared.preview
-        return IOSWorkspaceStore.json([
-            "ok": true,
-            "status": "preview",
-            "requires_approval": true,
-            "id": preview.id,
-            "version": preview.version,
-            "base_hash": preview.baseHash as Any? ?? NSNull(),
-            "candidate_hash": preview.candidateHash,
-            "permission_summary": preview.permissionSummary,
-            "permission_expanded": preview.permissionExpanded,
-            "will_remain_disabled": !prepared.enableAfterImport && preview.willRemainDisabled,
-            "enable_after_import": prepared.enableAfterImport,
-            "tools": preview.toolsSummary,
-            "files": preview.fileHashes,
-            "trust": preview.trust.tier.rawValue,
-            "signer": preview.trust.keyId as Any? ?? NSNull(),
         ])
     }
 

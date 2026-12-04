@@ -373,39 +373,3 @@ struct DesktopKeycap: View {
             .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
     }
 }
-
-/// Appica UI inspired segmented token window meter bar for the Context floating island.
-struct DesktopContextMeterBar: View {
-    let tokens: Int
-    var limit: Int = 128_000
-
-    private var activeSegments: Int {
-        guard tokens > 0 else { return 1 }
-        let ratio = min(1.0, Double(tokens) / Double(max(1, limit)))
-        return max(2, Int(ceil(ratio * 12.0)))
-    }
-
-    var body: some View {
-        HStack(spacing: 3) {
-            ForEach(0..<12, id: \.self) { index in
-                let lit = index < activeSegments
-                Capsule()
-                    .fill(
-                        lit
-                            ? LinearGradient(
-                                colors: [DesktopTheme.accent, DesktopTheme.honeyEdge],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                            : LinearGradient(
-                                colors: [DesktopTheme.paperDeep, DesktopTheme.paperDeep],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                    )
-                    .frame(height: 4)
-            }
-        }
-        .accessibilityHidden(true)
-    }
-}

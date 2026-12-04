@@ -1272,3 +1272,58 @@ struct CrossDeviceCloudFeatureAvailability: Equatable, Sendable {
         screenRecordSupported = true
     }
 }
+
+// MARK: - Shared Wave 2 Wire DTOs (Approvals Resolve, Todos Sync, Screen Peek)
+
+struct CrossDeviceApprovalResolveRequest: Codable, Equatable, Sendable {
+    var decision: String
+    var answer: String? = nil
+    var reason: String? = nil
+    var actorDeviceId: String? = nil
+    var actorPlatform: String? = nil
+    var trustedForeground: Bool? = nil
+    var biometricVerified: Bool? = nil
+}
+
+struct CrossDeviceApprovalResolveResponse: Codable, Equatable, Sendable {
+    var resolved: Bool
+    var id: String
+    var status: String
+}
+
+struct CrossDeviceSyncTodoItem: Codable, Equatable, Sendable, Identifiable {
+    var id: String
+    var title: String
+    var notes: String? = nil
+    var status: String = "open"
+    var dueAtMs: Int64? = nil
+    var priority: Int? = nil
+    var sourceDeviceId: String? = nil
+    var updatedAtMs: Int64
+    var deletedAtMs: Int64? = nil
+}
+
+struct CrossDeviceTodoListResponse: Codable, Equatable, Sendable {
+    var items: [CrossDeviceSyncTodoItem]
+    var serverTimeMs: Int64
+}
+
+struct CrossDeviceTodoBatchRequest: Codable, Equatable, Sendable {
+    var items: [CrossDeviceSyncTodoItem]
+}
+
+struct CrossDeviceTodoBatchResponse: Codable, Equatable, Sendable {
+    var items: [CrossDeviceSyncTodoItem]
+    var mergedCount: Int
+    var serverTimeMs: Int64
+}
+
+struct CrossDeviceRemoteScreenPeekResponse: Decodable, Equatable, Sendable {
+    var status: String
+    var deviceId: String? = nil
+    var deviceName: String? = nil
+    var relayId: String? = nil
+    var mimeType: String? = nil
+    var dataBase64: String? = nil
+    var message: String? = nil
+}

@@ -350,20 +350,7 @@ final class DocumentAccessStore {
                     ) {
                         return .success(result.withOriginalFile(path: preservedPath, mimeType: resolvedMime))
                     }
-                    return .success(
-                        SelectedDocumentReadResult(
-                            fileName: url.lastPathComponent,
-                            fileType: fileType,
-                            totalBytes: fileSize,
-                            bytesRead: Int(min(fileSize, Int64(Int.max))),
-                            characterCount: 0,
-                            preview: "",
-                            isTruncated: false,
-                            note: "已保留原 PDF 文件",
-                            originalFilePath: preservedPath,
-                            mimeType: resolvedMime
-                        )
-                    )
+                    return .success(preservedOriginalResult(url: url, fileType: fileType, fileSize: fileSize, note: "已保留原 PDF 文件", originalFilePath: preservedPath, mimeType: resolvedMime))
                 case .docx:
                     if let result = try? readDocxPreview(
                         url: url,
@@ -373,20 +360,7 @@ final class DocumentAccessStore {
                     ) {
                         return .success(result.withOriginalFile(path: preservedPath, mimeType: resolvedMime))
                     }
-                    return .success(
-                        SelectedDocumentReadResult(
-                            fileName: url.lastPathComponent,
-                            fileType: fileType,
-                            totalBytes: fileSize,
-                            bytesRead: Int(min(fileSize, Int64(Int.max))),
-                            characterCount: 0,
-                            preview: "",
-                            isTruncated: false,
-                            note: "已保留原 Word 文件",
-                            originalFilePath: preservedPath,
-                            mimeType: resolvedMime
-                        )
-                    )
+                    return .success(preservedOriginalResult(url: url, fileType: fileType, fileSize: fileSize, note: "已保留原 Word 文件", originalFilePath: preservedPath, mimeType: resolvedMime))
                 case .pptx:
                     if let result = try? readPptxPreview(
                         url: url,
@@ -396,40 +370,36 @@ final class DocumentAccessStore {
                     ) {
                         return .success(result.withOriginalFile(path: preservedPath, mimeType: resolvedMime))
                     }
-                    return .success(
-                        SelectedDocumentReadResult(
-                            fileName: url.lastPathComponent,
-                            fileType: fileType,
-                            totalBytes: fileSize,
-                            bytesRead: Int(min(fileSize, Int64(Int.max))),
-                            characterCount: 0,
-                            preview: "",
-                            isTruncated: false,
-                            note: "已保留原演示文稿文件",
-                            originalFilePath: preservedPath,
-                            mimeType: resolvedMime
-                        )
-                    )
+                    return .success(preservedOriginalResult(url: url, fileType: fileType, fileSize: fileSize, note: "已保留原演示文稿文件", originalFilePath: preservedPath, mimeType: resolvedMime))
                 case .image, .unsupported:
-                    return .success(
-                        SelectedDocumentReadResult(
-                            fileName: url.lastPathComponent,
-                            fileType: fileType,
-                            totalBytes: fileSize,
-                            bytesRead: Int(min(fileSize, Int64(Int.max))),
-                            characterCount: 0,
-                            preview: "",
-                            isTruncated: false,
-                            note: kind == .image ? "已保留原图文件" : "已保留原文件",
-                            originalFilePath: preservedPath,
-                            mimeType: resolvedMime
-                        )
-                    )
+                    return .success(preservedOriginalResult(url: url, fileType: fileType, fileSize: fileSize, note: kind == .image ? "已保留原图文件" : "已保留原文件", originalFilePath: preservedPath, mimeType: resolvedMime))
                 }
             } catch {
                 return Result<SelectedDocumentReadResult, Error>.failure(error)
             }
         }.value
+    }
+
+    nonisolated private static func preservedOriginalResult(
+        url: URL,
+        fileType: String,
+        fileSize: Int64,
+        note: String,
+        originalFilePath: String?,
+        mimeType: String
+    ) -> SelectedDocumentReadResult {
+        SelectedDocumentReadResult(
+            fileName: url.lastPathComponent,
+            fileType: fileType,
+            totalBytes: fileSize,
+            bytesRead: Int(min(fileSize, Int64(Int.max))),
+            characterCount: 0,
+            preview: "",
+            isTruncated: false,
+            note: note,
+            originalFilePath: originalFilePath,
+            mimeType: mimeType
+        )
     }
 
     nonisolated private static func preserveOriginalFile(url: URL) -> String? {
@@ -625,45 +595,6 @@ final class DocumentAccessStore {
             maxPreviewBytes: Int(fileSize),
             maxPreviewCharacters: maxPreviewCharacters
         )
-    }
-
-    private struct PDFOCRResult {
-        let text: String
-        let truncated: Bool
-    }
-
-    /// 扫描版 PDF 的 OCR 回退：最多 8 页、每页渲染后交给 Vision，按阅读顺序拼接。
-    /// 在 `readPreview` 的 detached task 内执行，不阻塞主线程。
-    nonisolated private static func ocrPDFText(
-        document: PDFDocument,
-        maxPreviewCharacters: Int
-    ) -> PDFOCRResult {
-        let pageLimit = min(document.pageCount, Self.maxOCRPages)
-        let renderSize = CGSize(width: 1_600, height: 1_600)
-        var chunks: [String] = []
-        var truncated = document.pageCount > pageLimit
-        for index in 0..<pageLimit {
-            if Task.isCancelled {
-                truncated = true
-                break
-            }
-            let pageText: String? = autoreleasepool {
-                guard let page = document.page(at: index) else { return nil }
-                return Self.ocrPDFPage(page, renderSize: renderSize)
-            }
-            guard let pageText, !pageText.isEmpty else { continue }
-            chunks.append(pageText)
-            if chunks.joined(separator: "\n\n").count > maxPreviewCharacters {
-                truncated = true
-                break
-            }
-        }
-        var text = chunks.joined(separator: "\n\n")
-        if text.count > maxPreviewCharacters {
-            text = String(text.prefix(maxPreviewCharacters))
-            truncated = true
-        }
-        return PDFOCRResult(text: text, truncated: truncated)
     }
 
     nonisolated private static func ocrPDFPage(

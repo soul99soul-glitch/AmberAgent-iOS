@@ -939,7 +939,6 @@ final class AmberThemePackTests: XCTestCase {
     /// imported `appWide` pack can still paint; builtins (sit / Pi) stay shell-quiet on `.app`.
     func testAppWideWorkSurfacesUsePageBackground() throws {
         let surfaces: [(path: String, needle: String)] = [
-            ("iosApp/CouncilView.swift", "AmberThemePageBackground(surface: .app)"),
             ("iosApp/CouncilChatRuntimeView.swift", "AmberThemePageBackground(surface: .app)"),
             ("iosApp/WebMount/Presentation/WebMountView.swift", "AmberThemePageBackground(surface: .app)"),
             ("iosApp/MiniAppListView.swift", "AmberThemePageBackground(surface: .app)"),

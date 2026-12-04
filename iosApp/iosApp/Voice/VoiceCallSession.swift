@@ -424,7 +424,7 @@ enum VoiceCallReconnectPolicy {
         }
         if let realtimeError = error as? CodexRealtimeError {
             switch realtimeError {
-            case .notSignedIn, .invalidURL:
+            case .notSignedIn, .missingAccountId, .invalidURL:
                 return false
             case .httpFailure(let statusCode, let message):
                 if statusCode == 401 || statusCode == 403 {

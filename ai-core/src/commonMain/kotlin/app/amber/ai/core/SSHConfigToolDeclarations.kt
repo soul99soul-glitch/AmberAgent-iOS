@@ -34,21 +34,9 @@ fun createSSHKeyGenerateToolDeclaration(): Tool = Tool(
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                put("name", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Unique display name, 1-64 chars.")
-                })
-                put("type", buildJsonObject {
-                    put("type", "string")
-                    put("enum", buildJsonArray { add("ed25519"); add("ecdsa-p256-se") })
-                    put("default", "ed25519")
-                    put("description", "ed25519 (default, Keychain). ecdsa-p256-se: hardware Secure Enclave key, non-exportable (iOS/macOS only).")
-                })
-                put("require_user_presence", buildJsonObject {
-                    put("type", "boolean")
-                    put("default", false)
-                    put("description", "Require Face ID/passcode for every use. Background jobs will fail while this is on.")
-                })
+                strProp("name", "Unique display name, 1-64 chars.")
+                strProp("type", "ed25519 (default, Keychain). ecdsa-p256-se: hardware Secure Enclave key, non-exportable (iOS/macOS only).", enum = listOf("ed25519", "ecdsa-p256-se"), default = "ed25519")
+                boolProp("require_user_presence", "Require Face ID/passcode for every use. Background jobs will fail while this is on.", default = false)
             },
             required = listOf("name")
         )
@@ -68,18 +56,9 @@ fun createSSHKeyImportToolDeclaration(): Tool = Tool(
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                put("name", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Unique display name, 1-64 chars.")
-                })
-                put("private_key", buildJsonObject {
-                    put("type", "string")
-                    put("description", "OpenSSH (Ed25519/ECDSA) or ECDSA PEM private key text, max 64 KB.")
-                })
-                put("passphrase", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional passphrase if the OpenSSH private key is encrypted. Used to decrypt at import and never returned.")
-                })
+                strProp("name", "Unique display name, 1-64 chars.")
+                strProp("private_key", "OpenSSH (Ed25519/ECDSA) or ECDSA PEM private key text, max 64 KB.")
+                strProp("passphrase", "Optional passphrase if the OpenSSH private key is encrypted. Used to decrypt at import and never returned.")
             },
             required = listOf("name", "private_key")
         )
@@ -98,10 +77,7 @@ fun createSSHKeyDeleteToolDeclaration(): Tool = Tool(
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                put("key_id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Required. Id from ssh_key_list.")
-                })
+                strProp("key_id", "Required. Id from ssh_key_list.")
             },
             required = listOf("key_id")
         )
@@ -155,41 +131,16 @@ fun createSSHProfileCreateToolDeclaration(): Tool = Tool(
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                put("name", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional display name; must be unique among profiles. Defaults to user@host.")
-                })
-                put("host", buildJsonObject { put("type", "string") })
-                put("port", buildJsonObject {
-                    put("type", "integer")
-                    put("description", "Optional. 1-65535. Defaults to 22.")
-                })
-                put("username", buildJsonObject { put("type", "string") })
-                put("auth_method", buildJsonObject {
-                    put("type", "string")
-                    put("enum", buildJsonArray { add("password"); add("key"); add("private_key") })
-                    put("description", "Optional. \"password\" or \"key\" (legacy value \"private_key\" is accepted and treated as \"key\").")
-                })
-                put("key_id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional id from ssh_key_list. Required when auth_method=key unless private_key is supplied (legacy import).")
-                })
-                put("jump_profile_id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional jump host profile id (OpenSSH -J). Chains up to 3 jump hosts; cycles are rejected. Pass empty string to connect directly.")
-                })
-                put("password", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional SSH password when auth_method=password. Stored in the Keychain; never returned or re-uploaded.")
-                })
-                put("private_key", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Legacy: OpenSSH Ed25519/ECDSA or ECDSA PEM private key text (max 64 KB), imported as a stored key and referenced via key_id. Never returned or re-uploaded.")
-                })
-                put("passphrase", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional passphrase for an encrypted legacy private_key. Never returned or re-uploaded.")
-                })
+                strProp("name", "Optional display name; must be unique among profiles. Defaults to user@host.")
+                strProp("host")
+                intProp("port", "Optional. 1-65535. Defaults to 22.")
+                strProp("username")
+                strProp("auth_method", "Optional. \"password\" or \"key\" (legacy value \"private_key\" is accepted and treated as \"key\").", enum = listOf("password", "key", "private_key"))
+                strProp("key_id", "Optional id from ssh_key_list. Required when auth_method=key unless private_key is supplied (legacy import).")
+                strProp("jump_profile_id", "Optional jump host profile id (OpenSSH -J). Chains up to 3 jump hosts; cycles are rejected. Pass empty string to connect directly.")
+                strProp("password", "Optional SSH password when auth_method=password. Stored in the Keychain; never returned or re-uploaded.")
+                strProp("private_key", "Legacy: OpenSSH Ed25519/ECDSA or ECDSA PEM private key text (max 64 KB), imported as a stored key and referenced via key_id. Never returned or re-uploaded.")
+                strProp("passphrase", "Optional passphrase for an encrypted legacy private_key. Never returned or re-uploaded.")
             },
             required = listOf("host", "username")
         )
@@ -211,51 +162,17 @@ fun createSSHProfileUpdateToolDeclaration(): Tool = Tool(
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                put("profile_id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Required. Id from ssh_profile_list.")
-                })
-                put("name", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional new display name; must stay unique.")
-                })
-                put("host", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional new host.")
-                })
-                put("port", buildJsonObject {
-                    put("type", "integer")
-                    put("description", "Optional new port, 1-65535.")
-                })
-                put("username", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional new username.")
-                })
-                put("auth_method", buildJsonObject {
-                    put("type", "string")
-                    put("enum", buildJsonArray { add("password"); add("key"); add("private_key") })
-                    put("description", "Optional. \"password\" or \"key\" (legacy \"private_key\" is accepted and treated as \"key\").")
-                })
-                put("key_id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional stored key id from ssh_key_list when auth_method=key.")
-                })
-                put("jump_profile_id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional jump host profile id (OpenSSH -J). Pass empty string to clear jump host and connect directly.")
-                })
-                put("password", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional replacement password. Never returned or re-uploaded.")
-                })
-                put("private_key", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional legacy replacement private key (imported into key store). Never returned or re-uploaded.")
-                })
-                put("passphrase", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional passphrase for an encrypted legacy private_key. Never returned or re-uploaded.")
-                })
+                strProp("profile_id", "Required. Id from ssh_profile_list.")
+                strProp("name", "Optional new display name; must stay unique.")
+                strProp("host", "Optional new host.")
+                intProp("port", "Optional new port, 1-65535.")
+                strProp("username", "Optional new username.")
+                strProp("auth_method", "Optional. \"password\" or \"key\" (legacy \"private_key\" is accepted and treated as \"key\").", enum = listOf("password", "key", "private_key"))
+                strProp("key_id", "Optional stored key id from ssh_key_list when auth_method=key.")
+                strProp("jump_profile_id", "Optional jump host profile id (OpenSSH -J). Pass empty string to clear jump host and connect directly.")
+                strProp("password", "Optional replacement password. Never returned or re-uploaded.")
+                strProp("private_key", "Optional legacy replacement private key (imported into key store). Never returned or re-uploaded.")
+                strProp("passphrase", "Optional passphrase for an encrypted legacy private_key. Never returned or re-uploaded.")
             },
             required = listOf("profile_id")
         )
@@ -277,10 +194,7 @@ fun createSSHProfileDeleteToolDeclaration(): Tool = Tool(
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                put("profile_id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Required. Id from ssh_profile_list.")
-                })
+                strProp("profile_id", "Required. Id from ssh_profile_list.")
             },
             required = listOf("profile_id")
         )

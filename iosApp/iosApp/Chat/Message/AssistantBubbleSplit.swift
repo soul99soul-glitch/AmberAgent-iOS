@@ -1,5 +1,7 @@
 import Foundation
+#if os(iOS)
 @preconcurrency import Shared
+#endif
 
 let ASSISTANT_BUBBLE_SPLIT_TAG = "<amber-split/>"
 
@@ -111,7 +113,7 @@ func stripAssistantBubbleSplitMarkers(
     stripIncompleteStreamingTail: Bool = false
 ) -> String {
     if text.isEmpty { return text }
-    if !text.contains("<") { return text }
+    if !text.utf8.contains(0x3C) { return text }
     let segments = scanExplicitSegments(
         text: text,
         stripIncompleteStreamingTail: stripIncompleteStreamingTail,
@@ -306,6 +308,7 @@ private func trimTrailingWhitespace(_ text: String) -> String {
     return String(text[..<end])
 }
 
+#if os(iOS)
 extension UIMessage {
     /// Visible plain/markdown text with explicit assistant bubble split markers cleanly stripped.
     func plainDisplayText(stripIncompleteStreamingTail: Bool = false) -> String {
@@ -315,3 +318,4 @@ extension UIMessage {
             : raw
     }
 }
+#endif

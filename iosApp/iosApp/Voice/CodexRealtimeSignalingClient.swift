@@ -1,10 +1,13 @@
 import Foundation
+#if os(iOS)
 @preconcurrency import Shared
+#endif
 
 /// Errors raised by the pure-Swift Codex Realtime v3 signaling and Sideband client.
 /// Never embeds raw OAuth bearer tokens in any error description.
 enum CodexRealtimeError: LocalizedError, Equatable, Sendable {
     case notSignedIn
+    case missingAccountId
     case invalidURL(String)
     case invalidLocationHeader(String?)
     case invalidAnswerSDP
@@ -17,7 +20,13 @@ enum CodexRealtimeError: LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         switch self {
         case .notSignedIn:
+            #if os(macOS)
+            return "尚未登录 ChatGPT 语音通道（Codex），请在「设置 → 语音与朗读」中授权 ChatGPT 语音通道，或切回全能模式。"
+            #else
             return "尚未登录 ChatGPT 语音通道（Codex），请在「设置 → 语音与朗读」中登录 ChatGPT 语音通道（Codex），或切回全能模式。"
+            #endif
+        case .missingAccountId:
+            return "当前 ChatGPT 语音凭证缺少有效的 ChatGPT-Account-Id，请在「设置 → 语音与朗读」重新登录 ChatGPT 语音通道。"
         case .invalidURL(let detail):
             return "实时语音地址无效：\(detail)"
         case .invalidLocationHeader:
@@ -48,7 +57,7 @@ enum CodexRealtimeError: LocalizedError, Equatable, Sendable {
         switch self {
         case .webRTCFailure:
             return true
-        case .notSignedIn, .invalidURL, .invalidLocationHeader, .invalidAnswerSDP,
+        case .notSignedIn, .missingAccountId, .invalidURL, .invalidLocationHeader, .invalidAnswerSDP,
              .httpFailure, .sidebandConnectFailed, .sidebandNotConnected, .serverError:
             return false
         }
@@ -61,6 +70,11 @@ enum CodexRealtimeConstants {
     static let defaultModel = "gpt-live-1.1-codex"
     static let alphaHeaderName = "OpenAI-Alpha"
     static let alphaHeaderValue = "quicksilver=v2"
+    #if os(macOS)
+    static let originatorHeaderValue = "codex_cli_rs"
+    #else
+    static let originatorHeaderValue = IOSCodexOAuthConstants.originator
+    #endif
     static let sidebandBaseURL = "wss://api.openai.com/v1/live"
     static let sideband404RetryDelaysMs: [Int] = [100, 300, 800]
     static let maxContextChunkBytes = 500
@@ -239,7 +253,7 @@ enum CodexRealtimeWireProtocol {
         let url = makeCreateCallURL(baseURL: baseURL)
         var request = URLRequest(url: url, timeoutInterval: CodexRealtimeConstants.createCallTimeoutSeconds)
         request.httpMethod = "POST"
-        applyAuthHeaders(to: &request, credentials: credentials, sessionId: sessionId)
+        try applyAuthHeaders(to: &request, credentials: credentials, sessionId: sessionId)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/sdp, text/plain, */*", forHTTPHeaderField: "Accept")
 
@@ -425,7 +439,7 @@ enum CodexRealtimeWireProtocol {
     ) throws -> URLRequest {
         let url = try makeSidebandURL(callId: callId)
         var request = URLRequest(url: url, timeoutInterval: 15)
-        applyAuthHeaders(to: &request, credentials: credentials, sessionId: sessionId)
+        try applyAuthHeaders(to: &request, credentials: credentials, sessionId: sessionId)
         return request
     }
 
@@ -433,17 +447,30 @@ enum CodexRealtimeWireProtocol {
         to request: inout URLRequest,
         credentials: CodexRealtimeCredentials,
         sessionId: String
-    ) {
+    ) throws {
+        #if os(macOS)
+        let trimmedToken = credentials.accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else {
+            throw CodexRealtimeError.notSignedIn
+        }
+        let trimmedAccountId = credentials.accountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmedAccountId.isEmpty else {
+            throw CodexRealtimeError.missingAccountId
+        }
+        request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
+        request.setValue(trimmedAccountId, forHTTPHeaderField: "ChatGPT-Account-Id")
+        #else
         request.setValue("Bearer \(credentials.accessToken)", forHTTPHeaderField: "Authorization")
         if let accountId = credentials.accountId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !accountId.isEmpty {
             request.setValue(accountId, forHTTPHeaderField: "ChatGPT-Account-Id")
         }
+        #endif
         request.setValue(
             CodexRealtimeConstants.alphaHeaderValue,
             forHTTPHeaderField: CodexRealtimeConstants.alphaHeaderName
         )
-        request.setValue(IOSCodexOAuthConstants.originator, forHTTPHeaderField: "originator")
+        request.setValue(CodexRealtimeConstants.originatorHeaderValue, forHTTPHeaderField: "originator")
         request.setValue(sessionId, forHTTPHeaderField: "x-session-id")
         request.setValue(sessionId, forHTTPHeaderField: "session-id")
     }
@@ -616,6 +643,7 @@ protocol CodexRealtimeCredentialProviding: Sendable {
     func resolveCredentials(forceRefresh: Bool) async throws -> CodexRealtimeCredentials
 }
 
+#if os(iOS)
 /// Production credential resolver reusing Amber's existing `IOSCodexOAuthClient` & `IOSCodexAuthStore`.
 final class IOSCodexRealtimeCredentialProvider: CodexRealtimeCredentialProviding, @unchecked Sendable {
     private weak var settingsStore: IOSSharedSettingsStore?
@@ -656,6 +684,7 @@ final class IOSCodexRealtimeCredentialProvider: CodexRealtimeCredentialProviding
         )
     }
 }
+#endif
 
 // MARK: - HTTP & WebSocket Seams for Deterministic Testing
 
@@ -1102,6 +1131,7 @@ actor CodexRealtimeSignalingClient {
     }
 }
 
+#if os(iOS)
 // MARK: - Prompt & Context Helpers
 
 /// Resolved persona context injected at the very top of Codex Realtime instructions
@@ -1459,3 +1489,4 @@ enum CodexRealtimePromptBuilder {
         return String(stripped.prefix(maxLength - 1)) + "…"
     }
 }
+#endif

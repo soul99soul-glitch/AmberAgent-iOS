@@ -129,26 +129,16 @@ internal fun Application.configureProactiveRoutes(
     state: CloudGatewayState,
     kernel: CloudAgentKernel,
 ) {
-    val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-        explicitNulls = false
-    }
-
-    suspend fun ApplicationCall.respondJson(status: Int, payload: String) = respondText(
-        text = payload,
-        contentType = ContentType.Application.Json,
-        status = HttpStatusCode.fromValue(status),
-    )
+    val json = gatewayJson
+    suspend fun ApplicationCall.respondJson(status: Int, payload: String) =
+        respondGatewayJson(payload, HttpStatusCode.fromValue(status))
 
     fun ApplicationCall.canReadSignal(event: DialogueEvent?, deviceId: String): Boolean =
         event != null && event.isVisibleTo(deviceId) &&
             (!event.privateAudienceOnly || request.queryParameters["conversationId"] == (event.conversationId ?: PRIMARY_CONVERSATION_ID.toString()))
 
-    suspend fun ApplicationCall.respondError(status: Int, message: String) = respondJson(
-        status,
-        json.encodeToString(JsonObject.serializer(), buildJsonObject { put("error", CredentialRedactor.redact(message)) }),
-    )
+    suspend fun ApplicationCall.respondError(status: Int, message: String) =
+        respondGatewayError(status, message, redact = true)
 
     suspend fun ApplicationCall.parseJsonBody(): JsonObject? {
         val raw = try {
@@ -162,30 +152,8 @@ internal fun Application.configureProactiveRoutes(
         return runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
     }
 
-    suspend fun ApplicationCall.authenticateOwnerDevice(requireManagement: Boolean = false): PairedDevice? {
-        val authHeader = request.header(HttpHeaders.Authorization)
-        val token = authHeader
-            ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
-            ?.substringAfter(' ')
-            ?.trim()
-        return when (val auth = state.authenticateBearer(token)) {
-            is CloudGatewayState.AuthResult.Authenticated -> try {
-                if (requireManagement) CloudConfigurationManager.requireManagementDevice(auth.device)
-                auth.device
-            } catch (e: ConfigurationApiException) {
-                respondError(e.status, e.code)
-                null
-            }
-            is CloudGatewayState.AuthResult.Unauthorized -> {
-                respondError(401, "unauthorized")
-                null
-            }
-            is CloudGatewayState.AuthResult.CorruptedStore -> {
-                respondError(500, "device_registry_unavailable")
-                null
-            }
-        }
-    }
+    suspend fun ApplicationCall.authenticateOwnerDevice(requireManagement: Boolean = false): PairedDevice? =
+        authenticateGatewayDevice(state, requireManagement = requireManagement, corruptedMessage = "device_registry_unavailable", redactError = true)
 
     routing {
         // -----------------------------------------------------------------

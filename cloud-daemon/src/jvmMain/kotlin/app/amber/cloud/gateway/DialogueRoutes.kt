@@ -59,15 +59,9 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
         }
         return negotiated
     }
-    suspend fun ApplicationCall.error(code:Int,message:String)=respondText("{\"error\":\"$message\"}",ContentType.Application.Json,HttpStatusCode.fromValue(code))
-    suspend fun ApplicationCall.device():PairedDevice? {
-        val token=request.header(HttpHeaders.Authorization)?.takeIf {it.startsWith("Bearer ",true)}?.substringAfter(' ')
-        return when(val auth=state.authenticateBearer(token?.trim())) {
-            is CloudGatewayState.AuthResult.Authenticated->auth.device
-            is CloudGatewayState.AuthResult.Unauthorized -> { error(401,"unauthorized"); null }
-            is CloudGatewayState.AuthResult.CorruptedStore -> { error(500,"device_store_unavailable"); null }
-        }
-    }
+    suspend fun ApplicationCall.error(code: Int, message: String) = respondGatewayError(code, message)
+    suspend fun ApplicationCall.device(): PairedDevice? =
+        authenticateGatewayDevice(state, corruptedMessage = "device_store_unavailable")
     suspend fun ApplicationCall.submit(kind:String) {
         val device=device()?:return
         val negotiated = negotiateDialogueFeatures()

@@ -1,5 +1,7 @@
 import Foundation
+#if os(iOS)
 @preconcurrency import Shared
+#endif
 
 /// Supported TTS engine kinds on iOS.
 /// Note: `localNeural` is intentionally reserved for a future on-device neural engine (e.g. Pocket TTS / ONNX).
@@ -210,7 +212,11 @@ enum IOSVoiceCallEngineMode: String, Codable, CaseIterable, Identifiable, Sendab
     var detail: String {
         switch self {
         case .cascaded:
+            #if os(macOS)
+            "兼容任意已配置聊天模型与云端流式 TTS，直接沿用当前对话与本地/MCP/工作区完整能力"
+            #else
             "兼容任意已配置聊天模型与云端流式 TTS，直接沿用当前对话与本地/Mac/云端完整能力"
+            #endif
         case .codexRealtime:
             "WebRTC 直连 ChatGPT 语音通道（gpt-live-1.1-codex），超低延迟全双工真人语音，遇工具自动委派给 Amber 主脑"
         }
@@ -354,6 +360,7 @@ struct IOSOpenAICompatibleProviderSummary: Identifiable, Equatable, Sendable {
     let hasApiKey: Bool
 }
 
+#if os(iOS)
 extension IOSSharedSettingsStore {
     static let voiceSettingsDefaultsKey = "app.amber.ios.voiceSettings.v1"
 
@@ -602,3 +609,4 @@ extension IOSSharedSettingsStore {
         }
     }
 }
+#endif

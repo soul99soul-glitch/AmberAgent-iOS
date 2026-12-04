@@ -36,18 +36,9 @@ internal fun Application.configureAgentCentricRoutes(state: CloudGatewayState, a
     configureConfigurationRoutes(state, api.kernel)
     configureDialogueRoutes(state, api.kernel)
     val json = Json { encodeDefaults = true; explicitNulls = false }
-    suspend fun ApplicationCall.error(status: Int, message: String) = respondText(
-        json.encodeToString(buildJsonObject { put("error", message) }), ContentType.Application.Json, HttpStatusCode.fromValue(status),
-    )
-    suspend fun ApplicationCall.authenticate(): PairedDevice? {
-        val header = request.header(HttpHeaders.Authorization)
-        val token = header?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }?.substringAfter(' ')?.trim()
-        return when (val auth = state.authenticateBearer(token)) {
-            is CloudGatewayState.AuthResult.Authenticated -> auth.device
-            is CloudGatewayState.AuthResult.Unauthorized -> { error(401, "unauthorized"); null }
-            is CloudGatewayState.AuthResult.CorruptedStore -> { error(500, "认证存储不可用"); null }
-        }
-    }
+    suspend fun ApplicationCall.error(status: Int, message: String) = respondGatewayError(status, message)
+    suspend fun ApplicationCall.authenticate(): PairedDevice? =
+        authenticateGatewayDevice(state, corruptedMessage = "认证存储不可用")
     routing {
         get("/v2/agents") {
             call.authenticate() ?: return@get

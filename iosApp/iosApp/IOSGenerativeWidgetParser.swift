@@ -212,14 +212,6 @@ enum IOSGenerativeWidgetParser {
     ]
     private static let incompleteFullHTMLMessage = "可视化预览没有生成完整，已隐藏未完成的 HTML 内容。请重新生成或缩短内容。"
 
-    static func containsWidgetFence(_ content: String) -> Bool {
-        findMarker(in: content, from: content.startIndex) != nil
-    }
-
-    static func containsFullHtmlDeckPayload(_ content: String) -> Bool {
-        parseStandaloneFullHtmlWidget(content, idSeed: "standalone") != nil
-    }
-
     /// mayContainWidgetPayload 与增量探测器共享的 needle 表(全 ASCII,大小写不敏感)。
     static let payloadMarkerNeedles = ["```show-widget", "```widget", "```generative-ui"]
     static let payloadHtmlNeedles = [
@@ -250,13 +242,6 @@ enum IOSGenerativeWidgetParser {
             return false
         }
         return payloadJSONNeedles.contains(where: { content.range(of: $0, options: [.caseInsensitive]) != nil })
-    }
-
-    static func hasRenderableWidget(_ content: String) -> Bool {
-        parse(content, streaming: false).contains { segment in
-            if case .widget = segment { return true }
-            return false
-        }
     }
 
     static func parse(

@@ -332,19 +332,6 @@ final class IOSCouncilRoomSettingsStore {
         settings = copy
     }
 
-    func toggleDefaultSeat(id: String) {
-        var copy = settings
-        guard let index = copy.seats.firstIndex(where: { $0.id == id }) else { return }
-        copy.seats[index].isDefault.toggle()
-        settings = copy
-    }
-
-    func removeAllCustomSeats() {
-        var copy = settings
-        copy.seats.removeAll()
-        settings = copy
-    }
-
     private func persist() {
         if let data = try? encoder.encode(settings) {
             userDefaults.set(data, forKey: storageKey)

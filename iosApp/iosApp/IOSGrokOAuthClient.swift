@@ -75,44 +75,15 @@ struct IOSGrokOAuthTokens: Codable, Equatable {
 }
 
 enum IOSGrokOAuthAuthStore {
-    private static let cacheLock = NSLock()
-    nonisolated(unsafe) private static var decodedCache: [String: (raw: String, tokens: IOSGrokOAuthTokens)] = [:]
+    private static let store = IOSCachedCredentialStore<IOSGrokOAuthTokens> { "grokweb.\($0).oauth" }
 
-    static func credentialKey(providerId: String) -> String { "grokweb.\(providerId).oauth" }
+    static func credentialKey(providerId: String) -> String { store.key(for: providerId) }
     static func backupKey(providerId: String) -> String { "grokweb.\(providerId).oauth.backup" }
-
-    static func load(providerId: String) -> IOSGrokOAuthTokens? {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        guard let raw = IOSCredentialSideTable.load(key: credentialKey(providerId: providerId)) else {
-            decodedCache.removeValue(forKey: providerId)
-            return nil
-        }
-        if let cached = decodedCache[providerId], cached.raw == raw {
-            return cached.tokens
-        }
-        guard let data = raw.data(using: .utf8),
-              let tokens = try? JSONDecoder().decode(IOSGrokOAuthTokens.self, from: data) else {
-            decodedCache.removeValue(forKey: providerId)
-            return nil
-        }
-        decodedCache[providerId] = (raw, tokens)
-        return tokens
-    }
+    static func load(providerId: String) -> IOSGrokOAuthTokens? { store.load(id: providerId) }
 
     @discardableResult
     static func save(providerId: String, tokens: IOSGrokOAuthTokens) -> Bool {
-        guard let data = try? JSONEncoder().encode(tokens),
-              let raw = String(data: data, encoding: .utf8) else { return false }
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        let saved = IOSCredentialSideTable.store(key: credentialKey(providerId: providerId), value: raw)
-        if saved {
-            decodedCache[providerId] = (raw, tokens)
-        } else {
-            decodedCache.removeValue(forKey: providerId)
-        }
-        return saved
+        store.save(id: providerId, value: tokens)
     }
 
     static func loadBackup(providerId: String) -> IOSGrokWebProviderBackup? {
@@ -132,38 +103,26 @@ enum IOSGrokOAuthAuthStore {
         return IOSCredentialSideTable.store(key: backupKey(providerId: providerId), value: raw)
     }
 
-    static func clear(providerId: String) {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        decodedCache.removeValue(forKey: providerId)
-        IOSCredentialSideTable.delete(key: credentialKey(providerId: providerId))
-    }
-
-    static func clearBackup(providerId: String) {
-        IOSCredentialSideTable.delete(key: backupKey(providerId: providerId))
-    }
+    static func clear(providerId: String) { store.clear(id: providerId) }
+    static func clearBackup(providerId: String) { IOSCredentialSideTable.delete(key: backupKey(providerId: providerId)) }
 }
 
 enum IOSGrokOAuthClients {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var clients: [String: IOSGrokOAuthClient] = [:]
-    nonisolated(unsafe) private static var generations: [String: Int] = [:]
+    private static let registry = IOSOAuthClientRegistry<IOSGrokOAuthClient, IOSGrokOAuthTokens>(
+        makeClient: { IOSGrokOAuthClient(providerId: $0) },
+        loadTokens: { IOSGrokOAuthAuthStore.load(providerId: $0) },
+        saveTokens: { IOSGrokOAuthAuthStore.save(providerId: $0, tokens: $1) },
+        clearTokens: { IOSGrokOAuthAuthStore.clear(providerId: $0) },
+        tokensMatch: { $0.accessToken == $1.accessToken && $0.refreshToken == $1.refreshToken },
+        mergePreserved: { merged, latest in
+            merged.providerBackup = merged.providerBackup ?? latest.providerBackup
+        },
+        saveError: { IOSGrokOAuthError(message: "无法保存 Grok 登录状态，请重试。") }
+    )
 
-    static func shared(providerId: String) -> IOSGrokOAuthClient {
-        lock.lock()
-        defer { lock.unlock() }
-        if let existing = clients[providerId] { return existing }
-        let created = IOSGrokOAuthClient(providerId: providerId)
-        clients[providerId] = created
-        return created
-    }
-
-    static func logout(providerId: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        generations[providerId, default: 0] += 1
-        IOSGrokOAuthAuthStore.clear(providerId: providerId)
-    }
+    static func shared(providerId: String) -> IOSGrokOAuthClient { registry.shared(providerId: providerId) }
+    static func logout(providerId: String) { registry.logout(providerId: providerId) }
+    static func generation(providerId: String) -> Int { registry.generation(providerId: providerId) }
 
     static func persist(
         providerId: String,
@@ -172,39 +131,17 @@ enum IOSGrokOAuthClients {
         replacing expected: IOSGrokOAuthTokens? = nil,
         startsNewSession: Bool = false
     ) throws -> IOSGrokOAuthTokens {
-        try Task.checkCancellation()
-        lock.lock()
-        defer { lock.unlock() }
-        guard generation == generations[providerId, default: 0] else { throw CancellationError() }
-        var merged = tokens
-        if let expected {
-            guard let latest = IOSGrokOAuthAuthStore.load(providerId: providerId),
-                  latest.accessToken == expected.accessToken,
-                  latest.refreshToken == expected.refreshToken else { throw CancellationError() }
-            merged.providerBackup = merged.providerBackup ?? latest.providerBackup
-        }
-        guard IOSGrokOAuthAuthStore.save(providerId: providerId, tokens: merged) else {
-            throw IOSGrokOAuthError(message: "无法保存 Grok 登录状态，请重试。")
-        }
-        if startsNewSession { generations[providerId, default: 0] += 1 }
-        return merged
+        try registry.persist(
+            providerId: providerId,
+            tokens: tokens,
+            generation: generation,
+            replacing: expected,
+            startsNewSession: startsNewSession
+        )
     }
 
     static func invalidate(providerId: String, generation: Int, expected: IOSGrokOAuthTokens) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard generation == generations[providerId, default: 0],
-              let current = IOSGrokOAuthAuthStore.load(providerId: providerId),
-              current.accessToken == expected.accessToken,
-              current.refreshToken == expected.refreshToken else { return }
-        generations[providerId, default: 0] += 1
-        IOSGrokOAuthAuthStore.clear(providerId: providerId)
-    }
-
-    static func generation(providerId: String) -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return generations[providerId, default: 0]
+        registry.invalidate(providerId: providerId, generation: generation, expected: expected)
     }
 }
 
@@ -214,24 +151,9 @@ struct IOSGrokOAuthError: LocalizedError, Equatable {
 }
 
 enum IOSGrokOAuthPKCE {
-    static func generateCodeVerifier() -> String {
-        let symbols = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
-        let bytes = (0..<64).map { _ in UInt8.random(in: 0...255) }
-        let source = bytes.map { byte in
-            symbols[symbols.index(symbols.startIndex, offsetBy: Int(byte) % symbols.count)]
-        }
-        return String(source)
-    }
-
-    static func s256Challenge(verifier: String) -> String {
-        let digest = SHA256.hash(data: Data(verifier.utf8))
-        return Data(digest).base64URLEncodedString()
-    }
-
-    static func randomState() -> String {
-        let bytes = (0..<16).map { _ in UInt8.random(in: 0...255) }
-        return Data(bytes).base64URLEncodedString()
-    }
+    static func generateCodeVerifier() -> String { IOSOAuthPKCE.generateCodeVerifier() }
+    static func s256Challenge(verifier: String) -> String { IOSOAuthPKCE.s256Challenge(verifier: verifier) }
+    static func randomState() -> String { IOSOAuthPKCE.randomState() }
 
     static func buildAuthorizationURL(state: String, nonce: String, codeChallenge: String) -> URL {
         var components = URLComponents(string: IOSGrokOAuthConstants.authorizationEndpoint)!
@@ -265,11 +187,6 @@ actor IOSGrokOAuthClient {
 
     nonisolated func logout() {
         IOSGrokOAuthClients.logout(providerId: providerId)
-    }
-
-    /// Fetches the OAuth-visible model catalog from the CLI proxy.
-    func fetchGrokModels() async -> [(modelId: String, displayName: String)] {
-        (try? await fetchGrokModelsOrThrow()) ?? IOSGrokOAuthConstants.fallbackModels
     }
 
     func fetchGrokModelsOrThrow() async throws -> [(modelId: String, displayName: String)] {
@@ -405,21 +322,7 @@ actor IOSGrokOAuthClient {
     }
 
     static func parseModels(_ data: Data) -> [(modelId: String, displayName: String)] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) else { return [] }
-        let array: [Any]
-        if let obj = root as? [String: Any] {
-            if let dataArray = obj["data"] as? [Any] {
-                array = dataArray
-            } else if let modelsArray = obj["models"] as? [Any] {
-                array = modelsArray
-            } else {
-                return []
-            }
-        } else if let rootArray = root as? [Any] {
-            array = rootArray
-        } else {
-            return []
-        }
+        guard let array = IOSOAuthSupport.extractModelArray(from: data) else { return [] }
         return array.compactMap { item -> (modelId: String, displayName: String)? in
             guard let object = item as? [String: Any] else { return nil }
             let rawId = (object["id"] as? String) ?? (object["model"] as? String) ?? ""
@@ -432,71 +335,23 @@ actor IOSGrokOAuthClient {
     }
 
     private func postForm(form: String) async throws -> (Data, Int) {
-        var request = URLRequest(url: URL(string: IOSGrokOAuthConstants.tokenEndpoint)!)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.httpBody = form.data(using: .utf8)
-        let (data, urlResponse) = try await session.data(for: request)
-        return (data, (urlResponse as? HTTPURLResponse)?.statusCode ?? 0)
+        try await IOSOAuthSupport.postForm(
+            session: session,
+            url: IOSGrokOAuthConstants.tokenEndpoint,
+            form: form,
+            retry: false,
+            fallbackError: { IOSGrokOAuthError(message: "网络请求失败") }
+        )
     }
 
     private func oauthError(_ prefix: String, _ status: Int, _ body: Data) -> IOSGrokOAuthError {
-        let detail = Self.safeOAuthError(body)
-        return IOSGrokOAuthError(message: detail.isEmpty ? "\(prefix): HTTP \(status)" : "\(prefix): \(detail)")
+        IOSGrokOAuthError(message: IOSOAuthSupport.formattedError(prefix, status: status, body: body))
     }
 
-    static func jwtPayload(_ jwt: String) -> [String: Any]? {
-        let segments = jwt.split(separator: ".", omittingEmptySubsequences: false)
-        guard segments.count >= 2 else { return nil }
-        var base64 = String(segments[1])
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let padding = (4 - base64.count % 4) % 4
-        if padding > 0 { base64 += String(repeating: "=", count: padding) }
-        guard let data = Data(base64Encoded: base64),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return obj
-    }
-
-    private static func oauthErrorCode(_ body: Data) -> String? {
-        guard let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { return nil }
-        return (obj["error"] as? String)?.nonBlank
-    }
-
-    private static func safeOAuthError(_ body: Data) -> String {
-        guard !body.isEmpty else { return "" }
-        if let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
-            if let v = obj["error_description"] as? String { return v }
-            if let v = obj["error"] as? String { return v }
-            if let v = obj["message"] as? String { return v }
-        }
-        let text = String(data: body, encoding: .utf8) ?? ""
-        return String(text.prefix(240))
-    }
-
-    private static func nowMillis() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
-
-    private static func formEncode(_ params: [String: String]) -> String {
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-._~")
-        return params.map { key, value in
-            let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
-            let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
-            return "\(k)=\(v)"
-        }.joined(separator: "&")
-    }
-}
-
-private extension Data {
-    func base64URLEncodedString() -> String {
-        base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-    }
+    static func jwtPayload(_ jwt: String) -> [String: Any]? { IOSOAuthSupport.jwtPayload(jwt) }
+    private static func oauthErrorCode(_ body: Data) -> String? { IOSOAuthSupport.oauthErrorCode(body) }
+    private static func nowMillis() -> Int64 { IOSOAuthSupport.nowMillis() }
+    private static func formEncode(_ params: [String: String]) -> String { IOSOAuthSupport.formEncode(params) }
 }
 
 private extension String {

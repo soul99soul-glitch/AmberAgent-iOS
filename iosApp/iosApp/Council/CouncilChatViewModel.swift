@@ -966,16 +966,6 @@ final class CouncilChatViewModel {
         archiveCurrentRoom()
     }
 
-    private func appendToken(_ token: String) {
-        if inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            inputText = "\(token) "
-        } else if inputText.hasSuffix(" ") {
-            inputText += "\(token) "
-        } else {
-            inputText += " \(token) "
-        }
-    }
-
     private var currentConfigurationIssue: ChatConfigurationIssue? {
         guard let model = sharedSettings.snapshot.getCurrentChatModel() else {
             return .missingModel

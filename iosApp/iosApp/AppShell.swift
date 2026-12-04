@@ -1738,27 +1738,12 @@ private extension View {
             case .memory:
                 MemoryOverviewView(sharedSettings: sharedSettings)
             case .council:
-                // 议会入口直接进 room 房间（CouncilChatRuntimeView 在
-                // 70dc5b309 已是完整议会体验：成员、设置、讨论流都在房间内）。
-                // 跳过旧的 CouncilView 中间页（说明 + 单按钮 + 历史）。
                 CouncilChatRuntimeView(
                     settingsStore: settingsStore,
                     sharedSettings: sharedSettings,
                     providerRegistry: providerRegistry,
                     permissionStore: permissionStore,
                     viewModel: councilChatViewModel
-                )
-            case .councilSettings:
-                CouncilSettingsView(
-                    settingsStore: settingsStore,
-                    sharedSettings: sharedSettings,
-                    providerRegistry: providerRegistry
-                )
-            case .seatEditor:
-                SeatEditorView(
-                    settingsStore: settingsStore,
-                    sharedSettings: sharedSettings,
-                    providerRegistry: providerRegistry
                 )
             case .subagents:
                 SubAgentsView(sharedSettings: sharedSettings)

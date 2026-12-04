@@ -555,17 +555,6 @@ final class AmberLivePerfFlightRecorder: NSObject {
         }
     }
 
-    private static func diffProbes(from previous: [String: Int], to current: [String: Int]) -> [String: Int] {
-        var delta: [String: Int] = [:]
-        for (key, value) in current {
-            let old = previous[key] ?? 0
-            if value > old {
-                delta[key] = value - old
-            }
-        }
-        return delta
-    }
-
     private static func round2(_ value: Double) -> Double {
         (value * 100.0).rounded() / 100.0
     }

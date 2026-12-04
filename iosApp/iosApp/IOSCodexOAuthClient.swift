@@ -60,6 +60,196 @@ struct IOSCodexOAuthError: LocalizedError, Equatable {
     var errorDescription: String? { message }
 }
 
+/// Thread-safe JSON credential store backed by `IOSCredentialSideTable` with an
+/// in-memory decoded cache keyed by provider id.
+final class IOSCachedCredentialStore<Value: Codable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private let keyBuilder: (String) -> String
+    private var cache: [String: (raw: String, value: Value)] = [:]
+
+    init(keyBuilder: @escaping (String) -> String) {
+        self.keyBuilder = keyBuilder
+    }
+
+    func key(for id: String) -> String { keyBuilder(id) }
+
+    func load(id: String) -> Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadLocked(id: id)
+    }
+
+    @discardableResult
+    func save(id: String, value: Value) -> Bool {
+        guard let raw = Self.encode(value) else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return storeLocked(id: id, value: value, raw: raw)
+    }
+
+    func clear(id: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        cache.removeValue(forKey: id)
+        IOSCredentialSideTable.delete(key: keyBuilder(id))
+    }
+
+    func compareAndSave(id: String, expected: Value, updated: Value) -> IOSCodexAuthStore.RefreshCommitResult where Value: Equatable {
+        guard let raw = Self.encode(updated) else { return .storeFailed }
+        lock.lock()
+        defer { lock.unlock() }
+        guard loadLocked(id: id) == expected else { return .credentialsChanged }
+        return storeLocked(id: id, value: updated, raw: raw) ? .saved : .storeFailed
+    }
+
+    private func loadLocked(id: String) -> Value? {
+        guard let raw = IOSCredentialSideTable.load(key: keyBuilder(id)) else {
+            cache.removeValue(forKey: id)
+            return nil
+        }
+        if let cached = cache[id], cached.raw == raw {
+            return cached.value
+        }
+        guard let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(Value.self, from: data) else {
+            cache.removeValue(forKey: id)
+            return nil
+        }
+        cache[id] = (raw, decoded)
+        return decoded
+    }
+
+    private func storeLocked(id: String, value: Value, raw: String) -> Bool {
+        let saved = IOSCredentialSideTable.store(key: keyBuilder(id), value: raw)
+        if saved { cache[id] = (raw, value) } else { cache.removeValue(forKey: id) }
+        return saved
+    }
+
+    private static func encode(_ value: Value) -> String? {
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+}
+
+/// Shared OAuth wire/JWT/HTTP helpers used by Codex, Antigravity, and Grok clients.
+enum IOSOAuthSupport {
+    static func nowMillis() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
+    static func jwtPayload(_ jwt: String) -> [String: Any]? {
+        let segments = jwt.split(separator: ".", omittingEmptySubsequences: false)
+        guard segments.count >= 2,
+              let data = Data(base64URLEncoded: String(segments[1])),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return obj
+    }
+
+    static func oauthErrorCode(_ body: Data) -> String? {
+        guard let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { return nil }
+        return (obj["error"] as? String).nonBlank
+    }
+
+    static func safeOAuthError(_ body: Data) -> String {
+        guard !body.isEmpty else { return "" }
+        if let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
+            if let v = obj["error_description"] as? String { return v }
+            if let v = obj["error"] as? String { return v }
+            if let v = obj["message"] as? String { return v }
+        }
+        return String((String(data: body, encoding: .utf8) ?? "").prefix(240))
+    }
+
+    static func formattedError(_ prefix: String, status: Int, body: Data) -> String {
+        let detail = safeOAuthError(body)
+        return detail.isEmpty ? "\(prefix): HTTP \(status)" : "\(prefix): \(detail)"
+    }
+
+    static func formEncode(_ params: [String: String]) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return params.map { key, value in
+            let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+            let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+            return "\(k)=\(v)"
+        }.joined(separator: "&")
+    }
+
+    static func isTransientTransport(_ error: URLError) -> Bool {
+        switch error.code {
+        case .networkConnectionLost, .timedOut, .cannotConnectToHost,
+             .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet,
+             .secureConnectionFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func dataWithRetry(
+        session: URLSession,
+        for request: URLRequest,
+        attempts: Int = 3,
+        fallbackError: () -> Error
+    ) async throws -> (Data, URLResponse) {
+        var lastError: Error?
+        for attempt in 0..<max(attempts, 1) {
+            do {
+                return try await session.data(for: request)
+            } catch let error as URLError where isTransientTransport(error) {
+                lastError = error
+                if attempt < attempts - 1 {
+                    try await Task.sleep(nanoseconds: 800_000_000)
+                }
+            }
+        }
+        throw lastError ?? fallbackError()
+    }
+
+    static func postForm(
+        session: URLSession,
+        url: String,
+        form: String,
+        originator: String? = nil,
+        retry: Bool = true,
+        fallbackError: () -> Error
+    ) async throws -> (Data, Int) {
+        var request = URLRequest(url: URL(string: url)!)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let originator { request.setValue(originator, forHTTPHeaderField: "originator") }
+        request.httpBody = form.data(using: .utf8)
+        let (data, urlResponse) = retry
+            ? try await dataWithRetry(session: session, for: request, fallbackError: fallbackError)
+            : try await session.data(for: request)
+        return (data, (urlResponse as? HTTPURLResponse)?.statusCode ?? 0)
+    }
+
+    static func extractModelArray(from data: Data) -> [Any]? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        if let obj = root as? [String: Any] {
+            return (obj["data"] as? [Any]) ?? (obj["models"] as? [Any])
+        }
+        return root as? [Any]
+    }
+}
+
+extension Data {
+    func base64URLEncodedString() -> String {
+        base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    init?(base64URLEncoded value: String) {
+        var base64 = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        base64 += String(repeating: "=", count: (4 - base64.count % 4) % 4)
+        self.init(base64Encoded: base64)
+    }
+}
+
 /// Keychain-backed token store (one record per provider id), reusing the generic
 /// `IOSCredentialSideTable` so codex tokens live alongside other iOS credentials.
 enum IOSCodexAuthStore {
@@ -69,83 +259,25 @@ enum IOSCodexAuthStore {
         case credentialsChanged
     }
 
-    private static let mutationLock = NSLock()
-    nonisolated(unsafe) private static var decodedCache: [String: (raw: String, tokens: IOSCodexAuthTokens)] = [:]
+    private static let store = IOSCachedCredentialStore<IOSCodexAuthTokens> { "codex.\($0).tokens" }
 
-    static func credentialKey(providerId: String) -> String { "codex.\(providerId).tokens" }
-
-    static func load(providerId: String) -> IOSCodexAuthTokens? {
-        mutationLock.lock()
-        defer { mutationLock.unlock() }
-        return loadLocked(providerId: providerId)
-    }
+    static func credentialKey(providerId: String) -> String { store.key(for: providerId) }
+    static func load(providerId: String) -> IOSCodexAuthTokens? { store.load(id: providerId) }
 
     @discardableResult
     static func save(providerId: String, tokens: IOSCodexAuthTokens) -> Bool {
-        guard let raw = encoded(tokens) else { return false }
-        mutationLock.lock()
-        defer { mutationLock.unlock() }
-        let saved = IOSCredentialSideTable.store(key: credentialKey(providerId: providerId), value: raw)
-        if saved {
-            decodedCache[providerId] = (raw, tokens)
-        } else {
-            decodedCache.removeValue(forKey: providerId)
-        }
-        return saved
+        store.save(id: providerId, value: tokens)
     }
 
-    /// Atomically commits a refresh only while the credential used to request
-    /// it is still the provider's current session. `clear` and all saves share
-    /// this lock, so a logout cannot land between the comparison and write.
     static func saveRefreshedTokens(
         providerId: String,
         expected: IOSCodexAuthTokens,
         refreshed: IOSCodexAuthTokens
     ) -> RefreshCommitResult {
-        guard let raw = encoded(refreshed) else { return .storeFailed }
-        mutationLock.lock()
-        defer { mutationLock.unlock() }
-        guard loadLocked(providerId: providerId) == expected else {
-            return .credentialsChanged
-        }
-        let saved = IOSCredentialSideTable.store(key: credentialKey(providerId: providerId), value: raw)
-        if saved {
-            decodedCache[providerId] = (raw, refreshed)
-            return .saved
-        }
-        decodedCache.removeValue(forKey: providerId)
-        return .storeFailed
+        store.compareAndSave(id: providerId, expected: expected, updated: refreshed)
     }
 
-    static func clear(providerId: String) {
-        mutationLock.lock()
-        defer { mutationLock.unlock() }
-        decodedCache.removeValue(forKey: providerId)
-        IOSCredentialSideTable.delete(key: credentialKey(providerId: providerId))
-    }
-
-    private static func loadLocked(providerId: String) -> IOSCodexAuthTokens? {
-        guard let raw = IOSCredentialSideTable.load(key: credentialKey(providerId: providerId)) else {
-            decodedCache.removeValue(forKey: providerId)
-            return nil
-        }
-        if let cached = decodedCache[providerId], cached.raw == raw {
-            return cached.tokens
-        }
-        guard let data = raw.data(using: .utf8),
-              let tokens = try? JSONDecoder().decode(IOSCodexAuthTokens.self, from: data) else {
-            decodedCache.removeValue(forKey: providerId)
-            return nil
-        }
-        decodedCache[providerId] = (raw, tokens)
-        return tokens
-    }
-
-    private static func encoded(_ tokens: IOSCodexAuthTokens) -> String? {
-        guard let data = try? JSONEncoder().encode(tokens),
-              let raw = String(data: data, encoding: .utf8) else { return nil }
-        return raw
-    }
+    static func clear(providerId: String) { store.clear(id: providerId) }
 }
 
 /// Exposes the device-auth flow and token lookup. Each instance serializes its
@@ -319,21 +451,20 @@ actor IOSCodexOAuthClient {
         authorizationCode: String,
         codeVerifier: String
     ) async throws -> IOSCodexAuthTokens {
-        let form = Self.formEncode([
+        let form = IOSOAuthSupport.formEncode([
             "grant_type": "authorization_code",
             "code": authorizationCode,
             "redirect_uri": IOSCodexOAuthConstants.issuer + "/deviceauth/callback",
             "client_id": IOSCodexOAuthConstants.clientId,
             "code_verifier": codeVerifier,
         ])
-        var request = URLRequest(url: URL(string: IOSCodexOAuthConstants.issuer + "/oauth/token")!)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue(IOSCodexOAuthConstants.originator, forHTTPHeaderField: "originator")
-        request.httpBody = form.data(using: .utf8)
-        let (data, urlResponse) = try await dataWithRetry(for: request)
-        let status = (urlResponse as? HTTPURLResponse)?.statusCode ?? 0
+        let (data, status) = try await IOSOAuthSupport.postForm(
+            session: session,
+            url: IOSCodexOAuthConstants.issuer + "/oauth/token",
+            form: form,
+            originator: IOSCodexOAuthConstants.originator,
+            fallbackError: { IOSCodexOAuthError(message: "网络请求失败") }
+        )
         guard status.isHTTPSuccess else {
             throw oauthError("Codex 令牌交换失败", status, data)
         }
@@ -352,9 +483,6 @@ actor IOSCodexOAuthClient {
 
     // MARK: - Model listing
 
-    /// Bundled fallback codex model ids (mirrors Android
-    /// `OPENAI_CODEX_OAUTH_FALLBACK_MODEL_IDS`), used when the live `/models`
-    /// fetch fails so the user always has something to pick.
     /// Bundled fallback codex chat models, used when the live `/models` fetch
     /// fails so the user always has something to pick.
     static let fallbackModels: [(modelId: String, displayName: String)] = [
@@ -372,14 +500,7 @@ actor IOSCodexOAuthClient {
         (modelId: "gpt-5.1-codex-max", displayName: "gpt-5.1-codex-max"),
     ]
 
-    /// Fetches codex chat models (Bearer + ChatGPT-Account-Id; 401 → refresh +
-    /// retry). Never throws — falls back to the bundled defaults on any failure.
-    /// Mirrors Android `listCodexModels`.
-    func fetchCodexModels() async -> [(modelId: String, displayName: String)] {
-        (try? await fetchCodexModelsOrThrow()) ?? Self.fallbackModels
-    }
-
-    /// Strict variant used only by the explicit “test connection” action.
+    /// Strict variant used by model refresh and connection testing.
     func fetchCodexModelsOrThrow() async throws -> [(modelId: String, displayName: String)] {
         let token = try await getValidAccessToken()
         var attempt = try await modelsRequest(bearer: token)
@@ -434,21 +555,7 @@ actor IOSCodexOAuthClient {
     }
 
     static func parseModels(_ data: Data) -> [(modelId: String, displayName: String)] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) else { return [] }
-        let array: [Any]
-        if let obj = root as? [String: Any] {
-            if let dataArray = obj["data"] as? [Any] {
-                array = dataArray
-            } else if let modelsArray = obj["models"] as? [Any] {
-                array = modelsArray
-            } else {
-                return []
-            }
-        } else if let rootArray = root as? [Any] {
-            array = rootArray
-        } else {
-            return []
-        }
+        guard let array = IOSOAuthSupport.extractModelArray(from: data) else { return [] }
         return array.compactMap { item in
             guard let model = item as? [String: Any],
                   (model["visibility"] as? String) != "hide",
@@ -469,46 +576,19 @@ actor IOSCodexOAuthClient {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(IOSCodexOAuthConstants.originator, forHTTPHeaderField: "originator")
         request.httpBody = body
-        let (data, urlResponse) = try await dataWithRetry(for: request)
+        let (data, urlResponse) = try await IOSOAuthSupport.dataWithRetry(
+            session: session,
+            for: request,
+            fallbackError: { IOSCodexOAuthError(message: "网络请求失败") }
+        )
         guard let http = urlResponse as? HTTPURLResponse else {
             throw IOSCodexOAuthError(message: "无效的网络响应")
         }
         return (data, http)
     }
 
-    /// Runs the request, retrying a few times on transient transport failures
-    /// (notably "The network connection was lost", which happens when a pooled
-    /// keep-alive connection goes stale across the poll interval or over a VPN —
-    /// a retry opens a fresh connection).
-    private func dataWithRetry(for request: URLRequest, attempts: Int = 3) async throws -> (Data, URLResponse) {
-        var lastError: Error?
-        for attempt in 0..<max(attempts, 1) {
-            do {
-                return try await session.data(for: request)
-            } catch let error as URLError where Self.isTransientTransport(error) {
-                lastError = error
-                if attempt < attempts - 1 {
-                    try await Task.sleep(nanoseconds: 800_000_000)
-                }
-            }
-        }
-        throw lastError ?? IOSCodexOAuthError(message: "网络请求失败")
-    }
-
-    private static func isTransientTransport(_ error: URLError) -> Bool {
-        switch error.code {
-        case .networkConnectionLost, .timedOut, .cannotConnectToHost,
-             .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet,
-             .secureConnectionFailed:
-            return true
-        default:
-            return false
-        }
-    }
-
     private func oauthError(_ prefix: String, _ status: Int, _ body: Data) -> IOSCodexOAuthError {
-        let detail = Self.safeOAuthError(body)
-        return IOSCodexOAuthError(message: detail.isEmpty ? "\(prefix): HTTP \(status)" : "\(prefix): \(detail)")
+        IOSCodexOAuthError(message: IOSOAuthSupport.formattedError(prefix, status: status, body: body))
     }
 
     // MARK: - Token building / JWT
@@ -519,19 +599,20 @@ actor IOSCodexOAuthClient {
         idToken: String?,
         fallback: IOSCodexAuthTokens?
     ) -> IOSCodexAuthTokens {
-        let accessClaims = jwtPayload(accessToken)
-        let idClaims = idToken.flatMap { jwtPayload($0) }
+        let accessClaims = IOSOAuthSupport.jwtPayload(accessToken)
+        let idClaims = idToken.flatMap { IOSOAuthSupport.jwtPayload($0) }
         let authClaims = idClaims?["https://api.openai.com/auth"] as? [String: Any]
         let profileClaims = idClaims?["https://api.openai.com/profile"] as? [String: Any]
 
         let expFromToken = (accessClaims?["exp"] as? NSNumber)?.int64Value
+        let now = IOSOAuthSupport.nowMillis()
         let expiresAt = expFromToken.map { $0 * 1000 }
-            ?? (nowMillis() + IOSCodexOAuthConstants.fallbackTokenLifetimeMillis)
+            ?? (now + IOSCodexOAuthConstants.fallbackTokenLifetimeMillis)
 
         return IOSCodexAuthTokens(
             accessToken: accessToken,
             refreshToken: refreshToken,
-            expiresAtMillis: max(expiresAt, nowMillis() + IOSCodexOAuthConstants.refreshSkewMillis),
+            expiresAtMillis: max(expiresAt, now + IOSCodexOAuthConstants.refreshSkewMillis),
             accountId: (authClaims?["chatgpt_account_id"] as? String) ?? fallback?.accountId,
             email: (idClaims?["email"] as? String)
                 ?? (profileClaims?["email"] as? String)
@@ -541,51 +622,12 @@ actor IOSCodexOAuthClient {
         )
     }
 
-    /// Decodes a JWT payload (middle segment, base64url) into a claims dictionary.
-    private static func jwtPayload(_ jwt: String) -> [String: Any]? {
-        let segments = jwt.split(separator: ".", omittingEmptySubsequences: false)
-        guard segments.count >= 2 else { return nil }
-        var base64 = String(segments[1])
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let padding = (4 - base64.count % 4) % 4
-        if padding > 0 { base64 += String(repeating: "=", count: padding) }
-        guard let data = Data(base64Encoded: base64),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return obj
-    }
-
-    private static func safeOAuthError(_ body: Data) -> String {
-        guard !body.isEmpty else { return "" }
-        if let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
-            if let v = obj["error_description"] as? String { return v }
-            if let v = obj["error"] as? String { return v }
-            if let v = obj["message"] as? String { return v }
-        }
-        let text = String(data: body, encoding: .utf8) ?? ""
-        return String(text.prefix(240))
-    }
-
-    // MARK: - Small utilities
-
-    private static func nowMillis() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+    private static func nowMillis() -> Int64 { IOSOAuthSupport.nowMillis() }
 
     private static func parseInterval(_ raw: Any?) -> Int {
         if let n = raw as? NSNumber { return max(Int(truncating: n), 1) }
         if let s = raw as? String, let v = Int(s.trimmingCharacters(in: .whitespaces)) { return max(v, 1) }
         return 5
-    }
-
-    private static func formEncode(_ params: [String: String]) -> String {
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-._~")
-        return params.map { key, value in
-            let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
-            let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
-            return "\(k)=\(v)"
-        }.joined(separator: "&")
     }
 }
 

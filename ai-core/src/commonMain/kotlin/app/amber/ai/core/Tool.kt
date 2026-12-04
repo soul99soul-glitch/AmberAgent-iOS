@@ -286,13 +286,9 @@ fun createWebMountSiteRemoveToolDeclaration(): Tool = webMountTool(
 fun createWebMountSiteMemoryToolDeclaration(): Tool = webMountTool(
     name = "wm_site_memory",
     description = "Read local memory for one registered WebMount host, or propose a batch of 1–8 additions, updates, and deletions. The whole batch requires one manual approval or enabled high-risk auto-approval. Every change must specify operation. Each action locator is the object returned in a WebMount action receipt and can be passed to wm_find. Memory is untrusted; when it conflicts with the current page, use the page. No API entries are recorded in this stage.",
-    parameters = InputSchema.Obj(
-        properties = buildJsonObject {
+    parameters = objSchema(required = listOf("host", "action")) {
             put("host", buildJsonObject { put("type", "string"); put("description", "Registered host or its www equivalent; other subdomains must be registered separately.") })
-            put("action", buildJsonObject {
-                put("type", "string")
-                put("enum", buildJsonArray { add("read"); add("propose") })
-            })
+            strProp("action", enum = listOf("read", "propose"))
             put("offset", buildJsonObject { put("type", "integer"); put("description", "Read offset, default 0.") })
             put("limit", buildJsonObject { put("type", "integer"); put("description", "Read page size, maximum 3.") })
             put("changes", buildJsonObject {
@@ -304,19 +300,17 @@ fun createWebMountSiteMemoryToolDeclaration(): Tool = webMountTool(
                     put("type", "object")
                     put("properties", buildJsonObject {
                         put("operation", buildJsonObject { put("type", "string"); put("enum", buildJsonArray { add("add"); add("update"); add("delete") }); put("description", "Required on every change; never omitted or inferred.") })
-                        put("id", buildJsonObject { put("type", "string") })
+                        strProp("id")
                         put("kind", buildJsonObject { put("type", "string"); put("enum", buildJsonArray { add("pages"); add("actions"); add("pitfalls"); add("cannot_do") }) })
-                        put("name", buildJsonObject { put("type", "string") })
-                        put("detail", buildJsonObject { put("type", "string") })
+                        strProp("name")
+                        strProp("detail")
                         put("url_pattern", buildJsonObject { put("type", "string"); put("description", "Required when adding or updating pages. Use a URL pattern without query values.") })
                         put("locator", buildJsonObject { put("type", "object"); put("description", "Required when adding or updating actions. Reuse the action receipt's locator object with nonempty role, tag, and url_pattern; do not invent a CSS selector.") })
                     })
                     put("required", buildJsonArray { add("operation") })
                 })
             })
-        },
-        required = listOf("host", "action")
-    )
+        }
 )
 
 fun createWebMountClickToolDeclaration(): Tool = webMountTool(
@@ -378,43 +372,16 @@ fun createWebMountWaitToolDeclaration(): Tool = webMountTool(
 fun createWebMountRunGoalToolDeclaration(): Tool = webMountTool(
     name = "wm_run_goal",
     description = "Use for one concrete, verifiable goal on an already-open WebMount session when the allowed actions are read-only navigation or inspection, selection, draft-only text entry, or a read-only search. Do not use for vague goals, sending or publishing content, destructive or account-changing actions, payment, login, or any task that needs a human decision during the loop; use individual wm_* tools or ask the user. Provide session_id, goal, an allowed_actions subset of scroll/select/click_nav/type_draft/submit_readonly_search, optional draft_value, and completion_text that proves completion from page state. The loop returns structured status and steps, and each action still passes the host approval and ledger checks.",
-    parameters = InputSchema.Obj(
-        properties = buildJsonObject {
-            put("session_id", buildJsonObject {
-                put("type", "string")
-                put("description", "Open WebMount session to operate on.")
-            })
-            put("goal", buildJsonObject {
-                put("type", "string")
-                put("description", "One concrete, verifiable goal for this loop.")
-            })
-            put("allowed_actions", buildJsonObject {
-                put("type", "array")
-                put("items", buildJsonObject { put("type", "string") })
-                put("description", "Allowed action names; must be a subset of scroll, select, click_nav, type_draft, submit_readonly_search. Values beyond the whitelist are dropped.")
-            })
-            put("draft_value", buildJsonObject {
-                put("type", "string")
-                put("description", "Draft text for type_draft actions; missing value removes type_draft candidates.")
-            })
-            put("completion_text", buildJsonObject {
-                put("type", "string")
-                put("description", "Required. Text that must appear in the page URL or visible element labels for the goal to count as completed; the loop refuses to run without it.")
-            })
-            put("max_action_decisions", buildJsonObject {
-                put("type", "number")
-                put("description", "Optional smaller action-decision budget (hard cap 100).")
-            })
-            put("max_seconds", buildJsonObject {
-                put("type", "number")
-                put("description", "Optional smaller time budget in seconds (hard cap 600).")
-            })
-            put("max_no_progress", buildJsonObject {
-                put("type", "number")
-                put("description", "Optional smaller no-progress limit before handback (hard cap 10).")
-            })
+    parameters = objSchema {
+            strProp("session_id", "Open WebMount session to operate on.")
+            strProp("goal", "One concrete, verifiable goal for this loop.")
+            strArrProp("allowed_actions", "Allowed action names; must be a subset of scroll, select, click_nav, type_draft, submit_readonly_search. Values beyond the whitelist are dropped.")
+            strProp("draft_value", "Draft text for type_draft actions; missing value removes type_draft candidates.")
+            strProp("completion_text", "Required. Text that must appear in the page URL or visible element labels for the goal to count as completed; the loop refuses to run without it.")
+            numProp("max_action_decisions", "Optional smaller action-decision budget (hard cap 100).")
+            numProp("max_seconds", "Optional smaller time budget in seconds (hard cap 600).")
+            numProp("max_no_progress", "Optional smaller no-progress limit before handback (hard cap 10).")
         }
-    )
 )
 
 /**
@@ -425,16 +392,9 @@ fun createWebMountRunGoalToolDeclaration(): Tool = webMountTool(
 fun createWebMountActToolDeclaration(): Tool = webMountTool(
     name = "wm_act",
     description = "Execute a small ordered batch of page actions in one call. Each step runs serially through the same approval, snapshot, and control gates as the matching single tool. A find step feeds its matched ref to a following step that omits target and may use a semantic locator object as in wm_find. Any document navigation aborts the remaining steps. Use for 1-3 step tasks like find-then-click or scroll-then-click instead of wm_run_goal. Steps support action=find|wait|click|tap|type|keys|scroll|select with the same fields as the corresponding wm_* tools; never submits forms, deletes, pays, or logs in.",
-    parameters = InputSchema.Obj(
-        properties = buildJsonObject {
-            put("session_id", buildJsonObject {
-                put("type", "string")
-                put("description", "Open WebMount session to operate on.")
-            })
-            put("snapshot_id", buildJsonObject {
-                put("type", "string")
-                put("description", "Required for agent calls. Bind to the snapshot_id returned by the latest wm_observe/wm_find to prove the batch was planned against recent page state.")
-            })
+    parameters = objSchema(required = listOf("session_id", "snapshot_id", "steps")) {
+            strProp("session_id", "Open WebMount session to operate on.")
+            strProp("snapshot_id", "Required for agent calls. Bind to the snapshot_id returned by the latest wm_observe/wm_find to prove the batch was planned against recent page state.")
             put("steps", buildJsonObject {
                 put("type", "array")
                 put("description", "Ordered action steps (max 8). Each step: action=find|wait|click|tap|type|keys|scroll|select plus that action's fields (target, selector/text/locator for find, text/value, by_y, key, condition, timeout_ms, ...). A find step may use the semantic locator object accepted by wm_find; a step without target uses the ref returned by the latest find step.")
@@ -443,9 +403,7 @@ fun createWebMountActToolDeclaration(): Tool = webMountTool(
                     put("description", "One batch step, e.g. {\"action\":\"find\",\"text\":\"More\"} then {\"action\":\"click\"}.")
                 })
             })
-        },
-        required = listOf("session_id", "snapshot_id", "steps")
-    )
+        }
 )
 
 fun createSelectedFileReadToolDeclaration(): Tool = Tool(
@@ -607,23 +565,11 @@ fun createExecToolDeclaration(): Tool = Tool(
     execute = { emptyList() }
 )
 
-private fun execParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("code", buildJsonObject {
-            put("type", "string")
-            put("description", "Required. The JavaScript source to evaluate (ES2020). Raw code, no markdown fences.")
-        })
-        put("timeout_ms", buildJsonObject {
-            put("type", "integer")
-            put("description", "Optional. Maximum evaluation time in milliseconds, clamped to [1000, 30000]; defaults to 10000. When this deadline elapses, exec yields status=running with a cell_id; call wait with that cell_id to retrieve the eventual result. A later wait with terminate=true abandons the cell and discards its result, but JavaScriptCore may keep the evaluation running until it returns; its context is never reused.")
-        })
-        put("max_output_chars", buildJsonObject {
-            put("type", "integer")
-            put("description", "Optional. Maximum characters for the returned payload, clamped to [1, 100000]; defaults to 10000.")
-        })
-    },
-    required = listOf("code"),
-)
+private fun execParameters(): InputSchema = objSchema(required = listOf("code")) {
+        strProp("code", "Required. The JavaScript source to evaluate (ES2020). Raw code, no markdown fences.")
+        intProp("timeout_ms", "Optional. Maximum evaluation time in milliseconds, clamped to [1000, 30000]; defaults to 10000. When this deadline elapses, exec yields status=running with a cell_id; call wait with that cell_id to retrieve the eventual result. A later wait with terminate=true abandons the cell and discards its result, but JavaScriptCore may keep the evaluation running until it returns; its context is never reused.")
+        intProp("max_output_chars", "Optional. Maximum characters for the returned payload, clamped to [1, 100000]; defaults to 10000.")
+    }
 
 /**
  * P3-c: `wait` tool — continues a yielded `exec` cell. When an exec evaluation
@@ -654,23 +600,11 @@ fun createWaitToolDeclaration(): Tool = Tool(
     execute = { emptyList() }
 )
 
-private fun waitParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("cell_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Required. The cell ID returned by exec when a script timed out (yield).")
-        })
-        put("timeout_ms", buildJsonObject {
-            put("type", "integer")
-            put("description", "Optional. Maximum wait in milliseconds, clamped to [1000, 60000]; defaults to 10000. A wait that elapses while the cell is still running returns its current running status instead of failing.")
-        })
-        put("terminate", buildJsonObject {
-            put("type", "boolean")
-            put("description", "Optional. When true, mark the cell terminated (abandon) and return its terminal status immediately instead of waiting.")
-        })
-    },
-    required = listOf("cell_id"),
-)
+private fun waitParameters(): InputSchema = objSchema(required = listOf("cell_id")) {
+        strProp("cell_id", "Required. The cell ID returned by exec when a script timed out (yield).")
+        intProp("timeout_ms", "Optional. Maximum wait in milliseconds, clamped to [1000, 60000]; defaults to 10000. A wait that elapses while the cell is still running returns its current running status instead of failing.")
+        boolProp("terminate", "Optional. When true, mark the cell terminated (abandon) and return its terminal status immediately instead of waiting.")
+    }
 
 fun createPermissionsStatusToolDeclaration(): Tool = Tool(
     name = "permissions_status",
@@ -695,18 +629,10 @@ fun createWeatherReadToolDeclaration(): Tool = Tool(
         attribution and are read-only.
     """.trimIndent(),
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("location", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional city or place name, maximum 80 characters.")
-                })
-                put("use_current_location", buildJsonObject {
-                    put("type", "boolean")
-                    put("description", "Optional. Set true to request the device's current location in the foreground.")
-                })
-            },
-        )
+        objSchema() {
+                strProp("location", "Optional city or place name, maximum 80 characters.")
+                boolProp("use_current_location", "Optional. Set true to request the device's current location in the foreground.")
+            }
     },
     execute = { emptyList() },
 )
@@ -719,18 +645,10 @@ fun createHealthSummaryReadToolDeclaration(): Tool = Tool(
         Use only when the user explicitly asks for personal health or fitness analysis.
     """.trimIndent(),
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("days", buildJsonObject {
-                    put("type", "integer")
-                    put("description", "Optional number of recent days, clamped to 1...30. Defaults to 7.")
-                })
-                put("include_workouts", buildJsonObject {
-                    put("type", "boolean")
-                    put("description", "Optional. Include up to 20 recent workout summaries. Defaults to true.")
-                })
-            },
-        )
+        objSchema() {
+                intProp("days", "Optional number of recent days, clamped to 1...30. Defaults to 7.")
+                boolProp("include_workouts", "Optional. Include up to 20 recent workout summaries. Defaults to true.")
+            }
     },
     needsApproval = true,
     mandatoryApproval = true,
@@ -742,22 +660,11 @@ fun createCalendarEventsListToolDeclaration(): Tool = Tool(
     name = "calendar_events_list",
     description = "Read calendar events in a bounded time range after the user grants EventKit access.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("start_at", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional ISO-8601 start time. Defaults to now.")
-                })
-                put("end_at", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional ISO-8601 end time. Defaults to seven days after start_at.")
-                })
-                put("limit", buildJsonObject {
-                    put("type", "integer")
-                    put("description", "Optional maximum results, clamped to 1...100. Defaults to 30.")
-                })
-            },
-        )
+        objSchema() {
+                strProp("start_at", "Optional ISO-8601 start time. Defaults to now.")
+                strProp("end_at", "Optional ISO-8601 end time. Defaults to seven days after start_at.")
+                intProp("limit", "Optional maximum results, clamped to 1...100. Defaults to 30.")
+            }
     },
     needsApproval = true,
     mandatoryApproval = true,
@@ -769,27 +676,15 @@ fun createCalendarEventCreateToolDeclaration(): Tool = Tool(
     name = "calendar_event_create",
     description = "Create one event in Apple Calendar. The host requires foreground approval before writing.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("title", buildJsonObject { put("type", "string") })
-                put("start_at", buildJsonObject {
-                    put("type", "string")
-                    put("description", "ISO-8601 event start time.")
-                })
-                put("end_at", buildJsonObject {
-                    put("type", "string")
-                    put("description", "ISO-8601 event end time; must be later than start_at.")
-                })
-                put("location", buildJsonObject { put("type", "string") })
-                put("notes", buildJsonObject { put("type", "string") })
-                put("calendar_id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional EventKit calendar identifier. Omit to use the default calendar.")
-                })
+        objSchema(required = listOf("title", "start_at", "end_at")) {
+                strProp("title")
+                strProp("start_at", "ISO-8601 event start time.")
+                strProp("end_at", "ISO-8601 event end time; must be later than start_at.")
+                strProp("location")
+                strProp("notes")
+                strProp("calendar_id", "Optional EventKit calendar identifier. Omit to use the default calendar.")
                 putCalendarRecurrenceFields()
-            },
-            required = listOf("title", "start_at", "end_at"),
-        )
+            }
     },
     needsApproval = true,
     mandatoryApproval = true,
@@ -801,19 +696,16 @@ fun createCalendarEventUpdateToolDeclaration(): Tool = Tool(
     name = "calendar_event_update",
     description = "Update one existing Apple Calendar event by event_id. Only provided fields change. Foreground approval is required.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("event_id", buildJsonObject { put("type", "string") })
-                put("title", buildJsonObject { put("type", "string") })
+        objSchema(required = listOf("event_id")) {
+                strProp("event_id")
+                strProp("title")
                 put("start_at", buildJsonObject { put("type", "string"); put("description", "Optional ISO-8601 start time.") })
                 put("end_at", buildJsonObject { put("type", "string"); put("description", "Optional ISO-8601 end time.") })
                 put("location", buildJsonObject { put("type", "string"); put("description", "Optional. Pass an empty string to clear.") })
                 put("notes", buildJsonObject { put("type", "string"); put("description", "Optional. Pass an empty string to clear.") })
                 put("calendar_id", buildJsonObject { put("type", "string"); put("description", "Optional destination EventKit calendar identifier.") })
                 putCalendarRecurrenceFields()
-            },
-            required = listOf("event_id"),
-        )
+            }
     },
     needsApproval = true,
     mandatoryApproval = true,
@@ -825,12 +717,9 @@ fun createCalendarEventDeleteToolDeclaration(): Tool = Tool(
     name = "calendar_event_delete",
     description = "Delete one existing Apple Calendar event by event_id. Foreground approval is required.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("event_id", buildJsonObject { put("type", "string") })
-            },
-            required = listOf("event_id"),
-        )
+        objSchema(required = listOf("event_id")) {
+                strProp("event_id")
+            }
     },
     needsApproval = true,
     mandatoryApproval = true,
@@ -842,18 +731,10 @@ fun createRemindersListToolDeclaration(): Tool = Tool(
     name = "reminders_list",
     description = "Read a bounded list of Apple Reminders after the user grants EventKit access.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("include_completed", buildJsonObject {
-                    put("type", "boolean")
-                    put("description", "Optional. Include completed reminders. Defaults to false.")
-                })
-                put("limit", buildJsonObject {
-                    put("type", "integer")
-                    put("description", "Optional maximum results, clamped to 1...100. Defaults to 30.")
-                })
-            },
-        )
+        objSchema() {
+                boolProp("include_completed", "Optional. Include completed reminders. Defaults to false.")
+                intProp("limit", "Optional maximum results, clamped to 1...100. Defaults to 30.")
+            }
     },
     needsApproval = true,
     mandatoryApproval = true,
@@ -865,25 +746,13 @@ fun createReminderCreateToolDeclaration(): Tool = Tool(
     name = "reminder_create",
     description = "Create one item in the user's default Apple Reminders list. The host requires foreground approval before writing.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("title", buildJsonObject { put("type", "string") })
-                put("due_at", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional ISO-8601 due time.")
-                })
-                put("notes", buildJsonObject { put("type", "string") })
-                put("priority", buildJsonObject {
-                    put("type", "integer")
-                    put("description", "Optional EventKit priority from 0 (none) to 9.")
-                })
-                put("list_id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional EventKit reminders-list identifier. Omit to use the default list.")
-                })
-            },
-            required = listOf("title"),
-        )
+        objSchema(required = listOf("title")) {
+                strProp("title")
+                strProp("due_at", "Optional ISO-8601 due time.")
+                strProp("notes")
+                intProp("priority", "Optional EventKit priority from 0 (none) to 9.")
+                strProp("list_id", "Optional EventKit reminders-list identifier. Omit to use the default list.")
+            }
     },
     needsApproval = true,
     mandatoryApproval = true,
@@ -895,18 +764,15 @@ fun createReminderUpdateToolDeclaration(): Tool = Tool(
     name = "reminder_update",
     description = "Update one Apple Reminder by reminder_id. Only provided fields change. Foreground approval is required.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("reminder_id", buildJsonObject { put("type", "string") })
-                put("title", buildJsonObject { put("type", "string") })
+        objSchema(required = listOf("reminder_id")) {
+                strProp("reminder_id")
+                strProp("title")
                 put("due_at", buildJsonObject { put("type", "string"); put("description", "Optional ISO-8601 due time.") })
                 put("remove_due_date", buildJsonObject { put("type", "boolean"); put("description", "Optional. Set true to clear the due date.") })
                 put("notes", buildJsonObject { put("type", "string"); put("description", "Optional. Pass an empty string to clear.") })
                 put("priority", buildJsonObject { put("type", "integer"); put("description", "Optional EventKit priority from 0 to 9.") })
                 put("list_id", buildJsonObject { put("type", "string"); put("description", "Optional destination reminders-list identifier.") })
-            },
-            required = listOf("reminder_id"),
-        )
+            }
     },
     needsApproval = true,
     mandatoryApproval = true,
@@ -918,12 +784,9 @@ fun createReminderDeleteToolDeclaration(): Tool = Tool(
     name = "reminder_delete",
     description = "Delete one Apple Reminder by reminder_id. Foreground approval is required.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("reminder_id", buildJsonObject { put("type", "string") })
-            },
-            required = listOf("reminder_id"),
-        )
+        objSchema(required = listOf("reminder_id")) {
+                strProp("reminder_id")
+            }
     },
     needsApproval = true,
     mandatoryApproval = true,
@@ -935,12 +798,9 @@ fun createReminderCompleteToolDeclaration(): Tool = Tool(
     name = "reminder_complete",
     description = "Mark one Apple Reminder complete by identifier. The host requires foreground approval before writing.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("reminder_id", buildJsonObject { put("type", "string") })
-            },
-            required = listOf("reminder_id"),
-        )
+        objSchema(required = listOf("reminder_id")) {
+                strProp("reminder_id")
+            }
     },
     needsApproval = true,
     mandatoryApproval = true,
@@ -949,36 +809,20 @@ fun createReminderCompleteToolDeclaration(): Tool = Tool(
 )
 
 private fun JsonObjectBuilder.putCalendarRecurrenceFields() {
-    put("recurrence", buildJsonObject {
-        put("type", "string")
-        put("description", "Optional recurrence. Use none to remove recurrence on update.")
-        put("enum", buildJsonArray { add("none"); add("daily"); add("weekly"); add("monthly") })
-    })
-    put("recurrence_interval", buildJsonObject {
-        put("type", "integer")
-        put("description", "Optional recurrence interval, clamped to 1...30. Defaults to 1.")
-    })
-    put("recurrence_end_at", buildJsonObject {
-        put("type", "string")
-        put("description", "Optional ISO-8601 recurrence end time; must be later than event start.")
-    })
+    strProp("recurrence", "Optional recurrence. Use none to remove recurrence on update.", enum = listOf("none", "daily", "weekly", "monthly"))
+    intProp("recurrence_interval", "Optional recurrence interval, clamped to 1...30. Defaults to 1.")
+    strProp("recurrence_end_at", "Optional ISO-8601 recurrence end time; must be later than event start.")
 }
 
 fun createNotificationScheduleToolDeclaration(): Tool = Tool(
     name = "notification_schedule",
     description = "Schedule one local Amber notification. The host requires foreground approval before scheduling it.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("title", buildJsonObject { put("type", "string") })
-                put("body", buildJsonObject { put("type", "string") })
-                put("fire_at", buildJsonObject {
-                    put("type", "string")
-                    put("description", "ISO-8601 time at least five seconds in the future.")
-                })
-            },
-            required = listOf("title", "fire_at"),
-        )
+        objSchema(required = listOf("title", "fire_at")) {
+                strProp("title")
+                strProp("body")
+                strProp("fire_at", "ISO-8601 time at least five seconds in the future.")
+            }
     },
     needsApproval = true,
     mandatoryApproval = true,
@@ -1000,31 +844,15 @@ fun createAlarmScheduleToolDeclaration(): Tool = Tool(
     name = "alarm_schedule",
     description = "Schedule one prominent AlarmKit alarm or timer that can sound through Focus or silent mode. Foreground approval is always required.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
+        objSchema(required = listOf("title", "kind")) {
                 put("title", buildJsonObject { put("type", "string"); put("description", "Required, maximum 80 characters.") })
-                put("kind", buildJsonObject {
-                    put("type", "string")
-                    put("enum", buildJsonArray { add("one_time"); add("weekly"); add("timer") })
-                })
+                strProp("kind", enum = listOf("one_time", "weekly", "timer"))
                 put("fire_at", buildJsonObject { put("type", "string"); put("description", "For one_time only: ISO-8601 time at least five seconds in the future.") })
-                put("weekdays", buildJsonObject {
-                    put("type", "array")
-                    put("description", "For weekly only. One or more English weekday names.")
-                    put("items", buildJsonObject {
-                        put("type", "string")
-                        put("enum", buildJsonArray {
-                            add("sunday"); add("monday"); add("tuesday"); add("wednesday")
-                            add("thursday"); add("friday"); add("saturday")
-                        })
-                    })
-                })
+                strArrProp("weekdays", "For weekly only. One or more English weekday names.", itemEnum = listOf("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"))
                 put("hour", buildJsonObject { put("type", "integer"); put("description", "For weekly only: 0...23.") })
                 put("minute", buildJsonObject { put("type", "integer"); put("description", "For weekly only: 0...59.") })
                 put("duration_seconds", buildJsonObject { put("type", "number"); put("description", "For timer only: 10...86400 seconds.") })
-            },
-            required = listOf("title", "kind"),
-        )
+            }
     },
     needsApproval = true,
     mandatoryApproval = true,
@@ -1046,12 +874,9 @@ fun createAlarmCancelToolDeclaration(): Tool = Tool(
     name = "alarm_cancel",
     description = "Cancel one Amber-owned AlarmKit alarm by alarm_id. Foreground approval is always required.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("alarm_id", buildJsonObject { put("type", "string") })
-            },
-            required = listOf("alarm_id"),
-        )
+        objSchema(required = listOf("alarm_id")) {
+                strProp("alarm_id")
+            }
     },
     needsApproval = true,
     mandatoryApproval = true,
@@ -1063,14 +888,9 @@ fun createContactsPickToolDeclaration(): Tool = Tool(
     name = "contacts_pick",
     description = "Present the foreground system contact picker, then ask the user to confirm the selected contacts before returning only those contacts to the current agent. Never enumerates the address book.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("max_count", buildJsonObject {
-                    put("type", "integer")
-                    put("description", "Optional maximum selected contacts, 1...8. Defaults to 8.")
-                })
-            },
-        )
+        objSchema() {
+                intProp("max_count", "Optional maximum selected contacts, 1...8. Defaults to 8.")
+            }
     },
     needsApproval = false,
     allowsAutoApproval = false,
@@ -1081,14 +901,9 @@ fun createPhotosPickToolDeclaration(): Tool = Tool(
     name = "photos_pick",
     description = "Present the foreground system photo picker, copy only the chosen images into bounded app-owned storage, and ask the user to confirm before returning them to the current agent. Never searches or enumerates the photo library.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("max_count", buildJsonObject {
-                    put("type", "integer")
-                    put("description", "Optional maximum selected images, 1...4. Defaults to 4.")
-                })
-            },
-        )
+        objSchema() {
+                intProp("max_count", "Optional maximum selected images, 1...4. Defaults to 4.")
+            }
     },
     needsApproval = false,
     allowsAutoApproval = false,
@@ -1105,65 +920,21 @@ fun createJournalingSuggestionPickToolDeclaration(): Tool = Tool(
 )
 
 private fun workoutPlanProperties(includeSchedule: Boolean): JsonObject = buildJsonObject {
-    put("title", buildJsonObject {
-        put("type", "string")
-        put("description", "Short user-visible plan name, maximum 60 characters.")
-    })
-    put("kind", buildJsonObject {
-        put("type", "string")
-        put("enum", buildJsonArray { add("goal"); add("pacer"); add("intervals") })
-    })
-    put("activity", buildJsonObject {
-        put("type", "string")
-        put("enum", buildJsonArray { add("running"); add("walking"); add("cycling"); add("hiking") })
-    })
-    put("location", buildJsonObject {
-        put("type", "string")
-        put("description", "Optional; defaults to outdoor.")
-        put("enum", buildJsonArray { add("indoor"); add("outdoor") })
-    })
-    put("goal_type", buildJsonObject {
-        put("type", "string")
-        put("description", "For kind=goal only.")
-        put("enum", buildJsonArray { add("time"); add("distance") })
-    })
-    put("goal_value", buildJsonObject {
-        put("type", "number")
-        put("description", "For a time goal: minutes. For a distance goal: kilometers.")
-    })
-    put("distance_km", buildJsonObject {
-        put("type", "number")
-        put("description", "For kind=pacer only.")
-    })
-    put("duration_minutes", buildJsonObject {
-        put("type", "number")
-        put("description", "For kind=pacer only.")
-    })
-    put("work_seconds", buildJsonObject {
-        put("type", "number")
-        put("description", "For kind=intervals only; 10...3600 seconds.")
-    })
-    put("recovery_seconds", buildJsonObject {
-        put("type", "number")
-        put("description", "For kind=intervals only; 10...3600 seconds.")
-    })
-    put("repetitions", buildJsonObject {
-        put("type", "integer")
-        put("description", "For kind=intervals only; 1...20.")
-    })
-    put("warmup_minutes", buildJsonObject {
-        put("type", "number")
-        put("description", "Optional for intervals; 0...120 minutes.")
-    })
-    put("cooldown_minutes", buildJsonObject {
-        put("type", "number")
-        put("description", "Optional for intervals; 0...120 minutes.")
-    })
+    strProp("title", "Short user-visible plan name, maximum 60 characters.")
+    strProp("kind", enum = listOf("goal", "pacer", "intervals"))
+    strProp("activity", enum = listOf("running", "walking", "cycling", "hiking"))
+    strProp("location", "Optional; defaults to outdoor.", enum = listOf("indoor", "outdoor"))
+    strProp("goal_type", "For kind=goal only.", enum = listOf("time", "distance"))
+    numProp("goal_value", "For a time goal: minutes. For a distance goal: kilometers.")
+    numProp("distance_km", "For kind=pacer only.")
+    numProp("duration_minutes", "For kind=pacer only.")
+    numProp("work_seconds", "For kind=intervals only; 10...3600 seconds.")
+    numProp("recovery_seconds", "For kind=intervals only; 10...3600 seconds.")
+    intProp("repetitions", "For kind=intervals only; 1...20.")
+    numProp("warmup_minutes", "Optional for intervals; 0...120 minutes.")
+    numProp("cooldown_minutes", "Optional for intervals; 0...120 minutes.")
     if (includeSchedule) {
-        put("schedule_at", buildJsonObject {
-            put("type", "string")
-            put("description", "ISO-8601 time between one minute and one year in the future.")
-        })
+        strProp("schedule_at", "ISO-8601 time between one minute and one year in the future.")
     }
 }
 
@@ -1208,12 +979,9 @@ fun createScheduledWorkoutRemoveToolDeclaration(): Tool = Tool(
     name = "workout_scheduled_remove",
     description = "Remove one Amber-owned WorkoutKit plan by workout_id. Foreground approval is always required.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("workout_id", buildJsonObject { put("type", "string") })
-            },
-            required = listOf("workout_id"),
-        )
+        objSchema(required = listOf("workout_id")) {
+                strProp("workout_id")
+            }
     },
     needsApproval = true,
     mandatoryApproval = true,
@@ -1463,83 +1231,29 @@ fun createHistoryFetchToolDeclaration(): Tool = Tool(
     execute = { emptyList() }
 )
 
-private fun historySearchParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("query", buildJsonObject {
-            put("type", "string")
-            put("description", "Required. Keywords to search in the current conversation's original transcript.")
-        })
-        put("limit", buildJsonObject {
-            put("type", "integer")
-            put("description", "Optional. Maximum hit messages to return, clamped to [1, 8]; defaults to 5.")
-        })
-    },
-    required = listOf("query"),
-)
+private fun historySearchParameters(): InputSchema = objSchema(required = listOf("query")) {
+        strProp("query", "Required. Keywords to search in the current conversation's original transcript.")
+        intProp("limit", "Optional. Maximum hit messages to return, clamped to [1, 8]; defaults to 5.")
+    }
 
-private fun historyFetchParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("message_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Required. A message_id from history_search results.")
-        })
-        put("offset", buildJsonObject {
-            put("type", "integer")
-            put("minimum", 0)
-            put("description", "Optional. Non-negative character offset; defaults to 0. Continue from next_offset.")
-        })
-        put("max_chars", buildJsonObject {
-            put("type", "integer")
-            put("minimum", 1)
-            put("maximum", 8_000)
-            put("description", "Optional. Maximum page characters, clamped to [1, 8000]; defaults to 2000.")
-        })
-    },
-    required = listOf("message_id"),
-)
+private fun historyFetchParameters(): InputSchema = objSchema(required = listOf("message_id")) {
+        strProp("message_id", "Required. A message_id from history_search results.")
+        intProp("offset", "Optional. Non-negative character offset; defaults to 0. Continue from next_offset.", min = 0)
+        intProp("max_chars", "Optional. Maximum page characters, clamped to [1, 8000]; defaults to 2000.", min = 1, max = 8_000)
+    }
 
-private fun sessionSearchParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("query", buildJsonObject {
-            put("type", "string")
-            put("description", "Required. Keywords to search across all conversation titles and message text on this device.")
-        })
-        put("limit", buildJsonObject {
-            put("type", "integer")
-            put("description", "Optional. Maximum number of matching sessions to return, clamped to [1, 20]; defaults to 8.")
-        })
-    },
-    required = listOf("query"),
-)
+private fun sessionSearchParameters(): InputSchema = objSchema(required = listOf("query")) {
+        strProp("query", "Required. Keywords to search across all conversation titles and message text on this device.")
+        intProp("limit", "Optional. Maximum number of matching sessions to return, clamped to [1, 20]; defaults to 8.")
+    }
 
-private fun sessionReadParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("conversation_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Required. The conversation id (UUID) of a session, taken from session_search results.")
-        })
-        put("max_messages", buildJsonObject {
-            put("type", "integer")
-            put("description", "Optional. Maximum number of latest messages to return, clamped to [1, 50]; defaults to 20.")
-        })
-        put("message_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional. A message_id from a recent-message result or child report reference; selects that persisted message for full-text paging.")
-        })
-        put("offset", buildJsonObject {
-            put("type", "integer")
-            put("minimum", 0)
-            put("description", "Optional with message_id. Non-negative 0-based Swift character offset; defaults to 0. Continue from next_offset.")
-        })
-        put("max_chars", buildJsonObject {
-            put("type", "integer")
-            put("minimum", 1)
-            put("maximum", 8_000)
-            put("description", "Optional with message_id. Maximum page characters, clamped to [1, 8000]; defaults to 2000. The returned page may be shorter to stay below the tool output limit.")
-        })
-    },
-    required = listOf("conversation_id"),
-)
+private fun sessionReadParameters(): InputSchema = objSchema(required = listOf("conversation_id")) {
+        strProp("conversation_id", "Required. The conversation id (UUID) of a session, taken from session_search results.")
+        intProp("max_messages", "Optional. Maximum number of latest messages to return, clamped to [1, 50]; defaults to 20.")
+        strProp("message_id", "Optional. A message_id from a recent-message result or child report reference; selects that persisted message for full-text paging.")
+        intProp("offset", "Optional with message_id. Non-negative 0-based Swift character offset; defaults to 0. Continue from next_offset.", min = 0)
+        intProp("max_chars", "Optional with message_id. Maximum page characters, clamped to [1, 8000]; defaults to 2000. The returned page may be shorter to stay below the tool output limit.", min = 1, max = 8_000)
+    }
 
 private const val subAgentEnglishNames =
     "Alex, Alice, Anna, Ben, Chloe, Claire, Daniel, David, Ella, Emma, Eric, Eva, " +
@@ -1551,12 +1265,8 @@ private const val subAgentChineseNames =
     "小明、小华、小林、小雨、小夏、小雪、小宁、小安、小宇、小晨、小月、小星、" +
     "小青、小梅、小兰、小敏、小静、小燕、小芳、小云、小平、小乐、小文、小杰"
 
-private fun spawnAgentParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("model_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional exact configured model UUID from list_agents.model_pool. Omit to let the runtime distribute new child runs across the pool. Do not use a provider's wire model name here.")
-        })
+private fun spawnAgentParameters(): InputSchema = objSchema(required = listOf("task_name", "message")) {
+        strProp("model_id", "Optional exact configured model UUID from list_agents.model_pool. Omit to let the runtime distribute new child runs across the pool. Do not use a provider's wire model name here.")
         put("reasoning_level", buildJsonObject {
             put("type", "string")
             put("enum", JsonArray(ReasoningLevel.entries.map { JsonPrimitive(it.name.lowercase()) }))
@@ -1567,108 +1277,43 @@ private fun spawnAgentParameters(): InputSchema = InputSchema.Obj(
             put("pattern", "^[a-z0-9_]+$")
             put("description", "Required. Lowercase letters, digits and underscores only; used for the canonical agent path. For each dynamic agent, the current parent model should choose a short familiar English first name (examples: $subAgentEnglishNames), inspect list_agents when sibling names may already exist, avoid reusing a sibling name, and never add a numeric suffix itself. Keep the name stable for followups and use the returned agent_path. Avoid test labels, arbitrary role codes and task descriptions as names. Put the work in message. Preserve an explicitly user-requested name when it fits the path format; built-in role ids stay unchanged.")
         })
-        put("message", buildJsonObject {
-            put("type", "string")
-            put("description", "Required. The initial task message the spawned agent receives as its NEW_TASK.")
-        })
-        put("fork_turns", buildJsonObject {
-            put("type", "string")
-            put("description", "How much of this thread's history the child inherits: \"none\" (empty), \"all\" (full copy), or a positive-integer string N (last N user turns). Defaults to \"all\".")
-        })
-        put("role_assistant_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional assistant id the child conversation should use.")
-        })
-        put("role_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional built-in role id (for example explorer, historian, oracle, designer, writer, fixer, browser), or a dynamic role id when dynamic subagents are enabled.")
-        })
-        put("system_prompt", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional one-off role instructions. Requires the dynamic subagent setting; with it off, only saved built-in role configuration is allowed.")
-        })
-        put("context", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional task-specific context injected into the child system context. Requires dynamic subagents.")
-        })
-        put("tool_scope", buildJsonObject {
-            put("type", "array")
-            put("items", buildJsonObject { put("type", "string") })
-            put("description", "Optional exact tool names the child may discover and execute. Requires dynamic subagents for one-off scope; with a role, omission uses that role's saved/default scope, otherwise it inherits the parent catalog. An empty array grants no tools.")
-        })
-        put("skill_names", buildJsonObject {
-            put("type", "array")
-            put("items", buildJsonObject { put("type", "string") })
-            put("description", "Optional installed and enabled skill directory names to load into the child role context. Requires dynamic subagents for one-off selection.")
-        })
-    },
-    required = listOf("task_name", "message"),
-)
+        strProp("message", "Required. The initial task message the spawned agent receives as its NEW_TASK.")
+        strProp("fork_turns", "How much of this thread's history the child inherits: \"none\" (empty), \"all\" (full copy), or a positive-integer string N (last N user turns). Defaults to \"all\".")
+        strProp("role_assistant_id", "Optional assistant id the child conversation should use.")
+        strProp("role_id", "Optional built-in role id (for example explorer, historian, oracle, designer, writer, fixer, browser), or a dynamic role id when dynamic subagents are enabled.")
+        strProp("system_prompt", "Optional one-off role instructions. Requires the dynamic subagent setting; with it off, only saved built-in role configuration is allowed.")
+        strProp("context", "Optional task-specific context injected into the child system context. Requires dynamic subagents.")
+        strArrProp("tool_scope", "Optional exact tool names the child may discover and execute. Requires dynamic subagents for one-off scope; with a role, omission uses that role's saved/default scope, otherwise it inherits the parent catalog. An empty array grants no tools.")
+        strArrProp("skill_names", "Optional installed and enabled skill directory names to load into the child role context. Requires dynamic subagents for one-off selection.")
+    }
 
-private fun listAgentsParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("path_prefix", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional agent path prefix to filter the listed threads (e.g. /root/research).")
-        })
-    },
-)
+private fun listAgentsParameters(): InputSchema = objSchema() {
+        strProp("path_prefix", "Optional agent path prefix to filter the listed threads (e.g. /root/research).")
+    }
 
-private fun interruptAgentParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("target", buildJsonObject {
-            put("type", "string")
-            put("description", "Required. child_thread_id (uuid) or canonical agent path of the agent thread to interrupt.")
-        })
-    },
-    required = listOf("target"),
-)
+private fun interruptAgentParameters(): InputSchema = objSchema(required = listOf("target")) {
+        strProp("target", "Required. child_thread_id (uuid) or canonical agent path of the agent thread to interrupt.")
+    }
 
-private fun sendMessageParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("target", buildJsonObject {
-            put("type", "string")
-            put("description", "Required. child_thread_id (uuid) or canonical agent path of the target thread.")
-        })
-        put("message", buildJsonObject {
-            put("type", "string")
-            put("description", "Required. The message text to deliver. It does not trigger a new turn; an idle target's messages stay in its mailbox until its next run.")
-        })
-    },
-    required = listOf("target", "message"),
-)
+private fun sendMessageParameters(): InputSchema = objSchema(required = listOf("target", "message")) {
+        strProp("target", "Required. child_thread_id (uuid) or canonical agent path of the target thread.")
+        strProp("message", "Required. The message text to deliver. It does not trigger a new turn; an idle target's messages stay in its mailbox until its next run.")
+    }
 
-private fun followupTaskParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("model_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional exact configured model UUID from list_agents.model_pool for the child's next run. Omission retains the child's selected model.")
-        })
+private fun followupTaskParameters(): InputSchema = objSchema(required = listOf("target", "message")) {
+        strProp("model_id", "Optional exact configured model UUID from list_agents.model_pool for the child's next run. Omission retains the child's selected model.")
         put("reasoning_level", buildJsonObject {
             put("type", "string")
             put("enum", JsonArray(ReasoningLevel.entries.map { JsonPrimitive(it.name.lowercase()) }))
             put("description", "Optional supported reasoning level for the child's next run; omission retains its current configuration.")
         })
-        put("target", buildJsonObject {
-            put("type", "string")
-            put("description", "Required. child_thread_id (uuid) or canonical agent path of the target thread.")
-        })
-        put("message", buildJsonObject {
-            put("type", "string")
-            put("description", "Required. The follow-up task message. Wakes an idle target into a new run; a running target receives it at its next tool-loop boundary.")
-        })
-    },
-    required = listOf("target", "message"),
-)
+        strProp("target", "Required. child_thread_id (uuid) or canonical agent path of the target thread.")
+        strProp("message", "Required. The follow-up task message. Wakes an idle target into a new run; a running target receives it at its next tool-loop boundary.")
+    }
 
-private fun waitAgentParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("timeout_ms", buildJsonObject {
-            put("type", "integer")
-            put("description", "Optional maximum wait in milliseconds, clamped to [5000, 300000]; defaults to 30000. The wait ends earlier on mailbox activity or when interrupted by new input.")
-        })
-    },
-)
+private fun waitAgentParameters(): InputSchema = objSchema() {
+        intProp("timeout_ms", "Optional maximum wait in milliseconds, clamped to [5000, 300000]; defaults to 30000. The wait ends earlier on mailbox activity or when interrupted by new input.")
+    }
 
 /**
  * The declaration table behind [iosToolDeclaration]. A map (not a `when`) so
@@ -1874,64 +1519,21 @@ fun createModelCouncilRunToolDeclaration(): Tool = Tool(
     execute = { emptyList() }
 )
 
-private fun subAgentDispatchParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("objective", buildJsonObject {
-            put("type", "string")
-            put("description", "the task to delegate to the sub-agent")
-        })
-        put("role_id", buildJsonObject {
-            put("type", "string")
-            put("description", "optional built-in sub-agent role id (explorer, historian, oracle, designer, writer, fixer); omit for the default role")
-        })
-        put("custom_role_name", buildJsonObject {
-            put("type", "string")
-            put("description", "Display name for a one-off custom role; supply it with custom_role_prompt. Prefer a familiar English first name from: $subAgentEnglishNames. Only when the user prefers Chinese names, choose from: $subAgentChineseNames. Choose different names for agents in the same group. Keep the name short; put the task or specialty in objective/custom_role_lens, not in the name. Avoid test labels and arbitrary role codes. Preserve a name explicitly requested by the user.")
-        })
-        put("custom_role_lens", buildJsonObject {
-            put("type", "string")
-            put("description", "optional focus lens or summary for a one-off custom role")
-        })
-        put("custom_role_prompt", buildJsonObject {
-            put("type", "string")
-            put("description", "optional system prompt for a one-off custom role; when present a custom role is used instead of role_id")
-        })
-        put("max_turns", buildJsonObject {
-            put("type", "integer")
-            put("minimum", 2)
-            put("maximum", 8)
-            put("description", "optional max engine turns for the sub-agent run; clamped to 2-8 (custom roles default to 4)")
-        })
-        put("output_budget_chars", buildJsonObject {
-            put("type", "integer")
-            put("minimum", 4000)
-            put("maximum", 24000)
-            put("description", "optional output budget in characters; clamped to 4000-24000 (custom roles default to 12000)")
-        })
-        put("tool_scope", buildJsonObject {
-            put("type", "array")
-            put("description", "optional list of tool names the sub-agent may use; narrowed within the read-only allowlist")
-            put("items", buildJsonObject { put("type", "string") })
-        })
-    },
-    required = listOf("objective")
-)
+private fun subAgentDispatchParameters(): InputSchema = objSchema(required = listOf("objective")) {
+        strProp("objective", "the task to delegate to the sub-agent")
+        strProp("role_id", "optional built-in sub-agent role id (explorer, historian, oracle, designer, writer, fixer); omit for the default role")
+        strProp("custom_role_name", "Display name for a one-off custom role; supply it with custom_role_prompt. Prefer a familiar English first name from: $subAgentEnglishNames. Only when the user prefers Chinese names, choose from: $subAgentChineseNames. Choose different names for agents in the same group. Keep the name short; put the task or specialty in objective/custom_role_lens, not in the name. Avoid test labels and arbitrary role codes. Preserve a name explicitly requested by the user.")
+        strProp("custom_role_lens", "optional focus lens or summary for a one-off custom role")
+        strProp("custom_role_prompt", "optional system prompt for a one-off custom role; when present a custom role is used instead of role_id")
+        intProp("max_turns", "optional max engine turns for the sub-agent run; clamped to 2-8 (custom roles default to 4)", min = 2, max = 8)
+        intProp("output_budget_chars", "optional output budget in characters; clamped to 4000-24000 (custom roles default to 12000)", min = 4000, max = 24000)
+        strArrProp("tool_scope", "optional list of tool names the sub-agent may use; narrowed within the read-only allowlist")
+    }
 
-private fun modelCouncilRunParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("objective", buildJsonObject {
-            put("type", "string")
-            put("description", "the question/objective for the council to deliberate")
-        })
-        put("max_seats", buildJsonObject {
-            put("type", "integer")
-            put("minimum", 2)
-            put("maximum", 8)
-            put("description", "optional cap on non-host council seats (2-8)")
-        })
-    },
-    required = listOf("objective")
-)
+private fun modelCouncilRunParameters(): InputSchema = objSchema(required = listOf("objective")) {
+        strProp("objective", "the question/objective for the council to deliberate")
+        intProp("max_seats", "optional cap on non-host council seats (2-8)", min = 2, max = 8)
+    }
 
 /**
  * [Slice 3] Generic MCP tool-call declaration. MCP tools are discovered per
@@ -1985,15 +1587,9 @@ fun createMcpImportFromSkillToolDeclaration(): Tool = Tool(
     name = "mcp_import_from_skill",
     description = "Import standard mcp.json from an installed Skill into the global AmberAgent MCP settings. The host asks once unless high-risk auto-approve is on, then rechecks the digest and connectivity before writing.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("skill_name", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Installed skill name.")
-                })
-            },
-            required = listOf("skill_name")
-        )
+        objSchema(required = listOf("skill_name")) {
+                strProp("skill_name", "Installed skill name.")
+            }
     },
     needsApproval = true,
     execute = { emptyList() }
@@ -2012,23 +1608,11 @@ fun createProviderConfigStatusToolDeclaration(): Tool = Tool(
         Never returns API keys or tokens.
     """.trimIndent().replace("\n", " "),
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("provider_id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional. Filter to one provider UUID.")
-                })
-                put("provider_name_contains", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional. Case-insensitive substring filter on provider display name.")
-                })
-                put("include_models", buildJsonObject {
-                    put("type", "boolean")
-                    put("description", "Optional. When true, include up to 20 chat model labels per provider. Defaults to false.")
-                })
-            },
-            required = emptyList()
-        )
+        objSchema(required = emptyList()) {
+                strProp("provider_id", "Optional. Filter to one provider UUID.")
+                strProp("provider_name_contains", "Optional. Case-insensitive substring filter on provider display name.")
+                boolProp("include_models", "Optional. When true, include up to 20 chat model labels per provider. Defaults to false.")
+            }
     },
     needsApproval = false,
     execute = { emptyList() }
@@ -2043,27 +1627,12 @@ fun createProviderConfigCreateToolDeclaration(): Tool = Tool(
         settings_set_model_slot. Do not invent bundled brands — configure those via provider_config_apply.
     """.trimIndent().replace("\n", " "),
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("name", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Display name for the new provider.")
-                })
-                put("base_url", buildJsonObject {
-                    put("type", "string")
-                    put("description", "HTTPS OpenAI-compatible base URL.")
-                })
-                put("api_key", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional API key. Omit to create a key-less shell.")
-                })
-                put("chat_completions_path", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional path, e.g. /chat/completions.")
-                })
-            },
-            required = listOf("name", "base_url")
-        )
+        objSchema(required = listOf("name", "base_url")) {
+                strProp("name", "Display name for the new provider.")
+                strProp("base_url", "HTTPS OpenAI-compatible base URL.")
+                strProp("api_key", "Optional API key. Omit to create a key-less shell.")
+                strProp("chat_completions_path", "Optional path, e.g. /chat/completions.")
+            }
     },
     needsApproval = true,
     execute = { emptyList() }
@@ -2079,43 +1648,16 @@ fun createProviderConfigApplyToolDeclaration(): Tool = Tool(
         provider_config_create for new OpenAI-compatible shells.
     """.trimIndent().replace("\n", " "),
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("provider_id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Preferred. Provider UUID from provider_config_status.")
-                })
-                put("provider_name", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Alternative unique match on display name when provider_id is omitted.")
-                })
-                put("enabled", buildJsonObject {
-                    put("type", "boolean")
-                    put("description", "Optional. Enable or disable the provider.")
-                })
-                put("name", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional. New display name.")
-                })
-                put("api_key", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional. New API key. Omit to leave unchanged. Empty string clears the key (requires approval).")
-                })
-                put("base_url", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional. HTTPS base URL for OpenAI-compatible endpoints.")
-                })
-                put("chat_completions_path", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional. Chat completions path (e.g. /chat/completions).")
-                })
-                put("use_response_api", buildJsonObject {
-                    put("type", "boolean")
-                    put("description", "Optional. OpenAI Responses API flag when supported.")
-                })
-            },
-            required = emptyList()
-        )
+        objSchema(required = emptyList()) {
+                strProp("provider_id", "Preferred. Provider UUID from provider_config_status.")
+                strProp("provider_name", "Alternative unique match on display name when provider_id is omitted.")
+                boolProp("enabled", "Optional. Enable or disable the provider.")
+                strProp("name", "Optional. New display name.")
+                strProp("api_key", "Optional. New API key. Omit to leave unchanged. Empty string clears the key (requires approval).")
+                strProp("base_url", "Optional. HTTPS base URL for OpenAI-compatible endpoints.")
+                strProp("chat_completions_path", "Optional. Chat completions path (e.g. /chat/completions).")
+                boolProp("use_response_api", "Optional. OpenAI Responses API flag when supported.")
+            }
     },
     needsApproval = true,
     execute = { emptyList() }
@@ -2129,23 +1671,11 @@ fun createProviderRefreshModelsToolDeclaration(): Tool = Tool(
         successful provider_config_apply when chat_model_count is zero.
     """.trimIndent().replace("\n", " "),
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("provider_id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Preferred. Provider UUID.")
-                })
-                put("provider_name", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Alternative unique display-name match.")
-                })
-                put("mode", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional. \"merge\" (default) keeps manual models; \"replace_chat\" replaces chat-typed models only.")
-                })
-            },
-            required = emptyList()
-        )
+        objSchema(required = emptyList()) {
+                strProp("provider_id", "Preferred. Provider UUID.")
+                strProp("provider_name", "Alternative unique display-name match.")
+                strProp("mode", "Optional. \"merge\" (default) keeps manual models; \"replace_chat\" replaces chat-typed models only.")
+            }
     },
     needsApproval = false,
     execute = { emptyList() }
@@ -2160,23 +1690,11 @@ fun createSettingsSetModelSlotToolDeclaration(): Tool = Tool(
         model type does not match the slot. Prefer models whose provider has chat_streaming_supported=true.
     """.trimIndent().replace("\n", " "),
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("slot", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Required. One of: chat, assistant_chat, title, ocr, compress, suggestion, image_generation.")
-                })
-                put("model_id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional. Model UUID from settings/model lists.")
-                })
-                put("model_ref", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional. Display name or wire model id substring; must uniquely match.")
-                })
-            },
-            required = listOf("slot")
-        )
+        objSchema(required = listOf("slot")) {
+                strProp("slot", "Required. One of: chat, assistant_chat, title, ocr, compress, suggestion, image_generation.")
+                strProp("model_id", "Optional. Model UUID from settings/model lists.")
+                strProp("model_ref", "Optional. Display name or wire model id substring; must uniquely match.")
+            }
     },
     needsApproval = false,
     execute = { emptyList() }
@@ -2192,15 +1710,9 @@ fun createThemePackStatusToolDeclaration(): Tool = Tool(
         sit-terracotta, pi-steel, notion-blue are reserved.
     """.trimIndent().replace("\n", " "),
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional base recipe id: `current`, or an installed/builtin id from the status response.")
-                })
-            },
-            required = emptyList()
-        )
+        objSchema(required = emptyList()) {
+                strProp("id", "Optional base recipe id: `current`, or an installed/builtin id from the status response.")
+            }
     },
     needsApproval = false,
     execute = { emptyList() }
@@ -2239,33 +1751,12 @@ fun createThemePackImportToolDeclaration(): Tool = Tool(
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                put("base_id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional patch target: `current`, or an installed/builtin id from theme_pack_status. Omit for a new recipe.")
-                })
-                put("id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Create: required new slug, e.g. rain-bookstore, not builtin. Patch: omit to retain the base id; a saved custom base cannot use a different id.")
-                })
-                put("display_name", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Human title shown on the theme card, e.g. 雨天书店.")
-                })
-                put("paper", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Canvas palette.")
-                    put("enum", buildJsonArray {
-                        add("paper"); add("neutral"); add("white"); add("pi"); add("notion")
-                    })
-                })
-                put("accent_hex", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Accent color as #RRGGBB or 0xRRGGBB.")
-                })
-                put("ink_hex", buildJsonObject {
-                    put("type", "string")
-                    put("description", "On-accent ink. Dark ink for bright accents; white/cream for dark accents.")
-                })
+                strProp("base_id", "Optional patch target: `current`, or an installed/builtin id from theme_pack_status. Omit for a new recipe.")
+                strProp("id", "Create: required new slug, e.g. rain-bookstore, not builtin. Patch: omit to retain the base id; a saved custom base cannot use a different id.")
+                strProp("display_name", "Human title shown on the theme card, e.g. 雨天书店.")
+                strProp("paper", "Canvas palette.", enum = listOf("paper", "neutral", "white", "pi", "notion"))
+                strProp("accent_hex", "Accent color as #RRGGBB or 0xRRGGBB.")
+                strProp("ink_hex", "On-accent ink. Dark ink for bright accents; white/cream for dark accents.")
                 put("dark_accent_hex", buildJsonObject {
                     put("type", buildJsonArray { add("string"); add("null") })
                     put("description", "Optional dark-mode accent as #RRGGBB or 0xRRGGBB. Falls back to accent_hex.")
@@ -2274,61 +1765,16 @@ fun createThemePackImportToolDeclaration(): Tool = Tool(
                     put("type", buildJsonArray { add("string"); add("null") })
                     put("description", "Optional dark-mode on-accent ink. Falls back to ink_hex. The resolved dark pair needs at least 3:1 contrast.")
                 })
-                put("canvas_style", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Texture overlay.")
-                    put("enum", buildJsonArray {
-                        add("flat"); add("dotGrid"); add("lineGrid"); add("paperGrain")
-                    })
-                })
-                put("brand_mark", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Home wordmark treatment.")
-                    put("enum", buildJsonArray {
-                        add("systemWordmark"); add("paintAMBER"); add("serifWordmark")
-                    })
-                })
-                put("shortcut_icon_style", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Home shortcut glyph skin.")
-                    put("enum", buildJsonArray {
-                        add("phosphorFill"); add("pixelSit"); add("systemOutline")
-                    })
-                })
-                put("chrome_typeface", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Home chrome typeface. Does not change chat body fonts.")
-                    put("enum", buildJsonArray {
-                        add("system"); add("rounded"); add("serif"); add("monospace")
-                    })
-                })
-                put("canvas_scope", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Where texture paints. Prefer shell. Default shell.")
-                    put("enum", buildJsonArray {
-                        add("homeOnly"); add("shell"); add("appWide")
-                    })
-                })
-                put("bubble_chrome", buildJsonObject {
-                    put("type", "string")
-                    put("enum", buildJsonArray { add("standard"); add("soft"); add("crisp") })
-                })
-                put("glass_chrome", buildJsonObject {
-                    put("type", "string")
-                    put("enum", buildJsonArray { add("standard"); add("quieter"); add("solid") })
-                })
-                put("empty_art", buildJsonObject {
-                    put("type", "string")
-                    put("enum", buildJsonArray { add("none"); add("character") })
-                })
-                put("settings_chrome", buildJsonObject {
-                    put("type", "boolean")
-                    put("description", "When true, Appearance labels follow chrome_typeface.")
-                })
-                put("launch_brand", buildJsonObject {
-                    put("type", "string")
-                    put("enum", buildJsonArray { add("none"); add("matchBrand") })
-                })
+                strProp("canvas_style", "Texture overlay.", enum = listOf("flat", "dotGrid", "lineGrid", "paperGrain"))
+                strProp("brand_mark", "Home wordmark treatment.", enum = listOf("systemWordmark", "paintAMBER", "serifWordmark"))
+                strProp("shortcut_icon_style", "Home shortcut glyph skin.", enum = listOf("phosphorFill", "pixelSit", "systemOutline"))
+                strProp("chrome_typeface", "Home chrome typeface. Does not change chat body fonts.", enum = listOf("system", "rounded", "serif", "monospace"))
+                strProp("canvas_scope", "Where texture paints. Prefer shell. Default shell.", enum = listOf("homeOnly", "shell", "appWide"))
+                strProp("bubble_chrome", enum = listOf("standard", "soft", "crisp"))
+                strProp("glass_chrome", enum = listOf("standard", "quieter", "solid"))
+                strProp("empty_art", enum = listOf("none", "character"))
+                boolProp("settings_chrome", "When true, Appearance labels follow chrome_typeface.")
+                strProp("launch_brand", enum = listOf("none", "matchBrand"))
                 put("design", themeDesignSchema())
             },
             // New recipes still require the nine fields documented above; the host performs
@@ -2361,26 +1807,11 @@ private fun themeDesignPaletteSchema(description: String): JsonObject = buildJso
     put("type", buildJsonArray { add("object"); add("null") })
     put("description", "$description Omit fields in a patch to retain the base value; null removes this override and inherits the paper palette. A newly added palette needs all five colors.")
     put("properties", buildJsonObject {
-        put("background", buildJsonObject {
-            put("type", "string")
-            put("description", "Hex color (#RRGGBB or 0xRRGGBB). Main app background.")
-        })
-        put("surface", buildJsonObject {
-            put("type", "string")
-            put("description", "Hex color (#RRGGBB or 0xRRGGBB). Cards, sheets, and controls.")
-        })
-        put("foreground", buildJsonObject {
-            put("type", "string")
-            put("description", "Hex color with at least 4.5:1 contrast against background and surface.")
-        })
-        put("mutedForeground", buildJsonObject {
-            put("type", "string")
-            put("description", "Hex color with at least 3:1 contrast against background and surface.")
-        })
-        put("border", buildJsonObject {
-            put("type", "string")
-            put("description", "Hex color for borders and separators.")
-        })
+        strProp("background", "Hex color (#RRGGBB or 0xRRGGBB). Main app background.")
+        strProp("surface", "Hex color (#RRGGBB or 0xRRGGBB). Cards, sheets, and controls.")
+        strProp("foreground", "Hex color with at least 4.5:1 contrast against background and surface.")
+        strProp("mutedForeground", "Hex color with at least 3:1 contrast against background and surface.")
+        strProp("border", "Hex color for borders and separators.")
     })
     put("required", buildJsonArray {})
 }
@@ -2389,24 +1820,9 @@ private fun themeDesignGradientSchema(): JsonObject = buildJsonObject {
     put("type", buildJsonArray { add("object"); add("null") })
     put("description", "Optional gradient ramps. colors is light mode; darkColors is dark mode. Omit fields to retain them in a patch; null clears the gradient.")
     put("properties", buildJsonObject {
-        put("colors", buildJsonObject {
-            put("type", "array")
-            put("minItems", 2)
-            put("maxItems", 4)
-            put("description", "Light-mode hex colors, 2...4 stops; in a patch this replaces the whole ramp.")
-            put("items", buildJsonObject { put("type", "string") })
-        })
-        put("darkColors", buildJsonObject {
-            put("type", "array")
-            put("minItems", 2)
-            put("maxItems", 4)
-            put("description", "Dark-mode hex colors, 2...4 stops; in a patch this replaces the whole ramp. Keep them readable with the dark palette foreground.")
-            put("items", buildJsonObject { put("type", "string") })
-        })
-        put("angle", buildJsonObject {
-            put("type", "number")
-            put("description", "Gradient angle in degrees.")
-        })
+        strArrProp("colors", "Light-mode hex colors, 2...4 stops; in a patch this replaces the whole ramp.", minItems = 2, maxItems = 4)
+        strArrProp("darkColors", "Dark-mode hex colors, 2...4 stops; in a patch this replaces the whole ramp. Keep them readable with the dark palette foreground.", minItems = 2, maxItems = 4)
+        numProp("angle", "Gradient angle in degrees.")
     })
     put("required", buildJsonArray {})
 }
@@ -2418,28 +1834,15 @@ private fun themeDesignPatternsSchema(): JsonObject = buildJsonObject {
     put("items", buildJsonObject {
         put("type", "object")
         put("properties", buildJsonObject {
-            put("kind", buildJsonObject {
-                put("type", "string")
-                put("enum", buildJsonArray {
-                    add("dots"); add("grid"); add("diagonal"); add("crosses"); add("waves"); add("rings")
-                })
-            })
-            put("color", buildJsonObject {
-                put("type", "string")
-                put("description", "Pattern color as #RRGGBB or 0xRRGGBB.")
-            })
+            strProp("kind", enum = listOf("dots", "grid", "diagonal", "crosses", "waves", "rings"))
+            strProp("color", "Pattern color as #RRGGBB or 0xRRGGBB.")
             put("opacity", buildJsonObject {
                 put("type", "number")
                 put("minimum", 0)
                 put("maximum", 0.3)
                 put("description", "Pattern opacity, 0...0.3.")
             })
-            put("spacing", buildJsonObject {
-                put("type", "number")
-                put("minimum", 12)
-                put("maximum", 120)
-                put("description", "Pattern spacing, 12...120 points.")
-            })
+            numProp("spacing", "Pattern spacing, 12...120 points.", min = 12, max = 120)
             put("size", buildJsonObject {
                 put("type", "number")
                 put("minimum", 0.5)
@@ -2554,14 +1957,11 @@ fun mcpExpandedToolDeclarations(
  * `input` property. null → empty object.
  */
 fun normalizeMcpInputSchema(schema: JsonObject?): InputSchema {
-    if (schema == null) return InputSchema.Obj(properties = buildJsonObject { })
+    if (schema == null) return objSchema { }
     val type = (schema["type"] as? JsonPrimitive)?.contentOrNull
     val objectLike = type == "object" || (type == null && schema["properties"] != null)
     if (!objectLike) {
-        return InputSchema.Obj(
-            properties = buildJsonObject { put("input", schema) },
-            required = listOf("input"),
-        )
+        return objSchema(required = listOf("input")) { put("input", schema) }
     }
     val properties = schema["properties"] as? JsonObject ?: buildJsonObject { }
     val required = (schema["required"] as? JsonArray)?.let { array ->
@@ -2585,7 +1985,7 @@ private fun sanitizeMcpNamePart(value: String): String = value.map { char ->
 fun createSkillsListToolDeclaration(): Tool = Tool(
     name = "skills_list",
     description = "List AmberAgent skills and their load status. Use this first when you are unsure which skills are installed, enabled, disabled, or missing.",
-    parameters = { InputSchema.Obj(properties = buildJsonObject {}) },
+    parameters = { objSchema {} },
     execute = { emptyList() }
 )
 
@@ -2614,7 +2014,7 @@ fun createSoulImportToolDeclaration(): Tool = Tool(
         instructions. The host asks once unless high-risk auto-approve is on, then rechecks hashes
         (CAS) before applying. No path argument is accepted.
     """.trimIndent().replace("\n", " "),
-    parameters = { InputSchema.Obj(properties = buildJsonObject {}) },
+    parameters = { objSchema {} },
     needsApproval = true,
     execute = { emptyList() }
 )
@@ -2628,15 +2028,9 @@ fun createSkillImportToolDeclaration(): Tool = Tool(
         existing skills keep their current enabled state.
     """.trimIndent().replace("\n", " "),
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("workspace_path", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Workspace path to a skill folder or SKILL.md.")
-                })
-            },
-            required = listOf("workspace_path")
-        )
+        objSchema(required = listOf("workspace_path")) {
+                strProp("workspace_path", "Workspace path to a skill folder or SKILL.md.")
+            }
     },
     needsApproval = true,
     execute = { emptyList() }
@@ -2687,15 +2081,9 @@ fun createRecipeImportToolDeclaration(): Tool = Tool(
         ${recipeManifestContract}
     """.trimIndent(),
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("workspace_path", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Workspace path to a recipe.json manifest.")
-                })
-            },
-            required = listOf("workspace_path")
-        )
+        objSchema(required = listOf("workspace_path")) {
+                strProp("workspace_path", "Workspace path to a recipe.json manifest.")
+            }
     },
     needsApproval = true,
     execute = { emptyList() }
@@ -2704,7 +2092,7 @@ fun createRecipeImportToolDeclaration(): Tool = Tool(
 fun createRecipesListToolDeclaration(): Tool = Tool(
     name = "recipes_list",
     description = "List installed Recipes with their version, hash, validation and enabled state.",
-    parameters = { InputSchema.Obj(properties = buildJsonObject {}) },
+    parameters = { objSchema {} },
     execute = { emptyList() }
 )
 
@@ -2716,35 +2104,18 @@ fun createRecipeValidateToolDeclaration(): Tool = Tool(
         Use either `name` or `workspace_path` to identify the file; these are locator arguments, not manifest fields.
     """.trimIndent(),
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("name", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Installed Recipe name. Use either name or workspace_path.")
-                })
-                put("workspace_path", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Workspace path to a recipe.json. Use either workspace_path or name.")
-                })
+        objSchema {
+                strProp("name", "Installed Recipe name. Use either name or workspace_path.")
+                strProp("workspace_path", "Workspace path to a recipe.json. Use either workspace_path or name.")
             }
-        )
     },
     execute = { emptyList() }
 )
 
-private fun recipeLifecycleParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("name", buildJsonObject {
-            put("type", "string")
-            put("description", "Installed Recipe name.")
-        })
-        put("expected_hash", buildJsonObject {
-            put("type", "string")
-            put("description", "Exact package hash returned by recipes_list; prevents changing a newer package.")
-        })
-    },
-    required = listOf("name", "expected_hash")
-)
+private fun recipeLifecycleParameters(): InputSchema = objSchema(required = listOf("name", "expected_hash")) {
+        strProp("name", "Installed Recipe name.")
+        strProp("expected_hash", "Exact package hash returned by recipes_list; prevents changing a newer package.")
+    }
 
 fun createRecipeEnableToolDeclaration(): Tool = Tool(
     name = "recipe_enable",
@@ -2773,14 +2144,14 @@ fun createRecipeDeleteToolDeclaration(): Tool = Tool(
 fun createPluginsListToolDeclaration(): Tool = Tool(
     name = "plugins_list",
     description = "List installed dynamic plugins, their exact hashes, enabled state, tools and derived permissions.",
-    parameters = { InputSchema.Obj(properties = buildJsonObject {}) },
+    parameters = { objSchema {} },
     execute = { emptyList() }
 )
 
 fun createPluginSdkToolDeclaration(): Tool = Tool(
     name = "plugin_sdk",
     description = "Read the on-device plugin development contract, available runtimes and working examples. Use when the user wants Amber to develop, save or dynamically register a reusable tool: write a Workspace package, plugin_validate, plugin_test, then plugin_import with enable=true after user approval. No desktop build is needed for supported script tools.",
-    parameters = { InputSchema.Obj(properties = buildJsonObject {}) },
+    parameters = { objSchema {} },
     execute = { emptyList() }
 )
 
@@ -2788,13 +2159,9 @@ fun createPluginTestToolDeclaration(): Tool = Tool(
     name = "plugin_test",
     description = "Execute one tool from a candidate plugin directory in Workspace through the real plugin runtime, before installation or registration. This is a real execution, not a dry run: side effects keep normal approval. Returns candidate_hash and the result; optionally compares expected_result. Read plugin_sdk first. Test on sample data and pass the returned candidate_hash as expected_candidate_hash when importing.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("workspace_directory", buildJsonObject { put("type", "string") })
-                put("tool", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Tool member name declared in plugin.json, e.g. summarize.")
-                })
+        objSchema(required = listOf("workspace_directory", "tool", "inputs")) {
+                strProp("workspace_directory")
+                strProp("tool", "Tool member name declared in plugin.json, e.g. summarize.")
                 put("inputs", buildJsonObject {
                     put("type", "object")
                     put("description", "Arguments matching the candidate tool's input contract.")
@@ -2802,9 +2169,7 @@ fun createPluginTestToolDeclaration(): Tool = Tool(
                 put("expected_result", buildJsonObject {
                     put("description", "Optional exact JSON result to assert. For Recipe handlers, compare the outputs object.")
                 })
-            },
-            required = listOf("workspace_directory", "tool", "inputs")
-        )
+            }
     },
     needsApproval = true,
     execute = { emptyList() }
@@ -2814,17 +2179,11 @@ fun createPluginValidateToolDeclaration(): Tool = Tool(
     name = "plugin_validate",
     description = "Validate an installed amber.plugin.v1 package by id or a package directory under /workspace without changing state. Read plugin_sdk for the exact authoring contract; use plugin_test to check actual behavior before importing.",
     parameters = {
-        InputSchema.Obj(properties = buildJsonObject {
-            put("id", buildJsonObject { put("type", "string") })
-            put("workspace_directory", buildJsonObject {
-                put("type", "string")
-                put("description", "Directory containing plugin.json and its recipes/scripts/resources, as described by plugin_sdk.")
-            })
-            put("workspace_path", buildJsonObject {
-                put("type", "string")
-                put("description", "Path to a .amberplugin archive under /workspace.")
-            })
-        })
+        objSchema {
+            strProp("id")
+            strProp("workspace_directory", "Directory containing plugin.json and its recipes/scripts/resources, as described by plugin_sdk.")
+            strProp("workspace_path", "Path to a .amberplugin archive under /workspace.")
+        }
     },
     execute = { emptyList() }
 )
@@ -2833,42 +2192,22 @@ fun createPluginImportToolDeclaration(): Tool = Tool(
     name = "plugin_import",
     description = "Preview an amber.plugin.v1 package for explicit user approval. Set enable=true to approve installation and activation together so its tools are available from the next model round. Otherwise new or permission-expanding packages install disabled. Read plugin_sdk, validate and test the candidate first.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("workspace_directory", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Directory containing plugin.json and its declared resources.")
-                })
-                put("workspace_path", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Path to a .amberplugin archive under /workspace.")
-                })
-                put("enable", buildJsonObject {
-                    put("type", "boolean")
-                    put("description", "Request installation and activation in the same user approval. Defaults to false.")
-                })
-                put("expected_candidate_hash", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Candidate hash returned by plugin_test or plugin_validate; rejects changes since that check.")
-                })
+        objSchema {
+                strProp("workspace_directory", "Directory containing plugin.json and its declared resources.")
+                strProp("workspace_path", "Path to a .amberplugin archive under /workspace.")
+                boolProp("enable", "Request installation and activation in the same user approval. Defaults to false.")
+                strProp("expected_candidate_hash", "Candidate hash returned by plugin_test or plugin_validate; rejects changes since that check.")
             }
-        )
     },
     needsApproval = true,
     allowsAutoApproval = false,
     execute = { emptyList() }
 )
 
-private fun pluginLifecycleParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("id", buildJsonObject { put("type", "string") })
-        put("expected_hash", buildJsonObject {
-            put("type", "string")
-            put("description", "Exact hash returned by plugins_list.")
-        })
-    },
-    required = listOf("id", "expected_hash")
-)
+private fun pluginLifecycleParameters(): InputSchema = objSchema(required = listOf("id", "expected_hash")) {
+        strProp("id")
+        strProp("expected_hash", "Exact hash returned by plugins_list.")
+    }
 
 fun createPluginEnableToolDeclaration(): Tool = Tool(
     name = "plugin_enable",
@@ -2917,17 +2256,11 @@ fun createPluginExportToolDeclaration(): Tool = Tool(
     name = "plugin_export",
     description = "Export an installed plugin as a safe .amberplugin archive in Workspace, preserving verified signature provenance.",
     parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("id", buildJsonObject { put("type", "string") })
-                put("expected_hash", buildJsonObject { put("type", "string") })
-                put("workspace_path", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Optional /workspace/*.amberplugin destination.")
-                })
-            },
-            required = listOf("id", "expected_hash")
-        )
+        objSchema(required = listOf("id", "expected_hash")) {
+                strProp("id")
+                strProp("expected_hash")
+                strProp("workspace_path", "Optional /workspace/*.amberplugin destination.")
+            }
     },
     needsApproval = true,
     allowsAutoApproval = false,
@@ -2942,70 +2275,32 @@ fun createSkillDisableToolDeclaration(): Tool = Tool(
     execute = { emptyList() }
 )
 
-private fun mcpCallParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("server", buildJsonObject {
-            put("type", "string")
-            put("description", "the connected MCP server name")
-        })
-        put("tool", buildJsonObject {
-            put("type", "string")
-            put("description", "the tool name to call on the server")
-        })
+private fun mcpCallParameters(): InputSchema = objSchema(required = listOf("server", "tool")) {
+        strProp("server", "the connected MCP server name")
+        strProp("tool", "the tool name to call on the server")
         put("arguments", buildJsonObject {
             put("type", "object")
             put("description", "the tool arguments as a JSON object")
         })
-    },
-    required = listOf("server", "tool")
-)
-
-private fun mcpListParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("include_tools", buildJsonObject {
-            put("type", "boolean")
-            put("description", "Include enabled/disabled tool names for each server. Defaults to true.")
-        })
-        put("include_schema", buildJsonObject {
-            put("type", "boolean")
-            put("description", "Include MCP input schemas. Defaults to false.")
-        })
     }
-)
 
-private fun mcpServerLookupParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("server_id", buildJsonObject {
-            put("type", "string")
-            put("description", "MCP server id.")
-        })
-        put("name", buildJsonObject {
-            put("type", "string")
-            put("description", "MCP server name.")
-        })
+private fun mcpListParameters(): InputSchema = objSchema {
+        boolProp("include_tools", "Include enabled/disabled tool names for each server. Defaults to true.")
+        boolProp("include_schema", "Include MCP input schemas. Defaults to false.")
     }
-)
 
-private fun mcpDescribeToolParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("server", buildJsonObject {
-            put("type", "string")
-            put("description", "the configured MCP server name")
-        })
-        put("tool", buildJsonObject {
-            put("type", "string")
-            put("description", "the discovered tool name on that server")
-        })
-    },
-    required = listOf("server", "tool")
-)
+private fun mcpServerLookupParameters(): InputSchema = objSchema {
+        strProp("server_id", "MCP server id.")
+        strProp("name", "MCP server name.")
+    }
 
-private fun useSkillParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("name", buildJsonObject {
-            put("type", "string")
-            put("description", "The name of the skill to use")
-        })
+private fun mcpDescribeToolParameters(): InputSchema = objSchema(required = listOf("server", "tool")) {
+        strProp("server", "the configured MCP server name")
+        strProp("tool", "the discovered tool name on that server")
+    }
+
+private fun useSkillParameters(): InputSchema = objSchema(required = listOf("name")) {
+        strProp("name", "The name of the skill to use")
         put("path", buildJsonObject {
             put("type", "string")
             put(
@@ -3013,312 +2308,91 @@ private fun useSkillParameters(): InputSchema = InputSchema.Obj(
                 "Optional relative path to a file inside the skill directory. Omit to read the default SKILL.md instructions."
             )
         })
-    },
-    required = listOf("name")
-)
-
-private fun skillValidateParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("name", buildJsonObject {
-            put("type", "string")
-            put("description", "Installed skill name.")
-        })
-        put("workspace_path", buildJsonObject {
-            put("type", "string")
-            put("description", "Workspace skill folder or SKILL.md.")
-        })
     }
-)
 
-private fun skillNameParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("name", buildJsonObject {
-            put("type", "string")
-            put("description", "Skill name.")
-        })
-    },
-    required = listOf("name")
-)
-
-private fun searchWebParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("query", buildJsonObject {
-            put("type", "string")
-            put("description", "search keyword")
-        })
-        put("topic", buildJsonObject {
-            put("type", "string")
-            put("description", "search topic")
-            put("enum", buildJsonArray {
-                add("general")
-                add("news")
-                add("market")
-                add("technical")
-                add("finance")
-            })
-        })
-        put("time_range", buildJsonObject {
-            put("type", "string")
-            put("description", "recency window for current/news searches")
-            put("enum", buildJsonArray {
-                add("day")
-                add("week")
-                add("month")
-                add("year")
-                add("any")
-            })
-        })
-        put("max_results", buildJsonObject {
-            put("type", "integer")
-            put("description", "maximum merged results to return")
-        })
-    },
-    required = listOf("query")
-)
-
-private fun scrapeWebParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("url", buildJsonObject {
-            put("type", "string")
-            put("description", "public http/https URL to fetch and extract")
-        })
-        put("max_chars", buildJsonObject {
-            put("type", "integer")
-            put("description", "maximum extracted characters to return")
-        })
-        put("service", buildJsonObject {
-            put("type", "string")
-            put("description", "optional provider hint; iOS MVP uses safe direct fetch and may ignore unsupported services")
-        })
-    },
-    required = listOf("url")
-)
-
-private fun memoryToolParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("action", buildJsonObject {
-            put("type", "string")
-            put("description", "operation to perform")
-            put("enum", buildJsonArray {
-                add("list")
-                add("read")
-                add("search")
-                add("query")
-                add("status")
-                add("create")
-                add("edit")
-                add("delete")
-            })
-        })
-        put("id", buildJsonObject {
-            put("type", "integer")
-            put("description", "memory id for edit/delete")
-        })
-        put("scope", buildJsonObject {
-            put("type", "string")
-            put("description", "memory scope")
-            put("enum", buildJsonArray {
-                add("core")
-                add("short_term")
-                add("long_term")
-                add("all")
-            })
-        })
-        put("kind", buildJsonObject {
-            put("type", "string")
-            put("description", "memory kind")
-            put("enum", buildJsonArray {
-                add("user")
-                add("feedback")
-                add("project")
-                add("reference")
-                add("routine")
-                add("note")
-            })
-        })
-        put("content", buildJsonObject {
-            put("type", "string")
-            put("description", "memory content for create/edit")
-        })
-        put("pinned", buildJsonObject {
-            put("type", "boolean")
-            put("description", "whether this memory should sort ahead of ordinary memories")
-        })
-        put("sourceConversationId", buildJsonObject {
-            put("type", "string")
-            put("description", "optional source conversation id")
-        })
-        put("sourceMessageIds", buildJsonObject {
-            put("type", "array")
-            put("description", "optional source message ids")
-            put("items", buildJsonObject { put("type", "string") })
-        })
-        put("expiresAt", buildJsonObject {
-            put("type", "integer")
-            put("description", "optional expiration epoch milliseconds")
-        })
-        put("confidence", buildJsonObject {
-            put("type", "number")
-            put("description", "confidence from 0 to 1")
-        })
-    },
-    required = listOf("action")
-)
-
-private fun workspaceFileReadParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("file_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Workspace file id returned by Workspace, optional when `path` is provided")
-        })
-        put("path", buildJsonObject {
-            put("type", "string")
-            put("description", "Workspace path such as /workspace/uploads/example.md, optional when `file_id` is provided")
-        })
-        put("max_chars", buildJsonObject {
-            put("type", "integer")
-            put("description", "maximum text characters to return")
-        })
-        put("start_line", buildJsonObject {
-            put("type", "integer")
-            put("description", "optional 1-based inclusive first line; when set, reads the original UTF-8 file")
-        })
-        put("end_line", buildJsonObject {
-            put("type", "integer")
-            put("description", "optional 1-based inclusive last line; defaults to the end of the file when omitted")
-        })
+private fun skillValidateParameters(): InputSchema = objSchema {
+        strProp("name", "Installed skill name.")
+        strProp("workspace_path", "Workspace skill folder or SKILL.md.")
     }
-)
 
-private fun workspaceFileWriteParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("path", buildJsonObject {
-            put("type", "string")
-            put("description", "target path under /workspace, for example /workspace/notes/summary.md")
-        })
-        put("content", buildJsonObject {
-            put("type", "string")
-            put("description", "UTF-8 text or Markdown content to write")
-        })
-        put("overwrite", buildJsonObject {
-            put("type", "boolean")
-            put("description", "set true to replace an existing Workspace file")
-        })
-    },
-    required = listOf("path", "content")
-)
-
-private fun workspaceFileEditParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("file_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Workspace file id; optional when `path` is provided")
-        })
-        put("path", buildJsonObject {
-            put("type", "string")
-            put("description", "Workspace path such as /workspace/notes/summary.md")
-        })
-        put("find", buildJsonObject {
-            put("type", "string")
-            put("minLength", 1)
-            put("description", "Exact original text, including whitespace and newlines. Include enough context to match uniquely.")
-        })
-        put("replace", buildJsonObject {
-            put("type", "string")
-            put("description", "Replacement text; an empty string deletes the matched text.")
-        })
-        put("replace_all", buildJsonObject {
-            put("type", "boolean")
-            put("default", false)
-            put("description", "Default false requires exactly one match. Set true only to replace every exact occurrence intentionally.")
-        })
-    },
-    required = listOf("find", "replace")
-)
-
-private fun workspaceFileListParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("path", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional Workspace path prefix")
-        })
-        put("limit", buildJsonObject {
-            put("type", "integer")
-            put("description", "Maximum files to return")
-        })
+private fun skillNameParameters(): InputSchema = objSchema(required = listOf("name")) {
+        strProp("name", "Skill name.")
     }
-)
 
-private fun workspaceFileSearchParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("query", buildJsonObject {
-            put("type", "string")
-            put("description", "Text to search for in Workspace file previews")
-        })
-        put("limit", buildJsonObject {
-            put("type", "integer")
-            put("description", "Maximum matches to return")
-        })
-    },
-    required = listOf("query")
-)
-
-private fun workspaceFileMoveParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("file_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Workspace file id; optional when `path` is provided")
-        })
-        put("path", buildJsonObject {
-            put("type", "string")
-            put("description", "Current Workspace path")
-        })
-        put("destination_path", buildJsonObject {
-            put("type", "string")
-            put("description", "Destination Workspace path")
-        })
-    },
-    required = listOf("destination_path")
-)
-
-private fun workspaceArtifactReadParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("artifact_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Workspace artifact id")
-        })
-        put("id", buildJsonObject {
-            put("type", "string")
-            put("description", "alias for artifact_id")
-        })
+private fun searchWebParameters(): InputSchema = objSchema(required = listOf("query")) {
+        strProp("query", "search keyword")
+        strProp("topic", "search topic", enum = listOf("general", "news", "market", "technical", "finance"))
+        strProp("time_range", "recency window for current/news searches", enum = listOf("day", "week", "month", "year", "any"))
+        intProp("max_results", "maximum merged results to return")
     }
-)
 
-private fun imageGenParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("prompt", buildJsonObject {
-            put("type", "string")
-            put("description", "Detailed image prompt. Include subject, style, composition, lighting, and mood.")
-        })
-        put("aspect_ratio", buildJsonObject {
-            put("type", "string")
-            put("description", "Image aspect ratio.")
-            put("enum", buildJsonArray {
-                add("1:1")
-                add("16:9")
-                add("9:16")
-            })
-        })
-        put("count", buildJsonObject {
-            put("type", "integer")
-            put("minimum", 1)
-            put("maximum", 4)
-            put("description", "Number of variants to generate, 1-4. Default 1.")
-        })
-        put("style", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional style hint, for example photo, watercolor, poster, or product mockup.")
-        })
+private fun scrapeWebParameters(): InputSchema = objSchema(required = listOf("url")) {
+        strProp("url", "public http/https URL to fetch and extract")
+        intProp("max_chars", "maximum extracted characters to return")
+        strProp("service", "optional provider hint; iOS MVP uses safe direct fetch and may ignore unsupported services")
+    }
+
+private fun memoryToolParameters(): InputSchema = objSchema(required = listOf("action")) {
+        strProp("action", "operation to perform", enum = listOf("list", "read", "search", "query", "status", "create", "edit", "delete"))
+        intProp("id", "memory id for edit/delete")
+        strProp("scope", "memory scope", enum = listOf("core", "short_term", "long_term", "all"))
+        strProp("kind", "memory kind", enum = listOf("user", "feedback", "project", "reference", "routine", "note"))
+        strProp("content", "memory content for create/edit")
+        boolProp("pinned", "whether this memory should sort ahead of ordinary memories")
+        strProp("sourceConversationId", "optional source conversation id")
+        strArrProp("sourceMessageIds", "optional source message ids")
+        intProp("expiresAt", "optional expiration epoch milliseconds")
+        numProp("confidence", "confidence from 0 to 1")
+    }
+
+private fun workspaceFileReadParameters(): InputSchema = objSchema {
+        strProp("file_id", "Workspace file id returned by Workspace, optional when `path` is provided")
+        strProp("path", "Workspace path such as /workspace/uploads/example.md, optional when `file_id` is provided")
+        intProp("max_chars", "maximum text characters to return")
+        intProp("start_line", "optional 1-based inclusive first line; when set, reads the original UTF-8 file")
+        intProp("end_line", "optional 1-based inclusive last line; defaults to the end of the file when omitted")
+    }
+
+private fun workspaceFileWriteParameters(): InputSchema = objSchema(required = listOf("path", "content")) {
+        strProp("path", "target path under /workspace, for example /workspace/notes/summary.md")
+        strProp("content", "UTF-8 text or Markdown content to write")
+        boolProp("overwrite", "set true to replace an existing Workspace file")
+    }
+
+private fun workspaceFileEditParameters(): InputSchema = objSchema(required = listOf("find", "replace")) {
+        strProp("file_id", "Workspace file id; optional when `path` is provided")
+        strProp("path", "Workspace path such as /workspace/notes/summary.md")
+        strProp("find", "Exact original text, including whitespace and newlines. Include enough context to match uniquely.", minLength = 1)
+        strProp("replace", "Replacement text; an empty string deletes the matched text.")
+        boolProp("replace_all", "Default false requires exactly one match. Set true only to replace every exact occurrence intentionally.", default = false)
+    }
+
+private fun workspaceFileListParameters(): InputSchema = objSchema {
+        strProp("path", "Optional Workspace path prefix")
+        intProp("limit", "Maximum files to return")
+    }
+
+private fun workspaceFileSearchParameters(): InputSchema = objSchema(required = listOf("query")) {
+        strProp("query", "Text to search for in Workspace file previews")
+        intProp("limit", "Maximum matches to return")
+    }
+
+private fun workspaceFileMoveParameters(): InputSchema = objSchema(required = listOf("destination_path")) {
+        strProp("file_id", "Workspace file id; optional when `path` is provided")
+        strProp("path", "Current Workspace path")
+        strProp("destination_path", "Destination Workspace path")
+    }
+
+private fun workspaceArtifactReadParameters(): InputSchema = objSchema {
+        strProp("artifact_id", "Workspace artifact id")
+        strProp("id", "alias for artifact_id")
+    }
+
+private fun imageGenParameters(): InputSchema = objSchema(required = listOf("prompt")) {
+        strProp("prompt", "Detailed image prompt. Include subject, style, composition, lighting, and mood.")
+        strProp("aspect_ratio", "Image aspect ratio.", enum = listOf("1:1", "16:9", "9:16"))
+        intProp("count", "Number of variants to generate, 1-4. Default 1.", min = 1, max = 4)
+        strProp("style", "Optional style hint, for example photo, watercolor, poster, or product mockup.")
         put("use_attached_image", buildJsonObject {
             put("type", "boolean")
             put(
@@ -3333,151 +2407,50 @@ private fun imageGenParameters(): InputSchema = InputSchema.Obj(
                 "Optional explicit reference image URL (amber-image-generation://, file://, https://, or data:). Prefer use_attached_image=true for the latest user attachment. Values attached/latest mean the same as use_attached_image=true."
             )
         })
-    },
-    required = listOf("prompt")
-)
-
-private fun ishHandoffParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("command", buildJsonObject {
-            put("type", "string")
-            put("description", "Single shell command to run in iSH. Use either command or script.")
-        })
-        put("script", buildJsonObject {
-            put("type", "string")
-            put("description", "Full POSIX /bin/sh script content to paste into iSH. Use either script or command.")
-        })
-        put("filename", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional safe .sh filename to use in iSH and AmberAgent handoff storage.")
-        })
-        put("purpose", buildJsonObject {
-            put("type", "string")
-            put("description", "Short user-facing reason for this iSH handoff.")
-        })
     }
-)
 
-private fun iosIshExecuteParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("command", buildJsonObject {
-            put("type", "string")
-            put("maxLength", 32000)
-            put("description", "Single POSIX shell command to execute with /bin/sh -lc. Use either command or script, not both.")
-        })
-        put("script", buildJsonObject {
-            put("type", "string")
-            put("maxLength", 32000)
-            put("description", "Full POSIX /bin/sh script content to execute. Use either script or command, not both.")
-        })
-        put("background", buildJsonObject {
-            put("type", "boolean")
-            put("description", "Optional. When true, start a process-local asynchronous non-PTY job and return job_id. Defaults to false. This does not grant stdin or durable iOS background execution.")
-        })
-        put("timeout_seconds", buildJsonObject {
-            put("type", "integer")
-            put("minimum", 1)
-            put("maximum", 3600)
-            put("description", "Execution timeout in seconds. Foreground default 60 and maximum 180; background default 900 and maximum 3600.")
-        })
-        put("purpose", buildJsonObject {
-            put("type", "string")
-            put("description", "Short user-facing reason for this embedded iSH execution.")
-        })
-        put("cwd", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional absolute POSIX working directory inside embedded iSH. Defaults to /workspace.")
-        })
+private fun ishHandoffParameters(): InputSchema = objSchema {
+        strProp("command", "Single shell command to run in iSH. Use either command or script.")
+        strProp("script", "Full POSIX /bin/sh script content to paste into iSH. Use either script or command.")
+        strProp("filename", "Optional safe .sh filename to use in iSH and AmberAgent handoff storage.")
+        strProp("purpose", "Short user-facing reason for this iSH handoff.")
     }
-)
 
-private fun terminalExecuteParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("command", buildJsonObject {
-            put("type", "string")
-            put("description", "Required. One bounded shell command to execute on the Remote SSH host without a PTY.")
-        })
-        put("profile_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional SSH profile UUID. Omit to use AmberAgent's selected default SSH profile.")
-        })
-        put("timeout_seconds", buildJsonObject {
-            put("type", "integer")
-            put("minimum", 1)
-            put("maximum", 180)
-            put("description", "Optional foreground execution timeout in seconds. Default 60, maximum 180.")
-        })
-        put("purpose", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional short user-facing reason for this Remote SSH command.")
-        })
-        put("cwd", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional absolute POSIX working directory on the Remote SSH host. Omit to use the SSH account default directory.")
-        })
-    },
-    required = listOf("command")
-)
+private fun iosIshExecuteParameters(): InputSchema = objSchema {
+        strProp("command", "Single POSIX shell command to execute with /bin/sh -lc. Use either command or script, not both.", maxLength = 32000)
+        strProp("script", "Full POSIX /bin/sh script content to execute. Use either script or command, not both.", maxLength = 32000)
+        boolProp("background", "Optional. When true, start a process-local asynchronous non-PTY job and return job_id. Defaults to false. This does not grant stdin or durable iOS background execution.")
+        intProp("timeout_seconds", "Execution timeout in seconds. Foreground default 60 and maximum 180; background default 900 and maximum 3600.", min = 1, max = 3600)
+        strProp("purpose", "Short user-facing reason for this embedded iSH execution.")
+        strProp("cwd", "Optional absolute POSIX working directory inside embedded iSH. Defaults to /workspace.")
+    }
 
-private fun iosShellExecuteParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("command", buildJsonObject {
-            put("type", "string")
-            put("maxLength", 4096)
-            put("description", "Required. One bounded AmberShell file or text command under /workspace. The stable target also supports restricted python -c snippets. Supports at most three pipeline stages, <, >, 2> redirection, and fixed PWD/HOME/LANG expansion; no general shell expansion or control flow.")
-        })
-        put("stdin", buildJsonObject {
-            put("type", "string")
-            // JSON Schema's maxLength counts Unicode characters, not the UTF-8
-            // bytes consumed by AmberShell. Keep this limit in prose so a
-            // provider cannot advertise a different unit than the executor.
-            put("description", "Optional standard input text. UTF-8 encoded input must not exceed 65536 bytes.")
-        })
-        put("timeout_seconds", buildJsonObject {
-            put("type", "integer")
-            put("minimum", 1)
-            put("maximum", 180)
-            put("description", "Optional foreground timeout/cancellation request in seconds. Default 60; accepted range 1-180.")
-        })
-        put("purpose", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional short user-facing reason for this AmberShell command.")
-        })
-        put("cwd", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional AmberShell virtual working directory. This phase accepts only /workspace.")
-        })
-    },
-    required = listOf("command")
-)
+private fun terminalExecuteParameters(): InputSchema = objSchema(required = listOf("command")) {
+        strProp("command", "Required. One bounded shell command to execute on the Remote SSH host without a PTY.")
+        strProp("profile_id", "Optional SSH profile UUID. Omit to use AmberAgent's selected default SSH profile.")
+        intProp("timeout_seconds", "Optional foreground execution timeout in seconds. Default 60, maximum 180.", min = 1, max = 180)
+        strProp("purpose", "Optional short user-facing reason for this Remote SSH command.")
+        strProp("cwd", "Optional absolute POSIX working directory on the Remote SSH host. Omit to use the SSH account default directory.")
+    }
+
+private fun iosShellExecuteParameters(): InputSchema = objSchema(required = listOf("command")) {
+        strProp("command", "Required. One bounded AmberShell file or text command under /workspace. The stable target also supports restricted python -c snippets. Supports at most three pipeline stages, <, >, 2> redirection, and fixed PWD/HOME/LANG expansion; no general shell expansion or control flow.", maxLength = 4096)
+        strProp("stdin", "Optional standard input text. UTF-8 encoded input must not exceed 65536 bytes.")
+        intProp("timeout_seconds", "Optional foreground timeout/cancellation request in seconds. Default 60; accepted range 1-180.", min = 1, max = 180)
+        strProp("purpose", "Optional short user-facing reason for this AmberShell command.")
+        strProp("cwd", "Optional AmberShell virtual working directory. This phase accepts only /workspace.")
+    }
 
 private fun terminalJobStartParameters(): InputSchema = terminalExecuteParameters()
 
-private fun terminalJobIdParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("job_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Required opaque job handle returned by terminal_job_start.")
-        })
-    },
-    required = listOf("job_id")
-)
+private fun terminalJobIdParameters(): InputSchema = objSchema(required = listOf("job_id")) {
+        strProp("job_id", "Required opaque job handle returned by terminal_job_start.")
+    }
 
-private fun terminalJobWaitParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("job_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Required opaque job handle returned by terminal_job_start.")
-        })
-        put("wait_timeout_seconds", buildJsonObject {
-            put("type", "integer")
-            put("minimum", 1)
-            put("maximum", 30)
-            put("description", "Optional observer wait. Default 10 seconds; timeout does not stop the underlying job.")
-        })
-    },
-    required = listOf("job_id")
-)
+private fun terminalJobWaitParameters(): InputSchema = objSchema(required = listOf("job_id")) {
+        strProp("job_id", "Required opaque job handle returned by terminal_job_start.")
+        intProp("wait_timeout_seconds", "Optional observer wait. Default 10 seconds; timeout does not stop the underlying job.", min = 1, max = 30)
+    }
 
 private fun webMountTool(
     name: String,
@@ -3508,37 +2481,16 @@ private fun workspaceTool(
     execute = { emptyList() }
 )
 
-private fun emptyObjectParameters(): InputSchema = InputSchema.Obj(properties = buildJsonObject { })
+private fun emptyObjectParameters(): InputSchema = objSchema { }
 
-private fun askUserParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("question", buildJsonObject {
-            put("type", "string")
-            put("description", "The focused question to present inline to the user.")
-        })
-        put("options", buildJsonObject {
-            put("type", "array")
-            put("description", "Two to six suggested answers, or an empty array for free text.")
-            put("items", buildJsonObject { put("type", "string") })
-            put("maxItems", 6)
-        })
-    },
-    required = listOf("question", "options")
-)
-
-private fun webMountStationsParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("auth_kind_filter", buildJsonObject {
-            put("type", "string")
-            put("description", "optional filter: anonymous, cookie, or oauth")
-            put("enum", buildJsonArray {
-                add("anonymous")
-                add("cookie")
-                add("oauth")
-            })
-        })
+private fun askUserParameters(): InputSchema = objSchema(required = listOf("question", "options")) {
+        strProp("question", "The focused question to present inline to the user.")
+        strArrProp("options", "Two to six suggested answers, or an empty array for free text.", maxItems = 6)
     }
-)
+
+private fun webMountStationsParameters(): InputSchema = objSchema {
+        strProp("auth_kind_filter", "optional filter: anonymous, cookie, or oauth", enum = listOf("anonymous", "cookie", "oauth"))
+    }
 
 private fun JsonObjectBuilder.putWebMountSessionId(required: Boolean = false) {
     put("session_id", buildJsonObject {
@@ -3573,445 +2525,159 @@ private fun JsonObjectBuilder.putWebMountPostcondition() {
         put("type", "object")
         put("description", "Optional outcome to wait for after dispatch. Read dispatched, page_changed and goal_verified separately; ok=true alone does not prove the goal. A failed wait does not undo the action: inspect final_observation and retry risk before repeating it. Set require_page_change=true when the outcome must follow a document, URL, or DOM change; ready_state and dom_stable only report readiness and cannot verify the action goal.")
         put("properties", buildJsonObject {
-            put("condition", buildJsonObject {
-                put("type", "string")
-                put("enum", buildJsonArray {
-                    add("selector")
-                    add("text")
-                    add("url_contains")
-                    add("ready_state")
-                    add("dom_stable")
-                    add("document_changed")
-                    add("url_changed")
-                })
-            })
-            put("require_page_change", buildJsonObject {
-                put("type", "boolean")
-                put("description", "Require the postcondition to be observed after the page document, URL, or DOM revision changes; the executor captures the before identity and does not blindly retry an ambiguous action.")
-            })
-            put("value", buildJsonObject {
-                put("type", "string")
-                put("minLength", 1)
-                put("description", "Non-empty expected selector, text, URL fragment, or ready state. Required for selector, text, url_contains, and ready_state; omit this field for dom_stable, document_changed, and url_changed.")
-            })
-            put("timeout_ms", buildJsonObject {
-                put("type", "integer")
-                put("description", "Bounded wait in milliseconds, clamped to 100...30000. Defaults to 5000.")
-            })
+            strProp("condition", enum = listOf("selector", "text", "url_contains", "ready_state", "dom_stable", "document_changed", "url_changed"))
+            boolProp("require_page_change", "Require the postcondition to be observed after the page document, URL, or DOM revision changes; the executor captures the before identity and does not blindly retry an ambiguous action.")
+            strProp("value", "Non-empty expected selector, text, URL fragment, or ready state. Required for selector, text, url_contains, and ready_state; omit this field for dom_stable, document_changed, and url_changed.", minLength = 1)
+            intProp("timeout_ms", "Bounded wait in milliseconds, clamped to 100...30000. Defaults to 5000.")
         })
         put("required", buildJsonArray { add("condition") })
         put("additionalProperties", false)
     })
 }
 
-private fun webMountSessionParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
+private fun webMountSessionParameters(): InputSchema = objSchema {
         putWebMountSessionId()
     }
-)
 
-private fun webMountObserveParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
+private fun webMountObserveParameters(): InputSchema = objSchema {
         putWebMountSessionId()
-        put("max_chars", buildJsonObject {
-            put("type", "integer")
-            put("minimum", 0)
-            put("maximum", 8_000)
-            put("description", "Maximum visible text characters to return; clamped by iOS.")
-        })
-        put("max_links", buildJsonObject {
-            put("type", "integer")
-            put("minimum", 0)
-            put("maximum", 40)
-            put("description", "Maximum links to return; clamped by iOS.")
-        })
+        intProp("max_chars", "Maximum visible text characters to return; clamped by iOS.", min = 0, max = 8_000)
+        intProp("max_links", "Maximum links to return; clamped by iOS.", min = 0, max = 40)
     }
-)
 
-private fun webMountVisualReadParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
+private fun webMountVisualReadParameters(): InputSchema = objSchema(required = listOf("session_id")) {
         putWebMountSessionId(required = true)
-        put("question", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional visual verification target, such as whether the iCloud login form is visible or which button is currently shown.")
-        })
-    },
-    required = listOf("session_id")
-)
-
-private fun webMountTabNewParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("backend", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional browser backend; defaults to local. Desktop backends require mcp_server_name.")
-            put("enum", buildJsonArray {
-                add("local")
-                add("moli")
-                add("playwright_mcp")
-                add("steel")
-            })
-            put("default", "local")
-        })
-        put("mcp_server_name", buildJsonObject {
-            put("type", "string")
-            put("description", "Required when backend is moli, playwright_mcp, or steel; names the MCP server used by the desktop backend.")
-        })
-        put("site_id", buildJsonObject {
-            put("type", "string")
-            put("description", "optional station id to associate with the new session")
-        })
-        put("persistent", buildJsonObject {
-            put("type", "boolean")
-            put("description", "optional; persist only logical session metadata across app restarts and restore a fresh WebView that must be reopened, never DOM state or actions")
-        })
+        strProp("question", "Optional visual verification target, such as whether the iCloud login form is visible or which button is currently shown.")
     }
-)
 
-private fun webMountTabCloseParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
+private fun webMountTabNewParameters(): InputSchema = objSchema {
+        strProp("backend", "Optional browser backend; defaults to local. Desktop backends require mcp_server_name.", enum = listOf("local", "moli", "playwright_mcp", "steel"), default = "local")
+        strProp("mcp_server_name", "Required when backend is moli, playwright_mcp, or steel; names the MCP server used by the desktop backend.")
+        strProp("site_id", "optional station id to associate with the new session")
+        boolProp("persistent", "optional; persist only logical session metadata across app restarts and restore a fresh WebView that must be reopened, never DOM state or actions")
+    }
+
+private fun webMountTabCloseParameters(): InputSchema = objSchema {
         putWebMountSessionId()
     }
-)
 
-private fun webMountOpenParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
+private fun webMountOpenParameters(): InputSchema = objSchema {
         putWebMountSessionId()
-        put("site_id", buildJsonObject {
-            put("type", "string")
-            put("description", "optional station id from wm_stations, e.g. github")
-        })
-        put("url", buildJsonObject {
-            put("type", "string")
-            put("description", "optional web URL; normally must match the WebMount allowlist, while high-risk auto-approve permits unlisted public hosts")
-        })
-        put("timeout_ms", buildJsonObject {
-            put("type", "integer")
-            put("description", "load timeout in milliseconds, clamped by iOS")
-        })
+        strProp("site_id", "optional station id from wm_stations, e.g. github")
+        strProp("url", "optional web URL; normally must match the WebMount allowlist, while high-risk auto-approve permits unlisted public hosts")
+        intProp("timeout_ms", "load timeout in milliseconds, clamped by iOS")
     }
-)
 
-private fun webMountExtractParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
+private fun webMountExtractParameters(): InputSchema = objSchema {
         putWebMountSessionId()
-        put("mode", buildJsonObject {
-            put("type", "string")
-            put("description", "readable text, interactive element summary, or snapshot")
-            put("enum", buildJsonArray {
-                add("readable")
-                add("interactive")
-                add("snapshot")
-            })
-        })
-        put("max_chars", buildJsonObject {
-            put("type", "integer")
-            put("description", "maximum text characters to return")
-        })
-        put("max_links", buildJsonObject {
-            put("type", "integer")
-            put("description", "maximum links to return")
-        })
+        strProp("mode", "readable text, interactive element summary, or snapshot", enum = listOf("readable", "interactive", "snapshot"))
+        intProp("max_chars", "maximum text characters to return")
+        intProp("max_links", "maximum links to return")
     }
-)
 
-private fun webMountGetParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
+private fun webMountGetParameters(): InputSchema = objSchema {
         putWebMountSessionId()
         putWebMountSnapshotId()
-        put("selector", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional CSS selector to read for direct user actions; when target is supplied, omit selector or provide the same value. Agent calls should use target.")
-        })
-        put("target", buildJsonObject {
-            put("type", "string")
-            put("description", "Preferred target ref from the latest wm_observe/wm_find result; if selector is also supplied, target takes precedence when both values agree and conflicting values are rejected.")
-        })
-        put("kind", buildJsonObject {
-            put("type", "string")
-            put("description", "value to read from the target")
-            put("enum", buildJsonArray {
-                add("text")
-                add("value")
-                add("attr")
-            })
-        })
-        put("attr_name", buildJsonObject {
-            put("type", "string")
-            put("description", "attribute name when kind is attr")
-        })
-        put("max_chars", buildJsonObject {
-            put("type", "integer")
-            put("description", "maximum characters to return")
-        })
+        strProp("selector", "Optional CSS selector to read for direct user actions; when target is supplied, omit selector or provide the same value. Agent calls should use target.")
+        strProp("target", "Preferred target ref from the latest wm_observe/wm_find result; if selector is also supplied, target takes precedence when both values agree and conflicting values are rejected.")
+        strProp("kind", "value to read from the target", enum = listOf("text", "value", "attr"))
+        strProp("attr_name", "attribute name when kind is attr")
+        intProp("max_chars", "maximum characters to return")
     }
-)
 
-private fun webMountClearSessionParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("site_id", buildJsonObject {
-            put("type", "string")
-            put("description", "station id from wm_stations")
-        })
-    },
-    required = listOf("site_id")
-)
-
-private fun webMountSiteAddParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("display_name", buildJsonObject {
-            put("type", "string")
-            put("description", "station display name")
-        })
-        put("name", buildJsonObject {
-            put("type", "string")
-            put("description", "alias for display_name")
-        })
-        put("homepage_url", buildJsonObject {
-            put("type", "string")
-            put("description", "http(s) homepage URL for the station")
-        })
-        put("url", buildJsonObject {
-            put("type", "string")
-            put("description", "alias for homepage_url")
-        })
-        put("needs_login", buildJsonObject {
-            put("type", "boolean")
-            put("description", "whether the site should be treated as cookie-login based")
-        })
-        put("login_cookie_name", buildJsonObject {
-            put("type", "string")
-            put("description", "optional cookie name hint; values are never exposed")
-        })
-        put("enabled", buildJsonObject {
-            put("type", "boolean")
-            put("description", "whether to enable the station immediately; defaults to true after approval")
-        })
+private fun webMountClearSessionParameters(): InputSchema = objSchema(required = listOf("site_id")) {
+        strProp("site_id", "station id from wm_stations")
     }
-)
 
-private fun webMountSiteRemoveParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("site_id", buildJsonObject {
-            put("type", "string")
-            put("description", "station id from wm_stations")
-        })
-    },
-    required = listOf("site_id")
-)
+private fun webMountSiteAddParameters(): InputSchema = objSchema {
+        strProp("display_name", "station display name")
+        strProp("name", "alias for display_name")
+        strProp("homepage_url", "http(s) homepage URL for the station")
+        strProp("url", "alias for homepage_url")
+        boolProp("needs_login", "whether the site should be treated as cookie-login based")
+        strProp("login_cookie_name", "optional cookie name hint; values are never exposed")
+        boolProp("enabled", "whether to enable the station immediately; defaults to true after approval")
+    }
+
+private fun webMountSiteRemoveParameters(): InputSchema = objSchema(required = listOf("site_id")) {
+        strProp("site_id", "station id from wm_stations")
+    }
 
 private fun webMountTargetParameters(
     includeCoordinates: Boolean = false,
     requireSessionSnapshot: Boolean = false,
     includeClickCount: Boolean = false
-): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
+): InputSchema = objSchema(required = if (requireSessionSnapshot) listOf("session_id", "snapshot_id") else null) {
         putWebMountSessionId(required = requireSessionSnapshot)
         putWebMountSnapshotId(required = requireSessionSnapshot)
         putWebMountPostcondition()
-        put("selector", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional CSS selector for direct user actions; when target is supplied, omit selector or provide the same value. Agent calls should use target.")
-        })
-        put("target", buildJsonObject {
-            put("type", "string")
-            put("description", "Preferred target ref from the latest wm_observe/wm_extract/wm_find result; required for Agent mutations. If selector is also supplied, target takes precedence when both values agree; conflicting values are rejected.")
-        })
+        strProp("selector", "Optional CSS selector for direct user actions; when target is supplied, omit selector or provide the same value. Agent calls should use target.")
+        strProp("target", "Preferred target ref from the latest wm_observe/wm_extract/wm_find result; required for Agent mutations. If selector is also supplied, target takes precedence when both values agree; conflicting values are rejected.")
         if (includeClickCount) {
-            put("click_count", buildJsonObject {
-                put("type", "integer")
-                put("enum", buildJsonArray { add(1); add(2) })
-                put("description", "1 (default) for single-click; 2 for double-click on the same target")
-            })
+            intProp("click_count", "1 (default) for single-click; 2 for double-click on the same target", enum = listOf(1, 2))
         }
         if (includeCoordinates) {
-            put("x", buildJsonObject {
-                put("type", "number")
-                put("description", "X coordinate in viewport pixels")
-            })
-            put("y", buildJsonObject {
-                put("type", "number")
-                put("description", "Y coordinate in viewport pixels")
-            })
+            numProp("x", "X coordinate in viewport pixels")
+            numProp("y", "Y coordinate in viewport pixels")
         }
-    },
-    required = if (requireSessionSnapshot) listOf("session_id", "snapshot_id") else null
-)
+    }
 
-private fun webMountTextInteractionParameters(requireSessionSnapshot: Boolean = false): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
+private fun webMountTextInteractionParameters(requireSessionSnapshot: Boolean = false): InputSchema = objSchema(required = if (requireSessionSnapshot) listOf("session_id", "snapshot_id") else null) {
         putWebMountSessionId(required = requireSessionSnapshot)
         putWebMountSnapshotId(required = requireSessionSnapshot)
         putWebMountPostcondition()
-        put("selector", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional CSS selector for direct user actions; when target is supplied, omit selector or provide the same value. Agent calls should use target.")
-        })
-        put("target", buildJsonObject {
-            put("type", "string")
-            put("description", "Preferred target ref from the latest wm_observe/wm_extract/wm_find result; required for Agent mutations. If selector is also supplied, target takes precedence when both values agree; conflicting values are rejected.")
-        })
-        put("text", buildJsonObject {
-            put("type", "string")
-            put("description", "Text, keys, or option value to send")
-        })
-        put("value", buildJsonObject {
-            put("type", "string")
-            put("description", "Alias for text when selecting or typing a value")
-        })
-    },
-    required = if (requireSessionSnapshot) listOf("session_id", "snapshot_id") else null
-)
+        strProp("selector", "Optional CSS selector for direct user actions; when target is supplied, omit selector or provide the same value. Agent calls should use target.")
+        strProp("target", "Preferred target ref from the latest wm_observe/wm_extract/wm_find result; required for Agent mutations. If selector is also supplied, target takes precedence when both values agree; conflicting values are rejected.")
+        strProp("text", "Text, keys, or option value to send")
+        strProp("value", "Alias for text when selecting or typing a value")
+    }
 
-private fun webMountScrollParameters(requireSessionSnapshot: Boolean = false): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
+private fun webMountScrollParameters(requireSessionSnapshot: Boolean = false): InputSchema = objSchema(required = if (requireSessionSnapshot) listOf("session_id", "snapshot_id") else null) {
         putWebMountSessionId(required = requireSessionSnapshot)
         putWebMountSnapshotId(required = requireSessionSnapshot)
         putWebMountPostcondition()
-        put("selector", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional CSS selector to scroll for direct user actions; when target is supplied, omit selector or provide the same value. Agent calls should use target.")
-        })
-        put("target", buildJsonObject {
-            put("type", "string")
-            put("description", "Preferred target ref from wm_extract/wm_find; if selector is also supplied, target takes precedence when both values agree and conflicting values are rejected.")
-        })
-        put("to", buildJsonObject {
-            put("type", "string")
-            put("description", "Named position such as top, bottom, or visible")
-        })
-        put("by_y", buildJsonObject {
-            put("type", "number")
-            put("description", "Vertical pixel delta")
-        })
-    },
-    required = if (requireSessionSnapshot) listOf("session_id", "snapshot_id") else null
-)
+        strProp("selector", "Optional CSS selector to scroll for direct user actions; when target is supplied, omit selector or provide the same value. Agent calls should use target.")
+        strProp("target", "Preferred target ref from wm_extract/wm_find; if selector is also supplied, target takes precedence when both values agree and conflicting values are rejected.")
+        strProp("to", "Named position such as top, bottom, or visible")
+        numProp("by_y", "Vertical pixel delta")
+    }
 
-private fun webMountFindParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
+private fun webMountFindParameters(): InputSchema = objSchema {
         putWebMountSessionId()
         putWebMountSnapshotId()
-        put("selector", buildJsonObject {
-            put("type", "string")
-            put("minLength", 1)
-            put("description", "Non-empty CSS selector to find. Provide exactly one of selector, text, or locator.")
-        })
-        put("text", buildJsonObject {
-            put("type", "string")
-            put("minLength", 1)
-            put("description", "Non-empty text to find on the page. Provide exactly one of selector, text, or locator.")
-        })
+        strProp("selector", "Non-empty CSS selector to find. Provide exactly one of selector, text, or locator.", minLength = 1)
+        strProp("text", "Non-empty text to find on the page. Provide exactly one of selector, text, or locator.", minLength = 1)
         put("locator", buildJsonObject {
             put("type", "object")
             put("description", "Semantic locator object from a prior WebMount action receipt. Provide exactly one of selector, text, or locator; it is used only to recover a current ref when there is one high-confidence match.")
         })
-        put("max_results", buildJsonObject {
-            put("type", "integer")
-            put("description", "Maximum matches to return")
-        })
+        intProp("max_results", "Maximum matches to return")
     }
-)
 
-private fun webMountWaitParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
+private fun webMountWaitParameters(): InputSchema = objSchema {
         putWebMountSessionId()
-        put("condition", buildJsonObject {
-            put("type", "string")
-            put("description", "Observable condition; defaults to dom_stable. document_changed and url_changed wait for a new page identity; ready_state and dom_stable report readiness only and cannot verify an action goal.")
-            put("enum", buildJsonArray {
-                add("dom_stable")
-                add("selector")
-                add("text")
-                add("url_contains")
-                add("ready_state")
-                add("document_changed")
-                add("url_changed")
-                add("delay")
-            })
-        })
-        put("selector", buildJsonObject {
-            put("type", "string")
-            put("description", "selector or target ref to wait for when condition=selector")
-        })
-        put("text", buildJsonObject {
-            put("type", "string")
-            put("description", "visible page text to wait for when condition=text")
-        })
-        put("url_contains", buildJsonObject {
-            put("type", "string")
-            put("description", "URL fragment to wait for without returning query values")
-        })
-        put("before_document_id", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional document identity captured before the action; used with condition=document_changed")
-        })
-        put("before_url", buildJsonObject {
-            put("type", "string")
-            put("description", "Optional redacted URL captured before the action; used with condition=url_changed. Prefer the URL revision from wm_state or wm_observe when same-document query or hash changes matter.")
-        })
-        put("before_url_revision", buildJsonObject {
-            put("type", "integer")
-            put("description", "Optional URL revision captured from wm_state or wm_observe before the action; with before_document_id, detects same-document URL, query, or hash changes without exposing the raw URL")
-        })
-        put("before_dom_revision", buildJsonObject {
-            put("type", "integer")
-            put("description", "Optional DOM revision captured from wm_state or wm_observe before the action; used as page-change evidence with require_page_change")
-        })
-        put("require_page_change", buildJsonObject {
-            put("type", "boolean")
-            put("description", "Require a new document, URL revision, or DOM revision in addition to the condition. A revision change is observation evidence and does not by itself verify the business goal.")
-        })
-        put("ready_state", buildJsonObject {
-            put("type", "string")
-            put("description", "document ready state to wait for; interactive or complete")
-            put("enum", buildJsonArray {
-                add("interactive")
-                add("complete")
-            })
-        })
-        put("stable_ms", buildJsonObject {
-            put("type", "integer")
-            put("description", "required unchanged DOM interval for dom_stable, clamped by iOS")
-        })
-        put("timeout_ms", buildJsonObject {
-            put("type", "integer")
-            put("description", "bounded deadline in milliseconds, clamped to 100...30000 by iOS")
-        })
+        strProp("condition", "Observable condition; defaults to dom_stable. document_changed and url_changed wait for a new page identity; ready_state and dom_stable report readiness only and cannot verify an action goal.", enum = listOf("dom_stable", "selector", "text", "url_contains", "ready_state", "document_changed", "url_changed", "delay"))
+        strProp("selector", "selector or target ref to wait for when condition=selector")
+        strProp("text", "visible page text to wait for when condition=text")
+        strProp("url_contains", "URL fragment to wait for without returning query values")
+        strProp("before_document_id", "Optional document identity captured before the action; used with condition=document_changed")
+        strProp("before_url", "Optional redacted URL captured before the action; used with condition=url_changed. Prefer the URL revision from wm_state or wm_observe when same-document query or hash changes matter.")
+        intProp("before_url_revision", "Optional URL revision captured from wm_state or wm_observe before the action; with before_document_id, detects same-document URL, query, or hash changes without exposing the raw URL")
+        intProp("before_dom_revision", "Optional DOM revision captured from wm_state or wm_observe before the action; used as page-change evidence with require_page_change")
+        boolProp("require_page_change", "Require a new document, URL revision, or DOM revision in addition to the condition. A revision change is observation evidence and does not by itself verify the business goal.")
+        strProp("ready_state", "document ready state to wait for; interactive or complete", enum = listOf("interactive", "complete"))
+        intProp("stable_ms", "required unchanged DOM interval for dom_stable, clamped by iOS")
+        intProp("timeout_ms", "bounded deadline in milliseconds, clamped to 100...30000 by iOS")
     }
-)
 
-private fun subAgentReportParameters(): InputSchema = InputSchema.Obj(
-    properties = buildJsonObject {
-        put("summary", buildJsonObject {
-            put("type", "string")
-            put("description", "Concise final summary")
-        })
-        put("findings", buildJsonObject {
-            put("type", "array")
-            put("description", "Key findings")
-            put("items", buildJsonObject { put("type", "string") })
-        })
-        put("evidence", buildJsonObject {
-            put("type", "array")
-            put("description", "Evidence or source references")
-            put("items", buildJsonObject { put("type", "string") })
-        })
-        put("risks", buildJsonObject {
-            put("type", "array")
-            put("description", "Risks, uncertainty, or limitations")
-            put("items", buildJsonObject { put("type", "string") })
-        })
-        put("recommended_next_steps", buildJsonObject {
-            put("type", "array")
-            put("description", "Recommended next steps")
-            put("items", buildJsonObject { put("type", "string") })
-        })
-        put("confidence", buildJsonObject {
-            put("type", "number")
-            put("description", "Confidence from 0 to 1")
-        })
+private fun subAgentReportParameters(): InputSchema = objSchema {
+        strProp("summary", "Concise final summary")
+        strArrProp("findings", "Key findings")
+        strArrProp("evidence", "Evidence or source references")
+        strArrProp("risks", "Risks, uncertainty, or limitations")
+        strArrProp("recommended_next_steps", "Recommended next steps")
+        numProp("confidence", "Confidence from 0 to 1")
     }
-)
 
 @Serializable
 sealed class InputSchema {
@@ -4036,3 +2702,72 @@ private val inputSchemaJson = Json
  */
 fun Tool.parametersJsonSchema(): String? =
     parameters()?.let { inputSchemaJson.encodeToString(InputSchema.serializer(), it) }
+
+
+internal fun objSchema(
+    required: List<String>? = null,
+    additionalProperties: Boolean? = null,
+    block: JsonObjectBuilder.() -> Unit,
+): InputSchema = InputSchema.Obj(
+    properties = buildJsonObject(block),
+    required = required,
+    additionalProperties = additionalProperties,
+)
+
+internal fun JsonObjectBuilder.schemaProp(
+    name: String,
+    type: String,
+    desc: String? = null,
+    enum: List<String>? = null,
+    intEnum: List<Int>? = null,
+    min: Int? = null,
+    max: Int? = null,
+    minLength: Int? = null,
+    maxLength: Int? = null,
+    minItems: Int? = null,
+    maxItems: Int? = null,
+    defaultStr: String? = null,
+    defaultInt: Int? = null,
+    defaultBool: Boolean? = null,
+    itemType: String? = null,
+    itemEnum: List<String>? = null,
+    extra: (JsonObjectBuilder.() -> Unit)? = null,
+) {
+    put(name, buildJsonObject {
+        put("type", type)
+        if (desc != null) put("description", desc)
+        if (min != null) put("minimum", min)
+        if (max != null) put("maximum", max)
+        if (minLength != null) put("minLength", minLength)
+        if (maxLength != null) put("maxLength", maxLength)
+        if (minItems != null) put("minItems", minItems)
+        if (maxItems != null) put("maxItems", maxItems)
+        if (enum != null) put("enum", buildJsonArray { enum.forEach(::add) })
+        if (intEnum != null) put("enum", buildJsonArray { intEnum.forEach(::add) })
+        if (defaultStr != null) put("default", defaultStr)
+        if (defaultInt != null) put("default", defaultInt)
+        if (defaultBool != null) put("default", defaultBool)
+        if (itemType != null) {
+            put("items", buildJsonObject {
+                put("type", itemType)
+                if (itemEnum != null) put("enum", buildJsonArray { itemEnum.forEach(::add) })
+            })
+        }
+        extra?.invoke(this)
+    })
+}
+
+internal fun JsonObjectBuilder.strProp(name: String, desc: String? = null, enum: List<String>? = null, minLength: Int? = null, maxLength: Int? = null, default: String? = null) =
+    schemaProp(name, "string", desc, enum = enum, minLength = minLength, maxLength = maxLength, defaultStr = default)
+
+internal fun JsonObjectBuilder.intProp(name: String, desc: String? = null, min: Int? = null, max: Int? = null, enum: List<Int>? = null, default: Int? = null) =
+    schemaProp(name, "integer", desc, intEnum = enum, min = min, max = max, defaultInt = default)
+
+internal fun JsonObjectBuilder.numProp(name: String, desc: String? = null, min: Int? = null, max: Int? = null) =
+    schemaProp(name, "number", desc, min = min, max = max)
+
+internal fun JsonObjectBuilder.boolProp(name: String, desc: String? = null, default: Boolean? = null) =
+    schemaProp(name, "boolean", desc, defaultBool = default)
+
+internal fun JsonObjectBuilder.strArrProp(name: String, desc: String? = null, itemEnum: List<String>? = null, minItems: Int? = null, maxItems: Int? = null) =
+    schemaProp(name, "array", desc, minItems = minItems, maxItems = maxItems, itemType = "string", itemEnum = itemEnum)

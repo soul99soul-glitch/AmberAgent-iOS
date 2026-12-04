@@ -582,57 +582,6 @@ struct ChatTaskGroupDetailSheet: View {
         }
     }
 
-    private var reasoningDisclosureSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                withAnimation(.snappy(duration: 0.22)) {
-                    showsReasoningDetails.toggle()
-                }
-            } label: {
-                HStack {
-                    Label(
-                        IOSAppLocalization.string("诊断：内部思考记录", defaultValue: "诊断：内部思考记录"),
-                        systemImage: "brain"
-                    )
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(AmberTheme.muted)
-
-                    Spacer()
-
-                    Text("\(segment.reasonings.count) 段")
-                        .font(.caption2)
-                        .foregroundStyle(AmberTheme.muted2)
-
-                    Image(systemName: showsReasoningDetails ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(AmberTheme.muted)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(AmberTheme.surface.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            .buttonStyle(.plain)
-
-            if showsReasoningDetails {
-                ForEach(segment.reasonings) { entry in
-                    VStack(alignment: .leading, spacing: 4) {
-                        if let seconds = entry.durationSeconds {
-                            Text(String(format: "思考耗时 %.1f 秒", seconds))
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(AmberTheme.muted)
-                        }
-                        Text(entry.text)
-                            .font(.caption)
-                            .foregroundStyle(AmberTheme.foreground2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(12)
-                    .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-            }
-        }
-    }
-
     private func stepStatusIcon(for state: ChatToolStepState) -> String {
         switch state {
         case .done: return "checkmark.circle.fill"

@@ -40,41 +40,36 @@ struct ThinkingOrbView: UIViewRepresentable {
     }
 }
 
-// MARK: - UIKit canvas
+// MARK: - Shared CADisplayLink UIKit canvas base
 
 /// Weak proxy breaks the CADisplayLink → target retain cycle. If the view
 /// is deallocated without didMoveToWindow(nil) firing (SwiftUI edge case),
 /// the next tick sees a nil weak ref and self-invalidates.
 @MainActor
-private final class OrbLinkProxy: NSObject {
-    weak var view: OrbCanvasView?
-    init(_ v: OrbCanvasView) { view = v }
+private final class AmberDisplayLinkProxy: NSObject {
+    weak var view: AmberDisplayLinkCanvasView?
+    init(_ view: AmberDisplayLinkCanvasView) { self.view = view }
     @objc func tick(_ link: CADisplayLink) {
-        guard let v = view else { link.invalidate(); return }
-        v.tickFromProxy()
+        guard let view else { link.invalidate(); return }
+        view.tickFromProxy()
     }
 }
 
+/// Base UIKit canvas with 24–30 fps `CADisplayLink` scheduling, scene
+/// background/foreground pause gating, and hidden/alpha/window throttling.
+/// Shared by `OrbCanvasView` and `IslandGlowCanvasView`.
 @MainActor
-final class OrbCanvasView: UIView {
-    private var resolved: OrbResolved?
-    // SwiftUI may call updateUIView for every unrelated state change in the
-    // containing chat. Keep the preset identity separately so those updates
-    // do not rebuild and compare the option dictionary on every pass.
-    private var configuredState: OrbState?
-    private var configuredPreset: OrbPreset?
-    private var effSpeed: Double = 1
-    private var isDark = false
-    private var isReduceMotion = false
-    private var isPaused = false
+class AmberDisplayLinkCanvasView: UIView {
+    var isPaused = false
+    var isReduceMotion = false
     private var isSceneBackgrounded = false
     private var displayLink: CADisplayLink?
-    private var configuredSize: CGFloat = 24
-    private var scratch = OrbScratch()
 
     var isDisplayLinkRunningForTesting: Bool {
         displayLink != nil && displayLink?.isPaused == false
     }
+
+    var shouldAnimateDisplayLink: Bool { true }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -90,6 +85,82 @@ final class OrbCanvasView: UIView {
     deinit {
         NotificationCenter.default.removeObserver(self)
     }
+
+    func updateDisplayLinkRunning() {
+        let shouldRun = shouldAnimateDisplayLink
+            && !isPaused && !isReduceMotion && !isSceneBackgrounded
+            && window != nil && !isHidden && alpha > 0.01
+        if shouldRun {
+            if displayLink == nil {
+                let proxy = AmberDisplayLinkProxy(self)
+                let link = CADisplayLink(target: proxy, selector: #selector(AmberDisplayLinkProxy.tick(_:)))
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
+                link.add(to: .main, forMode: .common)
+                displayLink = link
+            } else {
+                displayLink?.isPaused = false
+            }
+        } else {
+            displayLink?.isPaused = true
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        NotificationCenter.default.removeObserver(self, name: UIScene.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: UIScene.willEnterForegroundNotification, object: nil)
+        if let window {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(handleSceneDidEnterBackground(_:)),
+                name: UIScene.didEnterBackgroundNotification, object: nil
+            )
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(handleSceneWillEnterForeground(_:)),
+                name: UIScene.willEnterForegroundNotification, object: nil
+            )
+            isSceneBackgrounded = window.windowScene?.activationState == .background
+            updateDisplayLinkRunning()
+            setNeedsDisplay()
+        } else {
+            isSceneBackgrounded = false
+            displayLink?.invalidate()
+            displayLink = nil
+        }
+    }
+
+    @objc private func handleSceneDidEnterBackground(_ notification: Notification) {
+        if let scene = notification.object as? UIScene, let myScene = window?.windowScene, scene !== myScene { return }
+        isSceneBackgrounded = true
+        updateDisplayLinkRunning()
+    }
+
+    @objc private func handleSceneWillEnterForeground(_ notification: Notification) {
+        if let scene = notification.object as? UIScene, let myScene = window?.windowScene, scene !== myScene { return }
+        isSceneBackgrounded = false
+        updateDisplayLinkRunning()
+        if window != nil { setNeedsDisplay() }
+    }
+
+    override var isHidden: Bool { didSet { updateDisplayLinkRunning() } }
+    override var alpha: CGFloat { didSet { updateDisplayLinkRunning() } }
+
+    @objc func tickFromProxy() { setNeedsDisplay() }
+}
+
+// MARK: - UIKit canvas
+
+@MainActor
+final class OrbCanvasView: AmberDisplayLinkCanvasView {
+    private var resolved: OrbResolved?
+    // SwiftUI may call updateUIView for every unrelated state change in the
+    // containing chat. Keep the preset identity separately so those updates
+    // do not rebuild and compare the option dictionary on every pass.
+    private var configuredState: OrbState?
+    private var configuredPreset: OrbPreset?
+    private var effSpeed: Double = 1
+    private var isDark = false
+    private var configuredSize: CGFloat = 24
+    private var scratch = OrbScratch()
 
     override var intrinsicContentSize: CGSize {
         CGSize(width: configuredSize, height: configuredSize)
@@ -121,7 +192,7 @@ final class OrbCanvasView: UIView {
         isReduceMotion = reduceMotion
 
         if configChanged || sizeChanged || motionChanged || pausedChanged {
-            updateRunning()
+            updateDisplayLinkRunning()
             if sizeChanged { invalidateIntrinsicContentSize() }
             setNeedsDisplay()
         } else if darkChanged {
@@ -129,91 +200,12 @@ final class OrbCanvasView: UIView {
         }
     }
 
-    // MARK: Display link lifecycle
-
-    private func updateRunning() {
-        let shouldRun = !isPaused && !isReduceMotion && !isSceneBackgrounded && window != nil && !isHidden && alpha > 0.01
-        if shouldRun {
-            if displayLink == nil {
-                let proxy = OrbLinkProxy(self)
-                let link = CADisplayLink(target: proxy, selector: #selector(OrbLinkProxy.tick(_:)))
-                // 24pt decorative animation: 30fps is visually identical to
-                // 120fps on ProMotion and cuts CPU by 4x.
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
-                link.add(to: .main, forMode: .common)
-                displayLink = link
-            } else {
-                displayLink?.isPaused = false
-            }
-        } else {
-            displayLink?.isPaused = true
-        }
-    }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        NotificationCenter.default.removeObserver(self, name: UIScene.didEnterBackgroundNotification, object: nil)
-        NotificationCenter.default.removeObserver(self, name: UIScene.willEnterForegroundNotification, object: nil)
-        if let window {
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(handleSceneDidEnterBackground(_:)),
-                name: UIScene.didEnterBackgroundNotification, object: nil
-            )
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(handleSceneWillEnterForeground(_:)),
-                name: UIScene.willEnterForegroundNotification, object: nil
-            )
-            isSceneBackgrounded = window.windowScene?.activationState == .background
-            updateRunning()
-            setNeedsDisplay()
-        } else {
-            isSceneBackgrounded = false
-            displayLink?.invalidate()
-            displayLink = nil
-        }
-    }
-
-    @objc private func handleSceneDidEnterBackground(_ notification: Notification) {
-        if let scene = notification.object as? UIScene, let myScene = window?.windowScene, scene !== myScene {
-            return
-        }
-        isSceneBackgrounded = true
-        updateRunning()
-    }
-
-    @objc private func handleSceneWillEnterForeground(_ notification: Notification) {
-        if let scene = notification.object as? UIScene, let myScene = window?.windowScene, scene !== myScene {
-            return
-        }
-        isSceneBackgrounded = false
-        updateRunning()
-        if window != nil { setNeedsDisplay() }
-    }
-
-    override var isHidden: Bool {
-        didSet { updateRunning() }
-    }
-
-    override var alpha: CGFloat {
-        didSet { updateRunning() }
-    }
-
-    @objc func tickFromProxy() {
-        setNeedsDisplay()
-    }
-
     // MARK: Drawing
 
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext(),
               let resolved else { return }
-        let s = Double(configuredSize)
-        let t: Double
-        if isReduceMotion {
-            t = 0.6   // static representative frame, matches reference
-        } else {
-            t = CACurrentMediaTime() * effSpeed
-        }
-        orbDraw(resolved, ctx, size: s, t: t, dark: isDark, scratch: &scratch)
+        let t = isReduceMotion ? 0.6 : CACurrentMediaTime() * effSpeed
+        orbDraw(resolved, ctx, size: Double(configuredSize), t: t, dark: isDark, scratch: &scratch)
     }
 }

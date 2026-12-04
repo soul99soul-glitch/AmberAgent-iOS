@@ -542,11 +542,6 @@ final class AmberHubStore {
         bindConversation(conversationId, toHub: hubId)
     }
 
-    func assignTask(_ taskId: String, toHub hubId: String?) {
-        guard let hubId else { return }
-        bindTask(taskId, toHub: hubId)
-    }
-
     func subtitle(
         for hub: AmberHubItem,
         conversations: [ConversationSummary],
@@ -588,24 +583,6 @@ final class AmberHubStore {
         return hub
     }
 
-    @discardableResult
-    func promoteCollectionToHub(_ collection: AmberSmartCollectionItem) -> AmberHubItem {
-        smartCollections.removeAll { $0.id == collection.id }
-        let hub = AmberHubItem(
-            title: collection.title,
-            thesis: collection.digest,
-            template: collection.template,
-            memoryPolicy: collection.promotionMemoryPolicy ?? .sharedWithGlobal,
-            pinnedSupertags: [collection.primaryTag],
-            conversationIds: collection.conversationIds,
-            memoryCountHint: max(collection.memoryCount, collection.itemCount)
-        )
-        hubs.insert(hub, at: 0)
-        activeHubId = hub.id
-        persistState()
-        return hub
-    }
-
     func bindConversation(_ conversationId: String, toHub hubId: String) {
         guard let idx = hubs.firstIndex(where: { $0.id == hubId }) else { return }
         if !hubs[idx].conversationIds.contains(conversationId) {
@@ -622,15 +599,6 @@ final class AmberHubStore {
             hubs[idx].updatedAtMs = Int64(Date().timeIntervalSince1970 * 1_000)
             persistState()
         }
-    }
-
-    func dismissCollection(id: String) {
-        if let removed = smartCollections.first(where: { $0.id == id }) {
-            negativeTagStoplist.insert(removed.primaryTag.lowercased())
-            defaults.set(Array(negativeTagStoplist), forKey: Keys.negativeTags)
-        }
-        smartCollections.removeAll { $0.id == id }
-        persistState()
     }
 
     /// Synthesizes a clean, honest second-line subtitle for a Hub card (`ios-argon-03-hubs-sheet.png`).
@@ -705,54 +673,6 @@ final class AmberHubStore {
             return hub.thesis.isEmpty ? "长期空间 · 记忆与任务归拢" : hub.thesis
         }
         return parts.joined(separator: " · ")
-    }
-
-    /// Refreshes discovered Smart Collections from real conversation summaries without inventing fake items
-    /// when the user already has seeded collections.
-    func syncCollectionsFromConversations(_ summaries: [ConversationSummary]) {
-        guard smartCollections.isEmpty, hubs.isEmpty else { return }
-        var buckets: [String: [ConversationSummary]] = [:]
-        for summary in summaries {
-            let title = summary.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty else { continue }
-            let category = Self.inferClusterTopic(from: title)
-            guard let category, !negativeTagStoplist.contains(category.tag.lowercased()) else { continue }
-            buckets[category.title, default: []].append(summary)
-        }
-        var discovered: [AmberSmartCollectionItem] = []
-        for (clusterTitle, items) in buckets where items.count >= 2 {
-            discovered.append(
-                AmberSmartCollectionItem(
-                    id: "cluster-\(AmberHubItem.makeSlug(from: clusterTitle))",
-                    title: clusterTitle,
-                    primaryTag: "#\(clusterTitle)",
-                    itemCount: items.count,
-                    conversationIds: items.map { $0.id.toHexDashString() },
-                    memoryCount: 0,
-                    digest: "自动聚合 \(items.count) 段相关话题",
-                    template: .general,
-                    promotionSuggested: items.count >= 3
-                )
-            )
-        }
-        if !discovered.isEmpty {
-            smartCollections = discovered.sorted { $0.itemCount > $1.itemCount }
-            persistState()
-        }
-    }
-
-    private static func inferClusterTopic(from title: String) -> (title: String, tag: String)? {
-        let lower = title.lowercased()
-        if lower.contains("ssh") || lower.contains("跳板") || lower.contains("服务器") {
-            return ("SSH 运维", "#ops/ssh")
-        }
-        if lower.contains("京都") || lower.contains("旅行") || lower.contains("行程") || lower.contains("出差") {
-            return ("京都旅行", "#life/trip")
-        }
-        if lower.contains("模型") || lower.contains("训练") || lower.contains("视频") || lower.contains("检测") {
-            return ("机房视觉检测", "#dev/vision")
-        }
-        return nil
     }
 
     func replaceForPreview(

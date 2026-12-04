@@ -71,21 +71,6 @@ struct IOSSSHKeyMetadata: Codable, Identifiable, Equatable, Sendable {
         let date = Date(timeIntervalSince1970: TimeInterval(createdAt) / 1000.0)
         return ISO8601DateFormatter().string(from: date)
     }
-
-    func toToolDictionary() -> [String: Any] {
-        [
-            "id": id,
-            "name": name,
-            "algorithm": algorithm,
-            "fingerprint_sha256": fingerprintSHA256,
-            "public_key_openssh": publicKeyOpenSSH,
-            "origin": origin.rawValue,
-            "protection": protection.rawValue,
-            "has_passphrase": hasPassphrase,
-            "require_user_presence": requireUserPresence,
-            "created_at": createdAtISO8601,
-        ]
-    }
 }
 
 #if canImport(NIOSSH)

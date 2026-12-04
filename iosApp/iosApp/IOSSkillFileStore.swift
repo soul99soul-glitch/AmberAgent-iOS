@@ -570,108 +570,50 @@ struct IOSSkillFileStore {
     }
 
     private func stageLivePackage(_ package: IOSSkillPackage) throws -> URL {
-        try fileManager.createDirectory(at: skillsDirectory, withIntermediateDirectories: true)
-        let stagingDirectory = skillsDirectory.appendingPathComponent(
-            ".\(package.name)-staging-\(UUID().uuidString)",
-            isDirectory: true
-        )
-        try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-        var shouldRemoveStaging = true
-        defer {
-            if shouldRemoveStaging {
-                try? fileManager.removeItem(at: stagingDirectory)
-            }
-        }
-        try writePackageFiles(package.files, to: stagingDirectory)
-        shouldRemoveStaging = false
-        return stagingDirectory
+        try IOSAtomicPackageSlotOps.stageDirectory(
+            in: skillsDirectory,
+            name: package.name,
+            fileManager: fileManager
+        ) { try writePackageFiles(package.files, to: $0) }
     }
 
     private func promoteStagedLivePackage(_ stagingDirectory: URL, name: String) throws {
-        let liveDirectory = try resolveSkillDirectory(name: name)
-        if fileManager.fileExists(atPath: liveDirectory.path) {
-            _ = try fileManager.replaceItemAt(
-                liveDirectory,
-                withItemAt: stagingDirectory,
-                backupItemName: nil,
-                options: []
-            )
-        } else {
-            try fileManager.moveItem(at: stagingDirectory, to: liveDirectory)
-        }
+        try IOSAtomicPackageSlotOps.promote(
+            stagingDirectory: stagingDirectory,
+            to: try resolveSkillDirectory(name: name),
+            fileManager: fileManager
+        )
     }
 
     private func backupPreviousSlotIfPresent(name: String) throws -> URL? {
-        let slotDirectory = previousSlotDirectory(name: name)
-        guard fileManager.fileExists(atPath: slotDirectory.path) else { return nil }
-        try fileManager.createDirectory(at: previousDirectory, withIntermediateDirectories: true)
-        let backupDirectory = previousDirectory.appendingPathComponent(
-            ".\(name)-backup-\(UUID().uuidString)",
-            isDirectory: true
+        try IOSAtomicPackageSlotOps.backupPreviousSlotIfPresent(
+            previousDirectory: previousDirectory,
+            slotDirectory: previousSlotDirectory(name: name),
+            name: name,
+            fileManager: fileManager
         )
-        try fileManager.moveItem(at: slotDirectory, to: backupDirectory)
-        return backupDirectory
     }
 
     private func restorePreviousSlot(name: String, from backupDirectory: URL?) throws {
-        let slotDirectory = previousSlotDirectory(name: name)
-        if let backupDirectory {
-            if fileManager.fileExists(atPath: slotDirectory.path) {
-                _ = try fileManager.replaceItemAt(
-                    slotDirectory,
-                    withItemAt: backupDirectory,
-                    backupItemName: nil,
-                    options: []
-                )
-            } else {
-                try fileManager.moveItem(at: backupDirectory, to: slotDirectory)
-            }
-        } else if fileManager.fileExists(atPath: slotDirectory.path) {
-            try fileManager.removeItem(at: slotDirectory)
-        }
+        try IOSAtomicPackageSlotOps.restorePreviousSlot(
+            slotDirectory: previousSlotDirectory(name: name),
+            from: backupDirectory,
+            fileManager: fileManager
+        )
     }
 
     private func publishPreviousSlot(
         manifest: IOSSkillPreviousManifest,
         base: IOSSkillPackage?
     ) throws {
-        try fileManager.createDirectory(at: previousDirectory, withIntermediateDirectories: true)
-        let slotDirectory = previousSlotDirectory(name: manifest.name)
-        let stagingDirectory = previousDirectory.appendingPathComponent(
-            ".\(manifest.name)-staging-\(UUID().uuidString)",
-            isDirectory: true
+        try IOSAtomicPackageSlotOps.publishPreviousSlot(
+            previousDirectory: previousDirectory,
+            slotDirectory: previousSlotDirectory(name: manifest.name),
+            name: manifest.name,
+            manifest: manifest,
+            fileManager: fileManager,
+            writeBasePackage: base.map { base in { try writePackageFiles(base.files, to: $0) } }
         )
-        try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-        var shouldRemoveStaging = true
-        defer {
-            if shouldRemoveStaging {
-                try? fileManager.removeItem(at: stagingDirectory)
-            }
-        }
-
-        if let base {
-            let packageDirectory = stagingDirectory.appendingPathComponent("package", isDirectory: true)
-            try fileManager.createDirectory(at: packageDirectory, withIntermediateDirectories: true)
-            try writePackageFiles(base.files, to: packageDirectory)
-        }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        try encoder.encode(manifest).write(
-            to: stagingDirectory.appendingPathComponent("manifest.json"),
-            options: .atomic
-        )
-
-        if fileManager.fileExists(atPath: slotDirectory.path) {
-            _ = try fileManager.replaceItemAt(
-                slotDirectory,
-                withItemAt: stagingDirectory,
-                backupItemName: nil,
-                options: []
-            )
-        } else {
-            try fileManager.moveItem(at: stagingDirectory, to: slotDirectory)
-        }
-        shouldRemoveStaging = false
     }
 
     private func writePackageFiles(_ files: [String: Data], to directory: URL) throws {
@@ -856,8 +798,7 @@ struct IOSSkillFileStore {
     }
 
     private static func encodedLength(_ length: Int) -> Data {
-        var value = UInt64(length).bigEndian
-        return Data(bytes: &value, count: MemoryLayout<UInt64>.size)
+        IOSAtomicPackageSlotOps.encodedLength(length)
     }
 
     /// Copies files from an existing package that are absent in `destination`.
@@ -1067,6 +1008,87 @@ struct IOSSkillFileStore {
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
             .replacingOccurrences(of: "\n", with: " ")
+    }
+}
+
+enum IOSAtomicPackageSlotOps {
+    static func stageDirectory(
+        in parentDirectory: URL,
+        name: String,
+        fileManager: FileManager,
+        populate: (URL) throws -> Void
+    ) throws -> URL {
+        try fileManager.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
+        let staging = parentDirectory.appendingPathComponent(".\(name)-staging-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
+        var shouldRemove = true
+        defer { if shouldRemove { try? fileManager.removeItem(at: staging) } }
+        try populate(staging)
+        shouldRemove = false
+        return staging
+    }
+
+    static func promote(stagingDirectory: URL, to targetDirectory: URL, fileManager: FileManager) throws {
+        if fileManager.fileExists(atPath: targetDirectory.path) {
+            _ = try fileManager.replaceItemAt(
+                targetDirectory,
+                withItemAt: stagingDirectory,
+                backupItemName: nil,
+                options: []
+            )
+        } else {
+            try fileManager.moveItem(at: stagingDirectory, to: targetDirectory)
+        }
+    }
+
+    static func backupPreviousSlotIfPresent(
+        previousDirectory: URL,
+        slotDirectory: URL,
+        name: String,
+        fileManager: FileManager
+    ) throws -> URL? {
+        guard fileManager.fileExists(atPath: slotDirectory.path) else { return nil }
+        try fileManager.createDirectory(at: previousDirectory, withIntermediateDirectories: true)
+        let backup = previousDirectory.appendingPathComponent(".\(name)-backup-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.moveItem(at: slotDirectory, to: backup)
+        return backup
+    }
+
+    static func restorePreviousSlot(slotDirectory: URL, from backupDirectory: URL?, fileManager: FileManager) throws {
+        if let backupDirectory {
+            try promote(stagingDirectory: backupDirectory, to: slotDirectory, fileManager: fileManager)
+        } else if fileManager.fileExists(atPath: slotDirectory.path) {
+            try fileManager.removeItem(at: slotDirectory)
+        }
+    }
+
+    static func publishPreviousSlot<Manifest: Encodable>(
+        previousDirectory: URL,
+        slotDirectory: URL,
+        name: String,
+        manifest: Manifest,
+        fileManager: FileManager,
+        writeBasePackage: ((URL) throws -> Void)?
+    ) throws {
+        let staging = try stageDirectory(in: previousDirectory, name: name, fileManager: fileManager) { dir in
+            if let writeBasePackage {
+                let packageDir = dir.appendingPathComponent("package", isDirectory: true)
+                try fileManager.createDirectory(at: packageDir, withIntermediateDirectories: true)
+                try writeBasePackage(packageDir)
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            try encoder.encode(manifest).write(to: dir.appendingPathComponent("manifest.json"), options: .atomic)
+        }
+        var shouldRemove = true
+        defer { if shouldRemove { try? fileManager.removeItem(at: staging) } }
+        try promote(stagingDirectory: staging, to: slotDirectory, fileManager: fileManager)
+        shouldRemove = false
+    }
+
+    static func encodedLength(_ length: Int) -> Data {
+        var value = UInt64(length).bigEndian
+        return Data(bytes: &value, count: MemoryLayout<UInt64>.size)
     }
 }
 
