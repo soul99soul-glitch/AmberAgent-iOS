@@ -768,3 +768,219 @@ private extension String {
     }
 }
 
+
+enum CouncilModelConnectivityViewState {
+    case idle
+    case testing
+    case results([IOSCouncilModelConnectivityResult])
+    case failure(String)
+
+    var isTesting: Bool {
+        if case .testing = self { return true }
+        return false
+    }
+
+    var summary: String {
+        switch self {
+        case .idle: "未测试"
+        case .testing: "测试中"
+        case .results(let results): "\(results.filter(\.isReachable).count)/\(results.count) 可用"
+        case .failure: "失败"
+        }
+    }
+}
+
+struct IOSCouncilModelConnectivityResult: Identifiable, Equatable {
+    let configuredModelId: String
+    let effectiveModelId: String
+    let errorMessage: String?
+
+    var id: String { configuredModelId }
+    var isReachable: Bool { errorMessage == nil }
+
+    var detail: String {
+        let route = configuredModelId == effectiveModelId
+            ? effectiveModelId
+            : "\(effectiveModelId)（实际回退）"
+        if let errorMessage {
+            return "\(route) · \(errorMessage)"
+        }
+        return "\(route) · 可用"
+    }
+}
+
+enum IOSCouncilModelConnectivityError: LocalizedError, Equatable {
+    case currentModelUnavailable(String)
+    case timedOut(String)
+    case emptyOutput(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .currentModelUnavailable(let modelId): "当前服务商中找不到当前模型 \(modelId)。"
+        case .timedOut(let modelId): "\(modelId) 在 20 秒内没有完成测试。"
+        case .emptyOutput(let modelId): "\(modelId) 返回了空内容。"
+        }
+    }
+}
+
+@MainActor
+final class IOSCouncilModelConnectivityTester {
+    private let streamer: any IOSCouncilTextStreaming
+    private let timeoutNanoseconds: UInt64
+
+    init(
+        streamer: any IOSCouncilTextStreaming = IOSCouncilTextStreamer(),
+        timeoutNanoseconds: UInt64 = 20_000_000_000
+    ) {
+        self.streamer = streamer
+        self.timeoutNanoseconds = timeoutNanoseconds
+    }
+
+    func test(
+        settings: IOSCouncilRoomSettings,
+        dynamicSeatGeneration: Bool,
+        providerSetting: ProviderSetting,
+        currentModelId: String
+    ) async throws -> [IOSCouncilModelConnectivityResult] {
+        let chatModels = providerSetting.models.filter { $0.type == ModelType.chat }
+        guard let currentModel = chatModels.first(where: { $0.modelId == currentModelId }) else {
+            throw IOSCouncilModelConnectivityError.currentModelUnavailable(currentModelId)
+        }
+        let supportedIds = Set(chatModels.map(\.modelId))
+        let normalized = settings.normalized(currentModelId: currentModelId)
+        let configuredIds = Self.configuredModelIds(
+            settings: normalized,
+            dynamicSeatGeneration: dynamicSeatGeneration,
+            currentModelId: currentModelId
+        )
+        var outcomes: [String: String?] = [:]
+        var effectiveModels: [String: Model] = [:]
+        for configuredId in configuredIds {
+            let effectiveId = supportedIds.contains(configuredId) ? configuredId : currentModelId
+            effectiveModels[effectiveId] = chatModels.first(where: { $0.modelId == effectiveId }) ?? currentModel
+        }
+
+        for effectiveId in effectiveModels.keys.sorted() {
+            try Task.checkCancellation()
+            guard let model = effectiveModels[effectiveId] else { continue }
+            if let issue = ChatProviderConfiguration.issue(for: model, provider: providerSetting) {
+                outcomes[effectiveId] = issue.message
+                continue
+            }
+            do {
+                let output = try await probe(model: model, providerSetting: providerSetting)
+                outcomes[effectiveId] = output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? IOSCouncilModelConnectivityError.emptyOutput(effectiveId).localizedDescription
+                    : nil
+            } catch is CancellationError {
+                streamer.cancel()
+                throw CancellationError()
+            } catch {
+                outcomes[effectiveId] = error.localizedDescription
+            }
+        }
+
+        return configuredIds.map { configuredId in
+            let effectiveId = supportedIds.contains(configuredId) ? configuredId : currentModelId
+            return IOSCouncilModelConnectivityResult(
+                configuredModelId: configuredId,
+                effectiveModelId: effectiveId,
+                errorMessage: outcomes[effectiveId] ?? nil
+            )
+        }
+    }
+
+    static func configuredModelIds(
+        settings: IOSCouncilRoomSettings,
+        dynamicSeatGeneration: Bool,
+        currentModelId: String
+    ) -> [String] {
+        let seats = dynamicSeatGeneration ? [] : settings.defaultSeats(currentModelId: currentModelId)
+        var seen = Set<String>()
+        return ([settings.host.modelId] + seats.map(\.modelId)).compactMap { rawId in
+            let modelId = rawId.trimmingCharacters(in: .whitespacesAndNewlines).trimmedOr(currentModelId)
+            return seen.insert(modelId).inserted ? modelId : nil
+        }
+    }
+
+    private func probe(model: Model, providerSetting: ProviderSetting) async throws -> String {
+        let params = TextGenerationParams(
+            model: model,
+            temperature: nil,
+            topP: nil,
+            maxTokens: KotlinInt(value: 16),
+            tools: [],
+            reasoningLevel: .off,
+            customHeaders: model.customHeaders,
+            customBody: model.customBodies
+        )
+        let messages = [UIMessage.companion.user(prompt: "只回复 OK")]
+        let timeoutNanoseconds = timeoutNanoseconds
+        let modelId = model.modelId
+        let operation = IOSCouncilModelProbeOperation(
+            streamer: streamer,
+            providerSetting: providerSetting,
+            messages: messages,
+            params: params
+        )
+        do {
+            return try await withThrowingTaskGroup(of: String.self) { group in
+                group.addTask {
+                    try await operation.run()
+                }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: timeoutNanoseconds)
+                    throw IOSCouncilModelConnectivityError.timedOut(modelId)
+                }
+                do {
+                    guard let result = try await group.next() else {
+                        throw IOSCouncilModelConnectivityError.timedOut(modelId)
+                    }
+                    group.cancelAll()
+                    return result
+                } catch {
+                    group.cancelAll()
+                    operation.cancel()
+                    throw error
+                }
+            }
+        } catch {
+            streamer.cancel()
+            throw error
+        }
+    }
+}
+
+@MainActor
+private final class IOSCouncilModelProbeOperation {
+    private let streamer: any IOSCouncilTextStreaming
+    private let providerSetting: ProviderSetting
+    private let messages: [UIMessage]
+    private let params: TextGenerationParams
+
+    init(
+        streamer: any IOSCouncilTextStreaming,
+        providerSetting: ProviderSetting,
+        messages: [UIMessage],
+        params: TextGenerationParams
+    ) {
+        self.streamer = streamer
+        self.providerSetting = providerSetting
+        self.messages = messages
+        self.params = params
+    }
+
+    func run() async throws -> String {
+        try await streamer.streamText(
+            providerSetting: providerSetting,
+            messages: messages,
+            params: params,
+            onUpdate: { _, _ in }
+        )
+    }
+
+    func cancel() {
+        streamer.cancel()
+    }
+}
+

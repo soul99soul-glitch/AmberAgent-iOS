@@ -640,25 +640,6 @@ struct CloudProactiveCenterView: View {
         }
     }
 
-    private var conversationalCreationBanner: some View {
-        HStack(alignment: .top, spacing: 10) {
-            MacGatewayIconPlate(icon: "sparkles")
-            Text(verbatim: macGatewayL("创建网页监控或 Webhook，可直接在云端对话里告诉 Amber"))
-                .font(.subheadline)
-                .foregroundStyle(AmberTheme.foreground)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(14)
-        .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous)
-                .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.75)
-        }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 8)
-    }
-
     private var deviceContextGentleNotice: some View {
         Text(verbatim: macGatewayL("本机只读摘要共享当前处于关闭状态，如需基于日程或待办的主动提醒，可在上一页按需开启。"))
             .font(.caption)
@@ -1513,24 +1494,6 @@ struct CloudProactiveCenterView: View {
     }
 
     // MARK: - Recent Runs
-
-    private func recentRunsSection(_ runs: [CloudProactiveRunHistoryEntry]) -> some View {
-        VStack(spacing: 0) {
-            AmberSectionLabel(text: "最近运行记录")
-            AmberFormGroup {
-                if runs.isEmpty {
-                    emptyRow(macGatewayL("暂无主动运行记录。"))
-                } else {
-                    ForEach(Array(runs.enumerated()), id: \.element.id) { index, run in
-                        if index > 0 {
-                            MacGatewayRowDivider()
-                        }
-                        recentRunRow(run)
-                    }
-                }
-            }
-        }
-    }
 
     private func recentRunRow(_ run: CloudProactiveRunHistoryEntry) -> some View {
         let outcomeText = CloudProactiveCenterPresentation.outcomeDisplayText(for: run.outcome)

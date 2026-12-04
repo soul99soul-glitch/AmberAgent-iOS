@@ -148,8 +148,6 @@ enum Route: Hashable {
     case workspace
     case memory
     case council
-    case councilSettings
-    case seatEditor
     case subagents
     case subAgentRole(name: String, roleId: String)
     case subAgentConversation(id: String)

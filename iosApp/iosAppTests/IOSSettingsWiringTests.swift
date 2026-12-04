@@ -907,13 +907,8 @@ final class IOSSettingsWiringTests: XCTestCase {
     }
 
     func testCouncilSettingsExposeAnExplicitCurrentModelConnectivityProbe() throws {
-        let settings = try source("iosApp/CouncilSettingsView.swift")
         let runtime = try source("iosApp/Council/CouncilRoomSheets.swift")
 
-        XCTAssertTrue(settings.contains("测试当前议会模型"))
-        XCTAssertTrue(settings.contains("IOSCouncilModelConnectivityTester"))
-        XCTAssertTrue(settings.contains("实际回退"))
-        // 生产入口跳过旧 CouncilView/CouncilSettingsView，活设置 sheet 必须自带连通性预检。
         XCTAssertTrue(runtime.contains("测试当前议会模型"))
         XCTAssertTrue(runtime.contains("IOSCouncilModelConnectivityTester"))
     }

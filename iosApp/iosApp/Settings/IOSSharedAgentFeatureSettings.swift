@@ -19,7 +19,7 @@ extension IOSSharedSettingsStore {
         min(60, max(1, Int(snapshot.agentRuntime.subAgent.timeoutMs / 60_000)))
     }
 
-    var subAgentModelPool: [ApiSubAgentPoolModel] {
+    var subAgentModelPool: [SubAgentPoolModel] {
         snapshot.agentRuntime.subAgent.modelPool
     }
 

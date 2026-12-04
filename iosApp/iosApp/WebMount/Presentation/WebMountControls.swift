@@ -7,22 +7,6 @@ private enum WebMountActionLayout {
     static let glassInteractionSpacing: CGFloat = 8
 }
 
-private struct WebMountBadge: View {
-    let text: String
-    let systemImage: String
-    let tint: Color
-
-    var body: some View {
-        Label(text, systemImage: systemImage)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(tint)
-            .lineLimit(1)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(tint.opacity(0.12), in: Capsule())
-    }
-}
-
 struct WebMountStationRow: View {
     let site: IOSWebMountSite
     let onOpen: () -> Void
