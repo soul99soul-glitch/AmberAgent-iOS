@@ -36,48 +36,13 @@ struct DesktopPendingApprovalsResponse: Codable, Equatable, Sendable {
     var serverTimeMs: Int64
 }
 
-struct DesktopApprovalResolveRequest: Codable, Equatable, Sendable {
-    var decision: String
-    var answer: String? = nil
-    var reason: String? = nil
-    var actorDeviceId: String? = nil
-    var actorPlatform: String? = nil
-    var trustedForeground: Bool? = nil
-    var biometricVerified: Bool? = nil
-}
-
-struct DesktopApprovalResolveResponse: Codable, Equatable, Sendable {
-    var resolved: Bool
-    var id: String
-    var status: String
-}
-
-struct DesktopSyncTodoItem: Codable, Equatable, Sendable, Identifiable {
-    var id: String
-    var title: String
-    var notes: String? = nil
-    var status: String = "open"
-    var dueAtMs: Int64? = nil
-    var priority: Int? = nil
-    var sourceDeviceId: String? = nil
-    var updatedAtMs: Int64
-    var deletedAtMs: Int64? = nil
-}
-
-struct DesktopTodoListResponse: Codable, Equatable, Sendable {
-    var items: [DesktopSyncTodoItem]
-    var serverTimeMs: Int64
-}
-
-struct DesktopTodoBatchRequest: Codable, Equatable, Sendable {
-    var items: [DesktopSyncTodoItem]
-}
-
-struct DesktopTodoBatchResponse: Codable, Equatable, Sendable {
-    var items: [DesktopSyncTodoItem]
-    var mergedCount: Int
-    var serverTimeMs: Int64
-}
+typealias DesktopApprovalResolveRequest = CrossDeviceApprovalResolveRequest
+typealias DesktopApprovalResolveResponse = CrossDeviceApprovalResolveResponse
+typealias DesktopSyncTodoItem = CrossDeviceSyncTodoItem
+typealias DesktopTodoListResponse = CrossDeviceTodoListResponse
+typealias DesktopTodoBatchRequest = CrossDeviceTodoBatchRequest
+typealias DesktopTodoBatchResponse = CrossDeviceTodoBatchResponse
+typealias DesktopRemoteScreenPeekResponse = CrossDeviceRemoteScreenPeekResponse
 
 struct DesktopDeviceContextSnapshotPayload: Encodable, Equatable, Sendable {
     var deviceId: String?
@@ -103,16 +68,6 @@ struct DesktopDeviceContextSnapshotMetadata: Decodable, Equatable, Sendable {
     var batteryPercent: Int?
     var charging: Bool?
     var networkType: String?
-}
-
-struct DesktopRemoteScreenPeekResponse: Decodable, Equatable, Sendable {
-    var status: String
-    var deviceId: String? = nil
-    var deviceName: String? = nil
-    var relayId: String? = nil
-    var mimeType: String? = nil
-    var dataBase64: String? = nil
-    var message: String? = nil
 }
 
 // MARK: - Lightweight macOS Power & Network Probes

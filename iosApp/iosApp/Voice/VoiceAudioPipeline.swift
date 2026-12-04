@@ -1,6 +1,11 @@
 import AVFoundation
+#if os(macOS)
+import CoreAudio
+#endif
 import Foundation
+#if os(iOS)
 import WebRTC
+#endif
 
 /// Lightweight on-device Voice Activity Detector (energy RMS + zero-crossing rate).
 /// Pure value type so barge-in onset (`>= 220ms`) and silence detection are deterministically testable.
@@ -140,19 +145,27 @@ protocol VoiceAudioPipelineControlling: AnyObject {
 }
 
 extension VoiceAudioPipelineControlling {
+    var onSessionInterrupted: ((Bool) -> Void)? { get { nil } set {} }
     func resumeAfterInterruption() async throws {}
+    func toggleSpeakerOverride() {}
 }
 
 /// Native Apple full-duplex voice audio pipeline:
-/// - `AVAudioSession(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker])`
-/// - Enables `setAllowHapticsAndSystemSoundsDuringRecording(true)` so ready chimes & haptics aren't swallowed in recording mode
-/// - `AVAudioEngine` with hardware `setVoiceProcessingEnabled(true)` (AEC + AGC + Noise Suppression)
-/// - Off-main blocking audio session activation so UI tap response stays fluid
-/// - Real-time lightweight energy + ZCR VAD for 220ms barge-in detection
+/// - iOS: `AVAudioSession(.playAndRecord, mode: .voiceChat)` + `AVAudioEngine` Voice Processing IO
+/// - macOS: CoreAudio direct `AVAudioEngine` Voice Processing IO (AEC + AGC + Noise Suppression)
+/// - Off-main blocking audio queue + real-time energy/ZCR VAD for 220ms barge-in detection
 @MainActor
 final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
+    #if os(macOS)
+    private static let audioQueue = DispatchQueue(label: "app.amber.macos.voice.audio", qos: .userInitiated)
+    #endif
+
     static func enqueueAudioWork(_ work: @escaping @Sendable () -> Void) {
+        #if os(iOS)
         BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner(work, {})
+        #else
+        audioQueue.async(execute: work)
+        #endif
     }
 
     var onAudioBuffer: ((AVAudioPCMBuffer) -> Void)?
@@ -274,6 +287,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                         try? existingEngine.inputNode.setVoiceProcessingEnabled(false)
                         engineState.engine = nil
                     }
+                    #if os(iOS)
                     let session = AVAudioSession.sharedInstance()
                     try Self.configureSession(session, preferSpeaker: preferSpeakerSnapshot)
                     // Prevent iOS from swallowing ready tones and sensory feedback while recording.
@@ -281,6 +295,9 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                     try session.setPreferredIOBufferDuration(0.02)
                     try session.setActive(true)
                     BackgroundAudioKeepAlive.recordMediaSessionActivation()
+                    #else
+                    _ = preferSpeakerSnapshot
+                    #endif
                     let audioEngine = AVAudioEngine()
                     let inputNode = audioEngine.inputNode
                     // Hardware AEC + noise suppression via Apple Voice Processing IO.
@@ -289,7 +306,11 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                     _ = audioEngine.mainMixerNode
                     let format = inputNode.outputFormat(forBus: 0)
                     guard format.sampleRate > 0, format.channelCount > 0 else {
+                        #if os(macOS)
+                        throw DesktopRuntimeError.message("未检测到可用的麦克风输入设备，请检查系统声音设置。")
+                        #else
                         throw CocoaError(.featureUnsupported)
+                        #endif
                     }
                     audioEngine.prepare()
                     try audioEngine.start()
@@ -326,8 +347,10 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                 try? existingEngine.inputNode.setVoiceProcessingEnabled(false)
                 engineState.engine = nil
             }
+            #if os(iOS)
             try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(false)
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            #endif
         }
     }
 
@@ -356,6 +379,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         }
     }
 
+    #if os(iOS)
     func toggleSpeakerOverride() {
         guard isRunning, !currentRoute.isHeadworn else { return }
         preferSpeaker.toggle()
@@ -374,6 +398,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         if preferSpeaker { options.insert(.defaultToSpeaker) }
         try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
     }
+    #endif
 
     func playReadyCue() {
         playCue(Self.readyCueWAV, volume: 0.28, hapticFallback: true)
@@ -390,8 +415,14 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         let cueGeneration = generation
         let engineState = engineState
         Self.enqueueAudioWork { [weak self] in
-            if AVAudioSession.sharedInstance().outputVolume > 0.02,
-               let player = try? AVAudioPlayer(data: wavData) {
+            #if os(iOS)
+            let canPlayAudio = AVAudioSession.sharedInstance().outputVolume > 0.02
+            #else
+            let canPlayAudio = true
+            _ = cueGeneration
+            _ = self
+            #endif
+            if canPlayAudio, let player = try? AVAudioPlayer(data: wavData) {
                 player.volume = volume
                 player.prepareToPlay()
                 if player.play() {
@@ -399,12 +430,16 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                     return
                 }
             }
+            #if os(iOS)
             if hapticFallback {
                 Task { @MainActor [weak self] in
                     guard let self, self.isRunning, self.generation == cueGeneration else { return }
                     AmberHaptics.trigger(.lightImpact)
                 }
             }
+            #else
+            _ = hapticFallback
+            #endif
         }
     }
 
@@ -481,6 +516,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     // MARK: - Route & Interruption Observers
 
     private func installObserversIfNeeded(generation: Int) {
+        #if os(iOS)
         guard observerTokens.isEmpty else { return }
         let center = NotificationCenter.default
         observerTokens.append(
@@ -538,6 +574,9 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                 }
             }
         )
+        #else
+        _ = generation
+        #endif
     }
 
     private func pauseEngineForInterruption() {
@@ -583,6 +622,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     }
 
     private func refreshCurrentRoute() {
+        #if os(iOS)
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
         let detected: VoiceAudioRoute
         if outputs.contains(where: { $0.portType == .bluetoothHFP || $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE }) {
@@ -594,11 +634,57 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         } else {
             detected = .receiver
         }
+        #else
+        let detected = Self.detectCoreAudioOutputRoute()
+        #endif
         if detected != currentRoute {
             currentRoute = detected
             onRouteChanged?(detected)
         }
     }
+
+    #if os(macOS)
+    static func detectCoreAudioOutputRoute() -> VoiceAudioRoute {
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var propertySize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &propertySize, &deviceID) == noErr,
+              deviceID != kAudioObjectUnknown else {
+            return .speaker
+        }
+        var transportType: UInt32 = 0
+        var transportSize = UInt32(MemoryLayout<UInt32>.size)
+        var transportAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectGetPropertyData(deviceID, &transportAddress, 0, nil, &transportSize, &transportType) == noErr {
+            if transportType == kAudioDeviceTransportTypeBluetooth || transportType == kAudioDeviceTransportTypeBluetoothLE {
+                return .bluetooth
+            }
+            if transportType == kAudioDeviceTransportTypeUSB {
+                return .headphones
+            }
+        }
+        var dataSource: UInt32 = 0
+        var sourceSize = UInt32(MemoryLayout<UInt32>.size)
+        var sourceAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectGetPropertyData(deviceID, &sourceAddress, 0, nil, &sourceSize, &dataSource) == noErr,
+           dataSource == 0x6864706E {
+            return .headphones
+        }
+        return .speaker
+    }
+    #endif
 
     /// Generates a warm 180ms two-note ascending ready chime in memory (zero bundled sound assets).
     nonisolated static func makeReadyCueWAV() -> Data {
@@ -691,6 +777,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     }
 }
 
+#if os(iOS)
 // MARK: - Unified Lightweight Voice Call Cue Player (WebRTC + Cascaded)
 
 enum VoiceCallCueTone: String, Equatable, Sendable {
@@ -837,3 +924,4 @@ final class VoiceCallCuePlayer: VoiceCallCuePlaying {
         }
     }
 }
+#endif

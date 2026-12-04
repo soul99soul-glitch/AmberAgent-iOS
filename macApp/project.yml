@@ -89,7 +89,9 @@ targets:
       - path: ../iosApp/iosApp/Voice/VoiceCallState.swift
       - path: ../iosApp/iosApp/Voice/VoiceASRService.swift
       - path: ../iosApp/iosApp/Voice/TtsEngineProfile.swift
+      - path: ../iosApp/iosApp/Voice/VoiceAudioPipeline.swift
       - path: ../iosApp/iosApp/Voice/CodexRealtimeSignalingClient.swift
+      - path: ../iosApp/iosApp/Voice/CodexRealtimeVoiceTransport.swift
       - path: ../iosApp/iosApp/Chat/Message/AssistantBubbleSplit.swift
       - path: ../iosApp/iosApp/Chat/Tasks/IOSInlineStatusPacer.swift
       - path: ../iosApp/iosApp/CrossDevice/CrossDeviceUnifiedContractModels.swift
@@ -225,7 +227,9 @@ targets:
       - path: ../iosApp/iosApp/Voice/VoiceCallState.swift
       - path: ../iosApp/iosApp/Voice/VoiceASRService.swift
       - path: ../iosApp/iosApp/Voice/TtsEngineProfile.swift
+      - path: ../iosApp/iosApp/Voice/VoiceAudioPipeline.swift
       - path: ../iosApp/iosApp/Voice/CodexRealtimeSignalingClient.swift
+      - path: ../iosApp/iosApp/Voice/CodexRealtimeVoiceTransport.swift
       - path: ../iosApp/iosApp/Chat/Message/AssistantBubbleSplit.swift
       - path: ../iosApp/iosApp/Chat/Tasks/IOSInlineStatusPacer.swift
       - path: ../iosApp/iosApp/CrossDevice/CrossDeviceUnifiedContractModels.swift

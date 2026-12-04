@@ -49,48 +49,13 @@ struct IOSPendingApprovalsResponse: Codable, Equatable, Sendable {
     var serverTimeMs: Int64
 }
 
-struct IOSApprovalResolveRequest: Codable, Equatable, Sendable {
-    var decision: String
-    var answer: String? = nil
-    var reason: String? = nil
-    var actorDeviceId: String? = nil
-    var actorPlatform: String? = nil
-    var trustedForeground: Bool? = nil
-    var biometricVerified: Bool? = nil
-}
-
-struct IOSApprovalResolveResponse: Codable, Equatable, Sendable {
-    var resolved: Bool
-    var id: String
-    var status: String
-}
-
-struct IOSSyncTodoItem: Codable, Equatable, Sendable, Identifiable {
-    var id: String
-    var title: String
-    var notes: String? = nil
-    var status: String = "open"
-    var dueAtMs: Int64? = nil
-    var priority: Int? = nil
-    var sourceDeviceId: String? = nil
-    var updatedAtMs: Int64
-    var deletedAtMs: Int64? = nil
-}
-
-struct IOSTodoListResponse: Codable, Equatable, Sendable {
-    var items: [IOSSyncTodoItem]
-    var serverTimeMs: Int64
-}
-
-struct IOSTodoBatchRequest: Codable, Equatable, Sendable {
-    var items: [IOSSyncTodoItem]
-}
-
-struct IOSTodoBatchResponse: Codable, Equatable, Sendable {
-    var items: [IOSSyncTodoItem]
-    var mergedCount: Int
-    var serverTimeMs: Int64
-}
+typealias IOSApprovalResolveRequest = CrossDeviceApprovalResolveRequest
+typealias IOSApprovalResolveResponse = CrossDeviceApprovalResolveResponse
+typealias IOSSyncTodoItem = CrossDeviceSyncTodoItem
+typealias IOSTodoListResponse = CrossDeviceTodoListResponse
+typealias IOSTodoBatchRequest = CrossDeviceTodoBatchRequest
+typealias IOSTodoBatchResponse = CrossDeviceTodoBatchResponse
+typealias IOSRemoteScreenPeekResponse = CrossDeviceRemoteScreenPeekResponse
 
 struct IOSHandoffRecentMessage: Codable, Equatable, Sendable {
     var role: String
@@ -230,16 +195,6 @@ struct IOSHandoffListResponse: Codable, Equatable, Sendable {
 struct IOSHandoffDeleteResponse: Codable, Equatable, Sendable {
     var deleted: Bool
     var id: String
-}
-
-struct IOSRemoteScreenPeekResponse: Decodable, Equatable, Sendable {
-    var status: String
-    var deviceId: String? = nil
-    var deviceName: String? = nil
-    var relayId: String? = nil
-    var mimeType: String? = nil
-    var dataBase64: String? = nil
-    var message: String? = nil
 }
 
 // MARK: - MacGatewayClient Wave 2 Transport Extensions

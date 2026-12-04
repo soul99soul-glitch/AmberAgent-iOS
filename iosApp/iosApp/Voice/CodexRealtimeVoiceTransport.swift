@@ -27,6 +27,10 @@ protocol CodexRealtimePeerConnectionEngine: AnyObject {
     func close()
 }
 
+extension CodexRealtimePeerConnectionEngine {
+    var onAudioInterruptionChanged: ((Bool) -> Void)? { get { nil } set {} }
+}
+
 // MARK: - Testable Amber Delegation Seam
 
 struct CodexRealtimeDelegationOutcome: Equatable, Sendable {
@@ -70,6 +74,7 @@ extension CodexRealtimeDelegationExecuting {
     func steerActiveDelegation(_ instruction: String) -> Bool { false }
 }
 
+#if os(iOS)
 /// Bridges `delegation.created` back into Amber's live `ChatViewModel` / Mac / Cloud pipeline
 /// by reusing `CascadedVoiceCallTransport` with hidden delegation triggers and voice-bubble isolation.
 @MainActor
@@ -199,6 +204,7 @@ final class AmberMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting {
         }
     }
 }
+#endif
 
 // MARK: - Production WebRTC PeerConnection Engine (Thread-Safe Non-Isolated Delegate)
 
@@ -321,6 +327,7 @@ private final class WebRTCPeerDelegateBridge: NSObject, RTCPeerConnectionDelegat
 
 @MainActor
 final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
+    #if os(iOS)
     private static let configureWebRTCAudioDefaults: Void = {
         let audio = RTCAudioSessionConfiguration.webRTC()
         audio.category = AVAudioSession.Category.playAndRecord.rawValue
@@ -328,9 +335,12 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
         audio.categoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
         RTCAudioSessionConfiguration.setWebRTC(audio)
     }()
+    #endif
 
     private static let defaultFactory: RTCPeerConnectionFactory = {
+        #if os(iOS)
         _ = configureWebRTCAudioDefaults
+        #endif
         return RTCPeerConnectionFactory()
     }()
 
@@ -377,11 +387,13 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
     ) {
         self.connectTimeoutSeconds = connectTimeoutSeconds
         self.verifyAudioRecovery = verifyAudioRecovery ?? {
+            #if os(iOS)
             // WebRTC reactivates the existing session after interruptions and media resets.
             // setActive(true) here would acquire a second counted activation on every recovery.
             guard RTCAudioSession.sharedInstance().isActive else {
                 throw CodexRealtimeError.webRTCFailure("系统音频尚未恢复")
             }
+            #endif
         }
         self.interruptionRetryDelayNanoseconds = interruptionRetryDelayNanoseconds
     }
@@ -422,12 +434,14 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
         self.peer = peer
 
         do {
+            #if os(iOS)
             let lease = AudioSessionLease()
             audioLease = lease
             try await Self.activateAudioSessionAsync(preferSpeaker: preferSpeaker, lease: lease)
             guard self.peer === peer else { throw CancellationError() }
             isAudioInterrupted = false
             installAudioSessionObservers()
+            #endif
 
             let micTrack = factory.audioTrack(with: factory.audioSource(with: constraints), trackId: "amber-mic")
             bridge.attachLocalAudioTrack(micTrack)
@@ -510,6 +524,7 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
     }
 
     func toggleSpeakerRoute() {
+        #if os(iOS)
         let route = currentAudioRoute()
         guard !route.isHeadworn else { return }
         preferSpeaker.toggle()
@@ -529,9 +544,13 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
                 self.onRouteChanged?(self.currentAudioRoute())
             }
         }
+        #else
+        onRouteChanged?(currentAudioRoute())
+        #endif
     }
 
     func currentAudioRoute() -> VoiceAudioRoute {
+        #if os(iOS)
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
         if outputs.contains(where: { $0.portType == .bluetoothHFP || $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE }) {
             return .bluetooth
@@ -543,6 +562,9 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
             return .speaker
         }
         return .receiver
+        #else
+        return VoiceAudioPipeline.detectCoreAudioOutputRoute()
+        #endif
     }
 
     func pollAudioLevels() async -> CodexRealtimeAudioLevels {
@@ -576,12 +598,15 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
         bridge = nil
         peer?.close()
         peer = nil
+        #if os(iOS)
         if let lease = audioLease {
             audioLease = nil
             Self.deactivateAudioSessionAsync(lease)
         }
+        #endif
     }
 
+    #if os(iOS)
     // MARK: - Audio Session Helpers
 
     private static func activateAudioSessionAsync(preferSpeaker: Bool, lease: AudioSessionLease) async throws {
@@ -728,6 +753,9 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
         }
         observerTokens.removeAll()
     }
+    #else
+    private func removeObservers() {}
+    #endif
 
     nonisolated static func escapedSDPPreview(_ sdp: String, maxLength: Int = 60) -> String {
         let prefix = String(sdp.prefix(max(0, maxLength)))
@@ -783,8 +811,10 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
     private var assistantTurnIDs = RealtimeAssistantTurnIDs()
     private var activeDelegationItemId: String?
     private(set) var activeDelegationPrompt: String?
+    #if os(iOS)
     private var milestoneThrottle: VoiceMilestoneThrottle
     private let milestoneClock: () -> Date
+    #endif
     private var milestoneSendTask: Task<Void, Never>?
     private var audioLevelPollTask: Task<Void, Never>?
     private var didReportDisconnect = false
@@ -811,19 +841,34 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
         self.voice = voice
         self.instructions = instructions
         self.initialItems = initialItems
+        #if os(iOS)
         self.milestoneThrottle = VoiceMilestoneThrottle(minIntervalSeconds: milestoneMinIntervalSeconds)
         self.milestoneClock = milestoneClock
+        #else
+        _ = milestoneMinIntervalSeconds
+        _ = milestoneClock
+        #endif
+    }
+
+    private static func isRecoverableDirectRetry(_ error: CodexRealtimeError) -> Bool {
+        #if os(iOS)
+        VoiceCallReconnectPolicy.isRecoverable(error: error)
+        #else
+        true
+        #endif
     }
 
     func attach(callbacks: VoiceCallTransportCallbacks) {
         self.callbacks = callbacks
     }
 
+    #if os(iOS)
     func prepareToReconnect(with context: RealtimeVoiceTransportBuildContext) {
         voice = context.voice
         instructions = context.instructions
         initialItems = context.initialItems
     }
+    #endif
 
     func start() async throws {
         await reconnectDisconnectTask?.value
@@ -852,7 +897,7 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
             if !isReconnecting { stop() }
             throw CancellationError()
         } catch let error as CodexRealtimeError where error.shouldRetryDirectWebRTC
-            && VoiceCallReconnectPolicy.isRecoverable(error: error) && !isStopped && !Task.isCancelled {
+            && Self.isRecoverableDirectRetry(error) && !isStopped && !Task.isCancelled {
             // Poki proxy/VPN penetration pattern: retry once with VPN & loopback adapters ignored.
             callbacks?.onStatusChanged("正在切换直连通道重试…", false)
             await signalingClient.disconnectSideband(sendCloseFrame: false)
@@ -929,7 +974,9 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
         milestoneSendTask = nil
         activeDelegationItemId = nil
         activeDelegationPrompt = nil
+        #if os(iOS)
         milestoneThrottle.reset()
+        #endif
         delegationExecutor.cancelActiveDelegation()
         if let cancelledItemId {
             callbacks?.onDelegationFinished?(cancelledItemId, false)
@@ -1079,6 +1126,7 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
 
         case .error(let code, let message):
             let localized = CodexRealtimeErrorLocalizer.localizeServerError(code: code, rawMessage: message)
+            #if os(iOS)
             let normalizedCode = (code ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let lowered = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let isUnrecoverableAccountError = normalizedCode.contains("auth")
@@ -1095,6 +1143,7 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
                 handleUnexpectedDisconnect("语音会话已断开", isRecoverable: true)
                 return
             }
+            #endif
             callbacks?.onAssistantTurnFailed(localized)
 
         case .unknown:
@@ -1121,6 +1170,7 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
     }
 
     private func handleInterjectionDelegation(itemId: String, prompt: String) {
+        #if os(iOS)
         switch VoiceActiveDelegationRouter.route(utterance: prompt) {
         case .cancel:
             guard canCancelActiveDelegation else {
@@ -1139,6 +1189,9 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
         case .sideChat:
             answerDelegation(itemId, "后台任务仍在继续，可以先陪用户聊这一句，请勿重新发起任务。")
         }
+        #else
+        startFreshDelegation(itemId: itemId, prompt: prompt)
+        #endif
     }
 
     private func answerDelegation(_ itemId: String, _ text: String, channel: CodexRealtimeContextAppendChannel? = nil) {
@@ -1153,7 +1206,9 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
         if hasActiveDelegation { cancelCurrentTurn() }
         activeDelegationItemId = itemId
         activeDelegationPrompt = prompt
+        #if os(iOS)
         milestoneThrottle.markTaskStarted(now: milestoneClock())
+        #endif
         assistantTurnIDs.beginDelegation()
 
         callbacks?.onDelegationStarted?(itemId)
@@ -1168,6 +1223,7 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
                 ) { [weak self] status in
                     guard let self, !self.isStopped, !self.isReconnecting, self.activeDelegationItemId == itemId else { return }
                     self.callbacks?.onStatusChanged(status ?? "正在由 Amber 主脑处理任务…", true)
+                    #if os(iOS)
                     guard let milestone = self.milestoneThrottle.accept(status: status, now: self.milestoneClock()) else { return }
                     self.milestoneSendTask?.cancel()
                     self.milestoneSendTask = Task { @MainActor [weak self] in
@@ -1179,6 +1235,7 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
                             try? await self.signalingClient.sendDelegationContextAppend(delegationItemId: itemId, text: text, channel: .commentary)
                         }
                     }
+                    #endif
                 }
                 result = .success(outcome)
             } catch {
@@ -1202,8 +1259,12 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
             switch result {
             case .success(let outcome):
                 let cleanResult = outcome.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                #if os(iOS)
                 text = cleanResult.isEmpty ? "主脑已完成执行，但没有返回额外文本。"
                     : VoiceDualTrackFormatter.formatForRealtimeDelegation(cleanResult, producedVisibleTimelineReply: outcome.producedVisibleTimelineReply)
+                #else
+                text = cleanResult.isEmpty ? "主脑已完成执行，但没有返回额外文本。" : cleanResult
+                #endif
                 visibleReply = outcome.producedVisibleTimelineReply
             case .failure(let error):
                 let reason = CodexRealtimeErrorLocalizer.localizeServerError(code: nil, rawMessage: error.localizedDescription)
@@ -1224,10 +1285,12 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
                 delivered = true
             } catch {
                 guard !Task.isCancelled, !self.isStopped, self.activeDelegationItemId == itemId else { return }
+                #if os(iOS)
                 if VoiceCallReconnectPolicy.isRecoverable(error: error) {
                     self.handleUnexpectedDisconnect("实时语音控制通道已断开。")
                     return
                 }
+                #endif
                 self.callbacks?.onAssistantTurnFailed("主脑结果回传失败，请查看文字记录。")
             }
             guard !Task.isCancelled, !self.isStopped, self.activeDelegationItemId == itemId else { return }
@@ -1237,7 +1300,9 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
             self.activeDelegationPrompt = nil
             self.activeDelegationTask = nil
             self.delegationNeedsSessionContext = false
+            #if os(iOS)
             self.milestoneThrottle.reset()
+            #endif
             self.callbacks?.onDelegationFinished?(itemId, delivered && visibleReply)
             self.callbacks?.onStatusChanged(nil, false)
             self.callbacks?.onRealtimePhaseChanged?(.listening)
