@@ -64,6 +64,20 @@ class ProviderHandler(BaseHTTPRequestHandler):
             if usage is not None:
                 result["usage"] = usage
             return result
+        if body["model"] == "mock-device-terminal":
+            names = {tool.get("function", {}).get("name") for tool in body.get("tools", [])}
+            outputs = [message for message in body.get("messages", []) if message.get("role") == "tool"]
+            if outputs:
+                self.event(chunk({"role": "assistant", "content": "已检查主机。"}, "stop"))
+            elif {"terminal_exec", "workspace_file_read", "workspace_file_list"} <= names:
+                self.event(chunk({"role": "assistant", "tool_calls": [{
+                    "index": 0, "id": "device-terminal-call", "type": "function",
+                    "function": {"name": "terminal_exec", "arguments": '{"command":"/usr/bin/true"}'},
+                }]}, "tool_calls"))
+            else:
+                self.event(chunk({"role": "assistant", "content": "Mac 缺少终端或文件工具。"}, "stop"))
+            self.event("[DONE]")
+            return
         if body["model"] == "mock-agent-scope":
             tool_names = {
                 tool.get("function", {}).get("name")

@@ -110,6 +110,7 @@ struct DesktopRunContext: Sendable {
     var engineEnabled: Bool { toolsEnabled || subagentsEnabled || executeVoiceCall != nil }
     /// nil = the global auto-approve switches; scheduled/unattended runs pass their own.
     let approvalPolicy: DesktopApprovalPolicy?
+    let isDeviceToolTask: Bool
     /// 长程任务的轮数上限（设置里的「工具轮数」）；nil 用默认值。
     let toolRounds: Int?
     /// 单次任务的实际运行时长上限（分钟）；nil 用默认值。
@@ -131,6 +132,7 @@ struct DesktopRunContext: Sendable {
     let onlineDevicesForToolSpecs: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot]
 
     init(conversationID: UUID, toolsEnabled: Bool, subagentsEnabled: Bool = false, approvalPolicy: DesktopApprovalPolicy? = nil,
+        isDeviceToolTask: Bool = false,
         toolRounds: Int? = nil, runMinutes: Int? = nil,
         isSpecialistBot: Bool = false, relayHop: Int = 0, taskTitle: String? = nil,
         persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)? = nil,
@@ -145,6 +147,7 @@ struct DesktopRunContext: Sendable {
         onlineDevicesForToolSpecs: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = []) {
         self.conversationID = conversationID; self.toolsEnabled = toolsEnabled
         self.subagentsEnabled = subagentsEnabled; self.approvalPolicy = approvalPolicy
+        self.isDeviceToolTask = isDeviceToolTask
         self.toolRounds = toolRounds; self.runMinutes = runMinutes
         self.isSpecialistBot = isSpecialistBot; self.relayHop = relayHop
         self.taskTitle = taskTitle

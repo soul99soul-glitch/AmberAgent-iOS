@@ -116,6 +116,11 @@ extension DesktopWorkspace {
             coordinator.settle(workItemId: workItemId, outcome: "failed", text: "Mac 端正在执行备份或恢复，本次委派未运行。")
             return
         }
+        if item.isDeviceToolTask && !agentTasks.toolsEnabled {
+            coordinator.settle(workItemId: workItemId, outcome: "failed",
+                               text: "这台 Mac 的工具已关闭。请在 Amber 输入框旁打开「工具」，然后重新发起任务。")
+            return
+        }
 
         let resolved = resolveDialogueConversation(for: item)
         let conversationID = resolved.id
@@ -246,6 +251,7 @@ extension DesktopWorkspace {
                         toolsEnabled: agentTasks.toolsEnabled,
                         subagentsEnabled: agentTasks.subagentsEnabled,
                         approvalPolicy: policy,
+                        isDeviceToolTask: item.isDeviceToolTask,
                         toolRounds: settings.agentToolRoundLimit,
                         runMinutes: settings.agentRunMinutes,
                         taskTitle: history.last(where: { $0.role == .user })?.text,

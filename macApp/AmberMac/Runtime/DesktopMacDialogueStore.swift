@@ -247,6 +247,10 @@ struct DesktopDialogueInputRecord: Codable, Equatable, Sendable {
 }
 
 struct DesktopDialogueWorkItem: Codable, Equatable, Sendable {
+    static let deviceToolOrigin = "cloud"
+
+    var isDeviceToolTask: Bool { deviceId == Self.deviceToolOrigin }
+
     var workItemId: String
     var topicId: String
     var conversationId: String?

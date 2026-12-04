@@ -177,6 +177,9 @@ import CryptoKit
                 residentTools.append("agent_soul_update")
                 residentTools.append(DesktopBotCollaborationConstants.botCreateToolName)
             }
+            if context.isDeviceToolTask {
+                residentTools.append("terminal_exec")
+            }
             exposure.exposeToolNames(names: residentTools)
             if searchSettings.enabledServices.contains(.exa) {
                 exposure.exposeToolNames(names: ["exa_contents", "exa_answer", "exa_find_similar"])

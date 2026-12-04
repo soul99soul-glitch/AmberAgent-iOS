@@ -161,7 +161,7 @@ import Foundation
                 guard cloud.deviceToolConsent.macRunTask else { return nil }
             }
             try Task.checkCancellation()
-            let (_, receipt) = try dialogueCoordinator.submit(deviceId: "cloud", requestId: callId,
+            let (_, receipt) = try dialogueCoordinator.submit(deviceId: DesktopDialogueWorkItem.deviceToolOrigin, requestId: callId,
                 text: task, kind: "message", conversationId: callId, attachments: attachments)
             return receipt.workItemIds.first
         }

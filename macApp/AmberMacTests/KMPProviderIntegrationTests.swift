@@ -168,7 +168,8 @@ final class KMPProviderIntegrationTests: XCTestCase {
     }
 
     /// Scheduled run end to end: DesktopWorkspace.runScheduled → real DesktopAgentProvider/engine → loopback fixture.
-    private func scheduledWorkspace(approval: DesktopUnattendedApproval) throws
+    private func scheduledWorkspace(approval: DesktopUnattendedApproval, modelID: String = "mock-scheduled-write",
+                                    extraTools: [DesktopToolDeclaration] = []) throws
         -> (DesktopWorkspace, DesktopWorkspaceFiles, DesktopScheduledTask, URL) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("amber-scheduled-e2e-" + UUID().uuidString, isDirectory: true)
         let defaults = UserDefaults(suiteName: "amber-scheduled-e2e.\(UUID().uuidString)")!
@@ -177,7 +178,7 @@ final class KMPProviderIntegrationTests: XCTestCase {
         var config = try XCTUnwrap(settings.selectedProvider)
         config.kind = .openAI
         config.baseURL = try configuration(kind: .openAI).baseURL
-        config.modelID = "mock-scheduled-write"
+        config.modelID = modelID
         try settings.saveProvider(config, apiKey: fixtureKey)
         let tasks = DesktopAgentTasks(directory: root.appendingPathComponent("agent-runs"), defaults: defaults)
         // The conversation-level switches say "approve everything"; the task's own policy must win.
@@ -189,14 +190,64 @@ final class KMPProviderIntegrationTests: XCTestCase {
         let text = DesktopKMPProvider()
         let collaborations = DesktopCollaborations(settings: settings, provider: text)
         let search = DesktopSearchSettings(defaults: defaults, credentials: credentials)
+        let plugins = extraTools.isEmpty ? nil : DesktopPluginStore(directory: root.appendingPathComponent("plugins"),
+            defaults: defaults, credentials: credentials)
+        plugins?.activeToolDeclarations = extraTools
         let provider = DesktopAgentProvider(text: text, tasks: tasks, files: files, knowledge: knowledge, mcp: mcp,
-            collaborations: collaborations, searchSettings: search)
+            collaborations: collaborations, searchSettings: search, plugins: plugins)
         let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(), provider: provider,
             initialConversations: [], files: files, agentTasks: tasks, knowledge: knowledge, mcp: mcp, collaborations: collaborations,
             searchSettings: search)
         var task = DesktopScheduledTask(name: "写摘要", prompt: "写一份摘要文件", schedule: .daily(hour: 9, minute: 0))
         task.approval = approval
         return (workspace, files, task, root)
+    }
+
+    func testMacRunTaskExposesTerminalAndFilesAndWaitsForL3Approval() async throws {
+        let extraTools = (1...41).map {
+            DesktopToolDeclaration(name: "plugin__fixture__tool_\($0)", description: "Fixture tool",
+                parametersJSON: #"{"type":"object","properties":{}}"#, needsApproval: false)
+        }
+        let (workspace, _, _, root) = try scheduledWorkspace(approval: .init(), modelID: "mock-device-terminal", extraTools: extraTools)
+        defer { try? FileManager.default.removeItem(at: root) }
+        workspace.agentTasks.toolsEnabled = true
+        let coordinator = DesktopMacDialogueCoordinator(fileURL: root.appendingPathComponent("dialogue.json"))
+        workspace.attachMacDialogue(coordinator)
+        let (_, receipt) = try coordinator.submit(deviceId: "cloud", requestId: "delegated-tools", text: "检查主机", kind: "message")
+        let workItemId = try XCTUnwrap(receipt.workItemIds.first)
+        for _ in 0..<200 {
+            if workspace.agentTasks.records.contains(where: { $0.status == .waiting })
+                || coordinator.workItem(workItemId)?.lifecycle == .completed { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let waiting = try XCTUnwrap(workspace.agentTasks.records.first { $0.status == .waiting })
+        let approval = try XCTUnwrap(waiting.approval)
+        XCTAssertEqual(approval.name, "terminal_exec")
+        XCTAssertTrue(DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments).requiresLocalApproval)
+        workspace.agentTasks.decide(runID: waiting.id, allow: true)
+        await workspace.dialogueRunTasks[workItemId]?.value
+        XCTAssertEqual(coordinator.workItem(workItemId)?.lifecycle, .completed)
+        let record = try XCTUnwrap(workspace.agentTasks.records.first { $0.id == waiting.id })
+        XCTAssertTrue(record.transactions.contains { $0.name == "terminal_exec" && $0.outcome == "completed" && $0.autoApproved != true })
+    }
+
+    func testMacRunTaskWithToolsDisabledSettlesAsFailure() async throws {
+        let (workspace, _, _, root) = try scheduledWorkspace(approval: .init(), modelID: "mock-device-terminal")
+        defer { try? FileManager.default.removeItem(at: root) }
+        workspace.agentTasks.toolsEnabled = false
+        let coordinator = DesktopMacDialogueCoordinator(fileURL: root.appendingPathComponent("dialogue.json"))
+        workspace.attachMacDialogue(coordinator)
+        let (_, receipt) = try coordinator.submit(deviceId: "cloud", requestId: "delegated-no-tools", text: "检查主机", kind: "message")
+        let workItemId = try XCTUnwrap(receipt.workItemIds.first)
+        await workspace.dialogueRunTasks[workItemId]?.value
+        XCTAssertEqual(coordinator.workItem(workItemId)?.lifecycle, .failed)
+        let result = try XCTUnwrap(coordinator.page(after: 0, limit: 50).items.first { $0.kind == "task_result" })
+        XCTAssertTrue(result.text.contains("工具"))
+        let executor = DesktopDeviceToolExecutor(consentStore: .init(defaults: UserDefaults(suiteName: UUID().uuidString)!))
+        let payload = await executor.buildMacTaskFinalResultPayload(workItemId: workItemId,
+            succeeded: result.outcome == "completed", summary: result.text, durationMs: 0)
+        XCTAssertEqual(payload.status, "error")
+        XCTAssertEqual(payload.result.objectValue?["summary"]?.stringValue, result.text)
     }
 
     func testScheduledRunAutoApprovesAllowListedToolWithItsOwnPolicy() async throws {
