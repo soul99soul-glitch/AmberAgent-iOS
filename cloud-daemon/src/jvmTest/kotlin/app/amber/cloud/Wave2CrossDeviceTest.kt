@@ -531,10 +531,10 @@ class Wave2CrossDeviceTest {
                 }
                 kotlinx.coroutines.delay(25)
             }
-            assertNotNull(queuedCallId)
+            val callId = assertNotNull(queuedCallId)
             state.deviceToolMailbox.submitResult(
                 androidDev,
-                queuedCallId!!,
+                callId,
                 DeviceCallResultRequest(
                     status = "ok",
                     result = buildJsonObject {

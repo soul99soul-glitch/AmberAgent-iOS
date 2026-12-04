@@ -81,7 +81,7 @@ class HubBackendTest {
 
     @Test fun registered_ingress_focus_dispatches_scoped_worker_and_tags_only_the_completed_worker() = runBlocking {
         val dir = Files.createTempDirectory("hub-ingress").toFile()
-        lateinit var ingress: ChannelIngress
+        lateinit var resolvedIngress: ChannelIngress
         val prompts = CopyOnWriteArrayList<String>()
         val kernel = CloudAgentKernel(dir, CloudModelClient { messages, _ ->
             if (messages.first().toText().startsWith("你是对话标签提取器")) UIMessage.assistant("""{"tags":[{"name":"private/topic"}]}""")
@@ -89,7 +89,7 @@ class HubBackendTest {
         }, masterSecretOverride = "hub-ingress-test")
         kernel.registerConnector(object : ChannelConnector {
             override val kind = ChannelKind.TELEGRAM
-            override fun attachIngress(value: ChannelIngress) { ingress = value }
+            override fun attachIngress(ingress: ChannelIngress) { resolvedIngress = ingress }
             override suspend fun start() = Unit
             override suspend fun stop() = Unit
             override suspend fun send(message: OutboundMessage) = Result.success("out")
@@ -99,7 +99,7 @@ class HubBackendTest {
             kernel.hubs.focus("private")
             kernel.memoryStore.upsertMemory("中心事实", agentId = "private")
             kernel.memoryStore.upsertMemory("全局个人偏好", scope = MemoryScope.CORE)
-            ingress.handleInbound(InboundMessage("focus-input", ChannelKind.TELEGRAM, "owner", senderId = "owner", text = "核对事项"))
+            resolvedIngress.handleInbound(InboundMessage("focus-input", ChannelKind.TELEGRAM, "owner", senderId = "owner", text = "核对事项"))
             withTimeout(5_000) { kernel.router.awaitIdle(includeWorkers = true) }
             kernel.conversationTagger.awaitIdle()
             val item = kernel.orchestrationStore.listWorkItems().single()

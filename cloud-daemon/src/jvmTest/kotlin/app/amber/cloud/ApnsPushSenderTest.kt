@@ -85,6 +85,7 @@ class ApnsPushSenderTest {
         assertFailsWith<IllegalArgumentException> { ApnsPushSender.parseEcPrivateKey(pem) }
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
     fun `timeout in APNs returns a failure without cancelling the caller`() = runTest {
         val state = CloudGatewayState(Files.createTempDirectory("apns-request-timeout").toFile())
@@ -139,6 +140,7 @@ class ApnsPushSenderTest {
         }
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
     fun `paired device fanout bounds concurrent requests and total waiting time`() = runTest {
         val state = CloudGatewayState(Files.createTempDirectory("apns-fanout").toFile())

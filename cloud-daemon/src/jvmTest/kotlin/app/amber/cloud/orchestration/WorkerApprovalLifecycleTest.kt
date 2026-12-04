@@ -399,7 +399,7 @@ class WorkerApprovalLifecycleTest {
                 assertFalse(kernel.vault.hasPendingToolArgs("call-se-1"), "Vault must wipe stashed args after execution")
                 assertEquals("done", kernel.orchestrationStore.getWorkerApproval(approval.id)?.state)
 
-                val updatedConv = kernel.conversationStorage.loadConversation(Uuid.parse(item.workerSessionId!!))!!
+                val updatedConv = assertNotNull(kernel.conversationStorage.loadConversation(Uuid.parse(assertNotNull(item.workerSessionId))))
                 val toolPart = updatedConv.messageNodes.flatMap { it.currentMessage.parts }
                     .filterIsInstance<UIMessagePart.Tool>()
                     .first { it.toolCallId == "call-se-1" }

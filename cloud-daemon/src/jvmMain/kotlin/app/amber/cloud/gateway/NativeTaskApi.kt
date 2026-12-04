@@ -37,6 +37,7 @@ class NativeTaskAgentMissing : IllegalArgumentException("agent 不存在")
 class NativeTaskApi(private val api: AgentCentricApi) {
     private val submissions = Mutex()
     private val json = Json { encodeDefaults = true }
+    private val legacyJson = Json(json) { explicitNulls = false }
 
     suspend fun submit(device: PairedDevice, request: NativeTaskRequest): NativeTaskReceipt = submissions.withLock {
         require(Regex("[A-Za-z0-9._:-]{1,128}").matches(request.requestId)) { "无效 requestId" }
@@ -51,7 +52,7 @@ class NativeTaskApi(private val api: AgentCentricApi) {
         val source = store.getSourceMessage(operationId)
         if (source != null && source.rawTextHash != fingerprint) {
             // Before Stage 2 these optional routing fields did not exist in the stored JSON.
-            val legacyText = Json(json) { explicitNulls = false }.encodeToString(request)
+            val legacyText = legacyJson.encodeToString(request)
             if (source.rawTextHash != OrchestrationHash.sha256Hex(legacyText)) throw NativeTaskConflict()
         }
         store.getOperationResult(operationId)?.let { previous ->

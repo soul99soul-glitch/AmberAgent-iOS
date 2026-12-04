@@ -311,7 +311,7 @@ class WorkerContextProjectionTest {
             assertTrue(allTextInStep32.contains("原长度"), "folded output must include original length")
 
             // Verify compaction triggered and <must-not-lose> captured injected error line / path
-            val checkpoints = h.kernel.contextManager.loadAllCheckpoints(item.workerSessionId!!)
+            val checkpoints = h.kernel.contextManager.loadAllCheckpoints(assertNotNull(item.workerSessionId))
             assertTrue(checkpoints.isNotEmpty(), "expected compaction checkpoint to be created")
             val mustNotLoseAll = checkpoints.flatMap { it.mustNotLose }.joinToString("\n")
             assertTrue(

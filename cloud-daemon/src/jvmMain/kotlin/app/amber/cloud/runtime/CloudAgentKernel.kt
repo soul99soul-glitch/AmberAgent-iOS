@@ -390,6 +390,17 @@ class CloudAgentKernel(
                 )
             }
         },
+        onExtractionError = { convId, errorType ->
+            runCatching {
+                orchestrationStore.appendDiagnosticEvent(
+                    sessionId = convId,
+                    workItemId = null,
+                    kind = "commitment_extraction_error",
+                    detail = "隐式承诺抽取异常：$errorType",
+                    nowMs = clockMs(),
+                )
+            }
+        },
     )
     val heartbeatDigOrchestrator: HeartbeatDigOrchestrator by lazy {
         HeartbeatDigOrchestrator(
@@ -734,8 +745,16 @@ class CloudAgentKernel(
                     runProactiveCycle()
                 } catch (ce: CancellationException) {
                     throw ce
-                } catch (_: Throwable) {
-                    // Keep resident loop alive on transient sensor errors
+                } catch (e: Exception) {
+                    runCatching {
+                        orchestrationStore.appendDiagnosticEvent(
+                            sessionId = "proactive",
+                            workItemId = null,
+                            kind = "proactive_cycle_error",
+                            detail = "主动巡检周期异常：${e::class.simpleName ?: "Exception"}",
+                            nowMs = clockMs(),
+                        )
+                    }
                 }
                 delay(pollIntervalMs)
             }
@@ -762,8 +781,16 @@ class CloudAgentKernel(
                 heartbeatDigOrchestrator.runTick(nowOverrideMs)
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (_: Throwable) {
-                // Keep daemon loop alive on transient fetch/judge errors
+            } catch (e: Exception) {
+                runCatching {
+                    orchestrationStore.appendDiagnosticEvent(
+                        sessionId = "proactive",
+                        workItemId = null,
+                        kind = "heartbeat_dig_error",
+                        detail = "心跳补挖执行异常：${e::class.simpleName ?: "Exception"}",
+                        nowMs = clockMs(),
+                    )
+                }
             }
         }
         return true
