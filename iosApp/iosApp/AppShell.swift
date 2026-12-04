@@ -38,6 +38,7 @@ struct AppShell: View {
     @State private var didCompleteStartupRecovery = false
     @State private var didFinalizeStaleBackgroundJobs = false
     @State private var staleBackgroundOutcomeUnknownRunIds = Set<String>()
+    @State private var inlineCrossDeviceApprovalRequestIDs: Set<String> = []
     @State private var lastMemoryMaintenanceResumeAt: Date?
     @State private var lastStoreCoordinatorSyncAt: Date?
     @State private var lastWakeSchedulerActiveAt: Date?
@@ -174,10 +175,24 @@ struct AppShell: View {
                 .padding(.top, 6)
                 .padding(.bottom, 12)
             }
-            IOSCrossDeviceApprovalsBanner(store: MacGatewayStore.shared)
+            IOSCrossDeviceApprovalsBanner(
+                store: MacGatewayStore.shared,
+                suppressedRequestIds: inlineVisibleCrossDeviceApprovalRequestIds
+            )
+            .onReceive(chatViewModel.timelineUpdates.inlineApprovalRequestIDs) { ids in
+                inlineCrossDeviceApprovalRequestIDs = ids
+            }
             IOSIncomingHandoffBanner(store: MacGatewayStore.shared) { handoff in
                 acceptIncomingHandoff(handoff)
             }
+        }
+    }
+
+    /// 当前对话页时间线中已呈现的跨端待确认卡片 requestId 集合，避免顶部悬浮横幅重复弹出第二张审批卡。
+    private var inlineVisibleCrossDeviceApprovalRequestIds: Set<String> {
+        switch rootRouter.path.last {
+        case nil, .chat?, .chatMessage?: return inlineCrossDeviceApprovalRequestIDs
+        default: return []
         }
     }
 
@@ -218,6 +233,7 @@ struct AppShell: View {
         store.activeCrossDeviceCardStatusUpdater = { [chatViewModel] cardId, status, targetId in
             await chatViewModel.updateCrossDeviceCardStatus(cardId: cardId, status: status, targetConversationIdHex: targetId)
         }
+        store.macSlot?.activeCrossDeviceCardStatusUpdater = store.activeCrossDeviceCardStatusUpdater
         store.activeConversationFullHandoffProvider = { [chatViewModel, conversationStore] targetDeviceId, pendingTask, sourceId, returningResult in
             let convId = sourceId.flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0) } ?? chatViewModel.currentConversationId
             let source: [UIMessage]
@@ -386,15 +402,41 @@ struct AppShell: View {
             }
         }
         router.onResolveApproval = { [chatViewModel] card, decision in
+            let store = MacGatewayStore.shared
             let owner = chatViewModel.currentConversationId?.toHexDashString()
-            guard let requestId = card.payload.requestId else { return }
-            if let item = MacGatewayStore.shared.allPendingCrossDeviceApprovals.first(where: { $0.id == requestId }) {
-                let resolved = await MacGatewayStore.shared.resolveCrossDeviceApproval(item: item, decision: decision)
-                if resolved {
-                    await chatViewModel.updateCrossDeviceCardStatus(cardId: card.cardId,
-                        status: decision == "approve" ? .done : .failed, targetConversationIdHex: owner)
+            guard let requestId = card.payload.requestId, !requestId.isEmpty else {
+                return "缺少审批编号，无法提交"
+            }
+            @MainActor func matchingApprovals() -> [IOSPendingApprovalItem] {
+                store.allPendingCrossDeviceApprovals.filter { item in
+                    item.id == requestId && !item.isAskUser &&
+                        (card.sourceDeviceId.isEmpty || card.sourceDeviceId == item.sourceDeviceId)
                 }
             }
+            var matches = matchingApprovals()
+            if matches.isEmpty {
+                await store.refreshPendingCrossDeviceApprovals()
+                if let macSlot = store.macSlot {
+                    await macSlot.refreshPendingCrossDeviceApprovals()
+                }
+                matches = matchingApprovals()
+            }
+            guard matches.count <= 1 else {
+                return "无法确定审批所属设备，请在对应设备核对"
+            }
+            guard let item = matches.first else {
+                return "未找到待确认事项，可能已处理。请检查跨端连接后重试"
+            }
+            let resolved = await store.resolveCrossDeviceApproval(
+                item: item,
+                decision: decision,
+                targetConversationId: owner
+            )
+            if resolved { return nil }
+            let slotNotice = store.slot(for: item.endpointRole).notice
+            return (slotNotice?.isError == true ? slotNotice?.text : nil)
+                ?? (store.notice?.isError == true ? store.notice?.text : nil)
+                ?? "审批提交失败，请重试"
         }
         router.onContinueHandoff = { [chatViewModel, rootRouter] card in
             guard let id = card.payload.handoffId else { return }

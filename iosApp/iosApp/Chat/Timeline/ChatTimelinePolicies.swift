@@ -122,6 +122,55 @@ enum NativeTimelineStreamingTailUpdatePolicy {
     }
 }
 
+/// Decides whether an incoming tail-only streaming delta should be absorbed silently
+/// (deferring live-tail UI rendering without triggering a structural timeline rebuild)
+/// while the user is actively scrolling/decelerating or reading far-from-bottom history.
+/// Non-observable scroll motion & deferred tail holder so scroll phase transitions
+/// and silently absorbed streaming deltas never trigger SwiftUI body re-evaluations.
+@MainActor
+final class ChatTimelineScrollMotionBox {
+    var isScrolling = false
+    private(set) var deferredTail: (message: UIMessage, signal: ChatMessageUpdateSignal)?
+
+    func deferTail(message: UIMessage, signal: ChatMessageUpdateSignal) {
+        deferredTail = (message: message, signal: signal)
+    }
+
+    func clearDeferredTail() {
+        deferredTail = nil
+    }
+
+    func reset() {
+        isScrolling = false
+        deferredTail = nil
+    }
+}
+
+/// Non-observable latest viewport mirror for ChatView imperative queries (e.g. composer focus),
+/// preventing non-visual scroll state flips from invalidating the entire ChatView body.
+@MainActor
+final class ChatViewportStateBox {
+    var value = ChatViewportState()
+}
+
+enum NativeTimelineStreamingDeferralPolicy {
+    static func shouldDeferLiveTailRender(
+        messageID: String,
+        isUserScrollingOrDecelerating: Bool,
+        isFarFromBottom: Bool,
+        visibility: ChatSwiftUIStreamingTailVisibilityState
+    ) -> Bool {
+        if visibility.messageID == messageID, let isVisible = visibility.isVisible {
+            return !isVisible && (isUserScrollingOrDecelerating || isFarFromBottom)
+        }
+        return !NativeTimelineStreamingTailUpdatePolicy.shouldUpdate(
+            messageID: messageID,
+            isFarFromBottom: isFarFromBottom,
+            visibility: visibility
+        )
+    }
+}
+
 enum NativeStaticTimelineRendererMemory {
     static func nextStreamedMessageIDs(
         previous: Set<String>,

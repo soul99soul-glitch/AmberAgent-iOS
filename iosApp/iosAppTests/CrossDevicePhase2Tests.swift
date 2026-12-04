@@ -1165,4 +1165,198 @@ final class CrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(decodedPosterOnly.payload.posterRef, savedPosterPath)
         XCTAssertTrue(decodedPosterOnly.agentReadableText().contains(savedPosterPath))
     }
+
+    func testCrossDeviceApprovalsBannerSuppressesInlineTimelineDuplicates() {
+        let inlineScreenApproval = IOSPendingApprovalItem(
+            id: "apr-screen-10s",
+            kind: "tool_approval",
+            toolCallId: "tc-1",
+            toolName: "device_screen_record",
+            detail: "录制 10 秒屏幕画面",
+            highRisk: true,
+            riskLevel: "L3",
+            requiresLocalApproval: true,
+            sourceDeviceId: "mac-1",
+            sourcePlatform: "macos",
+            createdAtMs: 1_765_000_000_000,
+            expiresAtMs: 9_999_999_999_000,
+            endpointRole: .cloud,
+            pairingDeviceId: "ios-self"
+        )
+        let otherConversationApproval = IOSPendingApprovalItem(
+            id: "apr-other-conv",
+            kind: "tool_approval",
+            toolCallId: "tc-2",
+            toolName: "shell_exec",
+            detail: "git status",
+            highRisk: false,
+            riskLevel: "L2",
+            requiresLocalApproval: false,
+            sourceDeviceId: "mac-1",
+            sourcePlatform: "macos",
+            createdAtMs: 1_765_000_000_100,
+            expiresAtMs: 9_999_999_999_000,
+            endpointRole: .cloud,
+            pairingDeviceId: "ios-self"
+        )
+        let askUserItem = IOSPendingApprovalItem(
+            id: "apr-ask-1",
+            kind: "ask_user",
+            toolCallId: "",
+            toolName: "ask_user",
+            detail: "要继续吗？",
+            highRisk: false,
+            riskLevel: "L1",
+            requiresLocalApproval: false,
+            sourceDeviceId: "mac-1",
+            sourcePlatform: "macos",
+            createdAtMs: 1_765_000_000_200,
+            expiresAtMs: 9_999_999_999_000,
+            endpointRole: .cloud,
+            pairingDeviceId: "ios-self"
+        )
+
+        let visible = IOSCrossDeviceApprovalsBanner.visibleItems(
+            allPending: [inlineScreenApproval, otherConversationApproval, askUserItem],
+            suppressedRequestIds: ["apr-screen-10s", "apr-ask-1"]
+        )
+        XCTAssertEqual(visible.map(\.id), ["apr-other-conv", "apr-ask-1"])
+
+        var macApproval = inlineScreenApproval
+        macApproval.endpointRole = .mac
+        let ambiguous = IOSCrossDeviceApprovalsBanner.visibleItems(
+            allPending: [inlineScreenApproval, macApproval], suppressedRequestIds: [inlineScreenApproval.id]
+        )
+        XCTAssertEqual(ambiguous.map(\.sourceKey), [inlineScreenApproval.sourceKey, macApproval.sourceKey])
+    }
+
+    func testBiometricApprovalRecoversFromTransientInactiveOverlayAndUpdatesCardStatus() async throws {
+        let suite = "test.xdev2.biometric.inactive.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        final class Recorder: @unchecked Sendable {
+            var resolveCount = 0
+            var lastHeaders: [String: String] = [:]
+            var status = "approved"
+        }
+        let recorder = Recorder()
+        let client = makeStubClient { req in
+            if req.url?.path == "/v2/approvals/apr-screen-rec/resolve" {
+                recorder.resolveCount += 1
+                recorder.lastHeaders = req.allHTTPHeaderFields ?? [:]
+                return (200, Data(#"{"resolved":true,"id":"apr-screen-rec","status":"\#(recorder.status)"}"#.utf8))
+            }
+            return (404, Data())
+        }
+
+        let item = IOSPendingApprovalItem(
+            id: "apr-screen-rec",
+            kind: "tool_approval",
+            conversationId: "conv-1",
+            toolCallId: "tc-rec",
+            toolName: "device_screen_record",
+            detail: "录制 10 秒屏幕画面",
+            highRisk: true,
+            riskLevel: "L3",
+            requiresLocalApproval: true,
+            sourceDeviceId: "mac-1",
+            sourcePlatform: "macos",
+            createdAtMs: 1_765_000_000_000,
+            expiresAtMs: 9_999_999_999_000,
+            endpointRole: .cloud,
+            pairingDeviceId: "ios-self"
+        )
+
+        // Simulate real iOS Face ID overlay: active before prompt -> .inactive for 3 checks right after evaluatePolicy -> .active.
+        final class ForegroundPhase {
+            var callsAfterBiometric = 0
+            var biometricCompleted = false
+            var inBackground = false
+        }
+        let phase = ForegroundPhase()
+        struct PhaseBiometric: MacGatewayBiometricAuthenticating {
+            let onAuth: @MainActor @Sendable () -> Void
+            func verifyForegroundApproval(reason: String) async -> Bool {
+                await onAuth()
+                return true
+            }
+        }
+        let store = MacGatewayStore(
+            defaults: defaults,
+            dialogueDirectory: nil,
+            biometricAuthenticator: PhaseBiometric {
+                phase.biometricCompleted = true
+            },
+            isApplicationForeground: {
+                guard phase.biometricCompleted else { return true }
+                phase.callsAfterBiometric += 1
+                return phase.callsAfterBiometric >= 3
+            },
+            isApplicationInBackground: { phase.inBackground },
+            loadToken: { _ in nil },
+            saveToken: { _, _ in true },
+            deleteToken: { _ in }
+        )
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios-self"),
+            client: client
+        )
+        var cardStatusUpdates: [(String, CrossDeviceCard.Status, String?)] = []
+        store.activeCrossDeviceCardStatusUpdater = { cardId, status, convId in
+            cardStatusUpdates.append((cardId, status, convId))
+        }
+        store.pendingCrossDeviceApprovals = [item]
+
+        let approved = await store.resolveCrossDeviceApproval(
+            item: item, decision: "approve", targetConversationId: "original-local-conversation"
+        )
+        XCTAssertTrue(approved, "Transient .inactive after Face ID must wait briefly for .active and submit")
+        XCTAssertEqual(recorder.resolveCount, 1)
+        XCTAssertEqual(recorder.lastHeaders["X-Amber-Trusted-Foreground"], "true")
+        XCTAssertEqual(recorder.lastHeaders["X-Amber-Biometric-Verified"], "true")
+        XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty)
+        XCTAssertEqual(cardStatusUpdates.count, 1)
+        XCTAssertEqual(cardStatusUpdates.first?.0, "approval:apr-screen-rec")
+        XCTAssertEqual(cardStatusUpdates.first?.1, .done)
+        XCTAssertEqual(cardStatusUpdates.first?.2, "original-local-conversation")
+
+        // Real backgrounding after Face ID must still be rejected immediately without network request.
+        phase.biometricCompleted = false
+        phase.callsAfterBiometric = 0
+        phase.inBackground = false
+        let bgStore = MacGatewayStore(
+            defaults: defaults,
+            dialogueDirectory: nil,
+            biometricAuthenticator: PhaseBiometric {
+                phase.biometricCompleted = true
+                phase.inBackground = true
+            },
+            isApplicationForeground: { !phase.biometricCompleted },
+            isApplicationInBackground: { phase.inBackground },
+            loadToken: { _ in nil },
+            saveToken: { _, _ in true },
+            deleteToken: { _ in }
+        )
+        bgStore.configureForTesting(
+            connection: .init(gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios-self"),
+            client: client
+        )
+        bgStore.pendingCrossDeviceApprovals = [item]
+        let bgApproved = await bgStore.resolveCrossDeviceApproval(item: item, decision: "approve")
+        XCTAssertFalse(bgApproved)
+        XCTAssertEqual(recorder.resolveCount, 1, "Backgrounded post-biometric state must never hit server")
+
+        // A successful HTTP reply can be an acknowledgement of an earlier decision.
+        phase.biometricCompleted = false
+        phase.callsAfterBiometric = 0
+        phase.inBackground = false
+        recorder.status = "already_resolved"
+        store.pendingCrossDeviceApprovals = [item]
+        let replayed = await store.resolveCrossDeviceApproval(item: item, decision: "approve")
+        XCTAssertFalse(replayed)
+        XCTAssertEqual(recorder.resolveCount, 2)
+        XCTAssertEqual(cardStatusUpdates.count, 1, "A replay must not invent a card outcome")
+        XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty)
+    }
 }

@@ -8,6 +8,66 @@ import Shared
 @MainActor
 final class ChatNativeTimelineReplayCompletionTests: ChatNativeTimelineReplayTestCase {
 
+    func testExplicitBubbleSplitKeepsFirstParagraphMountedInBothDeliveryModes() throws {
+        let defaults = UserDefaults.standard
+        let preference = IOSDisplayPreferenceKeys.replyDeliveryMode
+        let previous = defaults.object(forKey: preference)
+        defer {
+            defaults.set(previous, forKey: preference)
+            IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+        }
+
+        for mode in IOSChatReplyDeliveryMode.allCases {
+            defaults.set(mode.rawValue, forKey: preference)
+            IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+            let fixture = makeFixture(exclusiveWindow: true)
+            defer { fixture.tearDown() }
+            let user = makeUserMessage(mode.title)
+            let id = KotlinUuid.companion.random()
+            let messageID = id.toHexDashString()
+            let firstEntranceKey = "\(id):text:0:bubble:0"
+            let secondEntranceKey = "\(id):text:0:bubble:1"
+            defer { ChatSegmentedBubbleReadiness.shared.reset(messageID: messageID) }
+            func deliver(_ text: String, finished: Bool = false) {
+                fixture.model.messages = [user, makeAssistantMessage(id: id, text: text, finished: finished)]
+                fixture.model.send(finished ? .assistantStreamClosed : .streamDelta)
+            }
+            let first = "连续正文开始。第一条消息。"
+            let second = "这句另起一个气泡。"
+            let separator = "\n<amber-split/>\n"
+            fixture.model.isGenerationActive = true
+            fixture.model.messages = [user]
+            fixture.model.send(.userAppend)
+            pump(seconds: 0.35)
+
+            // Model chunks can cut the marker in half. Neither a marker fragment
+            // nor a marker followed only by whitespace is itself a bubble.
+            deliver(first + "\n<amber-spl")
+            pump(seconds: 0.45)
+            deliver(first + separator)
+            XCTAssertTrue(pumpUntil(timeout: 2) {
+                guard ScrollFrameProbe.paragraph(in: fixture.host.view, withPrefix: first) != nil else { return false }
+                return mode == .liveStreaming || ChatSegmentedBubbleReadiness.shared.isReady(messageID: messageID)
+            }, "The first block must become visible while generation is still active")
+            let firstParagraph = try XCTUnwrap(ScrollFrameProbe.paragraph(in: fixture.host.view, withPrefix: first))
+            pump(seconds: 0.4)
+            deliver(first + separator + second + "\n\n")
+            XCTAssertTrue(pumpUntil(timeout: 2) {
+                ScrollFrameProbe.paragraph(in: fixture.host.view, withPrefix: second) != nil
+            }, "The split bubble must also appear before completion")
+            pump(seconds: 0.4)
+
+            XCTAssertTrue(ScrollFrameProbe.streamingParagraph(in: fixture.host.view) === firstParagraph, mode.rawValue)
+            XCTAssertEqual(ChatLiveEntranceRegistry.hasRevealed(firstEntranceKey), mode == .liveStreaming)
+            XCTAssertEqual(ChatLiveEntranceRegistry.hasRevealed(secondEntranceKey), mode == .liveStreaming)
+            deliver(first + separator + second, finished: true)
+            fixture.model.isGenerationActive = false
+            fixture.model.send(.generationCompleted)
+            pump(seconds: 0.45)
+            XCTAssertTrue(ScrollFrameProbe.streamingParagraph(in: fixture.host.view) === firstParagraph, mode.rawValue)
+        }
+    }
+
     func testNativeTimelineSuccessfulCompletionHonorsPreferenceAndDoesNotReplay() {
         let defaults = UserDefaults.standard
         let key = IOSDisplayPreferenceKeys.completionHaptic
@@ -427,16 +487,40 @@ final class ChatNativeTimelineReplayCompletionTests: ChatNativeTimelineReplayTes
                 !fixture.model.latestViewport.isAtBottom &&
                 fixture.model.latestViewport.liveRenderingFarFromBottom
         })
+        // This anchor uses a 240 ms animation. Measure after the visit has settled.
+        pump(seconds: 0.35)
 
         // 离屏期间消息继续增长（生产形态：尾部仍在下发）。
-        let grownText = finalText + "\n\n离屏期间追加的段落。"
-        fixture.model.messages = fixture.model.messages.dropLast() + [makeAssistantMessage(
-            id: assistantID,
-            text: grownText,
-            finished: false
-        )]
-        fixture.model.send(.streamDelta)
-        pump(seconds: 0.5)
+        let historyIDs = Set(baseMessages.map(ChatMessageProjector.messageId(for:)))
+        let initialOffset = scrollView.contentOffset.y
+        let probeWasEnabled = ChatRenderProbe.enabled
+        ChatRenderProbe.reset()
+        ChatRenderProbe.enabled = true
+        defer { ChatRenderProbe.enabled = probeWasEnabled; ChatRenderProbe.reset() }
+        let updates = 120
+        var grownText = finalText
+        var structuralUpdates = 0
+        let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        for index in 1...updates {
+            grownText += "续"
+            fixture.model.messages[fixture.model.messages.count - 1] = makeAssistantMessage(
+                id: assistantID, text: grownText, finished: false
+            )
+            let previousRevision = fixture.model.signal.revision
+            fixture.model.send(.streamDelta)
+            if fixture.model.signal.revision != previousRevision { structuralUpdates += 1 }
+            if index.isMultiple(of: 12) { pump(seconds: 0.018) }
+        }
+        let cpuMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e6
+        let historyRefreshes = (ChatRenderProbe.counts["row"] ?? [:]).reduce(0) { count, sample in
+            count + (historyIDs.contains(sample.key) ? sample.value : 0)
+        }
+        let deferred = ChatRenderProbe.counts["consume-stream:deferred"]?["all"] ?? 0
+        print("[PERF-HISTORY-STREAM] deltas=\(updates) deferred=\(deferred) structural=\(structuralUpdates) historyRows=\(historyRefreshes) mainCPUms=\(cpuMs)")
+        XCTAssertEqual(deferred, updates)
+        XCTAssertEqual(structuralUpdates, 0)
+        XCTAssertEqual(historyRefreshes, 0)
+        XCTAssertEqual(scrollView.contentOffset.y, initialOffset, accuracy: 1)
         XCTAssertTrue(
             fixture.model.latestViewport.liveRenderingFarFromBottom,
             "冻结期间视口必须保持远离底部"
@@ -458,7 +542,7 @@ final class ChatNativeTimelineReplayCompletionTests: ChatNativeTimelineReplayTes
             guard let paragraph = ScrollFrameProbe.streamingParagraph(in: fixture.host.view) else {
                 return false
             }
-            return (ScrollFrameProbe.streamingTextLength(in: paragraph) ?? 0) > finalText.utf16.count
+            return ScrollFrameProbe.streamingTextLength(in: paragraph) == grownText.utf16.count
         }, "离屏期间下发的追加内容必须在回到视口后可见")
 
         guard let unfrozen = ScrollFrameProbe.streamingParagraph(in: fixture.host.view) else {
@@ -833,7 +917,6 @@ final class ChatNativeTimelineReplayCompletionTests: ChatNativeTimelineReplayTes
         pump(seconds: 0.15)
         XCTAssertEqual(scrollView.contentOffset.y, historyOffset, accuracy: 2)
         let heightBeforeLateGrowth = scrollView.contentSize.height
-
         var lateText = "首帧挂载前已经完成。\n\n"
         for index in 0..<35 {
             lateText += "挂载后迟到布局第 \(index) 段：终态窗口结束后不能重新抢回底部。\n\n"

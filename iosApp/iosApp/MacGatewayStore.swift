@@ -442,6 +442,7 @@ final class MacGatewayStore {
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let biometricAuthenticator: any MacGatewayBiometricAuthenticating
     @ObservationIgnored let isApplicationForeground: @MainActor () -> Bool
+    @ObservationIgnored let isApplicationInBackground: @MainActor () -> Bool
     @ObservationIgnored private let loadToken: @Sendable (String) -> String?
     @ObservationIgnored private let saveToken: @Sendable (String, String) -> Bool
     @ObservationIgnored private let deleteToken: @Sendable (String) -> Void
@@ -450,13 +451,20 @@ final class MacGatewayStore {
         defaults: UserDefaults = .standard,
         dialogueDirectory: URL? = nil,
         biometricAuthenticator: any MacGatewayBiometricAuthenticating = MacGatewayLocalBiometricAuthenticator(),
-        isApplicationForeground: @escaping @MainActor () -> Bool = { UIApplication.shared.applicationState == .active },
+        isApplicationForeground: (@MainActor () -> Bool)? = nil,
+        isApplicationInBackground: (@MainActor () -> Bool)? = nil,
         endpointRole: MacGatewayEndpointRole = .cloud,
         isChildSlot: Bool = false,
         loadToken: @escaping @Sendable (String) -> String? = { IOSCredentialSideTable.load(key: $0) },
         saveToken: @escaping @Sendable (String, String) -> Bool = { IOSCredentialSideTable.store(key: $0, value: $1) },
         deleteToken: @escaping @Sendable (String) -> Void = { IOSCredentialSideTable.delete(key: $0) }
     ) {
+        let resolvedForeground: @MainActor () -> Bool = isApplicationForeground ?? { @MainActor in UIApplication.shared.applicationState == .active }
+        let resolvedBackground: @MainActor () -> Bool = isApplicationInBackground ?? (
+            isApplicationForeground != nil
+                ? { @MainActor in !resolvedForeground() }
+                : { @MainActor in UIApplication.shared.applicationState == .background }
+        )
         let directory = dialogueDirectory ?? (defaults === UserDefaults.standard
             ? MacGatewayDialogueFiles.applicationDirectory : nil)
         self.dialogueFiles = directory.map { MacGatewayDialogueFiles(directory: $0, role: endpointRole) }
@@ -469,7 +477,8 @@ final class MacGatewayStore {
         self.defaults = defaults
         self.deviceToolConsent = IOSDeviceToolConsentStore(defaults: defaults)
         self.biometricAuthenticator = biometricAuthenticator
-        self.isApplicationForeground = isApplicationForeground
+        self.isApplicationForeground = resolvedForeground
+        self.isApplicationInBackground = resolvedBackground
         self.loadToken = loadToken
         self.saveToken = saveToken
         self.deleteToken = deleteToken
@@ -503,7 +512,8 @@ final class MacGatewayStore {
                 defaults: defaults,
                 dialogueDirectory: directory,
                 biometricAuthenticator: biometricAuthenticator,
-                isApplicationForeground: isApplicationForeground,
+                isApplicationForeground: resolvedForeground,
+                isApplicationInBackground: resolvedBackground,
                 endpointRole: .mac,
                 isChildSlot: true,
                 loadToken: loadToken,
@@ -1164,8 +1174,11 @@ final class MacGatewayStore {
                     notice = Notice(text: localized("未通过生物识别验证，已取消批准"), isError: true)
                     return false
                 }
-                // Authentication suspends: the App or pairing can change while the prompt is open.
-                guard isApplicationForeground(), self.client === client, !Task.isCancelled else {
+                // Authentication suspends: Face ID overlay briefly leaves applicationState == .inactive
+                // right when evaluatePolicy resolves. Wait briefly for foreground activation while
+                // rejecting a real background transition immediately.
+                let foregroundRestored = await waitForApplicationForegroundAfterBiometric()
+                guard foregroundRestored, self.client === client, !Task.isCancelled else {
                     notice = Notice(text: localized("前台或配对状态已变化，请重新核对批准"), isError: true)
                     return false
                 }
@@ -1662,6 +1675,25 @@ final class MacGatewayStore {
 
     func verifyBiometricForCrossDeviceApproval(reason: String) async -> Bool {
         await biometricAuthenticator.verifyForegroundApproval(reason: reason)
+    }
+
+    /// Face ID / Touch ID 弹窗收起瞬间，`UIApplication.applicationState` 会短暂处于 `.inactive`
+    /// （尚未触发 `didBecomeActive`）。在短窗口内等待恢复 `.active`，同时一旦检测到真正进入 `.background`
+    /// 立即拒绝，既修复真机验证通过被误拦，又不放松后台安全边界。
+    func waitForApplicationForegroundAfterBiometric(
+        maxWaitNanoseconds: UInt64 = 1_500_000_000,
+        pollIntervalNanoseconds: UInt64 = 25_000_000
+    ) async -> Bool {
+        if isApplicationForeground() { return true }
+        if isApplicationInBackground() { return false }
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ maxWaitNanoseconds
+        while !Task.isCancelled {
+            if isApplicationForeground() { return true }
+            if isApplicationInBackground() { return false }
+            if DispatchTime.now().uptimeNanoseconds >= deadline { break }
+            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+        }
+        return isApplicationForeground()
     }
 
     func localized(_ key: String) -> String {

@@ -200,26 +200,32 @@ enum ChatLiveEntranceRegistry {
     }
 }
 
-/// 流式过程中新出现的元素（等待指示、思考卡、工具胶囊、首段正文）轻微上移 + 渐入。
+/// 流式过程中新出现的元素（等待指示、思考卡、工具胶囊、首段及分段正文气泡）轻微上移 + 渐入。
 /// 只用 opacity/offset 这类渲染期效果，不改变布局高度，不干扰滚动测量与底部跟随。
-/// 历史内容（`isLive == false`）和已播过的 key 直接以终态出现。
+/// 历史内容（`isLive == false`）和已播过的 key 直接以终态出现，复用与上滑绝不误触闪烁。
 private struct ChatLiveEntranceModifier: ViewModifier {
     let key: String
     let isLive: Bool
-    var onStart: (() -> Void)? = nil
+    let onStart: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase: Phase = .pending
+    @State private var phase: Phase
 
     private enum Phase { case pending, hidden, shown }
 
+    init(key: String, isLive: Bool, onStart: (() -> Void)?) {
+        self.key = key
+        self.isLive = isLive
+        self.onStart = onStart
+        _phase = State(initialValue: isLive ? .pending : .shown)
+    }
+
     func body(content: Content) -> some View {
-        // 重建的已播元素首帧就按终态绘制，避免一帧闪烁。
         let hidden = phase == .hidden ||
             (phase == .pending && isLive && !ChatLiveEntranceRegistry.hasRevealed(key))
         content
             .opacity(hidden ? 0 : 1)
-            .offset(y: hidden && !reduceMotion ? 8 : 0)
+            .offset(y: hidden && !reduceMotion ? 6 : 0)
             .onAppear {
                 guard phase == .pending else { return }
                 guard isLive, ChatLiveEntranceRegistry.claim(key) else {
@@ -227,9 +233,10 @@ private struct ChatLiveEntranceModifier: ViewModifier {
                     return
                 }
                 phase = .hidden
-                onStart?()
-                withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .smooth(duration: 0.38)) {
-                    phase = .shown
+                // Animate after the host's mount transaction has installed the hidden starting state.
+                DispatchQueue.main.async {
+                    withAnimation(.easeOut(duration: reduceMotion ? 0.16 : 0.26)) { phase = .shown }
+                    onStart?()
                 }
             }
     }

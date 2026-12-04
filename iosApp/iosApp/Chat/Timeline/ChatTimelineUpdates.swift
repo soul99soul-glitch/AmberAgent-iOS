@@ -8,6 +8,7 @@ import Shared
 @MainActor
 final class ChatTimelineUpdates {
     let signals = PassthroughSubject<ChatMessageUpdateSignal, Never>()
+    let inlineApprovalRequestIDs = CurrentValueSubject<Set<String>, Never>([])
     let projectionCache = NativeTimelineProjectionCache()
     private(set) var structuralMessages: [UIMessage] = []
     private(set) var latestSignal = ChatMessageUpdateSignal()
@@ -24,8 +25,14 @@ final class ChatTimelineUpdates {
 
     func detach(owner: UUID) {
         guard consumerOwner == owner else { return }
+        setInlineApprovalRequestIDs([], owner: owner)
         consumerOwner = nil
         consume = nil
+    }
+
+    func setInlineApprovalRequestIDs(_ ids: Set<String>, owner: UUID) {
+        guard consumerOwner == owner, inlineApprovalRequestIDs.value != ids else { return }
+        inlineApprovalRequestIDs.send(ids)
     }
 
     /// True means the caller must publish its structural signal. Raw signal

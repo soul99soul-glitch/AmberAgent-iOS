@@ -40,12 +40,15 @@ struct NativeChatTimelineView: View {
     var onDismissKeyboard: () -> Void
     var onUnifiedDelegationFollowup: ((String, MacGatewayEndpointRole) -> Void)? = nil
     var onUnifiedDelegationOpenApproval: ((MacGatewayApprovalCardItem) -> Void)? = nil
+    var presentsInlineApprovals = true
     var topContentClearance: CGFloat = 0
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
     @Environment(\.locale) private var locale
     @State private var delegatedTimeline = UnifiedDelegatedTimeline()
     @State private var chunkCallbacks = ChatTimelineChunkCallbacks()
+    @State private var scrollMotionBox = ChatTimelineScrollMotionBox()
     @State private var timelineStreamOwner = UUID()
     @State private var viewportState = ChatViewportState()
     @State private var scrollPosition = ScrollPosition()
@@ -97,6 +100,11 @@ struct NativeChatTimelineView: View {
         let pendingStage = pendingTurnStage(messages: messages)
         let effectiveStage = ChatTurnStagePolicy.resets(on: signal.event) ? nil : (pendingStage ?? turnStage)
         let nativeScrollDriverDesired = isNativeScrollDriverDesired
+        let layoutHasBottomOwner = !isNativeScrollDriverActive || isGenerationActive || isLoading
+            || scrollDriver.isFollowingBottomOrKeyboardFocus
+        let preservesRestingHistory = isNativeScrollDriverActive && !isGenerationActive && !isLoading &&
+            historyRevealAnchor == nil && scheduledMessageAnchor == nil &&
+            (scrollDriver.distanceToBottomNow() ?? 0) > ChatLayout.bottomStickThreshold
         let displaySettingSignature = projectionCache.settings.display(displaySetting, fontScale: fontScale, chatFont: chatFont, agentName: agentName)
         let generativeUiSettingSignature = projectionCache.settings.generative(generativeUiSetting)
         let effectiveStreamedMessageIDs = effectiveStreamedMessageIDsForRender(
@@ -146,6 +154,10 @@ struct NativeChatTimelineView: View {
         let hiddenThrough = !delegatedRows.isEmpty && startIndex > 0
             ? ChatContextSnapshot.date(from: messages[startIndex - 1].createdAt) : nil
         let placement = NativeTimelineDelegatedPlacement(entries: projection.entries, sortedRows: delegatedRows, after: hiddenThrough)
+        let inlineApprovalIDs: Set<String> = !presentsInlineApprovals || isUnderlyingSheetPresented ? [] : Set(projection.entries.compactMap { entry in
+            guard let card = entry.crossDeviceCard, card.kind == .approval, card.status == .pending else { return nil }
+            return card.payload.requestId
+        })
         let firstLocalEntryID = placement.leading.isEmpty ? projection.entries.first?.id : nil
         let firstHistoryMessageEntry = projection.entries.first(where: { $0.kind == .message })
         let historyLoadTriggerID = startIndex > 0 ? firstHistoryMessageEntry?.id : nil
@@ -277,7 +289,7 @@ struct NativeChatTimelineView: View {
                 preservesScrollIdentity: followGeneration,
                 // 流式贴底与底部键盘高度变化时把底部锚点交给 SwiftUI 自身的 .sizeChanges；
                 // 用户上滑进入历史阅读态时关闭，防止键盘弹起/收起把历史位置强行拉回底部。
-                enabled: Self.shouldPinBottomOnSizeChanges(
+                enabled: layoutHasBottomOwner && Self.shouldPinBottomOnSizeChanges(
                     followGeneration: followGeneration,
                     viewportState: viewportState,
                     driverPausedForUser: isNativeScrollDriverActive && scrollDriver.isPausedForUser,
@@ -285,6 +297,9 @@ struct NativeChatTimelineView: View {
                 )
             ))
             .nativeTimelineScrollPosition($scrollPosition)
+            .transaction { transaction in
+                if preservesRestingHistory { transaction.scrollContentOffsetAdjustmentBehavior = .disabled }
+            }
             .scrollEdgeEffectStyle(.soft, for: .top)
             .scrollIndicators(.hidden)
             .overlay(alignment: .top) {
@@ -317,8 +332,22 @@ struct NativeChatTimelineView: View {
                 }
                 ChatRenderProbe.measureUs("us:scroll-phase") {
                     defer { updateGrowthFollowState() }
+                    switch phase {
+                    case .tracking, .interacting, .decelerating:
+                        scrollMotionBox.isScrolling = true
+                    case .idle:
+                        scrollMotionBox.isScrolling = false
+                    case .animating:
+                        break
+                    @unknown default:
+                        break
+                    }
                     if phase == .tracking || phase == .interacting { timelineGrowth.setEnabled(false) }
-                    guard isNativeScrollDriverActive else { handleNativeFallbackScrollPhase(phase); return }
+                    guard isNativeScrollDriverActive else {
+                        handleNativeFallbackScrollPhase(phase)
+                        if phase == .idle { flushDeferredStreamingTailIfNeeded() }
+                        return
+                    }
                     switch phase {
                     case .tracking, .interacting:
                         guard Self.shouldBeginNativeUserDrag(
@@ -369,6 +398,7 @@ struct NativeChatTimelineView: View {
                                 resumeNativeBottomFollowAfterUserReturn()
                             }
                         }
+                        flushDeferredStreamingTailIfNeeded()
                     case .animating:
                         break
                     case .decelerating:
@@ -446,6 +476,7 @@ struct NativeChatTimelineView: View {
             }
             .onAppear {
                 isNativeScrollSurfaceVisible = true
+                timelineUpdates?.setInlineApprovalRequestIDs(inlineApprovalIDs, owner: timelineStreamOwner)
                 if let pendingStage { turnStage = pendingStage }
                 updateGrowthFollowState()
                 historyStartIndex = startIndex
@@ -455,6 +486,9 @@ struct NativeChatTimelineView: View {
                 updateRendererMemory(event: signal.event, messages: messages)
                 consumeExternalScrollToBottomTriggerIfNeeded()
                 scrollToMessageAnchorIfAvailable()
+            }
+            .onChange(of: inlineApprovalIDs) { _, ids in
+                timelineUpdates?.setInlineApprovalRequestIDs(ids, owner: timelineStreamOwner)
             }
             .modifier(ScopedCloudDialoguePolling(store: cloud, scope: readScope, history: delegatedTimeline.history))
             .task(id: delegatedScope) { await delegatedTimeline.observe(delegatedScope, store: .shared) }
@@ -473,6 +507,7 @@ struct NativeChatTimelineView: View {
             .onDisappear {
                 highlightedMessageAnchor = nil
                 isNativeScrollSurfaceVisible = false
+                scrollMotionBox.reset()
                 timelineGrowth.reset()
                 timelineUpdates?.detach(owner: timelineStreamOwner)
                 chunkCallbacks.boundary = { _, _, _ in }
@@ -491,6 +526,9 @@ struct NativeChatTimelineView: View {
             }
             .onChange(of: reduceMotion) { _, _ in updateGrowthFollowState() }
             .onChange(of: signal) { _, newSignal in
+                if let deferred = scrollMotionBox.deferredTail, deferred.signal.revision <= newSignal.revision {
+                    scrollMotionBox.clearDeferredTail()
+                }
                 if let pendingStage {
                     turnStage = pendingStage
                     updateGrowthFollowState()
@@ -916,7 +954,9 @@ struct NativeChatTimelineView: View {
         hash.combine(isGenerationActive && chunk.entries.contains(where: \.observesGenerationState))
         hash.combine(usesIndependentTasks && chunk.entries.contains(where: \.observesIndependentTaskMode))
         hash.combine(reasoningLevelLabel); hash.combine(reduceMotion)
-        hash.combine(viewportState.liveRenderingFarFromBottom)
+        if chunk.entries.contains(where: { $0.isLastMessage || $0.isStreaming || $0.isTaskLive }) {
+            hash.combine(viewportState.liveRenderingFarFromBottom)
+        }
         hash.combine(ObjectIdentifier(workspaceStore))
         if let activity, chunk.messageIDs.contains(activity.anchorMessageID) {
             // The task slot is a stable reference; its round changes independently
@@ -996,7 +1036,6 @@ struct NativeChatTimelineView: View {
                             active: entry.isLastMessage &&
                                 entry.role == MessageRole.assistant &&
                                 entry.hasEverStreamed,
-                            assumeVisible: !context.liveRenderingFarFromBottom,
                             onVisibilityChanged: { isVisible in
                                 updateNativeStreamingTailVisibility(
                                     messageID: messageId,
@@ -1073,7 +1112,6 @@ struct NativeChatTimelineView: View {
                         active: entry.isLastMessage &&
                             entry.role == MessageRole.assistant &&
                             entry.hasEverStreamed,
-                        assumeVisible: !context.liveRenderingFarFromBottom,
                         onVisibilityChanged: { isVisible in
                             updateNativeStreamingTailVisibility(
                                 messageID: messageId,
@@ -1286,11 +1324,13 @@ struct NativeChatTimelineView: View {
 
     private func unfreezeVisibleLiveTailIfNeeded(messages: [UIMessage], viewportState: ChatViewportState) {
         guard let lastAssistantID = latestAssistantMessageID(messages: messages) else { return }
-        guard NativeTimelineStreamingTailUpdatePolicy.shouldUpdate(
+        guard !NativeTimelineStreamingDeferralPolicy.shouldDeferLiveTailRender(
             messageID: lastAssistantID,
+            isUserScrollingOrDecelerating: scrollMotionBox.isScrolling || nativeUserScrollActive,
             isFarFromBottom: viewportState.liveRenderingFarFromBottom,
             visibility: nativeStreamingTailVisibility
         ) else { return }
+        scrollMotionBox.clearDeferredTail()
         markRenderVisible(lastAssistantID)
         var liveViewportState = viewportState
         // A tail row can intersect the viewport even when its bottom is far away
@@ -1329,28 +1369,48 @@ struct NativeChatTimelineView: View {
         guard !usesIndependentTasks || liveTaskTailIDs.contains(id) else {
             ChatRenderProbe.record("consume-stream:fail-usesIndependentTasks"); return false
         }
-        guard let model = renderStateStore.existingLiveTailModel(messageID: id) else {
-            ChatRenderProbe.record("consume-stream:fail-liveTailModel-nil"); return false
-        }
-        guard model.renderState.hasEverStreamed else {
-            ChatRenderProbe.record("consume-stream:fail-not-hasEverStreamed"); return false
-        }
-        guard model.renderState.liveRenderingEnabled else {
-            ChatRenderProbe.record("consume-stream:fail-liveRenderingDisabled"); return false
-        }
-        guard NativeTimelineStreamingTailUpdatePolicy.shouldUpdate(
+        if NativeTimelineStreamingDeferralPolicy.shouldDeferLiveTailRender(
             messageID: id,
+            isUserScrollingOrDecelerating: scrollMotionBox.isScrolling || nativeUserScrollActive,
             isFarFromBottom: viewportState.liveRenderingFarFromBottom,
             visibility: nativeStreamingTailVisibility
-        ) else {
-            ChatRenderProbe.record("consume-stream:fail-shouldUpdate-false"); return false
+        ) {
+            ChatRenderProbe.record("consume-stream:deferred")
+            scrollMotionBox.deferTail(message: message, signal: signal)
+            return true
+        }
+        guard let model = renderStateStore.existingLiveTailModel(messageID: id),
+              model.renderState.hasEverStreamed, model.renderState.liveRenderingEnabled else {
+            ChatRenderProbe.record("consume-stream:fail-no-live-model"); return false
         }
         ChatRenderProbe.record("consume-stream:hit")
+        scrollMotionBox.clearDeferredTail()
         model.update(message: message, isGenerationActive: isGenerationActive,
                      renderState: model.renderState, sourceRevision: signal.revision,
                      displayTexts: projectionCache.displayTexts(for: message))
         submitNativeScrollIntent(for: signal.event, lagAllowance: signal.lagAllowance)
         return true
+    }
+
+    private func flushDeferredStreamingTailIfNeeded() {
+        guard !scrollMotionBox.isScrolling, !nativeUserScrollActive,
+              let deferred = scrollMotionBox.deferredTail else { return }
+        guard timelineUpdates?.latestSignal.revision == deferred.signal.revision else {
+            scrollMotionBox.clearDeferredTail()
+            return
+        }
+        let id = ChatMessageProjector.messageId(for: deferred.message)
+        guard NativeTimelineStreamingTailUpdatePolicy.shouldUpdate(
+            messageID: id,
+            isFarFromBottom: viewportState.liveRenderingFarFromBottom,
+            visibility: nativeStreamingTailVisibility
+        ) else {
+            // 仍在远端看历史：继续静默挂起，等用户滑回底部时由 unfreezeVisibleLiveTailIfNeeded 一次性追平。
+            return
+        }
+        ChatRenderProbe.record("consume-stream:flush-deferred")
+        unfreezeVisibleLiveTailIfNeeded(messages: messagesProvider(), viewportState: viewportState)
+        submitNativeScrollIntent(for: deferred.signal.event, lagAllowance: deferred.signal.lagAllowance)
     }
 
     private func updateNativeLiveTailModelIfNeeded(messages: [UIMessage], viewportState: ChatViewportState) {
@@ -1525,8 +1585,8 @@ struct NativeChatTimelineView: View {
     }
 
     private func publishViewportState(_ next: ChatViewportState) {
-        updateGrowthFollowState(viewport: next)
         guard next != viewportState else { return }
+        updateGrowthFollowState(viewport: next)
         viewportState = next
         onViewportStateChange(next)
     }

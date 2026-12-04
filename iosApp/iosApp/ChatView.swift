@@ -25,7 +25,8 @@ struct ChatView: View {
     @State private var toolUndoHandler = ChatToolUndoHandler()
     @Environment(RouterPath.self)  var router
     private var followGeneration: Bool { IOSChatRenderPreferences.shared.followGeneration }
-    @State var viewportState = ChatViewportState()
+    @State var showsScrollToBottom = false
+    @State var latestViewportState = ChatViewportStateBox()
     @State var scrollToBottomTrigger = 0
     /// iPhone Duo 外屏右侧竖条是否承载了返回 / 新对话等操作。
     @State var sideRailActive = false
@@ -205,7 +206,7 @@ struct ChatView: View {
 
             // 视觉浮层,不参与 bottom safe-area inset 布局。否则按钮显隐会改变
             // ScrollView 的可视区域,和系统顶部/底部 rubber-band 回弹互相拉扯。
-            if viewportState.showScrollToBottom && chatListSummary.hasMessages && !sideRailActive {
+            if showsScrollToBottom && chatListSummary.hasMessages && !sideRailActive {
                 VStack {
                     Spacer()
                     ChatScrollToBottomButton {
@@ -877,7 +878,8 @@ struct ChatView: View {
         requestedMessageAnchor = nil
         islandHoldToken &+= 1
         islandPresentation = nil
-        viewportState = ChatViewportState()
+        showsScrollToBottom = false
+        latestViewportState.value = ChatViewportState()
         reloadChatFromStore(reason: .conversationSwitch)
         updateSpecialistBotReadState()
         handleBackgroundContentLanded()
@@ -1047,7 +1049,7 @@ struct ChatView: View {
     }
 
     private func handleComposerFocusStarted() {
-        guard Self.shouldFollowBottomOnComposerFocus(viewportState: viewportState) else { return }
+        guard Self.shouldFollowBottomOnComposerFocus(viewportState: latestViewportState.value) else { return }
         scrollToBottomSource = .composerFocus
         scrollToBottomTrigger &+= 1
     }
@@ -1187,7 +1189,7 @@ struct ChatView: View {
             return [AmberSideRailItem(id: "stop", systemImage: "stop.fill", accessibilityLabel: "停止生成",
                                       prominent: true) { viewModel.cancelGeneration() }]
         }
-        guard viewportState.showScrollToBottom, chatListSummary.hasMessages else { return [] }
+        guard showsScrollToBottom, chatListSummary.hasMessages else { return [] }
         return [AmberSideRailItem(id: "scroll-bottom", systemImage: "arrow.down", accessibilityLabel: "回到最新") {
             scrollToBottomSource = .button
             scrollToBottomTrigger &+= 1
@@ -1224,7 +1226,7 @@ struct ChatView: View {
         if viewModel.startNewEpisode() {
             refreshChatListSummary()
             syncIslandPresentation()
-            viewportState.followPaused = false
+            latestViewportState.value.followPaused = false
             scrollToBottomSource = .button
             scrollToBottomTrigger &+= 1
         }
@@ -1399,6 +1401,7 @@ struct ChatView: View {
                 onUnifiedDelegationOpenApproval: { approval in
                     activeMacApprovalCard = approval
                 },
+                presentsInlineApprovals: !isCloudHostActive,
                 topContentClearance: topBarContentClearance
             )
             .environment(\.chatMessageInteractionStore, conversationStore.interactionStore)

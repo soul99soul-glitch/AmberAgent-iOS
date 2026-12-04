@@ -238,6 +238,13 @@ final class NativeTimelineScrollCoreTests: XCTestCase {
             driver.isFollowingBottomOrKeyboardFocus,
             "终态晚到布局收敛后必须交还滚动所有权"
         )
+
+        // UIKit can report a new layout before SwiftUI refreshes its pin preference.
+        driver.setLayoutBottomPinEnabled(true)
+        scrollView.contentOffset.y = 520
+        scrollView.contentSize.height += 300
+        driver.handleLayoutMetricsChanged()
+        XCTAssertEqual(scrollView.contentOffset.y, 520, accuracy: 0.5)
     }
 
     func testGenerationTerminalRebasesFinalHeightAndBecomesIdleAfterQuietInterval() {

@@ -3,6 +3,10 @@ import Observation
 import Shared
 import SwiftStreamingMarkdown
 
+extension EnvironmentValues {
+    @Entry var chatBubbleOwnsInitialTextFade = false
+}
+
 /// Tracks whether a segmented-delivery assistant message has finished parsing its
 /// first non-empty `RenderableDocument` block. Until this flips to `true`, the
 /// bubble container (`ChatAssistantStack` + `ChatAgentName()`) stays unpresented
@@ -43,8 +47,10 @@ struct ChatStableStreamingMarkdownView: View {
     }
 
     @Environment(\.chatStreamingTailCoordinator) private var tailCoordinator
+    @Environment(\.chatBubbleOwnsInitialTextFade) private var bubbleOwnsInitialTextFade
     @Environment(\.markdownSegmentedBlockEntrance) private var segmentedBlockEntrance
     @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
+    @Environment(\.chatStreamingGraphMessageID) private var streamingGraphMessageID
     let text: String
     let config: SwiftStreamingMarkdown.MarkdownRenderConfig
     var cacheIdentity: String? = nil
@@ -76,7 +82,8 @@ struct ChatStableStreamingMarkdownView: View {
         SwiftStreamingMarkdown.DocumentView(
             renderableDocument: renderable,
             config: config,
-            animateInitialText: !resolution.suppressesInitialFade,
+            // Bubble and text enter together. Tail appends and tables keep their own animations.
+            animateInitialText: !resolution.suppressesInitialFade && (!bubbleOwnsInitialTextFade || preservesRenderedTable),
             usesLayerBackedTableAnimation: config.shouldAnimateText,
             usesTextKit1ForAttachmentFreeText: true
         )
@@ -95,7 +102,7 @@ struct ChatStableStreamingMarkdownView: View {
                     config: config,
                     cacheIdentity: cacheIdentity,
                     tailCoordinator: tailCoordinator,
-                    layoutInvalidationID: layoutInvalidationID
+                    readinessMessageID: segmentedBlockEntrance ? (streamingGraphMessageID ?? layoutInvalidationID) : nil
                 )
             }
     }
@@ -168,7 +175,7 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
     @Published private(set) var revision = 0
     let tailSink = SwiftStreamingMarkdown.MarkdownStreamingTailSink()
     private weak var tailCoordinator: ChatStreamingTailCoordinator?
-    private var layoutInvalidationID: String?
+    private var readinessMessageID: String?
     private var renderedText: String?
     private var renderableDocument: SwiftStreamingMarkdown.RenderableDocument?
     private var renderedSignature: RenderSignature?
@@ -271,21 +278,20 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
         config: SwiftStreamingMarkdown.MarkdownRenderConfig,
         cacheIdentity: String? = nil,
         tailCoordinator: ChatStreamingTailCoordinator? = nil,
-        layoutInvalidationID: String? = nil
+        readinessMessageID: String? = nil
     ) {
         ChatRenderProbe.record("md-schedule")
         self.tailCoordinator = tailCoordinator
-        if let layoutInvalidationID {
-            self.layoutInvalidationID = layoutInvalidationID
-        }
-        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        self.readinessMessageID = readinessMessageID
+        if let readinessMessageID,
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let cached = resolution(
             for: text,
             config: config,
             cacheIdentity: cacheIdentity
            ).renderable,
            cached != SwiftStreamingMarkdown.RenderableDocument.empty {
-            ChatSegmentedBubbleReadiness.shared.markReady(messageID: self.layoutInvalidationID)
+            ChatSegmentedBubbleReadiness.shared.markReady(messageID: readinessMessageID)
         }
         if let tailCoordinator {
             tailCoordinator.bindSink(tailSink)
@@ -479,7 +485,7 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
             && renderable != SwiftStreamingMarkdown.RenderableDocument.empty
         guard renderedText != text || renderedSignature != signature || renderableDocument != renderable else {
             if hasNonEmptyRenderable {
-                ChatSegmentedBubbleReadiness.shared.markReady(messageID: layoutInvalidationID)
+                ChatSegmentedBubbleReadiness.shared.markReady(messageID: readinessMessageID)
             }
             syncStreamingTail(text: text, renderable: renderable, config: config)
             return
@@ -504,7 +510,7 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
             }
             syncStreamingTail(text: text, renderable: renderable, config: config)
             if hasNonEmptyRenderable {
-                ChatSegmentedBubbleReadiness.shared.markReady(messageID: layoutInvalidationID)
+                ChatSegmentedBubbleReadiness.shared.markReady(messageID: readinessMessageID)
             }
             revision &+= 1
         }

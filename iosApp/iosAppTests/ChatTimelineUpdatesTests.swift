@@ -93,4 +93,19 @@ final class ChatTimelineUpdatesTests: ChatNativeTimelineReplayTestCase {
         viewModel.bumpMessageRevision(reason: .assistantStreamClosed)
         XCTAssertTrue(didChangeOnStreamClosed)
     }
+
+    func testOnlyOffscreenTailDefersDuringUserScroll() {
+        XCTAssertFalse(NativeTimelineStreamingDeferralPolicy.shouldDeferLiveTailRender(
+            messageID: "tail",
+            isUserScrollingOrDecelerating: true,
+            isFarFromBottom: true,
+            visibility: ChatSwiftUIStreamingTailVisibilityState(messageID: "tail", isVisible: true)
+        ), "A long reply may still be on screen while its bottom is far away")
+        XCTAssertTrue(NativeTimelineStreamingDeferralPolicy.shouldDeferLiveTailRender(
+            messageID: "tail",
+            isUserScrollingOrDecelerating: true,
+            isFarFromBottom: false,
+            visibility: ChatSwiftUIStreamingTailVisibilityState(messageID: "tail", isVisible: false)
+        ))
+    }
 }

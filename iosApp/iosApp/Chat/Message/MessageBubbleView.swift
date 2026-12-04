@@ -1120,79 +1120,57 @@ private struct MessageBubbleStatefulContent: View {
                 textPartIndex: partIndex
             ) { revealedText, isPacingReveal in
                 let isActivelyStreaming = (isGenerating && isLastMessage) || isPacingReveal
+                let isSegmented = IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
                 let bubbles = splitExplicitAssistantBubbles(
                     text: revealedText,
                     stripIncompleteStreamingTail: isActivelyStreaming
                 )
-                if bubbles.count > 1 {
-                    VStack(alignment: .leading, spacing: ChatLayout.assistantPartSpacing) {
-                        ForEach(Array(bubbles.enumerated()), id: \.offset) { bubbleIndex, bubbleText in
-                            let isTailBubble = bubbleIndex == bubbles.count - 1
-                            ChatAssistantText {
-                                ChatAssistantMarkdownView(
-                                    markdown: bubbleText,
-                                    renderCacheNamespace: bubbleIndex == 0
-                                        ? "\(message.id):text:\(partIndex)"
-                                        : "\(message.id):text:\(partIndex):bubble:\(bubbleIndex)",
-                                    displaySetting: displaySetting,
-                                    generativeUiSetting: generativeUiSetting,
-                                    isStreaming: isActivelyStreaming && isTailBubble,
-                                    hasEverStreamed: hasEverStreamed,
-                                    liveRenderingEnabled: liveMarkdownRenderingEnabled,
-                                    frozenMarkdownSnapshot: nil,
-                                    onGenerativeWidgetAction: onGenerativeWidgetAction,
-                                    isSourceMessageComplete: isSourceComplete || !isTailBubble,
-                                    sourceMessageID: messageHexID,
-                                    sourceTextPartIndex: partIndex
-                                )
-                            }
-                            .environment(\.chatStreamingTailCoordinator, nil)
+                let usesMultiBubbleLayout = bubbles.count > 1
+                let animatesBubbleEntrance = isActivelyStreaming && liveMarkdownRenderingEnabled && !isSegmented
+                VStack(alignment: .leading, spacing: ChatLayout.assistantPartSpacing) {
+                    if isActivelyStreaming && bubbles.isEmpty {
+                        // Measure the empty tail before its first line grows, without painting a bubble.
+                        Color.clear
+                            .frame(height: 2 * ChatLayout.assistantTextPadding)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                    ForEach(Array(bubbles.enumerated()), id: \.offset) { bubbleIndex, bubbleText in
+                        let isTailBubble = bubbleIndex == bubbles.count - 1
+                        ChatAssistantText {
+                            ChatAssistantMarkdownView(
+                                markdown: bubbleText,
+                                renderCacheNamespace: bubbleIndex == 0
+                                    ? "\(message.id):text:\(partIndex)"
+                                    : "\(message.id):text:\(partIndex):bubble:\(bubbleIndex)",
+                                displaySetting: displaySetting,
+                                generativeUiSetting: generativeUiSetting,
+                                isStreaming: isActivelyStreaming && isTailBubble,
+                                hasEverStreamed: hasEverStreamed,
+                                liveRenderingEnabled: liveMarkdownRenderingEnabled,
+                                frozenMarkdownSnapshot: (!usesMultiBubbleLayout && nonEmptyTextPartCount == 1)
+                                    ? frozenMarkdownSnapshot
+                                    : nil,
+                                onGenerativeWidgetAction: onGenerativeWidgetAction,
+                                isSourceMessageComplete: isSourceComplete || !isTailBubble,
+                                sourceMessageID: messageHexID,
+                                sourceTextPartIndex: partIndex
+                            )
                         }
-                    }
-                } else if let singleBubble = bubbles.first {
-                    ChatAssistantText {
-                        ChatAssistantMarkdownView(
-                            markdown: singleBubble,
-                            renderCacheNamespace: "\(message.id):text:\(partIndex)",
-                            displaySetting: displaySetting,
-                            generativeUiSetting: generativeUiSetting,
-                            isStreaming: isActivelyStreaming,
-                            hasEverStreamed: hasEverStreamed,
-                            liveRenderingEnabled: liveMarkdownRenderingEnabled,
-                            frozenMarkdownSnapshot: nonEmptyTextPartCount == 1 ? frozenMarkdownSnapshot : nil,
-                            onGenerativeWidgetAction: onGenerativeWidgetAction,
-                            isSourceMessageComplete: isSourceComplete,
-                            sourceMessageID: messageHexID,
-                            sourceTextPartIndex: partIndex
+                        .chatLiveEntrance(
+                            key: "\(message.id):text:\(partIndex):bubble:\(bubbleIndex)",
+                            isLive: animatesBubbleEntrance
                         )
-                    }
-                } else if isActivelyStreaming {
-                    ChatAssistantText {
-                        ChatAssistantMarkdownView(
-                            markdown: "",
-                            renderCacheNamespace: "\(message.id):text:\(partIndex)",
-                            displaySetting: displaySetting,
-                            generativeUiSetting: generativeUiSetting,
-                            isStreaming: true,
-                            hasEverStreamed: hasEverStreamed,
-                            liveRenderingEnabled: liveMarkdownRenderingEnabled,
-                            frozenMarkdownSnapshot: nonEmptyTextPartCount == 1 ? frozenMarkdownSnapshot : nil,
-                            onGenerativeWidgetAction: onGenerativeWidgetAction,
-                            isSourceMessageComplete: isSourceComplete,
-                            sourceMessageID: messageHexID,
-                            sourceTextPartIndex: partIndex
-                        )
+                        .environment(\.chatBubbleOwnsInitialTextFade, animatesBubbleEntrance)
+                        .transformEnvironment(\.chatStreamingTailCoordinator) { coordinator in
+                            if usesMultiBubbleLayout {
+                                coordinator = nil
+                            }
+                        }
                     }
                 }
             }
         }
-        // 流式正文不做整块透明度淡入：上游 delta 是成块到达的，逐块淡入会
-        // 让气泡先撑高、文字以暗灰鬼影过半秒才浮现（黑框先跳、字后亮）。
-        // 只有「该消息首段正文」保留一次入场，其余一律实色立即可读。
-        .chatLiveEntrance(
-            key: "\(message.id):text:\(partIndex)",
-            isLive: isLiveTail && nonEmptyTextPartCount == 1 && !IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
-        )
     }
 
     @ViewBuilder

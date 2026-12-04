@@ -114,23 +114,20 @@ final class NativeTimelineScrollDriver: NSObject {
     }
 
     /// Synchronously locks `contentOffset.y` to `bottomTarget` during the active layout pass
-    /// when `layoutPinsBottom` is enabled and the user has not paused follow.
+    /// while the driver owns bottom-follow and the layout pin is enabled.
     /// Prevents the growing assistant bubble's bottom edge from protruding downward into the
     /// composer area when TextKit/Markdown height increases outside a SwiftUI scroll transaction.
     func syncBottomLockDuringLayoutIfNeeded() {
         guard fallbackReason == nil,
               automaticFollowEnabled,
               layoutPinsBottom,
-              !isPausedForUser,
+              isFollowingBottomOrKeyboardFocus,
               !isUIKitUserInteracting,
               currentKeyboardAnimation() == nil,
               let scrollView,
               validateScrollViewHealth() else { return }
         let target = bottomTarget(in: scrollView)
         guard target > -scrollView.adjustedContentInset.top + NativeTimelineScrollCore.arrivalEpsilon else { return }
-        guard isFollowingBottomOrKeyboardFocus ||
-            wasNearBottomAtLastSample ||
-            distanceToBottom(in: scrollView) <= NativeTimelineScrollCore.resumeEpsilon else { return }
         if abs(target - scrollView.contentOffset.y) >= NativeTimelineScrollCore.arrivalEpsilon {
             UIView.performWithoutAnimation {
                 writeOffsetY(target)

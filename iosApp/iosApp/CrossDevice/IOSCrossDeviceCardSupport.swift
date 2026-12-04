@@ -68,7 +68,7 @@ final class IOSCrossDeviceCardActionRouter {
     var onLoadPoster: ((CrossDeviceCard) async -> UIImage?)?
     var onOpenFile: ((CrossDeviceCard) -> Void)?
     var onSendFileToAgent: ((CrossDeviceCard) async -> Void)?
-    var onResolveApproval: ((CrossDeviceCard, String) async -> Void)?
+    var onResolveApproval: ((CrossDeviceCard, String) async -> String?)?
     var onContinueHandoff: ((CrossDeviceCard) async -> Void)?
     var onReturnHandoffResult: ((CrossDeviceCard) async -> Void)?
 }
@@ -83,6 +83,8 @@ struct IOSCrossDeviceCardView: View {
     @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
     @State private var isExpanded = false
     @State private var isBusy = false
+    @State private var optimisticApprovalStatus: CrossDeviceCard.Status?
+    @State private var approvalErrorMessage: String?
     @State private var presentingFullScreenImage = false
     @State private var loadedScreenImage: UIImage?
     @State private var loadedPosterImage: UIImage?
@@ -99,6 +101,9 @@ struct IOSCrossDeviceCardView: View {
     }
 
     private var effectiveStatus: CrossDeviceCard.Status {
+        if card.kind == .approval, let optimisticApprovalStatus, card.status == .pending {
+            return optimisticApprovalStatus
+        }
         guard card.status == .pending else { return card.status }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         switch card.kind {
@@ -117,6 +122,15 @@ struct IOSCrossDeviceCardView: View {
     }
 
     private var effectiveStatusDisplayText: String {
+        if card.kind == .approval {
+            switch effectiveStatus {
+            case .pending: return "等待处理"
+            case .running: return "处理中"
+            case .done: return "已批准"
+            case .failed: return "已拒绝"
+            case .expired: return "已过期"
+            }
+        }
         switch effectiveStatus {
         case .pending: return "等待处理"
         case .running: return "进行中"
@@ -707,28 +721,47 @@ struct IOSCrossDeviceCardView: View {
                 .foregroundStyle(AmberTheme.foreground2)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        if effectiveStatus == .pending {
+        if effectiveStatus == .pending || (effectiveStatus == .running && isBusy) {
             // Phase 2 D6: Remote biometric approval is allowed in foreground for L3 / requiresLocalApproval items.
             let needsBiometric = (card.payload.requiresLocalApproval == true)
                 || (card.payload.riskLevel?.uppercased() == "L3")
             HStack(spacing: 8) {
-                primaryCapsuleButton(needsBiometric ? "验证并批准" : "批准", disabled: isBusy) {
-                    guard !isBusy else { return }
-                    isBusy = true
-                    Task {
-                        await IOSCrossDeviceCardActionRouter.shared.onResolveApproval?(card, "approve")
-                        isBusy = false
-                    }
+                primaryCapsuleButton(isBusy ? "处理中…" : (needsBiometric ? "验证并批准" : "批准"), disabled: isBusy) {
+                    submitApprovalDecision("approve")
                 }
                 destructiveCapsuleButton("拒绝", disabled: isBusy) {
-                    guard !isBusy else { return }
-                    isBusy = true
-                    Task {
-                        await IOSCrossDeviceCardActionRouter.shared.onResolveApproval?(card, "deny")
-                        isBusy = false
-                    }
+                    submitApprovalDecision("deny")
                 }
             }
+        }
+        if let approvalErrorMessage, !approvalErrorMessage.isEmpty {
+            Text(verbatim: approvalErrorMessage)
+                .font(.caption)
+                .foregroundStyle(MacDelegationSemanticInk.danger)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func submitApprovalDecision(_ decision: String) {
+        guard !isBusy else { return }
+        approvalErrorMessage = nil
+        isBusy = true
+        optimisticApprovalStatus = .running
+        Task {
+            let errorMessage: String?
+            if let handler = IOSCrossDeviceCardActionRouter.shared.onResolveApproval {
+                errorMessage = await handler(card, decision)
+            } else {
+                errorMessage = "审批通道尚未就绪，请稍后重试"
+            }
+            if let errorMessage, !errorMessage.isEmpty {
+                optimisticApprovalStatus = nil
+                approvalErrorMessage = errorMessage
+            } else {
+                optimisticApprovalStatus = (decision == "approve") ? .done : .failed
+                approvalErrorMessage = nil
+            }
+            isBusy = false
         }
     }
 

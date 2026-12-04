@@ -14,8 +14,8 @@ private struct ChatStreamingTailCoordinatorKey: EnvironmentKey {
     static let defaultValue: ChatStreamingTailCoordinator? = nil
 }
 
-private struct ChatIsInsideStreamingGraphHostKey: EnvironmentKey {
-    static let defaultValue = false
+private struct ChatStreamingGraphMessageIDKey: EnvironmentKey {
+    static let defaultValue: String? = nil
 }
 
 extension EnvironmentValues {
@@ -34,9 +34,9 @@ extension EnvironmentValues {
         set { self[ChatStreamingTailCoordinatorKey.self] = newValue }
     }
 
-    var chatIsInsideStreamingGraphHost: Bool {
-        get { self[ChatIsInsideStreamingGraphHostKey.self] }
-        set { self[ChatIsInsideStreamingGraphHostKey.self] = newValue }
+    var chatStreamingGraphMessageID: String? {
+        get { self[ChatStreamingGraphMessageIDKey.self] }
+        set { self[ChatStreamingGraphMessageIDKey.self] = newValue }
     }
 }
 
@@ -1286,7 +1286,7 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
         func root(_ content: Content, environment: EnvironmentValues) -> Root {
             var hostedEnvironment = environment
             hostedEnvironment.markdownLayoutInvalidationID = ChatTimelineRowLayoutInvalidation.graphHostContainedID
-            hostedEnvironment.chatIsInsideStreamingGraphHost = true
+            hostedEnvironment.chatStreamingGraphMessageID = messageID
             return Root(content: content, environment: hostedEnvironment, heightChanged: { [weak self] height in
                 guard let self, height.isFinite, height >= 0,
                       abs(sizedView.height - height) > 0.5 else { return }

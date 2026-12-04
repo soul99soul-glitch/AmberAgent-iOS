@@ -935,7 +935,7 @@ extension ChatView {
             composerState.cloudDialogueErrorMessage = macGatewayL("原消息已不可用，草稿已保留")
             return
         }
-        viewportState.followPaused = false
+        latestViewportState.value.followPaused = false
         if viewModel.sendMessage(startsGenerationAfterInsertion: true) {
             if let pendingLocalReply,
                let convId = currentConversationIdString,
@@ -1745,7 +1745,7 @@ extension ChatView {
         if MacGatewayStore.shared.isCloudMainDialogueSelected {
             MacGatewayStore.shared.setCloudMainDialogueSelected(false)
         }
-        viewportState.followPaused = false
+        latestViewportState.value.followPaused = false
         return destination
     }
 

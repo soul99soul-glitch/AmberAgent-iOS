@@ -527,11 +527,11 @@ extension ChatView {
         case let .generativeWidget(prompt):
             guard !viewModel.isGenerationActive else { return }
             viewModel.inputText = prompt
-            viewportState.followPaused = false
+            latestViewportState.value.followPaused = false
             viewModel.sendMessage(startsGenerationAfterInsertion: true)
         case let .modifyGeneratedImage(urlString, prompt, aspectRatio):
             guard !viewModel.isGenerationActive else { return }
-            viewportState.followPaused = false
+            latestViewportState.value.followPaused = false
             viewModel.modifyGeneratedImage(
                 sourceImageURL: urlString,
                 prompt: prompt,
@@ -642,11 +642,14 @@ extension ChatView {
     }
 
     func applyCollectionViewportState(_ newState: ChatViewportState) {
-        guard viewportState != newState else { return }
+        latestViewportState.value = newState
+        // ChatView.body 仅根据 showScrollToBottom 渲染回底浮钮；避免拖拽/惯性/跨 LOD 阈值时
+        // 非视觉字段跳变触发整棵 ChatView（顶栏、输入栏、时间线外壳）重算。
+        guard showsScrollToBottom != newState.showScrollToBottom else { return }
         var transaction = Transaction()
         transaction.animation = nil
         withTransaction(transaction) {
-            viewportState = newState
+            showsScrollToBottom = newState.showScrollToBottom
         }
     }
 
