@@ -1322,10 +1322,17 @@ final class AmberDuetTaskRedesignTests: XCTestCase {
         }
         // 5a. Cancelled / failed after crossing threshold must reset offset and NEVER dismiss.
         sendPan(.began, y: 0)
+        bridgeScrollView.contentOffset.y = -18 // UIKit's rubber band before the bridge takes over.
         sendPan(.changed, y: 110)
         XCTAssertEqual(bridgeOffsetY, 110)
+        XCTAssertEqual(bridgeScrollView.contentOffset.y, 0, "The panel drag must remove the list's separate rubber band")
+        bridgeScrollView.contentOffset.y = -26
+        XCTAssertEqual(bridgeScrollView.contentOffset.y, 0, "UIKit updates arriving after the pan callback must stay pinned")
         sendPan(.cancelled, y: 110, vy: 400)
         XCTAssertEqual(bridgeOffsetY, 0)
+        bridgeScrollView.contentOffset.y = 24
+        XCTAssertEqual(bridgeScrollView.contentOffset.y, 24, "Cancellation must restore ordinary list scrolling")
+        bridgeScrollView.contentOffset = .zero
         XCTAssertEqual(dismissCount, 0, "Cancelled pan past threshold must not dismiss inline panel")
         XCTAssertEqual(cancelCount, 1)
         sendPan(.began, y: 0)
@@ -1337,7 +1344,9 @@ final class AmberDuetTaskRedesignTests: XCTestCase {
         // 5b. Mid-drag reversal then .ended springs back without dismissing; normal .ended past threshold dismisses.
         sendPan(.began, y: 0)
         sendPan(.changed, y: 88)
+        bridgeScrollView.contentOffset.y = 9
         sendPan(.changed, y: 14)
+        XCTAssertEqual(bridgeScrollView.contentOffset.y, 0, "Reversing an active panel drag must keep the list at its top")
         sendPan(.ended, y: 14, vy: -80)
         XCTAssertEqual(dismissCount, 0)
         sendPan(.began, y: 0)

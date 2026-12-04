@@ -1990,12 +1990,16 @@ struct AmberInlinePanelScrollDismissBridge: UIViewRepresentable {
         context.coordinator.attachIfNeeded(from: uiView)
     }
 
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
     @MainActor
     final class Coordinator: NSObject {
         var callbacks: AmberInlinePanelDragCallbacks?
         private weak var attachedScrollView: UIScrollView?
         private var startedAtTop = true
-        private var isPullDismissing = false
+        private var pullScrollLock: NSKeyValueObservation?
 
         init(callbacks: AmberInlinePanelDragCallbacks? = nil) {
             self.callbacks = callbacks
@@ -2004,9 +2008,15 @@ struct AmberInlinePanelScrollDismissBridge: UIViewRepresentable {
         func attach(to scrollView: UIScrollView) {
             scrollView.alwaysBounceVertical = true
             guard attachedScrollView !== scrollView else { return }
-            attachedScrollView?.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
+            detach()
             attachedScrollView = scrollView
             scrollView.panGestureRecognizer.addTarget(self, action: #selector(handlePan(_:)))
+        }
+
+        func detach() {
+            pullScrollLock = nil
+            attachedScrollView?.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
+            attachedScrollView = nil
         }
 
         func attachIfNeeded(from probeView: UIView) {
@@ -2032,26 +2042,35 @@ struct AmberInlinePanelScrollDismissBridge: UIViewRepresentable {
             switch pan.state {
             case .began:
                 startedAtTop = scrollView.contentOffset.y <= topOffset + 0.5
-                isPullDismissing = false
+                pullScrollLock = nil
             case .changed:
-                if !isPullDismissing {
+                if pullScrollLock == nil {
                     if scrollView.contentOffset.y > topOffset + 0.5 || translation.y < -0.5 {
                         startedAtTop = false
                     } else if startedAtTop, translation.y > 0, abs(translation.y) > abs(translation.x) {
-                        isPullDismissing = true
+                        // Keep UIKit's pan alive (including on short lists), but give all
+                        // vertical movement to the outer panel until this gesture ends.
+                        pullScrollLock = scrollView.observe(\.contentOffset, options: [.initial, .new]) { scrollView, _ in
+                            MainActor.assumeIsolated {
+                                let top = -scrollView.adjustedContentInset.top
+                                if scrollView.contentOffset.y != top {
+                                    scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: top), animated: false)
+                                }
+                            }
+                        }
                     }
                 }
-                guard isPullDismissing else { return }
+                guard pullScrollLock != nil else { return }
                 callbacks.onChanged?(CGSize(width: translation.x, height: max(0, translation.y)))
             case .ended:
-                guard isPullDismissing else { return }
-                isPullDismissing = false
+                guard pullScrollLock != nil else { return }
+                pullScrollLock = nil
                 let velocityY = pan.velocity(in: referenceView).y
                 let predictedEndY = translation.y + velocityY * 0.18
                 callbacks.onEnded?(max(0, translation.y), predictedEndY)
             case .cancelled, .failed:
-                guard isPullDismissing else { return }
-                isPullDismissing = false
+                guard pullScrollLock != nil else { return }
+                pullScrollLock = nil
                 callbacks.onCancelled?()
             default:
                 break
