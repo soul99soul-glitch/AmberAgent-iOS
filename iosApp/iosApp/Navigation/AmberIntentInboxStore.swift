@@ -961,53 +961,6 @@ enum AmberIntentCandidateExtractor {
 
     // MARK: - Jev Batch Extension Interface
 
-    static let jevBatchPartId = "casual_intent_inbox"
-
-    /// 构造可并入 Jev 批处理的随口意图复核 Part（可选扩展接口）。
-    /// 绝不自动执行后台任务，仅用于辅助校准候选有效性、分类与风险标注。
-    @MainActor
-    static func makeJevBatchPart(
-        candidate: AmberIntentCandidate,
-        settings: IOSJevSettings,
-        partId: String = jevBatchPartId
-    ) -> IOSJevBatchPart {
-        let state = [
-            "用户原话摘录：\(String(candidate.sourceQuote.prefix(300)))",
-            "本地提炼标题：\(String(candidate.title.prefix(120)))",
-            "本地建议类型：\(candidate.suggestedKind.rawValue)",
-            "本地风险分级：\(candidate.riskLevel.rawValue)",
-        ].joined(separator: "\n")
-
-        let kindOptions: [String: String?] = [
-            AmberIntentCandidate.Kind.backgroundResearch.rawValue: "后台调研（搜集信息、摸排资料、对比分析）",
-            AmberIntentCandidate.Kind.scheduledWatch.rawValue: "持续盯梢（价格窗口、动态跟踪、定时观察）",
-            AmberIntentCandidate.Kind.actionTodo.rawValue: "普通待办事项（整理文档、备忘事项）",
-            "none": "纯属闲聊感叹，不应记为候选待办",
-        ]
-
-        let questions = [
-            IOSJevQuestion.choice(
-                id: "intent_kind",
-                options: kindOptions,
-                instructions: "判断该原话是否包含值得记入收件箱的候选待办，并选择最匹配的类型；若纯属无行动意义的闲聊则选 none。"
-            ),
-            IOSJevQuestion.noul(
-                id: "requires_approval",
-                instructions: "判断：该事项若执行是否涉及外发消息、修改配置、花钱交易或删除数据等高风险副作用（是=true）。"
-            ),
-        ]
-
-        return IOSJevBatchPart(
-            id: partId,
-            useCase: .subagentIntent,
-            requiredScopes: [.selectedTaskText],
-            state: state,
-            questions: questions,
-            cacheKey: settings.effectiveMode(for: .subagentIntent) == .active
-                ? "casual_intent_inbox" : "casual_intent_inbox_shadow"
-        )
-    }
-
     /// 将 Jev 批处理结果安全地合并回候选条目：
     /// - 若 Jev 明确判定为 `none`，返回 `nil`（过滤掉误报闲聊）；
     /// - 风险等级遵循**单向收紧原则**：本地已判定为 `.requiresApproval` 的高风险项，绝不被 Jev 降级为 `.low`。

@@ -607,10 +607,6 @@ extension MacGatewayStore {
         )
     }
 
-    func bindCloudMemoryPersistence(_ persistence: IOSMemoryPersistence = .shared) {
-        IOSCloudMemorySyncCoordinator.forStore(self).bindPersistence(persistence, store: self)
-    }
-
     func syncCloudMemoryIfNeeded(
         trigger: IOSMemorySyncTrigger,
         observedRev: Int64?,

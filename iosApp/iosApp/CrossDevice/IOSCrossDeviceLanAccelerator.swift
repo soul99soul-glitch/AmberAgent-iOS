@@ -145,24 +145,6 @@ struct IOSCrossDeviceLanAccelerator: Sendable {
         try validateStatus(status)
     }
 
-    func downloadData(ticket: CrossDeviceLanTicketResponse) async throws -> Data {
-        guard ticket.lanAccel.enabled, !ticket.lanAccel.addresses.isEmpty else {
-            throw CrossDeviceLanAccelError.unavailable
-        }
-        let encodedTicket = ticket.ticketId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ticket.ticketId
-        let (data, status) = try await performRequest(
-            method: "GET",
-            path: "/lan/v1/transfers/\(encodedTicket)",
-            ticket: ticket,
-            headers: [:],
-            body: nil,
-            uploadFileURL: nil
-        )
-        try validateStatus(status)
-        guard !data.isEmpty else { throw CrossDeviceLanAccelError.failed }
-        return data
-    }
-
     private func validateStatus(_ status: Int) throws {
         switch status {
         case 200..<300:

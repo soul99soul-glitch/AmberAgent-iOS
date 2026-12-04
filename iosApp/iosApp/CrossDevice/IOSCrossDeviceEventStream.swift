@@ -466,27 +466,10 @@ extension MacGatewayStore {
             if !item.isAskUser, let inserter = activeCrossDeviceCardInserter {
                 let cardId = "approval:\(item.id)"
                 var history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: envelope.occurredAtMs)
-                if history[cardId] == nil {
-                    let card = CrossDeviceCard(
-                        kind: .approval,
-                        cardId: cardId,
-                        sourceDeviceId: item.sourceDeviceId ?? "",
-                        sourceDeviceName: item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName) ?? "其他设备",
-                        title: "待你确认",
-                        status: .pending,
-                        createdAt: item.createdAtMs,
-                        payload: CrossDeviceCardPayload(
-                            requestId: item.id,
-                            actionSummary: item.displayDetail,
-                            riskLevel: item.riskLevel,
-                            expiresAt: item.expiresAtMs,
-                            requiresLocalApproval: item.requiresLocalApproval
-                        )
-                    )
-                    if await inserter(card, item.conversationId) {
-                        history[cardId] = item.expiresAtMs ?? (envelope.occurredAtMs + 900_000)
-                        CrossDeviceInboxCardHistory.save(history, defaults: defaults, deviceId: connection.deviceId)
-                    }
+                if history[cardId] == nil,
+                   await inserter(Self.makeApprovalCard(for: item, cardId: cardId), item.conversationId) {
+                    history[cardId] = item.expiresAtMs ?? (envelope.occurredAtMs + 900_000)
+                    CrossDeviceInboxCardHistory.save(history, defaults: defaults, deviceId: connection.deviceId)
                 }
             }
 
@@ -518,27 +501,10 @@ extension MacGatewayStore {
             if let inserter = activeCrossDeviceCardInserter {
                 let cardId = "handoff:in:\(item.id)"
                 var history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: envelope.occurredAtMs)
-                if history[cardId] == nil {
-                    let card = CrossDeviceCard(
-                        kind: .handoff,
-                        cardId: cardId,
-                        sourceDeviceId: item.sourceDeviceId,
-                        sourceDeviceName: item.sourceDeviceName,
-                        title: item.title?.isEmpty == false ? item.title! : "来自 \(item.sourceDeviceName) 的对话",
-                        status: .pending,
-                        createdAt: item.createdAtMs,
-                        payload: CrossDeviceCardPayload(
-                            summary: item.summary,
-                            handoffId: item.id,
-                            direction: "in",
-                            messageCount: item.resolvedMessages.count,
-                            pendingTask: item.pendingTask
-                        )
-                    )
-                    if await inserter(card, envelope.conversationId) {
-                        history[cardId] = item.expiresAtMs
-                        CrossDeviceInboxCardHistory.save(history, defaults: defaults, deviceId: connection.deviceId)
-                    }
+                if history[cardId] == nil,
+                   await inserter(Self.makeIncomingHandoffCard(for: item, cardId: cardId), envelope.conversationId) {
+                    history[cardId] = item.expiresAtMs
+                    CrossDeviceInboxCardHistory.save(history, defaults: defaults, deviceId: connection.deviceId)
                 }
             }
 
@@ -561,42 +527,11 @@ extension MacGatewayStore {
                 let history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: envelope.occurredAtMs)
                 if history[cardId] == nil,
                    !CrossDeviceScreenRelay.isCapture(id: item.id, mimeType: item.mimeType, filename: item.filename,
-                                                    textPreview: item.textPreview, history: history) {
-                    let isVideo = item.mimeType.lowercased().hasPrefix("video/")
-                    let card: CrossDeviceCard
-                    if isVideo {
-                        card = CrossDeviceCard(
-                            kind: .screen,
-                            cardId: cardId,
-                            sourceDeviceId: item.sourceDeviceId,
-                            sourceDeviceName: item.sourceDeviceName,
-                            title: item.filename ?? "\(item.sourceDeviceName) 录屏",
-                            status: .done,
-                            createdAt: item.createdAtMs,
-                            payload: CrossDeviceCardPayload(videoRef: item.id)
-                        )
-                    } else {
-                        card = CrossDeviceCard(
-                            kind: .file,
-                            cardId: cardId,
-                            sourceDeviceId: item.sourceDeviceId,
-                            sourceDeviceName: item.sourceDeviceName,
-                            title: item.filename ?? "跨设备文件",
-                            status: .done,
-                            createdAt: item.createdAtMs,
-                            payload: CrossDeviceCardPayload(
-                                name: item.filename ?? "未命名文件",
-                                mimeType: item.mimeType,
-                                sizeBytes: item.byteSize,
-                                relayId: item.id
-                            )
-                        )
-                    }
-                    if await inserter(card, envelope.conversationId) {
-                        CrossDeviceInboxCardHistory.recordRelayCard(
-                            item.id, defaults: defaults, deviceId: connection.deviceId, expiresAt: item.expiresAtMs
-                        )
-                    }
+                                                    textPreview: item.textPreview, history: history),
+                   await inserter(Self.makeIncomingRelayCard(for: item, cardId: cardId), envelope.conversationId) {
+                    CrossDeviceInboxCardHistory.recordRelayCard(
+                        item.id, defaults: defaults, deviceId: connection.deviceId, expiresAt: item.expiresAtMs
+                    )
                 }
             }
 

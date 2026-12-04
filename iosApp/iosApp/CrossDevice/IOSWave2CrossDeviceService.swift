@@ -200,6 +200,39 @@ struct IOSHandoffDeleteResponse: Codable, Equatable, Sendable {
 // MARK: - MacGatewayClient Wave 2 Transport Extensions
 
 extension MacGatewayClient {
+    private static func encodeWave2JSON<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        return try encoder.encode(value)
+    }
+
+    private func sendWave2JSON<Response: Decodable>(
+        _ method: String,
+        _ path: String,
+        bodyData: Data? = nil,
+        headers: [String: String] = [:],
+        slow: Bool = false,
+        map404: Bool = true,
+        forbiddenMessage: String? = nil,
+        fallbackError: String? = nil
+    ) async throws -> Response {
+        let response = try await requestData(method, path, bodyData: bodyData, headers: headers, slow: slow)
+        switch response.status {
+        case 200..<300:
+            return try JSONDecoder().decode(Response.self, from: response.data)
+        case 401:
+            throw MacGatewayError.unauthorized
+        case 403 where forbiddenMessage != nil:
+            throw MacGatewayError.forbidden(forbiddenMessage!)
+        case 404 where map404:
+            throw MacGatewayError.notFound
+        default:
+            let message = fallbackError.map { Self.extractErrorMessage(from: response.data) ?? $0 }
+                ?? (Self.extractErrorMessage(from: response.data) ?? response.errorCode ?? "HTTP \(response.status)")
+            throw MacGatewayError.server(message)
+        }
+    }
+
     func fetchPendingApprovals() async throws -> IOSPendingApprovalsResponse {
         let data = try await sendData("GET", "/v2/approvals/pending")
         return try JSONDecoder().decode(IOSPendingApprovalsResponse.self, from: data)
@@ -211,27 +244,19 @@ extension MacGatewayClient {
         trustContext: MacGatewayDecisionTrustContext = .unverifiedForegroundApp
     ) async throws -> IOSApprovalResolveResponse {
         let encodedId = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        let bodyData = try encoder.encode(request)
         let response = try await requestData(
             "POST",
             "/v2/approvals/\(encodedId)/resolve",
-            bodyData: bodyData,
+            bodyData: try Self.encodeWave2JSON(request),
             headers: trustContext.httpHeaders,
             slow: false
         )
         switch response.status {
-        case 200..<300:
-            return try JSONDecoder().decode(IOSApprovalResolveResponse.self, from: response.data)
-        case 401:
-            throw MacGatewayError.unauthorized
-        case 403:
-            throw MacGatewayError.forbidden(macGatewayL("这次批准未通过安全验证，请在 App 内重新核对"))
-        case 404:
-            throw MacGatewayError.notFound
-        default:
-            throw MacGatewayError.server(macGatewayL("暂时无法提交确认，请重试"))
+        case 200..<300: return try JSONDecoder().decode(IOSApprovalResolveResponse.self, from: response.data)
+        case 401: throw MacGatewayError.unauthorized
+        case 403: throw MacGatewayError.forbidden(macGatewayL("这次批准未通过安全验证，请在 App 内重新核对"))
+        case 404: throw MacGatewayError.notFound
+        default: throw MacGatewayError.server(macGatewayL("暂时无法提交确认，请重试"))
         }
     }
 
@@ -241,70 +266,38 @@ extension MacGatewayClient {
     }
 
     func pushSyncedTodosBatch(_ items: [IOSSyncTodoItem]) async throws -> IOSTodoBatchResponse {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        let body = try encoder.encode(IOSTodoBatchRequest(items: items))
-        let response = try await requestData("POST", "/v2/todos/batch", bodyData: body, slow: false)
-        switch response.status {
-        case 200..<300:
-            return try JSONDecoder().decode(IOSTodoBatchResponse.self, from: response.data)
-        case 401:
-            throw MacGatewayError.unauthorized
-        default:
-            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode ?? "HTTP \(response.status)"
-            throw MacGatewayError.server(message)
-        }
+        try await sendWave2JSON(
+            "POST",
+            "/v2/todos/batch",
+            bodyData: try Self.encodeWave2JSON(IOSTodoBatchRequest(items: items)),
+            map404: false
+        )
     }
 
     func createHandoff(_ request: IOSHandoffCreateRequest) async throws -> IOSHandoffItem {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        let body = try encoder.encode(request)
-        let response = try await requestData("POST", "/v2/handoff", bodyData: body, slow: false)
-        switch response.status {
-        case 200..<300:
-            return try JSONDecoder().decode(IOSHandoffItem.self, from: response.data)
-        case 401:
-            throw MacGatewayError.unauthorized
-        case 404:
-            throw MacGatewayError.notFound
-        default:
-            let message = Self.extractErrorMessage(from: response.data) ?? "暂时无法发起对话接力，请稍后重试"
-            throw MacGatewayError.server(message)
-        }
+        try await sendWave2JSON(
+            "POST",
+            "/v2/handoff",
+            bodyData: try Self.encodeWave2JSON(request),
+            fallbackError: "暂时无法发起对话接力，请稍后重试"
+        )
     }
 
     func createUnifiedHandoff(_ request: CrossDeviceHandoffCreateRequest) async throws -> IOSHandoffItem {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        let body = try encoder.encode(request)
-        let response = try await requestData("POST", "/v2/handoff", bodyData: body, slow: false)
-        switch response.status {
-        case 200..<300:
-            return try JSONDecoder().decode(IOSHandoffItem.self, from: response.data)
-        case 401:
-            throw MacGatewayError.unauthorized
-        case 404:
-            throw MacGatewayError.notFound
-        default:
-            let message = Self.extractErrorMessage(from: response.data) ?? "暂时无法发起对话接力，请稍后重试"
-            throw MacGatewayError.server(message)
-        }
+        try await sendWave2JSON(
+            "POST",
+            "/v2/handoff",
+            bodyData: try Self.encodeWave2JSON(request),
+            fallbackError: "暂时无法发起对话接力，请稍后重试"
+        )
     }
 
     func fetchLatestHandoffs(since: Int64 = 0) async throws -> IOSHandoffListResponse {
-        let response = try await requestData("GET", "/v2/handoff/latest?since=\(max(0, since))", slow: false)
-        switch response.status {
-        case 200..<300:
-            return try JSONDecoder().decode(IOSHandoffListResponse.self, from: response.data)
-        case 401:
-            throw MacGatewayError.unauthorized
-        case 404:
-            throw MacGatewayError.notFound
-        default:
-            let message = Self.extractErrorMessage(from: response.data) ?? "暂时无法获取接力记录，请重试"
-            throw MacGatewayError.server(message)
-        }
+        try await sendWave2JSON(
+            "GET",
+            "/v2/handoff/latest?since=\(max(0, since))",
+            fallbackError: "暂时无法获取接力记录，请重试"
+        )
     }
 
     func deleteHandoff(id: String) async throws -> IOSHandoffDeleteResponse {
@@ -318,26 +311,15 @@ extension MacGatewayClient {
         maxEdgePx: Int = 1280,
         uploadToRelay: Bool = true
     ) async throws -> IOSRemoteScreenPeekResponse {
-        var payload: [String: Any] = [
-            "maxEdgePx": maxEdgePx,
-            "uploadToRelay": uploadToRelay
-        ]
-        if let deviceId, !deviceId.isEmpty {
-            payload["deviceId"] = deviceId
-        }
-        let body = try JSONSerialization.data(withJSONObject: payload)
-        let response = try await requestData("POST", "/v2/devices/screen-peek", bodyData: body, slow: true)
-        switch response.status {
-        case 200..<300:
-            return try JSONDecoder().decode(IOSRemoteScreenPeekResponse.self, from: response.data)
-        case 401:
-            throw MacGatewayError.unauthorized
-        case 404:
-            throw MacGatewayError.notFound
-        default:
-            let message = Self.extractErrorMessage(from: response.data) ?? "暂时无法获取屏幕画面，请重试"
-            throw MacGatewayError.server(message)
-        }
+        var payload: [String: Any] = ["maxEdgePx": maxEdgePx, "uploadToRelay": uploadToRelay]
+        if let deviceId, !deviceId.isEmpty { payload["deviceId"] = deviceId }
+        return try await sendWave2JSON(
+            "POST",
+            "/v2/devices/screen-peek",
+            bodyData: try JSONSerialization.data(withJSONObject: payload),
+            slow: true,
+            fallbackError: "暂时无法获取屏幕画面，请重试"
+        )
     }
 
     /// §2.1 Client-initiated cross-device tool call.
@@ -346,68 +328,34 @@ extension MacGatewayClient {
         request: CrossDeviceCallRequest
     ) async throws -> CrossDeviceCallResponse {
         let encodedDeviceId = targetDeviceId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? targetDeviceId
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        let body = try encoder.encode(request)
-        let response = try await requestData(
+        return try await sendWave2JSON(
             "POST",
             "/v2/devices/\(encodedDeviceId)/calls",
-            bodyData: body,
-            slow: true
+            bodyData: try Self.encodeWave2JSON(request),
+            slow: true,
+            fallbackError: "暂时无法调用目标设备，请重试"
         )
-        switch response.status {
-        case 200..<300:
-            return try JSONDecoder().decode(CrossDeviceCallResponse.self, from: response.data)
-        case 401:
-            throw MacGatewayError.unauthorized
-        case 404:
-            throw MacGatewayError.notFound
-        default:
-            let message = Self.extractErrorMessage(from: response.data) ?? "暂时无法调用目标设备，请重试"
-            throw MacGatewayError.server(message)
-        }
     }
 
     /// §2.1 Poll client-initiated cross-device tool call status.
     func fetchDeviceCall(callId: String) async throws -> CrossDeviceCallResponse {
         let encodedCallId = callId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? callId
-        let response = try await requestData("GET", "/v2/devices/calls/\(encodedCallId)", slow: false)
-        switch response.status {
-        case 200..<300:
-            return try JSONDecoder().decode(CrossDeviceCallResponse.self, from: response.data)
-        case 401:
-            throw MacGatewayError.unauthorized
-        case 404:
-            throw MacGatewayError.notFound
-        default:
-            let message = Self.extractErrorMessage(from: response.data) ?? "暂时无法查询调用进度，请重试"
-            throw MacGatewayError.server(message)
-        }
+        return try await sendWave2JSON(
+            "GET",
+            "/v2/devices/calls/\(encodedCallId)",
+            fallbackError: "暂时无法查询调用进度，请重试"
+        )
     }
 
     /// §2.4 Aggregated cross-device inbox polled every 10s while chat is in foreground.
     func fetchCrossDeviceInbox(
         since: Int64
     ) async throws -> CrossDeviceInboxResponse<IOSPendingApprovalItem, IOSHandoffItem, IOSRelayItemMetadata> {
-        let response = try await requestData(
+        try await sendWave2JSON(
             "GET",
             "/v2/cross-device/inbox?since=\(max(0, since))",
-            slow: false
+            fallbackError: "暂时无法刷新跨设备消息，请重试"
         )
-        switch response.status {
-        case 200..<300:
-            return try JSONDecoder().decode(
-                CrossDeviceInboxResponse<IOSPendingApprovalItem, IOSHandoffItem, IOSRelayItemMetadata>.self,
-                from: response.data
-            )
-        case 401:
-            throw MacGatewayError.unauthorized
-        case 404:
-            throw MacGatewayError.notFound
-        default:
-            let message = Self.extractErrorMessage(from: response.data) ?? "暂时无法刷新跨设备消息，请重试"
-            throw MacGatewayError.server(message)
-        }
     }
 }
 
@@ -1201,23 +1149,7 @@ extension MacGatewayStore {
                 for item in scopedApprovals where resetVisibleApprovals && !item.isAskUser {
                     let cardId = "approval:\(item.id)"
                     guard cardHistory[cardId] == nil else { continue }
-                    let card = CrossDeviceCard(
-                        kind: .approval,
-                        cardId: cardId,
-                        sourceDeviceId: item.sourceDeviceId ?? "",
-                        sourceDeviceName: item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName) ?? "其他设备",
-                        title: "待你确认",
-                        status: .pending,
-                        createdAt: item.createdAtMs,
-                        payload: CrossDeviceCardPayload(
-                            requestId: item.id,
-                            actionSummary: item.displayDetail,
-                            riskLevel: item.riskLevel,
-                            expiresAt: item.expiresAtMs,
-                            requiresLocalApproval: item.requiresLocalApproval
-                        )
-                    )
-                    if await inserter(card, item.conversationId) {
+                    if await inserter(Self.makeApprovalCard(for: item, cardId: cardId), item.conversationId) {
                         guard self.client === client, !Task.isCancelled else { return false }
                         cardHistory[cardId] = item.expiresAtMs ?? (response.now + 900_000)
                     } else {
@@ -1227,23 +1159,7 @@ extension MacGatewayStore {
                 for item in continueHandoffs where resetVisibleHandoffs {
                     let cardId = "handoff:in:\(item.id)"
                     guard cardHistory[cardId] == nil else { continue }
-                    let card = CrossDeviceCard(
-                        kind: .handoff,
-                        cardId: cardId,
-                        sourceDeviceId: item.sourceDeviceId,
-                        sourceDeviceName: item.sourceDeviceName,
-                        title: item.title?.isEmpty == false ? item.title! : "来自 \(item.sourceDeviceName) 的对话",
-                        status: .pending,
-                        createdAt: item.createdAtMs,
-                        payload: CrossDeviceCardPayload(
-                            summary: item.summary,
-                            handoffId: item.id,
-                            direction: "in",
-                            messageCount: item.resolvedMessages.count,
-                            pendingTask: item.pendingTask
-                        )
-                    )
-                    if await inserter(card, nil) {
+                    if await inserter(Self.makeIncomingHandoffCard(for: item, cardId: cardId), nil) {
                         guard self.client === client, !Task.isCancelled else { return false }
                         cardHistory[cardId] = item.expiresAtMs
                     } else {
@@ -1261,37 +1177,7 @@ extension MacGatewayStore {
                         cardsSaved = false
                         continue
                     }
-                    let isVideo = item.mimeType.lowercased().hasPrefix("video/")
-                    let card: CrossDeviceCard
-                    if isVideo {
-                        card = CrossDeviceCard(
-                            kind: .screen,
-                            cardId: cardId,
-                            sourceDeviceId: item.sourceDeviceId,
-                            sourceDeviceName: item.sourceDeviceName,
-                            title: item.filename ?? "\(item.sourceDeviceName) 录屏",
-                            status: .done,
-                            createdAt: item.createdAtMs,
-                            payload: CrossDeviceCardPayload(videoRef: item.id)
-                        )
-                    } else {
-                        card = CrossDeviceCard(
-                            kind: .file,
-                            cardId: cardId,
-                            sourceDeviceId: item.sourceDeviceId,
-                            sourceDeviceName: item.sourceDeviceName,
-                            title: item.filename ?? "跨设备文件",
-                            status: .done,
-                            createdAt: item.createdAtMs,
-                            payload: CrossDeviceCardPayload(
-                                name: item.filename ?? "未命名文件",
-                                mimeType: item.mimeType,
-                                sizeBytes: item.byteSize,
-                                relayId: item.id
-                            )
-                        )
-                    }
-                    if await inserter(card, nil) {
+                    if await inserter(Self.makeIncomingRelayCard(for: item, cardId: cardId), nil) {
                         guard self.client === client, !Task.isCancelled else { return false }
                         cardHistory[cardId] = item.expiresAtMs
                     } else {
@@ -1351,6 +1237,74 @@ extension MacGatewayStore {
     func stopForegroundCrossDeviceInboxPolling() {
         crossDeviceInboxPollingTask?.cancel()
         crossDeviceInboxPollingTask = nil
+    }
+
+    static func makeApprovalCard(for item: IOSPendingApprovalItem, cardId: String) -> CrossDeviceCard {
+        CrossDeviceCard(
+            kind: .approval,
+            cardId: cardId,
+            sourceDeviceId: item.sourceDeviceId ?? "",
+            sourceDeviceName: item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName) ?? "其他设备",
+            title: "待你确认",
+            status: .pending,
+            createdAt: item.createdAtMs,
+            payload: CrossDeviceCardPayload(
+                requestId: item.id,
+                actionSummary: item.displayDetail,
+                riskLevel: item.riskLevel,
+                expiresAt: item.expiresAtMs,
+                requiresLocalApproval: item.requiresLocalApproval
+            )
+        )
+    }
+
+    static func makeIncomingHandoffCard(for item: IOSHandoffItem, cardId: String) -> CrossDeviceCard {
+        CrossDeviceCard(
+            kind: .handoff,
+            cardId: cardId,
+            sourceDeviceId: item.sourceDeviceId,
+            sourceDeviceName: item.sourceDeviceName,
+            title: item.title?.isEmpty == false ? item.title! : "来自 \(item.sourceDeviceName) 的对话",
+            status: .pending,
+            createdAt: item.createdAtMs,
+            payload: CrossDeviceCardPayload(
+                summary: item.summary,
+                handoffId: item.id,
+                direction: "in",
+                messageCount: item.resolvedMessages.count,
+                pendingTask: item.pendingTask
+            )
+        )
+    }
+
+    static func makeIncomingRelayCard(for item: IOSRelayItemMetadata, cardId: String) -> CrossDeviceCard {
+        if item.mimeType.lowercased().hasPrefix("video/") {
+            return CrossDeviceCard(
+                kind: .screen,
+                cardId: cardId,
+                sourceDeviceId: item.sourceDeviceId,
+                sourceDeviceName: item.sourceDeviceName,
+                title: item.filename ?? "\(item.sourceDeviceName) 录屏",
+                status: .done,
+                createdAt: item.createdAtMs,
+                payload: CrossDeviceCardPayload(videoRef: item.id)
+            )
+        }
+        return CrossDeviceCard(
+            kind: .file,
+            cardId: cardId,
+            sourceDeviceId: item.sourceDeviceId,
+            sourceDeviceName: item.sourceDeviceName,
+            title: item.filename ?? "跨设备文件",
+            status: .done,
+            createdAt: item.createdAtMs,
+            payload: CrossDeviceCardPayload(
+                name: item.filename ?? "未命名文件",
+                mimeType: item.mimeType,
+                sizeBytes: item.byteSize,
+                relayId: item.id
+            )
+        )
     }
 
     /// Saves received cross-device binary files / screenshots under Application Support so cards survive restarts.

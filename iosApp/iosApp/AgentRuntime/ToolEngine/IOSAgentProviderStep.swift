@@ -359,31 +359,42 @@ struct IOSAgentProviderStep: Sendable {
             guard let openAI = request.providerSetting as? ProviderSetting.OpenAI else {
                 throw NSError(domain: "IOSAgentToolEngine.PreparedRequest", code: 1)
             }
-            return try await streamGrokWebStep(
-                provider: openAI,
-                messages: messages,
+            let providerKey = IOSGrokWebProviderResolver.providerKey(openAI)
+            return try await streamNativeStep(
                 params: request.params,
+                messages: messages,
                 citationTracker: citationTracker,
                 onAssistantStage: onAssistantStage,
                 onAssistantText: onAssistantText,
                 onAssistantReasoning: onAssistantReasoning,
                 onAssistantMessageSnapshot: onAssistantMessageSnapshot
-            )
+            ) { boxedMessages, params, onChunk in
+                try await IOSGrokWebClient(providerId: providerKey).streamText(
+                    messages: boxedMessages,
+                    params: params,
+                    onChunk: onChunk
+                )
+            }
         #endif
         case .gemini:
             guard let google = request.providerSetting as? ProviderSetting.Google else {
                 throw NSError(domain: "IOSAgentToolEngine.PreparedRequest", code: 2)
             }
-            return try await streamGeminiStep(
-                provider: google,
-                messages: messages,
+            return try await streamNativeStep(
                 params: request.params,
+                messages: messages,
                 citationTracker: citationTracker,
                 onAssistantStage: onAssistantStage,
                 onAssistantText: onAssistantText,
                 onAssistantReasoning: onAssistantReasoning,
                 onAssistantMessageSnapshot: onAssistantMessageSnapshot
-            )
+            ) { boxedMessages, params, onChunk in
+                try await IOSGeminiClient(provider: google).streamText(
+                    messages: boxedMessages,
+                    params: params,
+                    onChunk: onChunk
+                )
+            }
         case .blocking:
             return try await provider.generateText(
                 providerSetting: request.providerSetting,
@@ -394,30 +405,7 @@ struct IOSAgentProviderStep: Sendable {
             break
         }
         let streaming = provider as! IOSAgentStreamingProvider
-        // Seed with a single NON-assistant placeholder so the streamed turn
-        // forms exactly one fresh assistant message (returned as `.last`),
-        // instead of merging into `messages`' trailing assistant turn — which on
-        // turn ≥2 would make `run`'s `working.append(...)` duplicate that prior
-        // turn. The real `messages` are still sent to the provider for context.
-        // (Also avoids the accumulator's non-empty `require` on empty input.)
-        let seed = UIMessage(
-            id: KotlinUuid.companion.random(),
-            role: MessageRole.user,
-            parts: [],
-            annotations: [],
-            createdAt: IOSAgentToolEngine.nowLocalDateTime(),
-            finishedAt: nil,
-            modelId: nil,
-            usage: nil,
-            translation: nil
-        )
-        // Box the accumulator + resume flag as @unchecked Sendable: the KMP
-        // streaming bridge invokes onChunk/onComplete/onError serially on a single
-        // coroutine (no concurrent access), but Swift 6 can't prove it. The box
-        // also makes the @Sendable callbacks legal.
-        let state = StreamStepState(accumulator: MessageStreamAccumulator(initialMessages: [seed], model: nil))
-        let collectAssistantText = onAssistantText != nil
-        let collectAssistantReasoning = onAssistantReasoning != nil
+        let state = Self.makeStepState()
         do {
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<MessageChunk, Error>) in
@@ -431,45 +419,18 @@ struct IOSAgentProviderStep: Sendable {
                         messages: messages,
                         params: request.params,
                         onChunk: { chunk in
-                            // P2-c: 后台流在进入 accumulator 前剥离 citation 隐藏
-                            // 标记（与前台 sink 同语义——所有下游消费者只见到已剥离的
-                            // 可见文本；nil → 原样零变化）。
-                            guard let strippedChunk = state.append(chunk, tracker: citationTracker) else { return }
-                            let update = state.appendAssistantDelta(
-                                from: strippedChunk,
-                                collectText: collectAssistantText,
-                                collectReasoning: collectAssistantReasoning
-                            )
-                            if let stage = update.stage {
-                                onAssistantStage?(stage)
-                            }
-                            if let reasoning = update.reasoning {
-                                onAssistantReasoning?(reasoning)
-                            }
-                            if let text = update.text {
-                                onAssistantText?(text)
-                            }
-                            // B2 前台内核投影:节流后的在途 assistant 累加器快照
-                            // (与终态消息同 id;citation 已在上游剥离)。
-                            Self.deliverAssistantSnapshotIfDue(
+                            Self.processStreamChunk(
+                                chunk,
                                 state: state,
-                                hook: onAssistantMessageSnapshot
+                                citationTracker: citationTracker,
+                                onAssistantStage: onAssistantStage,
+                                onAssistantText: onAssistantText,
+                                onAssistantReasoning: onAssistantReasoning,
+                                onAssistantMessageSnapshot: onAssistantMessageSnapshot
                             )
                         },
                         onComplete: {
-                            let last = state.assistantSnapshot()
-                            let finalMessage: UIMessage = (last?.role == MessageRole.assistant) ? last! : Self.emptyAssistant()
-                            state.resume(returning: MessageChunk(
-                                id: "",
-                                model: "",
-                                choices: [UIMessageChoice(
-                                    index: 0,
-                                    delta: nil,
-                                    message: finalMessage,
-                                    finishReason: state.terminalFinishReason() ?? "stop"
-                                )],
-                                usage: nil
-                            ))
+                            state.resume(returning: Self.makeTerminalChunk(state: state, model: ""))
                         },
                         onError: { error in
                             state.resume(throwing: NSError(
@@ -490,50 +451,28 @@ struct IOSAgentProviderStep: Sendable {
         }
     }
 
-    #if os(iOS)
-    private func streamGrokWebStep(
-        provider: ProviderSetting.OpenAI,
-        messages: [UIMessage],
+    private func streamNativeStep(
         params: TextGenerationParams,
+        messages: [UIMessage],
         citationTracker: IOSMemoryCitationTracker?,
         onAssistantStage: (@Sendable (AgentActivityStage) -> Void)?,
         onAssistantText: (@Sendable (String) -> Void)?,
         onAssistantReasoning: (@Sendable (String) -> Void)?,
-        onAssistantMessageSnapshot: (@Sendable (UIMessage) -> Void)?
+        onAssistantMessageSnapshot: (@Sendable (UIMessage) -> Void)?,
+        run: @escaping @MainActor ([UIMessage], TextGenerationParams, @escaping @Sendable (MessageChunk) -> Void) async throws -> Void
     ) async throws -> MessageChunk {
-        let seed = UIMessage(
-            id: KotlinUuid.companion.random(),
-            role: MessageRole.user,
-            parts: [],
-            annotations: [],
-            createdAt: IOSAgentToolEngine.nowLocalDateTime(),
-            finishedAt: nil,
-            modelId: nil,
-            usage: nil,
-            translation: nil
-        )
-        let state = StreamStepState(
-            accumulator: MessageStreamAccumulator(initialMessages: [seed], model: nil)
-        )
-        let collectAssistantText = onAssistantText != nil
-        let collectAssistantReasoning = onAssistantReasoning != nil
+        let state = Self.makeStepState()
         let boxed = UncheckedUIMessageBox(messages)
         let task = Task { @MainActor in
-            try await IOSGrokWebClient(
-                providerId: IOSGrokWebProviderResolver.providerKey(provider)
-            ).streamText(messages: boxed.value, params: params) { chunk in
-                guard let strippedChunk = state.append(chunk, tracker: citationTracker) else { return }
-                let update = state.appendAssistantDelta(
-                    from: strippedChunk,
-                    collectText: collectAssistantText,
-                    collectReasoning: collectAssistantReasoning
-                )
-                if let stage = update.stage { onAssistantStage?(stage) }
-                if let reasoning = update.reasoning { onAssistantReasoning?(reasoning) }
-                if let text = update.text { onAssistantText?(text) }
-                Self.deliverAssistantSnapshotIfDue(
+            try await run(boxed.value, params) { chunk in
+                Self.processStreamChunk(
+                    chunk,
                     state: state,
-                    hook: onAssistantMessageSnapshot
+                    citationTracker: citationTracker,
+                    onAssistantStage: onAssistantStage,
+                    onAssistantText: onAssistantText,
+                    onAssistantReasoning: onAssistantReasoning,
+                    onAssistantMessageSnapshot: onAssistantMessageSnapshot
                 )
             }
         }
@@ -549,35 +488,12 @@ struct IOSAgentProviderStep: Sendable {
             throw StreamStepFailure(underlying: error, assistant: state.assistantSnapshot())
         }
         state.finishWithoutContinuation()
-        let last = state.assistantSnapshot()
-        let finalMessage: UIMessage = last?.role == MessageRole.assistant
-            ? last!
-            : Self.emptyAssistant()
-        return MessageChunk(
-            id: "",
-            model: params.model.modelId,
-            choices: [UIMessageChoice(
-                index: 0,
-                delta: nil,
-                message: finalMessage,
-                finishReason: state.terminalFinishReason() ?? "stop"
-            )],
-            usage: nil
-        )
+        return Self.makeTerminalChunk(state: state, model: params.model.modelId)
     }
 
-    #endif
-
-    private func streamGeminiStep(
-        provider: ProviderSetting.Google,
-        messages: [UIMessage],
-        params: TextGenerationParams,
-        citationTracker: IOSMemoryCitationTracker?,
-        onAssistantStage: (@Sendable (AgentActivityStage) -> Void)?,
-        onAssistantText: (@Sendable (String) -> Void)?,
-        onAssistantReasoning: (@Sendable (String) -> Void)?,
-        onAssistantMessageSnapshot: (@Sendable (UIMessage) -> Void)?
-    ) async throws -> MessageChunk {
+    private static func makeStepState() -> StreamStepState {
+        // Seed with a single NON-assistant placeholder so the streamed turn
+        // forms exactly one fresh assistant message (returned as `.last`).
         let seed = UIMessage(
             id: KotlinUuid.companion.random(),
             role: MessageRole.user,
@@ -589,56 +505,36 @@ struct IOSAgentProviderStep: Sendable {
             usage: nil,
             translation: nil
         )
-        let state = StreamStepState(
-            accumulator: MessageStreamAccumulator(initialMessages: [seed], model: nil)
+        return StreamStepState(accumulator: MessageStreamAccumulator(initialMessages: [seed], model: nil))
+    }
+
+    private static func processStreamChunk(
+        _ chunk: MessageChunk,
+        state: StreamStepState,
+        citationTracker: IOSMemoryCitationTracker?,
+        onAssistantStage: (@Sendable (AgentActivityStage) -> Void)?,
+        onAssistantText: (@Sendable (String) -> Void)?,
+        onAssistantReasoning: (@Sendable (String) -> Void)?,
+        onAssistantMessageSnapshot: (@Sendable (UIMessage) -> Void)?
+    ) {
+        guard let strippedChunk = state.append(chunk, tracker: citationTracker) else { return }
+        let update = state.appendAssistantDelta(
+            from: strippedChunk,
+            collectText: onAssistantText != nil,
+            collectReasoning: onAssistantReasoning != nil
         )
-        let collectAssistantText = onAssistantText != nil
-        let collectAssistantReasoning = onAssistantReasoning != nil
-        let boxed = UncheckedUIMessageBox(messages)
-        let task = Task { @MainActor in
-            try await IOSGeminiClient(provider: provider).streamText(
-                messages: boxed.value,
-                params: params
-            ) { chunk in
-                guard let strippedChunk = state.append(chunk, tracker: citationTracker) else { return }
-                let update = state.appendAssistantDelta(
-                    from: strippedChunk,
-                    collectText: collectAssistantText,
-                    collectReasoning: collectAssistantReasoning
-                )
-                if let stage = update.stage {
-                    onAssistantStage?(stage)
-                }
-                if let reasoning = update.reasoning {
-                    onAssistantReasoning?(reasoning)
-                }
-                if let text = update.text {
-                    onAssistantText?(text)
-                }
-                // 与 streamStep 通用路径同款:B2 前台内核投影的在途快照。
-                Self.deliverAssistantSnapshotIfDue(
-                    state: state,
-                    hook: onAssistantMessageSnapshot
-                )
-            }
-        }
-        do {
-            try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                state.cancel()
-                task.cancel()
-            }
-        } catch {
-            state.cancel()
-            throw StreamStepFailure(underlying: error, assistant: state.assistantSnapshot())
-        }
-        state.finishWithoutContinuation()
+        if let stage = update.stage { onAssistantStage?(stage) }
+        if let reasoning = update.reasoning { onAssistantReasoning?(reasoning) }
+        if let text = update.text { onAssistantText?(text) }
+        deliverAssistantSnapshotIfDue(state: state, hook: onAssistantMessageSnapshot)
+    }
+
+    private static func makeTerminalChunk(state: StreamStepState, model: String) -> MessageChunk {
         let last = state.assistantSnapshot()
-        let finalMessage: UIMessage = (last?.role == MessageRole.assistant) ? last! : Self.emptyAssistant()
+        let finalMessage: UIMessage = (last?.role == MessageRole.assistant) ? last! : emptyAssistant()
         return MessageChunk(
             id: "",
-            model: params.model.modelId,
+            model: model,
             choices: [UIMessageChoice(
                 index: 0,
                 delta: nil,

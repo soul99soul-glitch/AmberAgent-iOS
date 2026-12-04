@@ -386,14 +386,6 @@ final class SpecialistBotStore {
         return markReadAtIndex(index)
     }
 
-    @discardableResult
-    func markReadByConversationId(_ conversationId: String) -> Bool {
-        guard let index = bots.firstIndex(where: { $0.conversationId.caseInsensitiveCompare(conversationId) == .orderedSame }) else {
-            return false
-        }
-        return markReadAtIndex(index)
-    }
-
     private func markReadAtIndex(_ index: Int) -> Bool {
         guard bots.indices.contains(index) else { return false }
         let existing = bots[index]

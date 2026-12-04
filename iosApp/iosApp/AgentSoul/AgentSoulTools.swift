@@ -787,24 +787,4 @@ extension MacGatewayStore {
             soulStore: soulStore
         )
     }
-
-    /// 立即将待推送的本地变更走统一 `reconcile` 推上云。
-    @discardableResult
-    func pushCloudSoul(
-        from soulStore: AgentSoulStore = .shared,
-        source: String = "ios_ui"
-    ) async -> Bool {
-        guard endpointRole == .cloud else { return false }
-        bindCloudSoulStoreIfNeeded(soulStore)
-        if let gw = connection?.gatewayId, !gw.isEmpty {
-            soulStore.prepareForGatewayIfNeeded(gw)
-            soulStore.markPendingPush(true, source: source, gatewayId: gw)
-        }
-        return await IOSAgentSoulReconciler.forStore(self).reconcile(
-            trigger: .localMutation,
-            hint: nil,
-            gatewayStore: self,
-            soulStore: soulStore
-        )
-    }
 }

@@ -367,15 +367,6 @@ extension ChatViewModel {
         }
     }
 
-    @discardableResult
-    func enqueueTaskFollowup(runId: String, text: String, consumesComposer: Bool = true) -> ChatLocalTaskFollowup? {
-        guard let (run, slot) = runRegistry.findSlot(runId: runId), run === currentRun, slot.isActiveOrQueued,
-              enqueueSteerMessage(text: text, targetRunId: slot.runId, consumesComposer: consumesComposer),
-              let entry = run.state.steerQueue.last else { return nil }
-        return ChatLocalTaskFollowup(id: entry.id, runId: slot.runId, text: entry.text,
-            createdAtMillis: Int64(entry.createdAt.timeIntervalSince1970 * 1_000), status: .received)
-    }
-
     func drainTaskSteerQueue(slot: ChatAsyncTaskSlot, state: ChatConversationRunState) async -> [UIMessage] {
         ensureSteerQueueLoaded(state: state)
         let activeRun = runRegistry.existingRun(for: state.conversationId)

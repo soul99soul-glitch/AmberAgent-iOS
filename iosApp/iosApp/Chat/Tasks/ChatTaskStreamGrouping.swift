@@ -769,15 +769,6 @@ enum ChatTaskStreamGrouping {
         return ChatTaskFailureClassifier.sanitizeHumanText(firstLine)
     }
 
-    private static func firstLinePreview(_ text: String) -> String? {
-        let line = text
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
-        guard let line, !line.isEmpty else { return nil }
-        return String(line.prefix(56))
-    }
-
     static func hasUnknownOutcome(_ tool: UIMessagePart.Tool) -> Bool {
         let analysis = ChatToolOutputFormatter.analysis(for: tool)
         return analysis.derivedValues.value(forKey: "task-unknown-outcome") {
