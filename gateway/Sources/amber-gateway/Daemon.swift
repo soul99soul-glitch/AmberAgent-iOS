@@ -8,7 +8,7 @@ import SessionWatch
 
 /// Single serial queue owns all state. Idle cost: the hook socket, the HTTPS listener, one kqueue, the
 /// 60s heartbeat, and a 5s tick only while a "waiting" push is held back.
-final class Daemon {
+final class Daemon: @unchecked Sendable {
     static let pendingTickInterval: DispatchTimeInterval = .seconds(5)
     static let heartbeatInterval: DispatchTimeInterval = .seconds(60)
     /// How long system sleep is held back for the "about to sleep" push.
