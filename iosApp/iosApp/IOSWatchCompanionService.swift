@@ -127,6 +127,7 @@ final class IOSWatchCompanionService {
             && lhs.optionId == rhs.optionId
             && lhs.text == rhs.text
             && lhs.targetOrigin == rhs.targetOrigin
+            && lhs.workItemId == rhs.workItemId
             && abs(lhs.createdAt.timeIntervalSince(rhs.createdAt)) <= 1
     }
 
@@ -487,6 +488,15 @@ final class IOSWatchCompanionService {
             && remoteProjection?.selectedExecutionTarget != .local
         let effectiveConfigMessage = prefersReadyRemote ? nil : configurationMessage
 
+        let languageCode = IOSAppLanguagePreference.selected().resolvedLanguage().rawValue
+        let agents = WatchTaskSnapshotBuilder.buildAgentSummaries(
+            localSnapshot: nil,
+            remoteTasks: remoteProjection?.allTasks ?? [],
+            recentConversations: recent,
+            assistantName: assistantName,
+            languageCode: languageCode
+        )
+
         return WatchLibrarySnapshot(
             assistantName: assistantName,
             isConfigured: effectiveConfigMessage == nil,
@@ -499,7 +509,8 @@ final class IOSWatchCompanionService {
             preferredExecutionTarget: remoteProjection?.selectedExecutionTarget ?? .local,
             remoteTargetOrigin: remoteProjection?.remoteOrigin,
             remoteTargetName: remoteProjection?.remoteHostName,
-            remoteTargetOnline: remoteProjection?.isPaired == true ? remoteProjection?.isOnline : nil
+            remoteTargetOnline: remoteProjection?.isPaired == true ? remoteProjection?.isOnline : nil,
+            agents: agents.isEmpty ? nil : agents
         )
     }
 

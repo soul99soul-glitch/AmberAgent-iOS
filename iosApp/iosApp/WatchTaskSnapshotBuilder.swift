@@ -170,6 +170,39 @@ enum WatchTaskSnapshotBuilder {
         return snapshot
     }
 
+    /// Maximum length of an approval body that can be read in full on Apple Watch.
+    static let maxWatchReadableApprovalLength = 220
+
+    /// Returns true only when the full approval text is non-empty, short enough to
+    /// read completely on Watch, free of truncation ellipses, and free of control chars.
+    static func isReadableInFullOnWatch(_ text: String?) -> Bool {
+        guard let text else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.count <= maxWatchReadableApprovalLength,
+              !trimmed.contains("..."),
+              !trimmed.contains("…") else {
+            return false
+        }
+        for scalar in trimmed.unicodeScalars {
+            if CharacterSet.controlCharacters.contains(scalar),
+               scalar != "\n" && scalar != "\r" && scalar != "\t" {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func allowsRemoteApprovalOnWatch(_ remote: WatchRemotePendingDecision) -> Bool {
+        guard case .approval = remote.kind else { return false }
+        guard remote.riskLevel != .high,
+              !remote.localApprovalOnly,
+              remote.isBodyComplete else {
+            return false
+        }
+        return isReadableInFullOnWatch(remote.body)
+    }
+
     static func remoteDecision(
         from remote: WatchRemotePendingDecision,
         languageCode: String? = nil
@@ -177,12 +210,22 @@ enum WatchTaskSnapshotBuilder {
         switch remote.kind {
         case .approval:
             let blocksApproval = remote.riskLevel == .high || remote.localApprovalOnly
+            let allowsWatchApproval = allowsRemoteApprovalOnWatch(remote)
+            let displayBody: String
+            if allowsWatchApproval || blocksApproval {
+                displayBody = remote.body
+            } else {
+                displayBody = localized(
+                    "内容无法在手表完整显示，请去 iPhone 处理。",
+                    languageCode: languageCode
+                )
+            }
             return approvalDecision(
                 id: remote.id,
                 title: remote.title,
-                body: remote.body,
+                body: displayBody,
                 risk: blocksApproval ? .high : remote.riskLevel,
-                allowsWatchApproval: !blocksApproval,
+                allowsWatchApproval: allowsWatchApproval,
                 localApprovalOnly: blocksApproval,
                 origin: remote.origin,
                 languageCode: languageCode
@@ -199,6 +242,186 @@ enum WatchTaskSnapshotBuilder {
             decision.origin = remote.origin
             return decision
         }
+    }
+
+    /// Builds a minimal, Watch-safe list of agents (active/waiting local runs,
+    /// Cloud/Mac remote tasks, and recent local sessions). L3 approval payloads
+    /// and credentials are never included.
+    static func buildAgentSummaries(
+        localSnapshot: WatchTaskSnapshot?,
+        localApprovalPrompt: ChatToolApprovalPrompt? = nil,
+        localTitle: String? = nil,
+        remoteTasks: [WatchRemoteTaskProjection],
+        recentConversations: [WatchRecentConversation],
+        assistantName: String,
+        languageCode: String? = nil,
+        maxCount: Int = 8
+    ) -> [WatchAgentSummary] {
+        var agents: [WatchAgentSummary] = []
+        var coveredLocalConversations = Set<String>()
+        var seenIds = Set<String>()
+
+        if let local = localSnapshot, local.isActive {
+            let status: WatchAgentStatus = switch local.phase {
+            case "waitingForUser": .waiting
+            case "running", "reconnecting": .working
+            case "failed": .failed
+            default: local.decision != nil ? .waiting : .idle
+            }
+            let name = WatchTaskText.singleLine(localTitle, maxLength: 40)
+                ?? WatchTaskText.singleLine(local.headline, maxLength: 40)
+                ?? assistantName
+            var agentDecision: WatchDecision?
+            var requiresPhone = false
+            var excerpt: String
+
+            if let decision = local.decision {
+                if decision.type == .approval {
+                    let promptAllows = localApprovalPrompt.map { allowsApprovalOnWatch($0) } ?? decision.canApproveOnWatch
+                    if decision.blocksWatchApproval {
+                        // Never transmit L3 approval payloads in the agent overview.
+                        agentDecision = nil
+                        requiresPhone = true
+                        excerpt = localized("高危操作，请去 iPhone 处理", languageCode: languageCode)
+                    } else if !decision.canApproveOnWatch || !promptAllows {
+                        agentDecision = nil
+                        requiresPhone = true
+                        excerpt = localized("内容无法在手表完整显示，请去 iPhone 处理。", languageCode: languageCode)
+                    } else {
+                        agentDecision = decision
+                        excerpt = decision.body
+                    }
+                } else if isPhoneOnlyDecision(decision) {
+                    agentDecision = nil
+                    requiresPhone = true
+                    excerpt = decision.body
+                } else {
+                    agentDecision = decision
+                    excerpt = WatchTaskText.clipped(decision.body, maxLength: 160) ?? decision.body
+                }
+            } else {
+                excerpt = WatchTaskText.clipped(local.summary ?? local.detail, maxLength: 160)
+                    ?? localized("点按查看详情", languageCode: languageCode)
+            }
+
+            let id = local.conversationId.map { "local:\($0.lowercased())" } ?? "local:run:\(local.runId)"
+            if let convId = local.conversationId?.lowercased(), !convId.isEmpty {
+                coveredLocalConversations.insert(convId)
+            }
+            if seenIds.insert(id).inserted {
+                agents.append(WatchAgentSummary(
+                    id: id,
+                    name: name,
+                    origin: .local,
+                    status: status,
+                    updatedAt: local.updatedAt,
+                    excerpt: excerpt,
+                    runId: local.runId,
+                    conversationId: local.conversationId,
+                    workItemId: nil,
+                    decision: agentDecision,
+                    requiresPhoneAction: requiresPhone ? true : nil,
+                    canReply: !requiresPhone
+                ))
+            }
+        }
+
+        for task in remoteTasks {
+            let status: WatchAgentStatus = switch task.phase {
+            case "waitingForUser": .waiting
+            case "running", "reconnecting": task.needsAttention ? .waiting : .working
+            case "failed": .failed
+            default: task.decision != nil ? .waiting : .idle
+            }
+            let name = WatchTaskText.singleLine(task.headline, maxLength: 40)
+                ?? WatchTaskText.singleLine(task.hostName, maxLength: 40)
+                ?? task.origin.localizedTitle(languageCode: languageCode)
+            var agentDecision: WatchDecision?
+            var requiresPhone = false
+            var excerpt: String
+
+            if let remotePending = task.decision {
+                switch remotePending.kind {
+                case .approval:
+                    let isL3 = remotePending.riskLevel == .high || remotePending.localApprovalOnly
+                    if isL3 {
+                        // L3 approvals are never transmitted to Watch in the agent list.
+                        agentDecision = nil
+                        requiresPhone = true
+                        excerpt = localized("高危操作，请去 iPhone 处理", languageCode: languageCode)
+                    } else if !allowsRemoteApprovalOnWatch(remotePending) {
+                        agentDecision = nil
+                        requiresPhone = true
+                        excerpt = localized("内容无法在手表完整显示，请去 iPhone 处理。", languageCode: languageCode)
+                    } else {
+                        let built = remoteDecision(from: remotePending, languageCode: languageCode)
+                        agentDecision = built
+                        excerpt = built.body
+                    }
+                case .askUser:
+                    let built = remoteDecision(from: remotePending, languageCode: languageCode)
+                    agentDecision = built
+                    excerpt = WatchTaskText.clipped(built.body, maxLength: 160) ?? task.detail ?? ""
+                }
+            } else {
+                excerpt = WatchTaskText.clipped(task.summary ?? task.detail, maxLength: 160)
+                    ?? localized("点按口述回复", languageCode: languageCode)
+            }
+
+            let id = task.runId
+            if seenIds.insert(id).inserted {
+                agents.append(WatchAgentSummary(
+                    id: id,
+                    name: name,
+                    origin: task.origin,
+                    status: status,
+                    updatedAt: task.updatedAt,
+                    excerpt: excerpt,
+                    runId: task.runId,
+                    conversationId: task.conversationId,
+                    workItemId: task.workItemId,
+                    decision: agentDecision,
+                    requiresPhoneAction: requiresPhone ? true : nil,
+                    canReply: !requiresPhone
+                ))
+            }
+        }
+
+        for conv in recentConversations {
+            let normalizedConv = conv.id.lowercased()
+            guard !coveredLocalConversations.contains(normalizedConv) else { continue }
+            let id = "local:\(normalizedConv)"
+            guard seenIds.insert(id).inserted else { continue }
+            let name = WatchTaskText.singleLine(conv.title, maxLength: 40) ?? assistantName
+            let excerpt = WatchTaskText.clipped(conv.preview, maxLength: 160)
+                ?? localized("点按口述回复", languageCode: languageCode)
+            agents.append(WatchAgentSummary(
+                id: id,
+                name: name,
+                origin: .local,
+                status: .idle,
+                updatedAt: conv.updatedAt,
+                excerpt: excerpt,
+                runId: conv.runId,
+                conversationId: conv.id,
+                workItemId: nil,
+                decision: nil,
+                requiresPhoneAction: nil,
+                canReply: true
+            ))
+        }
+
+        agents.sort { lhs, rhs in
+            if lhs.status.sortPriority != rhs.status.sortPriority {
+                return lhs.status.sortPriority < rhs.status.sortPriority
+            }
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            return lhs.id < rhs.id
+        }
+
+        return Array(agents.prefix(maxCount))
     }
 
     static func decision(
@@ -508,11 +731,8 @@ enum WatchTaskSnapshotBuilder {
             )
         }
         let openTitle: String
-        if effectiveLocalOnly {
-            openTitle = localized(
-                origin == .mac ? "去 iPhone / Mac 核对" : "去 iPhone 核对",
-                languageCode: languageCode
-            )
+        if !effectiveAllowsWatchApproval {
+            openTitle = localized("去 iPhone 处理", languageCode: languageCode)
         } else {
             openTitle = localized("在 iPhone 查看", languageCode: languageCode)
         }

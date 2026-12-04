@@ -227,7 +227,11 @@ final class WatchLocalStore: ObservableObject {
         conversationId: String? = nil,
         quickActionId: String? = nil,
         initialText: String = "",
-        targetOrigin: WatchExecutionOrigin? = nil
+        targetOrigin: WatchExecutionOrigin? = nil,
+        workItemId: String? = nil,
+        replyTargetName: String? = nil,
+        replyRunId: String? = nil,
+        replyDecisionId: String? = nil
     ) -> WatchComposerDraft {
         if let existing = draft(forKey: key) {
             return existing
@@ -243,7 +247,11 @@ final class WatchLocalStore: ObservableObject {
             updatedAt: Date(),
             pendingRequest: nil,
             deliveryUnknown: false,
-            targetOrigin: targetOrigin
+            targetOrigin: targetOrigin,
+            workItemId: workItemId,
+            replyTargetName: replyTargetName,
+            replyRunId: replyRunId,
+            replyDecisionId: replyDecisionId
         )
         upsertDraft(draft)
         return draft
@@ -512,6 +520,10 @@ struct WatchComposerDraft: Codable, Hashable, Identifiable, Sendable {
     var pendingRequest: WatchTaskActionRequest?
     var deliveryUnknown: Bool
     var targetOrigin: WatchExecutionOrigin?
+    var workItemId: String?
+    var replyTargetName: String?
+    var replyRunId: String?
+    var replyDecisionId: String?
 
     init(
         key: String,
@@ -524,7 +536,11 @@ struct WatchComposerDraft: Codable, Hashable, Identifiable, Sendable {
         updatedAt: Date,
         pendingRequest: WatchTaskActionRequest? = nil,
         deliveryUnknown: Bool = false,
-        targetOrigin: WatchExecutionOrigin? = nil
+        targetOrigin: WatchExecutionOrigin? = nil,
+        workItemId: String? = nil,
+        replyTargetName: String? = nil,
+        replyRunId: String? = nil,
+        replyDecisionId: String? = nil
     ) {
         self.key = key
         self.requestId = requestId
@@ -537,6 +553,10 @@ struct WatchComposerDraft: Codable, Hashable, Identifiable, Sendable {
         self.pendingRequest = pendingRequest
         self.deliveryUnknown = deliveryUnknown
         self.targetOrigin = targetOrigin
+        self.workItemId = workItemId
+        self.replyTargetName = replyTargetName
+        self.replyRunId = replyRunId
+        self.replyDecisionId = replyDecisionId
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -551,6 +571,10 @@ struct WatchComposerDraft: Codable, Hashable, Identifiable, Sendable {
         case pendingRequest
         case deliveryUnknown
         case targetOrigin
+        case workItemId
+        case replyTargetName
+        case replyRunId
+        case replyDecisionId
     }
 
     init(from decoder: Decoder) throws {
@@ -566,7 +590,11 @@ struct WatchComposerDraft: Codable, Hashable, Identifiable, Sendable {
             updatedAt: try container.decode(Date.self, forKey: .updatedAt),
             pendingRequest: try container.decodeIfPresent(WatchTaskActionRequest.self, forKey: .pendingRequest),
             deliveryUnknown: try container.decodeIfPresent(Bool.self, forKey: .deliveryUnknown) ?? false,
-            targetOrigin: try container.decodeIfPresent(WatchExecutionOrigin.self, forKey: .targetOrigin)
+            targetOrigin: try container.decodeIfPresent(WatchExecutionOrigin.self, forKey: .targetOrigin),
+            workItemId: try container.decodeIfPresent(String.self, forKey: .workItemId),
+            replyTargetName: try container.decodeIfPresent(String.self, forKey: .replyTargetName),
+            replyRunId: try container.decodeIfPresent(String.self, forKey: .replyRunId),
+            replyDecisionId: try container.decodeIfPresent(String.self, forKey: .replyDecisionId)
         )
     }
 

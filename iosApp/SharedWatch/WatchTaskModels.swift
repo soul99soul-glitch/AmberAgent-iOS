@@ -113,6 +113,81 @@ struct WatchLibrarySnapshot: Codable, Hashable, Sendable {
     var remoteTargetName: String? = nil
     /// Reachability of the paired remote host when known.
     var remoteTargetOnline: Bool? = nil
+    /// Compact, watch-safe list of active, waiting, and recent agents across iPhone, Cloud, and Mac.
+    /// Never includes credentials or L3 approval payloads.
+    var agents: [WatchAgentSummary]? = nil
+}
+
+/// High-level lifecycle state rendered for each agent row on Apple Watch.
+enum WatchAgentStatus: String, Codable, Hashable, Sendable {
+    case waiting
+    case working
+    case failed
+    case idle
+
+    var sortPriority: Int {
+        switch self {
+        case .waiting: 0
+        case .working: 1
+        case .failed: 2
+        case .idle: 3
+        }
+    }
+
+    var defaultTitle: String {
+        switch self {
+        case .waiting: "等你处理"
+        case .working: "工作中"
+        case .failed: "需要处理"
+        case .idle: "空闲"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .waiting: "hand.raised.fill"
+        case .working: "waveform"
+        case .failed: "exclamationmark.triangle.fill"
+        case .idle: "clock"
+        }
+    }
+
+    func localizedTitle(languageCode: String?) -> String {
+        WatchTaskLocalization.string(
+            defaultTitle,
+            defaultValue: defaultTitle,
+            languageCode: languageCode
+        )
+    }
+}
+
+/// Minimal Watch-safe summary for a local conversation or Cloud/Mac remote task.
+/// L3 approval details and credentials must never be projected into this type.
+struct WatchAgentSummary: Codable, Hashable, Identifiable, Sendable {
+    var id: String
+    var name: String
+    var origin: WatchExecutionOrigin
+    var status: WatchAgentStatus
+    var updatedAt: Date
+    var excerpt: String
+    var runId: String? = nil
+    var conversationId: String? = nil
+    var workItemId: String? = nil
+    /// Watch-safe pending decision (readable low/medium approval or ask_user).
+    /// Always `nil` for L3 high-risk approvals.
+    var decision: WatchDecision? = nil
+    /// True when the pending step cannot be handled on Watch (L3 or incomplete/unreadable body).
+    var requiresPhoneAction: Bool? = nil
+    var canReply: Bool? = nil
+
+    var supportsReply: Bool {
+        canReply ?? true
+    }
+
+    var needsPhoneHandoff: Bool {
+        requiresPhoneAction == true
+            || (decision?.type == .approval && decision?.canApproveOnWatch == false)
+    }
 }
 
 struct WatchQuickAction: Codable, Hashable, Identifiable, Sendable {
@@ -251,6 +326,13 @@ struct WatchDecision: Codable, Hashable, Sendable {
         }
     }
 
+    /// True only when this is an approval that can be approved directly on Watch.
+    var canApproveOnWatch: Bool {
+        type == .approval
+            && !blocksWatchApproval
+            && visibleOptionsForWatch.contains(where: { $0.style == .approve })
+    }
+
     /// Only low-risk (L1 / `ask_user`) decisions support Double Tap quick confirm.
     var doubleTapPrimaryOptionId: String? {
         guard !blocksWatchApproval, riskLevel == .low else { return nil }
@@ -306,6 +388,8 @@ struct WatchTaskActionRequest: Codable, Hashable, Sendable {
     /// Optional explicit execution host requested by Watch (e.g. `.cloud` / `.mac`).
     /// When `nil`, iPhone follows the user's current execution target selection.
     var targetOrigin: WatchExecutionOrigin? = nil
+    /// Optional remote workItemId when replying to or opening a specific Cloud/Mac agent task.
+    var workItemId: String? = nil
 }
 
 enum WatchInboundAction: String, Codable, Hashable, Sendable {

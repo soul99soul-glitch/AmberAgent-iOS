@@ -72,6 +72,7 @@ final class WatchTaskCoordinator: WatchTaskActionHandling {
     private let intentInboxStore: AmberIntentInboxStore?
     private nonisolated(unsafe) var remoteStateObserver: NSObjectProtocol?
     private var activeRemoteTask: WatchRemoteTaskProjection?
+    private var activeRemoteTasks: [WatchRemoteTaskProjection] = []
     private var remoteRefreshTask: Task<Void, Never>?
     private let remoteStateDebounceNanoseconds: UInt64
     private let attachmentWaitNanoseconds: UInt64
@@ -301,13 +302,25 @@ final class WatchTaskCoordinator: WatchTaskActionHandling {
             // original updatedAt so stale detection remains truthful.
             var snapshot = bridge.latestSnapshot
             snapshot.languageCode = resolvedLanguageCode
-            snapshot.library = librarySnapshot
+            let remoteTasks = remoteGateway?.currentProjection().allTasks ?? []
+            activeRemoteTasks = remoteTasks
+            snapshot.library = libraryWithLiveAgents(
+                from: librarySnapshot,
+                localSnapshot: nil,
+                remoteTasks: remoteTasks
+            )
             bridge.publish(snapshot)
             scheduleWatchAttention(for: snapshot)
         } else {
             var idle = WatchTaskSnapshot.idle
             idle.languageCode = resolvedLanguageCode
-            idle.library = librarySnapshot
+            let remoteTasks = remoteGateway?.currentProjection().allTasks ?? []
+            activeRemoteTasks = remoteTasks
+            idle.library = libraryWithLiveAgents(
+                from: librarySnapshot,
+                localSnapshot: nil,
+                remoteTasks: remoteTasks
+            )
             idle.updatedAt = Date()
             bridge.publish(idle)
             scheduleWatchAttention(for: idle)
@@ -911,6 +924,10 @@ final class WatchTaskCoordinator: WatchTaskActionHandling {
            conversationId.trimmingCharacters(in: .whitespacesAndNewlines).count > 256 {
             return "会话标识无效"
         }
+        if let workItemId = request.workItemId,
+           workItemId.trimmingCharacters(in: .whitespacesAndNewlines).count > 256 {
+            return "任务标识无效"
+        }
         if let text = request.text, text.count > 2_000 {
             return "文本不能超过 2000 个字符"
         }
@@ -1052,11 +1069,10 @@ final class WatchTaskCoordinator: WatchTaskActionHandling {
             await refreshWatchSnapshot(bypassCompanionGate: true)
             return accepted(request, message: nil)
         case .openOnPhone:
-            if let remote = activeRemoteTask,
-               request.runId == remote.runId,
+            if let remote = remoteTask(forRunId: request.runId),
                let remoteGateway {
                 let destination = remoteGateway.openRemoteDeepLink(
-                    workItemId: remote.workItemId,
+                    workItemId: remote.workItemId ?? request.workItemId,
                     origin: remote.origin
                 )
                 if let url = IOSAppDeepLink.url(for: destination) {
@@ -1064,7 +1080,19 @@ final class WatchTaskCoordinator: WatchTaskActionHandling {
                 }
                 return accepted(request, message: "已发送到 iPhone", conversationId: remote.conversationId)
             }
-            return await handoffToPhone(request, requiresCurrentRun: true)
+            if let targetOrigin = request.targetOrigin,
+               targetOrigin != .local,
+               let remoteGateway {
+                let destination = remoteGateway.openRemoteDeepLink(
+                    workItemId: request.workItemId,
+                    origin: targetOrigin
+                )
+                if let url = IOSAppDeepLink.url(for: destination) {
+                    deepLinkInbox.submit(url, persistUntilHandled: true)
+                }
+                return accepted(request, message: "已发送到 iPhone", conversationId: request.conversationId)
+            }
+            return await handoffToPhone(request, requiresCurrentRun: !request.runId.isEmpty)
         case .openConversation:
             return await handoffToPhone(request, requiresCurrentRun: false)
         case .saveNote:
@@ -1159,12 +1187,11 @@ final class WatchTaskCoordinator: WatchTaskActionHandling {
                 conversationId: conversationId
             )
         case .cancel:
-            if let remote = activeRemoteTask,
-               request.runId == remote.runId,
+            if let remote = remoteTask(forRunId: request.runId),
                let remoteGateway {
                 let outcome = await remoteGateway.cancelRemoteTask(
                     origin: remote.origin,
-                    workItemId: remote.workItemId,
+                    workItemId: remote.workItemId ?? request.workItemId,
                     requestId: nil
                 )
                 if outcome.accepted {
@@ -1331,8 +1358,7 @@ final class WatchTaskCoordinator: WatchTaskActionHandling {
     }
 
     private func handleApproval(_ request: WatchTaskActionRequest) async -> WatchTaskActionResult {
-        if let remote = activeRemoteTask,
-           request.runId == remote.runId,
+        if let remote = remoteTask(forRunId: request.runId),
            let remoteDecision = remote.decision,
            case .approval(let sessionKey, let toolCallId, _) = remoteDecision.kind,
            request.decisionId == remoteDecision.id,
@@ -1348,6 +1374,9 @@ final class WatchTaskCoordinator: WatchTaskActionHandling {
             }
             if allow, remoteDecision.riskLevel == .high || remoteDecision.localApprovalOnly {
                 return rejected(request, "高危操作请在 iPhone 或 Mac 上核对批准")
+            }
+            if allow, !WatchTaskSnapshotBuilder.allowsRemoteApprovalOnWatch(remoteDecision) {
+                return rejected(request, "请求无法在手表完整阅读，请去 iPhone 处理")
             }
             let outcome = await remoteGateway.resolveApproval(
                 origin: remote.origin,
@@ -1415,8 +1444,7 @@ final class WatchTaskCoordinator: WatchTaskActionHandling {
     }
 
     private func handleAskUser(_ request: WatchTaskActionRequest) async -> WatchTaskActionResult {
-        if let remote = activeRemoteTask,
-           request.runId == remote.runId,
+        if let remote = remoteTask(forRunId: request.runId),
            let remoteDecision = remote.decision,
            case .askUser(let options) = remoteDecision.kind,
            request.decisionId == remoteDecision.id,
@@ -1540,11 +1568,22 @@ final class WatchTaskCoordinator: WatchTaskActionHandling {
             prompt.trimmingCharacters(in: .whitespacesAndNewlines),
             replyInstruction: companionService.replyLength.instruction
         )
-        let outcome = await remoteGateway.submitQuestion(
-            text: composed,
-            requestId: request.requestId,
-            origin: desiredOrigin
-        )
+        let outcome: WatchRemoteDispatchOutcome
+        if (request.workItemId?.isEmpty == false) || (request.conversationId?.isEmpty == false && explicitOrigin != nil) {
+            outcome = await remoteGateway.replyToRemoteTask(
+                origin: desiredOrigin,
+                workItemId: request.workItemId,
+                conversationId: request.conversationId,
+                text: composed,
+                requestId: request.requestId
+            )
+        } else {
+            outcome = await remoteGateway.submitQuestion(
+                text: composed,
+                requestId: request.requestId,
+                origin: desiredOrigin
+            )
+        }
         if outcome.accepted {
             republish()
             if isAttached { scheduleWatchLibraryRefresh() }
@@ -1583,8 +1622,46 @@ final class WatchTaskCoordinator: WatchTaskActionHandling {
         _ = intentInboxStore.addCandidate(candidate)
     }
 
+    private func remoteTask(forRunId runId: String) -> WatchRemoteTaskProjection? {
+        guard !runId.isEmpty else { return nil }
+        if let matched = activeRemoteTasks.first(where: { $0.runId == runId }) {
+            return matched
+        }
+        if let activeRemoteTask, activeRemoteTask.runId == runId {
+            return activeRemoteTask
+        }
+        return nil
+    }
+
+    private func libraryWithLiveAgents(
+        from base: WatchLibrarySnapshot?,
+        localSnapshot: WatchTaskSnapshot?,
+        remoteTasks: [WatchRemoteTaskProjection]
+    ) -> WatchLibrarySnapshot? {
+        guard var library = base else { return nil }
+        let localTitle = currentConversationId.map { activityTitle(conversationId: $0) }
+        let agents = WatchTaskSnapshotBuilder.buildAgentSummaries(
+            localSnapshot: localSnapshot,
+            localApprovalPrompt: currentApprovalPrompt,
+            localTitle: localTitle,
+            remoteTasks: remoteTasks,
+            recentConversations: library.recent,
+            assistantName: library.assistantName,
+            languageCode: resolvedLanguageCode
+        )
+        library.agents = agents.isEmpty ? nil : agents
+        return library
+    }
+
     private func republish(explicitRemoteTask: WatchRemoteTaskProjection? = nil) {
-        let remoteTask = explicitRemoteTask ?? remoteGateway?.currentProjection().primaryTask
+        let projection = remoteGateway?.currentProjection()
+        var remoteTasks = projection?.allTasks ?? []
+        let remoteTask = explicitRemoteTask ?? projection?.primaryTask
+        if let remoteTask, !remoteTasks.contains(where: { $0.runId == remoteTask.runId }) {
+            remoteTasks.insert(remoteTask, at: 0)
+        }
+        activeRemoteTasks = remoteTasks
+
         let localSnapshot: WatchTaskSnapshot? = if let runId = currentRunId,
                                                    let presentation = currentPresentation {
             WatchTaskSnapshotBuilder.make(
@@ -1600,13 +1677,20 @@ final class WatchTaskCoordinator: WatchTaskActionHandling {
             nil
         }
 
+        let baseLibrary = librarySnapshot ?? bridge.latestSnapshot.library
+        let updatedLibrary = libraryWithLiveAgents(
+            from: baseLibrary,
+            localSnapshot: localSnapshot,
+            remoteTasks: remoteTasks
+        )
+
         if let remoteTask, shouldPreferRemoteTask(remoteTask, overLocal: localSnapshot) {
             activeRemoteTask = remoteTask
             var snapshot = WatchTaskSnapshotBuilder.remoteSnapshot(
                 from: remoteTask,
                 languageCode: resolvedLanguageCode
             )
-            snapshot.library = librarySnapshot ?? bridge.latestSnapshot.library
+            snapshot.library = updatedLibrary
             bridge.publish(snapshot)
             scheduleWatchAttention(for: snapshot)
             return
@@ -1616,13 +1700,13 @@ final class WatchTaskCoordinator: WatchTaskActionHandling {
         guard var snapshot = localSnapshot else {
             var idle = WatchTaskSnapshot.idle
             idle.languageCode = resolvedLanguageCode
-            idle.library = librarySnapshot ?? bridge.latestSnapshot.library
+            idle.library = updatedLibrary
             idle.updatedAt = Date()
             bridge.publish(idle)
             scheduleWatchAttention(for: idle)
             return
         }
-        snapshot.library = librarySnapshot ?? bridge.latestSnapshot.library
+        snapshot.library = updatedLibrary
         bridge.publish(snapshot)
         scheduleWatchAttention(for: snapshot)
     }
