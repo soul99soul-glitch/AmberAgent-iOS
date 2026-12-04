@@ -170,9 +170,15 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         }
     }
 
-    /// Applies cloud SSE `approval.resolved` to a waiting Mac run (honoring D6 remote biometric L3 approval).
+    /// Applies cloud SSE `approval.resolved` to a waiting Mac run.
+    /// H-03: Status-only sync echoes, Mac self-echoes (`actorDeviceId == selfDeviceId`), and legacy
+    /// high-risk (L3) events missing source proof only refresh UI state and NEVER resume waiting L3 runs.
     @discardableResult
     func applyCloudApprovalResolution(_ payload: DesktopSSEApprovalResolvedPayload) async -> Bool {
+        guard !payload.isStatusOnlySync else {
+            scheduleTasksSnapshotPush()
+            return false
+        }
         guard let tasks else { return false }
         let run = tasks.records.first { rec in
             guard rec.status == .waiting, let approval = rec.approval else { return false }
@@ -186,12 +192,46 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         case "denied", "expired": allow = false
         default: return false
         }
+        let rawActor = payload.actorDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let actorId = (rawActor?.isEmpty == false) ? rawActor : nil
+        let rawSelf = deviceIdProvider?()?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selfId = (rawSelf?.isEmpty == false) ? rawSelf : nil
+        let isSelfEcho: Bool = {
+            guard let actorId, let selfId else { return false }
+            return actorId.caseInsensitiveCompare(selfId) == .orderedSame
+        }()
+        let isHighRiskL3 = DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3
+        let verifiedIndependentRemote: Bool
+        if allow {
+            if isSelfEcho {
+                // Mac's own decision echo must never resume a locally waiting approval.
+                scheduleTasksSnapshotPush()
+                return false
+            }
+            if let actorId, let selfId, actorId.caseInsensitiveCompare(selfId) != .orderedSame {
+                verifiedIndependentRemote = true
+            } else {
+                verifiedIndependentRemote = false
+            }
+            if isHighRiskL3 && !verifiedIndependentRemote {
+                // Legacy high-risk event without verifiable independent remote actor proof: status refresh only.
+                scheduleTasksSnapshotPush()
+                return false
+            }
+        } else {
+            if isSelfEcho {
+                scheduleTasksSnapshotPush()
+                return false
+            }
+            verifiedIndependentRemote = false
+        }
         let outcome = await tasks.resolveRemoteDecision(
             runID: run.id,
             toolID: approval.id,
             allow: allow,
             answer: normalizedStatus == "answered" ? payload.answer : nil,
-            fromCloud: true
+            fromCloud: true,
+            verifiedIndependentRemoteActor: verifiedIndependentRemote
         )
         if outcome == .applied { approvalReports.removeValue(forKey: payload.id) }
         scheduleTasksSnapshotPush()

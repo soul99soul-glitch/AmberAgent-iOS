@@ -198,7 +198,11 @@ extension DesktopCloudSelfStore {
             default: .failed
             }
             await activeCrossDeviceCardStatusUpdater?("approval:\(resolved.id)", mappedStatus)
-            _ = await macCloudBridge?.applyCloudApprovalResolution(resolved)
+            // H-03: Status-only owner sync echoes only update UI state / collapse inbox cards;
+            // they must never resume a locally waiting approval.
+            if !resolved.isStatusOnlySync {
+                _ = await macCloudBridge?.applyCloudApprovalResolution(resolved)
+            }
 
         case "handoff.created":
             guard let item = try? decoder.decode(DesktopUnifiedHandoffItem.self, from: payloadData) else { return }

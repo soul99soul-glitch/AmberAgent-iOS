@@ -283,6 +283,16 @@ struct DesktopSSEApprovalResolvedPayload: Codable, Equatable, Sendable {
     var conversationId: String? = nil
     var toolCallId: String? = nil
     var answer: String? = nil
+    /// H-03: Server marks Mac's own local-sync echo as status-only so it collapses inbox cards without waking local execution.
+    var statusOnly: Bool? = nil
+    var localSync: Bool? = nil
+    var origin: String? = nil
+
+    var isStatusOnlySync: Bool {
+        if statusOnly == true || localSync == true { return true }
+        let normalizedOrigin = origin?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalizedOrigin == "owner_local_sync" || normalizedOrigin == "status_only"
+    }
 }
 
 struct DesktopSSEIdPayload: Codable, Equatable, Sendable {

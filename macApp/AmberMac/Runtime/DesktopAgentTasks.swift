@@ -347,13 +347,14 @@ final class DesktopAgentTasks {
         toolID: String,
         allow: Bool,
         answer: String? = nil,
-        fromCloud: Bool = false
+        fromCloud: Bool = false,
+        verifiedIndependentRemoteActor: Bool = false
     ) async -> DesktopApprovalDecisionResult {
         await loading?.value
         guard let approval = records.first(where: { $0.id == runID && $0.status == .waiting })?.approval,
               approval.id == toolID else { return .stale }
-        if allow, !fromCloud, DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3 {
-            return .stale
+        if allow, DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3 {
+            guard fromCloud && verifiedIndependentRemoteActor else { return .stale }
         }
         if deciding.contains(runID) { return .busy }
         // Waits for the decision to be written, so a remote caller's next status read already reflects it.

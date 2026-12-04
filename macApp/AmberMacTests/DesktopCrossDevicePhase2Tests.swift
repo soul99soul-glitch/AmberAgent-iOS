@@ -296,6 +296,11 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         } else {
             decisionTask.cancel()
         }
+        // Duplicate replay produces zero extra executions
+        let replayApplied = await bridge.applyCloudApprovalResolution(
+            DesktopSSEApprovalResolvedPayload(id: canonicalId, status: "approved", actorDeviceId: "ios-1", toolCallId: "tc-l3")
+        )
+        XCTAssertFalse(replayApplied)
 
         tasks.onUnattendedApproval = { bridge.handleUnattendedApprovalChange(conversationID: $0, approval: $1) }
         tasks.onUnattendedApprovalDecision = { bridge.handleUnattendedApprovalDecision(runID: $0, toolCallId: $1, allow: $2, answer: $3) }
@@ -875,6 +880,129 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         XCTAssertTrue(inserted)
         XCTAssertEqual(capturedCard?.cardId, "screen:record:late-video")
         XCTAssertEqual(capturedVideo?.videoRef, "rly_remote_video")
+    }
+
+    // MARK: - H-03 Mac Self-Echo & Legacy Missing-Source L3 Guard
+
+    func testH03MacSelfEchoStatusOnlyAndLegacyL3EventsNeverResumeWaitingL3() async throws {
+        let suite = "test.h03.mac.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("h03-tasks-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let tasks = DesktopAgentTasks(directory: tempDir)
+        await tasks.waitUntilLoaded()
+        let scheduler = DesktopScheduler(
+            store: DesktopScheduleStore(directory: nil),
+            defaults: defaults,
+            runner: { _, slot in DesktopScheduleRunRecord(scheduledFor: slot, startedAt: Date(), finishedAt: Date(), status: .completed) },
+            activity: NoopScheduleActivity(),
+            timerEnabled: false
+        )
+        let transport = MockMacReportingTransport()
+        var availability = DesktopCloudPhase2FeatureAvailability()
+        let bridge = DesktopCloudMacBridge(
+            paths: GatewayPaths(stateDir: tempDir),
+            tasks: tasks,
+            scheduler: scheduler,
+            boardProvider: { [] },
+            transportProvider: { transport },
+            availabilityProvider: { availability },
+            availabilityUpdater: { mutate in mutate(&availability) },
+            deviceIdProvider: { "mac-self" }
+        )
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: MemoryCloudTokens()
+        )
+        store.macCloudBridge = bridge
+        var updatedCards: [(String, CrossDeviceCard.Status)] = []
+        store.activeCrossDeviceCardStatusUpdater = { cardId, status in
+            updatedCards.append((cardId, status))
+        }
+
+        // Start a waiting L3 terminal_exec approval
+        let convId = UUID()
+        let runId = try await tasks.begin(conversationID: convId, title: "高危命令", cancel: {})
+        let approval = DesktopToolApproval(id: "tc-h03", name: "terminal_exec", arguments: #"{"command":"rm -rf /tmp/x"}"#, reason: "删除目录")
+        try await tasks.requestApproval(runID: runId, approval: approval)
+        let canonicalId = DesktopCloudMacBridge.canonicalApprovalId(runID: runId, toolCallId: "tc-h03")
+
+        // Seed pending inbox approval so we verify card collapse & status refresh still happen
+        store.pendingCrossDeviceApprovals = [
+            DesktopPendingApprovalItem(
+                id: canonicalId,
+                kind: "tool_approval",
+                toolCallId: "tc-h03",
+                toolName: "terminal_exec",
+                detail: "rm -rf /tmp/x",
+                highRisk: true,
+                riskLevel: "L3",
+                requiresLocalApproval: true,
+                createdAtMs: 1_000
+            )
+        ]
+
+        // 1) Self-echo (actorDeviceId == mac-self) collapses inbox card but NEVER resumes waiting L3
+        let selfEchoJSON = """
+        {"eventSeq":10,"type":"approval.resolved","payload":{"id":"\(canonicalId)","status":"approved","actorDeviceId":"mac-self","toolCallId":"tc-h03"}}
+        """
+        await store.handleSSEFrame(DesktopCloudSSEFrame(id: "10", event: "approval.resolved", data: selfEchoJSON))
+        XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty)
+        XCTAssertEqual(updatedCards.last?.0, "approval:\(canonicalId)")
+        XCTAssertEqual(tasks.records.first(where: { $0.id == runId })?.status, .waiting)
+
+        // 2) Server-marked statusOnly / owner_local_sync echo NEVER resumes waiting L3
+        let statusOnlyApplied = await bridge.applyCloudApprovalResolution(
+            DesktopSSEApprovalResolvedPayload(
+                id: canonicalId, status: "approved", actorDeviceId: "ios-1", toolCallId: "tc-h03", statusOnly: true, origin: "owner_local_sync"
+            )
+        )
+        XCTAssertFalse(statusOnlyApplied)
+        XCTAssertEqual(tasks.records.first(where: { $0.id == runId })?.status, .waiting)
+
+        // 3) Legacy high-risk L3 event missing actorDeviceId source proof NEVER resumes waiting L3
+        let legacyMissingActorApplied = await bridge.applyCloudApprovalResolution(
+            DesktopSSEApprovalResolvedPayload(id: canonicalId, status: "approved", actorDeviceId: nil, toolCallId: "tc-h03")
+        )
+        XCTAssertFalse(legacyMissingActorApplied)
+        XCTAssertEqual(tasks.records.first(where: { $0.id == runId })?.status, .waiting)
+
+        // 4) Direct resolveRemoteDecision without verifiedIndependentRemoteActor rejects L3
+        let directUnverified = await tasks.resolveRemoteDecision(runID: runId, toolID: "tc-h03", allow: true, fromCloud: true)
+        XCTAssertEqual(directUnverified, .stale)
+        XCTAssertEqual(tasks.records.first(where: { $0.id == runId })?.status, .waiting)
+
+        // 5) Independent remote denial from another device still denies cleanly
+        let decisionTask = Task { await tasks.awaitDecision(runID: runId, toolID: "tc-h03") }
+        let remoteDenied = await bridge.applyCloudApprovalResolution(
+            DesktopSSEApprovalResolvedPayload(id: canonicalId, status: "denied", actorDeviceId: "ios-1", toolCallId: "tc-h03")
+        )
+        XCTAssertTrue(remoteDenied)
+        let allowedResult = await decisionTask.value
+        XCTAssertFalse(allowedResult)
+
+        // 6) Independent remote approval from another device resumes L3 ONCE; duplicate is a no-op
+        let runId2 = try await tasks.begin(conversationID: convId, title: "高危命令2", cancel: {})
+        let approval2 = DesktopToolApproval(id: "tc-h03-2", name: "terminal_exec", arguments: #"{"command":"ls"}"#, reason: "查看")
+        try await tasks.requestApproval(runID: runId2, approval: approval2)
+        let canonicalId2 = DesktopCloudMacBridge.canonicalApprovalId(runID: runId2, toolCallId: "tc-h03-2")
+        let decisionTask2 = Task { await tasks.awaitDecision(runID: runId2, toolID: "tc-h03-2") }
+        let remoteApproved = await bridge.applyCloudApprovalResolution(
+            DesktopSSEApprovalResolvedPayload(id: canonicalId2, status: "approved", actorDeviceId: "ios-1", toolCallId: "tc-h03-2")
+        )
+        XCTAssertTrue(remoteApproved)
+        let allowedResult2 = await decisionTask2.value
+        XCTAssertTrue(allowedResult2)
+        let duplicateApproved = await bridge.applyCloudApprovalResolution(
+            DesktopSSEApprovalResolvedPayload(id: canonicalId2, status: "approved", actorDeviceId: "ios-1", toolCallId: "tc-h03-2")
+        )
+        XCTAssertFalse(duplicateApproved)
     }
 }
 
