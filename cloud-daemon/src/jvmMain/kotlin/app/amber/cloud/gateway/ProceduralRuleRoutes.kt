@@ -39,42 +39,9 @@ internal fun Application.configureProceduralRuleRoutes(
     state: CloudGatewayState,
     ruleStore: ProceduralRuleStore,
 ) {
-    val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-        explicitNulls = false
-    }
-
-    suspend fun ApplicationCall.respondError(status: Int, message: String) = respondText(
-        text = json.encodeToString(buildJsonObject { put("error", message) }),
-        contentType = ContentType.Application.Json,
-        status = HttpStatusCode.fromValue(status),
-    )
-
-    suspend fun ApplicationCall.authenticate(): PairedDevice? {
-        val header = request.header(HttpHeaders.Authorization)
-        val token = header
-            ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
-            ?.substringAfter(' ')
-            ?.trim()
-        return when (val auth = state.authenticateBearer(token)) {
-            is CloudGatewayState.AuthResult.Authenticated -> try {
-                CloudConfigurationManager.requireManagementDevice(auth.device)
-                auth.device
-            } catch (e: ConfigurationApiException) {
-                respondError(e.status, e.code)
-                null
-            }
-            is CloudGatewayState.AuthResult.Unauthorized -> {
-                respondError(401, "unauthorized")
-                null
-            }
-            is CloudGatewayState.AuthResult.CorruptedStore -> {
-                respondError(500, auth.error)
-                null
-            }
-        }
-    }
+    val json = gatewayJson
+    suspend fun ApplicationCall.respondError(status: Int, message: String) = respondGatewayError(status, message)
+    suspend fun ApplicationCall.authenticate(): PairedDevice? = authenticateGatewayDevice(state, requireManagement = true)
 
     suspend fun ApplicationCall.handlePropose() {
         val device = authenticate() ?: return

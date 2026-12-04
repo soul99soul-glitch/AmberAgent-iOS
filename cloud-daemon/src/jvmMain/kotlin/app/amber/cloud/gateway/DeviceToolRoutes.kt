@@ -35,37 +35,9 @@ internal fun Application.configureDeviceToolRoutes(
     mailbox: DeviceToolMailbox,
     onCapabilitiesAccepted: (DeviceCapabilitiesSnapshot) -> Unit = {},
 ) {
-    val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-        explicitNulls = false
-    }
-
-    suspend fun ApplicationCall.respondError(code: Int, error: String) {
-        respondText(
-            json.encodeToString(buildJsonObject { put("error", error) }),
-            ContentType.Application.Json,
-            HttpStatusCode.fromValue(code),
-        )
-    }
-
-    suspend fun ApplicationCall.authenticateDevice(): PairedDevice? {
-        val token = request.header(HttpHeaders.Authorization)
-            ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
-            ?.substringAfter(' ')
-            ?.trim()
-        return when (val auth = state.authenticateBearer(token)) {
-            is CloudGatewayState.AuthResult.Authenticated -> auth.device
-            is CloudGatewayState.AuthResult.Unauthorized -> {
-                respondError(401, "unauthorized")
-                null
-            }
-            is CloudGatewayState.AuthResult.CorruptedStore -> {
-                respondError(500, auth.error)
-                null
-            }
-        }
-    }
+    val json = gatewayJson
+    suspend fun ApplicationCall.respondError(code: Int, error: String) = respondGatewayError(code, error)
+    suspend fun ApplicationCall.authenticateDevice(): PairedDevice? = authenticateGatewayDevice(state)
 
     routing {
         get("/v2/devices/capabilities") {

@@ -79,12 +79,6 @@ fun Application.configureCloudGateway(
     gatewayPort: Int = 47821,
     publicAddresses: List<String> = emptyList(),
 ) {
-    val gatewayJson = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-        explicitNulls = false
-    }
-
     install(ContentNegotiation) {
         json(gatewayJson)
     }
@@ -107,21 +101,11 @@ fun Application.configureCloudGateway(
     configureTodoSyncRoutes(state, state.todoSyncStore)
     configureHandoffRoutes(state, state.handoffStore)
 
-    suspend fun ApplicationCall.respondJson(status: Int, payload: String) {
-        respondText(
-            text = payload,
-            contentType = ContentType.Application.Json,
-            status = HttpStatusCode.fromValue(status),
-        )
-    }
+    suspend fun ApplicationCall.respondJson(status: Int, payload: String) =
+        respondGatewayJson(payload, HttpStatusCode.fromValue(status))
 
-    suspend fun ApplicationCall.respondError(status: Int, message: String) {
-        val body = gatewayJson.encodeToString(
-            JsonObject.serializer(),
-            buildJsonObject { put("error", message) },
-        )
-        respondJson(status, body)
-    }
+    suspend fun ApplicationCall.respondError(status: Int, message: String) =
+        respondGatewayError(status, message)
 
     suspend fun ApplicationCall.parseJsonBody(): JsonObject {
         val raw = runCatching { receiveText() }.getOrDefault("")
@@ -131,24 +115,7 @@ fun Application.configureCloudGateway(
         }.getOrDefault(JsonObject(emptyMap()))
     }
 
-    suspend fun ApplicationCall.authenticate(): PairedDevice? {
-        val authHeader = request.header(HttpHeaders.Authorization)
-        val token = authHeader
-            ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
-            ?.substringAfter(" ")
-            ?.trim()
-        return when (val res = state.authenticateBearer(token)) {
-            is CloudGatewayState.AuthResult.Authenticated -> res.device
-            is CloudGatewayState.AuthResult.Unauthorized -> {
-                respondError(401, "unauthorized")
-                null
-            }
-            is CloudGatewayState.AuthResult.CorruptedStore -> {
-                respondError(500, res.error)
-                null
-            }
-        }
-    }
+    suspend fun ApplicationCall.authenticate(): PairedDevice? = authenticateGatewayDevice(state)
 
     routing {
         post("/v1/pair") {
