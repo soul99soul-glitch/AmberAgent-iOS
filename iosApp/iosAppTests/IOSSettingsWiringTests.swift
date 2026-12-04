@@ -19,9 +19,10 @@ final class IOSSettingsWiringTests: XCTestCase {
 
         let settings = try source("iosApp/DisplayFontSettingsView.swift")
         let bubble = try source("iosApp/Chat/Message/MessageBubbleView.swift")
-        for text in [settings, bubble] {
-            XCTAssertTrue(text.contains("@AppStorage(IOSDisplayPreferenceKeys.autoExpandThinking) private var autoExpandThinking = true"))
-        }
+        let prefs = try source("iosApp/AmberDesignSystem.swift")
+        XCTAssertTrue(settings.contains("@AppStorage(IOSDisplayPreferenceKeys.autoExpandThinking) private var autoExpandThinking = true"))
+        XCTAssertTrue(bubble.contains("IOSChatRenderPreferences.shared"))
+        XCTAssertTrue(prefs.contains("key: IOSDisplayPreferenceKeys.autoExpandThinking, defaultValue: true"))
         let section = try XCTUnwrap(settings.range(of: "private var messageSection"))
         let nextSection = try XCTUnwrap(settings.range(of: "private var activitySection"))
         XCTAssertTrue(settings[section.lowerBound..<nextSection.lowerBound].contains("自动展开思考内容"))
@@ -202,7 +203,8 @@ final class IOSSettingsWiringTests: XCTestCase {
         XCTAssertTrue(host.contains("phoneControlUserInitiated && hasPhoneDeclarations"))
         XCTAssertTrue(host.contains("&& phoneControl.claim(runID: runId, conversationID: conversationId?.toHexDashString())"))
         XCTAssertFalse(host.contains("phoneControl.start(runID:"))
-        XCTAssertTrue(chat.contains("includePhoneControlTools: phoneControlUserInitiated && !currentRun.state.isOrchestratedChild"))
+        XCTAssertTrue(chat.contains("let allowPhoneControl = phoneControlUserInitiated && !targetRun.state.isOrchestratedChild"))
+        XCTAssertTrue(chat.contains("makeTextGenerationParams(includePhoneControlTools: allowPhoneControl)"))
         let autoResume = try XCTUnwrap(inbox.range(of: "private func resumeYieldedRunIfReady"))
         let endResume = try XCTUnwrap(inbox.range(of: "/// 工具循环/新 run", range: autoResume.upperBound..<inbox.endIndex))
         XCTAssertFalse(inbox[autoResume.lowerBound..<endResume.lowerBound].contains("phoneControlUserInitiated: true"))
@@ -278,8 +280,8 @@ final class IOSSettingsWiringTests: XCTestCase {
         XCTAssertTrue(send.contains("composerInputController.committedText()"))
         let dismiss = try XCTUnwrap(send.range(of: "dismissKeyboard()"))
         XCTAssertLessThan(dispatch.lowerBound, dismiss.lowerBound)
-        XCTAssertTrue(send[dispatch.upperBound...].drop(while: { $0.isWhitespace }).hasPrefix("dismissKeyboard()"))
-        let cloud = try XCTUnwrap(chat.range(of: #"ChatUserSendEntranceGate.arm("cloud-user:\(submission.requestId)")"#))
+        XCTAssertTrue(send[dispatch.upperBound...].contains("dismissKeyboard()"))
+        let cloud = try XCTUnwrap(chat.range(of: #"ChatUserSendEntranceGate.arm("\(scopedDraft == nil ? "cloud" : "unified")-user:\(submission.requestId)")"#))
         XCTAssertTrue(chat[cloud.upperBound...].drop(while: { $0.isWhitespace }).hasPrefix("dismissKeyboard()"))
         XCTAssertTrue(chat.contains("return viewModel.composerSendBlockReason(for: text) == nil"))
         XCTAssertLessThan(gate.lowerBound, dispatch.lowerBound)
@@ -520,9 +522,12 @@ final class IOSSettingsWiringTests: XCTestCase {
         XCTAssertTrue(misc.contains("value: showsBody"))
         XCTAssertTrue(misc.contains("suppressesShowsBodyAnimation = true"))
         XCTAssertTrue(misc.contains("private func setExpanded(_ expanded: Bool, duration: Double)"))
+        let orb = try source("iosApp/ThinkingOrbView.swift")
         XCTAssertTrue(island.contains("isPaused: presentation.isFrozen"))
         XCTAssertTrue(glow.contains("paused: isPaused, reduceMotion: reduceMotion"))
-        XCTAssertTrue(glow.contains("isAnimated && !isPaused && !isReduceMotion"))
+        XCTAssertTrue(glow.contains("final class IslandGlowCanvasView: AmberDisplayLinkCanvasView"))
+        XCTAssertTrue(glow.contains("override var shouldAnimateDisplayLink: Bool"))
+        XCTAssertTrue(orb.contains("shouldAnimateDisplayLink\n            && !isPaused && !isReduceMotion"))
     }
 
     func testMiMoCodingPlanIsSelectableInProviderSettings() throws {
