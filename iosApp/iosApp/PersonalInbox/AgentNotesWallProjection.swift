@@ -226,7 +226,7 @@ enum AgentNotesWallBuilder {
         let cloudSlot = gateway.slot(for: .cloud)
         return buildProjection(
             notesState: notesStore.state,
-            cloudProactiveEvents: cloudSlot.cloudDialogueEvents,
+            cloudProactiveEvents: cloudSlot.cloudDialogueEvents + cloudSlot.cloudWallFollowupEvents,
             mainConversationId: specialistBotStore.mainConversationId ?? "",
             mainPersonaName: agentSoulStore.displayName,
             specialistBots: specialistBotStore.bots

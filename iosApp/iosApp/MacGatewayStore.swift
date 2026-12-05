@@ -272,6 +272,7 @@ final class MacGatewayStore {
     var cloudDialogueConversationId: String? = nil
     var cloudDialogueCursor: Int64 = 0
     var cloudDialogueEvents: [MacGatewayCloudDialogueEvent] = []
+    var cloudWallFollowupEvents: [MacGatewayCloudDialogueEvent] = []
     var cloudDialogueTrimmedInputEventIds: Set<String> = []
     var cloudDialogueEntranceEventIds: Set<String> = []
     /// Low-frequency composer trigger; process/progress events do not change it.

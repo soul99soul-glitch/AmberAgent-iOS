@@ -1187,4 +1187,61 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         XCTAssertNotNil(mixedWall.findById("note:local-10d"))
         XCTAssertEqual(mixedWall.unreadCount, 2)
     }
+
+    func testAgentNotesWallProjectsPublicOpenLoopWithConversationIdAndHidesExpired() throws {
+        let nowMs: Int64 = 1_796_436_000_000
+        let hourMs: Int64 = 3_600_000
+        let sourceConvId = UUID().uuidString.lowercased()
+
+        let activeOpenLoop = MacGatewayCloudDialogueEvent(
+            seq: 30,
+            id: "proactive:ol-active",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "你问的北宋最后一个年号是靖康。",
+            topicId: "openloop:1",
+            conversationId: sourceConvId,
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "ol-active",
+                topicKey: "openloop:\(sourceConvId):1",
+                category: "OPEN_LOOP",
+                title: "北宋年号补上了",
+                sourceLabel: "帮你补上",
+                expiresAtMs: nowMs + 24 * hourMs
+            ),
+            createdAtMs: nowMs - hourMs,
+            privateAudienceOnly: false
+        )
+        let expiredOpenLoop = MacGatewayCloudDialogueEvent(
+            seq: 31,
+            id: "proactive:ol-expired",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "已过期的旧新闻后续。",
+            topicId: "openloop:2",
+            conversationId: sourceConvId,
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "ol-expired",
+                topicKey: "openloop:\(sourceConvId):2",
+                category: "OPEN_LOOP",
+                title: "已过期的新闻后续",
+                sourceLabel: "新闻后续",
+                expiresAtMs: nowMs - 1_000
+            ),
+            createdAtMs: nowMs - 73 * hourMs,
+            privateAudienceOnly: false
+        )
+
+        let projection = AgentNotesWallBuilder.buildProjection(
+            notesState: AgentNotesState(),
+            cloudProactiveEvents: [activeOpenLoop, expiredOpenLoop],
+            nowMs: nowMs
+        )
+
+        let activeEntry = try XCTUnwrap(projection.findById("cloud:ol-active"))
+        XCTAssertEqual(activeEntry.conversationId, sourceConvId)
+        XCTAssertEqual(activeEntry.cloudEvent?.isWallEligibleFollowup, true)
+        XCTAssertNil(projection.findById("cloud:ol-expired"))
+        XCTAssertEqual(projection.unreadCount, 1)
+    }
 }

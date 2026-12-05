@@ -456,6 +456,10 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         privateAudienceOnly || (kind == .proactiveMessage && ["OPEN_LOOP", "MAIL_WATCH"].contains(proactive?.category ?? ""))
     }
 
+    var isWallEligibleFollowup: Bool {
+        kind == .proactiveMessage && proactive?.category == "OPEN_LOOP" && !privateAudienceOnly
+    }
+
     var timelineOrigin: MacGatewayMessageOriginRef { resolvedOriginRef() }
 
     var supportsMessageInteraction: Bool {
@@ -941,6 +945,7 @@ struct MacGatewayCloudDialoguePersistedEnvelope: Codable, Equatable, Sendable {
     var journalID: UUID? = nil
     var interactionHistoryCursor: Int64? = nil
     var reactionLedger: MacGatewayReactionFoldingLedger? = nil
+    var wallFollowups: [MacGatewayCloudDialogueEvent]? = nil
 }
 
 /// Transport state of the `/v2/dialogue/*` session channel on the paired gateway.
