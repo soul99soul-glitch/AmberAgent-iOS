@@ -21,6 +21,83 @@ enum IOSCredentialRedactor {
     // legacy raw strings, including strings that happen to contain valid JSON.
     private static let jsonMask = "__MASKED_BY_AMBERAGENT_IOS_JSON__"
 
+    static let redactionMask = "[REDACTED]"
+
+    /// 统一凭据脱敏：覆盖私钥块、Bearer、sk- 等常见前缀、URL 敏感参数与 userinfo、
+    /// 以及 api_key/token/secret/password 赋值。
+    static func redactCredentials(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        var output = text
+
+        // 1. PEM / OpenSSH 私钥块（含完整块与被截断的未闭合块）
+        output = replacingRegex(
+            #"(?is)-----BEGIN [A-Z0-9 _-]*PRIVATE KEY-----.*?-----END [A-Z0-9 _-]*PRIVATE KEY-----"#,
+            in: output,
+            with: redactionMask
+        )
+        output = replacingRegex(
+            #"(?is)-----BEGIN [A-Z0-9 _-]*PRIVATE KEY-----[\s\S]*$"#,
+            in: output,
+            with: redactionMask
+        )
+
+        // 2. URL 中的 basic-auth user:password@host 与敏感 query/fragment 参数
+        output = replacingRegex(
+            #"(?i)(https?://[^/\s:@]+:)(?!\[REDACTED\])([^@\s/]+)(@)"#,
+            in: output,
+            with: "$1\(redactionMask)$3"
+        )
+        output = replacingRegex(
+            #"(?i)([?&;#](?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|token|secret|password|passwd|pwd|key|sig|signature)=)(?!\[REDACTED\])([^&#\s"'<>)\]]+)"#,
+            in: output,
+            with: "$1\(redactionMask)"
+        )
+
+        // 3. Authorization: Bearer <token>
+        output = replacingRegex(
+            #"(?i)(\bBearer\s+)(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{6,}"#,
+            in: output,
+            with: "$1\(redactionMask)"
+        )
+
+        // 4. sk- 及常见平台密钥前缀 / JWT
+        output = replacingRegex(
+            #"\bsk-[A-Za-z0-9_\-]{8,}"#,
+            in: output,
+            with: redactionMask
+        )
+        output = replacingRegex(
+            #"\b(?:gh[pousr]_[A-Za-z0-9]{12,}|glpat-[A-Za-z0-9_\-]{12,}|xox[abprs]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{20,}|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})"#,
+            in: output,
+            with: redactionMask
+        )
+        output = replacingRegex(googleAuthorizationKeyPattern, in: output, with: redactionMask)
+
+        // 5. api_key / token / secret / password 赋值（JSON、YAML、env、shell、header）与 CLI 参数
+        output = replacingRegex(
+            #"(?i)(["']?\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|token|secret|password|passwd|passphrase)\b["']?\s*[:=]\s*["']?)(?!\[REDACTED\]|\*{4}|\(clear\)|\(redacted\))([^"'\s,;}\]\n]+)"#,
+            in: output,
+            with: "$1\(redactionMask)"
+        )
+        output = replacingRegex(
+            #"(?i)(--(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|secret|password|passwd|passphrase)\s+["']?)(?!\[REDACTED\])([^"'\s,;}\]\n]+)"#,
+            in: output,
+            with: "$1\(redactionMask)"
+        )
+
+        return output
+    }
+
+    static func cachedRegex(_ pattern: String) -> NSRegularExpression? {
+        CredentialRegexCache.shared.regex(pattern)
+    }
+
+    private static func replacingRegex(_ pattern: String, in text: String, with template: String) -> String {
+        guard let regex = cachedRegex(pattern) else { return text }
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
+    }
+
     /// Redacts credential-like tokens (Bearer tokens, key=value secrets, sk-* API keys)
     /// from free-form diagnostic or log text.
     static func redactLogText(_ raw: String) -> String {
@@ -463,4 +540,19 @@ enum IOSCredentialRedactor {
         "authorization", "apikey", "xauthkey", "cookie",
         "password", "secret", "token", "privatekey", "credential",
     ]
+}
+
+private final class CredentialRegexCache: @unchecked Sendable {
+    static let shared = CredentialRegexCache()
+    private let lock = NSLock()
+    private var cache: [String: NSRegularExpression] = [:]
+
+    func regex(_ pattern: String) -> NSRegularExpression? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = cache[pattern] { return cached }
+        guard let compiled = try? NSRegularExpression(pattern: pattern) else { return nil }
+        cache[pattern] = compiled
+        return compiled
+    }
 }

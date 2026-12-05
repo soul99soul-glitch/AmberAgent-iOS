@@ -57,11 +57,6 @@ typealias IOSTodoBatchRequest = CrossDeviceTodoBatchRequest
 typealias IOSTodoBatchResponse = CrossDeviceTodoBatchResponse
 typealias IOSRemoteScreenPeekResponse = CrossDeviceRemoteScreenPeekResponse
 
-struct IOSHandoffRecentMessage: Codable, Equatable, Hashable, Sendable {
-    var role: String
-    var text: String
-}
-
 struct IOSHandoffCreateRequest: Codable, Equatable, Sendable {
     var conversationId: String? = nil
     var workItemId: String? = nil

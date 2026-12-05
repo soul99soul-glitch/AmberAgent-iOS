@@ -176,6 +176,87 @@ struct CrossDeviceHandoffMessage: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+struct IOSHandoffRecentMessage: Codable, Equatable, Hashable, Sendable {
+    var role: String
+    var text: String
+}
+
+struct IOSHandoffToolSummary: Codable, Equatable, Hashable, Sendable {
+    var toolName: String
+    var status: String
+    var summary: String
+    var timestampMs: Int64 = 0
+}
+
+struct IOSHandoffArtifactRef: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var id: String
+    var kind: String
+    var title: String
+    var relayId: String? = nil
+    var mimeType: String? = nil
+    var previewText: String? = nil
+}
+
+struct IOSHandoffContinuityPacket: Codable, Equatable, Hashable, Sendable {
+    var mode: String = "explicit_handoff"
+    var topicTitle: String? = nil
+    var whatJustHappened: String = ""
+    var toolSummaries: [IOSHandoffToolSummary] = []
+    var artifactRefs: [IOSHandoffArtifactRef] = []
+    var workingMemories: [String] = []
+    var openLoops: [String] = []
+    var memoryRev: Int64? = nil
+    var soulRev: Int64? = nil
+    var activeTaskStatus: String? = nil
+    var activeTaskLabel: String? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case mode, topicTitle, whatJustHappened, toolSummaries, artifactRefs
+        case workingMemories, openLoops, memoryRev, soulRev, activeTaskStatus, activeTaskLabel
+    }
+
+    init(
+        mode: String = "explicit_handoff",
+        topicTitle: String? = nil,
+        whatJustHappened: String = "",
+        toolSummaries: [IOSHandoffToolSummary] = [],
+        artifactRefs: [IOSHandoffArtifactRef] = [],
+        workingMemories: [String] = [],
+        openLoops: [String] = [],
+        memoryRev: Int64? = nil,
+        soulRev: Int64? = nil,
+        activeTaskStatus: String? = nil,
+        activeTaskLabel: String? = nil
+    ) {
+        self.mode = mode
+        self.topicTitle = topicTitle
+        self.whatJustHappened = whatJustHappened
+        self.toolSummaries = toolSummaries
+        self.artifactRefs = artifactRefs
+        self.workingMemories = workingMemories
+        self.openLoops = openLoops
+        self.memoryRev = memoryRev
+        self.soulRev = soulRev
+        self.activeTaskStatus = activeTaskStatus
+        self.activeTaskLabel = activeTaskLabel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "explicit_handoff"
+        topicTitle = try c.decodeIfPresent(String.self, forKey: .topicTitle)
+        whatJustHappened = try c.decodeIfPresent(String.self, forKey: .whatJustHappened) ?? ""
+        toolSummaries = try c.decodeIfPresent([IOSHandoffToolSummary].self, forKey: .toolSummaries) ?? []
+        artifactRefs = try c.decodeIfPresent([IOSHandoffArtifactRef].self, forKey: .artifactRefs) ?? []
+        workingMemories = try c.decodeIfPresent([String].self, forKey: .workingMemories) ?? []
+        openLoops = try c.decodeIfPresent([String].self, forKey: .openLoops) ?? []
+        memoryRev = try c.decodeIfPresent(Int64.self, forKey: .memoryRev)
+        soulRev = try c.decodeIfPresent(Int64.self, forKey: .soulRev)
+        activeTaskStatus = try c.decodeIfPresent(String.self, forKey: .activeTaskStatus)
+        activeTaskLabel = try c.decodeIfPresent(String.self, forKey: .activeTaskLabel)
+    }
+}
+
 struct CrossDeviceHandoffCreateRequest: Codable, Equatable, Sendable {
     var kind: String? = nil
     var targetDeviceId: String? = nil
@@ -318,16 +399,16 @@ enum CrossDeviceHandoffBuilder {
             ? "Amber"
             : sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTitle = {
-            let trimmed = IOSContextCompactionFidelity.redactCredentials(title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = IOSCredentialRedactor.redactCredentials(title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "接力对话" : String(trimmed.prefix(120))
         }()
         let resolvedSummary = {
-            let trimmed = IOSContextCompactionFidelity.redactCredentials(summary).trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = IOSCredentialRedactor.redactCredentials(summary).trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 return String(trimmed.prefix(maxSummaryCharacters))
             }
             let fallback = messages.last?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? resolvedTitle
-            return String(IOSContextCompactionFidelity.redactCredentials(fallback).prefix(maxSummaryCharacters))
+            return String(IOSCredentialRedactor.redactCredentials(fallback).prefix(maxSummaryCharacters))
         }()
         let trimmedPending = pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedPending = (trimmedPending?.isEmpty == false) ? String(trimmedPending!.prefix(600)) : nil
