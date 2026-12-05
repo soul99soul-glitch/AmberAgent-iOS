@@ -2,6 +2,8 @@ package app.amber.cloud
 
 import app.amber.ai.ui.UIMessage
 import app.amber.cloud.channel.OutboundCard
+import app.amber.cloud.gateway.ApnsConfig
+import app.amber.cloud.gateway.ApnsPushSender
 import app.amber.cloud.gateway.ApprovalResolveRequest
 import app.amber.cloud.gateway.CloudGatewayState
 import app.amber.cloud.gateway.CompositePushSender
@@ -38,6 +40,9 @@ import app.amber.cloud.proactive.RestraintVerdict
 import app.amber.cloud.proactive.TriggerCategory
 import app.amber.cloud.runtime.CloudAgentKernel
 import app.amber.cloud.runtime.CloudModelClient
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -48,19 +53,23 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.TextContent
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.nio.file.Files
 import java.security.KeyPairGenerator
+import java.security.spec.ECGenParameterSpec
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
@@ -820,20 +829,20 @@ class DeviceEventsAndContinuityTest {
                 header(HttpHeaders.Authorization, "Bearer $iosToken")
             }.bodyAsText(),
         )
-        val returnEvtPayload = json.decodeFromString<HandoffItem>(
-            iosEvents.events.single { it.type == DeviceEventTypes.HANDOFF_CREATED }.payload.toString(),
-        )
-        assertEquals(rtId, returnEvtPayload.roundtripId)
-        assertFalse(returnEvtPayload.autoReturn)
+        val returnEvtPayload = assertNotNull(iosEvents.events.single { it.type == DeviceEventTypes.HANDOFF_CREATED }.payload)
+        assertEquals(JsonPrimitive(rtId), returnEvtPayload["roundtripId"])
+        assertEquals(JsonPrimitive(false), returnEvtPayload["autoReturn"])
     }
 
     @Test
     fun unifiedRoundtripZeroBodyPushCopyAndLegacyBackwardCompatibility() = testApplication {
         val pushedPayloads = CopyOnWriteArrayList<PushMessagePayload>()
+        val wakeupPayload = CompletableDeferred<PushMessagePayload>()
         val state = CloudGatewayState(
             dataDir = tempDir("handoff-roundtrip-push"),
             pushSender = PushSender { payload ->
                 pushedPayloads += payload
+                if (payload.category == ApnsPushSender.HANDOFF_WAKEUP_CATEGORY) wakeupPayload.complete(payload)
                 Result.success(Unit)
             },
         )
@@ -874,53 +883,70 @@ class DeviceEventsAndContinuityTest {
             config = HmsConfig(projectId = "test-hms", keyId = "kid", subAccount = "sub", privateKeyPem = rsaPem),
         )
 
-        // 1) autoReturn = true (continue) -> "来自 X 的消息" / "点击查看并自动回复", zero body leak, carries roundtripId
         val roundtripId = "rt_push_001"
-        val secretQuestion = "机密提问_SECRET_QUESTION_123"
-        val autoReturnResp = client.post("/v2/handoff") {
+        val privateSummary = "机密摘要_PRIVATE_SUMMARY"
+        val privateTask = "机密任务_PRIVATE_TASK"
+        val privateQuestion = "机密提问_PRIVATE_QUESTION"
+        val privateReply = "机密回复_PRIVATE_REPLY"
+        val privateFilename = "PRIVATE_ATTACHMENT.txt"
+        val privateContents = listOf(privateSummary, privateTask, privateQuestion, privateReply, privateFilename)
+        val relayResp = client.post("/v2/relay/items") {
             header(HttpHeaders.Authorization, "Bearer $iosToken")
             contentType(ContentType.Application.Json)
             setBody(
                 json.encodeToString(
-                    HandoffCreateRequest(
-                        kind = "continue",
-                        roundtripId = roundtripId,
-                        autoReturn = true,
-                        sourceConversationId = "conv-ios-push",
-                        targetDeviceId = androidId,
-                        summary = secretQuestion,
-                        pendingTask = secretQuestion,
-                        messages = listOf(HandoffRecentMessage("user", secretQuestion)),
+                    RelayItemCreateRequest(
+                        kind = "file",
+                        mimeType = "text/plain",
+                        text = "Test attachment",
+                        filename = privateFilename,
                     ),
                 ),
             )
         }
-        assertEquals(HttpStatusCode.Created, autoReturnResp.status)
-        val autoReturnItem = json.decodeFromString<HandoffItem>(autoReturnResp.bodyAsText())
+        assertEquals(HttpStatusCode.Created, relayResp.status)
+        val relay = json.decodeFromString<RelayItemMetadata>(relayResp.bodyAsText())
+        val attachments = listOf(HandoffMessageAttachment(relay.id, "text/plain", privateFilename))
 
-        val androidPush = pushedPayloads.single { it.deviceId == androidId && it.handoffId == autoReturnItem.id }
-        assertEquals("来自 iPhone 18 的消息", androidPush.title)
-        assertEquals("点击查看并自动回复", androidPush.body)
-        assertEquals(roundtripId, androidPush.roundtripId)
-        assertFalse(androidPush.title.contains(secretQuestion))
-        assertFalse(androidPush.body.contains(secretQuestion))
-
-        val fcmJson = fcmSender.buildFcmPayloadJson(androidPush, androidPush.pushToken)
-        assertTrue(fcmJson.contains("\"roundtrip_id\":\"$roundtripId\""))
-        assertFalse(fcmJson.contains(secretQuestion))
-
-        val harmonyPayload = assertNotNull(
-            state.buildHandoffPushPayload(state.findDeviceById(harmonyId)!!, autoReturnItem),
+        val newMessage = HandoffCreateRequest(
+            kind = "continue",
+            roundtripId = roundtripId,
+            autoReturn = true,
+            sourceConversationId = "conv-ios-push",
+            summary = privateSummary,
+            pendingTask = privateTask,
+            messages = listOf(HandoffRecentMessage("user", privateQuestion, attachments)),
         )
-        assertEquals("来自 iPhone 18 的消息", harmonyPayload.title)
-        assertEquals("点击查看并自动回复", harmonyPayload.body)
-        val hmsJson = hmsSender.buildHmsPayloadJson(harmonyPayload, harmonyPayload.pushToken)
-        assertTrue(hmsJson.contains("roundtripId"))
-        assertTrue(hmsJson.contains(roundtripId))
-        assertFalse(hmsJson.contains(secretQuestion))
+        suspend fun pushRoundtripTo(targetId: String): PushMessagePayload {
+            val response = client.post("/v2/handoff") {
+                header(HttpHeaders.Authorization, "Bearer $iosToken")
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(newMessage.copy(targetDeviceId = targetId)))
+            }
+            assertEquals(HttpStatusCode.Created, response.status)
+            val item = json.decodeFromString<HandoffItem>(response.bodyAsText())
+            assertEquals(attachments, item.messages.single().attachments)
+            return pushedPayloads.single { it.deviceId == targetId && it.handoffId == item.id }
+        }
 
-        // 2) return_result (even with autoReturn=true in request) -> "来自 X 的回复" / "已带回原对话，点击查看", zero body leak
-        val secretReply = "机密回复_SECRET_REPLY_456"
+        val androidPush = pushRoundtripTo(androidId)
+        val fcmJson = fcmSender.buildFcmPayloadJson(androidPush, androidPush.pushToken)
+        val fcmMessage = json.parseToJsonElement(fcmJson).jsonObject.getValue("message").jsonObject
+        val fcmData = fcmMessage.getValue("data").jsonObject
+        assertNull(fcmMessage["notification"])
+        assertEquals(JsonPrimitive(roundtripId), fcmData["roundtrip_id"])
+        assertEquals(JsonPrimitive("来自 iPhone 18 的消息"), fcmData["title"])
+        assertEquals(JsonPrimitive("点击查看并自动回复"), fcmData["body"])
+
+        val harmonyPayload = pushRoundtripTo(harmonyId)
+        val hmsJson = hmsSender.buildHmsPayloadJson(harmonyPayload, harmonyPayload.pushToken)
+        val hmsNotification = json.parseToJsonElement(hmsJson).jsonObject.getValue("payload").jsonObject
+            .getValue("notification").jsonObject
+        val hmsClickData = hmsNotification.getValue("clickAction").jsonObject.getValue("data").jsonPrimitive.content
+        assertEquals(JsonPrimitive(roundtripId), json.parseToJsonElement(hmsClickData).jsonObject["roundtripId"])
+        assertEquals(JsonPrimitive("来自 iPhone 18 的消息"), hmsNotification["title"])
+        assertEquals(JsonPrimitive("点击查看并自动回复"), hmsNotification["body"])
+
         val returnResp = client.post("/v2/handoff") {
             header(HttpHeaders.Authorization, "Bearer $androidToken")
             contentType(ContentType.Application.Json)
@@ -933,8 +959,8 @@ class DeviceEventsAndContinuityTest {
                         sourceConversationId = "conv-xiaomi-push",
                         targetDeviceId = iosId,
                         targetConversationId = "conv-ios-push",
-                        summary = secretReply,
-                        messages = listOf(HandoffRecentMessage("assistant", secretReply)),
+                        summary = privateSummary,
+                        messages = listOf(HandoffRecentMessage("assistant", privateReply, attachments)),
                     ),
                 ),
             )
@@ -942,25 +968,41 @@ class DeviceEventsAndContinuityTest {
         assertEquals(HttpStatusCode.Created, returnResp.status)
         val returnItem = json.decodeFromString<HandoffItem>(returnResp.bodyAsText())
         assertFalse(returnItem.autoReturn)
+        assertEquals(attachments, returnItem.messages.single().attachments)
 
-        withTimeout(3_000L) {
-            while (pushedPayloads.none { it.deviceId == iosId && it.category == "amber.handoff.wakeup" && it.handoffId == returnItem.id }) {
-                delay(20)
+        val iosAlertPush = pushedPayloads.single { it.deviceId == iosId && it.category == null && it.handoffId == returnItem.id }
+        val iosWakeupPush = withTimeout(3_000L) { wakeupPayload.await() }
+        assertEquals(iosId, iosWakeupPush.deviceId)
+        assertEquals(returnItem.id, iosWakeupPush.handoffId)
+
+        val apnsBodies = CopyOnWriteArrayList<String>()
+        HttpClient(MockEngine { request ->
+            apnsBodies += (request.body as TextContent).text
+            respond("", HttpStatusCode.OK)
+        }).use { apnsHttp ->
+            val ecKey = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
+                .generateKeyPair().private.encoded
+            val ecPem = "-----BEGIN PRIVATE KEY-----\n${Base64.getEncoder().encodeToString(ecKey)}\n-----END PRIVATE KEY-----"
+            val apnsSender = ApnsPushSender(
+                config = ApnsConfig("test-key", "test-team", "app.amber.ios", ecPem),
+                deviceLookup = state::findDeviceById,
+                httpClient = apnsHttp,
+            )
+            apnsSender.send(iosAlertPush).getOrThrow()
+            apnsSender.send(iosWakeupPush).getOrThrow()
+        }
+        val (alert, wakeup) = apnsBodies.map { json.parseToJsonElement(it).jsonObject }
+        assertEquals(JsonPrimitive(roundtripId), alert["roundtripId"])
+        val alertCopy = alert.getValue("aps").jsonObject.getValue("alert").jsonObject
+        assertEquals(JsonPrimitive("来自 小米 15 的回复"), alertCopy["title"])
+        assertEquals(JsonPrimitive("已带回原对话，点击查看"), alertCopy["body"])
+        assertEquals(JsonPrimitive(roundtripId), wakeup["roundtripId"])
+        assertEquals(setOf("content-available"), wakeup.getValue("aps").jsonObject.keys)
+        for (wireBody in listOf(fcmJson, hmsJson) + apnsBodies) {
+            for (privateContent in privateContents) {
+                assertFalse(wireBody.contains(privateContent), "A push included private handoff data")
             }
         }
-        val iosAlertPush = pushedPayloads.single { it.deviceId == iosId && it.category == null && it.handoffId == returnItem.id }
-        assertEquals("来自 小米 15 的回复", iosAlertPush.title)
-        assertEquals("已带回原对话，点击查看", iosAlertPush.body)
-        assertEquals(roundtripId, iosAlertPush.roundtripId)
-        assertFalse(iosAlertPush.title.contains(secretReply))
-        assertFalse(iosAlertPush.body.contains(secretReply))
-
-        val iosWakeupPush = pushedPayloads.single { it.deviceId == iosId && it.category == "amber.handoff.wakeup" && it.handoffId == returnItem.id }
-        assertEquals("来自 小米 15 的回复", iosWakeupPush.title)
-        assertEquals("已带回原对话，点击查看", iosWakeupPush.body)
-        assertEquals(roundtripId, iosWakeupPush.roundtripId)
-        assertFalse(iosWakeupPush.title.contains(secretReply))
-        assertFalse(iosWakeupPush.body.contains(secretReply))
 
         // 3) Legacy request without roundtripId / autoReturn / sourceConversationId remains 100% backward compatible
         val legacySecret = "旧接力机密_LEGACY_789"

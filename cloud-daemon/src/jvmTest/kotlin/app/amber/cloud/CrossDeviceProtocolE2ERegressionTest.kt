@@ -97,6 +97,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -1807,6 +1808,7 @@ class CrossDeviceProtocolE2ERegressionTest {
                         bytes = pdfBytes,
                     )
                     val convIos = "conv-ios-s1"
+                    val roundtripId = "rt_9f3c7d2a1b4e4f8ea2b1c3d4e5f60718"
                     val createResp = client.post("/v2/handoff") {
                         bearerAuth(iphone.token)
                         contentType(ContentType.Application.Json)
@@ -1814,6 +1816,8 @@ class CrossDeviceProtocolE2ERegressionTest {
                             json.encodeToString(
                                 HandoffCreateRequest(
                                     kind = "continue",
+                                    roundtripId = roundtripId,
+                                    autoReturn = true,
                                     targetDeviceId = mac.deviceId,
                                     sourceDeviceName = iphone.name,
                                     sourceConversationId = convIos,
@@ -1842,6 +1846,8 @@ class CrossDeviceProtocolE2ERegressionTest {
                     assertEquals(handoff1.id, receivedHandoff.id)
                     assertEquals("continue", receivedHandoff.kind)
                     assertEquals(convIos, receivedHandoff.sourceConversationId)
+                    assertEquals(JsonPrimitive(roundtripId), macEvent.payload.jsonObject["roundtripId"])
+                    assertEquals(JsonPrimitive(true), macEvent.payload.jsonObject["autoReturn"])
                     assertNull(withTimeoutOrNull(150L) { androidSse.frames.receive() })
 
                     // Mac downloads attachment and verifies exact SHA-256 before deleting handoff
@@ -1871,6 +1877,8 @@ class CrossDeviceProtocolE2ERegressionTest {
                             json.encodeToString(
                                 HandoffCreateRequest(
                                     kind = "return_result",
+                                    roundtripId = roundtripId,
+                                    autoReturn = true,
                                     targetDeviceId = iphone.deviceId,
                                     targetConversationId = convIos,
                                     sourceDeviceName = mac.name,
@@ -1894,6 +1902,8 @@ class CrossDeviceProtocolE2ERegressionTest {
                     assertEquals("return_result", returned.kind)
                     assertEquals(convIos, returned.targetConversationId)
                     assertEquals("Mac 已整理完成", returned.summary)
+                    assertEquals(JsonPrimitive(roundtripId), iosReturnEvt.payload.jsonObject["roundtripId"])
+                    assertEquals(JsonPrimitive(false), iosReturnEvt.payload.jsonObject["autoReturn"])
 
                     val dl2 = json.decodeFromString<RelayItemFull>(
                         client.get("/v2/relay/items/${relay2.id}") { bearerAuth(iphone.token) }.bodyAsText(),
