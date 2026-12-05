@@ -143,18 +143,13 @@ internal fun Application.configureApprovalsRoutes(
                 return@post call.respondError(400, "invalid_resolve_request")
             }
 
+            // H-02 temporary containment: do not treat client self-reported foreground/biometric
+            // headers or JSON booleans as proof. Remote L3 approval stays suspended until verified
+            // device-key challenge-response attestation is added; local confirmation, L1/L2 native
+            // approval, ask_user answers, and denials remain available.
             val surfaceHeader = call.request.header("X-Amber-Surface")?.trim()?.lowercase()
             val trustedNativeSurface = device.isTrustedApprovalSurface(surfaceHeader)
-            val foregroundHeader = call.request.header("X-Amber-Trusted-Foreground")?.trim()?.lowercase()
-            val foregroundBody = req.trustedForeground
-            val biometricHeader = call.request.header("X-Amber-Biometric-Verified")?.lowercase()
-            val biometricBody = req.biometricVerified
-            val biometricVerified = (biometricHeader == "true" || biometricBody == true) &&
-                biometricHeader != "false" && biometricBody != false
-            val trustedForeground = trustedNativeSurface &&
-                biometricVerified &&
-                (foregroundHeader == "true" || foregroundBody == true) &&
-                foregroundHeader != "false" && foregroundBody != false
+            val trustedForeground = false
 
             val outcome = state.resolveUnifiedApproval(
                 id = id,
@@ -168,9 +163,10 @@ internal fun Application.configureApprovalsRoutes(
             )
 
             if (outcome.error != null) {
-                if (outcome.requiresLocalApproval != null || outcome.riskLevel != null) {
+                if (outcome.requiresLocalApproval != null || outcome.riskLevel != null || outcome.errorCode != null) {
                     val payload = buildJsonObject {
                         put("error", outcome.error)
+                        outcome.errorCode?.let { put("code", it) }
                         outcome.requiresLocalApproval?.let { put("requiresLocalApproval", it) }
                         outcome.riskLevel?.let { put("riskLevel", it) }
                         outcome.targetDevice?.let { put("targetDevice", it) }

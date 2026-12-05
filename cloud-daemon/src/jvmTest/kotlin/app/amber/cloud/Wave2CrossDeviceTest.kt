@@ -228,8 +228,8 @@ class Wave2CrossDeviceTest {
         val localItem = pending.items.first { it.toolCallId == "tc-local" }
         assertTrue(pending.items.any { it.id == askItem.id && it.kind == "ask_user" && it.options == listOf("测试", "生产") })
 
-        // D6 frozen rule: Mac local L3 approval rejects remote approve when missing foreground/biometric proof (403),
-        // and succeeds (200) when paired native App + foreground + biometric are all satisfied.
+        // H-02 temporary containment: Mac local L3 approval stays 403 even with self-declared
+        // foreground/biometric headers; remote deny remains available (200).
         val localApproveNoBio = client.post("/v2/approvals/${localItem.id}/resolve") {
             header(HttpHeaders.Authorization, "Bearer $iosToken")
             header("X-Amber-Trusted-Foreground", "true")
@@ -239,15 +239,25 @@ class Wave2CrossDeviceTest {
         assertEquals(HttpStatusCode.Forbidden, localApproveNoBio.status)
         assertEquals("true", json.parseToJsonElement(localApproveNoBio.bodyAsText()).jsonObject["requiresLocalApproval"]?.jsonPrimitive?.content)
 
-        val localApproveOk = client.post("/v2/approvals/${localItem.id}/resolve") {
+        val localApproveSelfDeclared = client.post("/v2/approvals/${localItem.id}/resolve") {
             header(HttpHeaders.Authorization, "Bearer $iosToken")
             header("X-Amber-Trusted-Foreground", "true")
             header("X-Amber-Biometric-Verified", "true")
             contentType(ContentType.Application.Json)
-            setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+            setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve", trustedForeground = true, biometricVerified = true)))
         }
-        assertEquals(HttpStatusCode.OK, localApproveOk.status)
-        assertEquals("approved", json.decodeFromString<ApprovalResolveResponse>(localApproveOk.bodyAsText()).status)
+        assertEquals(HttpStatusCode.Forbidden, localApproveSelfDeclared.status)
+        val localErr = json.parseToJsonElement(localApproveSelfDeclared.bodyAsText()).jsonObject
+        assertEquals("requires_local_approval", localErr["code"]?.jsonPrimitive?.content)
+        assertEquals(true, localErr["requiresLocalApproval"]?.jsonPrimitive?.booleanOrNull)
+
+        val localDeny = client.post("/v2/approvals/${localItem.id}/resolve") {
+            header(HttpHeaders.Authorization, "Bearer $iosToken")
+            contentType(ContentType.Application.Json)
+            setBody(json.encodeToString(ApprovalResolveRequest(decision = "deny")))
+        }
+        assertEquals(HttpStatusCode.OK, localDeny.status)
+        assertEquals("denied", json.decodeFromString<ApprovalResolveResponse>(localDeny.bodyAsText()).status)
 
         // Ordinary tool approval succeeds and replay is idempotent (already_resolved)
         val okApprove = client.post("/v2/approvals/${toolItem.id}/resolve") {
@@ -736,6 +746,237 @@ class Wave2CrossDeviceTest {
             val iosReplay = (state.eventBus.replayAfter(iosDev, 0L) as EventReplayResult.Events).events
                 .filter { it.envelope.type == CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED }
             assertEquals(listOf("legacy-mac-l3"), iosReplay.map { it.envelope.payload.jsonObject["id"]?.jsonPrimitive?.content })
+        } finally {
+            state.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun h02SuspendsRemoteL3AcrossUnifiedLegacyDeviceAndScreenRecordWhilePreservingDenyAndLocal() = testApplication {
+        val dir = tempDir("h02-remote-l3-suspended")
+        val nowSec = 1_765_000_000.0
+        val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec })
+        try {
+            val (iosId, iosToken) = pairDevice(state, "ios", "iPhone 18")
+            val (macId, macToken) = pairDevice(state, "macos", "Studio Mac")
+            val devices = state.loadDevicesStrict().associateBy { it.id }
+            val macDev = devices.getValue(macId)
+            val iosDev = devices.getValue(iosId)
+
+            val decided = mutableListOf<Triple<String, String, Boolean>>()
+            state.registerDecisionListener { sessionKey, toolCallId, allow ->
+                decided += Triple(sessionKey, toolCallId, allow)
+                state.getSession(sessionKey)?.let {
+                    state.upsertSession(it.copy(state = "completed", pendingApproval = null))
+                }
+                true
+            }
+            state.upsertSession(
+                SessionDto(
+                    key = "amber:run-cloud-l3",
+                    subject = "云端 L3 操作",
+                    state = "waiting",
+                    waitReason = "permission",
+                    updatedAt = nowSec,
+                    pendingApproval = PendingApprovalDto(
+                        toolCallId = "tc-cloud-l3",
+                        tool = "ssh_profile_create",
+                        detail = "add ssh host",
+                        highRisk = true,
+                        riskLevel = "L3",
+                        targetDevice = "cloud-daemon",
+                        requiresLocalApproval = false,
+                    ),
+                ),
+            )
+            application { configureCloudGateway(state) }
+
+            // 1) Cloud session L3: both /v2/approvals/{id}/resolve and /v1/amber/decision suspend remote approve with clear status.
+            val cloudUnifiedId = CloudGatewayState.unifiedApprovalId("amber:run-cloud-l3", "tc-cloud-l3")
+            val v2CloudL3 = client.post("/v2/approvals/$cloudUnifiedId/resolve") {
+                header(HttpHeaders.Authorization, "Bearer $iosToken")
+                header("X-Amber-Trusted-Foreground", "true")
+                header("X-Amber-Biometric-Verified", "true")
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve", trustedForeground = true, biometricVerified = true)))
+            }
+            assertEquals(HttpStatusCode.Forbidden, v2CloudL3.status)
+            val v2CloudErr = json.parseToJsonElement(v2CloudL3.bodyAsText()).jsonObject
+            assertEquals("remote_l3_approval_suspended", v2CloudErr["code"]?.jsonPrimitive?.content)
+            assertEquals(true, v2CloudErr["requiresLocalApproval"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("L3", v2CloudErr["riskLevel"]?.jsonPrimitive?.content)
+            assertTrue(v2CloudErr["error"]?.jsonPrimitive?.content.orEmpty().contains("暂挂"))
+            assertTrue(v2CloudErr["error"]?.jsonPrimitive?.content.orEmpty().contains("等待"))
+
+            val v1CloudL3 = client.post("/v1/amber/decision") {
+                header(HttpHeaders.Authorization, "Bearer $iosToken")
+                header("X-Amber-Trusted-Foreground", "true")
+                header("X-Amber-Biometric-Verified", "true")
+                contentType(ContentType.Application.Json)
+                setBody("""{"sessionKey":"amber:run-cloud-l3","toolCallId":"tc-cloud-l3","allow":true,"trustedForeground":true,"biometricVerified":true}""")
+            }
+            assertEquals(HttpStatusCode.Forbidden, v1CloudL3.status)
+            val v1CloudErr = json.parseToJsonElement(v1CloudL3.bodyAsText()).jsonObject
+            assertEquals("remote_l3_approval_suspended", v1CloudErr["code"]?.jsonPrimitive?.content)
+            assertEquals(true, v1CloudErr["requiresLocalApproval"]?.jsonPrimitive?.booleanOrNull)
+            assertTrue(decided.isEmpty())
+
+            // Deny still succeeds on cloud L3
+            val v2CloudDeny = client.post("/v2/approvals/$cloudUnifiedId/resolve") {
+                header(HttpHeaders.Authorization, "Bearer $iosToken")
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(ApprovalResolveRequest(decision = "deny")))
+            }
+            assertEquals(HttpStatusCode.OK, v2CloudDeny.status)
+            assertEquals("denied", json.decodeFromString<ApprovalResolveResponse>(v2CloudDeny.bodyAsText()).status)
+            assertEquals(listOf(Triple("amber:run-cloud-l3", "tc-cloud-l3", false)), decided)
+
+            // 2) Mac-reported L3 approval: remote approve from iPhone suspended (403); Mac local sync (200) still works.
+            assertEquals(
+                HttpStatusCode.Created,
+                client.post("/v2/devices/self/approvals") {
+                    header(HttpHeaders.Authorization, "Bearer $macToken")
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            DeviceApprovalReportRequest(
+                                id = "mac-l3-h02",
+                                toolCallId = "tc-mac-l3",
+                                toolName = "terminal_exec",
+                                detail = "rm -rf /tmp/h02",
+                                riskLevel = "L3",
+                                highRisk = true,
+                                requiresLocalApproval = true,
+                            ),
+                        ),
+                    )
+                }.status,
+            )
+            val remoteMacL3 = client.post("/v2/approvals/mac-l3-h02/resolve") {
+                header(HttpHeaders.Authorization, "Bearer $iosToken")
+                header("X-Amber-Trusted-Foreground", "true")
+                header("X-Amber-Biometric-Verified", "true")
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve", trustedForeground = true, biometricVerified = true)))
+            }
+            assertEquals(HttpStatusCode.Forbidden, remoteMacL3.status)
+            val remoteMacErr = json.parseToJsonElement(remoteMacL3.bodyAsText()).jsonObject
+            assertEquals("remote_l3_approval_suspended", remoteMacErr["code"]?.jsonPrimitive?.content)
+            assertEquals(true, remoteMacErr["requiresLocalApproval"]?.jsonPrimitive?.booleanOrNull)
+
+            val macLocalConfirm = client.post("/v2/approvals/mac-l3-h02/resolve") {
+                header(HttpHeaders.Authorization, "Bearer $macToken")
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+            }
+            assertEquals(HttpStatusCode.OK, macLocalConfirm.status)
+            assertEquals("approved", json.decodeFromString<ApprovalResolveResponse>(macLocalConfirm.bodyAsText()).status)
+
+            // 3) Screen recording L3 approval: remote approve suspended (403), deny still works (200).
+            assertTrue(
+                state.deviceToolMailbox.updateCapabilities(
+                    macDev,
+                    DeviceCapabilitiesRequest(
+                        platform = "macos",
+                        protocol = "device-tool/1",
+                        appVersion = "2.6.8",
+                        tools = listOf("screen.record"),
+                        consent = mapOf("screen.record" to true),
+                    ),
+                ).isSuccess,
+            )
+            state.deviceToolMailbox.pollCalls(macDev, waitSeconds = 0)
+            val recCall = state.deviceToolMailbox.invokeFromClient(
+                requester = iosDev,
+                targetDeviceId = macId,
+                tool = "screen.record",
+                arguments = buildJsonObject { put("seconds", 5) },
+                waitSeconds = 0,
+                conversationId = null,
+                pairedDevices = state.loadDevicesStrict(),
+            )
+            assertEquals("pending", recCall.status)
+            val recApprovalId = "screen_record:${recCall.callId}"
+
+            val recApprove = client.post("/v2/approvals/$recApprovalId/resolve") {
+                header(HttpHeaders.Authorization, "Bearer $iosToken")
+                header("X-Amber-Trusted-Foreground", "true")
+                header("X-Amber-Biometric-Verified", "true")
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve", trustedForeground = true, biometricVerified = true)))
+            }
+            assertEquals(HttpStatusCode.Forbidden, recApprove.status)
+            val recErr = json.parseToJsonElement(recApprove.bodyAsText()).jsonObject
+            assertEquals("remote_l3_approval_suspended", recErr["code"]?.jsonPrimitive?.content)
+            assertEquals(true, recErr["requiresLocalApproval"]?.jsonPrimitive?.booleanOrNull)
+
+            val recDeny = client.post("/v2/approvals/$recApprovalId/resolve") {
+                header(HttpHeaders.Authorization, "Bearer $iosToken")
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(ApprovalResolveRequest(decision = "deny")))
+            }
+            assertEquals(HttpStatusCode.OK, recDeny.status)
+            assertEquals("denied", json.decodeFromString<ApprovalResolveResponse>(recDeny.bodyAsText()).status)
+        } finally {
+            state.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun h02OrdinaryApprovalsPreserveNativePlatformAndLegacySurfaceContracts() = testApplication {
+        val dir = tempDir("h02-ordinary-native")
+        val state = CloudGatewayState(dir)
+        try {
+            application { configureCloudGateway(state) }
+            state.registerDecisionListener { _, _, _ -> true }
+            for ((platform, level) in listOf("android" to "L1", "harmony" to "L2")) {
+                val (_, token) = pairDevice(state, platform, platform)
+                for (legacy in listOf(true, false)) {
+                    val callId = "call-$platform-$legacy"
+                    val key = "amber:run-$callId"
+                    state.upsertSession(
+                        SessionDto(
+                            key = key,
+                            subject = "普通操作",
+                            state = "waiting",
+                            updatedAt = 1.0,
+                            pendingApproval = PendingApprovalDto(
+                                toolCallId = callId,
+                                tool = "workspace_file_read",
+                                detail = "",
+                                highRisk = false,
+                                riskLevel = level,
+                            ),
+                        ),
+                    )
+                    if (legacy) {
+                        val body = """{"sessionKey":"$key","toolCallId":"$callId","allow":true}"""
+                        val background = client.post("/v1/amber/decision") {
+                            header(HttpHeaders.Authorization, "Bearer $token")
+                            contentType(ContentType.Application.Json)
+                            setBody(body)
+                        }
+                        assertEquals(HttpStatusCode.Forbidden, background.status)
+                        val foreground = client.post("/v1/amber/decision") {
+                            header(HttpHeaders.Authorization, "Bearer $token")
+                            header("X-Amber-Trusted-Foreground", "true")
+                            header("X-Amber-Biometric-Verified", "true")
+                            contentType(ContentType.Application.Json)
+                            setBody(body)
+                        }
+                        assertEquals(HttpStatusCode.OK, foreground.status)
+                    } else {
+                        val response = client.post("/v2/approvals/$callId/resolve") {
+                            header(HttpHeaders.Authorization, "Bearer $token")
+                            contentType(ContentType.Application.Json)
+                            setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+                        }
+                        assertEquals(HttpStatusCode.OK, response.status)
+                    }
+                }
+            }
         } finally {
             state.close()
             dir.deleteRecursively()

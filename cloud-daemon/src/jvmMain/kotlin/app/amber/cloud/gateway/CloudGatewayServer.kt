@@ -358,32 +358,33 @@ fun Application.configureCloudGateway(
             val toolCallId = body["toolCallId"]?.jsonPrimitive?.contentOrNull
             val allow = body["allow"]?.jsonPrimitive?.booleanOrNull
 
-            // C3 v2 rule: High-risk `allow=true` is ONLY permitted when the request originates from
-            // a paired native App that explicitly proves unlocked foreground state
-            // (`X-Amber-Trusted-Foreground: true` or `trustedForeground: true`) and is not from
-            // lockscreen / notification / watch / dynamic_island / IM surface.
+            // H-02 temporary containment: client self-reported foreground/biometric headers and
+            // JSON booleans are never accepted as proof for L3 (remote L3 stays suspended).
+            // Preserve the legacy foreground/biometric surface check for ordinary (L1/L2) approvals only.
             val surfaceHeader = call.request.header("X-Amber-Surface")?.trim()?.lowercase()
             val foregroundHeader = call.request.header("X-Amber-Trusted-Foreground")?.trim()?.lowercase()
             val foregroundBody = body["trustedForeground"]?.jsonPrimitive?.booleanOrNull
+            val foreground = (foregroundHeader == "true" || foregroundBody == true) &&
+                foregroundHeader != "false" && foregroundBody != false
             val biometricHeader = call.request.header("X-Amber-Biometric-Verified")?.lowercase()
             val biometricBody = body["biometricVerified"]?.jsonPrimitive?.booleanOrNull
-            val biometricVerified = (biometricHeader == "true" || biometricBody == true) && biometricHeader != "false" && biometricBody != false
-            val trustedForeground = device.isTrustedApprovalSurface(surfaceHeader) &&
-                biometricVerified &&
-                (foregroundHeader == "true" || foregroundBody == true) &&
-                foregroundHeader != "false" && foregroundBody != false
+            val biometricVerified = (biometricHeader == "true" || biometricBody == true) &&
+                biometricHeader != "false" && biometricBody != false
+            val trustedNativeSurface = device.isTrustedApprovalSurface(surfaceHeader) && foreground && biometricVerified
 
             val decisionResult = state.processDecision(
                 sessionKey = sessionKey,
                 toolCallId = toolCallId,
                 allow = allow,
                 actorDevice = device.id,
-                trustedForegroundSource = trustedForeground,
+                trustedForegroundSource = false,
+                trustedNativeSurface = trustedNativeSurface,
             )
             if (decisionResult.error != null) {
-                if (decisionResult.requiresLocalApproval != null || decisionResult.riskLevel != null) {
+                if (decisionResult.requiresLocalApproval != null || decisionResult.riskLevel != null || decisionResult.errorCode != null) {
                     val payload = buildJsonObject {
                         put("error", decisionResult.error)
+                        decisionResult.errorCode?.let { put("code", it) }
                         decisionResult.requiresLocalApproval?.let { put("requiresLocalApproval", it) }
                         decisionResult.riskLevel?.let { put("riskLevel", it) }
                         decisionResult.targetDevice?.let { put("targetDevice", it) }
