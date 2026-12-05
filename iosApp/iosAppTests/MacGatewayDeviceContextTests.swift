@@ -411,4 +411,130 @@ final class MacGatewayDeviceContextTests: XCTestCase {
         XCTAssertNil(rawItems[1]["routine"], "routine=false must omit the routine key for old-cloud compatibility")
         XCTAssertNil(rawItems[2]["routine"], "routine=nil must omit the routine key for old-cloud compatibility")
     }
+
+    func testCalendarSeriesKeyImportantEncodingAssembleAndThrottle() throws {
+        // ① Same identifier yields deterministic 16-char lowercase hex key; non-recurring yields nil.
+        let keyA1 = MacGatewayStore.calendarSeriesKey(
+            hasRecurrence: true,
+            externalIdentifier: "ext-standup-series-1",
+            itemIdentifier: "local-1"
+        )
+        let keyA2 = MacGatewayStore.calendarSeriesKey(
+            hasRecurrence: true,
+            externalIdentifier: "ext-standup-series-1",
+            itemIdentifier: "local-2"
+        )
+        let keyB = MacGatewayStore.calendarSeriesKey(
+            hasRecurrence: true,
+            externalIdentifier: nil,
+            itemIdentifier: "local-weekly-2"
+        )
+        let keyNonRecurring = MacGatewayStore.calendarSeriesKey(
+            hasRecurrence: false,
+            externalIdentifier: "ext-standup-series-1",
+            itemIdentifier: "local-1"
+        )
+        let unwrappedKeyA = try XCTUnwrap(keyA1)
+        let unwrappedKeyB = try XCTUnwrap(keyB)
+        XCTAssertEqual(unwrappedKeyA, keyA2)
+        XCTAssertEqual(unwrappedKeyA.count, 16)
+        XCTAssertTrue(MacGatewayStore.isValidCalendarSeriesKey(unwrappedKeyA))
+        XCTAssertTrue(MacGatewayStore.isValidCalendarSeriesKey(unwrappedKeyB))
+        XCTAssertNotEqual(unwrappedKeyA, unwrappedKeyB)
+        XCTAssertNil(keyNonRecurring)
+
+        // ② & ③ Only series in importantCalendarSeriesKeys encode "important":true; assemble preserves both fields.
+        let (defaults, suiteName) = freshSuite(name: "importantSeries")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = MacGatewayStore(defaults: defaults)
+        store.setCalendarSeriesImportant(unwrappedKeyA, important: true)
+        XCTAssertTrue(store.importantCalendarSeriesKeys.contains(unwrappedKeyA))
+        XCTAssertFalse(store.importantCalendarSeriesKeys.contains(unwrappedKeyB))
+
+        let reloadedStore = MacGatewayStore(defaults: defaults)
+        XCTAssertEqual(reloadedStore.importantCalendarSeriesKeys, [unwrappedKeyA])
+
+        let now = Date(timeIntervalSince1970: 1_796_200_000)
+        let startMs: Int64 = 1_796_201_200_000
+        let payload = MacGatewayStore.assembleDeviceContextSnapshot(
+            deviceId: "ios-series",
+            calendarItems: [
+                .init(
+                    title: "核心研发周会",
+                    startMs: startMs,
+                    endMs: startMs + 3_600_000,
+                    allDay: false,
+                    routine: true,
+                    seriesKey: unwrappedKeyA,
+                    important: store.importantCalendarSeriesKeys.contains(unwrappedKeyA)
+                ),
+                .init(
+                    title: "普通站会",
+                    startMs: startMs + 7_200_000,
+                    endMs: startMs + 9_000_000,
+                    allDay: false,
+                    routine: true,
+                    seriesKey: unwrappedKeyB,
+                    important: store.importantCalendarSeriesKeys.contains(unwrappedKeyB)
+                ),
+                .init(
+                    title: "一次性评审",
+                    startMs: startMs + 10_800_000,
+                    endMs: startMs + 12_600_000,
+                    allDay: false,
+                    routine: nil,
+                    seriesKey: nil,
+                    important: nil
+                ),
+            ],
+            reminderItems: nil,
+            artifactRecords: nil,
+            now: now
+        )
+
+        let assembled = try XCTUnwrap(payload.domains?.calendarUpcoming?.items)
+        XCTAssertEqual(assembled.count, 3)
+        XCTAssertEqual(assembled[0].seriesKey, unwrappedKeyA)
+        XCTAssertEqual(assembled[0].important, true)
+        XCTAssertEqual(assembled[1].seriesKey, unwrappedKeyB)
+        XCTAssertNil(assembled[1].important)
+        XCTAssertNil(assembled[2].seriesKey)
+        XCTAssertNil(assembled[2].important)
+
+        let encoded = try JSONEncoder().encode(payload)
+        let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let domains = try XCTUnwrap(root["domains"] as? [String: Any])
+        let calendar = try XCTUnwrap(domains["calendarUpcoming"] as? [String: Any])
+        let rawItems = try XCTUnwrap(calendar["items"] as? [[String: Any]])
+        XCTAssertEqual(rawItems[0]["seriesKey"] as? String, unwrappedKeyA)
+        XCTAssertEqual(rawItems[0]["important"] as? Bool, true)
+        XCTAssertEqual(rawItems[1]["seriesKey"] as? String, unwrappedKeyB)
+        XCTAssertNil(rawItems[1]["important"])
+        XCTAssertNil(rawItems[2]["seriesKey"])
+        XCTAssertNil(rawItems[2]["important"])
+
+        // ④ Throttle pure function: .calendarChanged 30s -> false, 61s -> true; .foreground 61s -> false.
+        let t0 = Date(timeIntervalSince1970: 1_796_200_000)
+        XCTAssertFalse(MacGatewayStore.shouldAllowDeviceContextSync(trigger: .calendarChanged, lastPushAt: t0, now: t0.addingTimeInterval(30)))
+        XCTAssertTrue(MacGatewayStore.shouldAllowDeviceContextSync(trigger: .calendarChanged, lastPushAt: t0, now: t0.addingTimeInterval(61)))
+        XCTAssertFalse(MacGatewayStore.shouldAllowDeviceContextSync(trigger: .foreground, lastPushAt: t0, now: t0.addingTimeInterval(61)))
+        XCTAssertTrue(MacGatewayStore.shouldAllowDeviceContextSync(trigger: .foreground, lastPushAt: t0, now: t0.addingTimeInterval(600)))
+
+        // Pure routineSeriesCandidates deduplicates by seriesKey and filters non-routine / canceled / declined.
+        let candidates = MacGatewayStore.routineSeriesCandidates([
+            .init(title: "每日站会", status: .confirmed, currentUserDeclined: false, hasRecurrence: true, isDetached: false, frequency: .daily, interval: 1, externalIdentifier: "series-daily", itemIdentifier: nil, startDate: t0),
+            .init(title: "每日站会", status: .confirmed, currentUserDeclined: false, hasRecurrence: true, isDetached: false, frequency: .daily, interval: 1, externalIdentifier: "series-daily", itemIdentifier: nil, startDate: t0.addingTimeInterval(86_400)),
+            .init(title: "产品周会", status: .confirmed, currentUserDeclined: false, hasRecurrence: true, isDetached: false, frequency: .weekly, interval: 1, externalIdentifier: "series-weekly", itemIdentifier: nil, startDate: t0.addingTimeInterval(3_600)),
+            .init(title: "已取消例会", status: .canceled, currentUserDeclined: false, hasRecurrence: true, isDetached: false, frequency: .daily, interval: 1, externalIdentifier: "series-canceled", itemIdentifier: nil, startDate: t0),
+            .init(title: "一次性会议", status: .confirmed, currentUserDeclined: false, hasRecurrence: false, isDetached: false, frequency: nil, interval: 1, externalIdentifier: "single-1", itemIdentifier: nil, startDate: t0),
+        ])
+        XCTAssertEqual(candidates.count, 2)
+        XCTAssertEqual(candidates[0].title, "每日站会")
+        XCTAssertEqual(candidates[0].cadenceLabel, "每天")
+        XCTAssertEqual(candidates[1].title, "产品周会")
+        XCTAssertEqual(candidates[1].cadenceLabel, "每周")
+
+        // Topic key formatting for prep:event:s:
+        XCTAssertEqual(CloudProactiveCenterPresentation.formatTopicKey("prep:event:s:\(unwrappedKeyA)"), "会前准备 · 例会系列")
+    }
 }

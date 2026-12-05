@@ -1,3 +1,4 @@
+import EventKit
 import SwiftUI
 
 // MARK: - Cloud Proactive Center Presentation Helpers
@@ -118,6 +119,9 @@ enum CloudProactiveCenterPresentation {
         if trimmed.hasPrefix("webhook:") {
             let suffix = String(trimmed.dropFirst("webhook:".count))
             return "Webhook" + (suffix.isEmpty ? "" : " · \(suffix)")
+        }
+        if trimmed.hasPrefix("prep:event:s:") {
+            return macGatewayL("会前准备 · 例会系列")
         }
         if trimmed.hasPrefix("prep:event:") {
             let suffix = String(trimmed.dropFirst("prep:event:".count))
@@ -277,6 +281,8 @@ struct CloudProactiveCenterView: View {
     @State private var pendingWatchRevocation: CloudProactiveMailWatchSummary?
     @State private var isPresentingAdvancedSettings = false
     @State private var isRecentRunsExpanded = false
+    @State private var hasCalendarFullAccess = false
+    @State private var routineMeetingCandidates: [MacGatewayStore.RoutineCalendarSeriesCandidate] = []
 
     init(
         store: CloudProactiveStore? = nil,
@@ -303,6 +309,9 @@ struct CloudProactiveCenterView: View {
         .task(id: gatewayStore.slot(for: .cloud).connection) {
             pendingWatchRevocation = nil
             await store.refreshSummary()
+        }
+        .task(id: gatewayStore.slot(for: .cloud).shareCalendarUpcomingEnabled) {
+            await refreshRoutineMeetingCandidates()
         }
         .confirmationDialog("停止这项邮件跟进？", isPresented: Binding(
             get: { pendingWatchRevocation != nil }, set: { if !$0 { pendingWatchRevocation = nil } }
@@ -427,6 +436,10 @@ struct CloudProactiveCenterView: View {
                         proactiveHomeQuietEmptyCard
                     }
 
+                    if gatewayStore.slot(for: .cloud).shareCalendarUpcomingEnabled && hasCalendarFullAccess {
+                        importantMeetingsSection
+                    }
+
                     proactiveAdvancedEntryCard(summary: summary, snapshot: snapshot)
                 } else if store.isLoading {
                     VStack(spacing: 10) {
@@ -446,6 +459,68 @@ struct CloudProactiveCenterView: View {
         .scrollIndicators(.hidden)
         .refreshable {
             await store.refreshSummary()
+            await refreshRoutineMeetingCandidates()
+        }
+    }
+
+    private func refreshRoutineMeetingCandidates() async {
+        let shareCalendar = gatewayStore.slot(for: .cloud).shareCalendarUpcomingEnabled
+        let result: (Bool, [MacGatewayStore.RoutineCalendarSeriesCandidate]) = await Task.detached(priority: .userInitiated) {
+            let fullAccess = EKEventStore.authorizationStatus(for: .event) == .fullAccess
+            guard shareCalendar && fullAccess else {
+                return (fullAccess, [])
+            }
+            return (true, MacGatewayStore.fetchRoutineCalendarSeriesCandidates())
+        }.value
+        guard !Task.isCancelled else { return }
+        hasCalendarFullAccess = result.0
+        routineMeetingCandidates = result.1
+    }
+
+    private var importantMeetingsSection: some View {
+        let cloudSlot = gatewayStore.slot(for: .cloud)
+        let selectedKeys = cloudSlot.importantCalendarSeriesKeys
+        let atLimit = selectedKeys.count >= MacGatewayStore.maxImportantCalendarSeriesKeys
+        let footerText = ProactiveP1Policy.importantMeetingRequiresRelatedMemory
+            ? macGatewayL("例会默认不做会前准备。标为重点后，只在有相关记忆时准备，不会套话。")
+            : macGatewayL("例会默认不做会前准备。标为重点后，将在会前提供准备或时间提醒。")
+
+        return VStack(spacing: 0) {
+            AmberSectionLabel(text: "重点会议")
+            AmberFormGroup {
+                if routineMeetingCandidates.isEmpty {
+                    emptyRow(macGatewayL("未来 14 天内暂无重复例会"))
+                } else {
+                    ForEach(Array(routineMeetingCandidates.enumerated()), id: \.element.id) { index, candidate in
+                        if index > 0 {
+                            MacGatewayRowDivider()
+                        }
+                        let isImportant = selectedKeys.contains(candidate.seriesKey)
+                        let toggleBinding = Binding<Bool>(
+                            get: { isImportant },
+                            set: { newValue in
+                                cloudSlot.setCalendarSeriesImportant(candidate.seriesKey, important: newValue)
+                            }
+                        )
+                        Toggle(isOn: toggleBinding) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: candidate.title)
+                                    .font(.body)
+                                    .foregroundStyle(AmberTheme.foreground)
+                                    .lineLimit(2)
+                                Text(verbatim: candidate.cadenceLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(AmberTheme.muted)
+                            }
+                        }
+                        .disabled(!isImportant && atLimit)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .accessibilityIdentifier("proactive.importantMeeting.\(candidate.seriesKey)")
+                    }
+                }
+            }
+            MacGatewaySectionFooter(text: footerText)
         }
     }
 

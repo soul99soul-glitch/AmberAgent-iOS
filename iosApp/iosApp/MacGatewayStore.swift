@@ -142,6 +142,8 @@ final class MacGatewayStore {
     nonisolated static let legacyConnectionKey = "macGateway.connection.v1"
     nonisolated static let legacyTokenKey = "macGateway.deviceToken"
     nonisolated static let shareCalendarUpcomingKey = "macGateway.deviceContext.shareCalendar"
+    nonisolated static let importantCalendarSeriesKeysKey = "amber.deviceContext.importantSeriesKeys"
+    nonisolated static let maxImportantCalendarSeriesKeys = 20
     nonisolated static let shareRemindersDueKey = "macGateway.deviceContext.shareReminders"
     nonisolated static let shareWorkspaceArtifactsKey = "macGateway.deviceContext.shareArtifacts"
     nonisolated static let pendingDeviceContextDeleteKey = "macGateway.deviceContext.pendingDelete"
@@ -258,9 +260,12 @@ final class MacGatewayStore {
     var pendingCloudTaskWorkItemId: String? = nil
     /// Foreground device-context sharing toggles (B1 / X3: ALL default false).
     var shareCalendarUpcomingEnabled: Bool = false
+    var importantCalendarSeriesKeys: Set<String> = []
     var shareRemindersDueEnabled: Bool = false
     var shareWorkspaceArtifactsEnabled: Bool = false
     @ObservationIgnored var deviceContextMutationTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) var calendarStoreChangedObserver: NSObjectProtocol?
+    @ObservationIgnored var calendarChangedDebounceTask: Task<Void, Never>?
     var deviceContextMetadata: IOSDeviceContextSnapshotMetadata? = nil
     var isSyncingDeviceContext: Bool = false
     var pendingDeviceContextRemoteDelete: Bool = false
@@ -503,11 +508,18 @@ final class MacGatewayStore {
 
         if endpointRole == .cloud {
             self.shareCalendarUpcomingEnabled = defaults.bool(forKey: Self.shareCalendarUpcomingKey)
+            let savedSeriesKeys = defaults.stringArray(forKey: Self.importantCalendarSeriesKeysKey) ?? []
+            self.importantCalendarSeriesKeys = Set(
+                savedSeriesKeys
+                    .filter { Self.isValidCalendarSeriesKey($0) }
+                    .prefix(Self.maxImportantCalendarSeriesKeys)
+            )
             self.shareRemindersDueEnabled = defaults.bool(forKey: Self.shareRemindersDueKey)
             self.shareWorkspaceArtifactsEnabled = defaults.bool(forKey: Self.shareWorkspaceArtifactsKey)
             self.shareLiveDevicePresenceEnabled = defaults.bool(forKey: Self.shareLiveDevicePresenceKey)
             self.pendingDeviceContextRemoteDelete = defaults.bool(forKey: Self.pendingDeviceContextDeleteKey)
             self.cloudDialogueLastViewedSeq = Int64(defaults.integer(forKey: Self.cloudDialogueLastViewedSeqKey))
+            self.updateCalendarChangedObserverIfNeeded()
         }
 
         loadPersistedConnection()
@@ -537,6 +549,12 @@ final class MacGatewayStore {
             if ProcessInfo.processInfo.environment["AMBER_CLOUD_CONFIG_FIXTURE"] == "1" { loadCloudConfigFixture() }
         }
         #endif
+    }
+
+    deinit {
+        if let observer = calendarStoreChangedObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     /// A notification can launch the app before the first unlock makes its Keychain token available.
@@ -1564,6 +1582,8 @@ final class MacGatewayStore {
         if endpointRole == .cloud {
             (boundSoulStore ?? .shared).handleGatewayUnpaired()
             shareCalendarUpcomingEnabled = false
+            unregisterCalendarChangedObserver()
+            importantCalendarSeriesKeys = []
             shareRemindersDueEnabled = false
             shareWorkspaceArtifactsEnabled = false
             shareLiveDevicePresenceEnabled = false
@@ -1571,6 +1591,7 @@ final class MacGatewayStore {
             deviceContextMetadata = nil
             cloudDialogueEncodedBytes = 0
             targetDefaults.removeObject(forKey: Self.shareCalendarUpcomingKey)
+            targetDefaults.removeObject(forKey: Self.importantCalendarSeriesKeysKey)
             targetDefaults.removeObject(forKey: Self.shareRemindersDueKey)
             targetDefaults.removeObject(forKey: Self.shareWorkspaceArtifactsKey)
             targetDefaults.removeObject(forKey: Self.shareLiveDevicePresenceKey)
