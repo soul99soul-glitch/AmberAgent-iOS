@@ -1313,4 +1313,102 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         XCTAssertEqual(orderedProjection.gridNotes.map(\.rawId), ["older-unread", "newer-read"])
         XCTAssertEqual(orderedProjection.unreadCount, 1)
     }
+
+    func testPersonalTodoStoreCaptureContractSuppressionTombstonesCapAndProjectionHide() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TodoCaptureP1-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("todos.json")
+
+        let dayMs: Int64 = 86_400_000
+        var nowMs: Int64 = 1_796_436_000_000
+        let store = PersonalTodoStore(storageFileURL: fileURL, clock: { nowMs })
+
+        // ① 明确指令与进行中项重复时合并，条数不变，updatedAtMs 更新
+        let active = try XCTUnwrap(store.capture("提醒我整理季度预算", bucket: .todo, sourceLabel: "语音通话", nowMs: nowMs))
+        let originalUpdated = active.updatedAtMs
+        nowMs += 60_000
+        let merged = store.capture("整理季度预算", bucket: .todo, sourceLabel: "语音通话", nowMs: nowMs)
+        XCTAssertNil(merged)
+        XCTAssertEqual(store.list().count, 1)
+        XCTAssertGreaterThan(store.list()[0].updatedAtMs, originalUpdated)
+
+        // ② 明确指令与 3 天前的已完成项重复时照常新建；建议与 14 天内已完成项重复时返回 nil
+        _ = store.setCompleted(id: active.id, completed: true)
+        nowMs += 3 * dayMs
+        let blockedSuggestion = store.capture("整理季度预算", bucket: .suggested, nowMs: nowMs)
+        XCTAssertNil(blockedSuggestion)
+        let recreatedTodo = store.capture("整理季度预算", bucket: .todo, nowMs: nowMs)
+        XCTAssertNotNil(recreatedTodo)
+        XCTAssertEqual(store.list().count, 2)
+
+        // ③ 删除建议后屏蔽 30 天（30 天内建议返回 nil，且不导出给同步）
+        let sug = try XCTUnwrap(store.capture("复盘下周行程安排", bucket: .suggested, nowMs: nowMs))
+        _ = store.delete(id: sug.id)
+        nowMs += 10 * dayMs
+        XCTAssertNil(store.capture("复盘下周行程安排", bucket: .suggested, nowMs: nowMs))
+        // Sync export never carries suppressedFingerprints, only items + tombstones.
+        let exported = store.exportSyncItems(deviceId: "dev-1")
+        XCTAssertTrue(exported.contains { $0.id == sug.id && $0.deletedAtMs != nil })
+        // Explicit todo is unaffected by suppression.
+        let explicitDespiteSuppress = store.capture("复盘下周行程安排", bucket: .todo, nowMs: nowMs)
+        XCTAssertNotNil(explicitDespiteSuppress)
+
+        // ④ 超过 7 天的建议在 commit 时被移除，并以墓碑形式出现在 exportSyncItems 中（不记为忽略）
+        let agingSug = try XCTUnwrap(store.capture("核对季度差旅报销", bucket: .suggested, nowMs: nowMs))
+        nowMs += 8 * dayMs
+        _ = store.capture("查看下月团建方案", bucket: .suggested, nowMs: nowMs)
+        XCTAssertFalse(store.list().contains { $0.id == agingSug.id })
+        XCTAssertTrue(store.exportSyncItems(deviceId: "dev-1").contains { $0.id == agingSug.id && $0.deletedAtMs != nil })
+        XCTAssertFalse(store.isSuppressed(TaskCaptureContract.fingerprint(agingSug.title), nowMs: nowMs))
+
+        // ⑤ 写入 25 条建议后只存 20 条，超出部分写墓碑
+        let capStore = PersonalTodoStore(storageFileURL: dir.appendingPathComponent("cap_todos.json"), clock: { nowMs })
+        var createdIds: [String] = []
+        for idx in 1...25 {
+            nowMs += 1_000
+            let item = try XCTUnwrap(capStore.capture("随口建议条目编号 \(idx)", bucket: .suggested, nowMs: nowMs))
+            createdIds.append(item.id)
+        }
+        let remainingSuggestions = capStore.list().filter { $0.kind == .suggested }
+        XCTAssertEqual(remainingSuggestions.count, 20)
+        let capSync = capStore.exportSyncItems(deviceId: "dev-1")
+        for evictedId in createdIds.prefix(5) {
+            XCTAssertFalse(remainingSuggestions.contains { $0.id == evictedId })
+            XCTAssertTrue(capSync.contains { $0.id == evictedId && $0.deletedAtMs != nil })
+        }
+
+        // ⑥ TaskInboxProjection 隐藏与进行中待办同指纹的意图候选
+        let activeTodoItem = PersonalTodoItem(
+            id: "todo-live-1",
+            title: "跟进欧洲市场合规要求",
+            kind: .todo,
+            completed: false,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs
+        )
+        let matchingCandidate = AmberIntentCandidate(
+            id: "cand-dup",
+            title: "提醒我跟进欧洲市场合规要求",
+            sourceQuote: "回头跟进欧洲市场合规要求",
+            suggestedKind: .actionTodo,
+            suggestedPrompt: "跟进",
+            createdAt: Date(timeIntervalSince1970: Double(nowMs) / 1_000)
+        )
+        let distinctCandidate = AmberIntentCandidate(
+            id: "cand-distinct",
+            title: "查看下周国内油价调价窗口",
+            sourceQuote: "顺便留意下下周国内油价调价窗口",
+            suggestedKind: .scheduledWatch,
+            suggestedPrompt: "留意",
+            createdAt: Date(timeIntervalSince1970: Double(nowMs) / 1_000)
+        )
+        let projection = PersonalTasksInboxBuilder.buildProjection(
+            todoState: PersonalTodoState(items: [activeTodoItem]),
+            intentCandidates: [matchingCandidate, distinctCandidate],
+            unifiedGroups: .init(),
+            nowMs: nowMs
+        )
+        XCTAssertEqual(projection.suggestedItems.map(\.rawId), ["cand-distinct"])
+    }
 }
