@@ -371,11 +371,15 @@ final class MacGatewayStore {
     @ObservationIgnored var retryDelegatedResults: [String: MacGatewayCloudDialogueEvent] = [:]
     @ObservationIgnored var returnHandoffsInFlight: Set<String> = []
     @ObservationIgnored var autoAcceptingHandoffIds: Set<String> = []
+    @ObservationIgnored var roundtripReturnRetriesInFlight: Set<String> = []
     @ObservationIgnored var callWritebacksInFlight: Set<String> = []
     @ObservationIgnored var activeCrossDeviceConversationExists: (@MainActor (String) async -> Bool?)?
     @ObservationIgnored var activeCrossDeviceCardInserter: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil
     @ObservationIgnored var activeCrossDeviceAssistantMessageInserter: (@MainActor (_ dedupeKey: String, _ text: String, _ sourceLabel: String, _ imageDataURLs: [String], _ files: [CrossDeviceCardAttachment], _ conversationId: String?) async -> Bool)? = nil
     @ObservationIgnored var activeIncomingHandoffAutoAcceptor: (@MainActor (IOSHandoffItem) async -> Bool)? = nil
+    @ObservationIgnored var activeRoundtripMessageIngestor: (@MainActor (IOSHandoffItem, Bool) async -> Bool)? = nil
+    @ObservationIgnored var activePendingRoundtripResumer: (@MainActor () async -> Void)? = nil
+    @ObservationIgnored var activeRoundtripContextProvider: (@MainActor (_ conversationId: String?, _ message: String) async -> (recentMessages: [CrossDeviceHandoffMessage], continuity: IOSHandoffContinuityPacket?, title: String?)?)? = nil
     @ObservationIgnored var activeCrossDeviceCardStatusUpdater: (@MainActor (String, CrossDeviceCard.Status, String?) async -> Void)? = nil
     @ObservationIgnored var activeConversationHandoffProvider: (@MainActor () -> IOSHandoffCreateRequest?)? = nil
     @ObservationIgnored var activeConversationFullHandoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?, _ conversationId: String?, _ returningResult: Bool) async -> CrossDeviceHandoffCreateRequest?)? = nil

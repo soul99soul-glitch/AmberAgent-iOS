@@ -466,6 +466,7 @@ struct ChatToolStepModel: Identifiable {
         PersonalTodoToolCatalog.listToolName: "查看待办列表",
         LeaveNoteToolCatalog.toolName: "留一条便签",
         IOSRelayToolCatalog.deviceListToolName: "查看已配对设备",
+        IOSRelayToolCatalog.sendToDeviceToolName: "发消息给其他设备",
         IOSRelayToolCatalog.deviceCallToolName: "调用其他设备能力",
         IOSRelayToolCatalog.deviceScreenSnapshotToolName: "查看其他设备屏幕",
         IOSRelayToolCatalog.deviceScreenRecordToolName: "录制其他设备屏幕",
@@ -588,6 +589,7 @@ struct ChatToolStepModel: Identifiable {
         case LeaveNoteToolCatalog.toolName:
             return Self.localized("正在写便签")
         case IOSRelayToolCatalog.deviceListToolName,
+             IOSRelayToolCatalog.sendToDeviceToolName,
              IOSRelayToolCatalog.deviceCallToolName,
              IOSRelayToolCatalog.deviceScreenSnapshotToolName,
              IOSRelayToolCatalog.deviceScreenRecordToolName,
@@ -661,6 +663,8 @@ struct ChatToolStepModel: Identifiable {
         switch toolName {
         case IOSRelayToolCatalog.deviceListToolName:
             return Self.localized("正在查看在线设备…")
+        case IOSRelayToolCatalog.sendToDeviceToolName:
+            return "正在发给 \(resolvedDevice)…"
         case IOSRelayToolCatalog.deviceCallToolName:
             let subTool = (optString("tool") ?? "").lowercased()
             switch subTool {

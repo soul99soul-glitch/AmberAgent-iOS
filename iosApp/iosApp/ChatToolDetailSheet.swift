@@ -285,6 +285,9 @@ struct ChatToolDetailSheet: View {
         if let kind = optStr(obj, "kind"), toolName == CrossDeviceToolNames.handoffToDevice {
             fields.append(HumanDetailField(label: "方式", value: kind.lowercased() == "return_result" ? "把结果带回原对话" : "继续当前对话"))
         }
+        if toolName == CrossDeviceToolNames.sendToDevice, (obj["includeContext"] as? Bool) == true {
+            fields.append(HumanDetailField(label: "附带背景", value: "包含当前对话背景"))
+        }
         if let task = optStr(obj, "task", "pendingTask", "objective", "prompt") {
             fields.append(HumanDetailField(label: "任务", value: String(task.prefix(240))))
         }

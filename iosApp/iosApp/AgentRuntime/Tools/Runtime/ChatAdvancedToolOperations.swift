@@ -33,10 +33,13 @@ extension ChatToolRuntime {
         switch toolName {
         case CrossDeviceToolNames.deviceList:
             return hasCloudConnection || hasMacConnection || hasPaired
+        case CrossDeviceToolNames.sendToDevice:
+            if let explicitId = optStr("deviceId") {
+                return isKnownPairedDevice(explicitId)
+            }
+            return pairedDeviceIds.count == 1
         case CrossDeviceToolNames.delegateTo:
             switch optStr("target")?.lowercased() {
-            case "mac":
-                return hasMacConnection || hasPaired
             case "cloud":
                 return hasCloudConnection
             default:
@@ -124,6 +127,17 @@ extension ChatToolRuntime {
         let target = targetDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank ?? "已配对设备"
         var lines: [String] = []
         switch toolName {
+        case CrossDeviceToolNames.sendToDevice:
+            lines.append("目标设备：\(target)")
+            if let message = optStr("message") {
+                lines.append("发送内容：\(String(message.prefix(180)))")
+            }
+            if (args["includeContext"] as? Bool) == true {
+                lines.append("附带内容：包含当前对话背景")
+            }
+            if let attachments = args["attachmentIds"] as? [String], !attachments.isEmpty {
+                lines.append("附带附件：\(attachments.count) 项")
+            }
         case CrossDeviceToolNames.handoffToDevice:
             let kind = optStr("kind")?.lowercased()
             lines.append("目标设备：\(target)")
@@ -238,8 +252,26 @@ extension ChatToolRuntime {
     ) -> (deviceId: String?, displayName: String?, targetConversationId: String?) {
         let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] ?? [:]
         let store = MacGatewayStore.shared
+        if toolName == CrossDeviceToolNames.sendToDevice {
+            let message = (args["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !message.isEmpty else { return (nil, nil, nil) }
+            let selfId = store.connection?.deviceId
+            let peers = store.pairedDevicesCapabilities.filter { $0.deviceId != selfId }
+            let explicit = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let explicit, !explicit.isEmpty {
+                guard let matched = peers.first(where: { $0.deviceId == explicit }) else {
+                    return (nil, nil, nil)
+                }
+                return (matched.deviceId, matched.deviceName, nil)
+            }
+            if peers.count == 1 {
+                return (peers[0].deviceId, peers[0].deviceName, nil)
+            }
+            return (nil, nil, nil)
+        }
         if toolName == CrossDeviceToolNames.delegateTo {
             let target = (args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard target == "cloud" else { return (nil, nil, nil) }
             let route = store.delegationTarget(target)
             return (route.id, route.name, nil)
         }

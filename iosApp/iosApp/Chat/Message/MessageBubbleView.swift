@@ -727,6 +727,7 @@ private struct MessageBubbleStatefulContent: View {
                 .contextMenu { messageActions }
             } else if isUser {
                 let mailboxSender = IosMailboxMessageBridge.shared.sender(message: message)
+                let crossDeviceSource = ChatCrossDeviceAttributionMetadata.sourceLabel(for: message)
                 ChatUserMessageRow {
                     LocalMessageInteractions(messageID: messageHexID, showsQuote: true, onToggle: nil)
                     if let sender = mailboxSender {
@@ -735,6 +736,13 @@ private struct MessageBubbleStatefulContent: View {
                             .foregroundStyle(AmberTheme.muted)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("chat.mailbox.source")
+                    } else if let crossDeviceSource {
+                        Text(verbatim: "来自 \(crossDeviceSource)")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(AmberTheme.muted)
+                            .padding(.trailing, 4)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("chat.crossDevice.userSource")
                     }
                     variantSwitcher
                     messagePartsWithAnchorHighlight(
@@ -743,7 +751,7 @@ private struct MessageBubbleStatefulContent: View {
                     )
                     LocalMessageInteractions(messageID: messageHexID, showsQuote: false, isUserBubble: true, onToggle: onToggleLocalReaction)
                 }
-                .chatUserSendEntrance(key: mailboxSender == nil ? "local-user:\(messageHexID)" : nil)
+                .chatUserSendEntrance(key: (mailboxSender == nil && crossDeviceSource == nil) ? "local-user:\(messageHexID)" : nil)
             } else {
                 let animateSegmentedHeader = IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
                     && isLiveStream && !reduceMotion

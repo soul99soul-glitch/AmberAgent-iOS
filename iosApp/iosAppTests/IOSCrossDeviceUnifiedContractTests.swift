@@ -43,25 +43,26 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
     func testUnifiedToolDeclarationsAndApprovalGates() {
         let byName = Dictionary(uniqueKeysWithValues: IOSRelayToolCatalog.declarations.map { ($0.name, $0) })
 
-        // All 6 unified tools + 3 legacy relay_* aliases must exist
+        // Converged §2.2 LLM tools: 7 zero-overlap tools, legacy relay_* and handoff_to_device removed.
         let expectedNames: [String] = [
             "device_list",
+            "send_to_device",
             "device_call",
             "device_screen_snapshot",
+            "device_screen_record",
             "device_send_file",
-            "handoff_to_device",
-            "delegate_to",
-            "relay_send_to_device",
-            "relay_list_inbox",
-            "relay_receive_item"
+            "delegate_to"
         ]
         for name in expectedNames {
             XCTAssertNotNil(byName[name], "Missing tool declaration: \(name)")
         }
+        for removedName in ["handoff_to_device", "relay_send_to_device", "relay_list_inbox", "relay_receive_item"] {
+            XCTAssertNil(byName[removedName], "Legacy tool must not be exposed to LLM: \(removedName)")
+        }
 
-        // §3 Approval gates (H-01: handoff_to_device & delegate_to require host egress authorization)
+        // §2.2 Approval gates (H-01: send_to_device & delegate_to require host egress authorization)
         XCTAssertEqual(byName["device_list"]?.needsApproval, false)
-        XCTAssertEqual(byName["handoff_to_device"]?.needsApproval, true)
+        XCTAssertEqual(byName["send_to_device"]?.needsApproval, true)
         XCTAssertEqual(byName["delegate_to"]?.needsApproval, true)
         XCTAssertEqual(byName["device_screen_snapshot"]?.needsApproval, true)
         XCTAssertEqual(byName["device_send_file"]?.needsApproval, true)

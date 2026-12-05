@@ -147,9 +147,10 @@ final class CrossDevicePhase2Tests: XCTestCase {
                 """
                 return (200, Data(json.utf8))
             }
-            if path == "/v2/handoff/hoff-ret-1" && request.httpMethod == "DELETE" {
-                recorder.deletedIds.append("hoff-ret-1")
-                return (200, Data(#"{"deleted":true,"id":"hoff-ret-1"}"#.utf8))
+            if path.hasPrefix("/v2/handoff/") && request.httpMethod == "DELETE" {
+                let deletedId = String(path.dropFirst("/v2/handoff/".count))
+                recorder.deletedIds.append(deletedId)
+                return (200, Data(#"{"deleted":true,"id":"\#(deletedId)"}"#.utf8))
             }
             return (404, Data())
         }
@@ -204,14 +205,15 @@ final class CrossDevicePhase2Tests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: savedPath))
         XCTAssertEqual(recorder.deletedIds, ["hoff-ret-1"])
 
+        // §4.2: Deleted origin conversation safely discards & ACKs without inserting into any other conversation.
         var moved = returnItem
         moved.targetConversationId = "deleted-conversation"
         moved.id = "hoff-fallback"
         store.activeCrossDeviceConversationExists = { _ in false }
         let appliedAfterDeletion = await store.applyReturnResultHandoff(moved)
-        XCTAssertFalse(appliedAfterDeletion)
+        XCTAssertTrue(appliedAfterDeletion)
         XCTAssertEqual(inserted.count, 1)
-        XCTAssertEqual(recorder.deletedIds, ["hoff-ret-1"])
+        XCTAssertEqual(recorder.deletedIds, ["hoff-ret-1", "hoff-fallback"])
 
     }
 

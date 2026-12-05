@@ -254,6 +254,7 @@ extension MacGatewayStore {
         if includeCloudDialogue && (isCloudMainDialogueSelected || hasActiveCloudDialogueWork) {
             _ = await pollCloudDialogueEvents(reconcileSubmissions: false)
         }
+        await resumePendingRoundtripsIfNeeded()
     }
 
     private func runCrossDeviceEventStreamLoop(
@@ -689,20 +690,31 @@ extension MacGatewayStore {
               (assistantInserter != nil || activeCrossDeviceCardInserter != nil),
               item.pairingDeviceId == nil || item.pairingDeviceId == connection.deviceId,
               let targetClient = slot(for: item.endpointRole).client else { return false }
-        let cardId = "handoff:return:\(item.id)"
-        guard returnHandoffsInFlight.insert(item.id).inserted else { return false }
-        defer { returnHandoffsInFlight.remove(item.id) }
+        let returnKey = "handoff:return:\(item.resolvedRoundtripKey)"
+        guard returnHandoffsInFlight.insert(returnKey).inserted else { return false }
+        defer { returnHandoffsInFlight.remove(returnKey) }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         let history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: nowMs)
-        if history[cardId] != nil {
+        if history[returnKey] != nil {
             _ = try? await targetClient.deleteHandoff(id: item.id)
+            if client === targetClient { incomingHandoffs.removeAll { $0.id == item.id } }
             return true
         }
 
         guard item.targetDeviceId == connection.deviceId,
               let targetConvId = item.targetConversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !targetConvId.isEmpty, await activeCrossDeviceConversationExists?(targetConvId) != false else {
+              !targetConvId.isEmpty else {
             notice = Notice(text: localized("找不到接力的原设备或原对话，结果已保留在收件箱"), isError: true)
+            return false
+        }
+        if let exists = await activeCrossDeviceConversationExists?(targetConvId) {
+            if !exists {
+                // §4.2: If A's origin conversation was deleted, safely discard and ACK without crashing or polluting other conversations.
+                _ = try? await targetClient.deleteHandoff(id: item.id)
+                if client === targetClient { incomingHandoffs.removeAll { $0.id == item.id } }
+                return true
+            }
+        } else if activeCrossDeviceConversationExists != nil {
             return false
         }
         var downloadedAttachments: [CrossDeviceCardAttachment] = []
@@ -754,7 +766,7 @@ extension MacGatewayStore {
         let persisted: Bool
         if let assistantInserter {
             persisted = await assistantInserter(
-                cardId,
+                returnKey,
                 finalText.isEmpty ? "已从 \(sourceName) 带回结果。" : finalText,
                 sourceName,
                 imageDataURLs,
@@ -764,7 +776,7 @@ extension MacGatewayStore {
         } else if let inserter = activeCrossDeviceCardInserter {
             let card = CrossDeviceCard(
                 kind: .result,
-                cardId: cardId,
+                cardId: returnKey,
                 sourceDeviceId: item.sourceDeviceId,
                 sourceDeviceName: sourceName,
                 title: item.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -786,7 +798,7 @@ extension MacGatewayStore {
         guard persisted else { return false }
 
         var updatedHistory = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: nowMs)
-        updatedHistory[cardId] = max(item.expiresAtMs, nowMs + 900_000)
+        updatedHistory[returnKey] = max(item.expiresAtMs, nowMs + 86_400_000)
         CrossDeviceInboxCardHistory.save(updatedHistory, defaults: defaults, deviceId: connection.deviceId)
         guard !Task.isCancelled, client === targetClient else { return false }
         _ = try? await targetClient.deleteHandoff(id: item.id)

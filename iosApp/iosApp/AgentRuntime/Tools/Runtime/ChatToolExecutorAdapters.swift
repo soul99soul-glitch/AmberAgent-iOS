@@ -382,7 +382,10 @@ extension ChatToolRuntime {
                 if CrossDeviceToolNames.isEgressTool(toolName, arguments: arguments) {
                     guard let owner = conversationId?.toHexDashString(),
                           let request = self.egressApprovalRequest(for: call, conversationId: owner) else {
-                        return .failed("请先选择可用的接力或委派目标，再发起发送。")
+                        if toolName == CrossDeviceToolNames.sendToDevice {
+                            return .filled(IOSRelayToolService.unresolvedSendTargetErrorJSON(arguments: arguments))
+                        }
+                        return .failed("请先选择可用的目标端，再发起发送。")
                     }
                     if self.shouldAutoApproveCrossDeviceTool(
                         toolName: toolName,

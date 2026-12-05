@@ -347,6 +347,14 @@ extension ChatViewModel {
                             terminalStatus: terminalStatus,
                             finalMessages: finalMessages
                         )
+                        if let roundtrip = taskSlot.roundtripReplyContext {
+                            self.handleRoundtripSlotTerminal(
+                                taskSlot,
+                                roundtrip: roundtrip,
+                                terminalStatus: terminalStatus,
+                                finalMessages: finalMessages
+                            )
+                        }
                         if let run = self.runRegistry.existingRun(for: state.conversationId),
                            run.state === state {
                             self.markTaskSlotTerminal(taskSlot, in: run)
@@ -361,6 +369,7 @@ extension ChatViewModel {
                         }
                     }
                     if let conversationId {
+                        self.dispatchNextPendingRoundtripIfIdle(for: conversationId)
                         self.dispatchPendingHandoffAutoGreetIfIdle(for: conversationId)
                     }
                     self.observeYieldedChildResults(state: state, runId: runId)

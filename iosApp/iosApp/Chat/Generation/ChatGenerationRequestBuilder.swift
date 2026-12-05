@@ -17,7 +17,8 @@ extension ChatViewModel {
         voiceCallId: String? = nil,
         transientInternalUserPrompt: String? = nil,
         suppressTools: Bool = false,
-        handoffAutoGreetContinuityId: String? = nil
+        handoffAutoGreetContinuityId: String? = nil,
+        roundtripReplyContext: ChatRoundtripReplyContext? = nil
     ) {
         // generateResponse 本身完全同步（kernelRunHost.start 内部再起 Task），
         // 用 begin/defer-end 包住整个函数体即测到主线程被占用的时长。
@@ -40,6 +41,13 @@ extension ChatViewModel {
         }
         guard conversationStore?.isImportingConversationDocuments != true else {
             releaseUnstartedAutoGreetLock()
+            if let roundtripReplyContext {
+                // Keep pending_reply so foreground/post-import resume retries cleanly.
+                IOSPendingRoundtripReplyStore.shared.transition(
+                    roundtripId: roundtripReplyContext.roundtripId,
+                    expectedStates: [.replying]
+                ) { $0.state = .pendingReply }
+            }
             configurationError = "正在恢复会话，请等待完成后再生成。"
             return
         }
@@ -52,6 +60,12 @@ extension ChatViewModel {
         if !allowsConcurrentBackgroundJob, let targetConversationId,
            IOSChatBackgroundGenerationCoordinator.shared.hasActiveJob(conversationId: targetConversationId) {
             releaseUnstartedAutoGreetLock()
+            if let roundtripReplyContext {
+                IOSPendingRoundtripReplyStore.shared.transition(
+                    roundtripId: roundtripReplyContext.roundtripId,
+                    expectedStates: [.replying]
+                ) { $0.state = .pendingReply }
+            }
             return
         }
         let targetRun = runRegistry.current(for: targetConversationId)
@@ -59,13 +73,22 @@ extension ChatViewModel {
 
         let providerSetting = makeProviderSetting()
         let allowPhoneControl = !suppressTools && phoneControlUserInitiated && !targetRun.state.isOrchestratedChild
-        let baseParams = makeTextGenerationParams(includePhoneControlTools: allowPhoneControl)
+        let excludedTools: Set<String> = roundtripReplyContext != nil ? ChatRoundtripReplyContext.excludedToolNames : []
+        let baseParams = makeTextGenerationParams(
+            includePhoneControlTools: allowPhoneControl,
+            state: targetRun.state,
+            excludedToolNames: excludedTools
+        )
         let params = suppressTools ? baseParams.replacingTools([]) : baseParams
 
         guard let resolvedProvider = providerSetting else {
             releaseUnstartedAutoGreetLock()
             targetRun.state.isLoading = targetRun.hasActiveOrQueuedTask
-            configurationError = configurationIssue?.message ?? ChatConfigurationIssue.missingProvider.message
+            let issueMessage = configurationIssue?.message ?? ChatConfigurationIssue.missingProvider.message
+            configurationError = issueMessage
+            if let roundtripReplyContext {
+                failUnstartedRoundtripReply(roundtripReplyContext, reason: issueMessage)
+            }
             return
         }
 
@@ -97,7 +120,8 @@ extension ChatViewModel {
             baselineMessages: baselineMessages,
             transientInternalUserPrompt: transientInternalUserPrompt,
             suppressTools: suppressTools,
-            handoffAutoGreetKey: autoGreetKey
+            handoffAutoGreetKey: autoGreetKey,
+            roundtripReplyContext: roundtripReplyContext
         )
         slot.voiceCallId = voiceCallId
         if !targetRun.state.isOrchestratedChild, let personaMessage, !personaMessage.isEmpty {
@@ -400,7 +424,8 @@ extension ChatViewModel {
 
     func makeTextGenerationParams(
         includePhoneControlTools: Bool = false,
-        state: ChatConversationRunState? = nil
+        state: ChatConversationRunState? = nil,
+        excludedToolNames: Set<String> = []
     ) -> TextGenerationParams {
         let state = state ?? currentRun.state
         let isSpecialistBot = SpecialistBotStore.shared.isSpecialistBotConversation(
@@ -651,6 +676,9 @@ extension ChatViewModel {
             toolDeclarations.append(contentsOf: dynamicCatalog.recipeDeclarations())
             recipeSearchInfo = dynamicCatalog.searchInfoByName
         }
+        if !excludedToolNames.isEmpty {
+            toolDeclarations.removeAll { excludedToolNames.contains($0.name) }
+        }
         // P0-a tool discovery: wrap the full static declarations in the shared
         // KMP exposure bridge and surface only the first-round visible subset
         // (iOS resident tools + tool_search; everything deferred — wm_*, iSH,
@@ -674,19 +702,19 @@ extension ChatViewModel {
                 PersonalTodoToolCatalog.listToolName,
                 LeaveNoteToolCatalog.toolName,
                 IOSRelayToolCatalog.deviceListToolName,
+                IOSRelayToolCatalog.sendToDeviceToolName,
                 IOSRelayToolCatalog.deviceCallToolName,
                 IOSRelayToolCatalog.deviceScreenSnapshotToolName,
                 IOSRelayToolCatalog.deviceScreenRecordToolName,
                 IOSRelayToolCatalog.deviceSendFileToolName,
-                IOSRelayToolCatalog.handoffToDeviceToolName,
                 IOSRelayToolCatalog.delegateToToolName,
-                IOSRelayToolCatalog.sendToolName,
-                IOSRelayToolCatalog.listToolName,
-                IOSRelayToolCatalog.receiveToolName,
             ]
             if !isSpecialistBot {
                 residentTools.append(BotCollaborationToolCatalog.createToolName)
                 residentTools.append(VoiceCallTool.name)
+            }
+            if !excludedToolNames.isEmpty {
+                residentTools.removeAll { excludedToolNames.contains($0) }
             }
             exposureBridge.exposeToolNames(names: residentTools)
         }

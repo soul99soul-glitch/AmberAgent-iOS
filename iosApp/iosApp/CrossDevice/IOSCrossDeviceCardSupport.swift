@@ -122,6 +122,36 @@ enum ChatCrossDeviceAttributionMetadata {
             translation: nil
         )
     }
+
+    static func makeIncomingUserMessage(
+        dedupeKey key: String,
+        text: String,
+        sourceLabel: String,
+        images: [UIMessagePart.Image] = [],
+        documents: [UIMessagePart.Document] = [],
+        id: KotlinUuid = KotlinUuid.companion.random()
+    ) -> UIMessage {
+        let now = chatNowLocalDateTime()
+        let cleanSource = sourceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        var metadata: [String: Kotlinx_serialization_jsonJsonElement] = [
+            dedupeKey: jsonStringElement(key)
+        ]
+        if !cleanSource.isEmpty {
+            metadata[sourceLabelKey] = jsonStringElement(cleanSource)
+        }
+        let textPart = IosToolOutputJsonBridge.shared.textPart(text: text, metadata: metadata)
+        return UIMessage(
+            id: id,
+            role: MessageRole.user,
+            parts: [textPart] + images + documents,
+            annotations: [],
+            createdAt: now,
+            finishedAt: now,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+    }
 }
 
 // MARK: - Stable Action Router for Cross-Device Cards in iOS Chat

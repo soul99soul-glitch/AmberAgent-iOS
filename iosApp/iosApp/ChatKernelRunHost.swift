@@ -201,7 +201,9 @@ final class ChatKernelRunHost {
         runId: String = UUID().uuidString,
         externallyManagedBackgroundExecution: Bool = false,
         transientInternalUserPrompt: String? = nil,
-        suppressTools: Bool = false
+        suppressTools: Bool = false,
+        excludedToolNames: Set<String> = [],
+        crossDeviceRoundtripSystemPrompt: String? = nil
     ) {
         if isRunning {
             cancel()
@@ -255,6 +257,8 @@ final class ChatKernelRunHost {
             fastFirstRound: bindings.isForegroundRouterRun(),
             transientInternalUserPrompt: transientInternalUserPrompt,
             suppressTools: suppressTools,
+            excludedToolNames: excludedToolNames,
+            crossDeviceRoundtripSystemPrompt: crossDeviceRoundtripSystemPrompt,
             isCurrentRun: { [weak self] in self?.currentRunId == runId },
             onPreparedUpload: { [weak self] provider, effectiveParams, messages in
                 try self?.refreshBackgroundHandoff(

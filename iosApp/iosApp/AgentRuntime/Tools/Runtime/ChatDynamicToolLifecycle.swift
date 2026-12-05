@@ -68,8 +68,11 @@ final class ChatDynamicToolLifecycle {
         if CrossDeviceToolNames.isEgressTool(toolName, arguments: pending.toolCall.input) {
             let convHex = pending.conversationId?.toHexDashString()
             guard let request = runtime.egressApprovalRequest(for: pending.toolCall, conversationId: convHex) else {
+                let fallbackOutput = toolName == CrossDeviceToolNames.sendToDevice
+                    ? IOSRelayToolService.unresolvedSendTargetErrorJSON(arguments: pending.toolCall.input)
+                    : IOSWorkspaceStore.json(["ok": false, "message": "请先选择可用的目标端，再发起发送。"])
                 return .completed(runtime.messagesByFinishingToolCall(pending.toolCall,
-                    outputText: IOSWorkspaceStore.json(["ok": false, "message": "请先选择可用的接力或委派目标，再发起发送。"]),
+                    outputText: fallbackOutput,
                     in: pending.baseMessages))
             }
             if runtime.shouldAutoApproveCrossDeviceTool(

@@ -888,6 +888,480 @@ extension ChatViewModel {
         IOSCrossDeviceContinuityStore.shared.markActiveAutoGreeted(for: key)
     }
 
+    // MARK: - §3 & §4 Unified Cross-Device Chat Roundtrip (B-Side Ingestion, Queueing, Terminal Auto-Return)
+
+    /// Ingests an incoming unified cross-device roundtrip message (`kind="continue", autoReturn=true`)
+    /// into the current conversation as an ordinary user message tagged with `来自 {sourceDeviceName}`.
+    /// Strictly enforces Persist-Before-Ack: returns `true` only after both the conversation message
+    /// and `IOSPendingRoundtripReply(state: .pendingReply)` are durably persisted.
+    @discardableResult
+    func ingestCrossDeviceRoundtripMessage(
+        _ handoff: IOSHandoffItem,
+        triggerReplyImmediately: Bool = true,
+        roundtripStore: IOSPendingRoundtripReplyStore = .shared
+    ) async -> Bool {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        guard handoff.isUnifiedRoundtripRequest, handoff.expiresAtMs > nowMs else { return false }
+        let key = handoff.resolvedRoundtripKey
+        guard !key.isEmpty else { return false }
+        let inflightKey = "rt:\(key)"
+        guard acceptingHandoffIds.insert(inflightKey).inserted else { return false }
+        defer { acceptingHandoffIds.remove(inflightKey) }
+
+        let dedupeKey = "roundtrip:in:\(key)"
+        if let existing = roundtripStore.record(for: key, nowMs: nowMs) {
+            if existing.state == .pendingReply && triggerReplyImmediately {
+                await startOrEnqueueRoundtripReply(for: existing, roundtripStore: roundtripStore)
+            } else if existing.state == .pendingReturn {
+                Task { @MainActor in
+                    _ = await MacGatewayStore.shared.sendRoundtripReturnResult(for: existing, roundtripStore: roundtripStore)
+                }
+            }
+            return true
+        }
+        if currentRun.state.messages.contains(where: { ChatCrossDeviceAttributionMetadata.dedupeKey(for: $0) == dedupeKey }) {
+            return true
+        }
+
+        if currentConversationId == nil {
+            guard await startNewConversation(reuseEmpty: true) else { return false }
+        }
+        guard let convUUID = currentConversationId else { return false }
+        let convId = convUUID.toHexDashString()
+        let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank ?? "另一台设备"
+
+        // Best-effort download of attachments referenced by the incoming message (single failure never blocks prose).
+        let slot = MacGatewayStore.shared.slot(for: handoff.endpointRole)
+        let client = slot.client
+        var imageParts: [UIMessagePart.Image] = []
+        var documentParts: [UIMessagePart.Document] = []
+        var localAttachments: [IOSCrossDeviceLocalAttachment] = []
+        var cardAttachments: [CrossDeviceCardAttachment] = []
+        var attachmentNotes: [String] = []
+        let incomingAttachments = handoff.resolvedMessages.flatMap { $0.attachments ?? [] }
+        for reference in incomingAttachments.prefix(6) {
+            guard let client,
+                  let item = try? await client.getRelayItem(id: reference.relayId),
+                  let data = item.dataBase64.flatMap({ Data(base64Encoded: $0) }) ?? item.text.map({ Data($0.utf8) }),
+                  !data.isEmpty else {
+                continue
+            }
+            let mime = item.mimeType.isEmpty ? reference.mimeType : item.mimeType
+            let persistedPath = MacGatewayStore.persistCrossDeviceMedia(
+                data: data,
+                mimeType: mime,
+                preferredName: item.filename ?? reference.name
+            )
+            guard !persistedPath.isEmpty else { continue }
+            var workspaceOrLocalPath = persistedPath
+            if mime.lowercased().hasPrefix("image/") {
+                imageParts.append(UIMessagePart.Image(
+                    url: "data:\(mime);base64,\(data.base64EncodedString())",
+                    metadata: nil
+                ))
+            } else {
+                if let imported = try? await workspaceStore.importFile(
+                    url: URL(fileURLWithPath: persistedPath),
+                    source: "cross_device_roundtrip"
+                ) {
+                    workspaceOrLocalPath = imported.workspacePath
+                }
+                documentParts.append(UIMessagePart.Document(
+                    url: URL(fileURLWithPath: persistedPath).absoluteString,
+                    fileName: reference.name,
+                    mime: mime,
+                    metadata: nil
+                ))
+                attachmentNotes.append("[附带文件：\(reference.name)（\(workspaceOrLocalPath)）]")
+            }
+            localAttachments.append(IOSCrossDeviceLocalAttachment(
+                name: reference.name,
+                mimeType: mime,
+                localPath: workspaceOrLocalPath
+            ))
+            cardAttachments.append(CrossDeviceCardAttachment(
+                name: reference.name,
+                mimeType: mime,
+                sizeBytes: Int64(data.count),
+                relayId: reference.relayId,
+                localPath: persistedPath
+            ))
+        }
+
+        guard handoff.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return false }
+
+        // Only attach the compact collapsible context bar and continuity context when sender passed `includeContext=true`.
+        if handoff.hasExplicitContextPayload {
+            let rawTopic = (handoff.title ?? handoff.continuity?.topicTitle)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .nilIfBlank
+            let topic = rawTopic.map { String($0.prefix(40)) } ?? ""
+            let summaryText = (handoff.continuity?.whatJustHappened.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+                ?? handoff.summary.trimmingCharacters(in: .whitespacesAndNewlines))
+            let cardId = "roundtrip:ctx:\(key)"
+            let card = CrossDeviceCard(
+                kind: .handoff,
+                cardId: cardId,
+                sourceDeviceId: handoff.sourceDeviceId,
+                sourceDeviceName: sourceName,
+                title: topic,
+                status: .done,
+                createdAt: nowMs,
+                payload: CrossDeviceCardPayload(
+                    summary: summaryText.nilIfBlank,
+                    detailText: summaryText.nilIfBlank,
+                    attachments: cardAttachments.isEmpty ? nil : cardAttachments,
+                    handoffId: handoff.id,
+                    direction: "in",
+                    messageCount: max(0, handoff.resolvedMessages.count - 1),
+                    pendingTask: nil
+                )
+            )
+            _ = await appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: convId)
+
+            let activeContinuity = PendingCrossDeviceContinuityContext(
+                continuityId: "roundtrip:\(key)",
+                sourceDeviceId: handoff.sourceDeviceId,
+                sourceDeviceName: sourceName,
+                sourcePlatform: handoff.sourcePlatform,
+                topicTitle: rawTopic,
+                summary: handoff.summary,
+                pendingTask: handoff.pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank,
+                recentMessages: handoff.resolvedMessages.dropLast().suffix(6).map {
+                    IOSHandoffRecentMessage(role: $0.role, text: $0.text)
+                },
+                continuity: handoff.continuity,
+                localAttachments: localAttachments,
+                acceptedAtMs: nowMs,
+                autoGreeted: true
+            )
+            IOSCrossDeviceContinuityStore.shared.save(activeContinuity, for: convId)
+        }
+
+        let extractedBody = handoff.extractedIncomingRoundtripMessage
+        let fullUserText = ([extractedBody] + attachmentNotes)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: "\n\n")
+        let finalUserText = fullUserText.isEmpty ? "（来自 \(sourceName) 的消息）" : fullUserText
+
+        let incomingMessage = ChatCrossDeviceAttributionMetadata.makeIncomingUserMessage(
+            dedupeKey: dedupeKey,
+            text: finalUserText,
+            sourceLabel: sourceName,
+            images: imageParts,
+            documents: documentParts
+        )
+        let anchorMessageId = ChatMessageProjector.messageId(for: incomingMessage)
+        currentRun.state.messages.append(incomingMessage)
+        if isCurrentConversation(convUUID) {
+            bumpMessageRevision(reason: .userAppend)
+        }
+        guard await persistMessages(state: currentRun.state) else {
+            currentRun.state.messages.removeAll { ChatMessageProjector.messageId(for: $0) == anchorMessageId }
+            if isCurrentConversation(convUUID) {
+                bumpMessageRevision(reason: .userAppend)
+            }
+            return false
+        }
+
+        let pendingRecord = IOSPendingRoundtripReply(
+            roundtripId: key,
+            handoffId: handoff.id,
+            conversationId: convId,
+            anchorMessageId: anchorMessageId,
+            sourceDeviceId: handoff.sourceDeviceId,
+            sourceDeviceName: sourceName,
+            sourceConversationId: handoff.resolvedConversationId ?? "",
+            endpointRole: handoff.endpointRole,
+            pairingDeviceId: handoff.pairingDeviceId ?? slot.connection?.deviceId ?? "",
+            state: .pendingReply,
+            replyText: nil,
+            replyAttachmentPaths: [],
+            returnAttempts: 0,
+            createdAtMs: nowMs,
+            expiresAtMs: handoff.expiresAtMs
+        )
+        roundtripStore.upsert(pendingRecord, nowMs: nowMs)
+
+        if triggerReplyImmediately {
+            await startOrEnqueueRoundtripReply(for: pendingRecord, roundtripStore: roundtripStore)
+        }
+        return true
+    }
+
+    /// Triggers or queues B-side normal generation for a persisted `PendingRoundtripReply`.
+    /// Unlike legacy auto-greet, pending roundtrip requests are never discarded when the user sends a message.
+    func startOrEnqueueRoundtripReply(
+        for record: IOSPendingRoundtripReply,
+        roundtripStore: IOSPendingRoundtripReplyStore = .shared
+    ) async {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        guard record.expiresAtMs > nowMs else { return }
+        guard let latest = roundtripStore.record(for: record.roundtripId, nowMs: nowMs),
+              latest.state == .pendingReply else {
+            return
+        }
+        guard let targetConvUUID = KotlinUuid.companion.parseOrNull(uuidString: latest.conversationId) else {
+            failUnstartedRoundtripReply(
+                ChatRoundtripReplyContext(roundtripId: latest.roundtripId, sourceDeviceName: latest.sourceDeviceName),
+                reason: "找不到对应对话",
+                roundtripStore: roundtripStore
+            )
+            return
+        }
+        let convKey = targetConvUUID.toHexDashString().lowercased()
+        let targetRun = runRegistry.current(for: targetConvUUID)
+        if targetRun.hasActiveOrQueuedTask
+            || IOSChatBackgroundGenerationCoordinator.shared.hasActiveJob(conversationId: targetConvUUID) {
+            var queue = pendingRoundtripReplyIdsByConversation[convKey] ?? []
+            if !queue.contains(latest.roundtripId) {
+                queue.append(latest.roundtripId)
+                pendingRoundtripReplyIdsByConversation[convKey] = queue
+            }
+            return
+        }
+        guard autoGenerateResponses else { return }
+
+        if targetRun.state.messages.isEmpty,
+           targetConvUUID != currentConversationId,
+           let saved = try? await conversationStore?.loadConversationForOrchestration(targetConvUUID) {
+            targetRun.state.messages = saved.currentMessages
+        }
+
+        // Single-start lock: transition `pending_reply` -> `replying` before launching LLM.
+        guard let replying = roundtripStore.transition(
+            roundtripId: latest.roundtripId,
+            expectedStates: [.pendingReply],
+            nowMs: nowMs,
+            mutate: { $0.state = .replying }
+        ) else {
+            return
+        }
+
+        let anchorText = targetRun.state.messages
+            .first(where: { ChatMessageProjector.messageId(for: $0) == replying.anchorMessageId })?
+            .toText()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest = chatInputDigest(for: "roundtrip:\(replying.roundtripId)")
+        generateResponse(
+            inputDigest: digest,
+            conversationId: targetConvUUID,
+            phoneControlUserInitiated: false,
+            anchorUserMessageId: replying.anchorMessageId,
+            allowsConcurrentBackgroundJob: false,
+            personaMessage: anchorText,
+            voiceCallId: nil,
+            transientInternalUserPrompt: nil,
+            suppressTools: false,
+            handoffAutoGreetContinuityId: nil,
+            roundtripReplyContext: ChatRoundtripReplyContext(
+                roundtripId: replying.roundtripId,
+                sourceDeviceName: replying.sourceDeviceName
+            )
+        )
+    }
+
+    /// Resumes any background-persisted `pending_reply` roundtrip records upon returning to foreground.
+    func resumePendingCrossDeviceRoundtripReplies(
+        roundtripStore: IOSPendingRoundtripReplyStore = .shared
+    ) async {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        for pending in roundtripStore.pendingReplies(nowMs: nowMs) {
+            guard !Task.isCancelled else { return }
+            await startOrEnqueueRoundtripReply(for: pending, roundtripStore: roundtripStore)
+        }
+    }
+
+    func dispatchNextPendingRoundtripIfIdle(
+        for conversationId: KotlinUuid,
+        roundtripStore: IOSPendingRoundtripReplyStore = .shared
+    ) {
+        let convKey = conversationId.toHexDashString().lowercased()
+        guard var queue = pendingRoundtripReplyIdsByConversation[convKey], !queue.isEmpty else { return }
+        let targetRun = runRegistry.current(for: conversationId)
+        guard !targetRun.hasActiveOrQueuedTask,
+              !IOSChatBackgroundGenerationCoordinator.shared.hasActiveJob(conversationId: conversationId) else {
+            return
+        }
+        let nextId = queue.removeFirst()
+        if queue.isEmpty {
+            pendingRoundtripReplyIdsByConversation.removeValue(forKey: convKey)
+        } else {
+            pendingRoundtripReplyIdsByConversation[convKey] = queue
+        }
+        guard let record = roundtripStore.record(for: nextId), record.state == .pendingReply else {
+            dispatchNextPendingRoundtripIfIdle(for: conversationId, roundtripStore: roundtripStore)
+            return
+        }
+        Task { @MainActor [weak self] in
+            await self?.startOrEnqueueRoundtripReply(for: record, roundtripStore: roundtripStore)
+        }
+    }
+
+    func failUnstartedRoundtripReply(
+        _ roundtrip: ChatRoundtripReplyContext,
+        reason: String,
+        roundtripStore: IOSPendingRoundtripReplyStore = .shared
+    ) {
+        let deviceName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank ?? "iPhone"
+        let shortReason = String(reason.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)).nilIfBlank ?? "模型未就绪"
+        let failText = "\(deviceName) 暂时没能完成回复（\(shortReason)），你可以稍后再试。"
+        guard let updated = roundtripStore.transition(
+            roundtripId: roundtrip.roundtripId,
+            expectedStates: [.pendingReply, .replying],
+            mutate: { item in
+                item.replyText = failText
+                item.state = .pendingReturn
+            }
+        ) else { return }
+        dispatchRoundtripReturn(updated, markStateOnSuccess: .failed, roundtripStore: roundtripStore)
+    }
+
+    /// Extracts B-side final assistant text & non-process-screenshot attachments on run terminal
+    /// and automatically returns them to A's origin conversation via `return_result`.
+    func handleRoundtripSlotTerminal(
+        _ slot: ChatAsyncTaskSlot,
+        roundtrip: ChatRoundtripReplyContext,
+        terminalStatus: AgentRunStatus,
+        finalMessages: [UIMessage],
+        roundtripStore: IOSPendingRoundtripReplyStore = .shared
+    ) {
+        guard terminalStatus != .recoveryPending else { return }
+        guard let existing = roundtripStore.record(for: roundtrip.roundtripId),
+              !existing.state.isTerminal else {
+            return
+        }
+
+        let deviceName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank ?? "iPhone"
+        if terminalStatus == .cancelled {
+            let cancelText = "已在 \(deviceName) 取消这次回复。"
+            if let updated = roundtripStore.transition(
+                roundtripId: roundtrip.roundtripId,
+                expectedStates: [.pendingReply, .replying],
+                mutate: { item in
+                    item.replyText = cancelText
+                    item.replyAttachmentPaths = []
+                    item.state = .pendingReturn
+                }
+            ) {
+                dispatchRoundtripReturn(updated, markStateOnSuccess: .failed, roundtripStore: roundtripStore)
+            }
+            return
+        }
+
+        let baselineIds = slot.baselineMessageIds
+        let newAssistantMessages = finalMessages.filter { msg in
+            msg.role == .assistant
+                && !baselineIds.contains(ChatMessageProjector.messageId(for: msg))
+                && !Self.isLocalGenerationError(msg)
+                && !ChatCrossDeviceCardMetadata.isCrossDeviceCard(msg)
+        }
+
+        let textSegments: [String] = newAssistantMessages.compactMap { msg in
+            let combined = msg.parts.compactMap { part -> String? in
+                guard let textPart = part as? UIMessagePart.Text else { return nil }
+                let cleaned = stripAssistantBubbleSplitMarkers(text: textPart.text)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return cleaned.isEmpty ? nil : cleaned
+            }.joined(separator: "\n\n")
+            return combined.isEmpty ? nil : combined
+        }
+        let replyText = textSegments.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Collect non-process-screenshot attachments (direct assistant images & documents only; tool output screenshots excluded).
+        var attachmentPaths: [String] = []
+        var seenPaths = Set<String>()
+        for msg in newAssistantMessages {
+            for part in msg.parts {
+                if let doc = part as? UIMessagePart.Document,
+                   let url = URL(string: doc.url), url.isFileURL,
+                   FileManager.default.fileExists(atPath: url.path),
+                   seenPaths.insert(url.path).inserted {
+                    attachmentPaths.append(url.path)
+                } else if let img = part as? UIMessagePart.Image {
+                    if let fileURL = URL(string: img.url), fileURL.isFileURL,
+                       FileManager.default.fileExists(atPath: fileURL.path),
+                       seenPaths.insert(fileURL.path).inserted {
+                        attachmentPaths.append(fileURL.path)
+                    } else if let file = CrossDeviceHandoffFile(dataURL: img.url, name: "reply-image.jpg") {
+                        let persisted = MacGatewayStore.persistCrossDeviceMedia(
+                            data: file.data,
+                            mimeType: file.mimeType,
+                            preferredName: file.name
+                        )
+                        if !persisted.isEmpty, seenPaths.insert(persisted).inserted {
+                            attachmentPaths.append(persisted)
+                        }
+                    }
+                }
+                if attachmentPaths.count >= 4 { break }
+            }
+            if attachmentPaths.count >= 4 { break }
+        }
+
+        if terminalStatus == .completed, (!replyText.isEmpty || !attachmentPaths.isEmpty) {
+            if let updated = roundtripStore.transition(
+                roundtripId: roundtrip.roundtripId,
+                expectedStates: [.pendingReply, .replying],
+                mutate: { item in
+                    item.replyText = replyText
+                    item.replyAttachmentPaths = attachmentPaths
+                    item.state = .pendingReturn
+                }
+            ) {
+                dispatchRoundtripReturn(updated, markStateOnSuccess: .returned, roundtripStore: roundtripStore)
+            }
+            return
+        }
+
+        // Generation failed or produced no visible content: send concise human-readable failure notice back to A.
+        let errorText = finalMessages
+            .reversed()
+            .first { msg in
+                !baselineIds.contains(ChatMessageProjector.messageId(for: msg)) && Self.isLocalGenerationError(msg)
+            }?
+            .toText()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortReason = errorText.flatMap { String($0.prefix(80)).nilIfBlank } ?? "暂时无法生成回复"
+        let failText = "\(deviceName) 暂时没能完成回复（\(shortReason)），你可以稍后再试。"
+        if let updated = roundtripStore.transition(
+            roundtripId: roundtrip.roundtripId,
+            expectedStates: [.pendingReply, .replying],
+            mutate: { item in
+                item.replyText = failText
+                item.replyAttachmentPaths = []
+                item.state = .pendingReturn
+            }
+        ) {
+            dispatchRoundtripReturn(updated, markStateOnSuccess: .failed, roundtripStore: roundtripStore)
+        }
+    }
+
+    private func dispatchRoundtripReturn(
+        _ record: IOSPendingRoundtripReply,
+        markStateOnSuccess: IOSPendingRoundtripReply.State,
+        roundtripStore: IOSPendingRoundtripReplyStore
+    ) {
+        #if DEBUG
+        if let sender = roundtripReturnSenderForTesting {
+            Task { @MainActor in
+                let ok = await sender(record, markStateOnSuccess)
+                if ok {
+                    roundtripStore.transition(roundtripId: record.roundtripId) { $0.state = markStateOnSuccess }
+                }
+            }
+            return
+        }
+        #endif
+        Task { @MainActor in
+            _ = await MacGatewayStore.shared.sendRoundtripReturnResult(
+                for: record,
+                markStateOnSuccess: markStateOnSuccess,
+                roundtripStore: roundtripStore
+            )
+        }
+    }
+
     /// Only an exact, explicit reference attaches the user's latest card draft to ordinary chat.
     private func intelligentUIContinuation(for text: String) throws -> IOSIntelligentUISubmission? {
         let intent = text.trimmingCharacters(in: CharacterSet(charactersIn: "。.!！?？"))
@@ -1464,6 +1938,14 @@ extension ChatViewModel {
                     }
                 }
                 slot.isTerminal = true
+                if let roundtrip = slot.roundtripReplyContext {
+                    handleRoundtripSlotTerminal(
+                        slot,
+                        roundtrip: roundtrip,
+                        terminalStatus: .cancelled,
+                        finalMessages: run.state.messages
+                    )
+                }
                 ChatBotCollaborationRunner.shared.failTurn(runId: slot.runId)
                 scheduleTerminalHostRelease(for: slot, in: run)
                 refreshLiveTaskMessageIds(in: run)

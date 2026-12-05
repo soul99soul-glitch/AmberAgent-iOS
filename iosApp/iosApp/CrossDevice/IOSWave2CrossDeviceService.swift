@@ -103,6 +103,8 @@ struct IOSHandoffCreateRequest: Codable, Equatable, Sendable {
     var conversationId: String? = nil
     var workItemId: String? = nil
     var host: String = "cloud"
+    var roundtripId: String? = nil
+    var autoReturn: Bool = false
     var title: String? = nil
     var summary: String
     var recentMessages: [IOSHandoffRecentMessage]? = nil
@@ -114,6 +116,8 @@ struct IOSHandoffCreateRequest: Codable, Equatable, Sendable {
 struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
     var id: String
     var kind: String? = nil
+    var roundtripId: String? = nil
+    var autoReturn: Bool = false
     var conversationId: String? = nil
     var sourceConversationId: String? = nil
     var targetConversationId: String? = nil
@@ -136,7 +140,7 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
     var pairingDeviceId: String? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, conversationId, sourceConversationId, targetConversationId, workItemId, host, title, summary
+        case id, kind, roundtripId, autoReturn, conversationId, sourceConversationId, targetConversationId, workItemId, host, title, summary
         case recentMessages, messages, pendingTask, sourceDeviceId, sourceDeviceName
         case sourcePlatform, targetDeviceId, targetPlatform, createdAtMs, expiresAtMs, continuity
     }
@@ -144,6 +148,8 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
     init(
         id: String,
         kind: String? = nil,
+        roundtripId: String? = nil,
+        autoReturn: Bool = false,
         conversationId: String? = nil,
         sourceConversationId: String? = nil,
         targetConversationId: String? = nil,
@@ -167,6 +173,8 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
     ) {
         self.id = id
         self.kind = kind
+        self.roundtripId = roundtripId
+        self.autoReturn = autoReturn
         self.conversationId = conversationId
         self.sourceConversationId = sourceConversationId
         self.targetConversationId = targetConversationId
@@ -193,6 +201,8 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        roundtripId = try c.decodeIfPresent(String.self, forKey: .roundtripId)
+        autoReturn = try c.decodeIfPresent(Bool.self, forKey: .autoReturn) ?? false
         conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId)
         sourceConversationId = try c.decodeIfPresent(String.self, forKey: .sourceConversationId)
         targetConversationId = try c.decodeIfPresent(String.self, forKey: .targetConversationId)
@@ -217,6 +227,33 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
         kind?.lowercased() == "return_result"
     }
 
+    var isUnifiedRoundtripRequest: Bool {
+        !isReturnResult && autoReturn
+    }
+
+    var resolvedRoundtripKey: String {
+        let trimmed = roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? id : trimmed
+    }
+
+    /// §3.2 incoming message extraction priority: last `user` message text -> `pendingTask` -> `summary`.
+    var extractedIncomingRoundtripMessage: String {
+        if let userText = resolvedMessages.last(where: {
+            $0.role.lowercased() == "user" && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        })?.text.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return userText
+        }
+        if let pending = pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+            return pending
+        }
+        return summary.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// True when the sender explicitly passed `includeContext: true` (carrying continuity or prior turns).
+    var hasExplicitContextPayload: Bool {
+        continuity != nil || resolvedMessages.count > 1
+    }
+
     var resolvedMessages: [CrossDeviceHandoffMessage] {
         if let messages, !messages.isEmpty {
             return messages
@@ -226,6 +263,178 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
 
     var resolvedConversationId: String? {
         sourceConversationId ?? conversationId
+    }
+}
+
+// MARK: - §4.2 Persistent Pending Roundtrip Reply State Machine (Zero DB Migration)
+
+struct IOSPendingRoundtripReply: Codable, Equatable, Sendable {
+    enum State: String, Codable, Equatable, Sendable {
+        case pendingReply = "pending_reply"
+        case replying = "replying"
+        case pendingReturn = "pending_return"
+        case returned = "returned"
+        case failed = "failed"
+
+        var isTerminal: Bool {
+            self == .returned || self == .failed
+        }
+    }
+
+    var roundtripId: String
+    var handoffId: String
+    var conversationId: String
+    var anchorMessageId: String
+    var sourceDeviceId: String
+    var sourceDeviceName: String
+    var sourceConversationId: String
+    var endpointRole: MacGatewayEndpointRole = .cloud
+    var pairingDeviceId: String
+    var state: State
+    var replyText: String? = nil
+    var replyAttachmentPaths: [String] = []
+    var returnAttempts: Int = 0
+    var createdAtMs: Int64
+    var expiresAtMs: Int64
+    var terminalAtMs: Int64? = nil
+}
+
+final class IOSPendingRoundtripReplyStore: @unchecked Sendable {
+    static let shared = IOSPendingRoundtripReplyStore()
+    static let terminalRetentionMs: Int64 = 24 * 60 * 60 * 1_000
+    private static let storageKey = "crossDevice.pendingRoundtripReplies.v1"
+
+    private let lock = NSLock()
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    private func normalizedKey(_ roundtripId: String) -> String {
+        roundtripId.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func currentNowMs() -> Int64 {
+        Int64(Date().timeIntervalSince1970 * 1_000)
+    }
+
+    private func loadAndPruneLocked(nowMs: Int64) -> [String: IOSPendingRoundtripReply] {
+        guard let data = defaults.data(forKey: Self.storageKey),
+              let decoded = try? JSONDecoder().decode([String: IOSPendingRoundtripReply].self, from: data) else {
+            return [:]
+        }
+        var pruned: [String: IOSPendingRoundtripReply] = [:]
+        var changed = false
+        for (k, record) in decoded {
+            if record.state.isTerminal {
+                let anchor = record.terminalAtMs ?? record.createdAtMs
+                if nowMs - anchor > Self.terminalRetentionMs {
+                    changed = true
+                    continue
+                }
+            }
+            pruned[k] = record
+        }
+        if changed {
+            saveLocked(pruned)
+        }
+        return pruned
+    }
+
+    private func saveLocked(_ map: [String: IOSPendingRoundtripReply]) {
+        var trimmed = map
+        if trimmed.count > 200 {
+            let sortedKeys = trimmed.sorted { $0.value.createdAtMs < $1.value.createdAtMs }.map(\.key)
+            for key in sortedKeys.prefix(trimmed.count - 200) {
+                trimmed.removeValue(forKey: key)
+            }
+        }
+        if let data = try? JSONEncoder().encode(trimmed) {
+            defaults.set(data, forKey: Self.storageKey)
+        }
+    }
+
+    func record(for roundtripId: String, nowMs: Int64? = nil) -> IOSPendingRoundtripReply? {
+        let key = normalizedKey(roundtripId)
+        guard !key.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return loadAndPruneLocked(nowMs: nowMs ?? currentNowMs())[key]
+    }
+
+    func allRecords(nowMs: Int64? = nil) -> [IOSPendingRoundtripReply] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(loadAndPruneLocked(nowMs: nowMs ?? currentNowMs()).values)
+            .sorted { $0.createdAtMs < $1.createdAtMs }
+    }
+
+    func pendingReplies(nowMs: Int64? = nil) -> [IOSPendingRoundtripReply] {
+        let now = nowMs ?? currentNowMs()
+        return allRecords(nowMs: now).filter { $0.state == .pendingReply && $0.expiresAtMs > now }
+    }
+
+    func pendingReturns(nowMs: Int64? = nil) -> [IOSPendingRoundtripReply] {
+        let now = nowMs ?? currentNowMs()
+        return allRecords(nowMs: now).filter { $0.state == .pendingReturn && $0.expiresAtMs > now }
+    }
+
+    @discardableResult
+    func insertIfAbsent(_ record: IOSPendingRoundtripReply, nowMs: Int64? = nil) -> Bool {
+        let key = normalizedKey(record.roundtripId)
+        guard !key.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        var map = loadAndPruneLocked(nowMs: nowMs ?? currentNowMs())
+        if map[key] != nil {
+            return false
+        }
+        map[key] = record
+        saveLocked(map)
+        return true
+    }
+
+    func upsert(_ record: IOSPendingRoundtripReply, nowMs: Int64? = nil) {
+        let key = normalizedKey(record.roundtripId)
+        guard !key.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var map = loadAndPruneLocked(nowMs: nowMs ?? currentNowMs())
+        map[key] = record
+        saveLocked(map)
+    }
+
+    @discardableResult
+    func transition(
+        roundtripId: String,
+        expectedStates: Set<IOSPendingRoundtripReply.State>? = nil,
+        nowMs: Int64? = nil,
+        mutate: (inout IOSPendingRoundtripReply) -> Void
+    ) -> IOSPendingRoundtripReply? {
+        let key = normalizedKey(roundtripId)
+        guard !key.isEmpty else { return nil }
+        let now = nowMs ?? currentNowMs()
+        lock.lock()
+        defer { lock.unlock() }
+        var map = loadAndPruneLocked(nowMs: now)
+        guard var current = map[key] else { return nil }
+        if let expectedStates, !expectedStates.contains(current.state) {
+            return nil
+        }
+        mutate(&current)
+        if current.state.isTerminal && current.terminalAtMs == nil {
+            current.terminalAtMs = now
+        }
+        map[key] = current
+        saveLocked(map)
+        return current
+    }
+
+    func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        defaults.removeObject(forKey: Self.storageKey)
     }
 }
 
@@ -691,7 +900,7 @@ extension MacGatewayStore {
         notice = Notice(text: summary, isError: !pending.isEmpty)
     }
 
-    func refreshIncomingHandoffs() async {
+    func refreshIncomingHandoffs(allowAutoReply: Bool = true) async {
         guard !Task.isCancelled, let client, let connection else { return }
         handoffRefreshGeneration += 1
         let generation = handoffRefreshGeneration
@@ -709,18 +918,18 @@ extension MacGatewayStore {
                 guard self.client === client, !Task.isCancelled else { return }
                 _ = await applyReturnResultHandoff(item)
             }
-            await processAutoAcceptIncomingHandoffsIfNeeded()
+            await processAutoAcceptIncomingHandoffsIfNeeded(allowAutoReply: allowAutoReply)
         } catch {
             _ = forgetIfRevoked(error, for: client)
         }
     }
 
-    /// Automatically accepts incoming explicit handoffs directly into the active conversation without
-    /// requiring manual refresh or tap (covering chat view, other views, and background-to-foreground resume).
-    func processAutoAcceptIncomingHandoffsIfNeeded() async {
-        guard let acceptor = activeIncomingHandoffAutoAcceptor else {
-            return
-        }
+    /// Automatically accepts incoming explicit handoffs and unified roundtrip messages directly into
+    /// the active conversation without requiring manual refresh or tap (strict Persist-Before-Ack).
+    func processAutoAcceptIncomingHandoffsIfNeeded(
+        allowAutoReply: Bool = true,
+        roundtripStore: IOSPendingRoundtripReplyStore = .shared
+    ) async {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         let candidates = incomingHandoffs
             .filter { !$0.isReturnResult && $0.expiresAtMs > nowMs }
@@ -729,6 +938,30 @@ extension MacGatewayStore {
             guard !Task.isCancelled else { return }
             guard autoAcceptingHandoffIds.insert(item.id).inserted else { continue }
             defer { autoAcceptingHandoffIds.remove(item.id) }
+
+            if item.isUnifiedRoundtripRequest {
+                let key = item.resolvedRoundtripKey
+                if let existing = roundtripStore.record(for: key, nowMs: nowMs) {
+                    _ = await dismissIncomingHandoff(item)
+                    switch existing.state {
+                    case .pendingReply where allowAutoReply:
+                        await activePendingRoundtripResumer?()
+                    case .pendingReturn:
+                        _ = await sendRoundtripReturnResult(for: existing, roundtripStore: roundtripStore)
+                    case .pendingReply, .replying, .returned, .failed:
+                        break
+                    }
+                    continue
+                }
+                if let ingestor = activeRoundtripMessageIngestor {
+                    guard await ingestor(item, allowAutoReply) else { continue }
+                    guard connection?.deviceId == item.pairingDeviceId else { continue }
+                    _ = await dismissIncomingHandoff(item)
+                    continue
+                }
+            }
+
+            guard let acceptor = activeIncomingHandoffAutoAcceptor else { continue }
             if !CrossDeviceInboxCardHistory.hasAcceptedHandoff(item.id, defaults: defaults, deviceId: item.pairingDeviceId) {
                 guard await acceptor(item) else { continue }
                 guard connection?.deviceId == item.pairingDeviceId else { continue }
@@ -737,6 +970,134 @@ extension MacGatewayStore {
                 )
             }
             _ = await dismissIncomingHandoff(item)
+        }
+    }
+
+    /// §3.2 Direction 2 & §4.2: Automatically returns B-side final reply (or human-readable failure/cancel note)
+    /// back to A's origin conversation via `POST /v2/handoff(kind="return_result", autoReturn=false)` with
+    /// exponential backoff retries (`2s / 6s / 15s`).
+    @discardableResult
+    func sendRoundtripReturnResult(
+        for record: IOSPendingRoundtripReply,
+        retryDelaysSeconds: [Double] = [2, 6, 15],
+        markStateOnSuccess: IOSPendingRoundtripReply.State = .returned,
+        roundtripStore: IOSPendingRoundtripReplyStore = .shared,
+        clientOverride: MacGatewayClient? = nil
+    ) async -> Bool {
+        let key = record.roundtripId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return false }
+        let targetSlot = slot(for: record.endpointRole)
+        guard let activeClient = clientOverride ?? targetSlot.client ?? client else { return false }
+        guard roundtripReturnRetriesInFlight.insert(key).inserted else { return false }
+        defer { roundtripReturnRetriesInFlight.remove(key) }
+
+        let targetDeviceId = record.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetConversationId = record.sourceConversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetDeviceId.isEmpty, !targetConversationId.isEmpty else {
+            roundtripStore.transition(roundtripId: key) { $0.state = .failed }
+            return false
+        }
+
+        let rawReply = (record.replyText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveReply = rawReply.isEmpty ? "已完成处理。" : rawReply
+        let maxChunkChars = 4_000
+        var textChunks: [String] = []
+        var cursor = effectiveReply.startIndex
+        while cursor < effectiveReply.endIndex {
+            let end = effectiveReply.index(cursor, offsetBy: maxChunkChars, limitedBy: effectiveReply.endIndex) ?? effectiveReply.endIndex
+            textChunks.append(String(effectiveReply[cursor..<end]))
+            cursor = end
+        }
+        if textChunks.isEmpty { textChunks = [effectiveReply] }
+
+        // Best-effort upload of non-process-screenshot reply attachments (max 4, <= 8 MiB each).
+        var uploadedAttachments: [CrossDeviceHandoffAttachment] = []
+        for path in record.replyAttachmentPaths.prefix(4) {
+            let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPath.isEmpty else { continue }
+            let url = URL(fileURLWithPath: trimmedPath)
+            guard let data = try? Data(contentsOf: url),
+                  !data.isEmpty,
+                  data.count <= MacGatewayClient.relayMaxDecodedBytes else { continue }
+            let filename = url.lastPathComponent.isEmpty ? "attachment" : url.lastPathComponent
+            let mimeType = IOSRelayToolService.mimeTypeForFilename(filename)
+            let kind = mimeType.lowercased().hasPrefix("image/") ? "image" : "file"
+            if let meta = try? await activeClient.createRelayItem(
+                IOSRelayItemCreateRequest(
+                    kind: kind,
+                    targetDeviceId: targetDeviceId,
+                    mimeType: mimeType,
+                    filename: filename,
+                    dataBase64: data.base64EncodedString(),
+                    ttlSeconds: 900
+                )
+            ) {
+                uploadedAttachments.append(
+                    CrossDeviceHandoffAttachment(relayId: meta.id, mimeType: mimeType, name: filename)
+                )
+            }
+        }
+
+        var handoffMessages: [CrossDeviceHandoffMessage] = textChunks.enumerated().map { idx, chunk in
+            CrossDeviceHandoffMessage(
+                role: "assistant",
+                text: chunk,
+                attachments: (idx == 0 && !uploadedAttachments.isEmpty) ? uploadedAttachments : nil
+            )
+        }
+        if handoffMessages.isEmpty {
+            handoffMessages = [CrossDeviceHandoffMessage(role: "assistant", text: effectiveReply, attachments: uploadedAttachments)]
+        }
+
+        let request = CrossDeviceHandoffBuilder.buildRequest(
+            kind: "return_result",
+            roundtripId: key,
+            autoReturn: false,
+            host: "local",
+            targetDeviceId: targetDeviceId,
+            targetConversationId: targetConversationId,
+            sourceDeviceName: UIDevice.current.name,
+            sourceConversationId: record.conversationId,
+            title: "来自 \(UIDevice.current.name) 的回复",
+            summary: String(effectiveReply.prefix(CrossDeviceHandoffBuilder.maxSummaryCharacters)),
+            messages: handoffMessages
+        )
+
+        let totalAttempts = 1 + retryDelaysSeconds.count
+        for attemptIndex in 0..<totalAttempts {
+            guard !Task.isCancelled else { return false }
+            roundtripStore.transition(roundtripId: key) { $0.returnAttempts += 1 }
+            do {
+                _ = try await activeClient.createUnifiedHandoff(request)
+                roundtripStore.transition(roundtripId: key) { item in
+                    item.state = markStateOnSuccess
+                }
+                return true
+            } catch {
+                if clientOverride == nil, targetSlot.forgetIfRevoked(error, for: activeClient) {
+                    return false
+                }
+                if attemptIndex < retryDelaysSeconds.count {
+                    let delay = max(0, retryDelaysSeconds[attemptIndex])
+                    if delay > 0 {
+                        try? await Task.sleep(for: .seconds(delay))
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /// §4.2 & §4.3: On foreground resume or reconnect, retry any unexpired `pending_return` uploads
+    /// and trigger generation for any background-persisted `pending_reply` records.
+    func resumePendingRoundtripsIfNeeded(roundtripStore: IOSPendingRoundtripReplyStore = .shared) async {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        for pending in roundtripStore.pendingReturns(nowMs: nowMs) {
+            guard !Task.isCancelled else { return }
+            _ = await sendRoundtripReturnResult(for: pending, retryDelaysSeconds: [], roundtripStore: roundtripStore)
+        }
+        if !roundtripStore.pendingReplies(nowMs: nowMs).isEmpty {
+            await activePendingRoundtripResumer?()
         }
     }
 
@@ -1082,7 +1443,9 @@ extension MacGatewayStore {
                 return nil
             }
             cloudFeatureAvailability.handoffSupported = true
-            notice = Notice(text: localized("已发起对话接力，15 分钟内可在目标设备继续"), isError: false)
+            if !request.autoReturn && request.kind != "return_result" {
+                notice = Notice(text: localized("已发起对话接力，15 分钟内可在目标设备继续"), isError: false)
+            }
             return created
         } catch MacGatewayError.notFound {
             guard self.client === client else { return nil }
@@ -1670,7 +2033,7 @@ struct IOSIncomingHandoffBanner: View {
     let onAccept: (IOSHandoffItem) -> Void
 
     var body: some View {
-        if let latest = store.allIncomingHandoffs.first {
+        if let latest = store.allIncomingHandoffs.first(where: { !$0.isUnifiedRoundtripRequest }) {
             HStack(spacing: 10) {
                 Image(systemName: "arrow.triangle.branch")
                     .font(.subheadline.weight(.semibold))

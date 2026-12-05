@@ -87,10 +87,12 @@ final class ChatViewModel {
     @ObservationIgnored var wakeTaskStartsInFlight: Set<String> = []
     @ObservationIgnored var acceptingHandoffIds = Set<String>()
     @ObservationIgnored var pendingHandoffAutoGreetByConversation: [String: PendingHandoffAutoGreet] = [:]
+    @ObservationIgnored var pendingRoundtripReplyIdsByConversation: [String: [String]] = [:]
 
 #if DEBUG
     @ObservationIgnored var beforeIdleMailboxPreviewApplyForTesting: (() async -> Void)?
     @ObservationIgnored var beforeChildResultWakeApplyForTesting: (() async throws -> Void)?
+    @ObservationIgnored var roundtripReturnSenderForTesting: ((IOSPendingRoundtripReply, IOSPendingRoundtripReply.State) async -> Bool)?
 
     func beginChildResultWaitForTesting(runId: String, provider: ProviderSetting, params: TextGenerationParams) {
         _ = kernelRunHost

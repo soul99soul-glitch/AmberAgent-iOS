@@ -480,9 +480,21 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         XCTAssertFalse(ChatToolRuntime.isPairedCrossDeviceTarget(
             toolName: CrossDeviceToolNames.deviceCall, arguments: #"{"deviceId":"stranger-device","tool":"mac_run_task"}"#, pairedDeviceIds: paired, hasMacConnection: true, hasCloudConnection: true
         ))
-        XCTAssertTrue(ChatToolRuntime.isPairedCrossDeviceTarget(
+        XCTAssertFalse(ChatToolRuntime.isPairedCrossDeviceTarget(
             toolName: CrossDeviceToolNames.delegateTo, arguments: #"{"target":"mac","task":"整理文档"}"#, pairedDeviceIds: paired, hasMacConnection: true, hasCloudConnection: true
+        ), "delegate_to is narrowed to cloud-only; mac must use send_to_device")
+        XCTAssertTrue(ChatToolRuntime.isPairedCrossDeviceTarget(
+            toolName: CrossDeviceToolNames.sendToDevice, arguments: #"{"deviceId":"mac-paired","message":"帮我看下日志"}"#, pairedDeviceIds: paired, hasMacConnection: true, hasCloudConnection: true
         ))
+        XCTAssertFalse(ChatToolRuntime.isPairedCrossDeviceTarget(
+            toolName: CrossDeviceToolNames.sendToDevice, arguments: #"{"deviceId":"stranger","message":"帮我看下日志"}"#, pairedDeviceIds: paired, hasMacConnection: true, hasCloudConnection: true
+        ))
+        XCTAssertTrue(ChatToolRuntime.isPairedCrossDeviceTarget(
+            toolName: CrossDeviceToolNames.sendToDevice, arguments: #"{"message":"你好"}"#, pairedDeviceIds: ["mi-paired"], hasMacConnection: false, hasCloudConnection: true
+        ), "Omitted deviceId auto-resolves when exactly one paired peer exists")
+        XCTAssertFalse(ChatToolRuntime.isPairedCrossDeviceTarget(
+            toolName: CrossDeviceToolNames.sendToDevice, arguments: #"{"message":"你好"}"#, pairedDeviceIds: paired, hasMacConnection: false, hasCloudConnection: true
+        ), "Omitted deviceId with multiple paired peers must not auto-approve")
         XCTAssertTrue(ChatToolRuntime.isPairedCrossDeviceTarget(
             toolName: CrossDeviceToolNames.delegateTo, arguments: #"{"target":"cloud","task":"巡检邮件"}"#, pairedDeviceIds: paired, hasMacConnection: false, hasCloudConnection: true
         ))
@@ -602,7 +614,7 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
     func testH01EgressGateRemainsEnforcedWithoutAuthorization() async {
         let output = await IOSRelayToolService.execute(
             name: CrossDeviceToolNames.delegateTo,
-            arguments: #"{"target":"mac","task":"检查日志"}"#,
+            arguments: #"{"target":"cloud","task":"检查日志"}"#,
             conversationId: "conv-h01",
             egressAuthorization: nil
         )
@@ -610,22 +622,22 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
 
         let grant = CrossDeviceEgressAuthorization(
             name: CrossDeviceToolNames.delegateTo,
-            arguments: #"{"target":"mac","task":"检查日志"}"#,
+            arguments: #"{"target":"cloud","task":"检查日志"}"#,
             conversationId: "conv-h01",
-            target: "mac-1"
+            target: "cloud-gw-1"
         )
         XCTAssertNotNil(grant)
         XCTAssertTrue(grant!.consume(
             name: CrossDeviceToolNames.delegateTo,
-            arguments: #"{"target":"mac","task":"检查日志"}"#,
+            arguments: #"{"target":"cloud","task":"检查日志"}"#,
             conversationId: "conv-h01",
-            target: "mac-1"
+            target: "cloud-gw-1"
         ))
         XCTAssertFalse(grant!.consume(
             name: CrossDeviceToolNames.delegateTo,
-            arguments: #"{"target":"mac","task":"检查日志"}"#,
+            arguments: #"{"target":"cloud","task":"检查日志"}"#,
             conversationId: "conv-h01",
-            target: "mac-1"
+            target: "cloud-gw-1"
         ), "One-use H-01 grant must not be reusable")
     }
 
@@ -687,5 +699,402 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         )
         XCTAssertEqual(detailOutput, "已经在 Mac 上完成构建")
         XCTAssertFalse(detailOutput.contains("{"))
+    }
+
+    // MARK: - §5.2 Unified Cross-Device Chat Roundtrip Regression Tests
+
+    func testConvergedToolCatalogExposesSendToDeviceRemovesLegacyAndNarrowsDelegateToCloud() async throws {
+        let declarations = IOSRelayToolCatalog.declarations(onlineDevices: [])
+        let names = Set(declarations.map(\.name))
+
+        XCTAssertEqual(names, CrossDeviceToolNames.unifiedToolNames)
+        XCTAssertTrue(names.contains("send_to_device"))
+        XCTAssertFalse(names.contains("relay_send_to_device"))
+        XCTAssertFalse(names.contains("relay_list_inbox"))
+        XCTAssertFalse(names.contains("relay_receive_item"))
+        XCTAssertFalse(names.contains("handoff_to_device"))
+
+        let byName = Dictionary(uniqueKeysWithValues: declarations.map { ($0.name, $0) })
+        let deviceCallDesc = try XCTUnwrap(byName["device_call"]?.description_)
+        XCTAssertTrue(deviceCallDesc.contains("send_to_device"))
+        let sendFileDesc = try XCTUnwrap(byName["device_send_file"]?.description_)
+        XCTAssertTrue(sendFileDesc.contains("send_to_device"))
+
+        // `delegate_to` rejects `target = "mac"` and guides to `send_to_device`.
+        let macDelegateOut = await IOSRelayToolService.execute(
+            name: CrossDeviceToolNames.delegateTo,
+            arguments: #"{"target":"mac","task":"帮我查天气"}"#,
+            conversationId: "conv-1"
+        )
+        let macDelegateObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(macDelegateOut.utf8)) as? [String: Any])
+        XCTAssertEqual(macDelegateObj["ok"] as? Bool, false)
+        XCTAssertTrue((macDelegateObj["message"] as? String)?.contains("send_to_device") == true)
+
+        // Single-line status phrase for `send_to_device`.
+        let phrase = ChatToolStepModel.crossDeviceActiveProgressTitle(
+            toolName: CrossDeviceToolNames.sendToDevice,
+            input: #"{"deviceId":"mi-15","message":"查一下明天天气"}"#,
+            resolveDeviceName: { $0 == "mi-15" ? "小米 15" : nil }
+        )
+        XCTAssertEqual(phrase, "正在发给 小米 15…")
+
+        // Humanized approval preview for `send_to_device` hides raw JSON and English tool names.
+        let preview = ChatToolRuntime.humanizedCrossDeviceApprovalPreview(
+            toolName: CrossDeviceToolNames.sendToDevice,
+            arguments: #"{"deviceId":"mi-15","message":"帮我查明天北京天气","includeContext":true}"#,
+            targetDeviceName: "小米 15"
+        )
+        XCTAssertTrue(preview.contains("小米 15"))
+        XCTAssertTrue(preview.contains("帮我查明天北京天气"))
+        XCTAssertTrue(preview.contains("包含当前对话背景"))
+        XCTAssertFalse(preview.contains("send_to_device"))
+        XCTAssertFalse(preview.contains("{"))
+    }
+
+    func testSendToDeviceDefaultOmitsHistoryAndIncludeContextAttachesBackground() async throws {
+        let suiteName = "test.sendToDevice.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let capturedBodies = Mutex<[Data]>([])
+        let client = MacGatewayClient(
+            addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", token: "tok",
+            transport: { request, _ in
+                if let body = request.httpBody {
+                    capturedBodies.withLock { $0.append(body) }
+                }
+                let reply = #"{"id":"hnd_rt_1","kind":"continue","roundtripId":"rt_srv_1","autoReturn":true,"sourceDeviceId":"ios-self","sourceDeviceName":"iPhone","sourcePlatform":"ios","targetDeviceId":"mi-15","summary":"hello","messages":[{"role":"user","text":"hello"}],"createdAtMs":100,"expiresAtMs":9999999999000}"#
+                return (Data(reply.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        )
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", deviceId: "ios-self"),
+            client: client
+        )
+        store.pairedDevicesCapabilities = [
+            IOSPairedDeviceCapabilitiesSnapshot(
+                deviceId: "mi-15", deviceName: "小米 15", platform: "android",
+                protocol: "device-tool/1", appVersion: "2.9.0", tools: [], consent: [:], live: true, updatedAtMs: 100
+            )
+        ]
+
+        // 1. Default (`includeContext` omitted): sends ONLY the specified message, does NOT call context provider.
+        var contextReadCount = 0
+        let args1 = #"{"message":"帮我查明天北京天气"}"#
+        let grant1 = try XCTUnwrap(CrossDeviceEgressAuthorization(
+            name: CrossDeviceToolNames.sendToDevice, arguments: args1,
+            conversationId: "conv-a-1", target: "mi-15", pairingDeviceId: "ios-self"
+        ))
+        let out1 = await IOSRelayToolService.execute(
+            name: CrossDeviceToolNames.sendToDevice,
+            arguments: args1,
+            conversationId: "conv-a-1",
+            store: store,
+            clientProvider: { client },
+            roundtripContextProvider: { _, _ in
+                contextReadCount += 1
+                return (recentMessages: [.init(role: "user", text: "旧历史")], continuity: nil, title: "旧话题")
+            },
+            egressAuthorization: grant1
+        )
+        let obj1 = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(out1.utf8)) as? [String: Any])
+        XCTAssertEqual(obj1["ok"] as? Bool, true)
+        XCTAssertEqual(obj1["targetDeviceId"] as? String, "mi-15")
+        XCTAssertEqual(obj1["targetDeviceName"] as? String, "小米 15")
+        XCTAssertEqual(obj1["awaitingReply"] as? Bool, true)
+        XCTAssertEqual(contextReadCount, 0, "Default send_to_device must NOT pack history")
+
+        let firstBodyData = try XCTUnwrap(capturedBodies.withLock { $0.first })
+        let firstBody = try XCTUnwrap(JSONSerialization.jsonObject(with: firstBodyData) as? [String: Any])
+        XCTAssertEqual(firstBody["kind"] as? String, "continue")
+        XCTAssertEqual(firstBody["autoReturn"] as? Bool, true)
+        XCTAssertTrue((firstBody["roundtripId"] as? String)?.hasPrefix("rt_") == true)
+        let firstMsgs = try XCTUnwrap(firstBody["messages"] as? [[String: Any]])
+        XCTAssertEqual(firstMsgs.count, 1)
+        XCTAssertEqual(firstMsgs[0]["text"] as? String, "帮我查明天北京天气")
+        XCTAssertNil(firstBody["continuity"])
+
+        // 2. `includeContext = true`: packs recent messages BEFORE the explicit message + continuity packet.
+        let args2 = #"{"deviceId":"mi-15","message":"接着刚才的继续","includeContext":true}"#
+        let grant2 = try XCTUnwrap(CrossDeviceEgressAuthorization(
+            name: CrossDeviceToolNames.sendToDevice, arguments: args2,
+            conversationId: "conv-a-1", target: "mi-15", pairingDeviceId: "ios-self"
+        ))
+        let out2 = await IOSRelayToolService.execute(
+            name: CrossDeviceToolNames.sendToDevice,
+            arguments: args2,
+            conversationId: "conv-a-1",
+            store: store,
+            clientProvider: { client },
+            roundtripContextProvider: { _, _ in
+                contextReadCount += 1
+                return (
+                    recentMessages: [.init(role: "user", text: "刚才在讨论方案 A"), .init(role: "assistant", text: "好的")],
+                    continuity: IOSHandoffContinuityPacket(topicTitle: "方案讨论", whatJustHappened: "确认了方案 A"),
+                    title: "方案讨论"
+                )
+            },
+            egressAuthorization: grant2
+        )
+        let obj2 = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(out2.utf8)) as? [String: Any])
+        XCTAssertEqual(obj2["ok"] as? Bool, true)
+        XCTAssertEqual(contextReadCount, 1)
+        let secondBodyData = try XCTUnwrap(capturedBodies.withLock { $0.last })
+        let secondBody = try XCTUnwrap(JSONSerialization.jsonObject(with: secondBodyData) as? [String: Any])
+        let secondMsgs = try XCTUnwrap(secondBody["messages"] as? [[String: Any]])
+        XCTAssertEqual(secondMsgs.count, 3)
+        XCTAssertEqual(secondMsgs.last?["text"] as? String, "接着刚才的继续")
+        XCTAssertNotNil(secondBody["continuity"])
+
+        // 3. Multi-device ambiguity returns friendly error with paired devices list without guessing.
+        store.pairedDevicesCapabilities.append(
+            IOSPairedDeviceCapabilitiesSnapshot(
+                deviceId: "mac-studio", deviceName: "Mac Studio", platform: "macos",
+                protocol: "device-tool/1", appVersion: "2.9.0", tools: [], consent: [:], live: true, updatedAtMs: 100
+            )
+        )
+        let ambigOut = await IOSRelayToolService.execute(
+            name: CrossDeviceToolNames.sendToDevice,
+            arguments: #"{"message":"你好"}"#,
+            conversationId: "conv-a-1",
+            store: store,
+            clientProvider: { client }
+        )
+        let ambigObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ambigOut.utf8)) as? [String: Any])
+        XCTAssertEqual(ambigObj["ok"] as? Bool, false)
+        XCTAssertEqual(ambigObj["error"] as? String, "target_device_required")
+        let devices = try XCTUnwrap(ambigObj["devices"] as? [[String: Any]])
+        XCTAssertEqual(devices.count, 2)
+    }
+
+    func testBSideRoundtripIngestToolIsolationAndTerminalAutoReturn() async throws {
+        let suiteName = "test.roundtrip.bside.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let roundtripStore = IOSPendingRoundtripReplyStore(defaults: defaults)
+
+        let convDir = FileManager.default.temporaryDirectory.appendingPathComponent("roundtrip-b-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: convDir) }
+        let conversationStore = IOSConversationStore(baseDirectory: convDir)
+        await conversationStore.bootstrap()
+
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(), autoGenerateResponses: false)
+        viewModel.conversationStore = conversationStore
+        viewModel.reloadFromStore()
+        let convId = try XCTUnwrap(viewModel.currentConversationId)
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        let incoming = IOSHandoffItem(
+            id: "hnd_in_1",
+            kind: "continue",
+            roundtripId: "rt_e2e_001",
+            autoReturn: true,
+            sourceConversationId: "origin-conv-a",
+            host: "local",
+            title: "跨端消息",
+            summary: "帮我查一下明天北京天气",
+            messages: [CrossDeviceHandoffMessage(role: "user", text: "帮我查一下明天北京天气")],
+            pendingTask: "帮我查一下明天北京天气",
+            sourceDeviceId: "mi-15",
+            sourceDeviceName: "小米 15",
+            sourcePlatform: "android",
+            targetDeviceId: "ios-self",
+            createdAtMs: nowMs,
+            expiresAtMs: nowMs + 900_000
+        )
+
+        // 1. Background ingest (`triggerReplyImmediately: false`) persists user message + pending_reply without starting LLM.
+        let ingested = await viewModel.ingestCrossDeviceRoundtripMessage(
+            incoming,
+            triggerReplyImmediately: false,
+            roundtripStore: roundtripStore
+        )
+        XCTAssertTrue(ingested)
+        XCTAssertEqual(viewModel.messages.count, 1)
+        let userMsg = try XCTUnwrap(viewModel.messages.first)
+        XCTAssertEqual(userMsg.role, .user)
+        XCTAssertEqual(userMsg.toText(), "帮我查一下明天北京天气")
+        XCTAssertEqual(ChatCrossDeviceAttributionMetadata.sourceLabel(for: userMsg), "小米 15")
+        XCTAssertEqual(ChatCrossDeviceAttributionMetadata.dedupeKey(for: userMsg), "roundtrip:in:rt_e2e_001")
+        XCTAssertNil(ChatCrossDeviceCardMetadata.card(for: userMsg), "Default roundtrip without context must not insert handoff card")
+        XCTAssertEqual(roundtripStore.record(for: "rt_e2e_001")?.state, .pendingReply)
+
+        // Repeat delivery with different handoffId but same roundtripId is strictly idempotent.
+        var duplicate = incoming
+        duplicate.id = "hnd_in_2_dup"
+        let repeatIngest = await viewModel.ingestCrossDeviceRoundtripMessage(
+            duplicate,
+            triggerReplyImmediately: false,
+            roundtripStore: roundtripStore
+        )
+        XCTAssertTrue(repeatIngest)
+        XCTAssertEqual(viewModel.messages.count, 1)
+
+        // 2. B-side upload preparation retains local tools while physically stripping `send_to_device` and injecting roundtrip prompt.
+        let harness = makeHarness()
+        let bridgeWithCrossDevice = IosToolExposureBridge(
+            tools: IOSRelayToolCatalog.declarations(onlineDevices: []) + [ToolKt.createSearchWebToolDeclaration()]
+        )
+        bridgeWithCrossDevice.exposeToolNames(names: ["send_to_device", "device_list", "search_web"])
+        var capturedToolNames: Set<String> = []
+        var capturedSystemText = ""
+        let rtContext = ChatRoundtripReplyContext(roundtripId: "rt_e2e_001", sourceDeviceName: "小米 15")
+        let prep = ChatRunUploadPreparation(
+            runId: "rt-run-1",
+            conversationId: harness.conversationId,
+            settings: harness.dependencies.sharedSettings.snapshot,
+            toolExposureBridge: bridgeWithCrossDevice,
+            mcpEnabled: { false },
+            bindings: harness.bindings,
+            suppressTools: false,
+            excludedToolNames: ChatRoundtripReplyContext.excludedToolNames,
+            crossDeviceRoundtripSystemPrompt: rtContext.systemPrompt,
+            isCurrentRun: { true },
+            onPreparedUpload: { _, effectiveParams, uploadMessages in
+                capturedToolNames = Set(effectiveParams.tools.map(\.name))
+                capturedSystemText = uploadMessages.filter { $0.role == .system }.map { $0.toText() }.joined(separator: "\n")
+            }
+        )
+        _ = try await prep.prepareUploadMessages(harness.messages, provider: harness.providerSetting, params: harness.params)
+        XCTAssertFalse(capturedToolNames.contains("send_to_device"), "B-side roundtrip must physically exclude send_to_device")
+        XCTAssertTrue(capturedToolNames.contains("search_web"), "B-side roundtrip must retain normal local tools")
+        XCTAssertTrue(capturedSystemText.contains("[internal:cross_device_roundtrip]"))
+        XCTAssertTrue(capturedSystemText.contains("小米 15"))
+
+        // 3. Terminal callback extracts final assistant prose and dispatches return_result once.
+        let returnedPayloads = Mutex<[(IOSPendingRoundtripReply, IOSPendingRoundtripReply.State)]>([])
+        viewModel.roundtripReturnSenderForTesting = { record, targetState in
+            returnedPayloads.withLock { $0.append((record, targetState)) }
+            return true
+        }
+        roundtripStore.transition(roundtripId: "rt_e2e_001") { $0.state = .replying }
+        let slot = ChatAsyncTaskSlot(
+            conversationId: convId,
+            inputDigest: "d1",
+            anchorUserMessageId: ChatMessageProjector.messageId(for: userMsg),
+            phoneControlUserInitiated: false,
+            providerSetting: harness.providerSetting,
+            params: harness.params,
+            toolExposureBridge: nil,
+            recipeCatalogSnapshot: nil,
+            baselineMessages: [userMsg],
+            roundtripReplyContext: rtContext
+        )
+        let assistantReply = UIMessage.companion.assistant(prompt: "明天北京晴，12°C 到 22°C。")
+        viewModel.handleRoundtripSlotTerminal(
+            slot,
+            roundtrip: rtContext,
+            terminalStatus: .completed,
+            finalMessages: [userMsg, assistantReply],
+            roundtripStore: roundtripStore
+        )
+        for _ in 0..<50 {
+            if roundtripStore.record(for: "rt_e2e_001")?.state == .returned { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(roundtripStore.record(for: "rt_e2e_001")?.state, .returned)
+        let sent = returnedPayloads.withLock { $0 }
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent.first?.0.replyText, "明天北京晴，12°C 到 22°C。")
+        XCTAssertEqual(sent.first?.0.sourceDeviceId, "mi-15")
+        XCTAssertEqual(sent.first?.0.sourceConversationId, "origin-conv-a")
+
+        // Second terminal call for an already-terminal roundtripId is ignored (single-terminal lock).
+        viewModel.handleRoundtripSlotTerminal(
+            slot,
+            roundtrip: rtContext,
+            terminalStatus: .completed,
+            finalMessages: [userMsg, assistantReply],
+            roundtripStore: roundtripStore
+        )
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(returnedPayloads.withLock { $0.count }, 1)
+    }
+
+    func testASideReturnResultDeduplicatesByRoundtripIdAndTriggersZeroGeneration() async throws {
+        let suiteName = "test.roundtrip.aside.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let convDir = FileManager.default.temporaryDirectory.appendingPathComponent("roundtrip-a-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: convDir) }
+        let conversationStore = IOSConversationStore(baseDirectory: convDir)
+        await conversationStore.bootstrap()
+
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(), autoGenerateResponses: false)
+        viewModel.conversationStore = conversationStore
+        viewModel.reloadFromStore()
+        let convId = try XCTUnwrap(viewModel.currentConversationId)
+        let convHex = convId.toHexDashString()
+
+        let deletedIds = Mutex<[String]>([])
+        let client = MacGatewayClient(
+            addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", token: "tok",
+            transport: { request, _ in
+                if request.httpMethod == "DELETE", let last = request.url?.lastPathComponent {
+                    deletedIds.withLock { $0.append(last) }
+                    return (Data(#"{"deleted":true,"id":"\#(last)"}"#.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+                return (Data("{}".utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        )
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", deviceId: "ios-a"),
+            client: client
+        )
+        store.activeCrossDeviceConversationExists = { id in
+            id.caseInsensitiveCompare(convHex) == .orderedSame
+        }
+        store.activeCrossDeviceAssistantMessageInserter = { dedupeKey, text, sourceLabel, _, _, targetConvId in
+            await viewModel.appendOrUpdateAttributedAssistantMessage(
+                dedupeKey: dedupeKey, text: text, sourceLabel: sourceLabel, targetConversationIdHex: targetConvId
+            )
+        }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        let return1 = IOSHandoffItem(
+            id: "hnd_ret_1",
+            kind: "return_result",
+            roundtripId: "rt_dedup_777",
+            autoReturn: false,
+            sourceConversationId: "mi-conv",
+            targetConversationId: convHex,
+            host: "local",
+            summary: "晚风拂过，星河微凉。",
+            messages: [CrossDeviceHandoffMessage(role: "assistant", text: "晚风拂过，星河微凉。")],
+            sourceDeviceId: "mi-15",
+            sourceDeviceName: "小米 15",
+            sourcePlatform: "android",
+            targetDeviceId: "ios-a",
+            createdAtMs: nowMs,
+            expiresAtMs: nowMs + 900_000
+        )
+        var return2 = return1
+        return2.id = "hnd_ret_2_retry"
+
+        let ok1 = await store.applyReturnResultHandoff(return1)
+        let ok2 = await store.applyReturnResultHandoff(return2)
+        XCTAssertTrue(ok1)
+        XCTAssertTrue(ok2)
+        XCTAssertEqual(viewModel.messages.count, 1, "Retries with same roundtripId must produce at most 1 assistant message")
+        XCTAssertEqual(viewModel.messages.first?.role, .assistant)
+        XCTAssertEqual(viewModel.messages.first?.toText(), "晚风拂过，星河微凉。")
+        XCTAssertEqual(ChatCrossDeviceAttributionMetadata.sourceLabel(for: viewModel.messages[0]), "小米 15")
+        XCTAssertFalse(viewModel.isGenerationActive, "Return write-back must NEVER trigger generation (zero ping-pong)")
+        XCTAssertEqual(deletedIds.withLock { $0 }, ["hnd_ret_1", "hnd_ret_2_retry"])
+
+        // Deleted origin conversation safely discards and ACKs without crashing or polluting current conversation.
+        var orphanReturn = return1
+        orphanReturn.id = "hnd_ret_orphan"
+        orphanReturn.roundtripId = "rt_orphan_999"
+        orphanReturn.targetConversationId = UUID().uuidString.lowercased()
+        let orphanOK = await store.applyReturnResultHandoff(orphanReturn)
+        XCTAssertTrue(orphanOK)
+        XCTAssertEqual(viewModel.messages.count, 1)
+        XCTAssertTrue(deletedIds.withLock { $0.contains("hnd_ret_orphan") })
     }
 }

@@ -876,7 +876,10 @@ final class AmberAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency U
         let gateway = MacGatewayStore.shared
         gateway.restorePairingIfNeeded()
         let previous = gateway.incomingHandoffs
-        await gateway.refreshIncomingHandoffs()
+        // §4.3: Background APNs wake persists incoming roundtrip messages (`pending_reply`) and ACKs cloud
+        // without launching LLM generation under strict iOS background suspension budgets.
+        let isForeground = application.applicationState == .active
+        await gateway.refreshIncomingHandoffs(allowAutoReply: isForeground)
         return gateway.incomingHandoffs == previous ? .noData : .newData
     }
 
@@ -1100,6 +1103,10 @@ final class AmberAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency U
         }
         if let handoffId = userInfo["handoffId"] as? String, !handoffId.isEmpty {
             return IOSAppDeepLink.url(for: .crossDeviceHandoff(id: handoffId))
+        }
+        if let type = userInfo["type"] as? String, type == "handoff" {
+            let fallbackId = (userInfo["roundtripId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return IOSAppDeepLink.url(for: .crossDeviceHandoff(id: fallbackId))
         }
         if let relayId = userInfo["relayId"] as? String, !relayId.isEmpty {
             return IOSAppDeepLink.url(for: .crossDeviceRelay(id: relayId))

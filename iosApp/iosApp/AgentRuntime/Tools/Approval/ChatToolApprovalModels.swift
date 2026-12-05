@@ -267,8 +267,9 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
     var title: String {
         if isCrossDeviceTool {
             switch toolName {
+            case CrossDeviceToolNames.sendToDevice: "确认发消息给其他设备"
             case CrossDeviceToolNames.handoffToDevice: "确认对话接力"
-            case CrossDeviceToolNames.delegateTo: "确认交给远端处理"
+            case CrossDeviceToolNames.delegateTo: "确认交给云端处理"
             case CrossDeviceToolNames.deviceCall: "确认远程设备操作"
             case CrossDeviceToolNames.deviceScreenSnapshot: "确认查看对方屏幕"
             case CrossDeviceToolNames.deviceScreenRecord: "确认录制对方屏幕"
@@ -390,12 +391,13 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
             "ssh_key_import": "导入 SSH 密钥",
             "ssh_key_delete": "删除 SSH 密钥",
             CrossDeviceToolNames.deviceList: "查看在线设备",
+            CrossDeviceToolNames.sendToDevice: "发消息给其他设备",
             CrossDeviceToolNames.deviceCall: "远程设备操作",
             CrossDeviceToolNames.deviceScreenSnapshot: "查看对方屏幕",
             CrossDeviceToolNames.deviceScreenRecord: "录制对方屏幕",
             CrossDeviceToolNames.deviceSendFile: "发送文件到其他设备",
             CrossDeviceToolNames.handoffToDevice: "跨设备接力对话",
-            CrossDeviceToolNames.delegateTo: "交给远端处理",
+            CrossDeviceToolNames.delegateTo: "交给云端处理",
             CrossDeviceToolNames.relaySendToDevice: "发送到其他设备",
             CrossDeviceToolNames.relayListInbox: "查看跨端收件箱",
             CrossDeviceToolNames.relayReceiveItem: "接收跨端内容",
@@ -413,6 +415,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
     var systemImage: String {
         if isCrossDeviceTool {
             switch toolName {
+            case CrossDeviceToolNames.sendToDevice: return "paperplane.fill"
             case CrossDeviceToolNames.deviceScreenSnapshot: return "display"
             case CrossDeviceToolNames.deviceScreenRecord: return "video"
             case CrossDeviceToolNames.deviceSendFile, CrossDeviceToolNames.relaySendToDevice: return "doc.badge.arrow.up"

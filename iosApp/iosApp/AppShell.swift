@@ -198,8 +198,14 @@ struct AppShell: View {
 
     private func acceptIncomingHandoff(_ handoff: IOSHandoffItem, navigateToChat: Bool = true) {
         Task {
-            guard await chatViewModel.continueFromCrossDeviceHandoffInCurrentConversation(handoff) else {
-                MacGatewayStore.shared.notice = .init(text: "暂时无法载入接力内容，请重试", isError: true)
+            let ok: Bool
+            if handoff.isUnifiedRoundtripRequest {
+                ok = await chatViewModel.ingestCrossDeviceRoundtripMessage(handoff, triggerReplyImmediately: true)
+            } else {
+                ok = await chatViewModel.continueFromCrossDeviceHandoffInCurrentConversation(handoff)
+            }
+            guard ok else {
+                MacGatewayStore.shared.notice = .init(text: "暂时无法载入跨端内容，请重试", isError: true)
                 return
             }
             _ = await MacGatewayStore.shared.dismissIncomingHandoff(handoff)
@@ -245,6 +251,61 @@ struct AppShell: View {
         }
         store.activeIncomingHandoffAutoAcceptor = autoAcceptor
         store.macSlot?.activeIncomingHandoffAutoAcceptor = autoAcceptor
+        let roundtripIngestor: @MainActor (IOSHandoffItem, Bool) async -> Bool = { [chatViewModel] handoff, triggerReplyImmediately in
+            guard didBootstrapConversations else { return false }
+            let ok = await chatViewModel.ingestCrossDeviceRoundtripMessage(
+                handoff,
+                triggerReplyImmediately: triggerReplyImmediately
+            )
+            if ok {
+                MacGatewayStore.shared.composerExecutionTarget = .local
+            }
+            return ok
+        }
+        store.activeRoundtripMessageIngestor = roundtripIngestor
+        store.macSlot?.activeRoundtripMessageIngestor = roundtripIngestor
+        let roundtripResumer: @MainActor () async -> Void = { [chatViewModel] in
+            guard didBootstrapConversations else { return }
+            await chatViewModel.resumePendingCrossDeviceRoundtripReplies()
+        }
+        store.activePendingRoundtripResumer = roundtripResumer
+        store.macSlot?.activePendingRoundtripResumer = roundtripResumer
+        store.activeRoundtripContextProvider = { [chatViewModel, conversationStore] sourceId, message in
+            let sourceConversation = if let sourceId { KotlinUuid.companion.parseOrNull(uuidString: sourceId) }
+                else { chatViewModel.currentConversationId }
+            guard let convId = sourceConversation else { return nil }
+            let source: [UIMessage]
+            if convId != chatViewModel.currentConversationId {
+                guard let saved = try? await conversationStore.loadConversationForOrchestration(convId) else { return nil }
+                source = saved.currentMessages
+            } else {
+                source = chatViewModel.messages
+            }
+            let recent: [CrossDeviceHandoffMessage] = source
+                .filter { ($0.role == .user || $0.role == .assistant) && !ChatViewModel.isLocalGenerationError($0) }
+                .suffix(6)
+                .compactMap { msg in
+                    let text = msg.toText().trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { return nil }
+                    return CrossDeviceHandoffMessage(
+                        role: msg.role == .user ? "user" : "assistant",
+                        text: String(text.prefix(1_000))
+                    )
+                }
+            let currentTitle = conversationStore.currentConversation
+                .flatMap { $0.id == convId ? $0.title.trimmingCharacters(in: .whitespacesAndNewlines) : nil }
+            let summaryTitle = conversationStore.summaries.first { $0.id == convId }?.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = (currentTitle?.isEmpty == false ? currentTitle : nil)
+                ?? (summaryTitle?.isEmpty == false ? summaryTitle : nil)
+            let assembled = IOSCrossDeviceContinuityAssembler.assemble(
+                messages: source,
+                title: title,
+                mode: "explicit_handoff",
+                pendingTask: message,
+                activeTaskStatus: chatViewModel.isGenerationActive ? "running" : "idle"
+            )
+            return (recentMessages: recent, continuity: assembled?.continuity, title: title)
+        }
         store.activeCrossDeviceConversationExists = { id in
             guard !conversationStore.isImportingConversationDocuments else { return nil }
             guard let uuid = KotlinUuid.companion.parseOrNull(uuidString: id) else { return false }
@@ -840,6 +901,10 @@ struct AppShell: View {
         Task { @MainActor in
             await MacGatewayStore.shared.processAutoAcceptIncomingHandoffsIfNeeded()
             await MacGatewayStore.shared.macSlot?.processAutoAcceptIncomingHandoffsIfNeeded()
+            if scenePhase == .active {
+                await MacGatewayStore.shared.resumePendingRoundtripsIfNeeded()
+                await MacGatewayStore.shared.macSlot?.resumePendingRoundtripsIfNeeded()
+            }
         }
         IOSSubAgentActivityStore.shared.start()
         conversationActivityCenter.start()
@@ -1359,17 +1424,23 @@ struct AppShell: View {
             rootRouter.path = [.chat]
             Task { @MainActor in
                 await gateway.triggerCrossDeviceFallbackSync(includeCloudDialogue: false)
-                await gateway.refreshIncomingHandoffs()
-                await gateway.macSlot?.refreshIncomingHandoffs()
+                await gateway.refreshIncomingHandoffs(allowAutoReply: true)
+                await gateway.macSlot?.refreshIncomingHandoffs(allowAutoReply: true)
                 let trimmedId = handoffId.trimmingCharacters(in: .whitespacesAndNewlines)
                 let targetHandoff: IOSHandoffItem? = trimmedId.isEmpty
                     ? gateway.allIncomingHandoffs.first
                     : gateway.allIncomingHandoffs.first(where: { $0.id == trimmedId })
-                if let targetHandoff,
-                   await chatViewModel.continueFromCrossDeviceHandoffInCurrentConversation(targetHandoff) {
-                    _ = await gateway.dismissIncomingHandoff(targetHandoff)
-                    gateway.composerExecutionTarget = .local
+                if let targetHandoff {
+                    let ok = targetHandoff.isUnifiedRoundtripRequest
+                        ? await chatViewModel.ingestCrossDeviceRoundtripMessage(targetHandoff, triggerReplyImmediately: true)
+                        : await chatViewModel.continueFromCrossDeviceHandoffInCurrentConversation(targetHandoff)
+                    if ok {
+                        _ = await gateway.dismissIncomingHandoff(targetHandoff)
+                        gateway.composerExecutionTarget = .local
+                    }
                 }
+                await gateway.resumePendingRoundtripsIfNeeded()
+                await gateway.macSlot?.resumePendingRoundtripsIfNeeded()
             }
         case .crossDeviceRelay:
             let gateway = MacGatewayStore.shared

@@ -18,6 +18,8 @@ final class ChatRunUploadPreparation {
     let fastFirstRound: Bool
     let transientInternalUserPrompt: String?
     let suppressTools: Bool
+    let excludedToolNames: Set<String>
+    let crossDeviceRoundtripSystemPrompt: String?
     let isCurrentRun: () -> Bool
     let onPreparedUpload: (ProviderSetting, TextGenerationParams, [UIMessage]) throws -> Void
     var requirement: IOSGenerativeUiRequirement = .none
@@ -36,6 +38,8 @@ final class ChatRunUploadPreparation {
         fastFirstRound: Bool = false,
         transientInternalUserPrompt: String? = nil,
         suppressTools: Bool = false,
+        excludedToolNames: Set<String> = [],
+        crossDeviceRoundtripSystemPrompt: String? = nil,
         isCurrentRun: @escaping () -> Bool,
         onPreparedUpload: @escaping (ProviderSetting, TextGenerationParams, [UIMessage]) throws -> Void
     ) {
@@ -48,6 +52,8 @@ final class ChatRunUploadPreparation {
         self.fastFirstRound = fastFirstRound
         self.transientInternalUserPrompt = transientInternalUserPrompt
         self.suppressTools = suppressTools
+        self.excludedToolNames = excludedToolNames
+        self.crossDeviceRoundtripSystemPrompt = crossDeviceRoundtripSystemPrompt
         self.isCurrentRun = isCurrentRun
         self.onPreparedUpload = onPreparedUpload
     }
@@ -62,17 +68,24 @@ final class ChatRunUploadPreparation {
         memoryRecallOverride: ChatMemoryContextBuilder.RecallResult?,
         recordRuleHits: Bool
     ) -> [UIMessage] {
-        let withRuntime = bindings.messagesByInjectingRuntimeContextForRun?(messages, mcpEnabled(), memoryRecallOverride, recordRuleHits)
+        var result = bindings.messagesByInjectingRuntimeContextForRun?(messages, mcpEnabled(), memoryRecallOverride, recordRuleHits)
             ?? bindings.messagesByInjectingRuntimeContext(messages)
+        if let roundtripPrompt = crossDeviceRoundtripSystemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !roundtripPrompt.isEmpty {
+            result = [PromptTranscript.shared.sectionMessage(
+                name: "crossDeviceRoundtrip",
+                text: roundtripPrompt
+            )] + result
+        }
         guard let conversationId,
               let activeContinuity = IOSCrossDeviceContinuityStore.shared.active(for: conversationId.toHexDashString()) else {
-            return withRuntime
+            return result
         }
         let isCompacted = IOSContextCompactionCoordinator.shared.hasCompletedCompaction(conversationId: conversationId)
         return [PromptTranscript.shared.sectionMessage(
             name: "crossDeviceContinuity",
             text: activeContinuity.renderSystemContextBlock(compact: isCompacted)
-        )] + withRuntime
+        )] + result
     }
 
     /// 每轮上传前的完整准备。压缩失败抛错,沿引擎
@@ -96,9 +109,15 @@ final class ChatRunUploadPreparation {
         )
         let isFastFirstUpload = fastFirstRound && uploadRoundIndex == 0
         uploadRoundIndex += 1
-        let effectiveParams = params.replacingTools(
-            suppressTools ? [] : toolExposureBridge.visibleTools()
-        )
+        let visibleTools: [Tool]
+        if suppressTools {
+            visibleTools = []
+        } else if excludedToolNames.isEmpty {
+            visibleTools = toolExposureBridge.visibleTools()
+        } else {
+            visibleTools = toolExposureBridge.visibleTools().filter { !excludedToolNames.contains($0.name) }
+        }
+        let effectiveParams = params.replacingTools(visibleTools)
         let plan = IOSGenerativeUiRequestPolicy.plan(
             setting: settings.agentRuntime.generativeUi,
             messages: messages,
