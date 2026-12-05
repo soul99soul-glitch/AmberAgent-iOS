@@ -241,12 +241,29 @@ extension DesktopScheduleRunRecord {
     }
 
     @discardableResult
-    func notifyCrossDeviceHandoff(handoffId: String, sourceDeviceName: String, isReturnResult: Bool) async -> Bool {
+    func notifyCrossDeviceHandoff(
+        handoffId: String,
+        sourceDeviceName: String,
+        isReturnResult: Bool,
+        autoReturn: Bool = false
+    ) async -> Bool {
         let safeName = sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "另一台设备" : sourceDeviceName
+        let title: String
+        let body: String
+        if isReturnResult {
+            title = "来自 \(safeName) 的回复"
+            body = "已带回原对话，点击查看"
+        } else if autoReturn {
+            title = "来自 \(safeName) 的消息"
+            body = "点击查看并自动回复"
+        } else {
+            title = "来自 \(safeName) 的对话接力"
+            body = "点击继续对话"
+        }
         return await deliver(
             identifier: "amber.xdev.handoff." + handoffId,
-            title: "来自 \(safeName) 的对话接力",
-            body: isReturnResult ? "对方已返回处理结果，点击查看" : "点击继续对话",
+            title: title,
+            body: body,
             userInfo: [
                 "crossDeviceType": "handoff",
                 "handoffId": handoffId,

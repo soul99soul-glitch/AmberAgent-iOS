@@ -192,6 +192,13 @@ struct DesktopToolActivity: Equatable {
         case CrossDeviceToolNames.deviceList:
             action = ("正在查看在线设备…", "已查看在线设备")
             englishAction = ("Checking online devices…", "Checked online devices")
+        case DesktopCrossDevicePhase2ToolNames.sendToDevice:
+            let deviceName = Self.resolvedDeviceName(
+                for: string("deviceId", "targetDeviceId"),
+                fallbackName: string("deviceName", "targetDeviceName")
+            )
+            action = ("正在发给 \(deviceName)…", "已发给 \(deviceName)")
+            englishAction = ("Sending to \(deviceName)…", "Sent to \(deviceName)")
         case CrossDeviceToolNames.deviceCall:
             let deviceName = Self.resolvedDeviceName(
                 for: string("deviceId", "targetDeviceId"),
@@ -620,7 +627,7 @@ enum DesktopToolHumanDetailFormatter {
     ]
 
     private static let knownEnglishToolNames: [String] = [
-        "device_list", "device_call", "device_screen_snapshot", "device_screen_record",
+        "device_list", "send_to_device", "device_call", "device_screen_snapshot", "device_screen_record",
         "device_send_file", "handoff_to_device", "delegate_to",
         "relay_send_to_device", "relay_list_inbox", "relay_receive_item",
         "terminal_exec", "workspace_file_write", "workspace_file_read", "workspace_file_list",
@@ -657,6 +664,22 @@ enum DesktopToolHumanDetailFormatter {
         var items: [DetailItem] = []
 
         switch toolName {
+        case DesktopCrossDevicePhase2ToolNames.sendToDevice:
+            let deviceName = DesktopToolActivity.resolvedDeviceName(
+                for: str("deviceId", "targetDeviceId"),
+                fallbackName: str("deviceName", "targetDeviceName")
+            )
+            items.append(DetailItem(label: "目标设备", value: deviceName))
+            if let message = str("message") {
+                items.append(DetailItem(label: "消息内容", value: clipped(message, limit: 200)))
+            }
+            if args["includeContext"] as? Bool == true {
+                items.append(DetailItem(label: "附带背景", value: "附带当前对话近期背景"))
+            }
+            if let attachments = args["attachmentIds"] as? [String], !attachments.isEmpty {
+                items.append(DetailItem(label: "附带文件", value: "\(min(attachments.count, 4)) 个附件"))
+            }
+
         case CrossDeviceToolNames.deviceCall:
             let deviceName = DesktopToolActivity.resolvedDeviceName(
                 for: str("deviceId", "targetDeviceId"),
@@ -774,6 +797,10 @@ enum DesktopToolHumanDetailFormatter {
             }
             if let ok = obj["ok"] as? Bool {
                 if !ok { return "操作未能完成" }
+                if obj["awaitingReply"] as? Bool == true || obj["roundtripId"] != nil {
+                    let targetName = (obj["targetDeviceName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    return targetName.isEmpty ? "已发出，等待对方回复" : "已发给 \(targetName)，等待对方回复"
+                }
                 if obj["handoffId"] != nil { return "已送出对话接力" }
                 if obj["relayId"] != nil || obj["lanTicketId"] != nil { return "文件已发送" }
                 if obj["imageRef"] != nil { return "已获取屏幕画面" }

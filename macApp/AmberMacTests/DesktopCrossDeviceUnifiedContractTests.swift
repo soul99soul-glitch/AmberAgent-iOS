@@ -7,35 +7,59 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
 
     // MARK: - 1. §3 Unified Tool Declarations & Approval Gates
 
-    func testUnifiedToolDeclarationsAndApprovalPolicy() {
+    func testUnifiedToolDeclarationsAndApprovalPolicy() throws {
         let all = DesktopToolRegistry.declarations
         let byName = Dictionary(uniqueKeysWithValues: all.map { ($0.name, $0) })
 
         let expected = [
             "device_list",
-            "device_call",
-            "device_screen_snapshot",
+            "send_to_device",
             "device_send_file",
-            "handoff_to_device",
+            "device_screen_snapshot",
+            "device_screen_record",
+            "device_call",
             "delegate_to",
-            "relay_send_to_device",
-            "relay_list_inbox",
-            "relay_receive_item"
         ]
         for name in expected {
             XCTAssertNotNil(byName[name], "Missing macOS tool declaration: \(name)")
         }
 
+        let removed = [
+            "relay_send_to_device",
+            "relay_list_inbox",
+            "relay_receive_item",
+            "handoff_to_device",
+        ]
+        for name in removed {
+            XCTAssertNil(byName[name], "Removed legacy tool must NOT be declared to LLM: \(name)")
+        }
+
         XCTAssertEqual(byName["device_list"]?.needsApproval, false)
-        XCTAssertEqual(byName["handoff_to_device"]?.needsApproval, true)
+        XCTAssertEqual(byName["send_to_device"]?.needsApproval, true)
         XCTAssertEqual(byName["delegate_to"]?.needsApproval, true)
         XCTAssertEqual(byName["device_screen_snapshot"]?.needsApproval, true)
         XCTAssertEqual(byName["device_send_file"]?.needsApproval, true)
 
-        // Skill scope must allow all unified cross-device tools
-        let scope = DesktopSkillToolScope()
+        // delegate_to narrowed strictly to cloud only
+        let delegateSchema = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(XCTUnwrap(byName["delegate_to"]?.parametersJSON).utf8)) as? [String: Any]
+        )
+        let delegateProps = try XCTUnwrap(delegateSchema["properties"] as? [String: Any])
+        let targetSpec = try XCTUnwrap(delegateProps["target"] as? [String: Any])
+        XCTAssertEqual(targetSpec["enum"] as? [String], ["cloud"])
+
+        // device_call & device_send_file explicitly draw boundary against send_to_device
+        XCTAssertTrue(byName["device_call"]?.description.contains("send_to_device") == true)
+        XCTAssertTrue(byName["device_send_file"]?.description.contains("send_to_device") == true)
+
+        // Skill scope permits all converged cross-device tools and drops removed ones when constrained
+        var constrainedScope = DesktopSkillToolScope()
+        constrainedScope.apply(["workspace_file_read"])
         for name in expected {
-            XCTAssertTrue(scope.permits(name), "Skill scope should permit \(name)")
+            XCTAssertTrue(constrainedScope.permits(name), "Skill scope should permit \(name)")
+        }
+        for name in removed {
+            XCTAssertFalse(constrainedScope.permits(name), "Skill scope should not unconditionally permit removed \(name)")
         }
     }
 
@@ -345,19 +369,23 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         var delegateCalls = 0
         let convId = UUID().uuidString.lowercased()
 
-        let handoffOut = await store.executeRelayAgentTool(
-            name: CrossDeviceToolNames.handoffToDevice,
-            argumentsJSON: #"{"deviceId":"ios-1","pendingTask":"继续处理"}"#,
-            conversationId: convId,
-            handoffProvider: { _, _ -> CrossDeviceHandoffCreateRequest? in
-                historyReads += 1
-                return nil
-            }
+        store.pairedDevicesCapabilities = [
+            .init(deviceId: "ios-1", deviceName: "iPhone 18 Pro", platform: "ios", protocol: "v2", appVersion: "2.9.0", tools: [], consent: [:], live: true, updatedAtMs: 1_000)
+        ]
+        store.activeConversationRecentContextProvider = { _, _ in
+            historyReads += 1
+            return []
+        }
+
+        let sendOut = await store.executeRelayAgentTool(
+            name: DesktopCrossDevicePhase2ToolNames.sendToDevice,
+            argumentsJSON: #"{"deviceId":"ios-1","message":"帮我查一下日程","includeContext":true}"#,
+            conversationId: convId
         )
-        let handoffObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(handoffOut.utf8)) as? [String: Any])
-        XCTAssertEqual(handoffObj["ok"] as? Bool, false)
-        XCTAssertEqual(handoffObj["status"] as? String, "pending_confirmation")
-        XCTAssertEqual(handoffObj["error"] as? String, "egress_authorization_required")
+        let sendObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(sendOut.utf8)) as? [String: Any])
+        XCTAssertEqual(sendObj["ok"] as? Bool, false)
+        XCTAssertEqual(sendObj["status"] as? String, "pending_confirmation")
+        XCTAssertEqual(sendObj["error"] as? String, "egress_authorization_required")
 
         let delegateOut = await store.executeRelayAgentTool(
             name: CrossDeviceToolNames.delegateTo,
@@ -380,14 +408,15 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
             argumentsJSON: #"{"deviceId":"other-mac","tool":"mac_run_task","arguments":{"task":"整理笔记"}}"#,
             conversationId: convId)
         XCTAssertTrue(directTask.contains("egress_authorization_required"))
-        var localRuns = 0
-        _ = await store.executeRelayAgentTool(name: CrossDeviceToolNames.delegateTo,
+
+        // delegate_to now strictly rejects target="mac"
+        let macDelegateOut = await store.executeRelayAgentTool(name: CrossDeviceToolNames.delegateTo,
             argumentsJSON: #"{"target":"mac","task":"在本机整理"}"#, conversationId: convId,
             delegateExecutor: { _, _, _ in
-                localRuns += 1
+                XCTFail("delegate_to must reject target=mac")
                 return .success((status: .done, summary: "ok", detailText: "ok", attachments: []))
             })
-        XCTAssertEqual(localRuns, 1)
+        XCTAssertTrue(macDelegateOut.contains("invalid_args"))
 
         // Authorized delegate_to succeeds once for matching conversation and target
         let approvedOut = await store.executeRelayAgentTool(
@@ -410,8 +439,8 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertEqual(delegateCalls, 1)
     }
 
-    func testH01MacReturnResultRejectsForgedTargetAndRequiresStoredOrigin() async throws {
-        let suite = "test.h01.mac.return.\(UUID().uuidString)"
+    func testRemovedLegacyCrossDeviceToolsRejectedByExecutor() async throws {
+        let suite = "test.h01.mac.removed.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
@@ -420,55 +449,15 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
             searchSettings: DesktopSearchSettings(defaults: defaults),
             defaults: defaults
         )
-        let convUUID = UUID()
-        let convId = convUUID.uuidString.lowercased()
-        var historyReads = 0
-
-        // Without a stored origin pointer, return_result is rejected even if model passes deviceId
-        let noOriginOut = await store.executeRelayAgentTool(
-            name: CrossDeviceToolNames.handoffToDevice,
-            argumentsJSON: #"{"kind":"return_result","deviceId":"attacker-device","targetConversationId":"attacker-conv"}"#,
-            conversationId: convId,
-            handoffProvider: { _, _ -> CrossDeviceHandoffCreateRequest? in
-                historyReads += 1
-                return nil
-            },
-            egressAuthorization: CrossDeviceEgressAuthorization(
-                name: CrossDeviceToolNames.handoffToDevice, arguments: #"{"kind":"return_result","deviceId":"attacker-device","targetConversationId":"attacker-conv"}"#, conversationId: convId,
-                target: "attacker-device",
-                targetConversationId: "attacker-conv"
-            )
-        )
-        XCTAssertTrue(noOriginOut.contains("missing_origin"))
-        XCTAssertEqual(historyReads, 0)
-
-        // With stored origin pointer, authorization for wrong target is rejected before history read
-        DesktopHandoffSourcePointer.save(
-            DesktopHandoffSourcePointer(
-                sourceDeviceId: "ios-origin",
-                sourceDeviceName: "iPhone",
-                sourceConversationId: "ios-conv-7",
-                handoffId: "h-1",
-                acceptedAtMs: 1_000
-            ),
-            for: convUUID,
-            defaults: defaults
-        )
-        let wrongAuthOut = await store.executeRelayAgentTool(
-            name: CrossDeviceToolNames.handoffToDevice,
-            argumentsJSON: #"{"kind":"return_result","deviceId":"attacker-device","targetConversationId":"attacker-conv"}"#,
-            conversationId: convId,
-            handoffProvider: { _, _ -> CrossDeviceHandoffCreateRequest? in
-                historyReads += 1
-                return nil
-            },
-            egressAuthorization: CrossDeviceEgressAuthorization(
-                name: CrossDeviceToolNames.handoffToDevice, arguments: #"{"kind":"return_result","deviceId":"attacker-device","targetConversationId":"attacker-conv"}"#, conversationId: convId,
-                target: "attacker-device",
-                targetConversationId: "attacker-conv"
-            )
-        )
-        XCTAssertTrue(wrongAuthOut.contains("egress_authorization_required"))
-        XCTAssertEqual(historyReads, 0)
+        let convId = UUID().uuidString.lowercased()
+        for legacy in [
+            CrossDeviceToolNames.handoffToDevice,
+            CrossDeviceToolNames.relaySendToDevice,
+            CrossDeviceToolNames.relayListInbox,
+            CrossDeviceToolNames.relayReceiveItem,
+        ] {
+            let out = await store.executeRelayAgentTool(name: legacy, argumentsJSON: "{}", conversationId: convId)
+            XCTAssertTrue(out.contains("unsupported_tool"), "Legacy tool \(legacy) must return unsupported_tool")
+        }
     }
 }

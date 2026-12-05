@@ -132,6 +132,9 @@ struct DesktopRunContext: Sendable {
     let currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)?
     /// D-lite: snapshot of online paired devices with `toolSpecs` for augmenting `device_call` description.
     let onlineDevicesForToolSpecs: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot]
+    /// §4.1: Non-nil when this turn was triggered by an incoming cross-device roundtrip message.
+    /// Keeps local tools enabled while hard-stripping `send_to_device` to prevent ping-pong loops.
+    let roundtripId: String?
 
     init(conversationID: UUID, toolsEnabled: Bool, subagentsEnabled: Bool = false, approvalPolicy: DesktopApprovalPolicy? = nil,
         isDeviceToolTask: Bool = false,
@@ -148,7 +151,8 @@ struct DesktopRunContext: Sendable {
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
         resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))? = nil,
         currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)? = nil,
-        onlineDevicesForToolSpecs: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = []) {
+        onlineDevicesForToolSpecs: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = [],
+        roundtripId: String? = nil) {
         self.conversationID = conversationID; self.toolsEnabled = toolsEnabled
         self.subagentsEnabled = subagentsEnabled; self.approvalPolicy = approvalPolicy
         self.isDeviceToolTask = isDeviceToolTask
@@ -163,6 +167,7 @@ struct DesktopRunContext: Sendable {
         self.resolveEgressTarget = resolveEgressTarget
         self.currentPairedDeviceIDs = currentPairedDeviceIDs
         self.onlineDevicesForToolSpecs = onlineDevicesForToolSpecs
+        self.roundtripId = roundtripId
     }
 }
 

@@ -79,11 +79,19 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
                    info["handoffKind"] as? String != "return_result",
                    let store = workspace.cloudSelf {
                     if let existing = store.unifiedIncomingHandoffs.first(where: { $0.id == handoffId }) {
-                        _ = await workspace.continueFromHandoffInCurrentConversation(existing, autoGreet: true, switchToChatSurface: true)
+                        if existing.isUnifiedRoundtrip {
+                            _ = await workspace.ingestCrossDeviceRoundtripMessage(existing, switchToChatSurface: true)
+                        } else {
+                            _ = await workspace.continueFromHandoffInCurrentConversation(existing, autoGreet: true, switchToChatSurface: true)
+                        }
                     } else if let client = store.activeCloudClient,
                               let items = try? await client.fetchUnifiedHandoffs(),
                               let fetched = items.first(where: { $0.id == handoffId }) {
-                        _ = await workspace.continueFromHandoffInCurrentConversation(fetched, autoGreet: true, switchToChatSurface: true)
+                        if fetched.isUnifiedRoundtrip {
+                            _ = await workspace.ingestCrossDeviceRoundtripMessage(fetched, switchToChatSurface: true)
+                        } else {
+                            _ = await workspace.continueFromHandoffInCurrentConversation(fetched, autoGreet: true, switchToChatSurface: true)
+                        }
                     } else {
                         await store.refreshIncomingHandoffs()
                     }

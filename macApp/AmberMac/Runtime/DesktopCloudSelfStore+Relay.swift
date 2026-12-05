@@ -362,89 +362,174 @@ import Foundation
                 _ = await resolvedInserter?(card, conversationId)
                 return encodeResult(["relayId": meta.id])
 
-            case CrossDeviceToolNames.handoffToDevice:
-                let rawKind = (args["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let handoffKind: DesktopHandoffKind = rawKind == DesktopHandoffKind.returnResult.rawValue ? .returnResult : .continue
-                var rawDeviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                var targetConversationId: String? = nil
-                // H-01: `return_result` MUST bind strictly to the stored origin pointer (device & conversation);
-                // never allow model arguments to redirect or forge the return destination.
-                if handoffKind == .returnResult {
-                    guard let convHex = conversationId,
-                          let convUUID = UUID(uuidString: convHex),
-                          let pointer = DesktopHandoffSourcePointer.pointer(for: convUUID, defaults: defaults),
-                          !pointer.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                        return encodeResult(["ok": false, "error": "missing_origin", "message": "找不到接力来源，无法把结果带回原设备"])
-                    }
-                    rawDeviceId = pointer.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let originConv = pointer.sourceConversationId.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !originConv.isEmpty else {
-                        return encodeResult(["ok": false, "error": "missing_origin", "message": "找不到接力来源对话"])
-                    }
-                    targetConversationId = originConv
-                } else if rawDeviceId?.isEmpty != false {
-                    let otherOnline = pairedDevicesCapabilities.filter { $0.live && $0.deviceId != connection?.deviceId }
-                    if otherOnline.count == 1 {
-                        rawDeviceId = otherOnline[0].deviceId
-                    } else if otherOnline.count > 1 {
-                        return encodeResult(["ok": false, "error": "target_required", "message": "请选择一台设备接力"])
-                    }
+            case DesktopCrossDevicePhase2ToolNames.sendToDevice:
+                guard let message = (args["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !message.isEmpty else {
+                    return encodeResult(["ok": false, "error": "invalid_args", "message": "请提供要发给目标设备的明确消息内容（message）。"])
                 }
-                let targetDeviceId = (rawDeviceId?.isEmpty == false) ? rawDeviceId : nil
-                let resolvedTargetConvId = (targetConversationId?.isEmpty == false) ? targetConversationId : nil
-                let rawPending = (args["pendingTask"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let pendingTask = (rawPending?.isEmpty == false) ? rawPending : nil
-                // H-01: Require explicit host authorization bound to this conversation, scope, and target
-                // BEFORE reading local conversation history or uploading any attachments.
-                guard egressAuthorization?.consume(name: name, arguments: argumentsJSON, conversationId: conversationId,
-                    target: targetDeviceId, targetConversationId: resolvedTargetConvId, pairingDeviceId: connection?.deviceId) == true else {
+                guard let client else {
+                    return encodeResult(["ok": false, "error": "cloud_not_paired", "message": "当前尚未连接 Amber 云端，无法给其他设备发消息。"])
+                }
+                if pairedDevicesCapabilities.isEmpty {
+                    await refreshPairedDevicesCapabilities()
+                }
+                let selfId = connection?.deviceId
+                let otherPaired = pairedDevicesCapabilities.filter { $0.deviceId != selfId }
+                let deviceEntries: [[String: Any]] = otherPaired.map { dev in
+                    [
+                        "deviceId": dev.deviceId,
+                        "deviceName": dev.deviceName,
+                        "platform": dev.platform,
+                        "live": dev.live,
+                    ]
+                }
+                let explicitId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let targetDevice: DesktopCloudClient.PairedDeviceCapabilitiesSnapshot
+                if let explicitId, !explicitId.isEmpty {
+                    guard let matched = otherPaired.first(where: { $0.deviceId == explicitId }) else {
+                        return encodeResult([
+                            "ok": false,
+                            "error": "unknown_device",
+                            "message": "找不到指定的已配对设备，请从下方列表中选择精确的 deviceId 后重试。",
+                            "devices": deviceEntries
+                        ])
+                    }
+                    targetDevice = matched
+                } else if otherPaired.count == 1 {
+                    targetDevice = otherPaired[0]
+                } else if otherPaired.isEmpty {
+                    return encodeResult([
+                        "ok": false,
+                        "error": "no_paired_devices",
+                        "message": "当前账号下还没有其他已配对的设备。",
+                        "devices": []
+                    ])
+                } else {
+                    return encodeResult([
+                        "ok": false,
+                        "error": "target_required",
+                        "message": "当前配对了多台设备，请从下方列表中选择精确的 deviceId 后重试。",
+                        "devices": deviceEntries
+                    ])
+                }
+                guard let conversationId = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !conversationId.isEmpty else {
+                    return encodeResult(["ok": false, "error": "missing_conversation", "message": "请先打开一个对话再给其他设备发消息。"])
+                }
+                // H-01: Require explicit host authorization bound to this conversation and target device
+                // BEFORE reading any conversation history, uploading attachments, or posting to cloud.
+                guard egressAuthorization?.consume(
+                    name: name,
+                    arguments: argumentsJSON,
+                    conversationId: conversationId,
+                    target: targetDevice.deviceId,
+                    pairingDeviceId: selfId
+                ) == true else {
                     return encodeResult([
                         "ok": false,
                         "status": "pending_confirmation",
                         "error": "egress_authorization_required",
-                        "message": "需要确认目标设备与发送范围后，才能发送本机对话内容。"
+                        "message": "需要确认目标设备与发送内容后，才能发送给其他设备。"
                     ])
                 }
-                let baseRequest = if let handoffProvider {
-                    await handoffProvider(targetDeviceId, pendingTask)
-                } else {
-                    await activeConversationFullHandoffProvider?(targetDeviceId, pendingTask, conversationId, handoffKind)
+                let includeContext = (args["includeContext"] as? Bool) ?? false
+                let rawAttachmentIDs = ((args["attachmentIds"] as? [String]) ?? [])
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                var uploadedAttachments: [CrossDeviceHandoffAttachment] = []
+                for ref in rawAttachmentIDs.prefix(4) {
+                    let expanded = (ref as NSString).expandingTildeInPath
+                    if FileManager.default.fileExists(atPath: expanded) {
+                        let url = URL(fileURLWithPath: expanded)
+                        if let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= RelayStore.maxItemBytes {
+                            let filename = url.lastPathComponent
+                            let mimeType = Self.mimeTypeForFilename(filename)
+                            let kind = mimeType.lowercased().hasPrefix("image/") ? "image" : "file"
+                            if let meta = try? await client.createRelayItem(
+                                RelayItemCreateRequest(
+                                    kind: kind,
+                                    targetDeviceId: targetDevice.deviceId,
+                                    mimeType: mimeType,
+                                    filename: filename,
+                                    dataBase64: data.base64EncodedString(),
+                                    ttlSeconds: RelayStore.defaultTTLSeconds
+                                )
+                            ) {
+                                uploadedAttachments.append(CrossDeviceHandoffAttachment(
+                                    relayId: meta.id,
+                                    mimeType: mimeType,
+                                    name: filename
+                                ))
+                            }
+                        }
+                    } else if let existing = try? await client.getRelayItem(id: ref) {
+                        uploadedAttachments.append(CrossDeviceHandoffAttachment(
+                            relayId: existing.id,
+                            mimeType: existing.mimeType,
+                            name: existing.filename ?? "attachment"
+                        ))
+                    }
                 }
-                guard let baseRequest else {
-                    return encodeResult(["ok": false, "error": "handoff_failed", "message": "暂时无法准备对话接力内容，请重试"])
+                var handoffMessages: [CrossDeviceHandoffMessage] = []
+                var continuity: HandoffContinuityPacket? = nil
+                if includeContext {
+                    let recentContext = await activeConversationRecentContextProvider?(conversationId, 6) ?? []
+                    handoffMessages.append(contentsOf: recentContext.prefix(6))
+                    continuity = activeConversationContinuityProvider?(conversationId, String(message.prefix(1_000)))
                 }
-                let continuity = activeConversationContinuityProvider?(conversationId, pendingTask)
-                let phase2Req = DesktopPhase2HandoffCreateRequest(
-                    from: baseRequest,
-                    kind: handoffKind,
-                    targetConversationId: resolvedTargetConvId,
+                let boundedMessage = String(message.prefix(4_000))
+                handoffMessages.append(CrossDeviceHandoffMessage(
+                    role: "user",
+                    text: boundedMessage,
+                    attachments: uploadedAttachments.isEmpty ? nil : uploadedAttachments
+                ))
+                let roundtripId = "rt_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
+                let request = DesktopPhase2HandoffCreateRequest(
+                    kind: .continue,
+                    roundtripId: roundtripId,
+                    autoReturn: true,
+                    host: "local",
+                    targetDeviceId: targetDevice.deviceId,
+                    targetConversationId: nil,
+                    sourceDeviceName: DesktopCloudSelfStore.deviceName,
+                    sourceConversationId: conversationId,
+                    title: String(message.prefix(120)),
+                    summary: String(message.prefix(800)),
+                    messages: handoffMessages,
+                    pendingTask: String(message.prefix(1_000)),
                     continuity: continuity
                 )
-                guard let created = await createPhase2ConversationHandoff(phase2Req) else {
-                    return encodeResult(["ok": false, "error": "handoff_failed", "message": "暂时无法发起对话接力，请确认已连接 Amber 云端"])
+                guard let created = await createPhase2ConversationHandoff(request) else {
+                    return encodeResult(["ok": false, "error": "send_failed", "message": "暂时无法发给 \(targetDevice.deviceName)，请确认已连接 Amber 云端后重试。"])
                 }
-                return encodeResult(["handoffId": created.id, "kind": handoffKind.rawValue])
+                return encodeResult([
+                    "ok": true,
+                    "roundtripId": roundtripId,
+                    "handoffId": created.id,
+                    "targetDeviceId": targetDevice.deviceId,
+                    "targetDeviceName": targetDevice.deviceName,
+                    "awaitingReply": true
+                ])
 
             case CrossDeviceToolNames.delegateTo:
                 guard let rawTarget = (args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                      rawTarget == "mac" || rawTarget == "cloud",
+                      rawTarget == "cloud",
                       let task = (args["task"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !task.isEmpty else {
-                    return encodeResult(["ok": false, "error": "invalid_args", "message": "请提供 target（mac 或 cloud）和 task"])
+                    return encodeResult(["ok": false, "error": "invalid_args", "message": "delegate_to 仅支持 target=\"cloud\" 和非空 task；给其他已配对设备（含 Mac）发消息请使用 send_to_device。"])
                 }
-                let targetLabel = rawTarget == "mac" ? "Mac" : "云端"
                 guard let conversationId, !conversationId.isEmpty else {
                     return encodeResult(["ok": false, "error": "missing_conversation", "message": "请先打开一个对话再委派任务"])
                 }
-                // H-01: Require explicit host authorization bound to this conversation and target
+                // H-01: Require explicit host authorization bound to this conversation and cloud target
                 // BEFORE emitting delegation text.
-                guard rawTarget == "mac" || egressAuthorization?.consume(name: name, arguments: argumentsJSON,
+                guard egressAuthorization?.consume(name: name, arguments: argumentsJSON,
                     conversationId: conversationId, target: connection?.gatewayId, pairingDeviceId: connection?.deviceId) == true else {
                     return encodeResult([
                         "ok": false,
                         "status": "pending_confirmation",
                         "error": "egress_authorization_required",
-                        "message": "需要确认目标端与任务内容后，才能委派到远端执行。"
+                        "message": "需要确认目标端与任务内容后，才能委派到云端执行。"
                     ])
                 }
                 let requestId = UUID().uuidString.lowercased()
@@ -468,144 +553,6 @@ import Foundation
                 case .failure(let err):
                     return encodeResult(["ok": false, "error": "delegate_failed", "message": err.localizedDescription])
                 }
-
-            case CrossDeviceToolNames.relaySendToDevice:
-                guard let client else {
-                    return encodeResult(["ok": false, "error": "cloud_not_paired", "message": "当前未配对云端，无法使用跨端快传。"])
-                }
-                if let path = (args["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !path.isEmpty,
-                   let targetId = (args["deviceId"] as? String) ?? (args["targetDeviceId"] as? String),
-                   !targetId.isEmpty {
-                    let aliased = encodeResult(["deviceId": targetId, "path": path])
-                    return await executeRelayAgentTool(
-                        name: CrossDeviceToolNames.deviceSendFile,
-                        argumentsJSON: aliased,
-                        conversationId: conversationId,
-                        cardInserter: resolvedInserter
-                    )
-                }
-                let kind = ((args["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? "clipboard"
-                let mimeType = ((args["mimeType"] as? String) ?? (args["mime_type"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "text/plain"
-                let text = args["text"] as? String
-                let dataBase64 = (args["dataBase64"] as? String) ?? (args["data_base_64"] as? String) ?? (args["data_base64"] as? String)
-                let targetDeviceId = (args["deviceId"] as? String) ?? (args["targetDeviceId"] as? String) ?? (args["target_device_id"] as? String)
-                let targetPlatform = (args["targetPlatform"] as? String) ?? (args["target_platform"] as? String)
-                let filename = args["filename"] as? String
-                let ttlSeconds = (args["ttlSeconds"] as? Int) ?? (args["ttl_seconds"] as? Int)
-                let meta = try await client.createRelayItem(
-                    RelayItemCreateRequest(
-                        kind: kind,
-                        targetDeviceId: targetDeviceId,
-                        targetPlatform: targetPlatform,
-                        mimeType: mimeType,
-                        filename: filename,
-                        text: text,
-                        dataBase64: dataBase64,
-                        ttlSeconds: ttlSeconds
-                    )
-                )
-                let metaData = try encoder.encode(meta)
-                let metaObj = (try? JSONSerialization.jsonObject(with: metaData)) ?? [:]
-                return encodeResult(["ok": true, "relayId": meta.id, "item": metaObj])
-
-            case CrossDeviceToolNames.relayListInbox:
-                guard let client else {
-                    return encodeResult(["ok": false, "error": "cloud_not_paired", "message": "当前未配对云端，无法查看收件箱。"])
-                }
-                let since = (args["since"] as? NSNumber)?.int64Value ?? 0
-                let targetSelf = (args["targetSelf"] as? Bool) ?? (args["target_self"] as? Bool) ?? true
-                let list = try await client.listRelayItems(since: since, targetSelf: targetSelf)
-                let listData = try encoder.encode(list)
-                let listObj = (try? JSONSerialization.jsonObject(with: listData)) ?? [:]
-                return encodeResult(["ok": true, "inbox": listObj])
-
-            case CrossDeviceToolNames.relayReceiveItem:
-                // §3: NEVER put raw dataBase64 into model context! Persist locally and insert a crossDeviceCard.
-                guard let client else {
-                    return encodeResult(["ok": false, "error": "cloud_not_paired", "message": "当前未配对云端，无法接收内容。"])
-                }
-                guard let id = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
-                    return encodeResult(["ok": false, "error": "invalid_args", "message": "缺少接力条目 id"])
-                }
-                let full = try await client.getRelayItem(id: id)
-                if (args["copyToClipboard"] as? Bool) == true, let text = full.text, !text.isEmpty {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text, forType: .string)
-                }
-                let isImage = full.kind == "image" || full.mimeType.lowercased().hasPrefix("image/")
-                let receivingDevice = connection?.deviceId
-                let history = receivingDevice.map {
-                    CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: $0, now: Int64(Date().timeIntervalSince1970 * 1_000))
-                } ?? [:]
-                let isCapture = CrossDeviceScreenRelay.isCapture(id: full.id, mimeType: full.mimeType, filename: full.filename,
-                                                                 textPreview: full.textPreview, history: history)
-                var savedLocalPath: String? = nil
-                var duplicatePreview = false
-                let binary = full.dataBase64.flatMap { Data(base64Encoded: $0) }
-                    ?? (full.kind == "file" ? full.text.map { Data($0.utf8) } : nil)
-                if let decoded = binary, !decoded.isEmpty {
-                    let preferredName = full.filename ?? (isImage ? "relay-image-\(full.id.prefix(8))" : "relay-file-\(full.id.prefix(8))")
-                    savedLocalPath = Self.persistCrossDeviceMedia(data: decoded, mimeType: full.mimeType, preferredName: preferredName)
-                    if isCapture {
-                        duplicatePreview = CrossDeviceInboxCardHistory.recordScreenRelay(
-                            full.id, defaults: defaults, deviceId: receivingDevice, expiresAt: full.expiresAtMs,
-                            includesPreview: isImage && savedLocalPath?.isEmpty == false
-                        )
-                    } else if let resolvedInserter {
-                        let card = CrossDeviceCard(
-                            kind: .file,
-                            cardId: "file:in:\(full.id)",
-                            sourceDeviceId: full.sourceDeviceId,
-                            sourceDeviceName: full.sourceDeviceName,
-                            title: full.filename ?? "跨设备文件",
-                            status: .done,
-                            createdAt: full.createdAtMs,
-                            payload: CrossDeviceCardPayload(
-                                name: full.filename ?? "未命名文件",
-                                mimeType: full.mimeType,
-                                sizeBytes: full.byteSize,
-                                relayId: full.id,
-                                localPath: savedLocalPath
-                            )
-                        )
-                        if await resolvedInserter(card, conversationId) {
-                            CrossDeviceInboxCardHistory.recordRelayCard(
-                                full.id, defaults: defaults, deviceId: receivingDevice, expiresAt: full.expiresAtMs
-                            )
-                        }
-                    }
-                }
-                if full.kind == "file", !isImage {
-                    return encodeResult(["ok": true, "item": [
-                        "filename": full.filename ?? "未命名文件",
-                        "summary": full.textPreview ?? "原始文件已保存到对话卡片"
-                    ]])
-                }
-                var safeItem: [String: Any] = [
-                    "id": full.id,
-                    "kind": full.kind,
-                    "sourceDeviceId": full.sourceDeviceId,
-                    "sourceDeviceName": full.sourceDeviceName,
-                    "sourcePlatform": full.sourcePlatform,
-                    "mimeType": full.mimeType,
-                    "byteSize": full.byteSize,
-                    "createdAtMs": full.createdAtMs
-                ]
-                if let filename = full.filename { safeItem["filename"] = filename }
-                if isCapture {
-                    safeItem["processScreenshot"] = true
-                    safeItem["duplicateScreenshotPreview"] = duplicatePreview
-                }
-                if let textPreview = full.textPreview { safeItem["summary"] = textPreview }
-                if let text = full.text, !text.isEmpty, full.kind == "clipboard" || full.dataBase64 == nil {
-                    safeItem["text"] = String(text.prefix(8_000))
-                }
-                if let savedLocalPath {
-                    safeItem["localPath"] = savedLocalPath
-                    if isImage { safeItem["imageRef"] = savedLocalPath }
-                }
-                return encodeResult(["ok": true, "item": safeItem])
 
             default:
                 return encodeResult(["ok": false, "error": "unsupported_tool"])

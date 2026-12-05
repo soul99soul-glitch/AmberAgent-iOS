@@ -5,13 +5,49 @@ import Foundation
 
 enum DesktopCrossDevicePhase2ToolNames {
     static let deviceScreenRecord = "device_screen_record"
+    static let sendToDevice = "send_to_device"
 
     static let phase2UnifiedToolNames: Set<String> = [
         deviceScreenRecord,
+        sendToDevice,
+    ]
+
+    /// Cross-device messaging tools hard-stripped during an incoming cross-device roundtrip turn (§4.1).
+    static let roundtripBlockedToolNames: Set<String> = [
+        sendToDevice,
+        CrossDeviceToolNames.handoffToDevice,
+        CrossDeviceToolNames.relaySendToDevice,
     ]
 
     static func isCrossDeviceTool(_ name: String) -> Bool {
         CrossDeviceToolNames.allToolNames.contains(name) || phase2UnifiedToolNames.contains(name)
+    }
+
+    static func isEgressTool(_ name: String, arguments: String) -> Bool {
+        if name == sendToDevice { return true }
+        return CrossDeviceToolNames.isEgressTool(name, arguments: arguments)
+    }
+
+    static func egressApprovalReason(
+        for name: String,
+        arguments: String,
+        targetDeviceName: String? = nil
+    ) -> String {
+        if name == sendToDevice {
+            let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] ?? [:]
+            let targetLabel = (targetDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                ?? "另一台已配对设备"
+            let includeContext = (args["includeContext"] as? Bool) == true
+            if includeContext {
+                return "将消息及近期对话背景发给「\(targetLabel)」，对方回复后会自动带回当前对话，请确认目标与内容。"
+            }
+            return "将消息发给「\(targetLabel)」，对方回复后会自动带回当前对话，请确认目标与内容。"
+        }
+        return CrossDeviceToolNames.egressApprovalReason(
+            for: name,
+            arguments: arguments,
+            targetDeviceName: targetDeviceName
+        )
     }
 
     static func requiresSingleApproval(_ name: String, arguments: String) -> Bool {
@@ -168,6 +204,9 @@ enum DesktopHandoffKind: String, Codable, Equatable, Sendable {
 
 struct DesktopPhase2HandoffCreateRequest: Codable, Equatable, Sendable {
     var kind: String? = "continue"
+    var roundtripId: String? = nil
+    var autoReturn: Bool = false
+    var host: String? = nil
     var targetDeviceId: String? = nil
     var targetConversationId: String? = nil
     var sourceDeviceName: String
@@ -182,6 +221,9 @@ struct DesktopPhase2HandoffCreateRequest: Codable, Equatable, Sendable {
 
     init(
         kind: DesktopHandoffKind = .continue,
+        roundtripId: String? = nil,
+        autoReturn: Bool = false,
+        host: String? = nil,
         targetDeviceId: String? = nil,
         targetConversationId: String? = nil,
         sourceDeviceName: String,
@@ -194,6 +236,10 @@ struct DesktopPhase2HandoffCreateRequest: Codable, Equatable, Sendable {
         continuity: HandoffContinuityPacket? = nil
     ) {
         self.kind = kind.rawValue
+        let trimmedRoundtrip = roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.roundtripId = (trimmedRoundtrip?.isEmpty == false) ? trimmedRoundtrip : nil
+        self.autoReturn = kind == .returnResult ? false : autoReturn
+        self.host = host
         self.targetDeviceId = targetDeviceId
         self.targetConversationId = targetConversationId
         self.sourceDeviceName = sourceDeviceName
@@ -212,10 +258,17 @@ struct DesktopPhase2HandoffCreateRequest: Codable, Equatable, Sendable {
     init(
         from base: CrossDeviceHandoffCreateRequest,
         kind: DesktopHandoffKind = .continue,
+        roundtripId: String? = nil,
+        autoReturn: Bool = false,
+        host: String? = nil,
         targetConversationId: String? = nil,
         continuity: HandoffContinuityPacket? = nil
     ) {
         self.kind = kind.rawValue
+        let trimmedRoundtrip = roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.roundtripId = (trimmedRoundtrip?.isEmpty == false) ? trimmedRoundtrip : nil
+        self.autoReturn = kind == .returnResult ? false : autoReturn
+        self.host = host
         self.targetDeviceId = base.targetDeviceId
         self.targetConversationId = targetConversationId
         self.sourceDeviceName = base.sourceDeviceName
@@ -229,6 +282,145 @@ struct DesktopPhase2HandoffCreateRequest: Codable, Equatable, Sendable {
         }
         self.pendingTask = base.pendingTask
         self.continuity = continuity
+    }
+}
+
+// MARK: - §4.2 Unified Cross-Device Roundtrip Persistence (`DesktopPendingRoundtripReply`)
+
+enum DesktopRoundtripReplyState: String, Codable, Equatable, Sendable {
+    case pendingReply = "pending_reply"
+    case replying
+    case pendingReturn = "pending_return"
+    case returned
+    case failed
+
+    var isTerminal: Bool {
+        self == .returned || self == .failed
+    }
+}
+
+struct DesktopPendingRoundtripReply: Codable, Equatable, Sendable {
+    var roundtripId: String
+    var handoffId: String
+    var conversationId: String
+    var anchorMessageId: String
+    var sourceDeviceId: String
+    var sourceDeviceName: String
+    var sourceConversationId: String
+    var endpointRole: String = "cloud"
+    var pairingDeviceId: String? = nil
+    var state: DesktopRoundtripReplyState
+    var replyText: String? = nil
+    var replyAttachmentPaths: [String] = []
+    var returnAttempts: Int = 0
+    var createdAtMs: Int64
+    var expiresAtMs: Int64
+    var updatedAtMs: Int64? = nil
+    /// Distinguishes failure/cancellation notices (which settle into `.failed` once sent) from normal replies (`.returned`).
+    var isFailureNotice: Bool = false
+
+    private static let storageKey = "desktop.crossDevice.pendingRoundtripReplies.v1"
+    static let terminalRetentionMs: Int64 = 24 * 60 * 60 * 1_000
+
+    static func loadAll(
+        from defaults: UserDefaults = .standard,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+    ) -> [String: DesktopPendingRoundtripReply] {
+        guard let data = defaults.data(forKey: storageKey),
+              let decoded = try? JSONDecoder().decode([String: DesktopPendingRoundtripReply].self, from: data) else {
+            return [:]
+        }
+        return prune(decoded, nowMs: nowMs)
+    }
+
+    static func record(
+        for roundtripId: String,
+        defaults: UserDefaults = .standard,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+    ) -> DesktopPendingRoundtripReply? {
+        let key = roundtripId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return nil }
+        return loadAll(from: defaults, nowMs: nowMs)[key]
+    }
+
+    static func save(
+        _ record: DesktopPendingRoundtripReply,
+        defaults: UserDefaults = .standard,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+    ) {
+        let key = record.roundtripId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        var all = loadAll(from: defaults, nowMs: nowMs)
+        var copy = record
+        copy.roundtripId = key
+        copy.updatedAtMs = copy.updatedAtMs ?? nowMs
+        all[key] = copy
+        persist(all, to: defaults, nowMs: nowMs)
+    }
+
+    @discardableResult
+    static func update(
+        roundtripId: String,
+        defaults: UserDefaults = .standard,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1_000),
+        mutate: (inout DesktopPendingRoundtripReply) -> Void
+    ) -> DesktopPendingRoundtripReply? {
+        let key = roundtripId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return nil }
+        var all = loadAll(from: defaults, nowMs: nowMs)
+        guard var current = all[key] else { return nil }
+        mutate(&current)
+        current.updatedAtMs = nowMs
+        all[key] = current
+        persist(all, to: defaults, nowMs: nowMs)
+        return current
+    }
+
+    static func pendingReplies(
+        defaults: UserDefaults = .standard,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+    ) -> [DesktopPendingRoundtripReply] {
+        loadAll(from: defaults, nowMs: nowMs).values
+            .filter { $0.state == .pendingReply && $0.expiresAtMs > nowMs }
+            .sorted { $0.createdAtMs < $1.createdAtMs }
+    }
+
+    static func pendingReturns(
+        defaults: UserDefaults = .standard,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+    ) -> [DesktopPendingRoundtripReply] {
+        loadAll(from: defaults, nowMs: nowMs).values
+            .filter { $0.state == .pendingReturn && $0.expiresAtMs > nowMs }
+            .sorted { $0.createdAtMs < $1.createdAtMs }
+    }
+
+    private static func prune(
+        _ records: [String: DesktopPendingRoundtripReply],
+        nowMs: Int64
+    ) -> [String: DesktopPendingRoundtripReply] {
+        records.filter { _, rec in
+            let anchorTs = rec.updatedAtMs ?? rec.createdAtMs
+            if rec.state.isTerminal {
+                return (nowMs - anchorTs) < terminalRetentionMs
+            }
+            // Keep non-terminal entries up to 24h after expiration for dedup/diagnostics.
+            return (nowMs - max(rec.expiresAtMs, anchorTs)) < terminalRetentionMs
+        }
+    }
+
+    private static func persist(
+        _ records: [String: DesktopPendingRoundtripReply],
+        to defaults: UserDefaults,
+        nowMs: Int64
+    ) {
+        var pruned = prune(records, nowMs: nowMs)
+        if pruned.count > 200 {
+            let sorted = pruned.sorted { ($0.value.updatedAtMs ?? $0.value.createdAtMs) > ($1.value.updatedAtMs ?? $1.value.createdAtMs) }
+            pruned = Dictionary(uniqueKeysWithValues: sorted.prefix(200).map { ($0.key, $0.value) })
+        }
+        if let data = try? JSONEncoder().encode(pruned) {
+            defaults.set(data, forKey: storageKey)
+        }
     }
 }
 
