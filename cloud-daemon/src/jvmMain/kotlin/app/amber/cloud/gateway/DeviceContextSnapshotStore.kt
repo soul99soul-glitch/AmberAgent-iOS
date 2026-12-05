@@ -91,7 +91,13 @@ data class StoredDeviceContextSnapshot(
     val networkType: String? = null,
     val lastActiveAtMs: Long? = null,
     val activeSummary: String? = null,
-)
+) {
+    internal fun freshCalendarItems(nowEpochMs: Long): List<CalendarUpcomingItem> {
+        val calendar = domains.calendarUpcoming ?: return emptyList()
+        val calendarCapturedAt = calendar.capturedAtEpochMs ?: capturedAtEpochMs
+        return if (calendarCapturedAt >= nowEpochMs - 24 * 60 * 60 * 1000L) calendar.items else emptyList()
+    }
+}
 
 /**
  * Per-device `0600` snapshot store for iOS foreground context sharing (§3.3 B1 / X3).

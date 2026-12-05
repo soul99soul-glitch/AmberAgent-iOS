@@ -93,8 +93,7 @@ class DailyPulseTriggerSource(
 
         for (snap in snapshots) {
             val deviceLabel = CredentialRedactor.redact(snap.deviceName.ifBlank { snap.deviceId }).take(40)
-            val items = snap.domains.calendarUpcoming?.items.orEmpty()
-            for (item in items) {
+            for (item in snap.freshCalendarItems(nowEpochMs)) {
                 if (item.endMs <= item.startMs && !item.allDay) continue
                 val effectiveEndMs = if (item.endMs > item.startMs) item.endMs else item.startMs + 60_000L
                 val overlapsToday = item.startMs < dayEndMs && effectiveEndMs > dayStartMs

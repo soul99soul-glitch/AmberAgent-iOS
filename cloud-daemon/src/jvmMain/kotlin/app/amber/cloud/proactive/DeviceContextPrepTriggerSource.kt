@@ -41,14 +41,7 @@ class DeviceContextPrepTriggerSource(
             val deviceLabel = snap.deviceName.ifBlank { snap.deviceId }
 
             // 1. 会前 15–30 分钟临近日程（非全天、非高频周期会、日历域 24h 内新鲜）
-            val calendarDomain = snap.domains.calendarUpcoming
-            val calendarCapturedAt = calendarDomain?.capturedAtEpochMs ?: snap.capturedAtEpochMs
-            val calendarItems = if (calendarDomain != null && calendarCapturedAt >= nowEpochMs - CALENDAR_FRESHNESS_MAX_AGE_MS) {
-                calendarDomain.items
-            } else {
-                emptyList()
-            }
-            for (item in calendarItems) {
+            for (item in snap.freshCalendarItems(nowEpochMs)) {
                 if (item.allDay || item.routine) continue
                 val deltaMs = item.startMs - nowEpochMs
                 if (deltaMs < UPCOMING_WINDOW_MIN_MS || deltaMs > UPCOMING_WINDOW_MAX_MS) continue
@@ -126,7 +119,6 @@ class DeviceContextPrepTriggerSource(
         const val UPCOMING_WINDOW_MIN_MS = 15 * 60_000L
         const val UPCOMING_WINDOW_MAX_MS = 30 * 60_000L
         const val OVERDUE_THRESHOLD_MS = 24 * 60 * 60 * 1000L
-        const val CALENDAR_FRESHNESS_MAX_AGE_MS = 24 * 60 * 60 * 1000L
         private val WHITESPACE_REGEX = Regex("\\s+")
 
         internal fun tokenizeQueryTerms(query: String): List<String> =

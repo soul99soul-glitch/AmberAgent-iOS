@@ -1031,8 +1031,8 @@ class CloudProactiveCombo1Test {
             assertEquals(expectedBriefExpiry, storedBrief?.proactive?.expiresAtMs)
 
             // ⑤ Last calendar upload was 25h ago, followed only by heartbeats -> snapshot active, calendar prep signals == 0
-            val calUploadAt = nowMs + 10_000L
-            val futureCheckAt = calUploadAt + 25 * 3_600_000L
+            val futureCheckAt = epochMsAt(2026, 12, 7, 8, 45)
+            val calUploadAt = futureCheckAt - 25 * 3_600_000L
             val futureStartMs = futureCheckAt + 20 * 60_000L
             val futureEndMs = futureStartMs + 60 * 60_000L
             val initialCalPayload = """
@@ -1066,6 +1066,15 @@ class CloudProactiveCombo1Test {
             val stalePrepSignals = kernel.deviceContextPrepTriggerSource.pollAll(futureCheckAt)
                 .filterIsInstance<ProactiveTriggerSignal.UpcomingEventPrepSignal>()
             assertTrue(stalePrepSignals.isEmpty(), "日历域超过 24 小时未重新上传时，心跳续命不得产出新的会前信号")
+            assertTrue(kernel.dailyPulseTriggerSource.pollAll(futureCheckAt).isEmpty(), "晨报也不得由过期日历触发")
+            val refreshedCalPayload = initialCalPayload.replace("\"capturedAtEpochMs\": $calUploadAt", "\"capturedAtEpochMs\": $futureCheckAt")
+            assertIs<app.amber.cloud.gateway.DeviceContextSnapshotStore.PutResult.Stored>(
+                kernel.gatewayState.deviceContextStore.putRawJson(device, refreshedCalPayload.toByteArray(), futureCheckAt)
+            )
+            val refreshedPulse = assertIs<ProactiveTriggerSignal.ClockCronSignal>(
+                kernel.dailyPulseTriggerSource.pollAll(futureCheckAt).single()
+            )
+            assertEquals("VENICE 终版确认", refreshedPulse.calendarEvents.single().summary)
 
             // ⑦ Legacy ProactiveEventMeta JSON without expiresAtMs deserializes cleanly
             val legacyMeta = json.decodeFromString<app.amber.cloud.orchestration.ProactiveEventMeta>(
