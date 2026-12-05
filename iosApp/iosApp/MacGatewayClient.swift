@@ -399,6 +399,22 @@ struct IOSDeviceContextSnapshotPayload: Encodable, Equatable, Sendable {
         var startMs: Int64
         var endMs: Int64
         var allDay: Bool
+        var routine: Bool? = nil
+
+        private enum CodingKeys: String, CodingKey {
+            case title, startMs, endMs, allDay, routine
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(title, forKey: .title)
+            try container.encode(startMs, forKey: .startMs)
+            try container.encode(endMs, forKey: .endMs)
+            try container.encode(allDay, forKey: .allDay)
+            if routine == true {
+                try container.encode(true, forKey: .routine)
+            }
+        }
     }
 
     struct CalendarDomain: Encodable, Equatable, Sendable {

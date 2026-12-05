@@ -44,6 +44,9 @@ enum AgentNotesWallBuilder {
         return UUID(uuidString: clean) != nil ? clean.lowercased() : nil
     }
 
+    private nonisolated static let legacyPrepCardTTLMs: Int64 = 2 * 3_600_000
+    private nonisolated static let cloudCardMaxAgeMs: Int64 = 7 * 86_400_000
+
     /// Projects persisted agent notes (local wake/cron/heartbeat + `leave_note`) and Cloud Proactive
     /// messages into a unified, warm human-readable Notes wall:
     /// - Promotes the top pinned or unread note to `focusNote` (full-width editorial postcard)
@@ -55,7 +58,8 @@ enum AgentNotesWallBuilder {
         cloudProactiveFeedbackBySignalId: [String: CloudProactiveFeedbackAction] = [:],
         mainConversationId: String = "",
         mainPersonaName: String = AgentSoulStore.defaultDisplayName,
-        specialistBots: [SpecialistBot] = []
+        specialistBots: [SpecialistBot] = [],
+        nowMs: Int64 = Int64((Date().timeIntervalSince1970 * 1_000).rounded())
     ) -> NotesWallProjection {
         let resolvedMainName = mainPersonaName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
             ?? AgentSoulStore.defaultDisplayName
@@ -149,6 +153,20 @@ enum AgentNotesWallBuilder {
                 if let updated = event.updatedAtMs, updated > 0 { return updated }
                 return 0
             }()
+
+            if !isPinned {
+                if let expiresAtMs = event.proactive?.expiresAtMs {
+                    if nowMs >= expiresAtMs { continue }
+                } else if let topicKey = event.proactive?.topicKey,
+                          topicKey.hasPrefix("prep:event:"),
+                          createdAtMs > 0,
+                          nowMs > createdAtMs + legacyPrepCardTTLMs {
+                    continue
+                }
+                if createdAtMs > 0, nowMs > createdAtMs + cloudCardMaxAgeMs {
+                    continue
+                }
+            }
 
             allEntries.append(
                 NotesWallEntry(

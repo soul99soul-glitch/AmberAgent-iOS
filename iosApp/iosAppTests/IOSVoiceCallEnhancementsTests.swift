@@ -433,9 +433,9 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         let digest = VoiceCallPostCallExtractor.extractLocally(from: entries)
         XCTAssertFalse(digest.summaryPoints.isEmpty)
         XCTAssertLessThanOrEqual(digest.summaryPoints.count, 4)
-        XCTAssertTrue(digest.todos.contains { $0.contains("买猫粮") })
-        XCTAssertTrue(digest.todos.contains { $0.contains("张总") })
-        XCTAssertFalse(digest.todos.contains { $0.contains("牛奶") })
+        XCTAssertTrue(digest.todos.contains { $0.title.contains("买猫粮") && $0.explicit })
+        XCTAssertTrue(digest.todos.contains { $0.title.contains("张总") && !$0.explicit })
+        XCTAssertFalse(digest.todos.contains { $0.title.contains("牛奶") })
         XCTAssertTrue(digest.memories.contains { $0.content.contains("美式") && $0.content.contains("加糖") })
 
         // Verify JSON parser handles fenced/wrapped JSON cleanly.
@@ -453,14 +453,20 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         let todoStore = PersonalTodoStore(storageFileURL: tempFile)
 
         let firstSaved = VoiceCallPostCallDigestCoordinator.persistTodos(
-            ["买猫粮", "给张总发项目进度邮件"],
+            [
+                VoiceCallPostCallTodoCandidate(title: "买猫粮", explicit: true),
+                VoiceCallPostCallTodoCandidate(title: "给张总发项目进度邮件", explicit: false),
+            ],
             conversationId: "conv-1",
             todoStore: todoStore
         )
         XCTAssertEqual(firstSaved.count, 2)
 
         let secondSaved = VoiceCallPostCallDigestCoordinator.persistTodos(
-            ["买猫粮！", "给张总发项目进度邮件"],
+            [
+                VoiceCallPostCallTodoCandidate(title: "买猫粮！", explicit: true),
+                VoiceCallPostCallTodoCandidate(title: "给张总发项目进度邮件", explicit: false),
+            ],
             conversationId: "conv-1",
             todoStore: todoStore
         )
@@ -493,6 +499,147 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertEqual(card?.summaryPoints, ["确认偏好无糖美式", "记录待办买猫粮"])
         XCTAssertEqual(card?.extractedTodos, ["买猫粮"])
         XCTAssertEqual(card?.extractedMemories, ["用户喝美式不加糖"])
+    }
+
+    func testPostCallExtractorFiltersCasualRememberAndInterrogativesAndSplitsExplicitVsSuggested() throws {
+        // ① Casual "我记得…" chat must yield 0 todos and 0 suggestions.
+        let casualRemember = VoiceCallPostCallExtractor.extractLocally(from: [
+            .init(
+                id: "c1",
+                isUser: true,
+                text: "我记得第一个应该是建隆,然后是乾德,然后是开宝,然后是太平兴国,后边我就不记得了",
+                timestampLabel: "10:00"
+            )
+        ])
+        XCTAssertTrue(casualRemember.todos.isEmpty)
+
+        // ② Interrogatives with or without question mark must yield 0 todos/suggestions.
+        let questionWithMark = VoiceCallPostCallExtractor.extractLocally(from: [
+            .init(id: "q1", isUser: true, text: "你记得雍熙跟太平兴国之间的是什么？", timestampLabel: "10:01")
+        ])
+        XCTAssertTrue(questionWithMark.todos.isEmpty)
+
+        let questionWithoutMark = VoiceCallPostCallExtractor.extractLocally(from: [
+            .init(id: "q2", isUser: true, text: "你记得雍熙跟太平兴国之间的是什么", timestampLabel: "10:02")
+        ])
+        XCTAssertTrue(questionWithoutMark.todos.isEmpty)
+
+        let triggeredQuestions = VoiceCallPostCallExtractor.extractLocally(from: [
+            .init(id: "q3", isUser: true, text: "待会儿提醒我开会吗？明天要干什么", timestampLabel: "10:03")
+        ])
+        XCTAssertTrue(triggeredQuestions.todos.isEmpty)
+
+        // ③ Explicit directive -> 1 .todo containing "给王总回电话".
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice-p0a-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let explicitStore = PersonalTodoStore(storageFileURL: tempDir.appendingPathComponent("explicit.json"))
+        let explicitDigest = VoiceCallPostCallExtractor.extractLocally(from: [
+            .init(id: "e1", isUser: true, text: "明天下午三点提醒我给王总回电话", timestampLabel: "10:04")
+        ])
+        XCTAssertEqual(explicitDigest.todos.count, 1)
+        XCTAssertTrue(explicitDigest.todos[0].explicit)
+        XCTAssertTrue(explicitDigest.todos[0].title.contains("给王总回电话"))
+        _ = VoiceCallPostCallDigestCoordinator.persistTodos(
+            explicitDigest.todos,
+            conversationId: "conv-p0a",
+            todoStore: explicitStore
+        )
+        XCTAssertEqual(explicitStore.list().filter { $0.kind == .todo }.count, 1)
+        XCTAssertEqual(explicitStore.list().filter { $0.kind == .suggested }.count, 0)
+        XCTAssertTrue(explicitStore.list().first?.title.contains("给王总回电话") == true)
+
+        // ④ Implicit phrasing -> 1 .suggested, 0 .todo.
+        let implicitStore = PersonalTodoStore(storageFileURL: tempDir.appendingPathComponent("implicit.json"))
+        let implicitDigest = VoiceCallPostCallExtractor.extractLocally(from: [
+            .init(id: "i1", isUser: true, text: "下周要去京东门诊体检", timestampLabel: "10:05")
+        ])
+        XCTAssertEqual(implicitDigest.todos.count, 1)
+        XCTAssertFalse(implicitDigest.todos[0].explicit)
+        _ = VoiceCallPostCallDigestCoordinator.persistTodos(
+            implicitDigest.todos,
+            conversationId: "conv-p0a",
+            todoStore: implicitStore
+        )
+        XCTAssertEqual(implicitStore.list().filter { $0.kind == .suggested }.count, 1)
+        XCTAssertEqual(implicitStore.list().filter { $0.kind == .todo }.count, 0)
+        XCTAssertEqual(implicitStore.list().first?.note, "来自语音通话，待你确认")
+
+        // maxTodos cap is 2.
+        let cappedDigest = VoiceCallPostCallExtractor.extractLocally(from: [
+            .init(id: "m1", isUser: true, text: "提醒我交水电费。提醒我寄快递。提醒我预约洗牙。", timestampLabel: "10:06")
+        ])
+        XCTAssertEqual(cappedDigest.todos.count, 2)
+    }
+
+    func testPostCallDigestDeduplicatesRecentCompletedTodosAndCallsAuxSummarizerOnce() async throws {
+        // ⑤ Completed todo from 3 days ago blocks duplicate re-creation within 14 days.
+        let nowMs: Int64 = 1_800_000_000_000
+        let threeDaysAgoMs = nowMs - 3 * 86_400_000
+        var clockMs = threeDaysAgoMs
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice-p0a-dedup-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let todoStore = PersonalTodoStore(
+            storageFileURL: dir.appendingPathComponent("todos.json"),
+            clock: { clockMs }
+        )
+        let prior = try todoStore.add(title: "给王总回电话", kind: .todo)
+        _ = todoStore.setCompleted(id: prior.id, completed: true)
+
+        clockMs = nowMs
+        let digest = VoiceCallPostCallExtractor.extractLocally(from: [
+            .init(id: "d1", isUser: true, text: "明天下午三点提醒我给王总回电话", timestampLabel: "10:10")
+        ])
+        let added = VoiceCallPostCallDigestCoordinator.persistTodos(
+            digest.todos,
+            conversationId: "conv-dedup",
+            todoStore: todoStore,
+            nowMs: nowMs
+        )
+        XCTAssertTrue(added.isEmpty)
+        XCTAssertEqual(todoStore.list().count, 1)
+
+        // ⑥ auxSummarizer is still invoked exactly once during runPostCallDigest.
+        let settings = makeIsolatedSettingsStore()
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let store = IOSConversationStore(baseDirectory: dir)
+        await store.bootstrap()
+        viewModel.conversationStore = store
+        viewModel.reloadFromStore()
+        let callConversation = viewModel.currentRun.state
+        let summaryInfo = try XCTUnwrap(
+            viewModel.appendVoiceCallSummaryMarker(
+                durationSeconds: 30,
+                turnCount: 1,
+                voiceCallId: "call-aux-once",
+                in: callConversation
+            )
+        )
+        _ = await summaryInfo.persistence.value
+
+        var auxCallCount = 0
+        let outcome = await VoiceCallPostCallDigestCoordinator.runPostCallDigest(
+            callId: "call-aux-once",
+            summaryMessageId: summaryInfo.messageId,
+            entries: [
+                .init(id: "a1", isUser: true, text: "明天下午三点提醒我买咖啡豆", timestampLabel: "10:11"),
+                .init(id: "a2", isUser: false, text: "好的，已帮你记下。", timestampLabel: "10:11")
+            ],
+            conversationId: nil,
+            conversation: callConversation,
+            viewModel: viewModel,
+            sharedSettings: settings,
+            todoStore: todoStore,
+            allowsGlobalMemory: false,
+            auxSummarizer: { _ in
+                auxCallCount += 1
+                return #"{"summary_points":["确认购买咖啡豆"]}"#
+            }
+        )
+        XCTAssertEqual(auxCallCount, 1)
+        XCTAssertEqual(outcome.summaryPoints, ["确认购买咖啡豆"])
     }
 
     // MARK: - 1 & 4. VoiceCallSession Integration (Verbal Approval Sync + In-Call Image Handoff)
