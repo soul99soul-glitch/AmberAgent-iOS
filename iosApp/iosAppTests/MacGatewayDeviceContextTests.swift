@@ -1,3 +1,4 @@
+import EventKit
 import XCTest
 @testable import iosApp
 
@@ -281,5 +282,133 @@ final class MacGatewayDeviceContextTests: XCTestCase {
         )
         XCTAssertEqual(payload.ttlSeconds, 86_400, "默认 TTL 应为 24 小时，避免跨夜过期导致次日晨报漏发")
         XCTAssertEqual(payload.domains?.calendarUpcoming?.items.count, 2, "同一起始时间的重复日历副本应去重为 1 条，次日例会保留")
+    }
+
+    func testCalendarItemDispositionFiltersCanceledDeclinedAndMarksRoutine() {
+        // Canceled event -> excluded
+        let canceled = MacGatewayStore.calendarItemDisposition(
+            status: .canceled,
+            currentUserDeclined: false,
+            hasRecurrence: false,
+            isDetached: false,
+            frequency: nil,
+            interval: 1
+        )
+        XCTAssertFalse(canceled.include)
+
+        // Declined by current user -> excluded
+        let declined = MacGatewayStore.calendarItemDisposition(
+            status: .confirmed,
+            currentUserDeclined: true,
+            hasRecurrence: true,
+            isDetached: false,
+            frequency: .daily,
+            interval: 1
+        )
+        XCTAssertFalse(declined.include)
+
+        // Daily recurring -> included, routine=true
+        let daily = MacGatewayStore.calendarItemDisposition(
+            status: .confirmed,
+            currentUserDeclined: false,
+            hasRecurrence: true,
+            isDetached: false,
+            frequency: .daily,
+            interval: 1
+        )
+        XCTAssertTrue(daily.include)
+        XCTAssertTrue(daily.routine)
+
+        // Weekly / biweekly recurring -> included, routine=true
+        let biweekly = MacGatewayStore.calendarItemDisposition(
+            status: .none,
+            currentUserDeclined: false,
+            hasRecurrence: true,
+            isDetached: false,
+            frequency: .weekly,
+            interval: 2
+        )
+        XCTAssertTrue(biweekly.include)
+        XCTAssertTrue(biweekly.routine)
+
+        // Detached occurrence of a recurring meeting -> included, routine=false
+        let detached = MacGatewayStore.calendarItemDisposition(
+            status: .confirmed,
+            currentUserDeclined: false,
+            hasRecurrence: true,
+            isDetached: true,
+            frequency: .daily,
+            interval: 1
+        )
+        XCTAssertTrue(detached.include)
+        XCTAssertFalse(detached.routine)
+
+        // Monthly recurring -> included, routine=false
+        let monthly = MacGatewayStore.calendarItemDisposition(
+            status: .confirmed,
+            currentUserDeclined: false,
+            hasRecurrence: true,
+            isDetached: false,
+            frequency: .monthly,
+            interval: 1
+        )
+        XCTAssertTrue(monthly.include)
+        XCTAssertFalse(monthly.routine)
+
+        // Weekly interval 3 -> included, routine=false
+        let everyThreeWeeks = MacGatewayStore.calendarItemDisposition(
+            status: .confirmed,
+            currentUserDeclined: false,
+            hasRecurrence: true,
+            isDetached: false,
+            frequency: .weekly,
+            interval: 3
+        )
+        XCTAssertTrue(everyThreeWeeks.include)
+        XCTAssertFalse(everyThreeWeeks.routine)
+
+        // One-off meeting -> included, routine=false
+        let oneOff = MacGatewayStore.calendarItemDisposition(
+            status: .confirmed,
+            currentUserDeclined: false,
+            hasRecurrence: false,
+            isDetached: false,
+            frequency: nil,
+            interval: 1
+        )
+        XCTAssertTrue(oneOff.include)
+        XCTAssertFalse(oneOff.routine)
+    }
+
+    func testAssembleDeviceContextSnapshotPreservesAndSelectivelyEncodesRoutine() throws {
+        let now = Date(timeIntervalSince1970: 1_796_200_000)
+        let startMs: Int64 = 1_796_201_200_000
+        let payload = MacGatewayStore.assembleDeviceContextSnapshot(
+            deviceId: "ios-routine",
+            calendarItems: [
+                .init(title: "Q2/Q5 背屏 AI 应用卡日会", startMs: startMs, endMs: startMs + 1_800_000, allDay: false, routine: true),
+                .init(title: "VENICE 终版确认", startMs: startMs + 3_600_000, endMs: startMs + 5_400_000, allDay: false, routine: false),
+                .init(title: "季度复盘", startMs: startMs + 7_200_000, endMs: startMs + 10_800_000, allDay: false, routine: nil),
+            ],
+            reminderItems: nil,
+            artifactRecords: nil,
+            now: now
+        )
+
+        let assembledItems = try XCTUnwrap(payload.domains?.calendarUpcoming?.items)
+        XCTAssertEqual(assembledItems.count, 3)
+        XCTAssertEqual(assembledItems[0].routine, true)
+        XCTAssertNil(assembledItems[1].routine)
+        XCTAssertNil(assembledItems[2].routine)
+
+        let encoded = try JSONEncoder().encode(payload)
+        let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let domains = try XCTUnwrap(root["domains"] as? [String: Any])
+        let calendar = try XCTUnwrap(domains["calendarUpcoming"] as? [String: Any])
+        let rawItems = try XCTUnwrap(calendar["items"] as? [[String: Any]])
+        XCTAssertEqual(rawItems.count, 3)
+        XCTAssertEqual(rawItems[0]["routine"] as? Bool, true)
+        XCTAssertNil(rawItems[1]["routine"], "routine=false must omit the routine key for old-cloud compatibility")
+        XCTAssertNil(rawItems[2]["routine"], "routine=nil must omit the routine key for old-cloud compatibility")
     }
 }

@@ -382,7 +382,7 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         XCTAssertEqual(p3.activeItems.count, 0)
 
         // Clear completed cleans recap
-        let cleared = store.clearCompleted(completedExternalIdsToDismiss: p3.completedExternalIdsInView)
+        let cleared = store.clearCompleted(completedExternalIdsToDismiss: p3.completedExternalIdsToDismiss)
         XCTAssertEqual(cleared, 2)
         let p4 = PersonalTasksInboxBuilder.buildProjection(todoState: store.state, unifiedGroups: groups)
         XCTAssertTrue(p4.recentDoneItems.isEmpty)
@@ -471,7 +471,8 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
             notesState: reloaded.state,
             cloudProactiveEvents: [cloudEvent],
             mainPersonaName: "Amber",
-            specialistBots: [financeBot]
+            specialistBots: [financeBot],
+            nowMs: nowMs + 10_000
         )
         XCTAssertEqual(projection.unreadCount, 2)
         // Newest unread cloud card promoted to focusNote, bot note in grid
@@ -487,7 +488,8 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
             notesState: reloaded.state,
             cloudProactiveEvents: [cloudEvent],
             mainPersonaName: "Amber",
-            specialistBots: [financeBot]
+            specialistBots: [financeBot],
+            nowMs: nowMs + 10_000
         )
         XCTAssertEqual(afterArchive.unreadCount, 1)
         XCTAssertEqual(afterArchive.focusNote?.authorName, "管钱助手")
@@ -689,7 +691,8 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         // Legacy event without createdAtMs must keep createdAtMs == 0 (never event.seq -> "1/1").
         let initial = AgentNotesWallBuilder.buildProjection(
             notesState: notesStore.state,
-            cloudProactiveEvents: gateway.cloudDialogueEvents
+            cloudProactiveEvents: gateway.cloudDialogueEvents,
+            nowMs: 1_796_000_060_000
         )
         XCTAssertEqual(initial.focusNote?.rawId, "prep_ev_abc123")
         let legacyEntry = try XCTUnwrap(initial.gridNotes.first(where: { $0.rawId == "brief_2026-11-29" }))
@@ -720,7 +723,8 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         let reloadedNotes = AgentNotesStore(storageFileURL: notesFile)
         let afterResync = AgentNotesWallBuilder.buildProjection(
             notesState: reloadedNotes.state,
-            cloudProactiveEvents: [legacyEvent, prepEvent]
+            cloudProactiveEvents: [legacyEvent, prepEvent],
+            nowMs: 1_796_000_060_000
         )
         XCTAssertNil(afterResync.findById("cloud:prep_ev_abc123"), "已删除的主动留言重新同步后不得复活")
         XCTAssertEqual(afterResync.focusNote?.rawId, "brief_2026-11-29")
@@ -817,5 +821,370 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
             ["帮我整理今天的安排", "好的，已为你整理。"],
             "重启 App 后已删除的旧语音碎片气泡不得复活"
         )
+    }
+
+    // MARK: - 5. P0-B Tasks Time Window & P0-D Notes Wall Expiration
+
+    func testTaskInboxProjectionAppliesTimeWindowsAndLimits() throws {
+        XCTAssertEqual(TaskInboxProjection.recentDoneCompactLimit, 3)
+
+        let nowMs: Int64 = 1_796_436_000_000 // 2026-12-05
+        let dayMs: Int64 = 86_400_000
+        let dateAt: (Int64) -> Date = { offsetDays in
+            Date(timeIntervalSince1970: TimeInterval(nowMs - offsetDays * dayMs) / 1_000)
+        }
+
+        // ① Personal completed items: 8d old hidden unless pinned; 5d old kept.
+        var todoItems: [PersonalTodoItem] = [
+            PersonalTodoItem(
+                id: "todo-active",
+                title: "提交本周复盘",
+                kind: .todo,
+                createdAtMs: nowMs - 20 * dayMs,
+                updatedAtMs: nowMs - 20 * dayMs
+            ),
+            PersonalTodoItem(
+                id: "done-8d-unpinned",
+                title: "八天前完成的普通项",
+                kind: .done,
+                completed: true,
+                pinned: false,
+                createdAtMs: nowMs - 9 * dayMs,
+                updatedAtMs: nowMs - 8 * dayMs,
+                completedAtMs: nowMs - 8 * dayMs
+            ),
+            PersonalTodoItem(
+                id: "done-8d-pinned",
+                title: "八天前完成的置顶项",
+                kind: .done,
+                completed: true,
+                pinned: true,
+                createdAtMs: nowMs - 9 * dayMs,
+                updatedAtMs: nowMs - 8 * dayMs,
+                completedAtMs: nowMs - 8 * dayMs
+            ),
+            PersonalTodoItem(
+                id: "done-5d",
+                title: "五天前完成的项",
+                kind: .done,
+                completed: true,
+                pinned: false,
+                createdAtMs: nowMs - 5 * dayMs,
+                updatedAtMs: nowMs - 5 * dayMs,
+                completedAtMs: nowMs - 5 * dayMs
+            ),
+        ]
+
+        // ③ 9 recent suggestions (mix of .suggested & intentCandidate) + 1 old (8d) suggestion -> max 5 visible, 8d hidden.
+        for idx in 1...6 {
+            todoItems.append(
+                PersonalTodoItem(
+                    id: "sug-recent-\(idx)",
+                    title: "近期建议 \(idx)",
+                    kind: .suggested,
+                    createdAtMs: nowMs - Int64(idx) * 3_600_000,
+                    updatedAtMs: nowMs - Int64(idx) * 3_600_000
+                )
+            )
+        }
+        todoItems.append(
+            PersonalTodoItem(
+                id: "sug-old-8d",
+                title: "八天前的旧建议",
+                kind: .suggested,
+                createdAtMs: nowMs - 8 * dayMs,
+                updatedAtMs: nowMs - 8 * dayMs
+            )
+        )
+
+        let intentCandidates: [AmberIntentCandidate] = [
+            AmberIntentCandidate(
+                id: "ic-1",
+                title: "意图建议 1",
+                sourceQuote: "回头看看",
+                suggestedKind: .actionTodo,
+                suggestedPrompt: "检查",
+                createdAt: dateAt(1)
+            ),
+            AmberIntentCandidate(
+                id: "ic-2",
+                title: "意图建议 2",
+                sourceQuote: "下周处理",
+                suggestedKind: .actionTodo,
+                suggestedPrompt: "检查",
+                createdAt: dateAt(2)
+            ),
+            AmberIntentCandidate(
+                id: "ic-3",
+                title: "意图建议 3",
+                sourceQuote: "再确认一下",
+                suggestedKind: .actionTodo,
+                suggestedPrompt: "检查",
+                createdAt: dateAt(3)
+            ),
+            AmberIntentCandidate(
+                id: "ic-old-8d",
+                title: "八天前的意图建议",
+                sourceQuote: "旧对话",
+                suggestedKind: .actionTodo,
+                suggestedPrompt: "检查",
+                createdAt: dateAt(8)
+            ),
+        ]
+
+        // ② External tasks: 35d failed hidden; 5d failed kept; 2d completed kept; 4d completed hidden; running & waiting unaffected.
+        let oldFailedCloud = AmberUnifiedTaskItem(
+            id: "cloud:failed-11-1",
+            title: "十一月一号失败的云端任务",
+            subtitle: "执行失败",
+            statusText: "失败",
+            phase: .needsAttention,
+            ownership: .delegated,
+            updatedAt: dateAt(0),
+            terminalAt: dateAt(35),
+            source: .cloudTask("failed-11-1")
+        )
+        let recentFailedCloud = AmberUnifiedTaskItem(
+            id: "cloud:failed-5d",
+            title: "五天前失败的云端任务",
+            subtitle: "超时",
+            statusText: "失败",
+            phase: .timedOutOrFailedTerminal,
+            ownership: .delegated,
+            updatedAt: dateAt(5),
+            source: .cloudTask("failed-5d")
+        )
+        let waitingApproval = AmberUnifiedTaskItem(
+            id: "mac:waiting-10d",
+            title: "等待确认的旧审批",
+            subtitle: "待确认",
+            statusText: "执行中断",
+            phase: .needsAttention,
+            ownership: .delegated,
+            updatedAt: dateAt(10),
+            decisionPrompt: "是否继续执行？",
+            source: .gatewayBoardItem("waiting-10d")
+        )
+        let runningLong = AmberUnifiedTaskItem(
+            id: "cloud:running-10d",
+            title: "长期运行中的任务",
+            subtitle: "执行中",
+            statusText: "进行中",
+            phase: .running,
+            ownership: .delegated,
+            updatedAt: dateAt(10),
+            source: .cloudTask("running-10d")
+        )
+        let doneTwoDays = AmberUnifiedTaskItem(
+            id: "cloud:done-2d",
+            title: "两天前成功的外部任务",
+            subtitle: "已完成",
+            statusText: "已完成",
+            phase: .completed,
+            ownership: .delegated,
+            updatedAt: dateAt(2),
+            resultText: "已完成汇总",
+            source: .cloudTask("done-2d")
+        )
+        let doneFourDays = AmberUnifiedTaskItem(
+            id: "cloud:done-4d",
+            title: "四天前成功的外部任务",
+            subtitle: "已完成",
+            statusText: "已完成",
+            phase: .completed,
+            ownership: .delegated,
+            updatedAt: dateAt(0),
+            terminalAt: dateAt(4),
+            resultText: "已完成汇总",
+            source: .cloudTask("done-4d")
+        )
+        let cancelled = [7, 8].map { days in
+            AmberUnifiedTaskItem(
+                id: "cloud:cancelled-\(days)d",
+                title: "已取消的云端任务 \(days)",
+                subtitle: "已停止",
+                statusText: "已取消",
+                phase: .cancelled,
+                ownership: .delegated,
+                updatedAt: dateAt(0),
+                terminalAt: dateAt(Int64(days)),
+                source: .cloudTask("cancelled-\(days)d")
+            )
+        }
+
+        let groups = AmberUnifiedTaskBuilder.Groups(
+            needsAttention: [oldFailedCloud, recentFailedCloud, waitingApproval],
+            running: [runningLong],
+            scheduled: [],
+            recent: [doneTwoDays, doneFourDays] + cancelled
+        )
+
+        let projection = PersonalTasksInboxBuilder.buildProjection(
+            todoState: PersonalTodoState(items: todoItems),
+            intentCandidates: intentCandidates,
+            unifiedGroups: groups,
+            nowMs: nowMs
+        )
+
+        // ① Personal completed window & pinned exemption
+        let doneIds = Set(projection.recentDoneItems.map(\.rawId))
+        XCTAssertFalse(doneIds.contains("done-8d-unpinned"))
+        XCTAssertTrue(doneIds.contains("done-8d-pinned"))
+        XCTAssertTrue(doneIds.contains("done-5d"))
+
+        // ② External task windows
+        let activeIds = Set(projection.activeItems.map(\.id))
+        XCTAssertFalse(activeIds.contains("cloud:failed-11-1"))
+        XCTAssertTrue(activeIds.contains("cloud:failed-5d"))
+        XCTAssertTrue(activeIds.contains("mac:waiting-10d"))
+        XCTAssertTrue(activeIds.contains("cloud:running-10d"))
+        XCTAssertTrue(doneIds.contains("cloud:done-2d"))
+        XCTAssertFalse(doneIds.contains("cloud:done-4d"))
+        XCTAssertTrue(doneIds.contains("cloud:cancelled-7d"))
+        XCTAssertFalse(doneIds.contains("cloud:cancelled-8d"))
+        XCTAssertEqual(projection.completedExternalIdsToDismiss, ["cloud:done-2d", "cloud:done-4d"])
+        let onlyHiddenCompletion = PersonalTasksInboxBuilder.buildProjection(
+            todoState: PersonalTodoState(),
+            unifiedGroups: .init(recent: [doneFourDays]),
+            nowMs: nowMs
+        )
+        XCTAssertTrue(onlyHiddenCompletion.recentDoneItems.isEmpty)
+        XCTAssertTrue(onlyHiddenCompletion.hasCompletedToClear)
+
+        // ③ Suggestions capped at 5 and 8d old hidden
+        XCTAssertEqual(projection.suggestedItems.count, 5)
+        XCTAssertFalse(projection.suggestedItems.contains { $0.rawId == "sug-old-8d" || $0.rawId == "ic-old-8d" })
+
+        // ④ Filtering a terminal failure only changes which cards are visible.
+        XCTAssertEqual(projection.activeItems.count, 4) // todo-active + failed-5d + waiting-10d + running-10d
+        XCTAssertEqual(projection.badgeCount, 5)
+        XCTAssertEqual(projection.needsAttentionCount, 3)
+    }
+
+    func testAgentNotesWallProjectionExpiresStaleCloudCardsAndPreservesPinnedAndLocalNotes() throws {
+        let nowMs: Int64 = 1_796_436_000_000
+        let hourMs: Int64 = 3_600_000
+        let dayMs: Int64 = 86_400_000
+
+        // Verify MacGatewayCloudProactiveMeta backward/forward Codable compatibility for expiresAtMs.
+        let legacyMetaJSON = Data(#"{"signalId":"s1","topicKey":"prep:event:1","category":"EXTERNAL_SENSOR","title":"旧卡"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(MacGatewayCloudProactiveMeta.self, from: legacyMetaJSON)
+        XCTAssertNil(decodedLegacy.expiresAtMs)
+
+        let freshMetaJSON = Data(#"{"signalId":"s2","topicKey":"prep:event:2","category":"EXTERNAL_SENSOR","title":"新卡","expiresAtMs":1796440000000}"#.utf8)
+        let decodedFresh = try JSONDecoder().decode(MacGatewayCloudProactiveMeta.self, from: freshMetaJSON)
+        XCTAssertEqual(decodedFresh.expiresAtMs, 1_796_440_000_000)
+
+        // 3 legacy prep:event cards created 15–18h ago with no expiresAtMs -> 0 visible, unreadCount == 0.
+        let stalePrepEvents: [MacGatewayCloudDialogueEvent] = [15, 16, 18].enumerated().map { idx, hoursAgo in
+            MacGatewayCloudDialogueEvent(
+                seq: Int64(10 + idx),
+                id: "evt-prep-\(idx)",
+                kind: .proactiveMessage,
+                role: "assistant",
+                text: "会前准备要点 \(idx)",
+                topicId: "proactive:prep-\(idx)",
+                proactive: MacGatewayCloudProactiveMeta(
+                    signalId: "prep-\(idx)",
+                    topicKey: "prep:event:sig-\(idx)",
+                    category: "EXTERNAL_SENSOR",
+                    title: "会前准备 · 背屏日会 \(idx)",
+                    expiresAtMs: nil
+                ),
+                createdAtMs: nowMs - Int64(hoursAgo) * hourMs
+            )
+        }
+
+        let emptyWall = AgentNotesWallBuilder.buildProjection(
+            notesState: AgentNotesState(),
+            cloudProactiveEvents: stalePrepEvents,
+            nowMs: nowMs
+        )
+        XCTAssertNil(emptyWall.focusNote)
+        XCTAssertTrue(emptyWall.gridNotes.isEmpty)
+        XCTAssertEqual(emptyWall.unreadCount, 0)
+
+        // Pinning 1 of the 3 stale prep cards keeps that 1 card visible.
+        let pinnedState = AgentNotesState(pinnedCloudSignalIds: ["prep-1"])
+        let pinnedWall = AgentNotesWallBuilder.buildProjection(
+            notesState: pinnedState,
+            cloudProactiveEvents: stalePrepEvents,
+            nowMs: nowMs
+        )
+        XCTAssertEqual(pinnedWall.focusNote?.rawId, "prep-1")
+        XCTAssertTrue(pinnedWall.gridNotes.isEmpty)
+        XCTAssertEqual(pinnedWall.unreadCount, 1)
+
+        // Future expiresAtMs stays visible; expired expiresAtMs hidden; 8d normal cloud card hidden; 10d local note kept.
+        let futureCard = MacGatewayCloudDialogueEvent(
+            seq: 20,
+            id: "evt-future",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "即将开始的重要会议要点",
+            topicId: "proactive:future",
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "future-1",
+                topicKey: "prep:event:future-1",
+                category: "EXTERNAL_SENSOR",
+                title: "即将开始的会议",
+                expiresAtMs: nowMs + hourMs
+            ),
+            createdAtMs: nowMs - 3 * hourMs
+        )
+        let expiredCard = MacGatewayCloudDialogueEvent(
+            seq: 21,
+            id: "evt-expired",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "已过期的晨报",
+            topicId: "proactive:expired",
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "expired-1",
+                topicKey: "cron:morning_briefing:2026-12-04",
+                category: "CLOCK_CRON",
+                title: "昨日晨报",
+                expiresAtMs: nowMs - 60_000
+            ),
+            createdAtMs: nowMs - 4 * hourMs
+        )
+        let eightDaysOldNormalCloud = MacGatewayCloudDialogueEvent(
+            seq: 22,
+            id: "evt-8d",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "八天前的普通云端动态",
+            topicId: "proactive:old-8d",
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "old-8d",
+                topicKey: "watchtower:repo",
+                category: "EXTERNAL_SENSOR",
+                title: "八天前的动态",
+                expiresAtMs: nil
+            ),
+            createdAtMs: nowMs - 8 * dayMs
+        )
+        let tenDaysAgoMs = nowMs - 10 * dayMs
+        let oldLocalNote = AgentNoteItem(
+            id: "local-10d",
+            authorName: "Amber",
+            isMainPersona: true,
+            title: "十天前的本地便签",
+            body: "这条本地便签应一直保留",
+            createdAtMs: tenDaysAgoMs,
+            read: false,
+            sourceKind: .botNote
+        )
+
+        let mixedWall = AgentNotesWallBuilder.buildProjection(
+            notesState: AgentNotesState(notes: [oldLocalNote]),
+            cloudProactiveEvents: [futureCard, expiredCard, eightDaysOldNormalCloud],
+            nowMs: nowMs
+        )
+        XCTAssertNotNil(mixedWall.findById("cloud:future-1"))
+        XCTAssertNil(mixedWall.findById("cloud:expired-1"))
+        XCTAssertNil(mixedWall.findById("cloud:old-8d"))
+        XCTAssertNotNil(mixedWall.findById("note:local-10d"))
+        XCTAssertEqual(mixedWall.unreadCount, 2)
     }
 }

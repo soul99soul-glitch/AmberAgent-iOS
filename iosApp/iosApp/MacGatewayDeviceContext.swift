@@ -325,7 +325,8 @@ extension MacGatewayStore {
                         title: truncatedRedacted(item.title, maxLength: 120),
                         startMs: item.startMs,
                         endMs: item.endMs,
-                        allDay: item.allDay
+                        allDay: item.allDay,
+                        routine: item.routine == true ? true : nil
                     )
                 }
             )
@@ -404,6 +405,23 @@ extension MacGatewayStore {
         return String(redacted.prefix(maxLength))
     }
 
+    nonisolated static func calendarItemDisposition(
+        status: EKEventStatus,
+        currentUserDeclined: Bool,
+        hasRecurrence: Bool,
+        isDetached: Bool,
+        frequency: EKRecurrenceFrequency?,
+        interval: Int
+    ) -> (include: Bool, routine: Bool) {
+        if status == .canceled || currentUserDeclined {
+            return (include: false, routine: false)
+        }
+        let routine = hasRecurrence
+            && !isDetached
+            && (frequency == .daily || (frequency == .weekly && interval <= 2))
+        return (include: true, routine: routine)
+    }
+
     private static func fetchAuthorizedEventKitItems(
         includeCalendar: Bool,
         includeReminders: Bool,
@@ -421,12 +439,26 @@ extension MacGatewayStore {
             let predicate = store.predicateForEvents(withStart: now, end: end, calendars: nil)
             let rawEvents = store.events(matching: predicate)
                 .sorted { $0.startDate < $1.startDate }
-                .map { ev in
-                    IOSDeviceContextSnapshotPayload.CalendarItem(
+                .compactMap { ev -> IOSDeviceContextSnapshotPayload.CalendarItem? in
+                    let currentUserDeclined = ev.attendees?.contains(where: {
+                        $0.isCurrentUser && $0.participantStatus == .declined
+                    }) ?? false
+                    let primaryRule = ev.recurrenceRules?.first
+                    let disposition = calendarItemDisposition(
+                        status: ev.status,
+                        currentUserDeclined: currentUserDeclined,
+                        hasRecurrence: ev.hasRecurrenceRules || primaryRule != nil,
+                        isDetached: ev.isDetached,
+                        frequency: primaryRule?.frequency,
+                        interval: primaryRule?.interval ?? 1
+                    )
+                    guard disposition.include else { return nil }
+                    return IOSDeviceContextSnapshotPayload.CalendarItem(
                         title: truncatedRedacted(ev.title ?? "", maxLength: 120),
                         startMs: Int64(ev.startDate.timeIntervalSince1970 * 1_000),
                         endMs: Int64(ev.endDate.timeIntervalSince1970 * 1_000),
-                        allDay: ev.isAllDay
+                        allDay: ev.isAllDay,
+                        routine: disposition.routine ? true : nil
                     )
                 }
             calendarResult = Array(deduplicatedCalendarItems(rawEvents).prefix(20))

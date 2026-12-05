@@ -6,6 +6,11 @@ private let voiceDigestLogger = Logger(subsystem: "app.amber.ios", category: "Vo
 
 // MARK: - 7. Post-Call Summary, Quick Todos & Long-Term Memory Digest
 
+struct VoiceCallPostCallTodoCandidate: Equatable, Sendable {
+    let title: String
+    let explicit: Bool
+}
+
 struct VoiceCallPostCallMemoryCandidate: Equatable, Sendable {
     let content: String
     let kind: String // "user" | "feedback" | "note"
@@ -13,7 +18,7 @@ struct VoiceCallPostCallMemoryCandidate: Equatable, Sendable {
 
 struct VoiceCallPostCallDigestResult: Equatable, Sendable {
     let summaryPoints: [String]
-    let todos: [String]
+    let todos: [VoiceCallPostCallTodoCandidate]
     let memories: [VoiceCallPostCallMemoryCandidate]
 
     var isEmpty: Bool {
@@ -25,15 +30,31 @@ struct VoiceCallPostCallDigestResult: Equatable, Sendable {
 /// and clear long-term preferences/facts from the user's own speech.
 enum VoiceCallPostCallExtractor {
     static let maxSummaryPoints = 4
-    static let maxTodos = 3
+    static let maxTodos = 2
     static let maxMemories = 3
 
-    private static let todoPrefixes: [String] = [
+    private static let explicitTodoPrefixes: [String] = [
         "提醒我", "待会儿提醒我", "一会儿提醒我", "待会提醒我", "回头提醒我",
-        "记得", "别忘了", "帮我记个待办", "记个待办", "加个待办", "记一下待办",
-        "明天要", "明天记得", "后天要", "下周要", "回头要", "一会儿要", "待会儿要",
+        "帮我记个待办", "记个待办", "加个待办", "记一下待办",
         "remind me to", "todo:", "add a todo"
     ]
+
+    private static let implicitTodoPrefixes: [String] = [
+        "明天要", "明天记得", "后天要", "下周要", "回头要", "一会儿要", "待会儿要", "别忘了"
+    ]
+
+    private static let allTodoPrefixes: [String] = explicitTodoPrefixes + implicitTodoPrefixes
+
+    private static let interrogativeSuffixes: [String] = [
+        "吗", "呢", "么", "什么", "哪个", "哪里", "哪儿", "谁", "多少", "是不是", "对不对", "有没有"
+    ]
+
+    private static let clauseTerminators: Set<Character> = ["。", "！", "？", "!", "?", ";", "\n", "；"]
+
+    private struct ClauseSegment {
+        let text: String
+        let terminator: Character?
+    }
 
     private static let memoryPreferenceMarkers: [String] = [
         "我喜欢", "我不喜欢", "我偏好", "我习惯", "我平时", "我以后都", "以后请", "以后不要",
@@ -98,8 +119,8 @@ enum VoiceCallPostCallExtractor {
         }
         let summaryPoints = deduplicateStrings(rawPoints, limit: maxSummaryPoints)
 
-        // 2. Explicit casual todos from user turns.
-        var rawTodos: [String] = []
+        // 2. Casual todos from user turns (split into explicit directives vs implicit mentions).
+        var rawTodos: [VoiceCallPostCallTodoCandidate] = []
         for item in cleanEntries where item.isUser {
             for clause in splitClauses(item.text) {
                 if let todo = extractTodoClause(clause) {
@@ -107,7 +128,7 @@ enum VoiceCallPostCallExtractor {
                 }
             }
         }
-        let todos = deduplicateStrings(rawTodos, limit: maxTodos)
+        let todos = deduplicateTodoCandidates(rawTodos, limit: maxTodos)
 
         // 3. Clear long-term preferences / facts from user turns.
         var rawMemories: [String] = []
@@ -149,13 +170,32 @@ enum VoiceCallPostCallExtractor {
         return false
     }
 
-    private static func extractTodoClause(_ clause: String) -> String? {
-        let trimmed = clause.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func isInterrogativeClause(_ clause: ClauseSegment) -> Bool {
+        if clause.terminator == "?" || clause.terminator == "？" {
+            return true
+        }
+        let compact = clause.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if compact.hasSuffix("?") || compact.hasSuffix("？") {
+            return true
+        }
+        return interrogativeSuffixes.contains { compact.hasSuffix($0) }
+    }
+
+    private static func extractTodoClause(_ clause: ClauseSegment) -> VoiceCallPostCallTodoCandidate? {
+        guard !isInterrogativeClause(clause) else { return nil }
+        let trimmed = clause.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 5 else { return nil }
-        let match = todoPrefixes.compactMap { prefix -> (String, Range<String.Index>)? in
-            trimmed.range(of: prefix, options: .caseInsensitive).map { (prefix, $0) }
-        }.min { $0.1.lowerBound < $1.1.lowerBound }
-        guard let (prefix, range) = match else { return nil }
+        let taggedPrefixes: [(String, Bool)] = explicitTodoPrefixes.map { ($0, true) }
+            + implicitTodoPrefixes.map { ($0, false) }
+        let match = taggedPrefixes.compactMap { entry -> (prefix: String, explicit: Bool, range: Range<String.Index>)? in
+            trimmed.range(of: entry.0, options: .caseInsensitive).map { (entry.0, entry.1, $0) }
+        }.min { lhs, rhs in
+            if lhs.range.lowerBound != rhs.range.lowerBound {
+                return lhs.range.lowerBound < rhs.range.lowerBound
+            }
+            return lhs.prefix.count > rhs.prefix.count
+        }
+        guard let (prefix, explicit, range) = match else { return nil }
         let lead = trimmed[..<range.lowerBound].trimmingCharacters(in: .whitespaces).lowercased()
         let negations = ["不", "没", "不用", "不要", "不必", "无需", "不需要", "不用再", "不要再", "不再", "别", "别再",
                          "取消", "停止", "don't", "don’t", "do not", "never", "no need to"]
@@ -163,15 +203,22 @@ enum VoiceCallPostCallExtractor {
         let keepsTime = prefix.hasPrefix("明天") || prefix.hasPrefix("后天") || prefix.hasPrefix("下周")
         let tail = trimmed[(keepsTime ? range.lowerBound : range.upperBound)...]
             .trimmingCharacters(in: CharacterSet(charactersIn: "：:，,。！!？? "))
-        return tail.count >= 3 ? sanitizeBullet(tail, maxLength: 60) : nil
+        guard tail.count >= 3 else { return nil }
+        let cleanTitle = sanitizeBullet(tail, maxLength: 60)
+        guard !cleanTitle.isEmpty else { return nil }
+        return VoiceCallPostCallTodoCandidate(title: cleanTitle, explicit: explicit)
     }
 
-    private static func extractMemoryClause(_ clause: String) -> String? {
-        let trimmed = clause.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 6, !trimmed.hasSuffix("?"), !trimmed.hasSuffix("？") else { return nil }
+    private static func extractMemoryClause(_ clause: ClauseSegment) -> String? {
+        let trimmed = clause.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 6,
+              clause.terminator != "?",
+              clause.terminator != "？",
+              !trimmed.hasSuffix("?"),
+              !trimmed.hasSuffix("？") else { return nil }
         let lowered = trimmed.lowercased()
         // Exclude transient todo statements so reminders don't pollute long-term memory.
-        if todoPrefixes.contains(where: { lowered.contains($0) })
+        if allTodoPrefixes.contains(where: { lowered.contains($0) })
             || ["不要记住", "不用记住", "别记住", "忘掉刚才", "don't remember", "do not remember"].contains(where: lowered.contains) {
             return nil
         }
@@ -195,10 +242,25 @@ enum VoiceCallPostCallExtractor {
         return "user"
     }
 
-    private static func splitClauses(_ text: String) -> [String] {
-        text.components(separatedBy: CharacterSet(charactersIn: "。！？!?;\n；"))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+    private static func splitClauses(_ text: String) -> [ClauseSegment] {
+        var segments: [ClauseSegment] = []
+        var buffer = ""
+        for char in text {
+            if clauseTerminators.contains(char) {
+                let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    segments.append(ClauseSegment(text: trimmed, terminator: char))
+                }
+                buffer.removeAll(keepingCapacity: true)
+            } else {
+                buffer.append(char)
+            }
+        }
+        let remainder = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !remainder.isEmpty {
+            segments.append(ClauseSegment(text: remainder, terminator: nil))
+        }
+        return segments
     }
 
     private static func sanitizeBullet(_ text: String, maxLength: Int) -> String {
@@ -215,6 +277,24 @@ enum VoiceCallPostCallExtractor {
         for item in items {
             guard !item.isEmpty, result.count < limit else { continue }
             if !isDuplicateText(item, against: result) {
+                result.append(item)
+            }
+        }
+        return result
+    }
+
+    private static func deduplicateTodoCandidates(
+        _ items: [VoiceCallPostCallTodoCandidate],
+        limit: Int
+    ) -> [VoiceCallPostCallTodoCandidate] {
+        var result: [VoiceCallPostCallTodoCandidate] = []
+        for item in items {
+            guard !item.title.isEmpty else { continue }
+            if let index = result.firstIndex(where: { isDuplicateText(item.title, against: [$0.title]) }) {
+                if item.explicit && !result[index].explicit {
+                    result[index] = item
+                }
+            } else if result.count < limit {
                 result.append(item)
             }
         }
@@ -297,22 +377,24 @@ enum VoiceCallPostCallDigestCoordinator {
 
     @discardableResult
     static func persistTodos(
-        _ titles: [String],
+        _ candidates: [VoiceCallPostCallTodoCandidate],
         conversationId: String?,
-        todoStore: PersonalTodoStore
+        todoStore: PersonalTodoStore,
+        nowMs: Int64 = Int64((Date().timeIntervalSince1970 * 1_000).rounded())
     ) -> [String] {
-        guard !titles.isEmpty else { return [] }
+        guard !candidates.isEmpty else { return [] }
+        let dedupCutoffMs = nowMs - 14 * 86_400_000
         var existingTitles = todoStore.list()
-            .filter { !$0.isDoneBucket }
+            .filter { $0.updatedAtMs >= dedupCutoffMs }
             .map(\.title)
         var saved: [String] = []
-        for title in titles {
-            guard !VoiceCallPostCallExtractor.isDuplicateText(title, against: existingTitles) else { continue }
+        for candidate in candidates {
+            guard !VoiceCallPostCallExtractor.isDuplicateText(candidate.title, against: existingTitles) else { continue }
             do {
                 let item = try todoStore.add(
-                    title: title,
-                    note: "来自语音通话自动沉淀",
-                    kind: .todo,
+                    title: candidate.title,
+                    note: candidate.explicit ? "来自语音通话自动沉淀" : "来自语音通话，待你确认",
+                    kind: candidate.explicit ? .todo : .suggested,
                     conversationId: conversationId,
                     sourceLabel: "语音通话"
                 )

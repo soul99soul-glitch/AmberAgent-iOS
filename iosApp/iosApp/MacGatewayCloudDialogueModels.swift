@@ -196,6 +196,7 @@ struct MacGatewayCloudProactiveMeta: Codable, Equatable, Sendable {
     var checkPrompt: String? = nil
     var wakeupId: String? = nil
     var originSignalId: String? = nil
+    var expiresAtMs: Int64? = nil
 
     init(
         signalId: String,
@@ -208,7 +209,8 @@ struct MacGatewayCloudProactiveMeta: Codable, Equatable, Sendable {
         actions: [String] = ["act", "snooze", "mute"],
         checkPrompt: String? = nil,
         wakeupId: String? = nil,
-        originSignalId: String? = nil
+        originSignalId: String? = nil,
+        expiresAtMs: Int64? = nil
     ) {
         self.signalId = signalId
         self.topicKey = topicKey
@@ -221,12 +223,13 @@ struct MacGatewayCloudProactiveMeta: Codable, Equatable, Sendable {
         self.checkPrompt = checkPrompt
         self.wakeupId = wakeupId
         self.originSignalId = originSignalId
+        self.expiresAtMs = expiresAtMs
     }
 
     private enum CodingKeys: String, CodingKey {
         case signalId, topicKey, category, title
         case urgency, silent, sourceLabel, actions
-        case checkPrompt, wakeupId, originSignalId
+        case checkPrompt, wakeupId, originSignalId, expiresAtMs
     }
 
     init(from decoder: Decoder) throws {
@@ -242,6 +245,7 @@ struct MacGatewayCloudProactiveMeta: Codable, Equatable, Sendable {
         checkPrompt = try container.decodeIfPresent(String.self, forKey: .checkPrompt)
         wakeupId = try container.decodeIfPresent(String.self, forKey: .wakeupId)
         originSignalId = try container.decodeIfPresent(String.self, forKey: .originSignalId)
+        expiresAtMs = try container.decodeIfPresent(Int64.self, forKey: .expiresAtMs)
     }
 }
 
