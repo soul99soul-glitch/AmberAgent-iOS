@@ -59,6 +59,7 @@ internal fun loadConfiguredDaemon(
         workerApprovals = config.workerApprovals,
         timezone = zoneId,
         publicL2ModelClient = l2ModelClient,
+        publicDigUseMainModel = env["PROACTIVE_PUBLIC_DIG_USE_MAIN_MODEL"]?.trim()?.lowercase()?.toBooleanStrictOrNull() ?: true,
     )
     val compositePushSender = CloudConfigLoader.createCompositePushSender(
         config = config,

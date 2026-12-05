@@ -192,6 +192,7 @@ class CloudAgentKernel(
     val timezone: java.time.ZoneId = proactiveEngine.restraintGate.budgetConfig.zoneId,
     val clockMs: () -> Long = System::currentTimeMillis,
     val publicL2ModelClient: CloudModelClient? = null,
+    publicDigUseMainModel: Boolean = true,
 ) : ChannelIngress {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -422,6 +423,7 @@ class CloudAgentKernel(
             pairedDevicesProvider = { runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList()) },
             mainModelProvider = { configurationManager?.snapshot()?.model ?: modelClient },
             publicJudgeModelProvider = { publicL2ModelClient },
+            useMainModelForPublicDig = publicDigUseMainModel,
             searchProvider = { configurationManager?.snapshot()?.search ?: search },
             publicHttp = publicHttp,
             memoryModeProvider = ::logicalConversationMemoryMode,

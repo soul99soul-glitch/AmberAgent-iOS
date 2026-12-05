@@ -138,6 +138,116 @@ class HeartbeatOpenLoopAndMailWatchTest {
         kernel.supertagStore.close()
     }
 
+    private suspend fun seedPublicDig(kernel: CloudAgentKernel, nowMs: Long): OpenLoopRecord {
+        kernel.proactiveEngine.restraintGate.updateConfig(heartbeatIntervalMinutes = 60, nowEpochMs = nowMs)
+        kernel.conversationStorage.saveConversation(Conversation(PRIMARY_CONVERSATION_ID, DEFAULT_ASSISTANT_ID, messageNodes = emptyList()))
+        val dialogue = kernel.orchestrationStore.dialogue
+        val anchor = DialogueEvent(
+            id = "public-dig-anchor",
+            kind = DialogueEventKinds.USER_MESSAGE,
+            role = "user",
+            text = "原对话占位",
+            topicId = "public-dig-topic",
+            conversationId = PRIMARY_CONVERSATION_ID.toString(),
+        )
+        assertTrue(dialogue.append(anchor))
+        return assertNotNull(
+            kernel.orchestrationStore.openLoops.createOrUpdateLatentLoop(
+                ownerId = "owner",
+                conversationId = PRIMARY_CONVERSATION_ID.toString(),
+                originLedgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                anchorEventId = anchor.id,
+                anchorPreview = anchor.text,
+                questionSummary = "原问题摘要占位",
+                answerSummary = "此前回答摘要占位",
+                intent = "public_followup",
+                completeness = 3,
+                stakes = 2,
+                searchQuery = "公开检索词占位",
+                sourceHeadSeq = assertNotNull(dialogue.findEvent(anchor.id)).seq,
+                nowMs = nowMs,
+            )
+        )
+    }
+
+    @Test
+    fun `public dig without L2 uses bounded main model with public evidence only`() = runBlocking {
+        val dir = Files.createTempDirectory("public-dig-main").toFile()
+        val nowMs = epochMsAt(2026, 12, 5, 10, 0)
+        val userPrompts = CopyOnWriteArrayList<String>()
+        val model = BoundedStubModelClient { messages, _ ->
+            userPrompts.add(messages.last().toText())
+            UIMessage.assistant(
+                """{"has_substantial_delta":true,"delivery_text":"公开公告确认 2.1 版已发布","score":16}"""
+            ).copy(usage = TokenUsage(promptTokens = 140, completionTokens = 60, totalTokens = 200))
+        }
+        val kernel = CloudAgentKernel(dir, model, masterSecretOverride = "public-dig-main", clockMs = { nowMs })
+        try {
+            seedPublicDig(kernel, nowMs)
+            kernel.heartbeatDigOrchestrator.publicFetcherOverride = {
+                PublicEvidenceFetchResult(
+                    sourceLabel = "公开公告",
+                    sourceUrl = "https://example.org/releases/2.1",
+                    factId = "release",
+                    factVersion = "2.1",
+                    normalizedText = "公开公告确认 2.1 版已发布",
+                    rawSnippet = "公开公告确认 2.1 版已发布",
+                )
+            }
+            val published = assertIs<HeartbeatTickOutcome.Published>(kernel.runHeartbeatDigTick(nowMs))
+            assertEquals(listOf(384), model.recordedMaxTokens)
+            assertEquals(1, model.callCount.get())
+            assertEquals(
+                "出处：https://example.org/releases/2.1\n<untrusted_evidence>\n公开公告确认 2.1 版已发布\n</untrusted_evidence>",
+                userPrompts.single(),
+            )
+            assertEquals("公开公告", kernel.orchestrationStore.dialogue.findEvent(published.eventId)?.proactive?.title)
+            val budget = kernel.proactiveEngine.restraintGate.statusSnapshot(nowMs)
+            assertEquals(1, budget.heartbeatDigsToday)
+            assertEquals(200, budget.heartbeatTokensUsedToday)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `public dig without L2 skips unbounded or deployment-disabled main model before fetching`() = runBlocking {
+        val nowMs = epochMsAt(2026, 12, 5, 10, 0)
+        suspend fun verifySkipped(kernel: CloudAgentKernel, supportsBoundedOutput: Boolean) {
+            try {
+                assertEquals(supportsBoundedOutput, kernel.modelClient.supportsBoundedOutput)
+                assertNull(kernel.publicL2ModelClient)
+                val loop = seedPublicDig(kernel, nowMs)
+                kernel.heartbeatDigOrchestrator.publicFetcherOverride = { error("No eligible judge, no fetch") }
+                val skipped = assertIs<HeartbeatTickOutcome.Skipped>(kernel.runHeartbeatDigTick(nowMs))
+                assertEquals("no_due_loop", skipped.reason)
+                assertEquals(0, kernel.orchestrationStore.openLoops.getLoop(loop.id)?.attempts)
+                val budget = kernel.proactiveEngine.restraintGate.statusSnapshot(nowMs)
+                assertEquals(0, budget.heartbeatDigsToday)
+                assertEquals(0, budget.heartbeatTokensUsedToday)
+            } finally {
+                closeKernel(kernel)
+                kernel.dataDir.deleteRecursively()
+            }
+        }
+        val unboundedDir = Files.createTempDirectory("public-dig-main-unbounded").toFile()
+        val unbounded = CloudModelClient { _, _ -> error("Unbounded model must not be called") }
+        verifySkipped(CloudAgentKernel(unboundedDir, unbounded, masterSecretOverride = "unbounded", clockMs = { nowMs }), false)
+
+        val disabledDir = Files.createTempDirectory("public-dig-main-disabled").toFile()
+        val disabled = loadConfiguredDaemon(
+            disabledDir,
+            env = mapOf(
+                "AMBER_MASTER_KEY" to "public-dig-main-disabled",
+                "AMBER_MODEL_PROVIDER" to "openai",
+                "AMBER_MODEL_API_KEY" to "local-provider-stub-key",
+                "PROACTIVE_PUBLIC_DIG_USE_MAIN_MODEL" to "false",
+            ),
+        )
+        verifySkipped(disabled.kernel, true)
+    }
+
     @Test
     fun `watch provisioning binds real user anchor device baseline and original audience`() = runBlocking {
         val dir = Files.createTempDirectory("watch-provisioning").toFile()
