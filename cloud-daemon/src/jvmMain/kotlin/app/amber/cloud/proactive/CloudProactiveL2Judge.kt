@@ -32,8 +32,10 @@ class CloudProactiveL2Judge(
 
         val taskGuidance = when {
             isMeetingPrep -> """
-                这是一条即将开始的日程提醒。请结合日程标题和相关历史记忆，在 `summary` 中输出简洁的「会前 3 条要点」（编号 1/2/3，简明直接，总长不超过 320 字）。
-                若确实临近开会且有准备价值，设 `noteworthy = true`，`urgency = 4`，`importance = 4`。
+                这是一条即将开始的日程提醒。请结合日程标题和给出的历史记忆评估是否值得主动提醒：
+                - 只有当给出的历史记忆提供了与本次日程直接相关、可执行的准备点时，才设 `noteworthy=true`；
+                - 只根据标题就能写出的通用建议一律设 `noteworthy=false`；
+                - `summary` 只能引用给出的记忆里的事实，简洁输出会前要点（总长不超过 320 字）。
             """.trimIndent()
             isOverdueReminder -> """
                 这是一条已延期超过 24 小时的待办汇总。请在 `summary` 中温和汇总提醒用户「是否需要改期或先拆出第一步」，语气克制不催促。

@@ -163,10 +163,12 @@ class CloudProactivePersistenceTest {
                 startMs = nowMs + 20 * 60_000L,
                 endMs = nowMs + 80 * 60_000L,
                 minutesUntilStart = 18,
+                recalledMemories = listOf("上次评审确认优先完成主动引擎持久化"),
                 timestampEpochMs = nowMs + 120_000L,
             )
         )
         assertIs<L1Outcome.DroppedUnchanged>(prepDup)
+        assertTrue(prepDup.reason.contains("已生成过会前准备"))
 
         val whReplay = filter2.evaluate(
             ProactiveTriggerSignal.WebhookInboundSignal(
@@ -289,5 +291,78 @@ class CloudProactivePersistenceTest {
         assertTrue(pushed.card.markdownBody.contains("夜间暂存洞察"))
         assertEquals(0, gate2.peekBufferedPulseItems().size)
         assertEquals(0, l2Calls.get())
+    }
+
+    @Test
+    fun `P0-C L1 drops empty-memory prep without burning dedup key sets expiry and preserves PassedWithDelta defaults`() = runTest {
+        val dir = Files.createTempDirectory("proactive-p0c-l1").toFile()
+        try {
+            val l1File = File(dir, "l1-filter.json")
+            val filter = L1DeterministicFilter(persistenceFile = l1File)
+            val nowMs = epochMsAt(2026, 12, 5, 14, 0)
+            val startMs = nowMs + 20 * 60_000L
+            val endMs = startMs + 60 * 60_000L
+
+            // Empty recalledMemories drops BEFORE recordDedupKey
+            val dropped = filter.evaluate(
+                ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                    signalId = "prep_ev_nomem",
+                    eventSignature = "sig-nomem",
+                    eventTitle = "项目对齐会",
+                    startMs = startMs,
+                    endMs = endMs,
+                    minutesUntilStart = 20,
+                    recalledMemories = emptyList(),
+                    timestampEpochMs = nowMs,
+                )
+            )
+            assertIs<L1Outcome.DroppedUnchanged>(dropped)
+            assertFalse(filter.hasProcessedDeduplicationKey("prep:event:sig-nomem"))
+
+            // Same event later gains relevant memory -> passes with expiresAtEpochMs = endMs + 30min
+            val passed = filter.evaluate(
+                ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                    signalId = "prep_ev_nomem",
+                    eventSignature = "sig-nomem",
+                    eventTitle = "项目对齐会",
+                    startMs = startMs,
+                    endMs = endMs,
+                    minutesUntilStart = 18,
+                    recalledMemories = listOf("项目对齐会需要确认里程碑日期"),
+                    timestampEpochMs = nowMs + 120_000L,
+                )
+            )
+            val delta = assertIs<L1Outcome.PassedWithDelta>(passed)
+            assertEquals(endMs + 30 * 60_000L, delta.expiresAtEpochMs)
+            assertFalse(delta.deltaSummary.contains("未检索到历史关联记忆"))
+            assertTrue(filter.hasProcessedDeduplicationKey("prep:event:sig-nomem"))
+
+            // Morning briefing expires at 22:00 on briefing date in zoneId
+            val briefZone = ZoneId.of("Asia/Tokyo")
+            val briefOutcome = filter.evaluate(
+                ProactiveTriggerSignal.ClockCronSignal(
+                    signalId = "brief_2026-12-05",
+                    scheduleName = "morning_briefing",
+                    dateString = "2026-12-05",
+                    timestampEpochMs = epochMsAt(2026, 12, 5, 8, 30),
+                ),
+                zoneId = briefZone,
+            )
+            val briefDelta = assertIs<L1Outcome.PassedWithDelta>(briefOutcome)
+            val expected22 = LocalDateTime.of(2026, 12, 5, 22, 0).atZone(briefZone).toInstant().toEpochMilli()
+            assertEquals(expected22, briefDelta.expiresAtEpochMs)
+
+            // ⑦ Legacy PassedWithDelta constructor compatibility (expiresAtEpochMs defaults to null)
+            val legacyDelta = L1Outcome.PassedWithDelta(
+                signalId = "sig-legacy",
+                category = TriggerCategory.EXTERNAL_SENSOR,
+                topicKey = "watchtower:legacy",
+                title = "旧版增量",
+                deltaSummary = "变更摘要",
+            )
+            assertNull(legacyDelta.expiresAtEpochMs)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

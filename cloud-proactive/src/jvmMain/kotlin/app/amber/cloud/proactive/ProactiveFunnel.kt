@@ -19,6 +19,10 @@ import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.ZoneId
 
 /**
  * L1 确定性零成本预筛结果。
@@ -58,6 +62,7 @@ sealed class L1Outcome {
         val wakeupId: String? = null,
         val originSignalId: String? = null,
         val checkPrompt: String? = null,
+        val expiresAtEpochMs: Long? = null,
     ) : L1Outcome() {
         val requiresPrivateConversation: Boolean
             get() = requiresPrivateOrigin(topicKey) || deltaSummary.contains("<untrusted_device_data", ignoreCase = true)
@@ -118,6 +123,7 @@ class L1DeterministicFilter(
     private val maxStoredLines: Int = STORED_LINES,
     private val maxReportedDiffLines: Int = REPORTED_LINES,
     private val persistenceFile: File? = null,
+    private val zoneIdProvider: () -> ZoneId = { ZoneId.of("Asia/Shanghai") },
 ) {
     @Serializable
     private data class PersistedL1State(
@@ -131,6 +137,7 @@ class L1DeterministicFilter(
         const val STORED_LINES = 400
         const val REPORTED_LINES = 8
         const val MAX_LINE_CHARS = 300
+        const val UPCOMING_EVENT_EXPIRY_GRACE_MS = 30L * 60_000L
         private const val MAX_DEDUP_KEYS = 5_000
         private val persistenceJson = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
 
@@ -271,13 +278,16 @@ class L1DeterministicFilter(
     fun hasProcessedDeduplicationKey(key: String): Boolean = processedDeduplicationKeys.contains(key)
 
     @Synchronized
-    fun evaluate(signal: ProactiveTriggerSignal): L1Outcome {
+    fun evaluate(
+        signal: ProactiveTriggerSignal,
+        zoneId: ZoneId = zoneIdProvider(),
+    ): L1Outcome {
         val outcome = when (signal) {
             is ProactiveTriggerSignal.WatchtowerPageSignal -> evaluateWatchtower(signal)
             is ProactiveTriggerSignal.CalendarSnapshotSignal -> evaluateCalendar(signal)
             is ProactiveTriggerSignal.UpcomingEventPrepSignal -> evaluateUpcomingEventPrep(signal)
             is ProactiveTriggerSignal.WebhookInboundSignal -> evaluateWebhookInbound(signal)
-            is ProactiveTriggerSignal.ClockCronSignal -> evaluateClockCron(signal)
+            is ProactiveTriggerSignal.ClockCronSignal -> evaluateClockCron(signal, zoneId)
             is ProactiveTriggerSignal.EdgeNodeSensorSignal -> evaluateEdgeNode(signal)
             is ProactiveTriggerSignal.MemoryCommitmentSignal -> evaluateMemoryCommitment(signal)
             is ProactiveTriggerSignal.OverdueReminderPrepSignal -> evaluateOverdueReminderPrep(signal)
@@ -483,7 +493,10 @@ class L1DeterministicFilter(
         )
     }
 
-    private fun evaluateClockCron(signal: ProactiveTriggerSignal.ClockCronSignal): L1Outcome {
+    private fun evaluateClockCron(
+        signal: ProactiveTriggerSignal.ClockCronSignal,
+        zoneId: ZoneId,
+    ): L1Outcome {
         val dedupKey = "cron:${signal.scheduleName}:${signal.dateString}"
         if (!recordDedupKey(dedupKey)) {
             return L1Outcome.DroppedUnchanged(reason = "定时任务 $dedupKey 今日已执行")
@@ -505,6 +518,13 @@ class L1DeterministicFilter(
                 }
             }.trim()
         }
+        val briefingDate = runCatching { LocalDate.parse(signal.dateString) }
+            .getOrElse { Instant.ofEpochMilli(signal.timestampEpochMs).atZone(zoneId).toLocalDate() }
+        val expiresAtEpochMs = briefingDate
+            .atTime(LocalTime.of(22, 0))
+            .atZone(zoneId)
+            .toInstant()
+            .toEpochMilli()
 
         return L1Outcome.PassedWithDelta(
             signalId = signal.signalId,
@@ -515,10 +535,15 @@ class L1DeterministicFilter(
             conflicts = conflicts,
             suggestedFreeSlots = freeSlots,
             bypassL2ForScheduledBriefing = true,
+            expiresAtEpochMs = expiresAtEpochMs,
         )
     }
 
     private fun evaluateUpcomingEventPrep(signal: ProactiveTriggerSignal.UpcomingEventPrepSignal): L1Outcome {
+        val memories = signal.recalledMemories.map { it.trim() }.filter { it.isNotEmpty() }
+        if (memories.isEmpty()) {
+            return L1Outcome.DroppedUnchanged(reason = "临近日程无相关历史记忆，跳过会前准备")
+        }
         val dedupKey = "prep:event:${signal.eventSignature}"
         if (!recordDedupKey(dedupKey)) {
             return L1Outcome.DroppedUnchanged(reason = "临近日程 $dedupKey 已生成过会前准备")
@@ -530,13 +555,9 @@ class L1DeterministicFilter(
                 append("（来源设备：${CredentialRedactor.redact(signal.deviceName)}）")
             }
             append("。\n")
-            if (signal.recalledMemories.isNotEmpty()) {
-                append("相关历史记忆：\n")
-                signal.recalledMemories.take(5).forEach { mem ->
-                    append("• ").append(CredentialRedactor.redact(mem.trim()).take(180)).append('\n')
-                }
-            } else {
-                append("未检索到历史关联记忆，请结合日程标题准备 3 条简明会前要点。")
+            append("相关历史记忆：\n")
+            memories.take(5).forEach { mem ->
+                append("• ").append(CredentialRedactor.redact(mem).take(180)).append('\n')
             }
         }.trim()
 
@@ -546,6 +567,7 @@ class L1DeterministicFilter(
             topicKey = signal.topicKey,
             title = "会前主动准备 · $safeTitle",
             deltaSummary = deltaSummary,
+            expiresAtEpochMs = signal.endMs + UPCOMING_EVENT_EXPIRY_GRACE_MS,
         )
     }
 

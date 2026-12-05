@@ -1053,6 +1053,7 @@ class CloudAgentKernel(
                 checkPrompt = safeCheckPrompt,
                 wakeupId = delta.wakeupId,
                 originSignalId = delta.originSignalId,
+                expiresAtMs = delta.expiresAtEpochMs,
             ),
         )
         try {

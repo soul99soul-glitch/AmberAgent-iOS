@@ -28,11 +28,13 @@ data class CalendarUpcomingItem(
     val startMs: Long,
     val endMs: Long,
     val allDay: Boolean,
+    val routine: Boolean = false,
 )
 
 @Serializable
 data class CalendarUpcomingDomain(
     val items: List<CalendarUpcomingItem> = emptyList(),
+    val capturedAtEpochMs: Long? = null,
 )
 
 @Serializable
@@ -229,12 +231,14 @@ class DeviceContextSnapshotStore(
 
         val existing = (read(device.id, nowEpochMs) as? ReadResult.Active)?.snapshot
         val calendarDomain = if ("calendarUpcoming" in domainsObj) {
-            parseCalendarDomain(domainsObj["calendarUpcoming"]).let { res ->
+            parseCalendarDomain(domainsObj["calendarUpcoming"], capturedAt).let { res ->
                 if (res.isFailure) return PutResult.Error(400, res.exceptionOrNull()?.message ?: "calendarUpcoming 格式错误")
                 res.getOrNull()
             }
         } else if (domainsEl == null) {
-            existing?.domains?.calendarUpcoming
+            existing?.domains?.calendarUpcoming?.let { prev ->
+                if (prev.capturedAtEpochMs != null) prev else prev.copy(capturedAtEpochMs = existing.capturedAtEpochMs)
+            }
         } else null
 
         val remindersDomain = if ("remindersDue" in domainsObj) {
@@ -421,7 +425,10 @@ class DeviceContextSnapshotStore(
         }
     }
 
-    private fun parseCalendarDomain(el: kotlinx.serialization.json.JsonElement?): Result<CalendarUpcomingDomain> = runCatching {
+    private fun parseCalendarDomain(
+        el: kotlinx.serialization.json.JsonElement?,
+        capturedAtEpochMs: Long,
+    ): Result<CalendarUpcomingDomain> = runCatching {
         val obj = el as? JsonObject ?: error("calendarUpcoming 必须为对象")
         val extra = obj.keys - setOf("items")
         require(extra.isEmpty()) { "calendarUpcoming 不允许额外字段: ${extra.joinToString(",")}" }
@@ -435,14 +442,22 @@ class DeviceContextSnapshotStore(
             val startMs = itemObj["startMs"]?.jsonPrimitive?.longOrNull ?: error("calendar item 缺少 startMs")
             val endMs = itemObj["endMs"]?.jsonPrimitive?.longOrNull ?: error("calendar item 缺少 endMs")
             val allDay = itemObj["allDay"]?.jsonPrimitive?.booleanOrNull ?: error("calendar item 缺少 allDay")
+            val routine = if ("routine" in itemObj) {
+                val prim = (itemObj["routine"] as? JsonPrimitive)?.takeUnless { it.isString }
+                    ?: error("calendar item routine 必须为布尔值")
+                prim.booleanOrNull ?: error("calendar item routine 必须为布尔值")
+            } else {
+                false
+            }
             CalendarUpcomingItem(
                 title = CredentialRedactor.redact(rawTitle).take(MAX_TITLE_CHARS),
                 startMs = startMs,
                 endMs = endMs,
                 allDay = allDay,
+                routine = routine,
             )
         }
-        CalendarUpcomingDomain(items)
+        CalendarUpcomingDomain(items, capturedAtEpochMs = capturedAtEpochMs)
     }
 
     private fun parseRemindersDomain(el: kotlinx.serialization.json.JsonElement?): Result<RemindersDueDomain> = runCatching {
@@ -682,7 +697,7 @@ class DeviceContextSnapshotStore(
             "activeSummary",
         )
         val ALLOWED_DOMAIN_KEYS = setOf("calendarUpcoming", "remindersDue", "workspaceArtifacts")
-        val ALLOWED_CALENDAR_ITEM_KEYS = setOf("title", "startMs", "endMs", "allDay")
+        val ALLOWED_CALENDAR_ITEM_KEYS = setOf("title", "startMs", "endMs", "allDay", "routine")
         val ALLOWED_REMINDER_ITEM_KEYS = setOf("title", "dueMs", "priority")
         val ALLOWED_ARTIFACT_ITEM_KEYS = setOf("id", "title", "type", "updatedAtMs", "summary")
 

@@ -134,7 +134,7 @@ class ProactiveEngine(
         }
 
         // Stage L1: 确定性零成本预筛
-        when (val outcome = l1Filter.evaluate(signal)) {
+        when (val outcome = l1Filter.evaluate(signal, zoneId = restraintGate.budgetConfig.zoneId)) {
             is L1Outcome.DroppedUnchanged -> {
                 l1Dropped.incrementAndGet()
                 return ProactiveRunResult.DroppedAtL1(outcome)

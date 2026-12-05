@@ -40,10 +40,16 @@ class DeviceContextPrepTriggerSource(
         for (snap in snapshots) {
             val deviceLabel = snap.deviceName.ifBlank { snap.deviceId }
 
-            // 1. 会前 15–30 分钟临近日程（非全天）
-            val calendarItems = snap.domains.calendarUpcoming?.items.orEmpty()
+            // 1. 会前 15–30 分钟临近日程（非全天、非高频周期会、日历域 24h 内新鲜）
+            val calendarDomain = snap.domains.calendarUpcoming
+            val calendarCapturedAt = calendarDomain?.capturedAtEpochMs ?: snap.capturedAtEpochMs
+            val calendarItems = if (calendarDomain != null && calendarCapturedAt >= nowEpochMs - CALENDAR_FRESHNESS_MAX_AGE_MS) {
+                calendarDomain.items
+            } else {
+                emptyList()
+            }
             for (item in calendarItems) {
-                if (item.allDay) continue
+                if (item.allDay || item.routine) continue
                 val deltaMs = item.startMs - nowEpochMs
                 if (deltaMs < UPCOMING_WINDOW_MIN_MS || deltaMs > UPCOMING_WINDOW_MAX_MS) continue
                 val normalizedTitle = item.title.trim().replace(WHITESPACE_REGEX, " ").lowercase()
@@ -52,9 +58,18 @@ class DeviceContextPrepTriggerSource(
                 ).take(24)
                 if (!seenEventSignatures.add(sig)) continue
 
-                val recalled = memoryStore.recallForPrompt(query = item.title, limit = 5, requireMatch = true)
-                    .map { it.content }
-                    .distinct()
+                val queryTerms = tokenizeQueryTerms(item.title)
+                val recalled = if (queryTerms.isEmpty()) {
+                    emptyList()
+                } else {
+                    memoryStore.recallForPrompt(query = item.title, limit = Int.MAX_VALUE, requireMatch = true)
+                        .asSequence()
+                        .filter { isRelevantMemory(it.content, queryTerms) }
+                        .map { it.content }
+                        .distinct()
+                        .take(5)
+                        .toList()
+                }
                 val minutesUntil = (deltaMs.toDouble() / 60_000.0).roundToInt().coerceIn(15, 30)
                 signals.add(
                     ProactiveTriggerSignal.UpcomingEventPrepSignal(
@@ -111,6 +126,24 @@ class DeviceContextPrepTriggerSource(
         const val UPCOMING_WINDOW_MIN_MS = 15 * 60_000L
         const val UPCOMING_WINDOW_MAX_MS = 30 * 60_000L
         const val OVERDUE_THRESHOLD_MS = 24 * 60 * 60 * 1000L
+        const val CALENDAR_FRESHNESS_MAX_AGE_MS = 24 * 60 * 60 * 1000L
         private val WHITESPACE_REGEX = Regex("\\s+")
+
+        internal fun tokenizeQueryTerms(query: String): List<String> =
+            query.lowercase().split(WHITESPACE_REGEX).filter { it.length >= 2 }.distinct()
+
+        internal fun isRelevantMemory(content: String, queryTerms: List<String>): Boolean {
+            if (queryTerms.isEmpty()) return false
+            val lowered = content.lowercase()
+            var matchedDistinct = 0
+            for (term in queryTerms) {
+                if (lowered.contains(term)) {
+                    if (term.length >= 3) return true
+                    matchedDistinct++
+                    if (matchedDistinct >= 2) return true
+                }
+            }
+            return false
+        }
     }
 }
