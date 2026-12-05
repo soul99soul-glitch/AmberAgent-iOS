@@ -68,7 +68,13 @@ private struct PersonalNotesWallContent: View {
     let isEmbeddedInModalSheet: Bool
     let actions: PersonalNotesWallActionBox
 
+    static let heartbeatTipDismissedAtKey = "amber.wall.heartbeatTipDismissedAt"
+
+    @ObservedObject private var proactiveStore: CloudProactiveStore = .shared
     @State private var selectedNoteId: String? = nil
+    @State private var heartbeatTipDismissedAt: Double = UserDefaults.standard.double(forKey: "amber.wall.heartbeatTipDismissedAt")
+    @State private var isEnablingHeartbeat = false
+    @State private var heartbeatEnableError: String? = nil
 
     private var projection: NotesWallProjection {
         _ = notesStore.revision
@@ -101,6 +107,14 @@ private struct PersonalNotesWallContent: View {
 
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 12) {
+                    if CloudProactiveCenterPresentation.shouldShowHeartbeatTip(
+                        connected: gateway.slot(for: .cloud).connection != nil,
+                        intervalMinutes: proactiveStore.summary?.restraint.heartbeatIntervalMinutes,
+                        dismissedAt: heartbeatTipDismissedAt > 0 ? heartbeatTipDismissedAt : nil
+                    ) {
+                        heartbeatDiscoveryTipBanner
+                    }
+
                     if current.isEmpty {
                         emptyState
                     } else {
@@ -131,6 +145,9 @@ private struct PersonalNotesWallContent: View {
         .task {
             let cloudSlot = gateway.slot(for: .cloud)
             guard cloudSlot.connection != nil else { return }
+            if proactiveStore.summary == nil {
+                await proactiveStore.refreshSummary()
+            }
             await cloudSlot.pollCloudDialogueCatchUp()
         }
         .sheet(isPresented: Binding(
@@ -317,6 +334,100 @@ private struct PersonalNotesWallContent: View {
         .padding(.horizontal, 22)
         .padding(.vertical, 44)
         .accessibilityIdentifier("personal-notes-empty")
+    }
+
+    // MARK: - Heartbeat Discovery Tip
+
+    private var heartbeatDiscoveryTipBanner: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(IOSAppLocalization.string("要不要我在后台帮你盯着？", defaultValue: "要不要我在后台帮你盯着？"))
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(AmberTheme.foreground)
+
+            Text(IOSAppLocalization.string(
+                "你问过但当时没定论的事、聊过的新闻后续，我每 30 分钟悄悄查一次，有实质进展才贴到这里。每天最多查 8 次。",
+                defaultValue: "你问过但当时没定论的事、聊过的新闻后续，我每 30 分钟悄悄查一次，有实质进展才贴到这里。每天最多查 8 次。"
+            ))
+            .font(.system(size: 12.5))
+            .foregroundStyle(AmberTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if let error = heartbeatEnableError, !error.isEmpty {
+                Text(verbatim: error)
+                    .font(.caption2)
+                    .foregroundStyle(MacDelegationSemanticInk.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    enableHeartbeatFromTip()
+                } label: {
+                    HStack(spacing: 6) {
+                        if isEnablingHeartbeat {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(.white)
+                        }
+                        Text(IOSAppLocalization.string("开启", defaultValue: "开启"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(AmberTheme.accent, in: Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isEnablingHeartbeat)
+                .accessibilityIdentifier("notes.heartbeatTip.enable")
+
+                Button {
+                    dismissHeartbeatTip()
+                } label: {
+                    Text(IOSAppLocalization.string("先不用", defaultValue: "先不用"))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(AmberTheme.foreground2)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(AmberTheme.surface2, in: Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isEnablingHeartbeat)
+                .accessibilityIdentifier("notes.heartbeatTip.dismiss")
+            }
+            .padding(.top, 2)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AmberTheme.surface, in: shape)
+        .overlay {
+            shape.stroke(AmberTheme.borderSoft, lineWidth: 0.75)
+        }
+        .accessibilityIdentifier("notes.heartbeatTip.banner")
+    }
+
+    private func enableHeartbeatFromTip() {
+        guard !isEnablingHeartbeat else { return }
+        isEnablingHeartbeat = true
+        heartbeatEnableError = nil
+        Task { @MainActor in
+            defer { isEnablingHeartbeat = false }
+            await proactiveStore.updateRestraint(CloudProactiveRestraintPatch(heartbeatIntervalMinutes: 30))
+            if let error = proactiveStore.lastError, !error.isEmpty {
+                heartbeatEnableError = error
+            } else if (proactiveStore.summary?.restraint.heartbeatIntervalMinutes ?? 0) == 0 {
+                heartbeatEnableError = IOSAppLocalization.string("开启未生效，请稍后重试", defaultValue: "开启未生效，请稍后重试")
+            }
+        }
+    }
+
+    private func dismissHeartbeatTip() {
+        let now = Date().timeIntervalSince1970
+        UserDefaults.standard.set(now, forKey: Self.heartbeatTipDismissedAtKey)
+        withAnimation(.snappy(duration: 0.2)) {
+            heartbeatTipDismissedAt = now
+        }
     }
 
     // MARK: - Actions

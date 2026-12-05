@@ -89,6 +89,16 @@ enum CloudProactiveCenterPresentation {
         min(100, max(1, value))
     }
 
+    static func shouldShowHeartbeatTip(
+        connected: Bool,
+        intervalMinutes: Int?,
+        dismissedAt: Double?
+    ) -> Bool {
+        guard connected, let intervalMinutes, intervalMinutes == 0 else { return false }
+        if let dismissedAt, dismissedAt > 0 { return false }
+        return true
+    }
+
     static func parseHourMinute(_ hhmm: String, calendar: Calendar = .current) -> Date {
         let parts = hhmm.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
         let hour = parts.count == 2 ? (Int(parts[0]) ?? 0) : 0
@@ -1079,6 +1089,12 @@ struct CloudProactiveCenterView: View {
                         .font(.caption)
                         .foregroundStyle(AmberTheme.muted)
                         .fixedSize(horizontal: false, vertical: true)
+                    if restraint.heartbeatIntervalMinutes == 0 {
+                        Text(verbatim: macGatewayL("关闭时，没定论的问题和新闻后续不会被追查"))
+                            .font(.caption)
+                            .foregroundStyle(AmberTheme.foreground2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer(minLength: 8)
                 Text(verbatim: restraint.heartbeatIntervalMinutes == 0 ? macGatewayL("已关闭") : "\(restraint.heartbeatIntervalMinutes)m")
