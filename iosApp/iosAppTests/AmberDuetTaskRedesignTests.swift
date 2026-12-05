@@ -2701,4 +2701,152 @@ final class AmberDuetTaskRedesignTests: XCTestCase {
                                  "Observed subAgentStore 变更时任务面板卡必须正常刷新")
         }
     }
+
+    @MainActor
+    func testInlineDuetPanelsOverlaySuggestionStripWithoutPushingItUp() async throws {
+        let suite = "InlinePanelSuggestionOverlay.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let settings = SettingsStore(userDefaults: defaults)
+        let shared = IOSSharedSettingsStore(userDefaults: defaults)
+        let provider = shared.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Synthetic", apiKey: "synthetic-key", baseUrl: "https://example.invalid/v1",
+            modelName: "Synthetic", modelId: "synthetic-model"))
+        shared.setCurrentChatModelId(try XCTUnwrap(provider.models.first).id.description())
+        let conversations = IOSConversationStore(baseDirectory: directory, subagentConversationIDsProvider: { [] })
+        await conversations.bootstrap()
+        if let conv = conversations.currentConversation {
+            await conversations.renameConversation(id: conv.id, title: "黄仁勋听证会荒诞质询")
+        }
+        let model = ChatViewModel(settingsStore: settings, sharedSettings: shared, autoGenerateResponses: false)
+        model.conversationStore = conversations
+        model.reloadFromStore()
+        let testSuggestions = [
+            "所以肯尼迪问的婚外情那事后来咋样了",
+            "这福尔摩斯那句是啥意思",
+            "帮我顺着刚才的思路再展开说说"
+        ]
+
+        let hubs = AmberHubStore.shared
+        let previousHubs = hubs.hubs
+        hubs.hubs = (1...6).map { AmberHubItem(id: "synthetic-overlay-\($0)", title: "合成中心 \($0)") }
+        MacGatewayStore.shared.loadBoardFixture()
+        defer {
+            hubs.hubs = previousHubs
+            MacGatewayStore.shared.resetBoardFixtureForTesting()
+        }
+
+        var panelFrame = CGRect.null
+        ChatTopBarLayout.onPanelFrameForTesting = { panelFrame = $0 }
+        defer { ChatTopBarLayout.onPanelFrameForTesting = nil }
+
+        let screenshotDir = ProcessInfo.processInfo.environment["AMBER_PANEL_OVERLAY_SCREENSHOT_DIR"]
+        if let screenshotDir, !screenshotDir.isEmpty {
+            try? FileManager.default.createDirectory(atPath: screenshotDir, withIntermediateDirectories: true)
+        }
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousKey = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.screen.bounds
+        if screenshotDir != nil {
+            window.overrideUserInterfaceStyle = .dark
+        }
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousKey?.makeKey()
+        }
+
+        func findScrollViews(_ view: UIView) -> [UIScrollView] {
+            var result: [UIScrollView] = []
+            if let sv = view as? UIScrollView { result.append(sv) }
+            for sub in view.subviews { result.append(contentsOf: findScrollViews(sub)) }
+            return result
+        }
+
+        func mount(tab: AmberDuetModeTab, screenshotName: String? = nil) async throws -> (suggestionFrame: CGRect, panel: CGRect) {
+            panelFrame = .null
+            var composer = ChatComposerLocalState()
+            composer.activeDuetTab = tab
+            let root = ChatView(
+                settingsStore: settings,
+                sharedSettings: shared,
+                viewModel: model,
+                initialComposerState: composer
+            )
+            .environment(conversations)
+            .environment(ConversationActivityCenter(conversationStore: conversations))
+            .environment(RouterPath())
+
+            let host = UIHostingController(rootView: root)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(250))
+            model.currentRun.state.messages = [
+                UIMessage.companion.user(prompt: "刚才那段听证会里，参议员和黄仁勋到底在争什么？"),
+                UIMessage.companion.assistant(prompt: "核心争点其实不在技术本身，而在对方拿一个外行假设反复追问，结果被黄仁勋当场拆解了。")
+            ]
+            model.bumpMessageRevision(reason: .initialLoad)
+            model.chatSuggestions = testSuggestions
+            try await Task.sleep(for: .milliseconds(400))
+            host.view.layoutIfNeeded()
+
+            if let screenshotDir, !screenshotDir.isEmpty, let screenshotName {
+                let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                    window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+                }
+                if let data = image.pngData() {
+                    let outURL = URL(fileURLWithPath: screenshotDir).appendingPathComponent(screenshotName)
+                    try data.write(to: outURL)
+                }
+            }
+
+            let suggestionScroll = try XCTUnwrap(
+                findScrollViews(host.view).first { sv in
+                    let frame = sv.convert(sv.bounds, to: window)
+                    return frame.height >= 24 && frame.height <= 80 && frame.width >= window.bounds.width - 2
+                },
+                "Expected ChatSuggestionStrip scroll view to remain mounted in \(tab.rawValue) tab"
+            )
+            return (suggestionScroll.convert(suggestionScroll.bounds, to: window), panelFrame)
+        }
+
+        // Warm mount once so environment owners settle.
+        _ = try await mount(tab: .chat)
+        let chatResult = try await mount(tab: .chat, screenshotName: "panel-overlay-chat-tab.png")
+        XCTAssertGreaterThan(
+            chatResult.suggestionFrame.minY,
+            window.bounds.height * 0.65,
+            "In .chat tab, ChatSuggestionStrip must sit above the bottom composer"
+        )
+
+        for (tab, fileName) in [(AmberDuetModeTab.tasks, "panel-overlay-tasks-open.png"), (.hubs, "panel-overlay-hubs-open.png")] {
+            let result = try await mount(tab: tab, screenshotName: fileName)
+            XCTAssertFalse(result.panel.isNull, "Panel frame must be measured in \(tab.rawValue) tab")
+            XCTAssertGreaterThan(result.panel.height, 300, "Inline \(tab.rawValue) panel must expand to full sheet height")
+            XCTAssertLessThanOrEqual(
+                abs(result.suggestionFrame.minY - chatResult.suggestionFrame.minY),
+                4.0,
+                "Suggestion strip must stay in place when \(tab.rawValue) panel opens (chat=\(chatResult.suggestionFrame.minY), \(tab.rawValue)=\(result.suggestionFrame.minY))"
+            )
+            XCTAssertLessThan(
+                result.panel.minY,
+                result.suggestionFrame.minY - 100,
+                "Inline \(tab.rawValue) panel top (\(result.panel.minY)) must rise well above suggestion strip (\(result.suggestionFrame.minY)) and cover it"
+            )
+            XCTAssertGreaterThanOrEqual(
+                result.panel.maxY,
+                result.suggestionFrame.maxY,
+                "Inline \(tab.rawValue) panel bottom (\(result.panel.maxY)) must cover suggestion strip bottom (\(result.suggestionFrame.maxY))"
+            )
+        }
+    }
 }
