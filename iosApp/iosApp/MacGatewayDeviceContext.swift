@@ -1,17 +1,50 @@
+import CryptoKit
 import EventKit
 import Foundation
 import UIKit
 import os
 
+/// P1 待拍板项集中开关（按推荐值预设，后续可单点调整）：
+/// - Q3: 标为「重点会议」的例会没有相关记忆时不出卡（推荐 true）。
+/// - Q4: E1 语音版卡片标「未联网核对」（推荐 true）。
+enum ProactiveP1Policy {
+    static let importantMeetingRequiresRelatedMemory = true
+    static let voiceRecallGapMarkUnverified = true
+}
+
 extension MacGatewayStore {
     private static let deviceContextLogger = Logger(subsystem: "app.amber.agent", category: "DeviceContext")
-    static let deviceContextForegroundThrottleSeconds: TimeInterval = 600
-    static let deviceContextLivePresenceThrottleSeconds: TimeInterval = 60
+    nonisolated static let deviceContextForegroundThrottleSeconds: TimeInterval = 600
+    nonisolated static let deviceContextCalendarChangedThrottleSeconds: TimeInterval = 60
+    nonisolated static let deviceContextCalendarChangedDebounceSeconds: TimeInterval = 3
+    nonisolated static let deviceContextLivePresenceThrottleSeconds: TimeInterval = 60
 
     enum DeviceContextSyncTrigger: Sendable {
         case foreground
+        case calendarChanged
         case toggleChanged
         case manual
+    }
+
+    struct RoutineCalendarSeriesCandidate: Identifiable, Equatable, Sendable {
+        let seriesKey: String
+        let title: String
+        let cadenceLabel: String
+
+        var id: String { seriesKey }
+    }
+
+    struct RoutineCalendarEventInput: Equatable, Sendable {
+        let title: String
+        let status: EKEventStatus
+        let currentUserDeclined: Bool
+        let hasRecurrence: Bool
+        let isDetached: Bool
+        let frequency: EKRecurrenceFrequency?
+        let interval: Int
+        let externalIdentifier: String?
+        let itemIdentifier: String?
+        let startDate: Date
     }
 
     var anyDeviceContextSharingEnabled: Bool {
@@ -27,7 +60,192 @@ extension MacGatewayStore {
     func setShareCalendarUpcoming(_ enabled: Bool) {
         shareCalendarUpcomingEnabled = enabled
         defaults.set(enabled, forKey: Self.shareCalendarUpcomingKey)
+        updateCalendarChangedObserverIfNeeded()
         Task { await handleDeviceContextToggleChanged(turnedOff: !enabled) }
+    }
+
+    func setCalendarSeriesImportant(_ seriesKey: String, important: Bool) {
+        let clean = seriesKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard Self.isValidCalendarSeriesKey(clean) else { return }
+        var updated = importantCalendarSeriesKeys
+        if important {
+            guard !updated.contains(clean), updated.count < Self.maxImportantCalendarSeriesKeys else { return }
+            updated.insert(clean)
+        } else {
+            guard updated.remove(clean) != nil else { return }
+        }
+        importantCalendarSeriesKeys = updated
+        defaults.set(Array(updated).sorted(), forKey: Self.importantCalendarSeriesKeysKey)
+        Task { @MainActor [weak self] in
+            _ = await self?.syncDeviceContextIfNeeded(trigger: .toggleChanged)
+        }
+    }
+
+    func updateCalendarChangedObserverIfNeeded() {
+        guard endpointRole == .cloud else { return }
+        if shareCalendarUpcomingEnabled {
+            guard calendarStoreChangedObserver == nil else { return }
+            calendarStoreChangedObserver = NotificationCenter.default.addObserver(
+                forName: .EKEventStoreChanged,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.scheduleCalendarChangedDeviceContextSync()
+                }
+            }
+        } else {
+            unregisterCalendarChangedObserver()
+        }
+    }
+
+    func unregisterCalendarChangedObserver() {
+        calendarChangedDebounceTask?.cancel()
+        calendarChangedDebounceTask = nil
+        pendingCalendarChange = false
+        if let observer = calendarStoreChangedObserver {
+            NotificationCenter.default.removeObserver(observer)
+            calendarStoreChangedObserver = nil
+        }
+    }
+
+    func scheduleCalendarChangedDeviceContextSync() {
+        guard shareCalendarUpcomingEnabled, let expectedClient = client else { return }
+        pendingCalendarChange = true
+        guard isApplicationForeground() else { return }
+        calendarChangedDebounceTask?.cancel()
+        calendarChangedDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.deviceContextCalendarChangedDebounceSeconds))
+            guard let self else { return }
+            while !Task.isCancelled {
+                await self.deviceContextMutationTask?.value
+                guard !Task.isCancelled, self.shareCalendarUpcomingEnabled,
+                      self.isApplicationForeground(), self.client === expectedClient else { return }
+                let now = Date()
+                let delay = Self.deviceContextCalendarChangedDelay(lastPushAt: self.lastDeviceContextPushAt, now: now)
+                if delay > 0 {
+                    try? await Task.sleep(for: .seconds(delay))
+                } else {
+                    self.pendingCalendarChange = false
+                    let didSync = await self.syncDeviceContextIfNeeded(trigger: .calendarChanged, now: now)
+                    if !didSync, !self.isApplicationForeground(),
+                       self.shareCalendarUpcomingEnabled, self.client === expectedClient {
+                        self.pendingCalendarChange = true
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    nonisolated static func deviceContextCalendarChangedDelay(lastPushAt: Date?, now: Date) -> TimeInterval {
+        guard let lastPushAt else { return 0 }
+        return max(0, lastPushAt.addingTimeInterval(deviceContextCalendarChangedThrottleSeconds).timeIntervalSince(now))
+    }
+
+    nonisolated static func shouldAllowDeviceContextSync(
+        trigger: DeviceContextSyncTrigger,
+        lastPushAt: Date?,
+        now: Date
+    ) -> Bool {
+        guard let lastPushAt else { return true }
+        let elapsed = now.timeIntervalSince(lastPushAt)
+        switch trigger {
+        case .foreground:
+            return elapsed >= deviceContextForegroundThrottleSeconds
+        case .calendarChanged:
+            return deviceContextCalendarChangedDelay(lastPushAt: lastPushAt, now: now) == 0
+        case .toggleChanged, .manual:
+            return true
+        }
+    }
+
+    nonisolated static func isValidCalendarSeriesKey(_ raw: String) -> Bool {
+        raw.count == 16 && raw.utf8.allSatisfy { byte in
+            (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)
+        }
+    }
+
+    nonisolated static func calendarSeriesKey(
+        hasRecurrence: Bool,
+        externalIdentifier: String?,
+        itemIdentifier: String?
+    ) -> String? {
+        guard hasRecurrence else { return nil }
+        let raw = externalIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+            ?? itemIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+        guard let raw else { return nil }
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated static func routineSeriesCandidates(
+        _ inputs: [RoutineCalendarEventInput]
+    ) -> [RoutineCalendarSeriesCandidate] {
+        var seenKeys = Set<String>()
+        var result: [RoutineCalendarSeriesCandidate] = []
+        for input in inputs.sorted(by: { $0.startDate < $1.startDate }) {
+            let disposition = calendarItemDisposition(
+                status: input.status,
+                currentUserDeclined: input.currentUserDeclined,
+                hasRecurrence: input.hasRecurrence,
+                isDetached: input.isDetached,
+                frequency: input.frequency,
+                interval: input.interval
+            )
+            guard disposition.include, disposition.routine else { continue }
+            guard let key = calendarSeriesKey(
+                hasRecurrence: input.hasRecurrence,
+                externalIdentifier: input.externalIdentifier,
+                itemIdentifier: input.itemIdentifier
+            ), seenKeys.insert(key).inserted else { continue }
+            let cleanTitle = truncatedRedacted(input.title, maxLength: 120)
+            guard !cleanTitle.isEmpty else { continue }
+            let cadenceLabel: String = {
+                switch input.frequency {
+                case .daily:
+                    return input.interval <= 1 ? "每天" : "每 \(input.interval) 天"
+                case .weekly:
+                    return input.interval <= 1 ? "每周" : "每两周"
+                default:
+                    return "定期"
+                }
+            }()
+            result.append(RoutineCalendarSeriesCandidate(
+                seriesKey: key,
+                title: cleanTitle,
+                cadenceLabel: cadenceLabel
+            ))
+        }
+        return result
+    }
+
+    nonisolated static func fetchRoutineCalendarSeriesCandidates(
+        now: Date = Date()
+    ) -> [RoutineCalendarSeriesCandidate] {
+        guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return [] }
+        let store = EKEventStore()
+        let end = now.addingTimeInterval(14 * 86_400)
+        let predicate = store.predicateForEvents(withStart: now, end: end, calendars: nil)
+        let inputs: [RoutineCalendarEventInput] = store.events(matching: predicate).map { ev in
+            let currentUserDeclined = ev.attendees?.contains(where: {
+                $0.isCurrentUser && $0.participantStatus == .declined
+            }) ?? false
+            let primaryRule = ev.recurrenceRules?.first
+            return RoutineCalendarEventInput(
+                title: ev.title ?? "",
+                status: ev.status,
+                currentUserDeclined: currentUserDeclined,
+                hasRecurrence: ev.hasRecurrenceRules || primaryRule != nil,
+                isDetached: ev.isDetached,
+                frequency: primaryRule?.frequency,
+                interval: primaryRule?.interval ?? 1,
+                externalIdentifier: ev.calendarItemExternalIdentifier,
+                itemIdentifier: ev.calendarItemIdentifier,
+                startDate: ev.startDate
+            )
+        }
+        return routineSeriesCandidates(inputs)
     }
 
     func setShareRemindersDue(_ enabled: Bool) {
@@ -56,7 +274,11 @@ extension MacGatewayStore {
             await reconcileCloudSoul(trigger: .foreground, soulStore: boundSoulStore ?? .shared)
         }
         await flushPendingDeviceContextDeleteIfNeeded()
-        await syncDeviceContextIfNeeded(trigger: .foreground)
+        if pendingCalendarChange {
+            scheduleCalendarChangedDeviceContextSync()
+        } else {
+            await syncDeviceContextIfNeeded(trigger: .foreground)
+        }
         if self.client === client, endpointRole == .cloud {
             await syncCloudMemoryIfNeeded(trigger: .foreground, observedRev: nil)
             _ = await syncCloudTodos()
@@ -252,9 +474,8 @@ extension MacGatewayStore {
               isApplicationForeground() else {
             return false
         }
-        if trigger == .foreground,
-           let lastPush = lastDeviceContextPushAt,
-           now.timeIntervalSince(lastPush) < Self.deviceContextForegroundThrottleSeconds {
+        guard trigger != .calendarChanged || shareCalendarUpcomingEnabled else { return false }
+        guard Self.shouldAllowDeviceContextSync(trigger: trigger, lastPushAt: lastDeviceContextPushAt, now: now) else {
             return false
         }
         guard let client, let connection else { return false }
@@ -262,9 +483,11 @@ extension MacGatewayStore {
         isSyncingDeviceContext = true
         defer { isSyncingDeviceContext = false }
 
+        let importantKeys = importantCalendarSeriesKeys
         let fetched = await Self.fetchAuthorizedEventKitItems(
             includeCalendar: shareCalendarUpcomingEnabled && calendarOverride == nil,
             includeReminders: shareRemindersDueEnabled && remindersOverride == nil,
+            importantSeriesKeys: importantKeys,
             now: now
         )
         guard isApplicationForeground(), self.client === client else { return false }
@@ -326,7 +549,9 @@ extension MacGatewayStore {
                         startMs: item.startMs,
                         endMs: item.endMs,
                         allDay: item.allDay,
-                        routine: item.routine == true ? true : nil
+                        routine: item.routine == true ? true : nil,
+                        seriesKey: item.seriesKey,
+                        important: item.important == true ? true : nil
                     )
                 }
             )
@@ -425,6 +650,7 @@ extension MacGatewayStore {
     private static func fetchAuthorizedEventKitItems(
         includeCalendar: Bool,
         includeReminders: Bool,
+        importantSeriesKeys: Set<String> = [],
         now: Date
     ) async -> (
         calendar: [IOSDeviceContextSnapshotPayload.CalendarItem]?,
@@ -444,21 +670,30 @@ extension MacGatewayStore {
                         $0.isCurrentUser && $0.participantStatus == .declined
                     }) ?? false
                     let primaryRule = ev.recurrenceRules?.first
+                    let hasRecurrence = ev.hasRecurrenceRules || primaryRule != nil
                     let disposition = calendarItemDisposition(
                         status: ev.status,
                         currentUserDeclined: currentUserDeclined,
-                        hasRecurrence: ev.hasRecurrenceRules || primaryRule != nil,
+                        hasRecurrence: hasRecurrence,
                         isDetached: ev.isDetached,
                         frequency: primaryRule?.frequency,
                         interval: primaryRule?.interval ?? 1
                     )
                     guard disposition.include else { return nil }
+                    let seriesKey = calendarSeriesKey(
+                        hasRecurrence: hasRecurrence,
+                        externalIdentifier: ev.calendarItemExternalIdentifier,
+                        itemIdentifier: ev.calendarItemIdentifier
+                    )
+                    let isImportant = seriesKey.map { importantSeriesKeys.contains($0) } == true
                     return IOSDeviceContextSnapshotPayload.CalendarItem(
                         title: truncatedRedacted(ev.title ?? "", maxLength: 120),
                         startMs: Int64(ev.startDate.timeIntervalSince1970 * 1_000),
                         endMs: Int64(ev.endDate.timeIntervalSince1970 * 1_000),
                         allDay: ev.isAllDay,
-                        routine: disposition.routine ? true : nil
+                        routine: disposition.routine ? true : nil,
+                        seriesKey: seriesKey,
+                        important: isImportant ? true : nil
                     )
                 }
             calendarResult = Array(deduplicatedCalendarItems(rawEvents).prefix(20))

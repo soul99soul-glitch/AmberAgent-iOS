@@ -1,3 +1,4 @@
+import EventKit
 import SwiftUI
 
 // MARK: - Cloud Proactive Center Presentation Helpers
@@ -88,6 +89,41 @@ enum CloudProactiveCenterPresentation {
         min(100, max(1, value))
     }
 
+    static func clampDailyMaxNotifications(_ value: Int) -> Int {
+        min(5, max(0, value))
+    }
+
+    static let defaultRecommendedHeartbeatIntervalMinutes = 60
+
+    static let heartbeatTipIntervalChoices: [(label: String, minutes: Int)] = [
+        ("15分钟", 15),
+        ("30分钟", 30),
+        ("60分钟 · 推荐", 60),
+        ("2小时", 120),
+        ("4小时", 240),
+    ]
+
+    static func heartbeatTipBodyText(intervalMinutes: Int) -> String {
+        let cadenceText: String
+        if intervalMinutes >= 60 && intervalMinutes % 60 == 0 {
+            let hours = intervalMinutes / 60
+            cadenceText = hours == 1 ? "每 60 分钟" : "每 \(hours) 小时"
+        } else {
+            cadenceText = "每 \(intervalMinutes) 分钟"
+        }
+        return "你问过但当时没定论的事、聊过的新闻后续，我\(cadenceText)悄悄查一次，有实质进展才贴到这里。每天最多查 8 次。"
+    }
+
+    static func shouldShowHeartbeatTip(
+        connected: Bool,
+        intervalMinutes: Int?,
+        dismissedAt: Double?
+    ) -> Bool {
+        guard connected, let intervalMinutes, intervalMinutes == 0 else { return false }
+        if let dismissedAt, dismissedAt > 0 { return false }
+        return true
+    }
+
     static func parseHourMinute(_ hhmm: String, calendar: Calendar = .current) -> Date {
         let parts = hhmm.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
         let hour = parts.count == 2 ? (Int(parts[0]) ?? 0) : 0
@@ -118,6 +154,9 @@ enum CloudProactiveCenterPresentation {
         if trimmed.hasPrefix("webhook:") {
             let suffix = String(trimmed.dropFirst("webhook:".count))
             return "Webhook" + (suffix.isEmpty ? "" : " · \(suffix)")
+        }
+        if trimmed.hasPrefix("prep:event:s:") {
+            return macGatewayL("会前准备 · 例会系列")
         }
         if trimmed.hasPrefix("prep:event:") {
             let suffix = String(trimmed.dropFirst("prep:event:".count))
@@ -277,6 +316,8 @@ struct CloudProactiveCenterView: View {
     @State private var pendingWatchRevocation: CloudProactiveMailWatchSummary?
     @State private var isPresentingAdvancedSettings = false
     @State private var isRecentRunsExpanded = false
+    @State private var hasCalendarFullAccess = false
+    @State private var routineMeetingCandidates: [MacGatewayStore.RoutineCalendarSeriesCandidate] = []
 
     init(
         store: CloudProactiveStore? = nil,
@@ -303,6 +344,9 @@ struct CloudProactiveCenterView: View {
         .task(id: gatewayStore.slot(for: .cloud).connection) {
             pendingWatchRevocation = nil
             await store.refreshSummary()
+        }
+        .task(id: gatewayStore.slot(for: .cloud).shareCalendarUpcomingEnabled) {
+            await refreshRoutineMeetingCandidates()
         }
         .confirmationDialog("停止这项邮件跟进？", isPresented: Binding(
             get: { pendingWatchRevocation != nil }, set: { if !$0 { pendingWatchRevocation = nil } }
@@ -427,6 +471,10 @@ struct CloudProactiveCenterView: View {
                         proactiveHomeQuietEmptyCard
                     }
 
+                    if gatewayStore.slot(for: .cloud).shareCalendarUpcomingEnabled && hasCalendarFullAccess {
+                        importantMeetingsSection
+                    }
+
                     proactiveAdvancedEntryCard(summary: summary, snapshot: snapshot)
                 } else if store.isLoading {
                     VStack(spacing: 10) {
@@ -446,6 +494,68 @@ struct CloudProactiveCenterView: View {
         .scrollIndicators(.hidden)
         .refreshable {
             await store.refreshSummary()
+            await refreshRoutineMeetingCandidates()
+        }
+    }
+
+    private func refreshRoutineMeetingCandidates() async {
+        let shareCalendar = gatewayStore.slot(for: .cloud).shareCalendarUpcomingEnabled
+        let result: (Bool, [MacGatewayStore.RoutineCalendarSeriesCandidate]) = await Task.detached(priority: .userInitiated) {
+            let fullAccess = EKEventStore.authorizationStatus(for: .event) == .fullAccess
+            guard shareCalendar && fullAccess else {
+                return (fullAccess, [])
+            }
+            return (true, MacGatewayStore.fetchRoutineCalendarSeriesCandidates())
+        }.value
+        guard !Task.isCancelled else { return }
+        hasCalendarFullAccess = result.0
+        routineMeetingCandidates = result.1
+    }
+
+    private var importantMeetingsSection: some View {
+        let cloudSlot = gatewayStore.slot(for: .cloud)
+        let selectedKeys = cloudSlot.importantCalendarSeriesKeys
+        let atLimit = selectedKeys.count >= MacGatewayStore.maxImportantCalendarSeriesKeys
+        let footerText = ProactiveP1Policy.importantMeetingRequiresRelatedMemory
+            ? macGatewayL("例会默认不做会前准备。标为重点后，只在有相关记忆时准备，不会套话。")
+            : macGatewayL("例会默认不做会前准备。标为重点后，将在会前提供准备或时间提醒。")
+
+        return VStack(spacing: 0) {
+            AmberSectionLabel(text: "重点会议")
+            AmberFormGroup {
+                if routineMeetingCandidates.isEmpty {
+                    emptyRow(macGatewayL("未来 14 天内暂无重复例会"))
+                } else {
+                    ForEach(Array(routineMeetingCandidates.enumerated()), id: \.element.id) { index, candidate in
+                        if index > 0 {
+                            MacGatewayRowDivider()
+                        }
+                        let isImportant = selectedKeys.contains(candidate.seriesKey)
+                        let toggleBinding = Binding<Bool>(
+                            get: { isImportant },
+                            set: { newValue in
+                                cloudSlot.setCalendarSeriesImportant(candidate.seriesKey, important: newValue)
+                            }
+                        )
+                        Toggle(isOn: toggleBinding) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: candidate.title)
+                                    .font(.body)
+                                    .foregroundStyle(AmberTheme.foreground)
+                                    .lineLimit(2)
+                                Text(verbatim: candidate.cadenceLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(AmberTheme.muted)
+                            }
+                        }
+                        .disabled(!isImportant && atLimit)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .accessibilityIdentifier("proactive.importantMeeting.\(candidate.seriesKey)")
+                    }
+                }
+            }
+            MacGatewaySectionFooter(text: footerText)
         }
     }
 
@@ -822,6 +932,16 @@ struct CloudProactiveCenterView: View {
             }
         )
 
+        let clampedMaxNotifications = CloudProactiveCenterPresentation.clampDailyMaxNotifications(restraint.dailyMaxNotifications)
+        let maxNotificationsBinding = Binding<Int>(
+            get: { clampedMaxNotifications },
+            set: { newValue in
+                let clamped = CloudProactiveCenterPresentation.clampDailyMaxNotifications(newValue)
+                guard clamped != restraint.dailyMaxNotifications else { return }
+                applyRestraintPatch(CloudProactiveRestraintPatch(dailyMaxNotifications: clamped))
+            }
+        )
+
         let pulseToggleBinding = Binding<Bool>(
             get: { restraint.pulseEnabled },
             set: { newValue in
@@ -903,7 +1023,7 @@ struct CloudProactiveCenterView: View {
                 MacGatewayRowDivider()
                 Stepper(value: maxPushesBinding, in: 1...100) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: macGatewayL("每日普通推送上限"))
+                        Text(verbatim: macGatewayL("每日最多新增动态"))
                             .font(.body)
                             .foregroundStyle(AmberTheme.foreground)
                         Text(verbatim: "\(snapshot.clampedDailyMaxPushes) " + macGatewayL("条/天"))
@@ -914,6 +1034,26 @@ struct CloudProactiveCenterView: View {
                 .disabled(isUpdatingRestraint)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
+
+                MacGatewayRowDivider()
+                Stepper(value: maxNotificationsBinding, in: 0...5) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: macGatewayL("每日最多通知"))
+                            .font(.body)
+                            .foregroundStyle(AmberTheme.foreground)
+                        Text(verbatim: "\(clampedMaxNotifications) " + macGatewayL("条/天"))
+                            .font(.caption)
+                            .foregroundStyle(AmberTheme.muted)
+                        Text(verbatim: macGatewayL("超出的仍会贴在动态墙，只是不响铃"))
+                            .font(.caption2)
+                            .foregroundStyle(AmberTheme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .disabled(isUpdatingRestraint)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .accessibilityIdentifier("proactive.restraint.dailyMaxNotificationsStepper")
 
                 MacGatewayRowDivider()
                 Toggle(isOn: pulseToggleBinding) {
@@ -1000,10 +1140,16 @@ struct CloudProactiveCenterView: View {
                     Text(verbatim: macGatewayL("后台心跳补挖"))
                         .font(.body)
                         .foregroundStyle(AmberTheme.foreground)
-                    Text(verbatim: macGatewayL("按间隔检查未完公开事项与已授权邮件跟进，0 即关闭，推荐 30 分钟"))
+                    Text(verbatim: macGatewayL("按间隔检查未完公开事项与已授权邮件跟进，0 即关闭，推荐 60 分钟"))
                         .font(.caption)
                         .foregroundStyle(AmberTheme.muted)
                         .fixedSize(horizontal: false, vertical: true)
+                    if restraint.heartbeatIntervalMinutes == 0 {
+                        Text(verbatim: macGatewayL("关闭时，没定论的问题和新闻后续不会被追查"))
+                            .font(.caption)
+                            .foregroundStyle(AmberTheme.foreground2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer(minLength: 8)
                 Text(verbatim: restraint.heartbeatIntervalMinutes == 0 ? macGatewayL("已关闭") : "\(restraint.heartbeatIntervalMinutes)m")

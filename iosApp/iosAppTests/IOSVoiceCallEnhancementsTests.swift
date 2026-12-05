@@ -581,7 +581,8 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
     }
 
     func testPostCallDigestDeduplicatesRecentCompletedTodosAndCallsAuxSummarizerOnce() async throws {
-        // ⑤ Completed todo from 3 days ago blocks duplicate re-creation within 14 days.
+        // ⑤ P1 (§6.2): Explicit directive re-creates a fresh .todo even when a matching item was completed 3 days ago;
+        // uncompleted matching .todo still merges without duplicating.
         let nowMs: Int64 = 1_800_000_000_000
         let threeDaysAgoMs = nowMs - 3 * 86_400_000
         var clockMs = threeDaysAgoMs
@@ -606,8 +607,9 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
             todoStore: todoStore,
             nowMs: nowMs
         )
-        XCTAssertTrue(added.isEmpty)
-        XCTAssertEqual(todoStore.list().count, 1)
+        XCTAssertEqual(added.count, 1)
+        XCTAssertEqual(todoStore.list().count, 2)
+        XCTAssertEqual(todoStore.list().filter { !$0.isDoneBucket && $0.kind == .todo }.count, 1)
 
         // ⑥ auxSummarizer is still invoked exactly once during runPostCallDigest.
         let settings = makeIsolatedSettingsStore()
@@ -648,6 +650,157 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         )
         XCTAssertEqual(auxCallCount, 1)
         XCTAssertEqual(outcome.summaryPoints, ["确认购买咖啡豆"])
+    }
+
+    func testAuxiliaryTodosRejectClippedQuestionsAndNegationsAndDistinguishInvalidFromEmpty() {
+        let entries: [VoiceCallTranscriptEntry] = [
+            .init(id: "u1", isUser: true, text: "你会提醒我整理季度预算？", timestampLabel: "14:00"),
+            .init(id: "u2", isUser: true, text: "不要回头提醒我处理报销单。", timestampLabel: "14:00"),
+            .init(id: "u3", isUser: true, text: "提醒我更新项目排期。", timestampLabel: "14:01"),
+        ]
+        let quotes = ["提醒我整理季度预算", "提醒我处理报销单", "提醒我更新项目排期"]
+        let candidates = quotes.map { TaskCaptureCandidate(title: $0, quote: $0, explicit: true, isAction: true) }
+        XCTAssertEqual(VoiceCallPostCallExtractor.resolveAuxTodoCandidates(candidates, entries: entries),
+                       [.init(title: "提醒我更新项目排期", explicit: true)])
+        XCTAssertNil(VoiceCallPostCallExtractor.parseAuxResponse(#"{"todos":[{}]}"#)?.todos)
+        XCTAssertNil(VoiceCallPostCallExtractor.parseAuxResponse(#"{"todos":[{"title":"更新项目排期","quote":"更新项目排期","explicit":1,"is_action":true}]}"#)?.todos)
+        XCTAssertEqual(VoiceCallPostCallExtractor.parseAuxResponse(#"{"todos":[]}"#)?.todos, [])
+    }
+
+    func testPostCallAuxTodoContractAndLocalVoiceRecallGapNote() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice-p1-i6-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // ⑦ Model claims explicit=true, but quote has no explicit directive cue -> downgraded to .suggested.
+        // ⑧ Quote not present in user transcript -> dropped.
+        // ⑨ Quote is a question -> dropped.
+        let transcriptEntries: [VoiceCallTranscriptEntry] = [
+            .init(id: "u1", isUser: true, text: "下周给王总回个电话确认方案，对了明天要不要开周会呢？", timestampLabel: "14:00"),
+            .init(id: "a1", isUser: false, text: "好的。", timestampLabel: "14:00"),
+        ]
+        let auxCandidates: [TaskCaptureCandidate] = [
+            TaskCaptureCandidate(title: "给王总回电话确认方案", quote: "下周给王总回个电话确认方案", explicit: true, isAction: true),
+            TaskCaptureCandidate(title: "帮我订周五去上海的机票", quote: "周五帮我订去上海的机票", explicit: true, isAction: true),
+            TaskCaptureCandidate(title: "确认明天周会安排", quote: "明天要不要开周会呢？", explicit: true, isAction: true),
+        ]
+        let resolved = VoiceCallPostCallExtractor.resolveAuxTodoCandidates(auxCandidates, entries: transcriptEntries)
+        XCTAssertEqual(resolved, [.init(title: "给王总回电话确认方案", explicit: false)],
+                       "Model must not upgrade to .todo without an explicit cue in quote")
+
+        // E1 Voice Recall Gap ①–⑤
+        let nowMs: Int64 = 1_796_436_000_000
+        let settings = makeIsolatedSettingsStore()
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let convStore = IOSConversationStore(baseDirectory: dir)
+        await convStore.bootstrap()
+        viewModel.conversationStore = convStore
+        viewModel.reloadFromStore()
+        let conversation = viewModel.currentRun.state
+
+        let todoStore = PersonalTodoStore(storageFileURL: dir.appendingPathComponent("todos.json"), clock: { nowMs })
+        let notesStore = AgentNotesStore(storageFileURL: dir.appendingPathComponent("notes.json"), clock: { nowMs })
+
+        let songEntries: [VoiceCallTranscriptEntry] = [
+            .init(id: "s1", isUser: true, text: "我记得第一个应该是建隆，然后是乾德，然后是开宝，然后是太平兴国，后边我就不记得了", timestampLabel: "10:00"),
+            .init(id: "s2", isUser: false, text: "哈哈我一时也卡壳了。", timestampLabel: "10:00"),
+        ]
+
+        // ② auxSummarizer == nil -> 0 recall notes.
+        let summaryNil = try XCTUnwrap(viewModel.appendVoiceCallSummaryMarker(durationSeconds: 20, turnCount: 1, voiceCallId: "call-nil", in: conversation))
+        _ = await summaryNil.persistence.value
+        _ = await VoiceCallPostCallDigestCoordinator.runPostCallDigest(
+            callId: "call-nil",
+            summaryMessageId: summaryNil.messageId,
+            entries: songEntries,
+            conversationId: nil,
+            conversation: conversation,
+            viewModel: viewModel,
+            sharedSettings: settings,
+            todoStore: todoStore,
+            notesStore: notesStore,
+            allowsGlobalMemory: false,
+            nowMs: nowMs,
+            auxSummarizer: nil
+        )
+        XCTAssertTrue(notesStore.state.notes.isEmpty)
+
+        // ③ User did NOT express a recall gap -> 0 recall notes even if aux returns recall_gap.
+        let summaryNoCue = try XCTUnwrap(viewModel.appendVoiceCallSummaryMarker(durationSeconds: 20, turnCount: 1, voiceCallId: "call-nocue", in: conversation))
+        _ = await summaryNoCue.persistence.value
+        _ = await VoiceCallPostCallDigestCoordinator.runPostCallDigest(
+            callId: "call-nocue",
+            summaryMessageId: summaryNoCue.messageId,
+            entries: [
+                .init(id: "n1", isUser: true, text: "今天天气真不错，聊得挺开心", timestampLabel: "10:05"),
+                .init(id: "n2", isUser: false, text: "是的！", timestampLabel: "10:05"),
+            ],
+            conversationId: nil,
+            conversation: conversation,
+            viewModel: viewModel,
+            sharedSettings: settings,
+            todoStore: todoStore,
+            notesStore: notesStore,
+            allowsGlobalMemory: false,
+            nowMs: nowMs,
+            auxSummarizer: { _ in
+                #"{"summary_points":["聊了今天天气"],"todos":[],"recall_gap":{"question":"北宋年号","answer":"太平兴国之后是雍熙、端拱。","confident":true}}"#
+            }
+        )
+        XCTAssertTrue(notesStore.state.notes.isEmpty)
+
+        // ① & ⑤ North Song era names + confident recall_gap -> 1 note, 0 todos, 0 suggestions, aux called once.
+        let summarySong1 = try XCTUnwrap(viewModel.appendVoiceCallSummaryMarker(durationSeconds: 45, turnCount: 2, voiceCallId: "call-song-1", in: conversation))
+        _ = await summarySong1.persistence.value
+        var auxCalls = 0
+        _ = await VoiceCallPostCallDigestCoordinator.runPostCallDigest(
+            callId: "call-song-1",
+            summaryMessageId: summarySong1.messageId,
+            entries: songEntries,
+            conversationId: nil,
+            conversation: conversation,
+            viewModel: viewModel,
+            sharedSettings: settings,
+            todoStore: todoStore,
+            notesStore: notesStore,
+            allowsGlobalMemory: false,
+            nowMs: nowMs,
+            auxSummarizer: { _ in
+                auxCalls += 1
+                return #"{"summary_points":["聊到北宋早期年号"],"todos":[],"recall_gap":{"question":"太平兴国之后的北宋年号","answer":"太平兴国之后依次是雍熙、端拱、淳化、至道。","confident":true}}"#
+            }
+        )
+        XCTAssertEqual(auxCalls, 1)
+        XCTAssertTrue(todoStore.list().isEmpty)
+        XCTAssertEqual(notesStore.state.notes.count, 1)
+        let recallNote = try XCTUnwrap(notesStore.state.notes.first)
+        XCTAssertEqual(recallNote.id, "voice-recall:call-song-1")
+        XCTAssertEqual(recallNote.sourceKind, .botNote)
+        XCTAssertTrue(recallNote.title.hasPrefix("通话里没接上的："))
+        if ProactiveP1Policy.voiceRecallGapMarkUnverified {
+            XCTAssertTrue(recallNote.body.contains("（通话后整理，未联网核对）"))
+        }
+
+        // ④ Second call on the same day -> 0 additional recall notes.
+        let summarySong2 = try XCTUnwrap(viewModel.appendVoiceCallSummaryMarker(durationSeconds: 30, turnCount: 2, voiceCallId: "call-song-2", in: conversation))
+        _ = await summarySong2.persistence.value
+        _ = await VoiceCallPostCallDigestCoordinator.runPostCallDigest(
+            callId: "call-song-2",
+            summaryMessageId: summarySong2.messageId,
+            entries: songEntries,
+            conversationId: nil,
+            conversation: conversation,
+            viewModel: viewModel,
+            sharedSettings: settings,
+            todoStore: todoStore,
+            notesStore: notesStore,
+            allowsGlobalMemory: false,
+            nowMs: nowMs + 3_600_000,
+            auxSummarizer: { _ in
+                #"{"summary_points":["再次聊到年号"],"todos":[],"recall_gap":{"question":"靖康之前的年号","answer":"宣和之后是靖康。","confident":true}}"#
+            }
+        )
+        XCTAssertEqual(notesStore.state.notes.count, 1)
     }
 
     // MARK: - 1 & 4. VoiceCallSession Integration (Verbal Approval Sync + In-Call Image Handoff)

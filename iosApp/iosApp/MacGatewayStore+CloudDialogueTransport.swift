@@ -700,7 +700,13 @@ extension MacGatewayStore {
             let resolvedId = Self.resolvedProactiveSignalKey(for: event)
             return !resolvedId.isEmpty && signalIds.contains(resolvedId)
         }
+        let beforeFollowupCount = cloudWallFollowupEvents.count
+        cloudWallFollowupEvents.removeAll { event in
+            let resolvedId = Self.resolvedProactiveSignalKey(for: event)
+            return !resolvedId.isEmpty && signalIds.contains(resolvedId)
+        }
         return cloudDialogueEvents.count != beforeCount
+            || cloudWallFollowupEvents.count != beforeFollowupCount
     }
 
     nonisolated static func resolvedProactiveSignalKey(for event: MacGatewayCloudDialogueEvent) -> String {
@@ -740,6 +746,14 @@ extension MacGatewayStore {
         let pageHasAuthoritativeSoulRevision = page.soulRevision != nil
 
         var eventsById = Dictionary(cloudDialogueEvents.map { ($0.timelineOrigin, $0) }, uniquingKeysWith: { _, newer in newer })
+        var wallFollowupsBySignal = Dictionary(
+            cloudWallFollowupEvents.compactMap { event -> (String, MacGatewayCloudDialogueEvent)? in
+                let key = Self.resolvedProactiveSignalKey(for: event)
+                return key.isEmpty ? nil : (key, event)
+            },
+            uniquingKeysWith: { _, newer in newer }
+        )
+        var didMutateWallFollowups = false
         let now = Date()
         let sortedIncoming = page.items.sorted { lhs, rhs in
             lhs.seq != rhs.seq ? lhs.seq < rhs.seq : lhs.id < rhs.id
@@ -751,7 +765,18 @@ extension MacGatewayStore {
         let isLivePollBatch = previousCursor > 0
         var didMutateReactions = false
         for event in sortedIncoming {
-            guard !event.requiresConversationScope else { continue }
+            if event.requiresConversationScope {
+                if event.isWallEligibleFollowup {
+                    let resolvedId = Self.resolvedProactiveSignalKey(for: event)
+                    if !resolvedId.isEmpty, dismissedSet.isEmpty || !dismissedSet.contains(resolvedId) {
+                        if wallFollowupsBySignal[resolvedId] != event {
+                            wallFollowupsBySignal[resolvedId] = event
+                            didMutateWallFollowups = true
+                        }
+                    }
+                }
+                continue
+            }
             if event.kind == .unknown {
                 continue
             }
@@ -846,6 +871,17 @@ extension MacGatewayStore {
                 eventsChanged = true
             }
         }
+        if didMutateWallFollowups {
+            let sortedFollowups = wallFollowupsBySignal.values.sorted { lhs, rhs in
+                lhs.seq != rhs.seq ? lhs.seq < rhs.seq : lhs.id < rhs.id
+            }
+            let boundedFollowups = Array(sortedFollowups.suffix(Self.maxRetainedCloudWallFollowupEvents))
+            if cloudWallFollowupEvents != boundedFollowups {
+                cloudWallFollowupEvents = boundedFollowups
+            } else {
+                didMutateWallFollowups = false
+            }
+        }
         for event in newlyAcceptedEvents {
             if let approvalId = event.approvalId, event.id.hasPrefix("approval-resolved:") {
                 approvalRefreshGeneration += 1
@@ -884,7 +920,7 @@ extension MacGatewayStore {
             cloudDialogueCursor = nextCursor
         }
         let didTrimWindow = trimCloudDialogueMemoryWindowIfNeeded()
-        return prunedDismissed || eventsChanged || !newlyAcceptedEvents.isEmpty || didApplySyntheticProgress || didMutateReactions || cursorChanged || didTrimWindow
+        return prunedDismissed || eventsChanged || didMutateWallFollowups || !newlyAcceptedEvents.isEmpty || didApplySyntheticProgress || didMutateReactions || cursorChanged || didTrimWindow
     }
 
     /// §0.5 / §4: Writes a completed Mac/Cloud unified-delegation result back into the local conversation store

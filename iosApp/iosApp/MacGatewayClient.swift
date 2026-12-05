@@ -400,9 +400,11 @@ struct IOSDeviceContextSnapshotPayload: Encodable, Equatable, Sendable {
         var endMs: Int64
         var allDay: Bool
         var routine: Bool? = nil
+        var seriesKey: String? = nil
+        var important: Bool? = nil
 
         private enum CodingKeys: String, CodingKey {
-            case title, startMs, endMs, allDay, routine
+            case title, startMs, endMs, allDay, routine, seriesKey, important
         }
 
         func encode(to encoder: Encoder) throws {
@@ -413,6 +415,12 @@ struct IOSDeviceContextSnapshotPayload: Encodable, Equatable, Sendable {
             try container.encode(allDay, forKey: .allDay)
             if routine == true {
                 try container.encode(true, forKey: .routine)
+            }
+            if let seriesKey, !seriesKey.isEmpty {
+                try container.encode(seriesKey, forKey: .seriesKey)
+            }
+            if important == true {
+                try container.encode(true, forKey: .important)
             }
         }
     }

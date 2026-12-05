@@ -204,6 +204,8 @@ enum PersonalTasksInboxBuilder {
         let threeDayCutoffMs = nowMs - threeDaysMs
         let sevenDayCutoffMs = nowMs - sevenDaysMs
 
+        var activeTodoFingerprints = Set<String>()
+
         // 1. Personal todos, proactive suggestions, and recorded recap items.
         for item in todoState.items {
             guard !isPlaceholderTaskTitle(item.title) else { continue }
@@ -265,6 +267,10 @@ enum PersonalTasksInboxBuilder {
                     )
                 )
             } else {
+                let todoFp = TaskCaptureContract.fingerprint(item.title)
+                if !todoFp.isEmpty {
+                    activeTodoFingerprints.insert(todoFp)
+                }
                 activeList.append(
                     TaskInboxEntry(
                         id: "todo:\(item.id)",
@@ -291,6 +297,10 @@ enum PersonalTasksInboxBuilder {
         // 2. Casual intent candidates captured from chat ("为你发现").
         for candidate in intentCandidates where candidate.status == .pending {
             guard !isPlaceholderTaskTitle(candidate.title) else { continue }
+            let candidateFp = TaskCaptureContract.fingerprint(candidate.title)
+            if !candidateFp.isEmpty, activeTodoFingerprints.contains(candidateFp) {
+                continue
+            }
             let extKey = "intent:\(candidate.id)"
             guard !dismissedSet.contains(extKey) else { continue }
             let createdMs = Int64((candidate.createdAt.timeIntervalSince1970 * 1_000).rounded())

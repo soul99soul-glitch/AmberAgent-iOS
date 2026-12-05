@@ -35,6 +35,23 @@ struct IOSCloudConfigSnapshot: Equatable, Sendable {
         var id: String { type }
     }
 
+    /// Non-secret status of the cloud's background follow-up model.
+    /// nil when connected to an older cloud daemon that does not expose it.
+    struct BackgroundLookup: Equatable, Sendable {
+        enum EffectiveStatus: String, Equatable, Sendable {
+            case dedicated = "dedicated"
+            case followMain = "follow_main"
+            case unavailable = "unavailable"
+        }
+
+        var effectiveStatus: EffectiveStatus
+        var provider: String
+        var modelId: String
+        var baseUrl: String
+        var apiKeyConfigured: Bool
+        var supportedProviders: [String] = ["openai", "claude", "deepseek"]
+    }
+
     var gatewayId: String
     /// Optimistic-concurrency token for apply (`expectedRevision`).
     var revision: Int
@@ -47,6 +64,7 @@ struct IOSCloudConfigSnapshot: Equatable, Sendable {
     var searchMode: String
     var supportedModelProviders: [String]
     var supportedSearchSources: [String]
+    var backgroundLookup: BackgroundLookup? = nil
 
     func hasSameVersion(as other: Self?) -> Bool {
         guard let other else { return false }
@@ -59,6 +77,7 @@ struct IOSCloudConfigSnapshot: Equatable, Sendable {
     func keyConfigured(forCredentialKey credentialKey: String) -> Bool {
         search.first { IOSCloudConfigWire.credentialKey(for: $0.type) == credentialKey }?.keyConfigured == true
             || (credentialKey == IOSCloudConfigWire.modelCredentialKey && model?.keyConfigured == true)
+            || (credentialKey == IOSCloudConfigWire.proactiveL2CredentialKey && backgroundLookup?.apiKeyConfigured == true)
     }
 }
 
@@ -82,7 +101,9 @@ struct IOSCloudConfigApplyReceipt: Equatable, Sendable {
 /// bing/duckduckgo/exa/brave; credential keys are modelApiKey/exaApiKey/braveApiKey.
 enum IOSCloudConfigWire {
     static let modelCredentialKey = "modelApiKey"
+    static let proactiveL2CredentialKey = "proactiveL2ApiKey"
     static let supportedProviders: Set<String> = ["openai", "claude"]
+    static let defaultBackgroundLookupProviders: [String] = ["deepseek", "openai", "claude"]
 
     /// Local serial service type → ordered cloud sources. The local free
     /// aggregate ("bing_local"/"free") expands to ordered bing, duckduckgo per
@@ -133,9 +154,45 @@ enum IOSCloudConfigWire {
     static func shortProtocolName(for provider: String) -> String {
         switch provider.lowercased() {
         case "openai": return "OpenAI"
-        case "claude": return "Claude"
+        case "claude", "anthropic": return "Claude"
+        case "deepseek": return "DeepSeek"
         default: return provider
         }
+    }
+
+    static func normalizedBackgroundLookupProvider(_ provider: String) -> String {
+        let provider = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return provider == "anthropic" ? "claude" : provider
+    }
+
+    static func backgroundLookupProviderDisplayName(for provider: String) -> String {
+        switch provider.lowercased() {
+        case "deepseek": return "DeepSeek"
+        case "openai": return "OpenAI 兼容"
+        case "claude", "anthropic": return "Claude"
+        default: return provider
+        }
+    }
+
+    static func defaultBackgroundLookupBaseUrl(for provider: String) -> String {
+        switch provider.lowercased() {
+        case "deepseek": return "https://api.deepseek.com/v1"
+        case "claude", "anthropic": return "https://api.anthropic.com/v1"
+        default: return "https://api.openai.com/v1"
+        }
+    }
+
+    /// Normalizes a background lookup Base URL: empty falls back to the selected
+    /// provider's default HTTPS endpoint; any non-empty input must be strict HTTPS.
+    static func normalizedBackgroundLookupBaseUrl(_ baseUrl: String, provider: String) -> String? {
+        let trimmed = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return defaultBackgroundLookupBaseUrl(for: provider)
+        }
+        guard let normalized = normalizedModelBaseUrl(trimmed), !normalized.isEmpty else {
+            return nil
+        }
+        return normalized
     }
 
     /// Normalizes a model `baseUrl` onto the cloud daemon's strict `java.net.URI`
@@ -706,19 +763,34 @@ struct IOSCloudConfigBundle: Equatable, Sendable {
         var cloudSources: [String] { IOSCloudConfigWire.cloudSources(forLocalType: type) }
     }
 
+    struct BackgroundLookupSection: Equatable, Sendable {
+        enum Mode: String, Equatable, Sendable {
+            case followMain = "follow_main"
+            case dedicated = "dedicated"
+        }
+
+        var mode: Mode
+        var provider: String = ""
+        var modelId: String = ""
+        var baseUrl: String = ""
+        var credential: CredentialAction = .keep
+    }
+
     var model: ModelSection?
     var search: [SearchEntry]
     /// Ordered sources appended after the selected services' mapped sources
     /// (the contract's free whitelist only: bing/duckduckgo).
     var freeSources: [String]
+    /// Optional background follow-up model update (follow main or dedicated).
+    var backgroundLookup: BackgroundLookupSection? = nil
     /// Standalone credential actions keyed by contract credential name
-    /// ("modelApiKey"/"exaApiKey"/"braveApiKey") — e.g. the explicit delete
+    /// ("modelApiKey"/"exaApiKey"/"braveApiKey"/"proactiveL2ApiKey") — e.g. the explicit delete
     /// button; not tied to any configuration patch.
     var extraCredentials: [String: CredentialAction] = [:]
 
     /// True when nothing would change on the cloud — the UI keeps the confirm
     /// button disabled rather than sending an empty apply.
-    var isEmpty: Bool { model == nil && search.isEmpty && extraCredentials.isEmpty }
+    var isEmpty: Bool { model == nil && search.isEmpty && backgroundLookup == nil && extraCredentials.isEmpty }
 }
 
 // MARK: - Payload encoding (ConfigurationEnvelopePayload on the wire)
@@ -755,8 +827,25 @@ extension IOSCloudConfigBundle {
         let searchSection = (search.isEmpty || sources.isEmpty)
             ? nil
             : IOSCloudConfigPayload.Search(sources: sources, mode: cloudSearchMode)
-        guard modelSection != nil || searchSection != nil else { return nil }
-        return IOSCloudConfigPayload.Configuration(model: modelSection, search: searchSection)
+        let proactiveL2Section: IOSCloudConfigPayload.ProactiveL2? = backgroundLookup.map { section in
+            switch section.mode {
+            case .followMain:
+                return IOSCloudConfigPayload.ProactiveL2(mode: section.mode.rawValue)
+            case .dedicated:
+                return IOSCloudConfigPayload.ProactiveL2(
+                    mode: section.mode.rawValue,
+                    provider: section.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                    modelId: section.modelId.trimmingCharacters(in: .whitespacesAndNewlines),
+                    baseUrl: section.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+            }
+        }
+        guard modelSection != nil || searchSection != nil || proactiveL2Section != nil else { return nil }
+        return IOSCloudConfigPayload.Configuration(
+            model: modelSection,
+            search: searchSection,
+            proactiveL2: proactiveL2Section
+        )
     }
 
     /// Contract `CredentialPatch`: only explicit replace/delete actions appear;
@@ -766,6 +855,14 @@ extension IOSCloudConfigBundle {
         var credentials = IOSCloudConfigPayload.Credentials()
         if let model {
             credentials.modelApiKey = mutation(model.credential)
+        }
+        if let backgroundLookup {
+            switch backgroundLookup.mode {
+            case .followMain:
+                credentials.proactiveL2ApiKey = IOSCloudConfigPayload.Mutation(action: "delete", value: nil)
+            case .dedicated:
+                credentials.proactiveL2ApiKey = mutation(backgroundLookup.credential)
+            }
         }
         for entry in search {
             for source in entry.cloudSources {
@@ -784,6 +881,7 @@ extension IOSCloudConfigBundle {
             case "modelApiKey": credentials.modelApiKey = mutation
             case "exaApiKey": credentials.exaApiKey = mutation
             case "braveApiKey": credentials.braveApiKey = mutation
+            case "proactiveL2ApiKey": credentials.proactiveL2ApiKey = mutation
             default: break // contract whitelist — unknown keys are never sent
             }
         }
@@ -821,7 +919,17 @@ extension IOSCloudConfigBundle {
 struct IOSCloudConfigPayload: Encodable {
     struct Model: Encodable { var provider: String; var modelId: String; var baseUrl: String }
     struct Search: Encodable { var sources: [String]; var mode: String }
-    struct Configuration: Encodable { var model: Model?; var search: Search? }
+    struct ProactiveL2: Encodable {
+        var mode: String
+        var provider: String? = nil
+        var modelId: String? = nil
+        var baseUrl: String? = nil
+    }
+    struct Configuration: Encodable {
+        var model: Model?
+        var search: Search?
+        var proactiveL2: ProactiveL2? = nil
+    }
     struct Mutation: Encodable {
         var action: String
         /// Omitted entirely on keep/delete — delete must not carry a value.
@@ -831,7 +939,10 @@ struct IOSCloudConfigPayload: Encodable {
         var modelApiKey: Mutation?
         var exaApiKey: Mutation?
         var braveApiKey: Mutation?
-        var isEmpty: Bool { modelApiKey == nil && exaApiKey == nil && braveApiKey == nil }
+        var proactiveL2ApiKey: Mutation?
+        var isEmpty: Bool {
+            modelApiKey == nil && exaApiKey == nil && braveApiKey == nil && proactiveL2ApiKey == nil
+        }
     }
 
     var version = 1

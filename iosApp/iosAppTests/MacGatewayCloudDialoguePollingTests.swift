@@ -657,4 +657,142 @@ extension MacGatewayCloudDialoguePollingTests {
         history.reset(to: nil)
         #expect(history.rows(in: scope).isEmpty)
     }
+
+    @Test @MainActor
+    func publicOpenLoopFollowupRoutesToWallStorePersistsAndRespectsDismissalAndExpiry() throws {
+        let suite = "CloudDialoguePolling.WallFollowup.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let nowMs = Int64((Date().timeIntervalSince1970 * 1_000).rounded())
+        let dayMs: Int64 = 86_400_000
+        let sourceConvId = UUID().uuidString.lowercased()
+        let connection = MacGatewayConnection(
+            gatewayId: "gw-1", name: "Cloud", addrs: ["cloud.example"],
+            port: 443, fingerprint: "fp", deviceId: "dev-1"
+        )
+
+        let publicOpenLoop = MacGatewayCloudDialogueEvent(
+            seq: 10,
+            id: "proactive:ol-public",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "昨天没想起来的年号补上了",
+            topicId: "openloop:topic-1",
+            conversationId: sourceConvId,
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "ol-public",
+                topicKey: "openloop:\(sourceConvId):abc",
+                category: "OPEN_LOOP",
+                title: "北宋年号补上了",
+                sourceLabel: "帮你补上",
+                expiresAtMs: nowMs + 72 * 3_600_000
+            ),
+            createdAtMs: nowMs - dayMs,
+            privateAudienceOnly: false
+        )
+        let privateMailWatch = MacGatewayCloudDialogueEvent(
+            seq: 11,
+            id: "proactive:mw-private",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "私密邮件跟进",
+            topicId: "mailwatch:topic-1",
+            conversationId: sourceConvId,
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "mw-private",
+                topicKey: "mailwatch:1",
+                category: "MAIL_WATCH",
+                title: "邮件提醒"
+            ),
+            createdAtMs: nowMs - dayMs,
+            privateAudienceOnly: true
+        )
+        let publicNonPrivateMailWatch = MacGatewayCloudDialogueEvent(
+            seq: 12,
+            id: "proactive:mw-nonprivate",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "哪怕标记为非私有也不上墙",
+            topicId: "mailwatch:topic-2",
+            conversationId: sourceConvId,
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "mw-nonprivate",
+                topicKey: "mailwatch:2",
+                category: "MAIL_WATCH",
+                title: "邮件提醒"
+            ),
+            createdAtMs: nowMs - dayMs,
+            privateAudienceOnly: false
+        )
+        let normalProactive = MacGatewayCloudDialogueEvent(
+            seq: 13,
+            id: "proactive:ext-1",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "普通主动发现",
+            topicId: "proactive:ext-1",
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "ext-1",
+                topicKey: "watchtower:1",
+                category: "EXTERNAL_SENSOR",
+                title: "外部更新"
+            ),
+            createdAtMs: nowMs - dayMs
+        )
+        let oldOpenLoop = MacGatewayCloudDialogueEvent(
+            seq: 14,
+            id: "proactive:ol-old",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "八天前的旧跟进",
+            topicId: "openloop:topic-old",
+            conversationId: sourceConvId,
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "ol-old",
+                topicKey: "openloop:\(sourceConvId):old",
+                category: "OPEN_LOOP",
+                title: "旧跟进"
+            ),
+            createdAtMs: nowMs - 8 * dayMs,
+            privateAudienceOnly: false
+        )
+
+        let client = MacGatewayClient(addrs: ["cloud.example"], port: 443, fingerprint: "fp", token: "tok")
+        let store = MacGatewayStore(defaults: defaults)
+        store.configureForTesting(connection: connection, client: client)
+        let mutated = store.ingestCloudDialogueEventsPage(
+            .init(items: [publicOpenLoop, privateMailWatch, publicNonPrivateMailWatch, normalProactive, oldOpenLoop], nextCursor: 14),
+            requestedAfter: 0
+        )
+        #expect(mutated)
+        // ① 公开 OPEN_LOOP 不在 cloudDialogueEvents 里，在 cloudWallFollowupEvents 里
+        #expect(store.cloudDialogueEvents.map(\.id) == ["proactive:ext-1"])
+        #expect(Set(store.cloudWallFollowupEvents.map(\.id)) == Set(["proactive:ol-public", "proactive:ol-old"]))
+        // ② 私有 MAIL_WATCH（以及任何 MAIL_WATCH）两个数组都不进
+        #expect(!store.cloudDialogueEvents.contains { $0.proactive?.category == "MAIL_WATCH" })
+        #expect(!store.cloudWallFollowupEvents.contains { $0.proactive?.category == "MAIL_WATCH" })
+
+        // ③ 持久化往返后保留未过期项，超过 7 天的被丢掉
+        let rawEnvelope = store.cloudDialogueEnvelope(connection: connection)
+        let redacted = MacGatewayStore.redactedEnvelopeForPersistence(rawEnvelope, nowMs: nowMs)
+        #expect(redacted.wallFollowups?.map(\.id) == ["proactive:ol-public"])
+        let encoded = try JSONEncoder().encode(redacted)
+        defaults.set(encoded, forKey: store.dialogueStorageKey)
+
+        let reloaded = MacGatewayStore(defaults: defaults)
+        reloaded.configureForTesting(connection: connection, client: client)
+        reloaded.loadPersistedCloudDialogueState()
+        #expect(reloaded.cloudWallFollowupEvents.map(\.id) == ["proactive:ol-public"])
+        #expect(reloaded.cloudDialogueEvents.map(\.id) == ["proactive:ext-1"])
+
+        // ⑤ 被 dismiss 的信号在两个数组里都被清掉
+        let dismissedMutated = reloaded.ingestCloudDialogueEventsPage(
+            .init(items: [], nextCursor: 14, dismissedProactiveSignalIds: ["ol-public", "ext-1"]),
+            requestedAfter: 14
+        )
+        #expect(dismissedMutated)
+        #expect(reloaded.cloudDialogueEvents.isEmpty)
+        #expect(reloaded.cloudWallFollowupEvents.isEmpty)
+    }
 }

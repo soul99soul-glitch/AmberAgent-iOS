@@ -151,7 +151,9 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
     var quietHoursEnd: String = "08:00"
     var zoneId: String = "Asia/Shanghai"
     var dailyMaxPushes: Int = 5
+    var dailyMaxNotifications: Int = 3
     var pushesToday: Int = 0
+    var notificationsToday: Int = 0
     var remainingToday: Int = 0
     var bufferedPulseCount: Int = 0
     var mutedTopicsCount: Int = 0
@@ -177,7 +179,9 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
         quietHoursEnd: String = "08:00",
         zoneId: String = "Asia/Shanghai",
         dailyMaxPushes: Int = 5,
+        dailyMaxNotifications: Int = 3,
         pushesToday: Int = 0,
+        notificationsToday: Int = 0,
         remainingToday: Int = 0,
         bufferedPulseCount: Int = 0,
         mutedTopicsCount: Int = 0,
@@ -202,7 +206,9 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
         self.quietHoursEnd = quietHoursEnd
         self.zoneId = zoneId
         self.dailyMaxPushes = dailyMaxPushes
+        self.dailyMaxNotifications = dailyMaxNotifications
         self.pushesToday = pushesToday
+        self.notificationsToday = notificationsToday
         self.remainingToday = remainingToday
         self.bufferedPulseCount = bufferedPulseCount
         self.mutedTopicsCount = mutedTopicsCount
@@ -225,7 +231,7 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case quietHoursEnabled, quietHoursStart, quietHoursEnd, zoneId
-        case dailyMaxPushes, pushesToday, remainingToday
+        case dailyMaxPushes, dailyMaxNotifications, pushesToday, notificationsToday, remainingToday
         case bufferedPulseCount, mutedTopicsCount
         case pulseEnabled, pulseTime, commitmentExtractionEnabled, autoReactionsEnabled, mutedTopics
         case heartbeatIntervalMinutes, heartbeatMaxDigsPerDay, heartbeatMaxTokensPerDay, heartbeatMaxDeliveriesPerDay
@@ -240,7 +246,9 @@ struct CloudProactiveRestraintSnapshot: Codable, Equatable, Sendable {
         quietHoursEnd = try container.decodeIfPresent(String.self, forKey: .quietHoursEnd) ?? "08:00"
         zoneId = try container.decodeIfPresent(String.self, forKey: .zoneId) ?? "Asia/Shanghai"
         dailyMaxPushes = try container.decodeIfPresent(Int.self, forKey: .dailyMaxPushes) ?? 5
+        dailyMaxNotifications = try container.decodeIfPresent(Int.self, forKey: .dailyMaxNotifications) ?? 3
         pushesToday = try container.decodeIfPresent(Int.self, forKey: .pushesToday) ?? 0
+        notificationsToday = try container.decodeIfPresent(Int.self, forKey: .notificationsToday) ?? 0
         remainingToday = try container.decodeIfPresent(Int.self, forKey: .remainingToday) ?? 0
         bufferedPulseCount = try container.decodeIfPresent(Int.self, forKey: .bufferedPulseCount) ?? 0
         mutedTopicsCount = try container.decodeIfPresent(Int.self, forKey: .mutedTopicsCount) ?? 0
@@ -439,6 +447,7 @@ struct CloudProactiveRestraintPatch: Codable, Equatable, Sendable {
     var quietHoursStart: String? = nil
     var quietHoursEnd: String? = nil
     var dailyMaxPushes: Int? = nil
+    var dailyMaxNotifications: Int? = nil
     var pulseEnabled: Bool? = nil
     var pulseTime: String? = nil
     var commitmentExtractionEnabled: Bool? = nil
@@ -453,6 +462,7 @@ struct CloudProactiveRestraintPatch: Codable, Equatable, Sendable {
         quietHoursStart: String? = nil,
         quietHoursEnd: String? = nil,
         dailyMaxPushes: Int? = nil,
+        dailyMaxNotifications: Int? = nil,
         pulseEnabled: Bool? = nil,
         pulseTime: String? = nil,
         commitmentExtractionEnabled: Bool? = nil,
@@ -466,6 +476,7 @@ struct CloudProactiveRestraintPatch: Codable, Equatable, Sendable {
         self.quietHoursStart = quietHoursStart
         self.quietHoursEnd = quietHoursEnd
         self.dailyMaxPushes = dailyMaxPushes
+        self.dailyMaxNotifications = dailyMaxNotifications
         self.pulseEnabled = pulseEnabled
         self.pulseTime = pulseTime
         self.commitmentExtractionEnabled = commitmentExtractionEnabled

@@ -107,6 +107,7 @@ struct PersonalTodoState: Equatable, Sendable {
     var completedExternalIds: [String] = []
     var dismissedExternalIds: [String] = []
     var deletedTimestamps: [String: Int64] = [:]
+    var suppressedFingerprints: [String: Int64] = [:]
 
     var pinnedExternalSet: Set<String> { Set(pinnedExternalIds) }
     var completedExternalSet: Set<String> { Set(completedExternalIds) }
@@ -120,6 +121,7 @@ private struct PersistedPersonalTodoEnvelope: Codable {
     var completedExternalIds: [String] = []
     var dismissedExternalIds: [String] = []
     var deletedTimestamps: [String: Int64]? = nil
+    var suppressedFingerprints: [String: Int64]? = nil
 }
 
 enum PersonalTodoStoreError: LocalizedError, Equatable {
@@ -151,6 +153,8 @@ final class PersonalTodoStore {
     static let maxSummaryLength = 240
     static let maxSourceLabelLength = 48
     static let maxStoredItems = 300
+    static let maxRetainedSuggestions = 20
+    static let suggestionRetentionDays: Int64 = 7
     nonisolated static let maxTrackedExternalIds = 500
 
     private(set) var state: PersonalTodoState = PersonalTodoState()
@@ -244,6 +248,137 @@ final class PersonalTodoStore {
         next.items = Array(([item] + next.items).prefix(Self.maxStoredItems))
         try commit(next)
         return item
+    }
+
+    func suppress(_ fingerprint: String, days: Int, nowMs: Int64? = nil) {
+        let clean = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, days > 0 else { return }
+        let now = nowMs ?? clock()
+        let expiresAt = now + Int64(days) * 86_400_000
+        var next = state
+        let existing = next.suppressedFingerprints[clean] ?? 0
+        guard expiresAt > existing else { return }
+        next.suppressedFingerprints[clean] = expiresAt
+        do {
+            try commit(next, nowMs: now)
+        } catch {
+            personalTodoLogger.error("Failed to persist suppress: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    func isSuppressed(_ fingerprint: String, nowMs: Int64? = nil) -> Bool {
+        let clean = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, let expiresAt = state.suppressedFingerprints[clean] else { return false }
+        let now = nowMs ?? clock()
+        return expiresAt > now
+    }
+
+    func hasRecentItem(fingerprint: String, withinDays days: Int = 14, nowMs: Int64? = nil) -> Bool {
+        let clean = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        let now = nowMs ?? clock()
+        let cutoff = now - Int64(days) * 86_400_000
+        return state.items.contains { item in
+            guard TaskCaptureContract.fingerprint(item.title) == clean else { return false }
+            let ts = max(item.completedAtMs ?? 0, max(item.updatedAtMs, item.createdAtMs))
+            return ts >= cutoff
+        }
+    }
+
+    @discardableResult
+    func capture(
+        _ title: String,
+        bucket: TaskCaptureBucket,
+        conversationId: String? = nil,
+        sourceLabel: String? = nil,
+        note: String = "",
+        nowMs: Int64? = nil
+    ) -> PersonalTodoItem? {
+        guard bucket != .drop else { return nil }
+        let cleanTitle = Self.sanitizeSingleLine(title, maxLength: Self.maxTitleLength)
+        guard !cleanTitle.isEmpty else { return nil }
+        let fp = TaskCaptureContract.fingerprint(cleanTitle)
+        guard !fp.isEmpty else { return nil }
+        let now = nowMs ?? clock()
+
+        switch bucket {
+        case .drop:
+            return nil
+        case .todo:
+            if let existingIndex = state.items.firstIndex(where: {
+                !$0.isDoneBucket && $0.kind == .todo && TaskCaptureContract.fingerprint($0.title) == fp
+            }) {
+                var next = state
+                var updated = next.items[existingIndex]
+                updated.updatedAtMs = modificationTime(after: updated, now: now)
+                next.items[existingIndex] = updated
+                do {
+                    try commit(next, nowMs: now)
+                } catch {
+                    personalTodoLogger.error("Failed to merge captured todo: \(error.localizedDescription, privacy: .public)")
+                }
+                return nil
+            }
+            let cleanNote = Self.sanitizeMultiLine(note, maxLength: Self.maxNoteLength)
+            let cleanConvId = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+            let cleanSource = sourceLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .nilIfBlank
+                .map { String($0.prefix(Self.maxSourceLabelLength)) }
+            let item = PersonalTodoItem(
+                id: idGenerator(),
+                title: cleanTitle,
+                note: cleanNote,
+                kind: .todo,
+                completed: false,
+                pinned: false,
+                resultSummary: "",
+                createdAtMs: now,
+                updatedAtMs: now,
+                completedAtMs: nil,
+                conversationId: cleanConvId,
+                sourceLabel: cleanSource
+            )
+            var next = state
+            next.items = Array(([item] + next.items).prefix(Self.maxStoredItems))
+            do {
+                try commit(next, nowMs: now)
+                return item
+            } catch {
+                personalTodoLogger.error("Failed to persist captured todo: \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
+        case .suggested:
+            if isSuppressed(fp, nowMs: now) { return nil }
+            if hasRecentItem(fingerprint: fp, withinDays: 14, nowMs: now) { return nil }
+            let cleanNote = Self.sanitizeMultiLine(note, maxLength: Self.maxNoteLength)
+            let cleanConvId = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+            let cleanSource = sourceLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .nilIfBlank
+                .map { String($0.prefix(Self.maxSourceLabelLength)) }
+            let item = PersonalTodoItem(
+                id: idGenerator(),
+                title: cleanTitle,
+                note: cleanNote,
+                kind: .suggested,
+                completed: false,
+                pinned: false,
+                resultSummary: "",
+                createdAtMs: now,
+                updatedAtMs: now,
+                completedAtMs: nil,
+                conversationId: cleanConvId,
+                sourceLabel: cleanSource
+            )
+            var next = state
+            next.items = Array(([item] + next.items).prefix(Self.maxStoredItems))
+            do {
+                try commit(next, nowMs: now)
+                return item
+            } catch {
+                personalTodoLogger.error("Failed to persist captured suggestion: \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
+        }
     }
 
     @discardableResult
@@ -378,9 +513,20 @@ final class PersonalTodoStore {
     @discardableResult
     func delete(id: String) -> PersonalTodoItem? {
         guard let existing = state.items.first(where: { $0.id == id }) else { return nil }
+        let now = clock()
         var next = state
         next.items.removeAll { $0.id == id }
-        next.deletedTimestamps[id] = modificationTime(after: existing, now: clock())
+        next.deletedTimestamps[id] = modificationTime(after: existing, now: now)
+        let fp = TaskCaptureContract.fingerprint(existing.title)
+        if !fp.isEmpty {
+            if existing.kind == .suggested {
+                let expiresAt = now + 30 * 86_400_000
+                next.suppressedFingerprints[fp] = max(next.suppressedFingerprints[fp] ?? 0, expiresAt)
+            } else if existing.kind == .todo && existing.sourceLabel == "语音通话" {
+                let expiresAt = now + 14 * 86_400_000
+                next.suppressedFingerprints[fp] = max(next.suppressedFingerprints[fp] ?? 0, expiresAt)
+            }
+        }
         if next.deletedTimestamps.count > Self.maxTrackedExternalIds {
             let trimmed = next.deletedTimestamps.sorted { $0.value > $1.value }.prefix(Self.maxTrackedExternalIds)
             next.deletedTimestamps = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
@@ -599,17 +745,58 @@ final class PersonalTodoStore {
                 pinnedExternalIds: capOrderedUnique(envelope.pinnedExternalIds),
                 completedExternalIds: capOrderedUnique(envelope.completedExternalIds),
                 dismissedExternalIds: capOrderedUnique(envelope.dismissedExternalIds),
-                deletedTimestamps: envelope.deletedTimestamps ?? [:]
+                deletedTimestamps: envelope.deletedTimestamps ?? [:],
+                suppressedFingerprints: envelope.suppressedFingerprints ?? [:]
             )
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return PersonalTodoState()
         }
     }
 
-    private func commit(_ next: PersonalTodoState) throws {
+    private func commit(_ rawNext: PersonalTodoState, nowMs: Int64? = nil) throws {
         if let storageLoadError {
             throw PersonalTodoStoreError.storageWriteFailed(storageLoadError)
         }
+        var next = rawNext
+        let now = nowMs ?? clock()
+        let suggestionCutoffMs = now - Self.suggestionRetentionDays * 86_400_000
+
+        if !next.suppressedFingerprints.isEmpty {
+            next.suppressedFingerprints = next.suppressedFingerprints.filter { $0.value > now }
+        }
+
+        var activeSuggestions: [PersonalTodoItem] = []
+        var removedIds = Set<String>()
+        for item in next.items where item.kind == .suggested && !item.isDoneBucket {
+            let createdRef = item.createdAtMs > 0 ? item.createdAtMs : item.updatedAtMs
+            if createdRef > 0 && createdRef < suggestionCutoffMs {
+                removedIds.insert(item.id)
+                next.deletedTimestamps[item.id] = modificationTime(after: item, now: now)
+            } else {
+                activeSuggestions.append(item)
+            }
+        }
+        if activeSuggestions.count > Self.maxRetainedSuggestions {
+            let newestOrder = activeSuggestions.sorted { lhs, rhs in
+                let lhsTs = lhs.createdAtMs > 0 ? lhs.createdAtMs : lhs.updatedAtMs
+                let rhsTs = rhs.createdAtMs > 0 ? rhs.createdAtMs : rhs.updatedAtMs
+                if lhsTs != rhsTs { return lhsTs > rhsTs }
+                return lhs.id < rhs.id
+            }
+            let keptSuggestionIds = Set(newestOrder.prefix(Self.maxRetainedSuggestions).map(\.id))
+            for item in activeSuggestions where !keptSuggestionIds.contains(item.id) {
+                removedIds.insert(item.id)
+                next.deletedTimestamps[item.id] = modificationTime(after: item, now: now)
+            }
+        }
+        if !removedIds.isEmpty {
+            next.items.removeAll { removedIds.contains($0.id) }
+        }
+        if next.deletedTimestamps.count > Self.maxTrackedExternalIds {
+            let recent = next.deletedTimestamps.sorted { $0.value > $1.value }.prefix(Self.maxTrackedExternalIds)
+            next.deletedTimestamps = Dictionary(uniqueKeysWithValues: recent.map { ($0.key, $0.value) })
+        }
+
         if let fileURL = storageFileURL {
             do {
                 let dir = fileURL.deletingLastPathComponent()
@@ -620,7 +807,8 @@ final class PersonalTodoStore {
                     pinnedExternalIds: next.pinnedExternalIds,
                     completedExternalIds: next.completedExternalIds,
                     dismissedExternalIds: next.dismissedExternalIds,
-                    deletedTimestamps: next.deletedTimestamps.isEmpty ? nil : next.deletedTimestamps
+                    deletedTimestamps: next.deletedTimestamps.isEmpty ? nil : next.deletedTimestamps,
+                    suppressedFingerprints: next.suppressedFingerprints.isEmpty ? nil : next.suppressedFingerprints
                 )
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.sortedKeys]

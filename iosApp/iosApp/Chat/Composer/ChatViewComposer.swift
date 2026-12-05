@@ -1765,17 +1765,31 @@ extension ChatView {
                     composerState.cloudDialogueErrorMessage = "云端尚未连接，请连接后再继续这条动态。"
                     return
                 }
-                if activeSpecialistBot != nil {
-                    await selectMainPersonaConversation()
-                    guard activeSpecialistBot == nil else {
-                        viewModel.configurationError = "暂时无法打开主对话。"
+                if let event = entry.cloudEvent, event.isWallEligibleFollowup,
+                   let conversationId = event.conversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !conversationId.isEmpty,
+                   conversationId != cloud.cloudMainConversationScope {
+                    if cloud.isCloudMainDialogueSelected { selectMainDialogueHost(useCloud: false) }
+                    guard await openSubAgentSourceConversation(conversationId) else {
+                        viewModel.configurationError = "暂时无法打开这条动态的原对话。"
                         return
                     }
-                }
-                selectMainDialogueHost(useCloud: true)
-                if let event = entry.cloudEvent, cloud.cloudDialogueFeatureSupport.replyRef,
-                   event.timelineOrigin.conversationId == cloud.cloudMainConversationScope {
-                    cloud.startCloudReply(to: event)
+                    guard currentConversationIdString?.caseInsensitiveCompare(conversationId) == .orderedSame else {
+                        return
+                    }
+                } else {
+                    if activeSpecialistBot != nil {
+                        await selectMainPersonaConversation()
+                        guard activeSpecialistBot == nil else {
+                            viewModel.configurationError = "暂时无法打开主对话。"
+                            return
+                        }
+                    }
+                    selectMainDialogueHost(useCloud: true)
+                    if let event = entry.cloudEvent, cloud.cloudDialogueFeatureSupport.replyRef,
+                       event.timelineOrigin.conversationId == cloud.cloudMainConversationScope {
+                        cloud.startCloudReply(to: event)
+                    }
                 }
             } else {
                 if cloud.isCloudMainDialogueSelected { selectMainDialogueHost(useCloud: false) }

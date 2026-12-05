@@ -46,6 +46,70 @@ struct IOSCloudConfigViewDTO: Decodable, Sendable {
         var modelApiKey: Configured
         var exaApiKey: Configured
         var braveApiKey: Configured
+        var proactiveL2ApiKey: Configured? = nil
+
+        private enum CodingKeys: String, CodingKey {
+            case modelApiKey, exaApiKey, braveApiKey, proactiveL2ApiKey
+        }
+
+        init(
+            modelApiKey: Configured,
+            exaApiKey: Configured,
+            braveApiKey: Configured,
+            proactiveL2ApiKey: Configured? = nil
+        ) {
+            self.modelApiKey = modelApiKey
+            self.exaApiKey = exaApiKey
+            self.braveApiKey = braveApiKey
+            self.proactiveL2ApiKey = proactiveL2ApiKey
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            modelApiKey = try container.decode(Configured.self, forKey: .modelApiKey)
+            exaApiKey = try container.decode(Configured.self, forKey: .exaApiKey)
+            braveApiKey = try container.decode(Configured.self, forKey: .braveApiKey)
+            proactiveL2ApiKey = try container.decodeIfPresent(Configured.self, forKey: .proactiveL2ApiKey)
+        }
+    }
+    struct ProactiveL2: Decodable, Sendable {
+        var effectiveStatus: String
+        var provider: String
+        var modelId: String
+        var baseUrl: String
+        var apiKeyConfigured: Bool
+        var supportedProviders: [String]
+
+        private enum CodingKeys: String, CodingKey {
+            case effectiveStatus, provider, modelId, baseUrl, apiKeyConfigured, supportedProviders
+        }
+
+        init(
+            effectiveStatus: String,
+            provider: String,
+            modelId: String,
+            baseUrl: String,
+            apiKeyConfigured: Bool,
+            supportedProviders: [String] = IOSCloudConfigWire.defaultBackgroundLookupProviders
+        ) {
+            self.effectiveStatus = effectiveStatus
+            self.provider = provider
+            self.modelId = modelId
+            self.baseUrl = baseUrl
+            self.apiKeyConfigured = apiKeyConfigured
+            self.supportedProviders = supportedProviders
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            effectiveStatus = try container.decode(String.self, forKey: .effectiveStatus)
+            provider = try container.decodeIfPresent(String.self, forKey: .provider) ?? ""
+            modelId = try container.decodeIfPresent(String.self, forKey: .modelId) ?? ""
+            baseUrl = try container.decodeIfPresent(String.self, forKey: .baseUrl) ?? ""
+            apiKeyConfigured = try container.decodeIfPresent(Bool.self, forKey: .apiKeyConfigured) ?? false
+            supportedProviders = try container.decodeIfPresent([String].self, forKey: .supportedProviders)
+                ?? IOSCloudConfigWire.defaultBackgroundLookupProviders
+        }
     }
     var gatewayId: String
     var revision: Int
@@ -54,9 +118,10 @@ struct IOSCloudConfigViewDTO: Decodable, Sendable {
     var credentials: Credentials
     var supportedModelProviders: [String] = ["openai", "claude"]
     var supportedSearchSources: [String] = ["bing", "duckduckgo", "exa", "brave"]
+    var proactiveL2: ProactiveL2? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case gatewayId, revision, model, search, credentials, supportedModelProviders, supportedSearchSources
+        case gatewayId, revision, model, search, credentials, supportedModelProviders, supportedSearchSources, proactiveL2
     }
 
     init(
@@ -66,7 +131,8 @@ struct IOSCloudConfigViewDTO: Decodable, Sendable {
         search: Search,
         credentials: Credentials,
         supportedModelProviders: [String] = ["openai", "claude"],
-        supportedSearchSources: [String] = ["bing", "duckduckgo", "exa", "brave"]
+        supportedSearchSources: [String] = ["bing", "duckduckgo", "exa", "brave"],
+        proactiveL2: ProactiveL2? = nil
     ) {
         self.gatewayId = gatewayId
         self.revision = revision
@@ -75,6 +141,7 @@ struct IOSCloudConfigViewDTO: Decodable, Sendable {
         self.credentials = credentials
         self.supportedModelProviders = supportedModelProviders
         self.supportedSearchSources = supportedSearchSources
+        self.proactiveL2 = proactiveL2
     }
 
     init(from decoder: Decoder) throws {
@@ -86,6 +153,7 @@ struct IOSCloudConfigViewDTO: Decodable, Sendable {
         credentials = try container.decode(Credentials.self, forKey: .credentials)
         supportedModelProviders = try container.decodeIfPresent([String].self, forKey: .supportedModelProviders) ?? ["openai", "claude"]
         supportedSearchSources = try container.decodeIfPresent([String].self, forKey: .supportedSearchSources) ?? ["bing", "duckduckgo", "exa", "brave"]
+        proactiveL2 = try container.decodeIfPresent(ProactiveL2.self, forKey: .proactiveL2)
     }
 }
 
@@ -491,6 +559,21 @@ actor IOSCloudConfigClient: IOSCloudConfigTransport {
                 baseUrl: dto.model.baseUrl, keyConfigured: configured("modelApiKey"),
                 authMode: dto.model.authMode, siwcConfigured: dto.model.siwcConfigured
             )
+        let backgroundLookup: IOSCloudConfigSnapshot.BackgroundLookup? = dto.proactiveL2.map { item in
+            let status = IOSCloudConfigSnapshot.BackgroundLookup.EffectiveStatus(rawValue: item.effectiveStatus)
+                ?? .unavailable
+            let providers = item.supportedProviders.isEmpty
+                ? IOSCloudConfigWire.defaultBackgroundLookupProviders
+                : item.supportedProviders
+            return IOSCloudConfigSnapshot.BackgroundLookup(
+                effectiveStatus: status,
+                provider: item.provider,
+                modelId: item.modelId,
+                baseUrl: item.baseUrl,
+                apiKeyConfigured: item.apiKeyConfigured || dto.credentials.proactiveL2ApiKey?.configured == true,
+                supportedProviders: providers
+            )
+        }
         return IOSCloudConfigSnapshot(
             gatewayId: dto.gatewayId,
             revision: dto.revision,
@@ -507,7 +590,8 @@ actor IOSCloudConfigClient: IOSCloudConfigTransport {
             searchSources: dto.search.sources,
             searchMode: dto.search.mode,
             supportedModelProviders: dto.supportedModelProviders,
-            supportedSearchSources: dto.supportedSearchSources
+            supportedSearchSources: dto.supportedSearchSources,
+            backgroundLookup: backgroundLookup
         )
     }
 
@@ -529,6 +613,7 @@ actor IOSCloudConfigClient: IOSCloudConfigTransport {
         case (413, _): return IOSCloudConfigError.tooLarge
         case (422, "credential_action_required"): return IOSCloudConfigError.credentialActionRequired
         case (422, _): return IOSCloudConfigError.invalidConfiguration
+        case (400, "invalid_configuration"): return IOSCloudConfigError.invalidConfiguration
         case (400, "invalid_envelope"): return IOSCloudConfigError.invalidEnvelope
         case (400, _): return IOSCloudConfigError.invalidRequest
         case (503, _): return IOSCloudConfigError.unavailable

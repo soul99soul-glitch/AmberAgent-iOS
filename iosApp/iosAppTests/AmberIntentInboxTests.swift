@@ -80,10 +80,11 @@ final class AmberIntentInboxTests: XCTestCase {
             .appendingPathComponent("AmberIntentInboxTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let fileURL = tempDir.appendingPathComponent("inbox.json")
+        let todoStore = PersonalTodoStore(storageFileURL: tempDir.appendingPathComponent("todos.json"))
 
-        let store = AmberIntentInboxStore(userDefaults: nil, fileURL: fileURL)
+        let store = AmberIntentInboxStore(userDefaults: nil, fileURL: fileURL, todoStore: todoStore)
 
-        // 1. 当轮若已显式触发 spawn_agent 或 wake_schedule，严禁重复生成随口候选
+        // 1. 当轮若已显式触发 spawn_agent / wake_schedule / todo_add，严禁重复生成随口候选
         let skipped = store.captureFromUserMessage(
             "有空帮我看看竞品定价策略",
             conversationId: "conv-a",
@@ -91,6 +92,15 @@ final class AmberIntentInboxTests: XCTestCase {
             triggeredToolNames: ["spawn_agent"]
         )
         XCTAssertTrue(skipped.isEmpty)
+        XCTAssertTrue(store.pendingCandidates.isEmpty)
+
+        let skippedByTodoAdd = store.captureFromUserMessage(
+            "有空帮我看看竞品定价策略",
+            conversationId: "conv-a",
+            sourceMessageId: "m-todo-add",
+            triggeredToolNames: ["todo_add"]
+        )
+        XCTAssertTrue(skippedByTodoAdd.isEmpty)
         XCTAssertTrue(store.pendingCandidates.isEmpty)
 
         // 2. 正常闲聊随口提及：成功捕捉入库
@@ -111,11 +121,17 @@ final class AmberIntentInboxTests: XCTestCase {
         XCTAssertTrue(duplicateCapture.isEmpty)
         XCTAssertEqual(store.pendingCandidates.count, 1)
 
-        // 4. 不同会话允许各自独立保留待办
-        let otherConversationCapture = store.captureFromUserMessage(
+        // 4. P1-6: 跨会话按指纹和已有 pending 候选去重；不同内容在其他会话照常入库
+        let crossConvDuplicate = store.captureFromUserMessage(
             "有空帮我看看海外主流竞品定价策略",
             conversationId: "conv-b",
             sourceMessageId: "m-3"
+        )
+        XCTAssertTrue(crossConvDuplicate.isEmpty)
+        let otherConversationCapture = store.captureFromUserMessage(
+            "顺便留意下下周国内油价调价窗口",
+            conversationId: "conv-b",
+            sourceMessageId: "m-4"
         )
         XCTAssertEqual(otherConversationCapture.count, 1)
         XCTAssertEqual(store.pendingCandidates(forConversationId: "conv-a").count, 1)
@@ -127,8 +143,9 @@ final class AmberIntentInboxTests: XCTestCase {
             .appendingPathComponent("AmberIntentInboxTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let fileURL = tempDir.appendingPathComponent("inbox.json")
+        let todoStore = PersonalTodoStore(storageFileURL: tempDir.appendingPathComponent("todos.json"))
 
-        let store = AmberIntentInboxStore(userDefaults: nil, fileURL: fileURL)
+        let store = AmberIntentInboxStore(userDefaults: nil, fileURL: fileURL, todoStore: todoStore)
         let added = store.captureFromUserMessage(
             "回头得查下欧洲市场合规要求；顺便留意下下周国内油价调价窗口。",
             conversationId: "conv-main",
@@ -153,7 +170,7 @@ final class AmberIntentInboxTests: XCTestCase {
         XCTAssertEqual(store.candidates.first(where: { $0.id == secondId })?.status, .dismissed)
 
         // 重新从磁盘加载，验证持久化一致
-        let reloadedStore = AmberIntentInboxStore(userDefaults: nil, fileURL: fileURL)
+        let reloadedStore = AmberIntentInboxStore(userDefaults: nil, fileURL: fileURL, todoStore: todoStore)
         XCTAssertEqual(reloadedStore.candidates.count, 2)
         XCTAssertEqual(reloadedStore.candidates.first(where: { $0.id == firstId })?.status, .accepted)
         XCTAssertEqual(reloadedStore.candidates.first(where: { $0.id == secondId })?.status, .dismissed)
@@ -169,5 +186,89 @@ final class AmberIntentInboxTests: XCTestCase {
             hidesWhenEmpty: false
         )
         XCTAssertNotNil(sectionView.body)
+    }
+
+    func testTodoAddRemovesCandidateCapturedBeforeTheToolCall() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AmberIntentInboxStore(userDefaults: nil, fileURL: dir.appendingPathComponent("inbox.json"),
+                                          todoStore: PersonalTodoStore(storageFileURL: dir.appendingPathComponent("todos.json")))
+        let text = "有空帮我看看海外主流竞品定价策略"
+        XCTAssertEqual(store.captureFromUserMessage(text, conversationId: "conv-a", sourceMessageId: "m-1").count, 1)
+        XCTAssertEqual(store.captureFromUserMessage("顺便留意下下周国内油价调价窗口",
+                                                    conversationId: "conv-a", sourceMessageId: "m-2").count, 1)
+
+        XCTAssertTrue(store.captureFromUserMessage(text, conversationId: "conv-a", sourceMessageId: "m-1",
+                                                   triggeredToolNames: ["todo_add"]).isEmpty)
+        XCTAssertEqual(store.pendingCandidates.map(\.sourceMessageId), ["m-2"])
+    }
+
+    func testUnifiedCaptureFiltersQuestionsEnforces30DayCrossSessionSuppressionAndPrunesOldPending() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AmberIntentInboxP1-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let daySeconds: TimeInterval = 86_400
+        var now = Date(timeIntervalSince1970: 1_796_436_000)
+        let todoStore = PersonalTodoStore(
+            storageFileURL: tempDir.appendingPathComponent("todos.json"),
+            clock: { Int64((now.timeIntervalSince1970 * 1_000).rounded()) }
+        )
+        let store = AmberIntentInboxStore(
+            userDefaults: nil,
+            fileURL: tempDir.appendingPathComponent("inbox.json"),
+            todoStore: todoStore,
+            clock: { now }
+        )
+
+        // ① 问句得到 0 条（含带问号无语气词、带“吗？”，以及无问号疑问后缀）
+        let questionResult = store.captureFromUserMessage(
+            "有空帮我看看竞品定价策略吗？回头帮我查一下方案？顺便留意下下周油价是什么",
+            conversationId: "conv-q",
+            sourceMessageId: "m-q",
+            now: now
+        )
+        XCTAssertTrue(questionResult.isEmpty)
+
+        // ② 被忽略的指纹 30 天内在别的会话出现得到 0 条，第 31 天得到 1 条
+        let captured = store.captureFromUserMessage(
+            "回头得查下欧洲市场合规要求",
+            conversationId: "conv-1",
+            sourceMessageId: "m-1",
+            now: now
+        )
+        XCTAssertEqual(captured.count, 1)
+        XCTAssertTrue(store.dismiss(id: captured[0].id))
+
+        now = now.addingTimeInterval(15 * daySeconds)
+        let suppressedWithin30 = store.captureFromUserMessage(
+            "回头得查下欧洲市场合规要求",
+            conversationId: "conv-2",
+            sourceMessageId: "m-2",
+            now: now
+        )
+        XCTAssertTrue(suppressedWithin30.isEmpty)
+
+        now = now.addingTimeInterval(16 * daySeconds) // day 31
+        let resurfacedDay31 = store.captureFromUserMessage(
+            "回头得查下欧洲市场合规要求",
+            conversationId: "conv-3",
+            sourceMessageId: "m-3",
+            now: now
+        )
+        XCTAssertEqual(resurfacedDay31.count, 1)
+
+        // ③ 8 天前的 pending 在下次新增时被移除（不记为忽略）
+        let oldCandidateId = resurfacedDay31[0].id
+        now = now.addingTimeInterval(8 * daySeconds)
+        let freshCapture = store.captureFromUserMessage(
+            "顺便留意下下周国内油价调价窗口",
+            conversationId: "conv-4",
+            sourceMessageId: "m-4",
+            now: now
+        )
+        XCTAssertEqual(freshCapture.count, 1)
+        XCTAssertFalse(store.pendingCandidates.contains { $0.id == oldCandidateId })
+        XCTAssertFalse(todoStore.isSuppressed(TaskCaptureContract.fingerprint(resurfacedDay31[0].title)))
     }
 }

@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import os
 @preconcurrency import Shared
@@ -26,28 +27,29 @@ struct VoiceCallPostCallDigestResult: Equatable, Sendable {
     }
 }
 
+struct VoiceCallAuxRecallGap: Equatable, Sendable {
+    let question: String
+    let answer: String
+    let confident: Bool
+}
+
+struct VoiceCallAuxDigestResponse: Equatable, Sendable {
+    let summaryPoints: [String]
+    let todos: [TaskCaptureCandidate]?
+    let recallGap: VoiceCallAuxRecallGap?
+}
+
 /// Pure extractor producing 2–4 concise call summary bullets, explicit quick todos,
 /// and clear long-term preferences/facts from the user's own speech.
 enum VoiceCallPostCallExtractor {
     static let maxSummaryPoints = 4
     static let maxTodos = 2
+    static let maxAuxTodos = 3
     static let maxMemories = 3
 
-    private static let explicitTodoPrefixes: [String] = [
-        "提醒我", "待会儿提醒我", "一会儿提醒我", "待会提醒我", "回头提醒我",
-        "帮我记个待办", "记个待办", "加个待办", "记一下待办",
-        "remind me to", "todo:", "add a todo"
-    ]
-
-    private static let implicitTodoPrefixes: [String] = [
-        "明天要", "明天记得", "后天要", "下周要", "回头要", "一会儿要", "待会儿要", "别忘了"
-    ]
-
-    private static let allTodoPrefixes: [String] = explicitTodoPrefixes + implicitTodoPrefixes
-
-    private static let interrogativeSuffixes: [String] = [
-        "吗", "呢", "么", "什么", "哪个", "哪里", "哪儿", "谁", "多少", "是不是", "对不对", "有没有"
-    ]
+    private static var explicitTodoPrefixes: [String] { TaskCaptureContract.explicitCues }
+    private static var implicitTodoPrefixes: [String] { TaskCaptureContract.implicitCues }
+    private static var allTodoPrefixes: [String] { explicitTodoPrefixes + implicitTodoPrefixes }
 
     private static let clauseTerminators: Set<Character> = ["。", "！", "？", "!", "?", ";", "\n", "；"]
 
@@ -73,22 +75,111 @@ enum VoiceCallPostCallExtractor {
         return """
         请把下面这段语音通话记录精炼为严格的 JSON（不要输出 Markdown 代码块或任何多余解释）：
         {
-          "summary_points": ["2到4条精炼通话要点，每条不超过32字"]
+          "summary_points": ["2到4条精炼通话要点，每条不超过32字"],
+          "todos": [{"title": "简洁行动项", "quote": "用户原话片段", "explicit": true, "is_action": true}],
+          "recall_gap": {"question": "用户没想起来的具体问题", "answer": "直接给出答案，不超过120字", "confident": true}
         }
+        规则：
+        - todos 最多 3 条；没有行动项时返回 []；quote 必须逐字摘自用户原话。
+        - recall_gap 只在用户明说没想起来、并且 Amber 在通话中没补上时才填，否则返回 null。
 
         通话记录：
         \(transcript)
         """
     }
 
-    /// Parses optional JSON returned by an auxiliary model. Returns `nil` on invalid JSON.
-    static func parseAuxSummary(_ raw: String) -> [String] {
+    /// Parses structured JSON returned by an auxiliary model.
+    static func parseAuxResponse(_ raw: String) -> VoiceCallAuxDigestResponse? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let start = trimmed.firstIndex(of: "{"), let end = trimmed.lastIndex(of: "}"), start < end,
               let data = String(trimmed[start...end]).data(using: .utf8),
-              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let points = obj["summary_points"] as? [String] else { return [] }
-        return deduplicateStrings(points.map { sanitizeBullet($0, maxLength: 56) }, limit: maxSummaryPoints)
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        let points = (obj["summary_points"] as? [String]).map {
+            deduplicateStrings($0.map { sanitizeBullet($0, maxLength: 56) }, limit: maxSummaryPoints)
+        } ?? []
+
+        let parsedTodos: [TaskCaptureCandidate]? = {
+            guard let items = obj["todos"] as? [[String: Any]] else { return nil }
+            var todos: [TaskCaptureCandidate] = []
+            for item in items.prefix(maxAuxTodos) {
+                guard let title = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !title.isEmpty,
+                      let quote = (item["quote"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !quote.isEmpty,
+                      let explicit = item["explicit"] as? NSNumber, CFGetTypeID(explicit) == CFBooleanGetTypeID(),
+                      let isAction = item["is_action"] as? NSNumber, CFGetTypeID(isAction) == CFBooleanGetTypeID() else {
+                    return nil
+                }
+                todos.append(TaskCaptureCandidate(title: title, quote: quote,
+                                                  explicit: explicit.boolValue, isAction: isAction.boolValue))
+            }
+            return todos
+        }()
+
+        let parsedRecallGap: VoiceCallAuxRecallGap? = {
+            guard let dict = obj["recall_gap"] as? [String: Any],
+                  let question = (dict["question"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !question.isEmpty,
+                  let answer = (dict["answer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !answer.isEmpty else {
+                return nil
+            }
+            let confident = dict["confident"] as? Bool ?? false
+            return VoiceCallAuxRecallGap(question: question, answer: answer, confident: confident)
+        }()
+
+        return VoiceCallAuxDigestResponse(
+            summaryPoints: points,
+            todos: parsedTodos,
+            recallGap: parsedRecallGap
+        )
+    }
+
+    /// Parses optional JSON returned by an auxiliary model. Returns `[]` on invalid JSON.
+    static func parseAuxSummary(_ raw: String) -> [String] {
+        parseAuxResponse(raw)?.summaryPoints ?? []
+    }
+
+    /// Validates auxiliary model todo candidates against user transcript and applies `TaskCaptureContract`.
+    static func resolveAuxTodoCandidates(
+        _ candidates: [TaskCaptureCandidate],
+        entries: [VoiceCallTranscriptEntry]
+    ) -> [VoiceCallPostCallTodoCandidate] {
+        guard !candidates.isEmpty else { return [] }
+        let userClauses = entries.filter(\.isUser).flatMap { entry in
+            splitClauses(VoiceDualTrackFormatter.stripFormatting(entry.text))
+        }.flatMap { clause in
+            // A comma can precede a separate question in the same transcript line.
+            guard isInterrogativeClause(clause) else { return [clause] }
+            let punctuation = clause.terminator.map(String.init) ?? ""
+            return splitClauses(clause.text + punctuation, splitAtCommas: true)
+        }
+        let groundedFingerprints = userClauses.compactMap { clause -> String? in
+            // The model may clip a question mark or a negation out of its quote.
+            guard !isInterrogativeClause(clause) else { return nil }
+            if TaskCaptureContract.explicitCues.contains(where: { clause.text.localizedCaseInsensitiveContains($0) }),
+               !TaskCaptureContract.containsExplicitCue(clause.text) { return nil }
+            return AmberIntentInboxStore.deduplicationFingerprint(clause.text).nilIfBlank
+        }
+
+        var resolved: [VoiceCallPostCallTodoCandidate] = []
+        for candidate in candidates.prefix(maxAuxTodos) {
+            let quoteFp = AmberIntentInboxStore.deduplicationFingerprint(candidate.quote)
+            guard !quoteFp.isEmpty, groundedFingerprints.contains(where: { $0.contains(quoteFp) }) else {
+                continue
+            }
+            let bucket = TaskCaptureContract.classify(candidate)
+            guard bucket != .drop else { continue }
+            let cleanTitle = sanitizeBullet(candidate.title, maxLength: 60)
+            guard !cleanTitle.isEmpty else { continue }
+            resolved.append(VoiceCallPostCallTodoCandidate(
+                title: cleanTitle,
+                explicit: bucket == .todo
+            ))
+        }
+        return deduplicateTodoCandidates(resolved, limit: maxTodos)
     }
 
     /// Deterministic zero-network local extraction used directly or as graceful fallback.
@@ -174,11 +265,7 @@ enum VoiceCallPostCallExtractor {
         if clause.terminator == "?" || clause.terminator == "？" {
             return true
         }
-        let compact = clause.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if compact.hasSuffix("?") || compact.hasSuffix("？") {
-            return true
-        }
-        return interrogativeSuffixes.contains { compact.hasSuffix($0) }
+        return TaskCaptureContract.isQuestion(clause.text)
     }
 
     private static func extractTodoClause(_ clause: ClauseSegment) -> VoiceCallPostCallTodoCandidate? {
@@ -242,11 +329,11 @@ enum VoiceCallPostCallExtractor {
         return "user"
     }
 
-    private static func splitClauses(_ text: String) -> [ClauseSegment] {
+    private static func splitClauses(_ text: String, splitAtCommas: Bool = false) -> [ClauseSegment] {
         var segments: [ClauseSegment] = []
         var buffer = ""
         for char in text {
-            if clauseTerminators.contains(char) {
+            if clauseTerminators.contains(char) || (splitAtCommas && (char == "," || char == "，")) {
                 let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     segments.append(ClauseSegment(text: trimmed, terminator: char))
@@ -323,7 +410,9 @@ enum VoiceCallPostCallDigestCoordinator {
         viewModel: ChatViewModel,
         sharedSettings: IOSSharedSettingsStore,
         todoStore: PersonalTodoStore = .shared,
+        notesStore: AgentNotesStore = .shared,
         allowsGlobalMemory: Bool? = nil,
+        nowMs: Int64? = nil,
         auxSummarizer: (@MainActor (String) async -> String?)? = nil
     ) async -> PersistOutcome {
         guard !entries.isEmpty else {
@@ -332,9 +421,17 @@ enum VoiceCallPostCallDigestCoordinator {
 
         let localDigest = VoiceCallPostCallExtractor.extractLocally(from: entries)
         var summaryPoints = localDigest.summaryPoints
-        if let auxSummarizer, let raw = await auxSummarizer(VoiceCallPostCallExtractor.buildAuxPrompt(entries: entries)) {
-            let parsed = VoiceCallPostCallExtractor.parseAuxSummary(raw)
-            if !parsed.isEmpty { summaryPoints = parsed }
+        var todoCandidates = localDigest.todos
+        var auxRecallGap: VoiceCallAuxRecallGap? = nil
+
+        if let auxSummarizer,
+           let raw = await auxSummarizer(VoiceCallPostCallExtractor.buildAuxPrompt(entries: entries)),
+           let parsed = VoiceCallPostCallExtractor.parseAuxResponse(raw) {
+            if !parsed.summaryPoints.isEmpty { summaryPoints = parsed.summaryPoints }
+            if let auxTodos = parsed.todos {
+                todoCandidates = VoiceCallPostCallExtractor.resolveAuxTodoCandidates(auxTodos, entries: entries)
+            }
+            auxRecallGap = parsed.recallGap
         }
         guard conversation.messages.contains(where: { ChatMessageProjector.messageId(for: $0) == summaryMessageId }),
               viewModel.conversationStore?.isImportingConversationDocuments != true,
@@ -342,12 +439,26 @@ enum VoiceCallPostCallDigestCoordinator {
             return PersistOutcome(summaryPoints: [], savedTodos: [], savedMemories: [])
         }
 
+        let resolvedNowMs = nowMs ?? Int64((Date().timeIntervalSince1970 * 1_000).rounded())
+
         // Only candidates evidenced by the user's transcript can write to the stores.
         let savedTodos = persistTodos(
-            localDigest.todos,
+            todoCandidates,
             conversationId: conversationId,
-            todoStore: todoStore
+            todoStore: todoStore,
+            nowMs: resolvedNowMs
         )
+
+        if let auxRecallGap {
+            _ = persistVoiceRecallGapIfEligible(
+                auxRecallGap,
+                callId: callId,
+                entries: entries,
+                conversationId: conversationId,
+                notesStore: notesStore,
+                nowMs: resolvedNowMs
+            )
+        }
 
         // 2. Save deduplicated long-term memories (respecting hub isolation & runtime switch).
         let memoryAllowed = allowsGlobalMemory ?? AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationId)
@@ -376,6 +487,56 @@ enum VoiceCallPostCallDigestCoordinator {
     }
 
     @discardableResult
+    static func persistVoiceRecallGapIfEligible(
+        _ recallGap: VoiceCallAuxRecallGap,
+        callId: String,
+        entries: [VoiceCallTranscriptEntry],
+        conversationId: String?,
+        notesStore: AgentNotesStore = .shared,
+        nowMs: Int64 = Int64((Date().timeIntervalSince1970 * 1_000).rounded()),
+        calendar: Calendar = .current
+    ) -> AgentNoteItem? {
+        guard recallGap.confident else { return nil }
+        let cleanQuestion = recallGap.question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAnswer = recallGap.answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanQuestion.isEmpty, !cleanAnswer.isEmpty else { return nil }
+
+        let userHasRecallGapCue = entries.contains { entry in
+            entry.isUser && TaskCaptureContract.containsRecallGapCue(VoiceDualTrackFormatter.stripFormatting(entry.text))
+        }
+        guard userHasRecallGapCue else { return nil }
+
+        let nowDate = Date(timeIntervalSince1970: Double(nowMs) / 1_000)
+        let alreadyHasTodayRecallNote = notesStore.state.notes.contains { note in
+            guard note.id.hasPrefix("voice-recall:"), note.createdAtMs > 0 else { return false }
+            let noteDate = Date(timeIntervalSince1970: Double(note.createdAtMs) / 1_000)
+            return calendar.isDate(noteDate, inSameDayAs: nowDate)
+        }
+        guard !alreadyHasTodayRecallNote else { return nil }
+
+        let title = "通话里没接上的：\(String(cleanQuestion.prefix(14)))"
+        let trimmedAnswer = String(cleanAnswer.prefix(120))
+        let suffix = ProactiveP1Policy.voiceRecallGapMarkUnverified
+            ? "（通话后整理，未联网核对）"
+            : "（通话后整理）"
+        let body = trimmedAnswer.hasSuffix(suffix) ? trimmedAnswer : "\(trimmedAnswer)\(suffix)"
+        do {
+            return try notesStore.add(
+                title: title,
+                body: body,
+                authorName: AgentSoulStore.shared.displayName,
+                isMainPersona: true,
+                conversationId: conversationId,
+                sourceKind: .botNote,
+                id: "voice-recall:\(callId)"
+            )
+        } catch {
+            voiceDigestLogger.warning("Failed to save voice recall gap note: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    @discardableResult
     static func persistTodos(
         _ candidates: [VoiceCallPostCallTodoCandidate],
         conversationId: String?,
@@ -383,25 +544,18 @@ enum VoiceCallPostCallDigestCoordinator {
         nowMs: Int64 = Int64((Date().timeIntervalSince1970 * 1_000).rounded())
     ) -> [String] {
         guard !candidates.isEmpty else { return [] }
-        let dedupCutoffMs = nowMs - 14 * 86_400_000
-        var existingTitles = todoStore.list()
-            .filter { $0.updatedAtMs >= dedupCutoffMs }
-            .map(\.title)
         var saved: [String] = []
         for candidate in candidates {
-            guard !VoiceCallPostCallExtractor.isDuplicateText(candidate.title, against: existingTitles) else { continue }
-            do {
-                let item = try todoStore.add(
-                    title: candidate.title,
-                    note: candidate.explicit ? "来自语音通话自动沉淀" : "来自语音通话，待你确认",
-                    kind: candidate.explicit ? .todo : .suggested,
-                    conversationId: conversationId,
-                    sourceLabel: "语音通话"
-                )
+            let bucket: TaskCaptureBucket = candidate.explicit ? .todo : .suggested
+            if let item = todoStore.capture(
+                candidate.title,
+                bucket: bucket,
+                conversationId: conversationId,
+                sourceLabel: "语音通话",
+                note: candidate.explicit ? "来自语音通话自动沉淀" : "来自语音通话，待你确认",
+                nowMs: nowMs
+            ) {
                 saved.append(item.title)
-                existingTitles.append(item.title)
-            } catch {
-                voiceDigestLogger.warning("Failed to save post-call todo: \(error.localizedDescription, privacy: .public)")
             }
         }
         return saved

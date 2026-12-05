@@ -593,6 +593,8 @@ extension MacGatewayStore {
 
     nonisolated static let maxPersistedDismissedUnifiedRunIds = 256
     nonisolated static let maxRetainedCloudDialogueEvents = 400
+    nonisolated static let maxRetainedCloudWallFollowupEvents = 30
+    nonisolated static let cloudWallFollowupMaxAgeMs: Int64 = 7 * 86_400_000
 
     nonisolated static func dismissedSubmissionRunKey(role: MacGatewayEndpointRole, requestId: String) -> String {
         "\(role.rawValue)-sub:\(requestId)"
@@ -657,13 +659,33 @@ extension MacGatewayStore {
     }
 
     nonisolated static func redactedEnvelopeForPersistence(
-        _ source: MacGatewayCloudDialoguePersistedEnvelope
+        _ source: MacGatewayCloudDialoguePersistedEnvelope,
+        nowMs: Int64 = Int64((Date().timeIntervalSince1970 * 1_000).rounded())
     ) -> MacGatewayCloudDialoguePersistedEnvelope {
         var copy = source
         copy.events = source.events.filter { !$0.requiresConversationScope }.map { raw in
             var event = cloudDialogueDisplayEvent(raw)
             event.text = IOSContextCompactionFidelity.redactCredentials(event.text)
             return event
+        }
+        if let rawWallFollowups = source.wallFollowups {
+            var dedupedBySignal: [String: MacGatewayCloudDialogueEvent] = [:]
+            for raw in rawWallFollowups where raw.isWallEligibleFollowup {
+                let createdAtMs = raw.createdAtMs ?? raw.updatedAtMs ?? 0
+                if createdAtMs > 0, nowMs - createdAtMs > cloudWallFollowupMaxAgeMs {
+                    continue
+                }
+                let signalKey = resolvedProactiveSignalKey(for: raw)
+                guard !signalKey.isEmpty else { continue }
+                var event = cloudDialogueDisplayEvent(raw)
+                event.text = IOSContextCompactionFidelity.redactCredentials(event.text)
+                dedupedBySignal[signalKey] = event
+            }
+            let sorted = dedupedBySignal.values.sorted { lhs, rhs in
+                lhs.seq != rhs.seq ? lhs.seq < rhs.seq : lhs.id < rhs.id
+            }
+            let bounded = Array(sorted.suffix(maxRetainedCloudWallFollowupEvents))
+            copy.wallFollowups = bounded.isEmpty ? nil : bounded
         }
         copy.followups = source.followups.map { raw in
             var followup = raw
@@ -760,6 +782,7 @@ extension MacGatewayStore {
         cloudDialogueInitialHistoryThroughSeq = nil
         cloudDialogueCursor = normalized.cursor
         cloudDialogueEvents = normalized.events
+        cloudWallFollowupEvents = normalized.wallFollowups ?? []
         cloudDialogueTrimmedInputEventIds = normalized.trimmedInputEventIds ?? []
         cloudDialogueReceipts = normalized.receipts
         cloudDialogueFollowups = normalized.followups
@@ -1067,7 +1090,8 @@ extension MacGatewayStore {
             dismissedUnifiedMacRunIds: persistedDismissed.isEmpty ? nil : persistedDismissed,
             trimmedInputEventIds: cloudDialogueTrimmedInputEventIds.isEmpty ? nil : cloudDialogueTrimmedInputEventIds,
             interactionHistoryCursor: cloudDialogueInteractionHistoryCursor,
-            reactionLedger: cloudDialogueReactionLedger.entries.isEmpty ? nil : cloudDialogueReactionLedger
+            reactionLedger: cloudDialogueReactionLedger.entries.isEmpty ? nil : cloudDialogueReactionLedger,
+            wallFollowups: cloudWallFollowupEvents.isEmpty ? nil : cloudWallFollowupEvents
         )
     }
 
@@ -1249,6 +1273,7 @@ extension MacGatewayStore {
         cloudDialogueConversationId = nil
         cloudDialogueCursor = 0
         cloudDialogueEvents = []
+        cloudWallFollowupEvents = []
         cloudDialogueTrimmedInputEventIds = []
         cloudDialogueEntranceEventIds.removeAll()
         cloudSuggestionReplyID = nil

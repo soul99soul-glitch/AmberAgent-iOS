@@ -152,6 +152,8 @@ final class AmberIntentInboxStore {
 
     nonisolated static let defaultUserDefaultsKey = "amber.duet.intentInbox.candidates.v1"
     nonisolated static let maxRetainedCandidates = 100
+    nonisolated static let maxPendingCandidates = 20
+    nonisolated static let pendingRetentionSeconds: TimeInterval = 7 * 86_400
 
     /// 显式交办或定时工具名称集合：当轮如果已经显式触发了这些工具，不再重复生成随口意图候选。
     nonisolated static let explicitDelegationToolNames: Set<String> = [
@@ -162,11 +164,14 @@ final class AmberIntentInboxStore {
         "schedule_wake",
         "wake_create",
         "create_automation",
+        "todo_add",
     ]
 
     private let userDefaults: UserDefaults?
     private let userDefaultsKey: String
     private let fileURL: URL?
+    @ObservationIgnored private let todoStore: PersonalTodoStore
+    @ObservationIgnored private let clock: () -> Date
 
     private(set) var candidates: [AmberIntentCandidate] = []
 
@@ -188,16 +193,25 @@ final class AmberIntentInboxStore {
     init(
         userDefaults: UserDefaults? = .standard,
         userDefaultsKey: String = AmberIntentInboxStore.defaultUserDefaultsKey,
-        fileURL: URL? = nil
+        fileURL: URL? = nil,
+        todoStore: PersonalTodoStore = .shared,
+        clock: @escaping () -> Date = { Date() }
     ) {
         self.userDefaults = userDefaults
         self.userDefaultsKey = userDefaultsKey
         self.fileURL = fileURL
-        self.candidates = Self.loadFromStorage(
+        self.todoStore = todoStore
+        self.clock = clock
+        let loaded = Self.loadFromStorage(
             userDefaults: userDefaults,
             userDefaultsKey: userDefaultsKey,
             fileURL: fileURL
         )
+        let pruned = Self.prunePendingCandidates(loaded, now: clock())
+        self.candidates = pruned
+        if pruned != loaded {
+            persist()
+        }
     }
 
     /// 从用户消息文本提取并入库随口意图候选。
@@ -205,7 +219,7 @@ final class AmberIntentInboxStore {
     ///   - text: 用户输入原文
     ///   - conversationId: 所属会话 ID
     ///   - sourceMessageId: 来源消息 ID
-    ///   - triggeredToolNames: 当轮已显式触发的工具名列表（若含 `spawn_agent` 或 `wake_schedule` 则跳过）
+    ///   - triggeredToolNames: 当轮已显式触发的工具名列表（若含 `spawn_agent`、`wake_schedule` 或 `todo_add` 则跳过）
     ///   - now: 当前时间（便于单测注入确定性时间戳）
     /// - Returns: 本次实际新增入库的候选列表
     @discardableResult
@@ -214,40 +228,64 @@ final class AmberIntentInboxStore {
         conversationId: String? = nil,
         sourceMessageId: String? = nil,
         triggeredToolNames: Set<String> = [],
-        now: Date = Date()
+        now: Date? = nil
     ) -> [AmberIntentCandidate] {
         guard !Self.hasExplicitDelegationTool(triggeredToolNames) else {
+            // The preparation before the first provider request may already have captured this turn.
+            if let sourceMessageId {
+                let remaining = candidates.filter {
+                    $0.status != .pending || $0.sourceMessageId != sourceMessageId || $0.conversationId != conversationId
+                }
+                if remaining != candidates {
+                    candidates = remaining
+                    persist()
+                }
+            }
             return []
         }
+        let effectiveNow = now ?? clock()
         let extracted = AmberIntentCandidateExtractor.extractCandidates(
             from: text,
             conversationId: conversationId,
             sourceMessageId: sourceMessageId,
             triggeredToolNames: triggeredToolNames,
-            now: now
+            now: effectiveNow
         )
-        return addCandidates(extracted, triggeredToolNames: triggeredToolNames)
+        return addCandidates(extracted, triggeredToolNames: triggeredToolNames, now: effectiveNow)
     }
 
     /// 批量或单条去重添加候选。
-    /// - 若当轮已显式触发 `spawn_agent` 或 `wake_schedule`，直接过滤不入库；
-    /// - 按会话 + 原话/标题规范化指纹去重，避免同一句话重复生成候选。
+    /// - 若当轮已显式触发 `spawn_agent`、`wake_schedule` 或 `todo_add`，直接过滤不入库；
+    /// - 命中忽略指纹或 `PersonalTodoStore` 14 天内已有同指纹条目时跳过；
+    /// - 跨会话按规范化指纹去重，并清理超过 7 天的 pending 候选与超出 20 条的旧 pending。
     @discardableResult
     func addCandidates(
         _ incoming: [AmberIntentCandidate],
-        triggeredToolNames: Set<String> = []
+        triggeredToolNames: Set<String> = [],
+        now: Date? = nil
     ) -> [AmberIntentCandidate] {
-        guard !Self.hasExplicitDelegationTool(triggeredToolNames), !incoming.isEmpty else {
+        guard !Self.hasExplicitDelegationTool(triggeredToolNames) else {
             return []
         }
 
-        var working = candidates
+        let effectiveNow = now ?? clock()
+        let nowMs = Int64((effectiveNow.timeIntervalSince1970 * 1_000).rounded())
+        var working = Self.prunePendingCandidates(candidates, now: effectiveNow)
         var added: [AmberIntentCandidate] = []
 
         for item in incoming {
             let trimmedTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedQuote = item.sourceQuote.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedTitle.isEmpty, !trimmedQuote.isEmpty else { continue }
+
+            let titleFp = TaskCaptureContract.fingerprint(trimmedTitle)
+            guard !titleFp.isEmpty else { continue }
+            if todoStore.isSuppressed(titleFp, nowMs: nowMs) {
+                continue
+            }
+            if todoStore.hasRecentItem(fingerprint: titleFp, withinDays: 14, nowMs: nowMs) {
+                continue
+            }
 
             if Self.isDuplicate(item, in: working) {
                 continue
@@ -260,8 +298,7 @@ final class AmberIntentInboxStore {
             added.append(normalizedItem)
         }
 
-        guard !added.isEmpty else { return [] }
-
+        working = Self.prunePendingCandidates(working, now: effectiveNow)
         if working.count > Self.maxRetainedCandidates {
             working = Array(working.prefix(Self.maxRetainedCandidates))
         }
@@ -328,10 +365,16 @@ final class AmberIntentInboxStore {
         guard candidates[index].status != .dismissed else {
             return false
         }
+        let dismissedTitle = candidates[index].title
         var working = candidates
         working[index].status = .dismissed
         candidates = working
         persist()
+        let fp = TaskCaptureContract.fingerprint(dismissedTitle)
+        if !fp.isEmpty {
+            let nowMs = Int64((clock().timeIntervalSince1970 * 1_000).rounded())
+            todoStore.suppress(fp, days: 30, nowMs: nowMs)
+        }
         return true
     }
 
@@ -381,25 +424,51 @@ final class AmberIntentInboxStore {
         return String(String.UnicodeScalarView(scalars))
     }
 
+    private nonisolated static func prunePendingCandidates(
+        _ list: [AmberIntentCandidate],
+        now: Date
+    ) -> [AmberIntentCandidate] {
+        let cutoff = now.addingTimeInterval(-pendingRetentionSeconds)
+        let activePending = list.filter { $0.status == .pending && $0.createdAt >= cutoff }
+        let keptPendingIds: Set<String>
+        if activePending.count > maxPendingCandidates {
+            let newest = activePending.sorted { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+                return lhs.id < rhs.id
+            }
+            keptPendingIds = Set(newest.prefix(maxPendingCandidates).map(\.id))
+        } else {
+            keptPendingIds = Set(activePending.map(\.id))
+        }
+        return list.filter { item in
+            item.status != .pending || keptPendingIds.contains(item.id)
+        }
+    }
+
     private nonisolated static func isDuplicate(
         _ incoming: AmberIntentCandidate,
         in existingList: [AmberIntentCandidate]
     ) -> Bool {
         let incomingQuoteKey = deduplicationFingerprint(incoming.sourceQuote)
-        let incomingTitleKey = deduplicationFingerprint(incoming.title)
+        let incomingTitleKey = TaskCaptureContract.fingerprint(incoming.title)
         guard !incomingQuoteKey.isEmpty, !incomingTitleKey.isEmpty else { return true }
 
         for existing in existingList {
-            let sameConversationScope: Bool
-            if let lhs = incoming.conversationId, let rhs = existing.conversationId {
-                sameConversationScope = (lhs == rhs)
-            } else {
-                sameConversationScope = (incoming.conversationId == existing.conversationId)
+            // Dismissed entries are governed by PersonalTodoStore's 30-day suppression window
+            // so they can resurface cleanly after 30 days.
+            guard existing.status != .dismissed else { continue }
+            if existing.status == .accepted {
+                let sameConversationScope: Bool
+                if let lhs = incoming.conversationId, let rhs = existing.conversationId {
+                    sameConversationScope = (lhs == rhs)
+                } else {
+                    sameConversationScope = (incoming.conversationId == existing.conversationId)
+                }
+                guard sameConversationScope else { continue }
             }
-            guard sameConversationScope else { continue }
 
             let existingQuoteKey = deduplicationFingerprint(existing.sourceQuote)
-            let existingTitleKey = deduplicationFingerprint(existing.title)
+            let existingTitleKey = TaskCaptureContract.fingerprint(existing.title)
             if existingQuoteKey == incomingQuoteKey || existingTitleKey == incomingTitleKey {
                 return true
             }
@@ -688,17 +757,33 @@ enum AmberIntentCandidateExtractor {
     // MARK: - Clause Splitting & Evaluation
 
     private nonisolated static func splitIntoCandidateClauses(_ text: String) -> [String] {
-        // 先按换行、句号、分号、感叹号、问号切分主句
-        let sentenceSeparators = CharacterSet(charactersIn: "\n\r。；;！!？?")
-        let rawSentences = text.components(separatedBy: sentenceSeparators)
+        // 先按换行、句号、分号、感叹号、问号切分主句，并保留问号终止符供 isQuestion 识别
+        let terminators: Set<Character> = ["\n", "\r", "。", "；", ";", "！", "!", "？", "?"]
+        var rawSentences: [(text: String, isQuestionTerminator: Bool)] = []
+        var buffer = ""
+        for char in text {
+            if terminators.contains(char) {
+                let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    rawSentences.append((trimmed, char == "?" || char == "？"))
+                }
+                buffer.removeAll(keepingCapacity: true)
+            } else {
+                buffer.append(char)
+            }
+        }
+        let remainder = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !remainder.isEmpty {
+            rawSentences.append((remainder, false))
+        }
+
         var clauses: [String] = []
-
         for sentence in rawSentences {
-            let s = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !s.isEmpty else { continue }
-
             // 如果单句内部用逗号连接了前半句闲聊 + 后半句“回头得/顺便/晚点得/还得/有空帮我”等转折，拆出随口子句
-            let subParts = splitOnCasualConjunctions(s)
+            var subParts = splitOnCasualConjunctions(sentence.text)
+            if sentence.isQuestionTerminator, !subParts.isEmpty {
+                subParts[subParts.count - 1] += "？"
+            }
             clauses.append(contentsOf: subParts)
         }
         return clauses
@@ -754,6 +839,7 @@ enum AmberIntentCandidateExtractor {
     ) -> AmberIntentCandidate? {
         let clause = rawClause.trimmingCharacters(in: .whitespacesAndNewlines)
         guard clause.count >= 5 else { return nil }
+        guard !TaskCaptureContract.isQuestion(clause) else { return nil }
 
         // 排除显式立即执行指令
         let lowered = clause.lowercased()
