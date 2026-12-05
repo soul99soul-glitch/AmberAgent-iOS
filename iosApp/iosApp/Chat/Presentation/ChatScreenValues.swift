@@ -333,6 +333,10 @@ final class ChatTaskCountCache {
     private var lastTotal = Counts()
     private(set) var latestTaskSegments: [ChatTaskRunSegment] = []
 
+    #if DEBUG
+    var cachedEntryCountForTesting: Int { entries.count }
+    #endif
+
     func counts(messages: [UIMessage], isGenerationActive: Bool) -> Counts {
         refresh(messages: messages, isGenerationActive: isGenerationActive).counts
     }
@@ -404,6 +408,13 @@ final class ChatTaskCountCache {
                     changedIndices.append(lastIndex)
                 }
                 var toolIndicesChanged = false
+                // Evict the previous entries before inserting replacements. Clearing
+                // them together also handles messages moving between changed indices.
+                for index in changedIndices {
+                    if let previous = orderedEntries[index] {
+                        entries.removeValue(forKey: previous.id)
+                    }
+                }
                 for index in changedIndices {
                     let message = messages[index]
                     orderedMessages[index] = message

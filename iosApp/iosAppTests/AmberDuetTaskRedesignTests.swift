@@ -260,6 +260,17 @@ final class AmberDuetTaskRedesignTests: XCTestCase {
         print("[PERF-TASK-COUNTS] history=120 tools=480 updates=20 full=\(Double(baseline) / 1_000_000)ms cached=\(Double(cached) / 1_000_000)ms")
     }
 
+    func testTaskCountCacheEvictsEntriesFromReplacedHistory() {
+        let cache = ChatTaskCountCache()
+        let first = makeAssistantMessage(parts: [makeTool(id: "old", name: "search_web")])
+        _ = cache.counts(messages: [first], isGenerationActive: false)
+        XCTAssertEqual(cache.cachedEntryCountForTesting, 1)
+
+        let replacement = makeAssistantMessage(parts: [makeTool(id: "new", name: "search_web")])
+        _ = cache.counts(messages: [replacement], isGenerationActive: false)
+        XCTAssertEqual(cache.cachedEntryCountForTesting, 1)
+    }
+
     /// Regression test for `IMG_2604.PNG`:
     /// 4x `ssh_profile_create` failures interleaved with 4x `Reasoning` pills and followed by 1x `ssh_profile_list`
     /// success + assistant text must collapse into ONE `ChatTaskRunSegment` whose rollup is `.needsAttention`

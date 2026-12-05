@@ -343,6 +343,7 @@ struct ConversationArtifactIndex: Equatable {
            let cached = contentCache.incrementalBuild(messages: messages, widgetSettings: widgetSettings) {
             return cached
         }
+        contentCache?.beginFullBuild()
         var state = BuilderState()
         var stateBeforeTail: BuilderState?
         let lastIndex = messages.count - 1
@@ -668,7 +669,7 @@ final class ConversationArtifactContentCache {
         widgetSettings: IOSGenerativeWidgetSettings
     ) -> ConversationArtifactIndex? {
         guard lastWidgetSettings == widgetSettings, !lastMessages.isEmpty else { return nil }
-        // Exact match: reuse built index in O(1).
+        // Exact match: reuse the index after the message identity scan.
         if messages.count == lastMessages.count,
            Self.prefixIdentical(messages, lastMessages, count: messages.count),
            let lastResult {
@@ -732,6 +733,10 @@ final class ConversationArtifactContentCache {
             }
         }
         return true
+    }
+
+    fileprivate func beginFullBuild() {
+        touched.removeAll(keepingCapacity: true)
     }
 
     /// 丢弃本轮未访问的条目（已删除的消息、切换后的分支或会话）。

@@ -796,7 +796,7 @@ private struct ChatTopBarArtifactFlightOverlay: View {
     }
 
     var body: some View {
-        Group {
+        ZStack {
             if flightVisible, !reduceMotion, let arrival = resolvedArrival {
                 Image(systemName: arrival.systemImage)
                     .font(.system(size: 20, weight: .semibold))

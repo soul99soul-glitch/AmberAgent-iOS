@@ -206,20 +206,6 @@ struct ChatView: View {
                 .zIndex(9)
             }
 
-            // 视觉浮层,不参与 bottom safe-area inset 布局。否则按钮显隐会改变
-            // ScrollView 的可视区域,和系统顶部/底部 rubber-band 回弹互相拉扯。
-            // 独立子视图观察 scrollToBottomState，滚动穿越回底阈值时不触发整棵 ChatView 重算。
-            ChatScrollToBottomOverlay(
-                state: scrollToBottomState,
-                hasMessages: chatListSummary.hasMessages,
-                sideRailActive: sideRailActive,
-                bottomPadding: scrollToBottomBottomPadding
-            ) {
-                scrollToBottomSource = .button
-                scrollToBottomTrigger &+= 1
-            }
-            .zIndex(10)
-
             // Tap-outside scrim for the attachment glass panel or inline Argon panels (Tasks / Hubs).
             if composerState.isAttachExpanded || composerState.activeDuetTab != .chat {
                 (composerState.activeDuetTab != .chat ? AmberTheme.surface : Color.black.opacity(0.06))
@@ -237,6 +223,18 @@ struct ChatView: View {
                         }
                     }
                     .transition(.opacity)
+            }
+        }
+        .overlay {
+            // The mounted button stays outside the stack's size calculation.
+            ChatScrollToBottomOverlay(
+                state: scrollToBottomState,
+                hasMessages: chatListSummary.hasMessages,
+                sideRailActive: sideRailActive,
+                bottomPadding: scrollToBottomBottomPadding
+            ) {
+                scrollToBottomSource = .button
+                scrollToBottomTrigger &+= 1
             }
         })
         .onGeometryChange(for: ChatGeometrySample.self) { proxy in

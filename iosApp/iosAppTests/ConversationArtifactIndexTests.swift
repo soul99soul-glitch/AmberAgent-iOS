@@ -422,6 +422,22 @@ final class ConversationArtifactIndexTests: XCTestCase {
         XCTAssertEqual(computeCount, 3)
     }
 
+    func testFullRebuildEvictsTextCachedDuringAnIncrementalAppend() {
+        let cache = ConversationArtifactContentCache()
+        let user = userMessage()
+        let text = "![旧分支](https://images.example/old.png)"
+        let oldAssistant = message(role: .assistant, parts: [UIMessagePart.Text(text: text, metadata: nil)])
+
+        _ = ConversationArtifactIndex.make(from: [user], contentCache: cache)
+        let appended = ConversationArtifactIndex.make(from: [user, oldAssistant], contentCache: cache)
+        XCTAssertEqual(appended.images.map(\.url), ["https://images.example/old.png"])
+
+        let changedBranch = ConversationArtifactIndex.make(from: [user], contentCache: cache)
+        XCTAssertEqual(changedBranch.count, 0)
+        let key = "\(ChatMessageProjector.messageId(for: oldAssistant)):0"
+        XCTAssertTrue(cache.images(key: key, text: text) { [] }.isEmpty)
+    }
+
     func testExportInlinesBundledFullHtmlRuntime() {
         let html = #"<!DOCTYPE html><html><body><script src="https://amberagent.local/full-html/three.min.js"></script><script>new THREE.Scene()</script></body></html>"#
 
