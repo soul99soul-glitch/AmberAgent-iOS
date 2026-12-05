@@ -36,75 +36,150 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
             lhs.hasActivityAnchor == rhs.hasActivityAnchor
     }
 
+    private var chunkLayoutSignature: Int {
+        var hash = Hasher()
+        hash.combine(chunk.signature)
+        hash.combine(presentationSignature)
+        hash.combine(hasActivityAnchor)
+        hash.combine(delegatedAfterEntry.count)
+        return hash.finalize()
+    }
+
     var body: some View {
         let _ = ChatRenderProbe.record("chunk", id: chunk.id)
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(chunk.entries) { entry in
-                let observesHistoryBoundary = entry.id == historyLoadTriggerID
-                let hasHistoryBoundaryAnchor = observesHistoryBoundary || historyBoundaryIDs.contains(entry.id)
-                let activityHere = entry.messageId != nil && entry.messageId == activity?.anchorMessageID
-                let awaitingSegmentedFirstBlock = entry.isAwaitingSegmentedFirstBlock
-                let statusReplacesEntry = activityHere && entry.isGlobalStatusOnly
-                let isHiddenStatus = (entry.isGlobalStatusOnly && !statusReplacesEntry) ||
-                    entry.automationScreenshotGroup?.isCollapsedMember == true ||
-                    entry.kind == .pendingAssistant ||
-                    entry.kind == .visionRecognition ||
-                    (entry.kind == .contextMarker &&
-                     (entry.compactState ?? contextCompactState).status != .completed)
-                // Hidden status-only entries must not leave per-task gaps in the timeline.
-                let topSpacing: CGFloat = entry.id == firstEntryID ||
-                    isHiddenStatus ? 0 : (
-                    entry.isAssistantContinuation ? ChatLayout.assistantPartSpacing : 14
-                )
-                if hasHistoryBoundaryAnchor {
-                    Color.clear
-                        .frame(height: 0)
-                        .id("history-boundary-" + entry.id)
-                        .accessibilityHidden(true)
-                        .onGeometryChange(for: CGFloat?.self) { proxy in
-                            guard observesHistoryBoundary,
-                                  let viewport = proxy.bounds(of: .scrollView),
-                                  viewport.height > 0 else { return nil }
-                            let relativeTop = -viewport.minY / viewport.height
-                            return relativeTop < 0 ? -1 : relativeTop
-                        } action: { previous, current in
-                            guard observesHistoryBoundary else { return }
-                            callbacks.boundary(entry.id, previous, current)
+        ChatTimelineChunkLayout(
+            chunkID: chunk.id,
+            orderedMessageIDs: chunk.orderedMessageIDs,
+            tracksChunkInvalidation: !chunk.hasResultCrossDeviceCard && delegatedAfterEntry.isEmpty && activity == nil,
+            layoutSignature: chunkLayoutSignature
+        ) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(chunk.entries) { entry in
+                    let observesHistoryBoundary = entry.id == historyLoadTriggerID
+                    let hasHistoryBoundaryAnchor = observesHistoryBoundary || historyBoundaryIDs.contains(entry.id)
+                    let activityHere = entry.messageId != nil && entry.messageId == activity?.anchorMessageID
+                    let awaitingSegmentedFirstBlock = entry.isAwaitingSegmentedFirstBlock
+                    let statusReplacesEntry = activityHere && entry.isGlobalStatusOnly
+                    let isHiddenStatus = (entry.isGlobalStatusOnly && !statusReplacesEntry) ||
+                        entry.automationScreenshotGroup?.isCollapsedMember == true ||
+                        entry.kind == .pendingAssistant ||
+                        entry.kind == .visionRecognition ||
+                        (entry.kind == .contextMarker &&
+                         (entry.compactState ?? contextCompactState).status != .completed)
+                    // Hidden status-only entries must not leave per-task gaps in the timeline.
+                    let topSpacing: CGFloat = entry.id == firstEntryID ||
+                        isHiddenStatus ? 0 : (
+                        entry.isAssistantContinuation ? ChatLayout.assistantPartSpacing : 14
+                    )
+                    if hasHistoryBoundaryAnchor {
+                        Color.clear
+                            .frame(height: 0)
+                            .id("history-boundary-" + entry.id)
+                            .accessibilityHidden(true)
+                            .onGeometryChange(for: CGFloat?.self) { proxy in
+                                guard observesHistoryBoundary,
+                                      let viewport = proxy.bounds(of: .scrollView),
+                                      viewport.height > 0 else { return nil }
+                                let relativeTop = -viewport.minY / viewport.height
+                                return relativeTop < 0 ? -1 : relativeTop
+                            } action: { previous, current in
+                                guard observesHistoryBoundary else { return }
+                                callbacks.boundary(entry.id, previous, current)
+                            }
+                            .padding(.top, topSpacing)
+                    }
+                    if entry.kind == .bottomAnchor, let activity, !hasActivityAnchor {
+                        ChatTimelineActivityRowView(activity: activity, showAgentName: true, onAction: { callbacks.action($0) })
+                            .padding(.top, entry.id == firstEntryID ? 0 : 14)
+                    }
+                    let suppressesEntryTopSpacing = hasHistoryBoundaryAnchor ||
+                        (!statusReplacesEntry && awaitingSegmentedFirstBlock)
+                    Group {
+                        if let activity, statusReplacesEntry {
+                            ChatTimelineActivityRowView(activity: activity, showAgentName: !entry.isAssistantContinuation, onAction: { callbacks.action($0) })
+                                .id(entry.id)
+                        } else {
+                            entryView(entry)
                         }
-                        .padding(.top, topSpacing)
-                }
-                if entry.kind == .bottomAnchor, let activity, !hasActivityAnchor {
-                    ChatTimelineActivityRowView(activity: activity, showAgentName: true, onAction: { callbacks.action($0) })
-                        .padding(.top, entry.id == firstEntryID ? 0 : 14)
-                }
-                let suppressesEntryTopSpacing = hasHistoryBoundaryAnchor ||
-                    (!statusReplacesEntry && awaitingSegmentedFirstBlock)
-                Group {
-                    if let activity, statusReplacesEntry {
-                        ChatTimelineActivityRowView(activity: activity, showAgentName: !entry.isAssistantContinuation, onAction: { callbacks.action($0) })
-                            .id(entry.id)
-                    } else {
-                        entryView(entry)
+                    }
+                    .padding(.top, suppressesEntryTopSpacing ? 0 : topSpacing)
+                    if let activity, activityHere, !statusReplacesEntry, activity.shouldDisplayBelow(entry) {
+                        // 仅当当前轮气泡正在吐正文时收起进度行（防流式结束 28pt 下坠）；工具执行与次轮思考仍展示在首轮气泡下方。
+                        let isAfterUserMessage = entry.role == MessageRole.user
+                        let showHeaderOnActivity = isAfterUserMessage || (awaitingSegmentedFirstBlock && !entry.isAssistantContinuation)
+                        let activityTopSpacing: CGFloat = isAfterUserMessage
+                            ? 14
+                            : (awaitingSegmentedFirstBlock
+                                ? (hasHistoryBoundaryAnchor ? 0 : topSpacing)
+                                : ChatLayout.assistantPartSpacing)
+                        ChatTimelineActivityRowView(activity: activity, showAgentName: showHeaderOnActivity, onAction: { callbacks.action($0) })
+                            .padding(.top, activityTopSpacing)
+                    }
+                    if let rows = delegatedAfterEntry[entry.id] {
+                        ForEach(rows, content: delegatedRowView)
                     }
                 }
-                .padding(.top, suppressesEntryTopSpacing ? 0 : topSpacing)
-                if let activity, activityHere, !statusReplacesEntry, activity.shouldDisplayBelow(entry) {
-                    // 仅当当前轮气泡正在吐正文时收起进度行（防流式结束 28pt 下坠）；工具执行与次轮思考仍展示在首轮气泡下方。
-                    let isAfterUserMessage = entry.role == MessageRole.user
-                    let showHeaderOnActivity = isAfterUserMessage || (awaitingSegmentedFirstBlock && !entry.isAssistantContinuation)
-                    let activityTopSpacing: CGFloat = isAfterUserMessage
-                        ? 14
-                        : (awaitingSegmentedFirstBlock
-                            ? (hasHistoryBoundaryAnchor ? 0 : topSpacing)
-                            : ChatLayout.assistantPartSpacing)
-                    ChatTimelineActivityRowView(activity: activity, showAgentName: showHeaderOnActivity, onAction: { callbacks.action($0) })
-                        .padding(.top, activityTopSpacing)
-                }
-                if let rows = delegatedAfterEntry[entry.id] {
-                    ForEach(rows, content: delegatedRowView)
+            }
+            .scrollTargetLayout()
+        }
+    }
+}
+
+/// Equatable container isolating settled historical chunks from active-tail updates.
+/// When only the active reply changes, this skips comparing every historical chunk
+/// and caches the entire settled history height at the section boundary.
+struct ChatTimelineHistorySectionView<EntryContent: View, DelegatedContent: View>: View, @MainActor Equatable {
+    let chunks: [NativeTimelineChunk]
+    let orderedMessageIDs: [String]
+    let sectionSignature: Int
+    let tracksSectionInvalidation: Bool
+    let firstEntryID: String?
+    let historyLoadTriggerID: String?
+    let historyBoundaryIDs: Set<String>
+    let activity: ChatTimelineActivity?
+    let hasActivityAnchor: Bool
+    let contextCompactState: ChatContextCompactState
+    let callbacks: ChatTimelineChunkCallbacks
+    let placement: NativeTimelineDelegatedPlacement
+    let presentationSignatureForChunk: (NativeTimelineChunk) -> Int
+    let delegatedRowView: (UnifiedDelegatedTimelineRow) -> DelegatedContent
+    let entryView: (NativeTimelineEntry) -> EntryContent
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sectionSignature == rhs.sectionSignature &&
+            lhs.activity == rhs.activity &&
+            lhs.hasActivityAnchor == rhs.hasActivityAnchor
+    }
+
+    var body: some View {
+        ChatTimelineChunkLayout(
+            chunkID: "history-section",
+            orderedMessageIDs: orderedMessageIDs,
+            tracksChunkInvalidation: tracksSectionInvalidation && activity == nil,
+            layoutSignature: sectionSignature
+        ) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(chunks) { chunk in
+                    let chunkActivity = activity.flatMap { value in
+                        chunk.messageIDs.contains(value.anchorMessageID) ? value : nil
+                    }
+                    ChatTimelineChunkView(
+                        chunk: chunk,
+                        presentationSignature: presentationSignatureForChunk(chunk),
+                        firstEntryID: firstEntryID,
+                        historyLoadTriggerID: historyLoadTriggerID,
+                        historyBoundaryIDs: historyBoundaryIDs,
+                        activity: chunkActivity,
+                        hasActivityAnchor: hasActivityAnchor,
+                        contextCompactState: contextCompactState,
+                        callbacks: callbacks,
+                        delegatedAfterEntry: placement.rows(in: chunk),
+                        delegatedRowView: delegatedRowView,
+                        entryView: entryView
+                    ).equatable()
                 }
             }
+            .scrollTargetLayout()
         }
-        .scrollTargetLayout()
     }
 }

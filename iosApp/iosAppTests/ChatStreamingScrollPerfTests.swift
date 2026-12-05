@@ -934,4 +934,239 @@ final class ChatStreamingScrollPerfTests: ChatNativeTimelineReplayTestCase {
         viewModel.generationActiveOverrideForTesting = nil
         _ = convID
     }
+
+    /// Task A 基线/验收用例：2,100 条长会话下，对比已加载 60 条 vs 已加载 180 条窗口，
+    /// 验证工具结果、历史工具回填、收尾和结构回退帧的布局调用与块重算不随已加载窗口增长。
+    func testTwoThousandMessageToolResultAndCompletionLayoutDoesNotScaleWithLoadedWindow() async throws {
+        let harness = try await makeFullChatViewHarness(turns: 1050, artifactTurns: 60)
+        defer { harness.cleanup() }
+
+        let viewModel = harness.viewModel
+        let scrollView = harness.scrollView
+
+        // Append active user + live assistant turn
+        viewModel.generationActiveOverrideForTesting = { _ in true }
+        viewModel.messages.append(makeUserMessage("请核对历史资料并给出完整结论。"))
+        viewModel.bumpMessageRevision(reason: .userAppend)
+        pump(seconds: 0.12)
+
+        let replyID = KotlinUuid.companion.random()
+        let replyIndex = viewModel.messages.count
+        var liveTools: [UIMessagePart] = [makeSearchToolPart(index: 0, turn: 1051, running: true)]
+        var replyText = "第一段初步结论，正在继续检索。"
+        func makeLive(finished: Bool = false) -> UIMessage {
+            UIMessage(
+                id: replyID,
+                role: MessageRole.assistant,
+                parts: [UIMessagePart.Text(text: replyText, metadata: nil)] + liveTools,
+                annotations: [],
+                createdAt: chatNowLocalDateTime(),
+                finishedAt: finished ? chatNowLocalDateTime() : nil,
+                modelId: nil,
+                usage: nil,
+                translation: nil
+            )
+        }
+        viewModel.messages.append(makeLive())
+        viewModel.bumpMessageRevision(reason: .toolCallStarted)
+        pump(seconds: 0.35)
+
+        func measureEvent(_ label: String, action: () -> Void) -> (
+            layoutReq: Int, layoutPlace: Int, layoutMeasure: Int, layoutInv: Int,
+            chunkBodies: Int, chunkCompares: Int, rowBodies: Int, cpuMs: Double
+        ) {
+            ChatRenderProbe.reset()
+            ChatRenderProbe.enabled = true
+            let t0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            action()
+            pump(seconds: 0.12)
+            let cpuMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t0) / 1_000_000.0
+            ChatRenderProbe.enabled = false
+            let c = ChatRenderProbe.counts
+            let sum: (String) -> Int = { key in c[key]?.values.reduce(0, +) ?? 0 }
+            let res = (
+                layoutReq: sum("layout-request"),
+                layoutPlace: sum("layout-place"),
+                layoutMeasure: sum("layout-measure"),
+                layoutInv: sum("layout-invalidate"),
+                chunkBodies: sum("chunk"),
+                chunkCompares: sum("chunk-compare"),
+                rowBodies: sum("row"),
+                cpuMs: cpuMs
+            )
+            print(String(
+                format: "[PERF-A-%@] req=%d place=%d measure=%d inv=%d chunk=%d chunkCmp=%d row=%d cpu=%.2fms",
+                label, res.layoutReq, res.layoutPlace, res.layoutMeasure, res.layoutInv,
+                res.chunkBodies, res.chunkCompares, res.rowBodies, res.cpuMs
+            ))
+            return res
+        }
+
+        // Measure on initial 60-message window
+        let smallTool = measureEvent("W60-TAIL-TOOL") {
+            liveTools[0] = self.makeScrapeToolPart(index: 1, turn: 1051, running: false)
+            liveTools.append(self.makeSearchToolPart(index: 2, turn: 1051, running: true))
+            viewModel.messages[replyIndex] = makeLive()
+            viewModel.bumpMessageRevision(reason: .toolResultAppended)
+        }
+        let smallNewPara = measureEvent("W60-NEW-PARA") {
+            replyText += "\n\n第二段新增段落，检验分段入场与结构回退。"
+            viewModel.messages[replyIndex] = makeLive()
+            viewModel.bumpMessageRevision(reason: .streamDelta)
+        }
+        let backfillIdx = max(0, replyIndex - 20)
+        let origBackfill = viewModel.messages[backfillIdx]
+        let smallBackfill = measureEvent("W60-BACKFILL") {
+            var parts = origBackfill.parts
+            parts.append(self.makeScrapeToolPart(index: 99, turn: 1040, running: false))
+            viewModel.messages[backfillIdx] = UIMessage(
+                id: origBackfill.id, role: origBackfill.role, parts: parts,
+                annotations: origBackfill.annotations, createdAt: origBackfill.createdAt,
+                finishedAt: origBackfill.finishedAt, modelId: origBackfill.modelId,
+                usage: origBackfill.usage, translation: origBackfill.translation
+            )
+            viewModel.bumpMessageRevision(reason: .toolResultAppended)
+        }
+        let smallFallback = measureEvent("W60-STRUCT-FALLBACK") {
+            let extraID = KotlinUuid.companion.random()
+            viewModel.messages.append(makeAssistantMessage(id: extraID, text: "结构回退新增独立气泡。", finished: false))
+            viewModel.bumpMessageRevision(reason: .streamDelta)
+        }
+        let smallClose = measureEvent("W60-COMPLETE") {
+            liveTools[liveTools.count - 1] = self.makeSearchToolPart(index: 2, turn: 1051, running: false)
+            viewModel.messages[replyIndex] = makeLive(finished: true)
+            let lastIdx = viewModel.messages.count - 1
+            let lastMsg = viewModel.messages[lastIdx]
+            viewModel.messages[lastIdx] = UIMessage(
+                id: lastMsg.id, role: lastMsg.role, parts: lastMsg.parts,
+                annotations: lastMsg.annotations, createdAt: lastMsg.createdAt,
+                finishedAt: chatNowLocalDateTime(), modelId: lastMsg.modelId,
+                usage: lastMsg.usage, translation: lastMsg.translation
+            )
+            viewModel.generationActiveOverrideForTesting = { _ in false }
+            viewModel.bumpMessageRevision(reason: .generationCompleted)
+        }
+
+        // Expand loaded history window by paging twice (60 -> 120 -> 180 messages loaded)
+        for _ in 0..<2 {
+            scrollView.setContentOffset(CGPoint(x: 0, y: -scrollView.adjustedContentInset.top), animated: false)
+            pump(seconds: 0.35)
+        }
+        // Start a second active turn on the 180-message loaded window
+        viewModel.generationActiveOverrideForTesting = { _ in true }
+        viewModel.messages.append(makeUserMessage("第二轮：窗口已扩展到 180 条，再测工具结果与收尾。"))
+        viewModel.bumpMessageRevision(reason: .userAppend)
+        pump(seconds: 0.12)
+
+        let reply2ID = KotlinUuid.companion.random()
+        let reply2Index = viewModel.messages.count
+        var liveTools2: [UIMessagePart] = [makeSearchToolPart(index: 10, turn: 1052, running: true)]
+        var replyText2 = "扩展窗口下的首段正文。"
+        func makeLive2(finished: Bool = false) -> UIMessage {
+            UIMessage(
+                id: reply2ID,
+                role: MessageRole.assistant,
+                parts: [UIMessagePart.Text(text: replyText2, metadata: nil)] + liveTools2,
+                annotations: [],
+                createdAt: chatNowLocalDateTime(),
+                finishedAt: finished ? chatNowLocalDateTime() : nil,
+                modelId: nil,
+                usage: nil,
+                translation: nil
+            )
+        }
+        viewModel.messages.append(makeLive2())
+        viewModel.bumpMessageRevision(reason: .toolCallStarted)
+        pump(seconds: 0.35)
+
+        let largeTool = measureEvent("W180-TAIL-TOOL") {
+            liveTools2[0] = self.makeScrapeToolPart(index: 11, turn: 1052, running: false)
+            liveTools2.append(self.makeSearchToolPart(index: 12, turn: 1052, running: true))
+            viewModel.messages[reply2Index] = makeLive2()
+            viewModel.bumpMessageRevision(reason: .toolResultAppended)
+        }
+        let largeNewPara = measureEvent("W180-NEW-PARA") {
+            replyText2 += "\n\n扩展窗口下的第二段新增正文。"
+            viewModel.messages[reply2Index] = makeLive2()
+            viewModel.bumpMessageRevision(reason: .streamDelta)
+        }
+        let largeBackfill = measureEvent("W180-BACKFILL") {
+            var parts = origBackfill.parts
+            parts.append(self.makeScrapeToolPart(index: 199, turn: 1040, running: false))
+            viewModel.messages[backfillIdx] = UIMessage(
+                id: origBackfill.id, role: origBackfill.role, parts: parts,
+                annotations: origBackfill.annotations, createdAt: origBackfill.createdAt,
+                finishedAt: origBackfill.finishedAt, modelId: origBackfill.modelId,
+                usage: origBackfill.usage, translation: origBackfill.translation
+            )
+            viewModel.bumpMessageRevision(reason: .toolResultAppended)
+        }
+        let largeFallback = measureEvent("W180-STRUCT-FALLBACK") {
+            let extra2ID = KotlinUuid.companion.random()
+            viewModel.messages.append(makeAssistantMessage(id: extra2ID, text: "扩展窗口下的结构回退新增独立气泡。", finished: false))
+            viewModel.bumpMessageRevision(reason: .streamDelta)
+        }
+        let largeClose = measureEvent("W180-COMPLETE") {
+            liveTools2[liveTools2.count - 1] = self.makeSearchToolPart(index: 12, turn: 1052, running: false)
+            viewModel.messages[reply2Index] = makeLive2(finished: true)
+            let lastIdx = viewModel.messages.count - 1
+            let lastMsg = viewModel.messages[lastIdx]
+            viewModel.messages[lastIdx] = UIMessage(
+                id: lastMsg.id, role: lastMsg.role, parts: lastMsg.parts,
+                annotations: lastMsg.annotations, createdAt: lastMsg.createdAt,
+                finishedAt: chatNowLocalDateTime(), modelId: lastMsg.modelId,
+                usage: lastMsg.usage, translation: lastMsg.translation
+            )
+            viewModel.generationActiveOverrideForTesting = { _ in false }
+            viewModel.bumpMessageRevision(reason: .generationCompleted)
+        }
+        let loadedStart = viewModel.timelineUpdates.projectionCache.cachedLoadedStartIndex ?? -1
+        let loadedCount = viewModel.messages.count - max(0, loadedStart)
+        print("[PERF-A-WINDOW] loadedStart=\(loadedStart) total=\(viewModel.messages.count) loadedCount=\(loadedCount)")
+
+        // Assertions for Task A: loaded window expanded to >= 150 messages, yet tail tool result,
+        // new paragraph, structural fallback, historical backfill, and completion layout calls stay
+        // bounded by changed chunks instead of scaling with loadedCount.
+        XCTAssertGreaterThanOrEqual(loadedCount, 150, "Test must exercise expanded loaded history window")
+        XCTAssertLessThanOrEqual(largeTool.layoutReq, max(smallTool.layoutReq + 2, 6),
+                                 "Tail tool result layout-request must not scale with loaded window size")
+        XCTAssertLessThanOrEqual(largeTool.layoutPlace, max(smallTool.layoutPlace + 2, 6),
+                                 "Tail tool result layout-place must not scale with loaded window size")
+        XCTAssertLessThanOrEqual(largeTool.chunkCompares, max(smallTool.chunkCompares + 2, 4),
+                                 "Stable history chunks must not be re-compared on tail tool result")
+        XCTAssertLessThanOrEqual(largeTool.chunkBodies, 2,
+                                 "Only affected tail chunk(s) should rebuild on tail tool result")
+
+        XCTAssertLessThanOrEqual(largeNewPara.layoutReq, max(smallNewPara.layoutReq + 2, 6),
+                                 "New paragraph layout-request must not scale with loaded window size")
+        XCTAssertLessThanOrEqual(largeNewPara.layoutPlace, max(smallNewPara.layoutPlace + 2, 6),
+                                 "New paragraph layout-place must not scale with loaded window size")
+
+        XCTAssertLessThanOrEqual(largeFallback.layoutReq, max(smallFallback.layoutReq + 4, 10),
+                                 "Structural fallback layout-request must not scale with loaded window size")
+        XCTAssertLessThanOrEqual(largeFallback.layoutPlace, max(smallFallback.layoutPlace + 4, 10),
+                                 "Structural fallback layout-place must not scale with loaded window size")
+        XCTAssertLessThanOrEqual(largeFallback.chunkCompares, max(smallFallback.chunkCompares + 2, 6),
+                                 "Stable history chunks must not be re-compared on structural fallback")
+        XCTAssertLessThanOrEqual(largeFallback.chunkBodies, 2,
+                                 "Only affected tail chunk(s) should rebuild on structural fallback")
+
+        XCTAssertLessThanOrEqual(largeBackfill.layoutReq, max(smallBackfill.layoutReq + 2, 6),
+                                 "Historical tool backfill layout-request must target only the affected chunk")
+        XCTAssertLessThanOrEqual(largeBackfill.layoutPlace, max(smallBackfill.layoutPlace + 2, 6),
+                                 "Historical tool backfill layout-place must target only the affected chunk")
+        XCTAssertLessThanOrEqual(largeBackfill.chunkBodies, 2,
+                                 "Historical tool backfill must only rebuild the affected chunk")
+
+        XCTAssertLessThanOrEqual(largeClose.layoutReq, max(smallClose.layoutReq + 2, 8),
+                                 "Generation completion layout-request must not scale with loaded window size")
+        XCTAssertLessThanOrEqual(largeClose.layoutPlace, max(smallClose.layoutPlace + 2, 8),
+                                 "Generation completion layout-place must not scale with loaded window size")
+        XCTAssertLessThanOrEqual(largeClose.chunkCompares, max(smallClose.chunkCompares + 2, 8),
+                                 "Stable history chunks must not be re-compared on completion")
+        XCTAssertLessThanOrEqual(largeClose.chunkBodies, 2,
+                                 "Only affected tail chunk(s) should rebuild on completion")
+
+        viewModel.generationActiveOverrideForTesting = nil
+    }
 }

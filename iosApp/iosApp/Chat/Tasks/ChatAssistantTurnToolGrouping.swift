@@ -74,10 +74,13 @@ enum ChatAssistantTurnToolGrouping {
         isGenerationActive: Bool,
         liveMessageIDs: Set<String> = [],
         fromEntryIndex: Int = 0,
+        throughEntryIndex: Int? = nil,
         factsByObjectID: [ObjectIdentifier: NativeTimelineMessageFacts]? = nil
     ) -> [ChatAssistantTurnRole?] {
         let startEntryIndex = max(0, min(fromEntryIndex, entries.count))
+        let endEntryIndex = max(startEntryIndex, min(throughEntryIndex ?? entries.count, entries.count))
         var roles = [ChatAssistantTurnRole?](repeating: nil, count: entries.count)
+        guard startEntryIndex < endEntryIndex else { return roles }
         var current: Turn?
         func close() {
             if let turn = current {
@@ -101,7 +104,7 @@ enum ChatAssistantTurnToolGrouping {
             )
             if !prefix.isEmpty { current = Turn(prefixMessages: prefix) }
         }
-        for index in startEntryIndex ..< entries.count {
+        for index in startEntryIndex ..< endEntryIndex {
             let entry = entries[index]
             guard entry.kind == .message else {
                 if entry.kind == .contextMarker { close() }

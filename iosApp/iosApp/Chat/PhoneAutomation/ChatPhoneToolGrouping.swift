@@ -411,9 +411,12 @@ enum ChatPhoneToolGrouping {
         expandedGroupIDs: Set<String>,
         isGenerationActive: Bool,
         fromEntryIndex: Int = 0,
+        throughEntryIndex: Int? = nil,
         factsByObjectID: [ObjectIdentifier: NativeTimelineMessageFacts]? = nil
     ) {
         let startEntryIndex = max(0, min(fromEntryIndex, entries.count))
+        let endEntryIndex = max(startEntryIndex, min(throughEntryIndex ?? entries.count, entries.count))
+        guard startEntryIndex < endEntryIndex else { return }
         func resolvedFacts(for message: UIMessage) -> NativeTimelineMessageFacts? {
             factsByObjectID?[ObjectIdentifier(message)]
         }
@@ -447,7 +450,7 @@ enum ChatPhoneToolGrouping {
                 )
             }
         }
-        for index in startEntryIndex ..< entries.count {
+        for index in startEntryIndex ..< endEntryIndex {
             let entry = entries[index]
             guard entry.kind == .message else {
                 // A compaction marker is visible between rows; top/bottom decorations
@@ -544,6 +547,7 @@ enum ChatPhoneToolGrouping {
             messages: messages,
             isGenerationActive: isGenerationActive,
             fromEntryIndex: startEntryIndex,
+            throughEntryIndex: endEntryIndex,
             factsByObjectID: factsByObjectID
         )
         let screenshotRoles = screenshotBatchRoles(
@@ -551,9 +555,10 @@ enum ChatPhoneToolGrouping {
             messages: messages,
             expandedGroupIDs: expandedGroupIDs,
             fromEntryIndex: startEntryIndex,
+            throughEntryIndex: endEntryIndex,
             factsByObjectID: factsByObjectID
         )
-        for index in startEntryIndex ..< entries.count where entries[index].kind == .message {
+        for index in startEntryIndex ..< endEntryIndex where entries[index].kind == .message {
             let turnRole = turnRoles[index]
             let role = turnRole == nil ? roles[index] : nil
             let screenshotRole = screenshotRoles[index]
@@ -580,6 +585,7 @@ enum ChatPhoneToolGrouping {
         messages: [UIMessage],
         expandedGroupIDs: Set<String>,
         fromEntryIndex: Int,
+        throughEntryIndex: Int,
         factsByObjectID: [ObjectIdentifier: NativeTimelineMessageFacts]?
     ) -> [ChatAutomationScreenshotGroupRole?] {
         struct ShotRun {
@@ -604,7 +610,7 @@ enum ChatPhoneToolGrouping {
             }
         }
 
-        for index in fromEntryIndex ..< entries.count {
+        for index in fromEntryIndex ..< throughEntryIndex {
             let entry = entries[index]
             guard entry.kind == .message else {
                 if entry.kind == .contextMarker { close() }
@@ -649,7 +655,7 @@ enum ChatPhoneToolGrouping {
                     : .member(groupID: groupID)
             }
         }
-        let relayCards = entries.indices.filter { index in
+        let relayCards = (fromEntryIndex ..< throughEntryIndex).filter { index in
             guard let card = entries[index].crossDeviceCard else { return false }
             return card.kind == .screen || CrossDeviceScreenRelay.legacyCardRelayID(card) != nil
         }
@@ -665,11 +671,11 @@ enum ChatPhoneToolGrouping {
             }
             let toolRelayIDs = Set(presentedShots.compactMap(\.relayId))
             let toolCardIDs = Set(presentedShots.compactMap(\.legacyCardId))
-            let fileRelayIDs = Set(relayCards.compactMap { index -> String? in
+            let fileRelayIDs = Set(entries.indices.compactMap { index -> String? in
                 guard let card = entries[index].crossDeviceCard, card.kind == .file else { return nil }
                 return card.payload.relayId
             })
-            for index in relayCards where index >= fromEntryIndex {
+            for index in relayCards {
                 guard let card = entries[index].crossDeviceCard else { continue }
                 if card.kind == .screen, toolCardIDs.contains(card.cardId) {
                     roles[index] = .member(groupID: card.cardId)
