@@ -296,18 +296,49 @@ extension AnyTransition {
     }
 }
 
+@Observable
+@MainActor
+final class ChatSizeChangesPinState {
+    var isPinned = true
+    @ObservationIgnored private var pendingPinned: Bool?
+
+    func setPinned(_ pinned: Bool, deferred: Bool) {
+        if !deferred {
+            pendingPinned = nil
+            if isPinned != pinned {
+                isPinned = pinned
+            }
+            return
+        }
+        pendingPinned = pinned
+        guard pendingPinned != isPinned else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let target = self.pendingPinned else { return }
+            self.pendingPinned = nil
+            if self.isPinned != target {
+                self.isPinned = target
+            }
+        }
+    }
+}
+
 /// 按「跟随生成」偏好开关 `.sizeChanges` 底锚,与小说创作统一。
 /// 行锚定位置(用户上滑浏览历史)不会被它拽走(探针已实证)。
 struct ChatSizeChangesPinModifier: ViewModifier {
     let preservesScrollIdentity: Bool
     let enabled: Bool
+    var pinState: ChatSizeChangesPinState? = nil
+
+    private var effectiveEnabled: Bool {
+        enabled && (pinState?.isPinned ?? true)
+    }
 
     func body(content: Content) -> some View {
         if preservesScrollIdentity {
             // Normal viewport changes keep the mounted scroll view. Explicit
             // message navigation retains its existing anchor-resolution path.
-            content.defaultScrollAnchor(enabled ? .bottom : nil, for: .sizeChanges)
-        } else if enabled {
+            content.defaultScrollAnchor(effectiveEnabled ? .bottom : nil, for: .sizeChanges)
+        } else if effectiveEnabled {
             content.defaultScrollAnchor(.bottom, for: .sizeChanges)
         } else {
             content

@@ -25,7 +25,7 @@ struct ChatView: View {
     @State private var toolUndoHandler = ChatToolUndoHandler()
     @Environment(RouterPath.self)  var router
     private var followGeneration: Bool { IOSChatRenderPreferences.shared.followGeneration }
-    @State var showsScrollToBottom = false
+    @State var scrollToBottomState = ChatScrollToBottomState()
     @State var latestViewportState = ChatViewportStateBox()
     @State var scrollToBottomTrigger = 0
     /// iPhone Duo 外屏右侧竖条是否承载了返回 / 新对话等操作。
@@ -37,8 +37,10 @@ struct ChatView: View {
     @State var islandHoldToken = 0
     @State var composerInputController = ComposerInputController()
     @State var chatListSummary = ChatListSummarySnapshot()
+    @State var liveSummaryState = ChatLiveSummaryState()
+    @State var summaryHistoryCache = ChatListSummaryHistoryCache()
     @State var taskCountCache = ChatTaskCountCache()
-    @State var artifactShelf = ChatArtifactShelfState()
+    @State var artifactShelf = ChatArtifactShelfBox()
     /// 产物架索引的正文图片与生成式 UI 解析缓存；引用类型，命中与淘汰不触发视图刷新。
     @State var artifactContentCache = ConversationArtifactContentCache()
     @State var artifactShelfDismissRevision = 0
@@ -187,7 +189,7 @@ struct ChatView: View {
                     AgentBrowserTaskCompactBar(
                         record: record,
                         runSummary: viewModel.isGenerationActiveForCurrentConversation
-                            ? chatListSummary.browserTaskTitleCandidate
+                            ? liveSummaryState.browserTaskTitleCandidate
                             : nil,
                         showsOnlyShortcut: true,
                         onExpand: {
@@ -206,19 +208,17 @@ struct ChatView: View {
 
             // 视觉浮层,不参与 bottom safe-area inset 布局。否则按钮显隐会改变
             // ScrollView 的可视区域,和系统顶部/底部 rubber-band 回弹互相拉扯。
-            if showsScrollToBottom && chatListSummary.hasMessages && !sideRailActive {
-                VStack {
-                    Spacer()
-                    ChatScrollToBottomButton {
-                        scrollToBottomSource = .button
-                        scrollToBottomTrigger &+= 1
-                    }
-                    .padding(.bottom, scrollToBottomBottomPadding)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .transition(.scale(scale: 0.6).combined(with: .opacity))
-                .zIndex(10)
+            // 独立子视图观察 scrollToBottomState，滚动穿越回底阈值时不触发整棵 ChatView 重算。
+            ChatScrollToBottomOverlay(
+                state: scrollToBottomState,
+                hasMessages: chatListSummary.hasMessages,
+                sideRailActive: sideRailActive,
+                bottomPadding: scrollToBottomBottomPadding
+            ) {
+                scrollToBottomSource = .button
+                scrollToBottomTrigger &+= 1
             }
+            .zIndex(10)
 
             // Tap-outside scrim for the attachment glass panel or inline Argon panels (Tasks / Hubs).
             if composerState.isAttachExpanded || composerState.activeDuetTab != .chat {
@@ -737,8 +737,17 @@ struct ChatView: View {
             guard !wasFocused, isFocused else { return }
             handleComposerFocusStarted()
         }
-        .onChange(of: viewModel.artifactUpdateSignal, initial: true) { _, signal in
-            refreshArtifactShelf(reason: signal.reason)
+        .background {
+            ChatViewSignalObservers(
+                viewModel: viewModel,
+                onArtifactSignal: { signal in
+                    refreshArtifactShelf(reason: signal.reason)
+                },
+                onRunActivityChange: {
+                    refreshChatListSummary()
+                    syncIslandPresentation()
+                }
+            )
         }
         .onChange(of: sharedSettings.revision) { _, _ in
             handleSharedSettingsRevisionChange()
@@ -748,10 +757,6 @@ struct ChatView: View {
             syncIslandPresentation()
         }
         .onChange(of: viewModel.isLoading) { _, _ in
-            refreshChatListSummary()
-            syncIslandPresentation()
-        }
-        .onChange(of: viewModel.runActivityRevision) { _, _ in
             refreshChatListSummary()
             syncIslandPresentation()
         }
@@ -878,7 +883,7 @@ struct ChatView: View {
         requestedMessageAnchor = nil
         islandHoldToken &+= 1
         islandPresentation = nil
-        showsScrollToBottom = false
+        scrollToBottomState.setVisibleImmediately(false)
         latestViewportState.value = ChatViewportState()
         reloadChatFromStore(reason: .conversationSwitch)
         updateSpecialistBotReadState()
@@ -1189,7 +1194,7 @@ struct ChatView: View {
             return [AmberSideRailItem(id: "stop", systemImage: "stop.fill", accessibilityLabel: "停止生成",
                                       prominent: true) { viewModel.cancelGeneration() }]
         }
-        guard showsScrollToBottom, chatListSummary.hasMessages else { return [] }
+        guard sideRailActive, scrollToBottomState.isVisible, chatListSummary.hasMessages else { return [] }
         return [AmberSideRailItem(id: "scroll-bottom", systemImage: "arrow.down", accessibilityLabel: "回到最新") {
             scrollToBottomSource = .button
             scrollToBottomTrigger &+= 1
@@ -1260,7 +1265,7 @@ struct ChatView: View {
                 conversationStore.allSummaries.first(where: { $0.id.toHexDashString() == id })
                     .map { String(describing: $0.updateAt) }
             },
-            artifacts: artifactShelf.index,
+            artifactShelfState: artifactShelf,
             backSystemImage: hasSidebarAtRoot ? "sidebar.left" : "line.3.horizontal",
             backAccessibilityLabel: hasSidebarAtRoot
                 ? (router.showsSidebar ? "隐藏会话列表" : "显示会话列表")
@@ -1292,7 +1297,6 @@ struct ChatView: View {
             onContinueArtifact: continueFromArtifact,
             generativeUiSetting: sharedSettings.agentRuntime.generativeUi,
             onOpenMiniApp: { router.navigate(to: .miniAppRunner(appId: $0)) },
-            artifactArrival: artifactShelf.arrival,
             onLocateArtifact: { source in
                 guard let conversationID = currentConversationIdString,
                       let anchor = ConversationArtifactIndex.anchor(

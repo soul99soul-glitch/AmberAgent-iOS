@@ -1,8 +1,41 @@
 import Foundation
+import Observation
 
 struct ChatArtifactArrival: Equatable {
     let id: String
     let systemImage: String
+}
+
+/// Observable reference wrapper around `ChatArtifactShelfState` so updating
+/// artifacts on `toolResultAppended` / `assistantStreamClosed` only notifies
+/// the trailing dock badge, arrival flight overlay, and open shelf panel —
+/// never `ChatView.body` or `ChatTopBarView.body`.
+@Observable
+@MainActor
+final class ChatArtifactShelfBox {
+    @ObservationIgnored private var storage = ChatArtifactShelfState()
+    private(set) var index = ConversationArtifactIndex(images: [], files: [], webPages: [])
+    private(set) var arrival: ChatArtifactArrival?
+
+    func update(
+        _ next: ConversationArtifactIndex,
+        conversationID: String?,
+        isForegroundRunning: Bool,
+        allowArrival: Bool
+    ) {
+        storage.update(
+            next,
+            conversationID: conversationID,
+            isForegroundRunning: isForegroundRunning,
+            allowArrival: allowArrival
+        )
+        if index != storage.index {
+            index = storage.index
+        }
+        if arrival != storage.arrival {
+            arrival = storage.arrival
+        }
+    }
 }
 
 struct ChatArtifactShelfState {

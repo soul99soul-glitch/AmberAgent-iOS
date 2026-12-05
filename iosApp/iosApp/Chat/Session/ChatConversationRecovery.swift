@@ -78,6 +78,7 @@ extension ChatViewModel {
         refreshIntelligentUIReceipts(messages: messages, conversationID: store.currentConversation?.id.toHexDashString())
         refreshContextCompactBoundaries()
         // P1-a: 队列随会话切换重灌（冷启动恢复：只进队列 UI，不自动发送）。
+        syncObservedRunActivity()
         bumpMessageRevision(reason: reason)
         chatSuggestions = []
         // P1-e: 会话切换时异步刷新子线程只读缓存（Room 一次查询；composer 判定

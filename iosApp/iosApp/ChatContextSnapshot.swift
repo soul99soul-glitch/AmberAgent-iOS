@@ -1,4 +1,5 @@
 import Foundation
+import os
 @preconcurrency import Shared
 
 struct ChatContextUsageMetrics: Equatable {
@@ -128,25 +129,35 @@ extension ChatContextSnapshot {
         ComposerProviderGroup.formatContextWindow(max(tokens, 0))
     }
 
+    private static let modelWindowCache = OSAllocatedUnfairLock<[String: Int?]>(initialState: [:])
+
     static func resolvedContextWindowTokens(modelWindow: Int?, modelId: String) -> Int? {
         if let modelWindow, modelWindow > 0 {
             return modelWindow
         }
         let trimmed = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        if let cached = modelWindowCache.withLock({ $0[trimmed] }) {
+            return cached
+        }
         let data = ModelRegistry.shared.MODEL_CONTEXT_WINDOW.getData(modelId: trimmed)
+        let resolved: Int?
         if let value = data as? KotlinInt {
             let tokens = Int(truncating: value)
-            return tokens > 0 ? tokens : nil
-        }
-        if let value = data as? Int, value > 0 {
-            return value
-        }
-        if let value = data as? NSNumber {
+            resolved = tokens > 0 ? tokens : nil
+        } else if let value = data as? Int, value > 0 {
+            resolved = value
+        } else if let value = data as? NSNumber {
             let tokens = value.intValue
-            return tokens > 0 ? tokens : nil
+            resolved = tokens > 0 ? tokens : nil
+        } else {
+            resolved = nil
         }
-        return nil
+        modelWindowCache.withLock { cache in
+            if cache.count >= 256 { cache.removeAll(keepingCapacity: true) }
+            cache[trimmed] = resolved
+        }
+        return resolved
     }
 
     static func epochMillis(from localDateTime: Kotlinx_datetimeLocalDateTime) -> Int64? {

@@ -51,7 +51,7 @@ struct NativeChatTimelineView: View {
     @State private var scrollMotionBox = ChatTimelineScrollMotionBox()
     @State private var timelineStreamOwner = UUID()
     @State private var viewportStateBox = ChatViewportStateBox()
-    @State private var isBottomPinnedForSizeChanges = true
+    @State private var bottomPinState = ChatSizeChangesPinState()
     @State private var scrollPosition = NativeTimelineScrollPositionController()
     @State private var lastScrollToBottomTrigger = 0
     @State private var streamedMessageIDs: Set<String> = []
@@ -309,7 +309,8 @@ struct NativeChatTimelineView: View {
                 preservesScrollIdentity: followGeneration,
                 // 流式贴底与底部键盘高度变化时把底部锚点交给 SwiftUI 自身的 .sizeChanges；
                 // 用户上滑进入历史阅读态时关闭，防止键盘弹起/收起把历史位置强行拉回底部。
-                enabled: layoutHasBottomOwner && isBottomPinnedForSizeChanges && effectiveStage?.pushingRevision == nil
+                enabled: layoutHasBottomOwner && effectiveStage?.pushingRevision == nil,
+                pinState: bottomPinState
             ))
             .nativeTimelineScrollPosition(scrollPosition)
             .transaction { transaction in
@@ -1427,20 +1428,20 @@ struct NativeChatTimelineView: View {
     }
 
     private func updateNativeLiveTailModelIfNeeded(messages: [UIMessage], viewportState: ChatViewportState) {
-        guard let indexedMessage = messages.enumerated().last(where: { $0.element.role == MessageRole.assistant })
+        guard let assistantIndex = messages.lastIndex(where: { $0.role == MessageRole.assistant })
         else { return }
-        let message = indexedMessage.element
+        let message = messages[assistantIndex]
         let messageID = ChatMessageProjector.messageId(for: message)
         guard !usesIndependentTasks || liveTaskTailIDs.contains(messageID) else { return }
-        let isLast = indexedMessage.offset == messages.lastIndex(where: ChatMessageProjector.isVisibleInTimeline)
+        let isLast = assistantIndex == messages.lastIndex(where: ChatMessageProjector.isVisibleInTimeline)
         let currentSignal = timelineUpdates?.latestSignal ?? signal
-        let isStreaming = currentSignal.event == .assistantStreamDelta && isLast && indexedMessage.offset == messages.count - 1
+        let isStreaming = currentSignal.event == .assistantStreamDelta && isLast && assistantIndex == messages.count - 1
         let row = ChatMessageRowModel(
             rowId: messageID, messageId: messageID, message: message, role: message.role,
-            parts: message.parts, index: indexedMessage.offset, isLast: isLast, isStreaming: isStreaming,
+            parts: message.parts, index: assistantIndex, isLast: isLast, isStreaming: isStreaming,
             hasEverStreamed: isStreaming || streamedMessageIDs.contains(messageID),
             canAnimateInsertion: false,
-            isAssistantContinuation: ChatMessageProjector.isAssistantContinuation(at: indexedMessage.offset, in: messages)
+            isAssistantContinuation: ChatMessageProjector.isAssistantContinuation(at: assistantIndex, in: messages)
         )
         let renderState = renderStateStore.stateForRow(
             row, isLiveRenderingFarFromBottom: viewportState.liveRenderingFarFromBottom
@@ -1583,7 +1584,7 @@ struct NativeChatTimelineView: View {
         }
     }
 
-    private func updateGrowthFollowState(viewport: ChatViewportState? = nil) {
+    private func updateGrowthFollowState(viewport: ChatViewportState? = nil, deferPinMutation: Bool = false) {
         let currentViewport = viewport ?? viewportState
         let sizeChangesPin = Self.shouldPinBottomOnSizeChanges(
             followGeneration: followGeneration,
@@ -1591,9 +1592,7 @@ struct NativeChatTimelineView: View {
             driverPausedForUser: isNativeScrollDriverActive && scrollDriver.isPausedForUser,
             turnStagePushing: turnStage?.pushingRevision != nil
         )
-        if isBottomPinnedForSizeChanges != sizeChangesPin {
-            isBottomPinnedForSizeChanges = sizeChangesPin
-        }
+        bottomPinState.setPinned(sizeChangesPin, deferred: deferPinMutation)
         let layoutPinsBottom = !nativeUserScrollActive && sizeChangesPin
         timelineGrowth.onContentGrew = { [weak scrollDriver] _ in
             scrollDriver?.syncBottomLockDuringLayoutIfNeeded()
@@ -1604,7 +1603,7 @@ struct NativeChatTimelineView: View {
 
     private func publishViewportState(_ next: ChatViewportState) {
         guard next != viewportState else { return }
-        updateGrowthFollowState(viewport: next)
+        updateGrowthFollowState(viewport: next, deferPinMutation: true)
         viewportState = next
         onViewportStateChange(next)
     }

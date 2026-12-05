@@ -816,7 +816,7 @@ final class AmberPersonaStore {
     private func reloadAvatarFromDisk() {
         let url = baseDirectory.appendingPathComponent("avatar.png")
         if let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
-            customAvatarImage = image
+            customAvatarImage = image.preparingForDisplay() ?? image
         }
         let manifestURL = baseDirectory.appendingPathComponent("animation_manifest.json")
         if let manifestData = try? Data(contentsOf: manifestURL),
@@ -828,7 +828,7 @@ final class AmberPersonaStore {
                     let frameURL = baseDirectory.appendingPathComponent(fileName)
                     if let frameData = try? Data(contentsOf: frameURL),
                        let frameImage = UIImage(data: frameData) {
-                        frames.append(frameImage)
+                        frames.append(frameImage.preparingForDisplay() ?? frameImage)
                     }
                 }
                 if frames.count >= 2 { loadedClips[mood] = frames }

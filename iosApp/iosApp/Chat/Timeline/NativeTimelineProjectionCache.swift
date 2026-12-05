@@ -18,6 +18,9 @@ final class NativeTimelineProjectionCache {
     private var sourceRevision: Int?
     private var renderRevision: UInt64 = 0
     private var startIndex = 0
+    var cachedLoadedStartIndex: Int? {
+        cachedProjection != nil ? startIndex : nil
+    }
     private var sourceMessages: [UIMessage] = []
     private var orderedFacts: [NativeTimelineMessageFacts] = []
     private var factsByObjectID: [ObjectIdentifier: NativeTimelineMessageFacts] = [:]
@@ -31,16 +34,18 @@ final class NativeTimelineProjectionCache {
     /// Called by the message-event owner, before publishing any render signal.
     /// Reuse the existing facts/identity cache; body-side projection only reads prepared text.
     func prepareDisplayTexts(messages: [UIMessage]) {
-        if messages.count == sourceMessages.count,
-           !sourceMessages.isEmpty {
-            var allUnchanged = true
-            for index in messages.indices {
+        let loadedStart = cachedProjection != nil ? startIndex : 0
+        if !sourceMessages.isEmpty,
+           (messages.count == sourceMessages.count || messages.count == sourceMessages.count + 1) {
+            let sharedCount = sourceMessages.count
+            var allUnchanged = messages.count == sharedCount
+            for index in 0..<sharedCount {
                 let message = messages[index]
                 let key = ObjectIdentifier(message)
                 if sourceMessages[index] === message,
                    let cached = factsByObjectID[key],
                    cached.hasPreparedDisplayTexts,
-                   cached.identity.matches(message) {
+                   (index < loadedStart || cached.identity.matches(message)) {
                     continue
                 }
                 allUnchanged = false
@@ -52,6 +57,23 @@ final class NativeTimelineProjectionCache {
                     displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message)
                 )
             }
+            if messages.count == sharedCount + 1 {
+                let index = sharedCount
+                let message = messages[index]
+                let key = ObjectIdentifier(message)
+                if let cached = factsByObjectID[key],
+                   cached.hasPreparedDisplayTexts,
+                   cached.identity.matches(message) {
+                    // Already prepared
+                } else {
+                    ChatRenderProbe.record("display-facts:visit")
+                    factsByObjectID[key] = NativeTimelineMessageFacts(
+                        message: message,
+                        identity: ChatMessageContentIdentity(message, index: index),
+                        displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message)
+                    )
+                }
+            }
             if allUnchanged || factsByObjectID.count <= messages.count + 8 {
                 return
             }
@@ -59,11 +81,13 @@ final class NativeTimelineProjectionCache {
         var prepared: [ObjectIdentifier: NativeTimelineMessageFacts] = [:]
         prepared.reserveCapacity(messages.count)
         for (index, message) in messages.enumerated() {
-            ChatRenderProbe.record("display-facts:visit")
             let key = ObjectIdentifier(message)
-            if let cached = factsByObjectID[key], cached.hasPreparedDisplayTexts, cached.identity.matches(message) {
+            if let cached = factsByObjectID[key],
+               cached.hasPreparedDisplayTexts,
+               (index < loadedStart || cached.identity.matches(message)) {
                 prepared[key] = cached
             } else {
+                ChatRenderProbe.record("display-facts:visit")
                 prepared[key] = NativeTimelineMessageFacts(
                     message: message, identity: ChatMessageContentIdentity(message, index: index),
                     displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message)
@@ -221,6 +245,90 @@ final class NativeTimelineProjectionCache {
             return increment
         }
 
+        // Fast in-place path for tool updates inside the loaded window:
+        // avoids allocating a 2,000+ element orderedFacts array, 2,000+ entry dictionary,
+        // and 2,000+ element unchangedMessageIDs Set when unloaded history is unchanged.
+        if canReuseStructure,
+           renderRevision == renderStateRevision,
+           sourceMessages.count == messages.count,
+           orderedFacts.count == messages.count,
+           let cachedProjection {
+            let clampedStart = min(max(0, startIndex), messages.count)
+            let unloadedPrefixIdentical = sourceMessages.withUnsafeBufferPointer { srcBuf in
+                messages.withUnsafeBufferPointer { msgBuf in
+                    for index in 0..<clampedStart {
+                        if srcBuf[index] !== msgBuf[index] { return false }
+                    }
+                    return true
+                }
+            }
+            if unloadedPrefixIdentical {
+                var canReplaceLoadedInPlace = true
+                var pendingReplacements: [(index: Int, oldFact: NativeTimelineMessageFacts, newFact: NativeTimelineMessageFacts, newMessage: UIMessage)] = []
+                var unchangedMessageIDs = Set<String>()
+                unchangedMessageIDs.reserveCapacity(max(0, messages.count - clampedStart))
+                for index in clampedStart..<messages.count {
+                    let message = messages[index]
+                    let oldFact = orderedFacts[index]
+                    if sourceMessages[index] === message, oldFact.identity.matches(message) {
+                        unchangedMessageIDs.insert(oldFact.messageId)
+                    } else {
+                        let newFact = factsByObjectID[ObjectIdentifier(message)]
+                            .flatMap { $0.identity.matches(message) ? $0 : nil }
+                            ?? NativeTimelineMessageFacts(message: message, index: index)
+                        if oldFact.messageId == newFact.messageId,
+                           oldFact.rawRole == MessageRole.assistant,
+                           newFact.rawRole == oldFact.rawRole {
+                            pendingReplacements.append((index, oldFact, newFact, message))
+                        } else {
+                            canReplaceLoadedInPlace = false
+                            break
+                        }
+                    }
+                }
+                if canReplaceLoadedInPlace {
+                    for replacement in pendingReplacements {
+                        factsByObjectID[ObjectIdentifier(replacement.newMessage)] = replacement.newFact
+                        orderedFacts[replacement.index] = replacement.newFact
+                    }
+                    if let increment = NativeTimelineProjector.replacingToolMessages(
+                        in: cachedProjection, messages: messages, event: event, startIndex: startIndex,
+                        unchangedMessageIDs: unchangedMessageIDs,
+                        isGenerationActive: isGenerationActive, viewportState: viewportState,
+                        displaySettingSignature: displaySettingSignature,
+                        generativeUiSettingSignature: generativeUiSettingSignature,
+                        renderStateRevision: renderStateRevision, reasoningLevelLabel: reasoningLevelLabel,
+                        streamedMessageIDs: streamedMessageIDs, renderStateStore: renderStateStore,
+                        variantInfoProvider: variantInfoProvider, contentHashProvider: contentHashProvider,
+                        expandedPhoneToolGroupIDs: expandedPhoneToolGroupIDs,
+                        liveTaskTailIDs: liveTaskTailIDs,
+                        factsByObjectID: factsByObjectID
+                    ) {
+                        recordState(
+                            projection: increment,
+                            messages: messages,
+                            lastID: lastID,
+                            structuralKey: key,
+                            baseConfigKey: baseConfigKey,
+                            sourceRevision: sourceRevision,
+                            renderStateRevision: renderStateRevision,
+                            startIndex: startIndex,
+                            compactBoundaries: contextCompactBoundaries,
+                            liveTaskTailIDs: liveTaskTailIDs,
+                            streamedMessageIDs: streamedMessageIDs,
+                            event: event,
+                            isGenerationActive: isGenerationActive
+                        )
+                        return increment
+                    }
+                    // Restore orderedFacts if replacingToolMessages declined to reuse.
+                    for replacement in pendingReplacements {
+                        orderedFacts[replacement.index] = replacement.oldFact
+                    }
+                }
+            }
+        }
+
         let (
             nextOrderedFacts,
             nextFactsByObjectID,
@@ -245,9 +353,10 @@ final class NativeTimelineProjectionCache {
                     new.rawRole == old.rawRole)
            }),
            let cachedProjection {
+            let clampedStart = min(max(0, startIndex), messages.count)
             var unchangedMessageIDs = Set<String>()
-            unchangedMessageIDs.reserveCapacity(messages.count)
-            for index in messages.indices where index < orderedFacts.count && unchangedFlags[index] {
+            unchangedMessageIDs.reserveCapacity(max(0, messages.count - clampedStart))
+            for index in clampedStart..<messages.count where index < orderedFacts.count && unchangedFlags[index] {
                 unchangedMessageIDs.insert(orderedFacts[index].messageId)
             }
             if let increment = NativeTimelineProjector.replacingToolMessages(
@@ -556,9 +665,13 @@ final class NativeTimelineProjectionCache {
         // render. A final stream event does not prove that only the tail changed.
         guard sourceMessages.count == messages.count,
               orderedFacts.count == messages.count else { return false }
-        for index in 0 ..< max(0, messages.count - 1) {
-            guard sourceMessages[index] === messages[index],
-                  orderedFacts[index].identity.matches(messages[index]) else { return false }
+        let historyCount = max(0, messages.count - 1)
+        let metadataCheckStart = min(max(0, startIndex), historyCount)
+        for index in 0 ..< historyCount {
+            guard sourceMessages[index] === messages[index] else { return false }
+            if index >= metadataCheckStart {
+                guard orderedFacts[index].identity.matches(messages[index]) else { return false }
+            }
         }
         return true
     }

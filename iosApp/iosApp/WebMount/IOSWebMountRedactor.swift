@@ -216,13 +216,40 @@ enum IOSWebMountRedactor {
             compact.hasSuffix("cvc")
     }
 
+    private struct RegexKey: Hashable {
+        let pattern: String
+        let options: UInt
+    }
+
+    private static let regexCacheLock = NSLock()
+    private nonisolated(unsafe) static var regexCache: [RegexKey: NSRegularExpression] = [:]
+
+    private static func cachedRegex(
+        pattern: String,
+        options: NSRegularExpression.Options
+    ) -> NSRegularExpression? {
+        let key = RegexKey(pattern: pattern, options: options.rawValue)
+        regexCacheLock.lock()
+        let existing = regexCache[key]
+        regexCacheLock.unlock()
+        if let existing { return existing }
+        guard let compiled = try? NSRegularExpression(pattern: pattern, options: options) else {
+            return nil
+        }
+        regexCacheLock.lock()
+        if regexCache.count >= 64 { regexCache.removeAll(keepingCapacity: true) }
+        regexCache[key] = compiled
+        regexCacheLock.unlock()
+        return compiled
+    }
+
     private static func replacingMatches(
         in value: String,
         pattern: String,
         options: NSRegularExpression.Options = [],
         transform: (String) -> String
     ) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else {
+        guard let regex = cachedRegex(pattern: pattern, options: options) else {
             return value
         }
         let nsValue = value as NSString

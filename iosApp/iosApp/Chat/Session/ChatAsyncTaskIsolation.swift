@@ -242,7 +242,7 @@ extension ChatViewModel {
 
     /// Active or queued task runIds in the current conversation, in creation order.
     var activeTaskRunIdsForCurrentConversation: [String] {
-        _ = runActivityRevision
+        _ = observedActiveTaskRunIds
         return currentRun.orderedSlots
             .filter(\.isActiveOrQueued)
             .map(\.runId)

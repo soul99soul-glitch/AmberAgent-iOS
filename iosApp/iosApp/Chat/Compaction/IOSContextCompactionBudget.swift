@@ -16,13 +16,11 @@ extension IOSContextCompactionCoordinator {
     }
 
     private static func estimatedMessageChars(_ message: UIMessage) -> Int {
-        message.role.name.count + message.parts.reduce(0) { $0 + estimatedChars($1) }
+        ContextTokenEstimateMemo.shared.estimatedMessageChars(message)
     }
 
     static func estimateTokens(_ messages: [UIMessage]) -> Int {
-        let chars = messages.reduce(0) { total, message in
-            total + estimatedMessageChars(message)
-        }
+        let chars = ContextTokenEstimateMemo.shared.estimatedTotalChars(messages)
         return max(chars / 4, messages.count * 4)
     }
 
@@ -48,8 +46,13 @@ extension IOSContextCompactionCoordinator {
         // Same image budget as the request; memoized because the gauge re-renders on every
         // stream delta and keystroke, and reused objects keep the estimate memo hitting.
         let messages = IOSToolImageRequestBudget.memoizedApply(messages)
-        let existingIds = Set(messages.map(messageId))
-        let completed = validCompletedCompacts(activeCompacts, existingMessageIds: existingIds)
+        let completed: [IOSConversationCompact]
+        if activeCompacts.isEmpty {
+            completed = []
+        } else {
+            let existingIds = Set(messages.map(messageId))
+            completed = validCompletedCompacts(activeCompacts, existingMessageIds: existingIds)
+        }
         let lastAssistant = messages.last { message in
             guard message.role == MessageRole.assistant, let usage = message.usage else {
                 return false
@@ -101,6 +104,7 @@ extension IOSContextCompactionCoordinator {
         _ messages: [UIMessage],
         activeCompacts: [IOSConversationCompact]
     ) -> Int {
+        guard !activeCompacts.isEmpty else { return estimateTokens(messages) }
         let existingIds = Set(messages.map(messageId))
         let completed = validCompletedCompacts(activeCompacts, existingMessageIds: existingIds)
         guard !completed.isEmpty else { return estimateTokens(messages) }

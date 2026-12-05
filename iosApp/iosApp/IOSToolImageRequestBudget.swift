@@ -37,22 +37,19 @@ enum IOSToolImageRequestBudget {
         image.isMissingBlobPlaceholder()
     }
 
-    private enum Kind { case image, dropped, missingOnly }
+    fileprivate enum Kind { case image, dropped, missingOnly }
 
     static func apply(_ messages: [UIMessage], keepRecent: Int = keepRecentToolResults) -> [UIMessage] {
         Memo.shared.recordRun()
         // Every tool result that has (or had) a screenshot, in transcript order.
+        // Per-message scans are cached weakly by immutable UIMessage identity so
+        // 2,000+ historical messages do not re-bridge `message.parts` on every update.
         var located: [(message: Int, part: Int, kind: Kind, hasMissing: Bool)] = []
         for (messageIndex, message) in messages.enumerated() {
-            for (partIndex, part) in message.parts.enumerated() {
-                guard let tool = part as? UIMessagePart.Tool else { continue }
-                let scan = scan(tool.output)
-                if scan.real {
-                    located.append((messageIndex, partIndex, .image, scan.missing))
-                } else if scan.missing {
-                    located.append((messageIndex, partIndex, .missingOnly, true))
-                } else if scan.placeholder {
-                    located.append((messageIndex, partIndex, .dropped, false))
+            let hits = Memo.shared.scanHits(for: message)
+            if !hits.isEmpty {
+                for hit in hits {
+                    located.append((messageIndex, hit.part, hit.kind, hit.hasMissing))
                 }
             }
         }
@@ -156,6 +153,13 @@ enum IOSToolImageRequestBudget {
             }
         }
 
+        private final class MessageScanEntry: NSObject {
+            let hits: [(part: Int, kind: Kind, hasMissing: Bool)]
+            init(hits: [(part: Int, kind: Kind, hasMissing: Bool)]) {
+                self.hits = hits
+            }
+        }
+
         private let lock = NSLock()
         private var runs = 0
         private var lastInput: [UIMessage] = []
@@ -164,10 +168,34 @@ enum IOSToolImageRequestBudget {
             keyOptions: [.weakMemory, .objectPointerPersonality],
             valueOptions: .strongMemory
         )
+        private let messageScans = NSMapTable<UIMessage, MessageScanEntry>(
+            keyOptions: [.weakMemory, .objectPointerPersonality],
+            valueOptions: .strongMemory
+        )
 
         var runCount: Int { lock.withLock { runs } }
 
         func recordRun() { lock.withLock { runs += 1 } }
+
+        func scanHits(for message: UIMessage) -> [(part: Int, kind: Kind, hasMissing: Bool)] {
+            if let entry = lock.withLock({ messageScans.object(forKey: message) }) {
+                return entry.hits
+            }
+            var hits: [(part: Int, kind: Kind, hasMissing: Bool)] = []
+            for (partIndex, part) in message.parts.enumerated() {
+                guard let tool = part as? UIMessagePart.Tool else { continue }
+                let scan = IOSToolImageRequestBudget.scan(tool.output)
+                if scan.real {
+                    hits.append((partIndex, .image, scan.missing))
+                } else if scan.missing {
+                    hits.append((partIndex, .missingOnly, true))
+                } else if scan.placeholder {
+                    hits.append((partIndex, .dropped, false))
+                }
+            }
+            lock.withLock { messageScans.setObject(MessageScanEntry(hits: hits), forKey: message) }
+            return hits
+        }
 
         func transformed(_ tool: UIMessagePart.Tool, placeholder: String?) -> UIMessagePart.Tool {
             if let entry = lock.withLock({ tools.object(forKey: tool) }), entry.placeholder == placeholder {

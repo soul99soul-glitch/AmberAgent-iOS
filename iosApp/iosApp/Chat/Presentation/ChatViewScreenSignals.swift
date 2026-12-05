@@ -35,29 +35,39 @@ extension ChatView {
 
     func refreshChatListSummary(resetTitleSeed: Bool = false) {
         let messages = viewModel.messages
-        var next = chatListSummary
-        next.hasMessages = !messages.isEmpty
-        next.awaitingFirstAssistantChunk = isStreamingFollowActive && messages.last(where: ChatMessageProjector.isConversationMessage)?.role == MessageRole.user
-        next.activeToolStep = activeToolStepForIsland(
+        let awaitingFirstAssistantChunk = isStreamingFollowActive
+            && messages.last(where: ChatMessageProjector.isConversationMessage)?.role == MessageRole.user
+        let activeToolStep = activeToolStepForIsland(
             messages: messages, focusedMessages: viewModel.focusedActiveTask.map { Array($0.generatedMessages.suffix(3)) }
         )
-        next.failedToolStep = failedToolStepForIsland(messages: messages)
-        next.lastAssistantHasOpenReasoning = lastAssistantHasOpenReasoning(messages: messages)
-        next.webMountRecentUserTurnStartMillis = Self.webMountRecentUserTurnStartMillis(from: messages)
-        next.browserTaskTitleCandidate = Self.browserTaskTitleCandidate(messages: messages)
-        next.messageIDs = Set(messages.map(ChatMessageProjector.messageId(for:)))
-        next.userMessageCount = messages.filter {
-            $0.role == MessageRole.user && ChatMessageProjector.isConversationMessage($0)
-        }.count
-        next.updateTimelineAnchors(from: messages)
-        next.recapBranchID = conversationStore.currentRecapBranchID ?? ""
+        let failedToolStep = failedToolStepForIsland(messages: messages)
+        let lastAssistantHasOpenReasoning = lastAssistantHasOpenReasoning(messages: messages)
+        let browserTaskTitleCandidate = Self.browserTaskTitleCandidate(messages: messages)
         let taskCounts = taskCountCache.counts(messages: messages, isGenerationActive: viewModel.isGenerationActive)
-        next.inChatActiveTaskCount = taskCounts.active
-        next.inChatNeedsAttentionCount = taskCounts.needsAttention
-        next.isAtEmptyEpisodeBoundary = Self.resolvedIsAtEmptyEpisodeBoundary(
-            conversationId: currentConversationIdString,
-            messages: messages
+        liveSummaryState.update(
+            awaitingFirstAssistantChunk: awaitingFirstAssistantChunk,
+            lastAssistantHasOpenReasoning: lastAssistantHasOpenReasoning,
+            activeToolStep: activeToolStep,
+            failedToolStep: failedToolStep,
+            browserTaskTitleCandidate: browserTaskTitleCandidate,
+            inChatActiveTaskCount: taskCounts.active,
+            inChatNeedsAttentionCount: taskCounts.needsAttention
         )
+
+        var next = chatListSummary
+        next.hasMessages = !messages.isEmpty
+        next.webMountRecentUserTurnStartMillis = Self.webMountRecentUserTurnStartMillis(from: messages)
+        let historySlice = summaryHistoryCache.resolve(
+            messages: messages,
+            conversationId: currentConversationIdString
+        )
+        next.messageIDsBox = historySlice.messageIDsBox
+        next.messageIDsBeforeLatestUserBox = historySlice.messageIDsBeforeLatestUserBox
+        next.userMessageCount = historySlice.userMessageCount
+        next.lastMessageID = historySlice.lastMessageID
+        next.lastMessageIsAssistant = historySlice.lastMessageIsAssistant
+        next.recapBranchID = conversationStore.currentRecapBranchID ?? ""
+        next.isAtEmptyEpisodeBoundary = historySlice.isAtEmptyEpisodeBoundary
         if resetTitleSeed || next.firstUserTitleSeed == nil {
             let activeMessages = ChatEpisodeStore.shared.unsealedNonSystemMessages(
                 for: currentConversationIdString,
@@ -105,13 +115,13 @@ extension ChatView {
     func refreshStreamingChatListSummary() {
         let last = viewModel.focusedActiveTask?.generatedMessages.last ?? viewModel.messages.last
         guard let last, last.role == .assistant else { return }
-        if chatListSummary.awaitingFirstAssistantChunk { chatListSummary.awaitingFirstAssistantChunk = false }
+        if liveSummaryState.awaitingFirstAssistantChunk { liveSummaryState.awaitingFirstAssistantChunk = false }
         let hasOpenReasoning = last.parts.contains {
             guard let reasoning = $0 as? UIMessagePart.Reasoning else { return false }
             return reasoning.finishedAt == nil
         }
-        if chatListSummary.lastAssistantHasOpenReasoning != hasOpenReasoning {
-            chatListSummary.lastAssistantHasOpenReasoning = hasOpenReasoning
+        if liveSummaryState.lastAssistantHasOpenReasoning != hasOpenReasoning {
+            liveSummaryState.lastAssistantHasOpenReasoning = hasOpenReasoning
         }
     }
 
@@ -136,7 +146,7 @@ extension ChatView {
         let next = ChatIslandPresentationReducer.stateChanged(
             prev: previous,
             next: topIslandState,
-            failedToolID: chatListSummary.failedToolStep?.id,
+            failedToolID: liveSummaryState.failedToolStep?.id,
             now: now,
             reduceMotion: reduceMotion
         )
@@ -295,7 +305,7 @@ extension ChatView {
                     systemImage: "brain.head.profile", tint: .amber
                 )
             case .generating:
-                if let step = chatListSummary.activeToolStep {
+                if let step = liveSummaryState.activeToolStep {
                     return ChatActivityIslandState.activity(
                         kind: step.visualKind.isImageTool ? .image : .tool,
                         title: compactIslandText(ChatToolStepModel.runningActivityTitle(step.title), limit: 18),
@@ -319,7 +329,7 @@ extension ChatView {
                         systemImage: "wrench.and.screwdriver", tint: .amber
                     )
                 }
-                if let step = chatListSummary.activeToolStep,
+                if let step = liveSummaryState.activeToolStep,
                    task.activeToolName == nil || step.tool?.toolName == task.activeToolName {
                     return ChatActivityIslandState.activity(
                         kind: step.visualKind.isImageTool ? .image : .tool,
@@ -353,7 +363,7 @@ extension ChatView {
                              tint: .amber, toolID: "webmount:\(record.id)")
         }
 
-        if (viewModel.isGenerationActive || viewModel.isLoading), let step = chatListSummary.activeToolStep {
+        if (viewModel.isGenerationActive || viewModel.isLoading), let step = liveSummaryState.activeToolStep {
             return ChatActivityIslandState.activity(
                 kind: step.visualKind.isImageTool ? .image : .tool,
                 title: compactIslandText(ChatToolStepModel.runningActivityTitle(step.title), limit: 18),
@@ -379,7 +389,7 @@ extension ChatView {
             )
         }
 
-        if chatListSummary.awaitingFirstAssistantChunk ||
+        if liveSummaryState.awaitingFirstAssistantChunk ||
             (viewModel.isLoading && viewModel.pendingDeferredGenerationAnchorId != nil) {
             return ChatActivityIslandState.activity(
                 kind: .thinking,
@@ -390,7 +400,7 @@ extension ChatView {
         }
 
         if viewModel.isGenerationActive {
-            if chatListSummary.lastAssistantHasOpenReasoning {
+            if liveSummaryState.lastAssistantHasOpenReasoning {
                 return ChatActivityIslandState.activity(
                     kind: .thinking,
                     title: IOSAppLocalization.string("正在思考", defaultValue: "正在思考"),
@@ -441,7 +451,7 @@ extension ChatView {
             isTargetedFollowup: viewModel.selectedFollowupRunId != nil
         )
         let tool: UIMessagePart.Tool?
-        if let step = chatListSummary.activeToolStep,
+        if let step = liveSummaryState.activeToolStep,
            (presentation.kind == .tool || presentation.kind == .image),
            task?.activeToolName == nil || task?.activeToolName == step.tool?.toolName {
             tool = step.tool
@@ -643,14 +653,9 @@ extension ChatView {
 
     func applyCollectionViewportState(_ newState: ChatViewportState) {
         latestViewportState.value = newState
-        // ChatView.body 仅根据 showScrollToBottom 渲染回底浮钮；避免拖拽/惯性/跨 LOD 阈值时
-        // 非视觉字段跳变触发整棵 ChatView（顶栏、输入栏、时间线外壳）重算。
-        guard showsScrollToBottom != newState.showScrollToBottom else { return }
-        var transaction = Transaction()
-        transaction.animation = nil
-        withTransaction(transaction) {
-            showsScrollToBottom = newState.showScrollToBottom
-        }
+        // ChatScrollToBottomOverlay 独立观察 scrollToBottomState.isVisible；
+        // 避免拖拽/惯性/跨回底阈值时触发整棵 ChatView（顶栏、输入栏、时间线外壳）重算。
+        scrollToBottomState.setVisibleDeferred(newState.showScrollToBottom)
     }
 
 }

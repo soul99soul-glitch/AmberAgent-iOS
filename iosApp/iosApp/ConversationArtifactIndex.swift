@@ -143,17 +143,22 @@ struct ConversationArtifactIndex: Equatable {
         images.count + files.count + webPageGroups.count + htmlPages.count
     }
 
-    /// `widgetSettings.enabled == false` 时与聊天气泡一致，不收录生成式 UI。
-    static func make(
-        from messages: [UIMessage],
-        widgetSettings: IOSGenerativeWidgetSettings = IOSGenerativeWidgetSettings(),
-        contentCache: ConversationArtifactContentCache? = nil
-    ) -> ConversationArtifactIndex {
+    fileprivate struct BuilderState {
         var images: [Image] = []
         var imageIndicesByKey: [String: Int] = [:]
-        func appendImage(_ item: ChatMediaItem, source: Source, id: String? = nil, prompt: String? = nil) {
-            let resolvedPrompt = prompt ?? nonBlank(item.title)
-            let canonical = canonicalImageIdentity(item.url)
+        var files: [FileGroup] = []
+        var fileIndices: [String: Int] = [:]
+        var webPages: [WebPage] = []
+        var webPageIndices: [String: Int] = [:]
+        var htmlPages: [HTMLPage] = []
+        var miniAppIndices: [String: Int] = [:]
+        var widgetIndices: [String: Int] = [:]
+        var seenTools: Set<ToolIdentity> = []
+        var turn = 0
+
+        mutating func appendImage(_ item: ChatMediaItem, source: Source, id: String? = nil, prompt: String? = nil) {
+            let resolvedPrompt = prompt ?? ConversationArtifactIndex.nonBlank(item.title)
+            let canonical = ConversationArtifactIndex.canonicalImageIdentity(item.url)
             if let existingIndex = imageIndicesByKey[canonical.dedupKey] {
                 let existing = images[existingIndex]
                 let updatedURL = existing.url.lowercased().hasPrefix("https://")
@@ -175,32 +180,28 @@ struct ConversationArtifactIndex: Equatable {
             imageIndicesByKey[canonical.dedupKey] = images.count
             images.append(Image(id: stableID, url: displayURL, prompt: resolvedPrompt, source: source))
         }
-        var files: [FileGroup] = []
-        var fileIndices: [String: Int] = [:]
-        var webPages: [WebPage] = []
-        var webPageIndices: [String: Int] = [:]
-        var htmlPages: [HTMLPage] = []
-        var miniAppIndices: [String: Int] = [:]
-        var widgetIndices: [String: Int] = [:]
-        var seenTools: Set<ToolIdentity> = []
-        var turn = 0
 
-        for message in messages {
-            guard ChatMessageProjector.isConversationMessage(message) else { continue }
+        mutating func process(
+            _ message: UIMessage,
+            widgetSettings: IOSGenerativeWidgetSettings,
+            contentCache: ConversationArtifactContentCache?
+        ) {
+            guard ChatMessageProjector.isConversationMessage(message) else { return }
             if message.role == MessageRole.user {
                 turn += 1
-                continue
+                return
             }
-            guard message.role == MessageRole.assistant else { continue }
+            guard message.role == MessageRole.assistant else { return }
 
             let messageID = ChatMessageProjector.messageId(for: message)
             let messageSource = Source(messageID: messageID, turn: max(turn, 1), toolCallID: nil)
-            for (partIndex, part) in message.parts.enumerated() {
+            let parts = message.parts
+            for (partIndex, part) in parts.enumerated() {
                 if let miniApp = part as? UIMessagePart.MiniApp {
                     // 修改后的小程序沿用同一 appId，运行时总打开最新版；只保留最新卡片。
                     let page = HTMLPage(
                         id: "miniapp:\(miniApp.appId)",
-                        title: nonBlank(miniApp.title) ?? "未命名小程序",
+                        title: ConversationArtifactIndex.nonBlank(miniApp.title) ?? "未命名小程序",
                         content: .miniApp(id: miniApp.appId),
                         source: messageSource
                     )
@@ -215,18 +216,18 @@ struct ConversationArtifactIndex: Equatable {
                 } else if let text = part as? UIMessagePart.Text {
                     let media = contentCache?.images(
                         key: "\(messageID):\(partIndex)", text: text.text,
-                        compute: { markdownImages(in: text.text) }
-                    ) ?? markdownImages(in: text.text)
+                        compute: { ConversationArtifactIndex.markdownImages(in: text.text) }
+                    ) ?? ConversationArtifactIndex.markdownImages(in: text.text)
                     for image in media { appendImage(image, source: messageSource) }
                     guard widgetSettings.enabled else { continue }
                     let widgets = contentCache?.widgets(
                         key: "\(messageID):\(partIndex)", text: text.text, settings: widgetSettings,
-                        compute: { openableWidgets(in: text.text, settings: widgetSettings) }
-                    ) ?? openableWidgets(in: text.text, settings: widgetSettings)
+                        compute: { ConversationArtifactIndex.openableWidgets(in: text.text, settings: widgetSettings) }
+                    ) ?? ConversationArtifactIndex.openableWidgets(in: text.text, settings: widgetSettings)
                     for widget in widgets {
                         let page = HTMLPage(
                             id: "\(messageID):\(partIndex):\(widget.id)",
-                            title: nonBlank(widget.title) ?? "未命名可视化",
+                            title: ConversationArtifactIndex.nonBlank(widget.title) ?? "未命名可视化",
                             content: .widget(widget),
                             source: messageSource
                         )
@@ -240,7 +241,7 @@ struct ConversationArtifactIndex: Equatable {
                     }
                 }
             }
-            for case let tool as UIMessagePart.Tool in message.parts {
+            for case let tool as UIMessagePart.Tool in parts {
                 let identity = ToolIdentity(messageID: messageID, toolCallID: tool.toolCallId)
                 guard !tool.toolCallId.isEmpty, seenTools.insert(identity).inserted else { continue }
                 let source = Source(
@@ -249,7 +250,7 @@ struct ConversationArtifactIndex: Equatable {
                     toolCallID: tool.toolCallId
                 )
                 let generated = tool.toolName == "generate_image"
-                let prompt = generated ? (inputObject(tool.input)["prompt"] as? String)?.nilIfBlank : nil
+                let prompt = generated ? (ConversationArtifactIndex.inputObject(tool.input)["prompt"] as? String)?.nilIfBlank : nil
                 for (imageIndex, image) in ChatMediaItem.toolImages(tool.output).enumerated() {
                     appendImage(image, source: source,
                                 id: generated ? "\(messageID):\(tool.toolCallId):image:\(imageIndex)" : nil,
@@ -257,10 +258,10 @@ struct ConversationArtifactIndex: Equatable {
                 }
                 switch tool.toolName {
                 case "workspace_file_write":
-                    let input = inputObject(tool.input)
+                    let input = ConversationArtifactIndex.inputObject(tool.input)
                     let output = ChatToolOutputFormatter.analysis(for: tool).firstJSONObject
                     guard let output, output["ok"] as? Bool == true,
-                          let path = canonicalWorkspacePath(
+                          let path = ConversationArtifactIndex.canonicalWorkspacePath(
                               output["path"] as? String ?? input["path"] as? String
                           ) else { continue }
                     let content: String?
@@ -271,7 +272,7 @@ struct ConversationArtifactIndex: Equatable {
                     } else {
                         content = nil
                     }
-                    appendFileVersion(
+                    ConversationArtifactIndex.appendFileVersion(
                         path: path,
                         content: content,
                         source: source,
@@ -279,15 +280,15 @@ struct ConversationArtifactIndex: Equatable {
                         fileIndices: &fileIndices
                     )
                 case "workspace_file_edit":
-                    let input = inputObject(tool.input)
+                    let input = ConversationArtifactIndex.inputObject(tool.input)
                     let output = ChatToolOutputFormatter.analysis(for: tool).firstJSONObject
                     guard let output, output["ok"] as? Bool == true,
                           output["changed"] as? Bool == true,
-                          let path = canonicalWorkspacePath(
+                          let path = ConversationArtifactIndex.canonicalWorkspacePath(
                               output["path"] as? String ?? input["path"] as? String
                           ) else { continue }
                     // workspace 可被其他对话或终端改写，有限 diff 回执不足以证明全文。
-                    appendFileVersion(
+                    ConversationArtifactIndex.appendFileVersion(
                         path: path,
                         content: nil,
                         source: source,
@@ -296,29 +297,29 @@ struct ConversationArtifactIndex: Equatable {
                     )
                 case "scrape_web":
                     let output = ChatToolOutputFormatter.analysis(for: tool).firstJSONObject
-                    guard let output, isSuccessful(output),
-                          let rawURL = nonBlank(output["url"] as? String) else { continue }
-                    let canonical = canonicalWebIdentity(rawURL)
-                    let title = nonBlank(output["title"] as? String) ?? canonical.displayURL
-                    appendWebPage(WebPage(
+                    guard let output, ConversationArtifactIndex.isSuccessful(output),
+                          let rawURL = ConversationArtifactIndex.nonBlank(output["url"] as? String) else { continue }
+                    let canonical = ConversationArtifactIndex.canonicalWebIdentity(rawURL)
+                    let title = ConversationArtifactIndex.nonBlank(output["title"] as? String) ?? canonical.displayURL
+                    ConversationArtifactIndex.appendWebPage(WebPage(
                         id: "web:\(canonical.displayURL)",
                         title: title,
                         url: canonical.displayURL,
-                        preview: nonBlank(output["content"] as? String).map(preview),
+                        preview: ConversationArtifactIndex.nonBlank(output["content"] as? String).map(ConversationArtifactIndex.preview),
                         source: source
                     ), dedupKey: canonical.dedupKey, pages: &webPages, indices: &webPageIndices)
                 case "wm_open", "wm_extract":
                     let output = ChatToolOutputFormatter.analysis(for: tool).firstJSONObject
-                    guard let output, let page = webMountPage(output),
-                          let rawURL = nonBlank(page.url) ?? nonBlank(page.currentURL),
-                          isSuccessful(output) else { continue }
-                    let canonical = canonicalWebIdentity(rawURL)
-                    let title = nonBlank(page.title) ?? canonical.displayURL
-                    appendWebPage(WebPage(
+                    guard let output, let page = ConversationArtifactIndex.webMountPage(output),
+                          let rawURL = ConversationArtifactIndex.nonBlank(page.url) ?? ConversationArtifactIndex.nonBlank(page.currentURL),
+                          ConversationArtifactIndex.isSuccessful(output) else { continue }
+                    let canonical = ConversationArtifactIndex.canonicalWebIdentity(rawURL)
+                    let title = ConversationArtifactIndex.nonBlank(page.title) ?? canonical.displayURL
+                    ConversationArtifactIndex.appendWebPage(WebPage(
                         id: "web:\(canonical.displayURL)",
                         title: title,
                         url: canonical.displayURL,
-                        preview: nonBlank(page.preview).map(preview),
+                        preview: ConversationArtifactIndex.nonBlank(page.preview).map(ConversationArtifactIndex.preview),
                         source: source
                     ), dedupKey: canonical.dedupKey, pages: &webPages, indices: &webPageIndices)
                 default:
@@ -327,8 +328,40 @@ struct ConversationArtifactIndex: Equatable {
             }
         }
 
+        func build() -> ConversationArtifactIndex {
+            ConversationArtifactIndex(images: images, files: files, webPages: webPages, htmlPages: htmlPages)
+        }
+    }
+
+    /// `widgetSettings.enabled == false` 时与聊天气泡一致，不收录生成式 UI。
+    static func make(
+        from messages: [UIMessage],
+        widgetSettings: IOSGenerativeWidgetSettings = IOSGenerativeWidgetSettings(),
+        contentCache: ConversationArtifactContentCache? = nil
+    ) -> ConversationArtifactIndex {
+        if let contentCache,
+           let cached = contentCache.incrementalBuild(messages: messages, widgetSettings: widgetSettings) {
+            return cached
+        }
+        var state = BuilderState()
+        var stateBeforeTail: BuilderState?
+        let lastIndex = messages.count - 1
+        for (index, message) in messages.enumerated() {
+            if index == lastIndex {
+                stateBeforeTail = state
+            }
+            state.process(message, widgetSettings: widgetSettings, contentCache: contentCache)
+        }
+        let result = state.build()
+        contentCache?.recordFullBuild(
+            messages: messages,
+            widgetSettings: widgetSettings,
+            stateBeforeTail: stateBeforeTail,
+            fullState: state,
+            result: result
+        )
         contentCache?.prune()
-        return ConversationArtifactIndex(images: images, files: files, webPages: webPages, htmlPages: htmlPages)
+        return result
     }
 
     private static func markdownImages(in text: String) -> [ChatMediaItem] {
@@ -379,7 +412,7 @@ struct ConversationArtifactIndex: Equatable {
         let preview: String?
     }
 
-    private struct ToolIdentity: Hashable {
+    fileprivate struct ToolIdentity: Hashable {
         let messageID: String
         let toolCallID: String
     }
@@ -622,6 +655,83 @@ final class ConversationArtifactContentCache {
         let widgets = compute()
         entries[key] = Entry(text: text, settings: settings, widgets: widgets)
         return widgets
+    }
+
+    private var lastMessages: [UIMessage] = []
+    private var lastWidgetSettings: IOSGenerativeWidgetSettings?
+    private var stateBeforeTail: ConversationArtifactIndex.BuilderState?
+    private var fullState: ConversationArtifactIndex.BuilderState?
+    private var lastResult: ConversationArtifactIndex?
+
+    fileprivate func incrementalBuild(
+        messages: [UIMessage],
+        widgetSettings: IOSGenerativeWidgetSettings
+    ) -> ConversationArtifactIndex? {
+        guard lastWidgetSettings == widgetSettings, !lastMessages.isEmpty else { return nil }
+        // Exact match: reuse built index in O(1).
+        if messages.count == lastMessages.count,
+           Self.prefixIdentical(messages, lastMessages, count: messages.count),
+           let lastResult {
+            return lastResult
+        }
+        // Tail replacement (most frequent during toolResultAppended / assistantStreamClosed):
+        // restore the COW snapshot right before the tail and process only the 1 updated tail message.
+        if messages.count == lastMessages.count,
+           messages.count >= 1,
+           let beforeTail = stateBeforeTail,
+           Self.prefixIdentical(messages, lastMessages, count: messages.count - 1) {
+            var state = beforeTail
+            state.process(messages[messages.count - 1], widgetSettings: widgetSettings, contentCache: self)
+            let result = state.build()
+            lastMessages = messages
+            fullState = state
+            lastResult = result
+            return result
+        }
+        // Pure append: resume from fullState and process only appended tail messages.
+        if messages.count > lastMessages.count,
+           let baseState = fullState,
+           Self.prefixIdentical(messages, lastMessages, count: lastMessages.count) {
+            var state = baseState
+            var nextBeforeTail = stateBeforeTail
+            let lastIndex = messages.count - 1
+            for index in lastMessages.count..<messages.count {
+                if index == lastIndex {
+                    nextBeforeTail = state
+                }
+                state.process(messages[index], widgetSettings: widgetSettings, contentCache: self)
+            }
+            let result = state.build()
+            lastMessages = messages
+            stateBeforeTail = nextBeforeTail
+            fullState = state
+            lastResult = result
+            return result
+        }
+        return nil
+    }
+
+    fileprivate func recordFullBuild(
+        messages: [UIMessage],
+        widgetSettings: IOSGenerativeWidgetSettings,
+        stateBeforeTail: ConversationArtifactIndex.BuilderState?,
+        fullState: ConversationArtifactIndex.BuilderState,
+        result: ConversationArtifactIndex
+    ) {
+        lastMessages = messages
+        lastWidgetSettings = widgetSettings
+        self.stateBeforeTail = stateBeforeTail
+        self.fullState = fullState
+        lastResult = result
+    }
+
+    private static func prefixIdentical(_ lhs: [UIMessage], _ rhs: [UIMessage], count: Int) -> Bool {
+        for index in 0..<count {
+            if lhs[index] !== rhs[index] {
+                return false
+            }
+        }
+        return true
     }
 
     /// 丢弃本轮未访问的条目（已删除的消息、切换后的分支或会话）。

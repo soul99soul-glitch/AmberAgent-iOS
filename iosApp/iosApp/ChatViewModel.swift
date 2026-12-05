@@ -555,7 +555,11 @@ final class ChatViewModel {
     @ObservationIgnored var kernelTextProviderOverrideForTesting: (any IOSAgentTextProvider)?
 #endif
     var isGenerationActive: Bool {
-        _ = runActivityRevision
+        _ = observedGenerationActive
+        return computeIsGenerationActive()
+    }
+
+    private func computeIsGenerationActive() -> Bool {
 #if DEBUG
         if generationActiveOverrideForTesting?(currentConversationId) == true { return true }
 #endif
@@ -579,7 +583,11 @@ final class ChatViewModel {
     }
 
     var isGenerationActiveForCurrentConversation: Bool {
-        _ = runActivityRevision
+        _ = observedGenerationActiveForCurrentConversation
+        return computeIsGenerationActiveForCurrentConversation()
+    }
+
+    private func computeIsGenerationActiveForCurrentConversation() -> Bool {
         guard let currentConversationId else { return false }
         if currentRun.hasActiveOrQueuedTask {
             return true
@@ -1004,7 +1012,29 @@ final class ChatViewModel {
     @ObservationIgnored let wakeScheduler: IOSWakeScheduler
     /// App lifetime retains one observable presentation and Host per live conversation.
     @ObservationIgnored let runRegistry = ChatConversationRunRegistry()
-    var runActivityRevision = 0
+    var runActivityRevision = 0 {
+        didSet { syncObservedRunActivity() }
+    }
+    var observedGenerationActive = false
+    var observedGenerationActiveForCurrentConversation = false
+    var observedActiveTaskRunIds: [String] = []
+
+    func syncObservedRunActivity() {
+        let nextActive = computeIsGenerationActive()
+        if observedGenerationActive != nextActive {
+            observedGenerationActive = nextActive
+        }
+        let nextForCurrent = computeIsGenerationActiveForCurrentConversation()
+        if observedGenerationActiveForCurrentConversation != nextForCurrent {
+            observedGenerationActiveForCurrentConversation = nextForCurrent
+        }
+        let nextTaskIds = currentRun.orderedSlots
+            .filter(\.isActiveOrQueued)
+            .map(\.runId)
+        if observedActiveTaskRunIds != nextTaskIds {
+            observedActiveTaskRunIds = nextTaskIds
+        }
+    }
 
     var currentRun: ChatConversationRun {
         runRegistry.current(for: currentConversationId)

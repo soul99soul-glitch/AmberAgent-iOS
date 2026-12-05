@@ -98,8 +98,16 @@ final class IOSConversationStore {
     /// 当前选中的会话。App 启动时由 [bootstrap] 选最近一条或新建。
     private(set) var currentConversation: Conversation?
 
+    @ObservationIgnored private var cachedRecapBranchIDEntry: (revision: Int, value: String?)?
+
     var currentRecapBranchID: String? {
-        currentConversation.map { ConversationRecap.branchIdentifier(for: $0) }
+        let rev = currentRevision
+        if let cached = cachedRecapBranchIDEntry, cached.revision == rev {
+            return cached.value
+        }
+        let resolved = currentConversation.map { ConversationRecap.branchIdentifier(for: $0) }
+        cachedRecapBranchIDEntry = (rev, resolved)
+        return resolved
     }
 
     /// 会话摘要列表（按 updateAt 倒序、置顶优先，由 KMP 层排序）。

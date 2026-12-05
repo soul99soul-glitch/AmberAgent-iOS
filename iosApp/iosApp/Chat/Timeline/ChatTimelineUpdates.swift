@@ -103,16 +103,32 @@ final class ChatTimelineUpdates {
         return tail.parts.contains { $0 is UIMessagePart.Text || $0 is UIMessagePart.Reasoning }
     }
 
+    private func metadataCheckStartIndex(for count: Int) -> Int {
+        let upper = max(0, count - 1)
+        guard let cachedStart = projectionCache.cachedLoadedStartIndex else {
+            return 0
+        }
+        return min(max(0, cachedStart), upper)
+    }
+
     private func nextIdentities(for messages: [UIMessage]) -> [ChatMessageContentIdentity] {
         var result: [ChatMessageContentIdentity] = []
         result.reserveCapacity(messages.count)
         let reusableCount = min(sourceIdentities.count, messages.count)
+        let metadataCheckStart = metadataCheckStartIndex(for: messages.count)
         for index in 0..<reusableCount {
             let existing = sourceIdentities[index]
-            if existing.matches(messages[index]) {
+            let message = messages[index]
+            if index < metadataCheckStart {
+                if existing.message === message {
+                    result.append(existing)
+                } else {
+                    result.append(ChatMessageContentIdentity(message))
+                }
+            } else if existing.matches(message) {
                 result.append(existing)
             } else {
-                result.append(ChatMessageContentIdentity(messages[index]))
+                result.append(ChatMessageContentIdentity(message))
             }
         }
         if reusableCount < messages.count {
@@ -168,9 +184,27 @@ final class ChatTimelineUpdates {
             ChatRenderProbe.record("tail-fastpath:fail-metadata")
             return false
         }
-        guard zip(sourceIdentities.dropLast(), messages.dropLast()).allSatisfy({ $0.matches($1) }) else {
+        let historyCount = max(0, messages.count - 1)
+        let metadataCheckStart = metadataCheckStartIndex(for: messages.count)
+        let prefixMatched = sourceIdentities.withUnsafeBufferPointer { idBuf in
+            messages.withUnsafeBufferPointer { msgBuf in
+                for index in 0..<metadataCheckStart {
+                    if idBuf[index].message !== msgBuf[index] {
+                        return false
+                    }
+                }
+                return true
+            }
+        }
+        guard prefixMatched else {
             ChatRenderProbe.record("tail-fastpath:fail-history-match")
             return false
+        }
+        for index in metadataCheckStart..<historyCount {
+            guard sourceIdentities[index].matches(messages[index]) else {
+                ChatRenderProbe.record("tail-fastpath:fail-history-match")
+                return false
+            }
         }
         let partsMatch = zip(previous.parts, current.parts).allSatisfy { old, new in
             if old is UIMessagePart.Text, new is UIMessagePart.Text { return true }

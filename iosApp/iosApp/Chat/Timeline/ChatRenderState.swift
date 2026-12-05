@@ -33,6 +33,13 @@ final class ChatLiveTailModel: ObservableObject {
            self.renderState == renderState {
             return
         }
+        if self.message === message,
+           self.isGenerationActive == isGenerationActive,
+           self.renderState == renderState,
+           (displayTexts == nil || self.displayTexts == displayTexts!) {
+            lastSourceRevision = sourceRevision
+            return
+        }
         objectWillChange.send()
         self.displayTexts = displayTexts ?? IOSSubAgentOutputProjection.unpreparedDisplayTexts(in: message)
         self.message = message

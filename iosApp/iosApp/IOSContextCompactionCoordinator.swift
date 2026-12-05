@@ -954,6 +954,12 @@ final class ContextTokenEstimateMemo: @unchecked Sendable {
         keyOptions: [.weakMemory, .objectPointerPersonality],
         valueOptions: .strongMemory
     )
+    private let charsByMessage = NSMapTable<UIMessage, NSNumber>(
+        keyOptions: [.weakMemory, .objectPointerPersonality],
+        valueOptions: .strongMemory
+    )
+    private var lastMessages: [UIMessage] = []
+    private var lastTotalChars = 0
 
     func estimatedChars(_ part: UIMessagePart) -> Int {
         if let cached = lock.withLock({ charsByPart.object(forKey: part) }) {
@@ -964,9 +970,74 @@ final class ContextTokenEstimateMemo: @unchecked Sendable {
         return chars
     }
 
+    func estimatedMessageChars(_ message: UIMessage) -> Int {
+        if let cached = lock.withLock({ charsByMessage.object(forKey: message) }) {
+            return cached.intValue
+        }
+        let chars = message.role.name.count + message.parts.reduce(0) { $0 + estimatedChars($1) }
+        lock.withLock { charsByMessage.setObject(NSNumber(value: chars), forKey: message) }
+        return chars
+    }
+
+    func estimatedTotalChars(_ messages: [UIMessage]) -> Int {
+        guard !messages.isEmpty else { return 0 }
+        let incremental: Int? = lock.withLock {
+            if messages.count == lastMessages.count {
+                var allMatch = true
+                for index in 0..<messages.count where messages[index] !== lastMessages[index] {
+                    allMatch = false
+                    break
+                }
+                if allMatch { return lastTotalChars }
+                if messages.count >= 1 {
+                    var prefixMatch = true
+                    for index in 0..<(messages.count - 1) where messages[index] !== lastMessages[index] {
+                        prefixMatch = false
+                        break
+                    }
+                    if prefixMatch,
+                       let oldTail = charsByMessage.object(forKey: lastMessages[messages.count - 1])?.intValue {
+                        return -(lastTotalChars - oldTail) - 1 // sentinel: caller adds new tail outside lock
+                    }
+                }
+            } else if messages.count == lastMessages.count + 1, !lastMessages.isEmpty {
+                var prefixMatch = true
+                for index in 0..<lastMessages.count where messages[index] !== lastMessages[index] {
+                    prefixMatch = false
+                    break
+                }
+                if prefixMatch {
+                    return -lastTotalChars - 1 // sentinel: caller adds new tail outside lock
+                }
+            }
+            return nil
+        }
+        if let incremental {
+            if incremental >= 0 {
+                return incremental
+            }
+            let prefixSum = -(incremental + 1)
+            let total = prefixSum + estimatedMessageChars(messages[messages.count - 1])
+            lock.withLock {
+                lastMessages = messages
+                lastTotalChars = total
+            }
+            return total
+        }
+        var total = 0
+        for message in messages {
+            total += estimatedMessageChars(message)
+        }
+        lock.withLock {
+            lastMessages = messages
+            lastTotalChars = total
+        }
+        return total
+    }
+
     func warm(_ messages: [UIMessage]) {
         for message in messages {
-            for part in message.parts { _ = estimatedChars(part) }
+            _ = estimatedMessageChars(message)
         }
     }
 

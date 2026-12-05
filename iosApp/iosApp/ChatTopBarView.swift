@@ -27,6 +27,10 @@ struct ChatTopBarView: View {
     let loadPreview: (String) async -> String?
     let previewRevision: (String) -> String?
     var artifacts = ConversationArtifactIndex(images: [], files: [], webPages: [])
+    /// Optional observable shelf state; when supplied, only the trailing dock badge,
+    /// arrival flight overlay, and open shelf panel subscribe to artifact updates,
+    /// avoiding full `ChatTopBarView` / `ChatView` invalidation on every tool result.
+    var artifactShelfState: ChatArtifactShelfBox? = nil
     /// 双栏详情根（iPhone Duo 展开）没有上一页，返回键改为切换会话侧栏。
     var backSystemImage = "chevron.left"
     var backAccessibilityLabel = "返回"
@@ -78,10 +82,6 @@ struct ChatTopBarView: View {
     @State private var islandScale: CGFloat = 1
     @State private var flightProgress: CGFloat = 0
     @State private var flightVisible = false
-    @State private var artifactFlightProgress: CGFloat = 0
-    @State private var artifactFlightVisible = false
-    @State private var artifactFlightID: String?
-    @State private var dockScale: CGFloat = 1
     @State private var locatedArtifactTitle = "产物架"
     @State private var noticeHeaderHeight: CGFloat = 0
     @State private var noticeRowsHeight: CGFloat?
@@ -98,11 +98,15 @@ struct ChatTopBarView: View {
         isGenerating ? nil : arrivalState.announcement
     }
 
+    private var resolvedArtifacts: ConversationArtifactIndex {
+        artifactShelfState?.index ?? artifacts
+    }
+
     private var dockState: ChatTopBarDockState {
         .resolve(
             hasMessages: hasMessages || !snippets.isEmpty || backgroundRunningCount > 0,
             notices: notices,
-            artifactCount: artifacts.count + snippets.count + backgroundRunningCount
+            artifactCount: resolvedArtifacts.count + snippets.count + backgroundRunningCount
         )
     }
 
@@ -182,28 +186,6 @@ struct ChatTopBarView: View {
             do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) } catch { return }
             arrivalState.expireRecapHint()
         }
-        .task(id: artifactArrival?.id) {
-            guard !Task.isCancelled else { return }
-            artifactFlightID = artifactArrival?.id
-            artifactFlightVisible = false
-            artifactFlightProgress = 0
-            dockScale = 1
-            guard let arrival = artifactArrival, !reduceMotion else { return }
-            defer {
-                if artifactFlightID == arrival.id {
-                    artifactFlightVisible = false
-                    dockScale = 1
-                    artifactFlightID = nil
-                }
-            }
-            artifactFlightVisible = true
-            withAnimation(.easeInOut(duration: 0.42)) { artifactFlightProgress = 1 }
-            do { try await Task.sleep(for: .milliseconds(420)) } catch { return }
-            artifactFlightVisible = false
-            withAnimation(.spring(response: 0.18, dampingFraction: 0.6)) { dockScale = 1.12 }
-            do { try await Task.sleep(for: .milliseconds(130)) } catch { return }
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.7)) { dockScale = 1 }
-        }
         .animation(reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.3, dampingFraction: 0.85), value: panel)
         .onChange(of: isGenerating) { _, generating in
             if generating {
@@ -263,14 +245,23 @@ struct ChatTopBarView: View {
                 }
             }
             Spacer()
-            ChatTopBarTrailingDock(
-                state: dockState, onTap: tapDock, onDismiss: onDismiss,
-                onNewConversation: onNewConversation, loadPreview: loadPreview,
+            ChatTopBarTrailingDockSlot(
+                artifactShelfState: artifactShelfState,
+                fallbackArtifactsCount: artifacts.count,
+                fallbackArrival: artifactArrival,
+                hasMessages: hasMessages,
+                snippetsCount: snippets.count,
+                backgroundRunningCount: backgroundRunningCount,
+                notices: notices,
+                reduceMotion: reduceMotion,
+                onTap: tapDock,
+                onDismiss: onDismiss,
+                onNewConversation: onNewConversation,
+                loadPreview: loadPreview,
                 previewRevision: previewRevision,
                 onOpenShelf: { panel = .shelf },
                 onExportConversation: onExportConversation
             )
-            .scaleEffect(reduceMotion ? 1 : dockScale)
             .onGeometryChange(for: CGRect.self) {
                 ChatSheetDismissSmoothnessPolicy.effectiveGlobalTapFrame(
                     $0.frame(in: .global),
@@ -364,19 +355,11 @@ struct ChatTopBarView: View {
                 }
             }
             .overlay(alignment: .topTrailing) {
-                if artifactFlightVisible, !reduceMotion, let artifactArrival {
-                    Image(systemName: artifactArrival.systemImage)
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(AmberTheme.accent)
-                        .frame(width: 36, height: 36)
-                        .background(AmberTheme.background, in: RoundedRectangle(cornerRadius: AmberTheme.radiusMedium))
-                        .scaleEffect(1 - artifactFlightProgress * 0.55)
-                        .offset(x: -4 - (1 - artifactFlightProgress) * 32,
-                                y: 4 + (1 - artifactFlightProgress) * 84)
-                        .opacity(1 - artifactFlightProgress * 0.5)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
+                ChatTopBarArtifactFlightOverlay(
+                    artifactShelfState: artifactShelfState,
+                    fallbackArrival: artifactArrival,
+                    reduceMotion: reduceMotion
+                )
             }
             .padding(.horizontal, ChatTopBarLayout.horizontalInset)
         }
@@ -585,7 +568,7 @@ struct ChatTopBarView: View {
 
     private var artifactShelf: some View {
         ChatArtifactShelfPanel(
-            artifacts: artifacts, maxHeight: shelfHeight,
+            artifacts: resolvedArtifacts, maxHeight: shelfHeight,
             onLocate: locateArtifact, onClose: { panel = nil },
             snippets: snippets, adoptedVersions: adoptedVersions,
             conversationTitle: conversationTitle,
@@ -732,6 +715,119 @@ private struct ChatTopBarNoticeRow: View {
         .buttonStyle(.plain)
         .accessibilityLabel("\(notice.title)，\(notice.kind.statusTitle)，\(notice.preview ?? "")")
         .accessibilityAction(named: Text("清除提醒"), onDismiss)
+    }
+}
+
+private struct ChatTopBarTrailingDockSlot: View {
+    let artifactShelfState: ChatArtifactShelfBox?
+    let fallbackArtifactsCount: Int
+    let fallbackArrival: ChatArtifactArrival?
+    let hasMessages: Bool
+    let snippetsCount: Int
+    let backgroundRunningCount: Int
+    let notices: [ConversationActivityNotice]
+    let reduceMotion: Bool
+    let onTap: () -> Void
+    let onDismiss: (String) -> Void
+    let onNewConversation: () -> Void
+    let loadPreview: (String) async -> String?
+    let previewRevision: (String) -> String?
+    let onOpenShelf: () -> Void
+    let onExportConversation: (IOSConversationExportFormat) -> Void
+
+    @State private var dockScale: CGFloat = 1
+    @State private var activeArrivalID: String?
+
+    private var resolvedArrival: ChatArtifactArrival? {
+        artifactShelfState?.arrival ?? fallbackArrival
+    }
+
+    private var dockState: ChatTopBarDockState {
+        let count = artifactShelfState?.index.count ?? fallbackArtifactsCount
+        return .resolve(
+            hasMessages: hasMessages || snippetsCount > 0 || backgroundRunningCount > 0,
+            notices: notices,
+            artifactCount: count + snippetsCount + backgroundRunningCount
+        )
+    }
+
+    var body: some View {
+        ChatTopBarTrailingDock(
+            state: dockState,
+            onTap: onTap,
+            onDismiss: onDismiss,
+            onNewConversation: onNewConversation,
+            loadPreview: loadPreview,
+            previewRevision: previewRevision,
+            onOpenShelf: onOpenShelf,
+            onExportConversation: onExportConversation
+        )
+        .scaleEffect(reduceMotion ? 1 : dockScale)
+        .task(id: resolvedArrival?.id) {
+            guard !Task.isCancelled else { return }
+            activeArrivalID = resolvedArrival?.id
+            dockScale = 1
+            guard let arrival = resolvedArrival, !reduceMotion else { return }
+            defer {
+                if activeArrivalID == arrival.id {
+                    dockScale = 1
+                    activeArrivalID = nil
+                }
+            }
+            do { try await Task.sleep(for: .milliseconds(420)) } catch { return }
+            withAnimation(.spring(response: 0.18, dampingFraction: 0.6)) { dockScale = 1.12 }
+            do { try await Task.sleep(for: .milliseconds(130)) } catch { return }
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.7)) { dockScale = 1 }
+        }
+    }
+}
+
+private struct ChatTopBarArtifactFlightOverlay: View {
+    let artifactShelfState: ChatArtifactShelfBox?
+    let fallbackArrival: ChatArtifactArrival?
+    let reduceMotion: Bool
+
+    @State private var flightProgress: CGFloat = 0
+    @State private var flightVisible = false
+    @State private var activeArrivalID: String?
+
+    private var resolvedArrival: ChatArtifactArrival? {
+        artifactShelfState?.arrival ?? fallbackArrival
+    }
+
+    var body: some View {
+        Group {
+            if flightVisible, !reduceMotion, let arrival = resolvedArrival {
+                Image(systemName: arrival.systemImage)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(AmberTheme.accent)
+                    .frame(width: 36, height: 36)
+                    .background(AmberTheme.background, in: RoundedRectangle(cornerRadius: AmberTheme.radiusMedium))
+                    .scaleEffect(1 - flightProgress * 0.55)
+                    .offset(x: -4 - (1 - flightProgress) * 32,
+                            y: 4 + (1 - flightProgress) * 84)
+                    .opacity(1 - flightProgress * 0.5)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .task(id: resolvedArrival?.id) {
+            guard !Task.isCancelled else { return }
+            activeArrivalID = resolvedArrival?.id
+            flightVisible = false
+            flightProgress = 0
+            guard let arrival = resolvedArrival, !reduceMotion else { return }
+            defer {
+                if activeArrivalID == arrival.id {
+                    flightVisible = false
+                    activeArrivalID = nil
+                }
+            }
+            flightVisible = true
+            withAnimation(.easeInOut(duration: 0.42)) { flightProgress = 1 }
+            do { try await Task.sleep(for: .milliseconds(420)) } catch { return }
+            flightVisible = false
+        }
     }
 }
 
