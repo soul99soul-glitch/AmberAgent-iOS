@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import os
 @preconcurrency import Shared
@@ -100,20 +101,21 @@ enum VoiceCallPostCallExtractor {
         } ?? []
 
         let parsedTodos: [TaskCaptureCandidate]? = {
-            guard let rawArray = obj["todos"] as? [Any] else { return nil }
-            if rawArray.isEmpty { return [] }
-            guard let dicts = rawArray as? [[String: Any]] else { return nil }
-            return dicts.prefix(maxAuxTodos).compactMap { dict -> TaskCaptureCandidate? in
-                guard let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            guard let items = obj["todos"] as? [[String: Any]] else { return nil }
+            var todos: [TaskCaptureCandidate] = []
+            for item in items.prefix(maxAuxTodos) {
+                guard let title = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !title.isEmpty,
-                      let quote = (dict["quote"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !quote.isEmpty else {
+                      let quote = (item["quote"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !quote.isEmpty,
+                      let explicit = item["explicit"] as? NSNumber, CFGetTypeID(explicit) == CFBooleanGetTypeID(),
+                      let isAction = item["is_action"] as? NSNumber, CFGetTypeID(isAction) == CFBooleanGetTypeID() else {
                     return nil
                 }
-                let explicit = dict["explicit"] as? Bool ?? false
-                let isAction = dict["is_action"] as? Bool ?? false
-                return TaskCaptureCandidate(title: title, quote: quote, explicit: explicit, isAction: isAction)
+                todos.append(TaskCaptureCandidate(title: title, quote: quote,
+                                                  explicit: explicit.boolValue, isAction: isAction.boolValue))
             }
+            return todos
         }()
 
         let parsedRecallGap: VoiceCallAuxRecallGap? = {
@@ -146,20 +148,26 @@ enum VoiceCallPostCallExtractor {
         entries: [VoiceCallTranscriptEntry]
     ) -> [VoiceCallPostCallTodoCandidate] {
         guard !candidates.isEmpty else { return [] }
-        let userTurnFingerprints = entries.compactMap { entry -> String? in
-            guard entry.isUser else { return nil }
-            let clean = VoiceDualTrackFormatter.stripFormatting(entry.text)
-            let fp = AmberIntentInboxStore.deduplicationFingerprint(clean)
-            return fp.isEmpty ? nil : fp
+        let userClauses = entries.filter(\.isUser).flatMap { entry in
+            splitClauses(VoiceDualTrackFormatter.stripFormatting(entry.text))
+        }.flatMap { clause in
+            // A comma can precede a separate question in the same transcript line.
+            guard isInterrogativeClause(clause) else { return [clause] }
+            let punctuation = clause.terminator.map(String.init) ?? ""
+            return splitClauses(clause.text + punctuation, splitAtCommas: true)
         }
-        guard !userTurnFingerprints.isEmpty else { return [] }
-        let joinedUserFingerprint = userTurnFingerprints.joined()
+        let groundedFingerprints = userClauses.compactMap { clause -> String? in
+            // The model may clip a question mark or a negation out of its quote.
+            guard !isInterrogativeClause(clause) else { return nil }
+            if TaskCaptureContract.explicitCues.contains(where: { clause.text.localizedCaseInsensitiveContains($0) }),
+               !TaskCaptureContract.containsExplicitCue(clause.text) { return nil }
+            return AmberIntentInboxStore.deduplicationFingerprint(clause.text).nilIfBlank
+        }
 
         var resolved: [VoiceCallPostCallTodoCandidate] = []
         for candidate in candidates.prefix(maxAuxTodos) {
             let quoteFp = AmberIntentInboxStore.deduplicationFingerprint(candidate.quote)
-            guard !quoteFp.isEmpty,
-                  userTurnFingerprints.contains(where: { $0.contains(quoteFp) }) || joinedUserFingerprint.contains(quoteFp) else {
+            guard !quoteFp.isEmpty, groundedFingerprints.contains(where: { $0.contains(quoteFp) }) else {
                 continue
             }
             let bucket = TaskCaptureContract.classify(candidate)
@@ -321,11 +329,11 @@ enum VoiceCallPostCallExtractor {
         return "user"
     }
 
-    private static func splitClauses(_ text: String) -> [ClauseSegment] {
+    private static func splitClauses(_ text: String, splitAtCommas: Bool = false) -> [ClauseSegment] {
         var segments: [ClauseSegment] = []
         var buffer = ""
         for char in text {
-            if clauseTerminators.contains(char) {
+            if clauseTerminators.contains(char) || (splitAtCommas && (char == "," || char == "，")) {
                 let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     segments.append(ClauseSegment(text: trimmed, terminator: char))

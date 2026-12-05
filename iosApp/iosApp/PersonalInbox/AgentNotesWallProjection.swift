@@ -16,6 +16,15 @@ struct NotesWallEntry: Identifiable, Equatable {
     let read: Bool
     let sourceKind: AgentNoteSourceKind
     let cloudEvent: MacGatewayCloudDialogueEvent?
+
+    var followupSourceLabel: String? {
+        guard cloudEvent?.isWallEligibleFollowup == true else { return nil }
+        let label = cloudEvent?.proactive?.sourceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch label {
+        case "帮你补上", "新闻后续": return label
+        default: return nil
+        }
+    }
 }
 
 struct NotesWallProjection: Equatable {

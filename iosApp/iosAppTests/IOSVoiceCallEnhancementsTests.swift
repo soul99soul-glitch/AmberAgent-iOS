@@ -652,6 +652,21 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertEqual(outcome.summaryPoints, ["确认购买咖啡豆"])
     }
 
+    func testAuxiliaryTodosRejectClippedQuestionsAndNegationsAndDistinguishInvalidFromEmpty() {
+        let entries: [VoiceCallTranscriptEntry] = [
+            .init(id: "u1", isUser: true, text: "你会提醒我整理季度预算？", timestampLabel: "14:00"),
+            .init(id: "u2", isUser: true, text: "不要回头提醒我处理报销单。", timestampLabel: "14:00"),
+            .init(id: "u3", isUser: true, text: "提醒我更新项目排期。", timestampLabel: "14:01"),
+        ]
+        let quotes = ["提醒我整理季度预算", "提醒我处理报销单", "提醒我更新项目排期"]
+        let candidates = quotes.map { TaskCaptureCandidate(title: $0, quote: $0, explicit: true, isAction: true) }
+        XCTAssertEqual(VoiceCallPostCallExtractor.resolveAuxTodoCandidates(candidates, entries: entries),
+                       [.init(title: "提醒我更新项目排期", explicit: true)])
+        XCTAssertNil(VoiceCallPostCallExtractor.parseAuxResponse(#"{"todos":[{}]}"#)?.todos)
+        XCTAssertNil(VoiceCallPostCallExtractor.parseAuxResponse(#"{"todos":[{"title":"更新项目排期","quote":"更新项目排期","explicit":1,"is_action":true}]}"#)?.todos)
+        XCTAssertEqual(VoiceCallPostCallExtractor.parseAuxResponse(#"{"todos":[]}"#)?.todos, [])
+    }
+
     func testPostCallAuxTodoContractAndLocalVoiceRecallGapNote() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("voice-p1-i6-\(UUID().uuidString)")
@@ -670,9 +685,8 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
             TaskCaptureCandidate(title: "确认明天周会安排", quote: "明天要不要开周会呢？", explicit: true, isAction: true),
         ]
         let resolved = VoiceCallPostCallExtractor.resolveAuxTodoCandidates(auxCandidates, entries: transcriptEntries)
-        XCTAssertEqual(resolved.count, 1)
-        XCTAssertEqual(resolved[0].title, "给王总回电话确认方案")
-        XCTAssertFalse(resolved[0].explicit, "Model must not upgrade to .todo without an explicit cue in quote")
+        XCTAssertEqual(resolved, [.init(title: "给王总回电话确认方案", explicit: false)],
+                       "Model must not upgrade to .todo without an explicit cue in quote")
 
         // E1 Voice Recall Gap ①–⑤
         let nowMs: Int64 = 1_796_436_000_000

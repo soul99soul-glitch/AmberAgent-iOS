@@ -525,10 +525,11 @@ private struct FocusPostcardNoteCard: View {
     }
 
     var body: some View {
-        let relTime = PersonalTasksInboxBuilder.formatRelativeTaskTime(
+        let relativeTime = PersonalTasksInboxBuilder.formatRelativeTaskTime(
             timestampMs: entry.createdAtMs,
             nowMs: nowMs
         )
+        let metadata = [entry.followupSourceLabel, relativeTime.nilIfBlank].compactMap { $0 }.joined(separator: " · ")
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         let cleanBody = AgentNoteMarkdownFormatter.sanitizeNoteBody(entry.body)
         let strippedBody = AgentNoteMarkdownFormatter.stripMarkdownSyntax(cleanBody)
@@ -553,8 +554,8 @@ private struct FocusPostcardNoteCard: View {
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(AmberTheme.foreground)
                             .lineLimit(1)
-                        if !relTime.isEmpty {
-                            Text(relTime)
+                        if !metadata.isEmpty {
+                            Text(verbatim: metadata)
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(AmberTheme.muted2)
                                 .lineLimit(1)
@@ -643,10 +644,11 @@ private struct StickyGridNoteCard: View {
     }
 
     var body: some View {
-        let relTime = PersonalTasksInboxBuilder.formatRelativeTaskTime(
+        let relativeTime = PersonalTasksInboxBuilder.formatRelativeTaskTime(
             timestampMs: entry.createdAtMs,
             nowMs: nowMs
         )
+        let metadata = [entry.followupSourceLabel, relativeTime.nilIfBlank].compactMap { $0 }.joined(separator: " · ")
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         let cleanBody = AgentNoteMarkdownFormatter.sanitizeNoteBody(entry.body)
         let strippedBody = AgentNoteMarkdownFormatter.stripMarkdownSyntax(cleanBody)
@@ -700,8 +702,8 @@ private struct StickyGridNoteCard: View {
                         .multilineTextAlignment(.leading)
                 }
 
-                if !relTime.isEmpty {
-                    Text(relTime)
+                if !metadata.isEmpty {
+                    Text(verbatim: metadata)
                         .font(.system(size: 10.5))
                         .foregroundStyle(AmberTheme.muted2)
                         .lineLimit(1)
@@ -732,10 +734,11 @@ private struct PersonalNoteDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        let relTime = PersonalTasksInboxBuilder.formatRelativeTaskTime(
+        let relativeTime = PersonalTasksInboxBuilder.formatRelativeTaskTime(
             timestampMs: entry.createdAtMs,
             nowMs: nowMs
         )
+        let metadata = [entry.followupSourceLabel, relativeTime.nilIfBlank].compactMap { $0 }.joined(separator: " · ")
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 10) {
                 NoteAuthorAvatarView(
@@ -749,8 +752,8 @@ private struct PersonalNoteDetailSheet: View {
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(AmberTheme.foreground)
                         .lineLimit(1)
-                    if !relTime.isEmpty {
-                        Text(relTime)
+                    if !metadata.isEmpty {
+                        Text(verbatim: metadata)
                             .font(.system(size: 12))
                             .foregroundStyle(AmberTheme.muted2)
                     }

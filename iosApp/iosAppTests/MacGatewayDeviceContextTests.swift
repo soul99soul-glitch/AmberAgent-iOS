@@ -234,6 +234,35 @@ final class MacGatewayDeviceContextTests: XCTestCase {
         }
     }
 
+    func testCalendarChangeWaitsForForegroundAndPutsAfterTheThrottleWindow() async throws {
+        let (defaults, suiteName) = freshSuite(name: "calendar-trailing-change")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let probe = SnapshotTransportProbe(blocksPut: false)
+        var isForeground = false
+        let store = MacGatewayStore(defaults: defaults, isApplicationForeground: { isForeground })
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw", name: "Test", addrs: ["example.invalid"], port: 443, fingerprint: "", deviceId: "ios"),
+            client: MacGatewayClient(addrs: ["example.invalid"], port: 443, fingerprint: "", token: "test", transport: { request, _ in
+                await probe.handle(request)
+            })
+        )
+        store.shareCalendarUpcomingEnabled = true
+        store.scheduleCalendarChangedDeviceContextSync()
+        XCTAssertTrue(store.pendingCalendarChange)
+        XCTAssertNil(store.calendarChangedDebounceTask)
+
+        isForeground = true
+        let now = Date()
+        store.lastDeviceContextPushAt = now.addingTimeInterval(-55)
+        store.scheduleCalendarChangedDeviceContextSync()
+        let task = try XCTUnwrap(store.calendarChangedDebounceTask)
+        await task.value
+        let methods = await probe.methods
+        XCTAssertEqual(methods, ["PUT"])
+        XCTAssertFalse(store.pendingCalendarChange)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(store.lastDeviceContextPushAt), now.addingTimeInterval(5))
+    }
+
     func testLivePresenceTransitionsBypassHeartbeatThrottleAndKeepSharedDomains() async {
         let (defaults, suiteName) = freshSuite(name: "liveTransitions")
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -519,6 +548,9 @@ final class MacGatewayDeviceContextTests: XCTestCase {
         XCTAssertTrue(MacGatewayStore.shouldAllowDeviceContextSync(trigger: .calendarChanged, lastPushAt: t0, now: t0.addingTimeInterval(61)))
         XCTAssertFalse(MacGatewayStore.shouldAllowDeviceContextSync(trigger: .foreground, lastPushAt: t0, now: t0.addingTimeInterval(61)))
         XCTAssertTrue(MacGatewayStore.shouldAllowDeviceContextSync(trigger: .foreground, lastPushAt: t0, now: t0.addingTimeInterval(600)))
+
+        XCTAssertEqual(MacGatewayStore.deviceContextCalendarChangedDelay(lastPushAt: t0, now: t0.addingTimeInterval(3)), 57)
+        XCTAssertEqual(MacGatewayStore.deviceContextCalendarChangedDelay(lastPushAt: t0, now: t0.addingTimeInterval(60)), 0)
 
         // Pure routineSeriesCandidates deduplicates by seriesKey and filters non-routine / canceled / declined.
         let candidates = MacGatewayStore.routineSeriesCandidates([

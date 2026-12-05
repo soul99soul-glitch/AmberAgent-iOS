@@ -657,8 +657,9 @@ struct CloudBackgroundLookupSheet: View {
         let seed = (remote ?? latestRemote)?.backgroundLookup
         let initialMode: IOSCloudConfigBundle.BackgroundLookupSection.Mode =
             seed?.effectiveStatus == .dedicated ? .dedicated : .followMain
-        let rawProvider = seed?.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "deepseek"
-        let normalizedProvider = rawProvider == "anthropic" ? "claude" : (rawProvider.isEmpty ? "deepseek" : rawProvider)
+        let normalizedProvider = seed.flatMap {
+            IOSCloudConfigWire.normalizedBackgroundLookupProvider($0.provider).nilIfBlank
+        } ?? "deepseek"
         _targetMode = State(initialValue: initialMode)
         _provider = State(initialValue: normalizedProvider)
         _modelId = State(initialValue: seed?.modelId ?? "deepseek-chat")
@@ -683,7 +684,7 @@ struct CloudBackgroundLookupSheet: View {
         let base = remoteLookup?.supportedProviders ?? IOSCloudConfigWire.defaultBackgroundLookupProviders
         var ordered: [String] = []
         for item in base {
-            let normalized = item.lowercased() == "anthropic" ? "claude" : item.lowercased()
+            let normalized = IOSCloudConfigWire.normalizedBackgroundLookupProvider(item)
             if !ordered.contains(normalized) { ordered.append(normalized) }
         }
         if !ordered.contains(provider) { ordered.append(provider) }
@@ -749,7 +750,7 @@ struct CloudBackgroundLookupSheet: View {
                 if remote == nil, let newValue {
                     if !hasEditedFields, let lookup = newValue.backgroundLookup {
                         targetMode = lookup.effectiveStatus == .dedicated ? .dedicated : .followMain
-                        let normalized = lookup.provider.lowercased() == "anthropic" ? "claude" : lookup.provider.lowercased()
+                        let normalized = IOSCloudConfigWire.normalizedBackgroundLookupProvider(lookup.provider)
                         if !normalized.isEmpty { provider = normalized }
                         if !lookup.modelId.isEmpty { modelId = lookup.modelId }
                         if !lookup.baseUrl.isEmpty { baseUrl = lookup.baseUrl }
@@ -845,11 +846,11 @@ struct CloudBackgroundLookupSheet: View {
                     )
                     MacGatewayRowDivider()
                     CloudConfigFieldRow(
-                        title: remoteLookup?.apiKeyConfigured == true
+                        title: editState.canKeepKey
                             ? macGatewayL("API Key（已配置）")
                             : "API Key",
                         text: $apiKey,
-                        placeholder: remoteLookup?.apiKeyConfigured == true
+                        placeholder: editState.canKeepKey
                             ? macGatewayL("已配置，留空表示不改")
                             : macGatewayL("长按「粘贴」或 ⌘V 填入 API Key"),
                         monospace: true,

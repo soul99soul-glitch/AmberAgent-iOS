@@ -41,6 +41,10 @@ enum TaskCaptureContract {
         "取消", "停止", "don't", "don’t", "do not", "never", "no need to"
     ]
 
+    private static let explicitCuePattern = explicitCues.sorted { $0.count > $1.count }
+        .map(NSRegularExpression.escapedPattern(for:))
+        .joined(separator: "|")
+
     private static let leadingDirectivePrefixes: [String] = (
         explicitCues + ["别忘了", "请帮我", "帮我", "请"]
     ).sorted { $0.count > $1.count }
@@ -70,17 +74,15 @@ enum TaskCaptureContract {
     static func containsExplicitCue(_ quote: String) -> Bool {
         let trimmed = quote.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        let orderedCues = explicitCues.sorted { $0.count > $1.count }
-        for cue in orderedCues {
-            var searchStart = trimmed.startIndex
-            while searchStart < trimmed.endIndex,
-                  let range = trimmed.range(of: cue, options: .caseInsensitive, range: searchStart..<trimmed.endIndex) {
-                let lead = trimmed[..<range.lowerBound].trimmingCharacters(in: .whitespaces).lowercased()
-                if !explicitNegations.contains(where: { lead.hasSuffix($0) }) {
-                    return true
-                }
-                searchStart = range.upperBound
+        var searchStart = trimmed.startIndex
+        while searchStart < trimmed.endIndex,
+              let range = trimmed.range(of: explicitCuePattern, options: [.regularExpression, .caseInsensitive],
+                                        range: searchStart..<trimmed.endIndex) {
+            let lead = trimmed[..<range.lowerBound].trimmingCharacters(in: .whitespaces).lowercased()
+            if !explicitNegations.contains(where: { lead.hasSuffix($0) }) {
+                return true
             }
+            searchStart = range.upperBound
         }
         return false
     }

@@ -231,6 +231,16 @@ final class AmberIntentInboxStore {
         now: Date? = nil
     ) -> [AmberIntentCandidate] {
         guard !Self.hasExplicitDelegationTool(triggeredToolNames) else {
+            // The preparation before the first provider request may already have captured this turn.
+            if let sourceMessageId {
+                let remaining = candidates.filter {
+                    $0.status != .pending || $0.sourceMessageId != sourceMessageId || $0.conversationId != conversationId
+                }
+                if remaining != candidates {
+                    candidates = remaining
+                    persist()
+                }
+            }
             return []
         }
         let effectiveNow = now ?? clock()

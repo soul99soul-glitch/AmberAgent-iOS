@@ -476,6 +476,7 @@ struct IOSCloudBackgroundLookupSummary: Equatable, Sendable {
 /// hides the primary switch button whenever target matches current, and validates
 /// dedicated inputs before submission.
 struct IOSCloudBackgroundLookupEditState: Equatable, Sendable {
+    var canKeepKey = false
     var isUnchanged: Bool
     var showsSubmitButton: Bool
     var actionTitle: String
@@ -491,7 +492,7 @@ struct IOSCloudBackgroundLookupEditState: Equatable, Sendable {
         apiKey: String
     ) -> IOSCloudBackgroundLookupEditState {
         let lookup = remote?.backgroundLookup
-        let trimmedProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedProvider = IOSCloudConfigWire.normalizedBackgroundLookupProvider(provider)
         let trimmedModelId = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedApiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -521,21 +522,18 @@ struct IOSCloudBackgroundLookupEditState: Equatable, Sendable {
             let remoteNormalizedBaseUrl = lookup.flatMap {
                 IOSCloudConfigWire.normalizedBackgroundLookupBaseUrl($0.baseUrl, provider: $0.provider)
             }
-            let alreadySameDedicated: Bool = {
-                guard let lookup,
-                      lookup.effectiveStatus == .dedicated,
-                      lookup.apiKeyConfigured,
-                      trimmedApiKey.isEmpty,
-                      let normalizedBaseUrl else {
-                    return false
-                }
-                return lookup.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == trimmedProvider
-                    && lookup.modelId.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedModelId
-                    && remoteNormalizedBaseUrl == normalizedBaseUrl
-            }()
+            let canKeepKey = lookup.map {
+                $0.apiKeyConfigured && !$0.baseUrl.isEmpty
+                    && IOSCloudConfigWire.normalizedBackgroundLookupProvider($0.provider) == trimmedProvider
+                    && normalizedBaseUrl != nil && remoteNormalizedBaseUrl == normalizedBaseUrl
+            } ?? false
+            let alreadySameDedicated = canKeepKey && lookup?.effectiveStatus == .dedicated
+                && lookup?.modelId.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedModelId
+                && trimmedApiKey.isEmpty
 
             if alreadySameDedicated {
                 return IOSCloudBackgroundLookupEditState(
+                    canKeepKey: true,
                     isUnchanged: true,
                     showsSubmitButton: false,
                     actionTitle: macGatewayL("切换并使用"),
@@ -549,7 +547,7 @@ struct IOSCloudBackgroundLookupEditState: Equatable, Sendable {
                 blocker = .missingModelId
             } else if normalizedBaseUrl == nil {
                 blocker = .invalidHttpsBaseUrl
-            } else if lookup?.apiKeyConfigured != true && trimmedApiKey.isEmpty {
+            } else if !canKeepKey && trimmedApiKey.isEmpty {
                 blocker = .missingBackgroundLookupApiKey
             } else {
                 blocker = nil
@@ -570,6 +568,7 @@ struct IOSCloudBackgroundLookupEditState: Equatable, Sendable {
                 : macGatewayL("切换并使用")
 
             return IOSCloudBackgroundLookupEditState(
+                canKeepKey: canKeepKey,
                 isUnchanged: false,
                 showsSubmitButton: true,
                 actionTitle: title,

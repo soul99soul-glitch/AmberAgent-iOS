@@ -102,6 +102,7 @@ extension MacGatewayStore {
     func unregisterCalendarChangedObserver() {
         calendarChangedDebounceTask?.cancel()
         calendarChangedDebounceTask = nil
+        pendingCalendarChange = false
         if let observer = calendarStoreChangedObserver {
             NotificationCenter.default.removeObserver(observer)
             calendarStoreChangedObserver = nil
@@ -109,13 +110,37 @@ extension MacGatewayStore {
     }
 
     func scheduleCalendarChangedDeviceContextSync() {
-        guard shareCalendarUpcomingEnabled else { return }
+        guard shareCalendarUpcomingEnabled, let expectedClient = client else { return }
+        pendingCalendarChange = true
+        guard isApplicationForeground() else { return }
         calendarChangedDebounceTask?.cancel()
         calendarChangedDebounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(Self.deviceContextCalendarChangedDebounceSeconds))
-            guard !Task.isCancelled, let self, self.shareCalendarUpcomingEnabled else { return }
-            _ = await self.syncDeviceContextIfNeeded(trigger: .calendarChanged)
+            guard let self else { return }
+            while !Task.isCancelled {
+                await self.deviceContextMutationTask?.value
+                guard !Task.isCancelled, self.shareCalendarUpcomingEnabled,
+                      self.isApplicationForeground(), self.client === expectedClient else { return }
+                let now = Date()
+                let delay = Self.deviceContextCalendarChangedDelay(lastPushAt: self.lastDeviceContextPushAt, now: now)
+                if delay > 0 {
+                    try? await Task.sleep(for: .seconds(delay))
+                } else {
+                    self.pendingCalendarChange = false
+                    let didSync = await self.syncDeviceContextIfNeeded(trigger: .calendarChanged, now: now)
+                    if !didSync, !self.isApplicationForeground(),
+                       self.shareCalendarUpcomingEnabled, self.client === expectedClient {
+                        self.pendingCalendarChange = true
+                    }
+                    return
+                }
+            }
         }
+    }
+
+    nonisolated static func deviceContextCalendarChangedDelay(lastPushAt: Date?, now: Date) -> TimeInterval {
+        guard let lastPushAt else { return 0 }
+        return max(0, lastPushAt.addingTimeInterval(deviceContextCalendarChangedThrottleSeconds).timeIntervalSince(now))
     }
 
     nonisolated static func shouldAllowDeviceContextSync(
@@ -129,7 +154,7 @@ extension MacGatewayStore {
         case .foreground:
             return elapsed >= deviceContextForegroundThrottleSeconds
         case .calendarChanged:
-            return elapsed >= deviceContextCalendarChangedThrottleSeconds
+            return deviceContextCalendarChangedDelay(lastPushAt: lastPushAt, now: now) == 0
         case .toggleChanged, .manual:
             return true
         }
@@ -249,7 +274,11 @@ extension MacGatewayStore {
             await reconcileCloudSoul(trigger: .foreground, soulStore: boundSoulStore ?? .shared)
         }
         await flushPendingDeviceContextDeleteIfNeeded()
-        await syncDeviceContextIfNeeded(trigger: .foreground)
+        if pendingCalendarChange {
+            scheduleCalendarChangedDeviceContextSync()
+        } else {
+            await syncDeviceContextIfNeeded(trigger: .foreground)
+        }
         if self.client === client, endpointRole == .cloud {
             await syncCloudMemoryIfNeeded(trigger: .foreground, observedRev: nil)
             _ = await syncCloudTodos()
@@ -445,6 +474,7 @@ extension MacGatewayStore {
               isApplicationForeground() else {
             return false
         }
+        guard trigger != .calendarChanged || shareCalendarUpcomingEnabled else { return false }
         guard Self.shouldAllowDeviceContextSync(trigger: trigger, lastPushAt: lastDeviceContextPushAt, now: now) else {
             return false
         }

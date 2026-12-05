@@ -1241,6 +1241,7 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         let activeEntry = try XCTUnwrap(projection.findById("cloud:ol-active"))
         XCTAssertEqual(activeEntry.conversationId, sourceConvId)
         XCTAssertEqual(activeEntry.cloudEvent?.isWallEligibleFollowup, true)
+        XCTAssertEqual(activeEntry.followupSourceLabel, "帮你补上")
         XCTAssertNil(projection.findById("cloud:ol-expired"))
         XCTAssertEqual(projection.unreadCount, 1)
     }

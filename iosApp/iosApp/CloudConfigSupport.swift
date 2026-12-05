@@ -160,6 +160,11 @@ enum IOSCloudConfigWire {
         }
     }
 
+    static func normalizedBackgroundLookupProvider(_ provider: String) -> String {
+        let provider = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return provider == "anthropic" ? "claude" : provider
+    }
+
     static func backgroundLookupProviderDisplayName(for provider: String) -> String {
         switch provider.lowercased() {
         case "deepseek": return "DeepSeek"

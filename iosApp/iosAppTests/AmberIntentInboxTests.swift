@@ -188,6 +188,21 @@ final class AmberIntentInboxTests: XCTestCase {
         XCTAssertNotNil(sectionView.body)
     }
 
+    func testTodoAddRemovesCandidateCapturedBeforeTheToolCall() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AmberIntentInboxStore(userDefaults: nil, fileURL: dir.appendingPathComponent("inbox.json"),
+                                          todoStore: PersonalTodoStore(storageFileURL: dir.appendingPathComponent("todos.json")))
+        let text = "有空帮我看看海外主流竞品定价策略"
+        XCTAssertEqual(store.captureFromUserMessage(text, conversationId: "conv-a", sourceMessageId: "m-1").count, 1)
+        XCTAssertEqual(store.captureFromUserMessage("顺便留意下下周国内油价调价窗口",
+                                                    conversationId: "conv-a", sourceMessageId: "m-2").count, 1)
+
+        XCTAssertTrue(store.captureFromUserMessage(text, conversationId: "conv-a", sourceMessageId: "m-1",
+                                                   triggeredToolNames: ["todo_add"]).isEmpty)
+        XCTAssertEqual(store.pendingCandidates.map(\.sourceMessageId), ["m-2"])
+    }
+
     func testUnifiedCaptureFiltersQuestionsEnforces30DayCrossSessionSuppressionAndPrunesOldPending() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("AmberIntentInboxP1-\(UUID().uuidString)", isDirectory: true)

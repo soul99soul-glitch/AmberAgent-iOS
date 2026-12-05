@@ -266,6 +266,7 @@ final class MacGatewayStore {
     @ObservationIgnored var deviceContextMutationTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) var calendarStoreChangedObserver: NSObjectProtocol?
     @ObservationIgnored var calendarChangedDebounceTask: Task<Void, Never>?
+    @ObservationIgnored var pendingCalendarChange = false
     var deviceContextMetadata: IOSDeviceContextSnapshotMetadata? = nil
     var isSyncingDeviceContext: Bool = false
     var pendingDeviceContextRemoteDelete: Bool = false
@@ -406,6 +407,8 @@ final class MacGatewayStore {
             remoteScreenPeekStatus = nil
             isPeekingRemoteScreen = false
             lastDeviceContextPushAt = nil
+            calendarChangedDebounceTask?.cancel()
+            pendingCalendarChange = false
             lastLivePresencePushAt = nil
             lastLivePresenceState = nil
             cloudFeatureAvailability.reset()

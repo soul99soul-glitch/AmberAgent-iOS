@@ -1033,6 +1033,26 @@ final class IOSCloudConfigTests: XCTestCase {
         XCTAssertEqual(keepKeyEdit.section?.modelId, "deepseek-reasoner")
         XCTAssertEqual(keepKeyEdit.section?.credential, .keep)
 
+        for (provider, address) in [("openai", "https://api.deepseek.com/v1"), ("deepseek", "https://example.invalid/v1")] {
+            let changedDestination = IOSCloudBackgroundLookupEditState.evaluate(
+                remote: dedicatedRemote, targetMode: .dedicated, provider: provider, modelId: "replacement",
+                baseUrl: address, apiKey: ""
+            )
+            XCTAssertFalse(changedDestination.canKeepKey)
+            XCTAssertEqual(changedDestination.formBlocker, .missingBackgroundLookupApiKey)
+            XCTAssertNil(changedDestination.section)
+        }
+
+        var anthropicRemote = dedicatedRemote
+        anthropicRemote.backgroundLookup?.provider = "anthropic"
+        anthropicRemote.backgroundLookup?.baseUrl = "https://api.anthropic.com/v1"
+        anthropicRemote.backgroundLookup?.modelId = "claude-sonnet"
+        let equivalentAlias = IOSCloudBackgroundLookupEditState.evaluate(
+            remote: anthropicRemote, targetMode: .dedicated, provider: "claude", modelId: "claude-sonnet",
+            baseUrl: "https://api.anthropic.com/v1", apiKey: ""
+        )
+        XCTAssertFalse(equivalentAlias.showsSubmitButton)
+
         // Dedicated -> followMain -> explicit delete
         let switchToFollow = IOSCloudBackgroundLookupEditState.evaluate(
             remote: dedicatedRemote, targetMode: .followMain,
