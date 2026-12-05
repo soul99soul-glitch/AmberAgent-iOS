@@ -46,6 +46,7 @@ enum AgentNotesWallBuilder {
 
     private nonisolated static let legacyPrepCardTTLMs: Int64 = 2 * 3_600_000
     private nonisolated static let cloudCardMaxAgeMs: Int64 = 7 * 86_400_000
+    nonisolated static let maxGridNotes = 12
 
     /// Projects persisted agent notes (local wake/cron/heartbeat + `leave_note`) and Cloud Proactive
     /// messages into a unified, warm human-readable Notes wall:
@@ -191,6 +192,7 @@ enum AgentNotesWallBuilder {
 
         let sorted = allEntries.sorted { lhs, rhs in
             if lhs.pinned != rhs.pinned { return lhs.pinned && !rhs.pinned }
+            if lhs.read != rhs.read { return !lhs.read && rhs.read }
             if lhs.createdAtMs != rhs.createdAtMs { return lhs.createdAtMs > rhs.createdAtMs }
             let lhsSeq = lhs.cloudEvent?.seq ?? 0
             let rhsSeq = rhs.cloudEvent?.seq ?? 0
@@ -200,17 +202,20 @@ enum AgentNotesWallBuilder {
 
         let focusIndex = sorted.firstIndex { $0.pinned || !$0.read }
         let focusNote = focusIndex.map { sorted[$0] }
-        let gridNotes: [NotesWallEntry]
+        let remainingNotes: [NotesWallEntry]
         if let focusIndex {
-            gridNotes = sorted.enumerated().compactMap { $0.offset == focusIndex ? nil : $0.element }
+            remainingNotes = sorted.enumerated().compactMap { $0.offset == focusIndex ? nil : $0.element }
         } else {
-            gridNotes = sorted
+            remainingNotes = sorted
         }
+        let gridNotes = Array(remainingNotes.prefix(maxGridNotes))
+        let displayedUnreadCount = (focusNote.map { $0.read ? 0 : 1 } ?? 0)
+            + gridNotes.filter { !$0.read }.count
 
         return NotesWallProjection(
             focusNote: focusNote,
             gridNotes: gridNotes,
-            unreadCount: sorted.filter { !$0.read }.count
+            unreadCount: displayedUnreadCount
         )
     }
 

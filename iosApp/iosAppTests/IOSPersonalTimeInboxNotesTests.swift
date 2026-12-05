@@ -1244,4 +1244,73 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         XCTAssertNil(projection.findById("cloud:ol-expired"))
         XCTAssertEqual(projection.unreadCount, 1)
     }
+
+    func testAgentNotesWallCapsDisplayAtOnePlusTwelveAndRanksUnreadAheadOfRead() throws {
+        let nowMs: Int64 = 1_796_436_000_000
+
+        // 20 unread cards -> 1 focus + 12 grid = 13 displayed; unreadCount reflects displayed count (13).
+        let twentyNotes: [AgentNoteItem] = (0..<20).map { idx in
+            AgentNoteItem(
+                id: "note-\(idx)",
+                authorName: "Amber",
+                isMainPersona: true,
+                title: "动态 \(idx)",
+                body: "正文 \(idx)",
+                createdAtMs: nowMs - Int64(20 - idx) * 60_000,
+                pinned: false,
+                read: false,
+                sourceKind: .botNote
+            )
+        }
+        let cappedProjection = AgentNotesWallBuilder.buildProjection(
+            notesState: AgentNotesState(notes: twentyNotes),
+            nowMs: nowMs
+        )
+        XCTAssertEqual(cappedProjection.focusNote?.rawId, "note-19")
+        XCTAssertEqual(cappedProjection.gridNotes.count, 12)
+        XCTAssertEqual(cappedProjection.unreadCount, 13)
+
+        // Ordering: pinned -> unread (newest first) -> read (newest first).
+        // A newer read card must rank behind an older unread card.
+        let pinnedRead = AgentNoteItem(
+            id: "pinned-read",
+            authorName: "Amber",
+            isMainPersona: true,
+            title: "置顶已读",
+            body: "置顶",
+            createdAtMs: nowMs - 10_000_000,
+            pinned: true,
+            read: true,
+            sourceKind: .botNote
+        )
+        let newerRead = AgentNoteItem(
+            id: "newer-read",
+            authorName: "Amber",
+            isMainPersona: true,
+            title: "较新已读",
+            body: "较新已读",
+            createdAtMs: nowMs - 1_000,
+            pinned: false,
+            read: true,
+            sourceKind: .botNote
+        )
+        let olderUnread = AgentNoteItem(
+            id: "older-unread",
+            authorName: "Amber",
+            isMainPersona: true,
+            title: "较旧未读",
+            body: "较旧未读",
+            createdAtMs: nowMs - 5_000_000,
+            pinned: false,
+            read: false,
+            sourceKind: .botNote
+        )
+        let orderedProjection = AgentNotesWallBuilder.buildProjection(
+            notesState: AgentNotesState(notes: [newerRead, olderUnread, pinnedRead]),
+            nowMs: nowMs
+        )
+        XCTAssertEqual(orderedProjection.focusNote?.rawId, "pinned-read")
+        XCTAssertEqual(orderedProjection.gridNotes.map(\.rawId), ["older-unread", "newer-read"])
+        XCTAssertEqual(orderedProjection.unreadCount, 1)
+    }
 }
