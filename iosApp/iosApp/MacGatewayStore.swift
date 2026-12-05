@@ -374,7 +374,7 @@ final class MacGatewayStore {
     @ObservationIgnored var callWritebacksInFlight: Set<String> = []
     @ObservationIgnored var activeCrossDeviceConversationExists: (@MainActor (String) async -> Bool?)?
     @ObservationIgnored var activeCrossDeviceCardInserter: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil
-    @ObservationIgnored var activeCrossDeviceAssistantMessageInserter: (@MainActor (_ dedupeKey: String, _ text: String, _ sourceLabel: String, _ imageDataURLs: [String], _ conversationId: String?) async -> Bool)? = nil
+    @ObservationIgnored var activeCrossDeviceAssistantMessageInserter: (@MainActor (_ dedupeKey: String, _ text: String, _ sourceLabel: String, _ imageDataURLs: [String], _ files: [CrossDeviceCardAttachment], _ conversationId: String?) async -> Bool)? = nil
     @ObservationIgnored var activeIncomingHandoffAutoAcceptor: (@MainActor (IOSHandoffItem) async -> Bool)? = nil
     @ObservationIgnored var activeCrossDeviceCardStatusUpdater: (@MainActor (String, CrossDeviceCard.Status, String?) async -> Void)? = nil
     @ObservationIgnored var activeConversationHandoffProvider: (@MainActor () -> IOSHandoffCreateRequest?)? = nil

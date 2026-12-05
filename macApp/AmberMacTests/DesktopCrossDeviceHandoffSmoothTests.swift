@@ -354,6 +354,17 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
             )
         }
 
+        XCTAssertFalse(DesktopToolRegistry.shouldAutoApproveCrossDeviceTool(
+            name: CrossDeviceToolNames.handoffToDevice,
+            arguments: #"{"deviceId":"unknown","kind":"continue"}"#,
+            isFullAutonomousInteractive: true, pairedDeviceIDs: []
+        ))
+        XCTAssertFalse(DesktopToolRegistry.shouldAutoApproveCrossDeviceTool(
+            name: CrossDeviceToolNames.handoffToDevice,
+            arguments: #"{"kind":"return_result"}"#,
+            isFullAutonomousInteractive: true, pairedDeviceIDs: paired
+        ))
+
         // Unpaired target device must NOT auto-approve even in full autonomous mode
         XCTAssertFalse(
             DesktopToolRegistry.shouldAutoApproveCrossDeviceTool(

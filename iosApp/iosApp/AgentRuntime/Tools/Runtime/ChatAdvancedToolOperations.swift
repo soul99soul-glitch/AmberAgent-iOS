@@ -116,7 +116,7 @@ extension ChatToolRuntime {
             for key in keys {
                 if let raw = args[key] as? String {
                     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty { return trimmed }
+                    if !trimmed.isEmpty { return IOSCredentialRedactor.redactCredentials(trimmed) }
                 }
             }
             return nil
@@ -145,7 +145,7 @@ extension ChatToolRuntime {
             if let inner = args["arguments"] as? [String: Any] {
                 for key in ["task", "prompt", "url", "path", "text", "query"] {
                     if let val = inner[key] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        lines.append("内容：\(String(val.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140)))")
+                        lines.append("内容：\(String(IOSCredentialRedactor.redactCredentials(val.trimmingCharacters(in: .whitespacesAndNewlines)).prefix(140)))")
                         break
                     }
                 }
@@ -180,7 +180,7 @@ extension ChatToolRuntime {
             lines.append("目标设备：\(target)")
             lines.append("操作：\(ChatToolStepModel.friendlyToolTitle(toolName, executed: false))")
         }
-        return lines.joined(separator: "\n")
+        return IOSCredentialRedactor.redactCredentials(lines.joined(separator: "\n"))
     }
 
     func egressApprovalRequest(for tool: UIMessagePart.Tool, conversationId: String?) -> McpToolApprovalRequest? {

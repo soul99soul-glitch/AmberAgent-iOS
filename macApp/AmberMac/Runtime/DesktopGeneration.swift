@@ -129,6 +129,7 @@ struct DesktopRunContext: Sendable {
     let executeVoiceCall: (@MainActor @Sendable (String) async -> String)?
     let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
     let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?
+    let currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)?
     /// D-lite: snapshot of online paired devices with `toolSpecs` for augmenting `device_call` description.
     let onlineDevicesForToolSpecs: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot]
 
@@ -146,6 +147,7 @@ struct DesktopRunContext: Sendable {
         executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil,
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
         resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))? = nil,
+        currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)? = nil,
         onlineDevicesForToolSpecs: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = []) {
         self.conversationID = conversationID; self.toolsEnabled = toolsEnabled
         self.subagentsEnabled = subagentsEnabled; self.approvalPolicy = approvalPolicy
@@ -159,6 +161,7 @@ struct DesktopRunContext: Sendable {
         self.executeTodoTool = executeTodoTool; self.executeNoteTool = executeNoteTool
         self.executeVoiceCall = executeVoiceCall; self.executeRelayTool = executeRelayTool
         self.resolveEgressTarget = resolveEgressTarget
+        self.currentPairedDeviceIDs = currentPairedDeviceIDs
         self.onlineDevicesForToolSpecs = onlineDevicesForToolSpecs
     }
 }

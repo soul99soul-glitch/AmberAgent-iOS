@@ -462,10 +462,11 @@ extension ChatViewModel {
         text: String,
         sourceLabel: String,
         images: [UIMessagePart.Image] = [],
+        documents: [UIMessagePart.Document] = [],
         targetConversationIdHex: String? = nil
     ) async -> Bool {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedText.isEmpty || !images.isEmpty else { return false }
+        guard !trimmedText.isEmpty || !images.isEmpty || !documents.isEmpty else { return false }
         let normalizedTarget = targetConversationIdHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let currentHex = currentRun.state.conversationId?.toHexDashString().lowercased()
 
@@ -481,6 +482,7 @@ extension ChatViewModel {
                     text: trimmedText,
                     sourceLabel: sourceLabel,
                     images: images,
+                    documents: documents,
                     id: existingId
                 )
             } else {
@@ -488,7 +490,8 @@ extension ChatViewModel {
                     dedupeKey: dedupeKey,
                     text: trimmedText,
                     sourceLabel: sourceLabel,
-                    images: images
+                    images: images,
+                    documents: documents
                 ))
             }
             if isCurrentConversation(owner.conversationId) {
@@ -511,6 +514,7 @@ extension ChatViewModel {
                 text: trimmedText,
                 sourceLabel: sourceLabel,
                 images: images,
+                documents: documents,
                 id: existingId
             )
         } else {
@@ -518,7 +522,8 @@ extension ChatViewModel {
                 dedupeKey: dedupeKey,
                 text: trimmedText,
                 sourceLabel: sourceLabel,
-                images: images
+                images: images,
+                documents: documents
             ))
         }
         return await store.save(messages: updatedMessages, to: targetUUID, ifUnchangedSince: baseline)
@@ -549,7 +554,14 @@ extension ChatViewModel {
     @discardableResult
     func continueFromCrossDeviceHandoffInCurrentConversation(_ handoff: IOSHandoffItem) async -> Bool {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
-        guard handoff.expiresAtMs > nowMs else { return false }
+        guard !handoff.isReturnResult, handoff.expiresAtMs > nowMs,
+              acceptingHandoffIds.insert(handoff.id).inserted else { return false }
+        defer { acceptingHandoffIds.remove(handoff.id) }
+
+        let slot = MacGatewayStore.shared.slot(for: handoff.endpointRole)
+        if CrossDeviceInboxCardHistory.hasAcceptedHandoff(handoff.id, defaults: slot.defaults, deviceId: handoff.pairingDeviceId) {
+            return true
+        }
         if currentConversationId == nil {
             guard await startNewConversation(reuseEmpty: true) else { return false }
         }
@@ -563,19 +575,13 @@ extension ChatViewModel {
         // or overwrite `autoGreeted`.
         if let existing = IOSCrossDeviceContinuityStore.shared.active(for: convId),
            existing.continuityId == continuityId,
-           let marker = currentRun.state.messages.last(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == cardId }) {
-            triggerHandoffAutoGreet(
-                conversationId: convUUID,
-                continuityId: continuityId,
-                sourceDeviceName: sourceName,
-                anchorMessageId: ChatMessageProjector.messageId(for: marker)
-            )
+           currentRun.state.messages.contains(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == cardId }) {
             return true
         }
 
         // Download referenced attachments locally before writing marker & continuity context.
         // Single-attachment download failure degrades gracefully without blocking text handoff.
-        let client = MacGatewayStore.shared.slot(for: handoff.endpointRole).client
+        let client = slot.client
         var localAttachments: [IOSCrossDeviceLocalAttachment] = []
         var cardAttachments: [CrossDeviceCardAttachment] = []
         var failedAttachmentNames: [String] = []
@@ -652,9 +658,7 @@ extension ChatViewModel {
         )
         let saved = await appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: convId)
         guard saved else { return false }
-        let markerMessageId = currentRun.state.messages
-            .last(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == cardId })
-            .map(ChatMessageProjector.messageId(for:))
+        let markerMessageId = await handoffMarkerMessageId(cardId, in: convUUID)
 
         let activeContinuity = PendingCrossDeviceContinuityContext(
             continuityId: continuityId,
@@ -678,15 +682,20 @@ extension ChatViewModel {
             sourceDeviceId: handoff.sourceDeviceId,
             sourceDeviceName: sourceName,
             sourceConversationId: handoff.resolvedConversationId ?? "",
-            importedThroughMessageId: markerMessageId ?? messages.last.map(ChatMessageProjector.messageId(for:))
+            importedThroughMessageId: markerMessageId
         )
         IOSHandoffOriginStore.save(origin, for: convId)
-        triggerHandoffAutoGreet(
-            conversationId: convUUID,
-            continuityId: continuityId,
-            sourceDeviceName: sourceName,
-            anchorMessageId: markerMessageId
+        CrossDeviceInboxCardHistory.recordAcceptedHandoff(
+            handoff.id, expiresAtMs: handoff.expiresAtMs, defaults: slot.defaults, deviceId: handoff.pairingDeviceId
         )
+        if let markerMessageId {
+            triggerHandoffAutoGreet(
+                conversationId: convUUID,
+                continuityId: continuityId,
+                sourceDeviceName: sourceName,
+                anchorMessageId: markerMessageId
+            )
+        }
         return true
     }
 
@@ -708,15 +717,7 @@ extension ChatViewModel {
         let sourceName = checkpoint.deviceName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank ?? "另一台设备"
         let cardId = "checkpoint:continued:\(checkpoint.deviceId):\(checkpoint.updatedAtMs)"
 
-        if let existing = IOSCrossDeviceContinuityStore.shared.active(for: convId),
-           existing.continuityId == continuityId,
-           let marker = currentRun.state.messages.last(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == cardId }) {
-            triggerHandoffAutoGreet(
-                conversationId: convUUID,
-                continuityId: continuityId,
-                sourceDeviceName: sourceName,
-                anchorMessageId: ChatMessageProjector.messageId(for: marker)
-            )
+        if currentRun.state.messages.contains(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == cardId }) {
             return true
         }
 
@@ -744,9 +745,7 @@ extension ChatViewModel {
         )
         let saved = await appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: convId)
         guard saved else { return false }
-        let markerMessageId = currentRun.state.messages
-            .last(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == cardId })
-            .map(ChatMessageProjector.messageId(for:))
+        let markerMessageId = await handoffMarkerMessageId(cardId, in: convUUID)
 
         let activeContinuity = PendingCrossDeviceContinuityContext(
             continuityId: continuityId,
@@ -770,17 +769,30 @@ extension ChatViewModel {
                 sourceDeviceId: checkpoint.deviceId,
                 sourceDeviceName: sourceName,
                 sourceConversationId: sourceConv,
-                importedThroughMessageId: markerMessageId ?? messages.last.map(ChatMessageProjector.messageId(for:))
+                importedThroughMessageId: markerMessageId
             )
             IOSHandoffOriginStore.save(origin, for: convId)
         }
-        triggerHandoffAutoGreet(
-            conversationId: convUUID,
-            continuityId: continuityId,
-            sourceDeviceName: sourceName,
-            anchorMessageId: markerMessageId
-        )
+        if let markerMessageId {
+            triggerHandoffAutoGreet(
+                conversationId: convUUID,
+                continuityId: continuityId,
+                sourceDeviceName: sourceName,
+                anchorMessageId: markerMessageId
+            )
+        }
         return true
+    }
+
+    private func handoffMarkerMessageId(_ cardId: String, in conversationId: KotlinUuid) async -> String? {
+        if runRegistry.run(for: conversationId) == nil,
+           let saved = try? await conversationStore?.loadConversationForOrchestration(conversationId),
+           runRegistry.run(for: conversationId) == nil {
+            runRegistry.current(for: conversationId).state.messages = saved.currentMessages
+        }
+        return runRegistry.run(for: conversationId)?.state.messages.last {
+            ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == cardId
+        }.map(ChatMessageProjector.messageId(for:))
     }
 
     /// Triggers a single tool-free, persona-aligned auto-greet assistant turn for a newly continued handoff,
@@ -844,7 +856,7 @@ extension ChatViewModel {
             }
             return !msg.toText().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        let markGreeted = hasAssistantText || terminalStatus == .cancelled
+        let markGreeted = terminalStatus != .recoveryPending && (hasAssistantText || terminalStatus == .cancelled)
         IOSCrossDeviceContinuityStore.shared.completeAutoGreet(
             continuityId: key.continuityId,
             for: key.conversationId,

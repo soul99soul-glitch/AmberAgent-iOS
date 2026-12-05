@@ -319,7 +319,7 @@ struct DesktopToolActivity: Equatable {
     private static func fileName(_ value: String) -> String { (value as NSString).lastPathComponent }
 
     private static func clipped(_ raw: String) -> String? {
-        let collapsed = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let collapsed = IOSCredentialRedactor.redactCredentials(raw).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard !collapsed.isEmpty else { return nil }
         return collapsed.count > detailLimit ? String(collapsed.prefix(detailLimit - 1)) + "…" : collapsed
     }
@@ -757,7 +757,7 @@ enum DesktopToolHumanDetailFormatter {
             appendNestedHumanFields(args, into: &items, limit: 5)
         }
 
-        return items
+        return items.map { DetailItem(label: $0.label, value: IOSCredentialRedactor.redactCredentials($0.value)) }
     }
 
     static func humanOutputSummary(for toolName: String, output: String) -> String? {
@@ -820,11 +820,19 @@ enum DesktopToolHumanDetailFormatter {
             }
         } else if let str = result?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
             if !(str.hasPrefix("{") || str.hasPrefix("[")) {
-                return str
+                return IOSCredentialRedactor.redactCredentials(str)
             }
         }
         let action = DesktopToolActivity.humanSubToolAction(for: tool) ?? "操作"
         return "已在 \(sourceDeviceName) 完成「\(action)」。"
+    }
+
+    static func remoteAssistantBody(_ raw: String, toolName: String) -> String {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (text.first == "{" && text.last == "}") || (text.first == "[" && text.last == "]") {
+            return humanOutputSummary(for: toolName, output: text) ?? ""
+        }
+        return IOSCredentialRedactor.redactCredentials(text)
     }
 
     static func sanitizeApprovalText(_ raw: String, fallbackTitle: String) -> String {
@@ -833,7 +841,7 @@ enum DesktopToolHumanDetailFormatter {
         if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) {
             return fallbackTitle
         }
-        var cleaned = trimmed
+        var cleaned = IOSCredentialRedactor.redactCredentials(trimmed)
         for toolName in knownEnglishToolNames {
             if cleaned.contains(toolName) {
                 let replacement = humanTitle(for: toolName, arguments: "{}")
@@ -849,7 +857,7 @@ enum DesktopToolHumanDetailFormatter {
                !s.isEmpty,
                !(s.hasPrefix("{") && s.hasSuffix("}")),
                !(s.hasPrefix("[") && s.hasSuffix("]")) {
-                return s
+                return IOSCredentialRedactor.redactCredentials(s)
             }
         }
         if let nested = obj["result"] as? [String: Any] {
@@ -885,7 +893,7 @@ enum DesktopToolHumanDetailFormatter {
     }
 
     private static func clipped(_ raw: String, limit: Int) -> String {
-        let collapsed = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let collapsed = IOSCredentialRedactor.redactCredentials(raw).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return collapsed.count > limit ? String(collapsed.prefix(limit - 1)) + "…" : collapsed
     }
 }

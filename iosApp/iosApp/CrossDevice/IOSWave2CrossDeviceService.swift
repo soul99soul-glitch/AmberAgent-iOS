@@ -729,11 +729,14 @@ extension MacGatewayStore {
             guard !Task.isCancelled else { return }
             guard autoAcceptingHandoffIds.insert(item.id).inserted else { continue }
             defer { autoAcceptingHandoffIds.remove(item.id) }
-            let accepted = await acceptor(item)
-            if accepted {
-                _ = await dismissIncomingHandoff(item)
-                incomingHandoffs.removeAll { $0.id == item.id }
+            if !CrossDeviceInboxCardHistory.hasAcceptedHandoff(item.id, defaults: defaults, deviceId: item.pairingDeviceId) {
+                guard await acceptor(item) else { continue }
+                guard connection?.deviceId == item.pairingDeviceId else { continue }
+                CrossDeviceInboxCardHistory.recordAcceptedHandoff(
+                    item.id, expiresAtMs: item.expiresAtMs, defaults: defaults, deviceId: item.pairingDeviceId
+                )
             }
+            _ = await dismissIncomingHandoff(item)
         }
     }
 
@@ -791,7 +794,7 @@ extension MacGatewayStore {
             guard let owner = macSlot, owner.endpointRole == item.endpointRole else { return false }
             return await owner.dismissIncomingHandoff(item)
         }
-        guard let client, connection?.deviceId == item.pairingDeviceId, incomingHandoffs.contains(item),
+        guard let client, connection?.deviceId == item.pairingDeviceId, incomingHandoffs.contains(where: { $0.id == item.id }),
               item.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return false }
         do {
             let result = try await client.deleteHandoff(id: item.id)
@@ -981,6 +984,7 @@ extension MacGatewayStore {
                     formatted.text,
                     owner.deviceName,
                     formatted.imageDataURLs,
+                    formatted.files,
                     owner.conversationId
                 ) else { return false }
             } else if let inserter = activeCrossDeviceCardInserter {
@@ -996,11 +1000,15 @@ extension MacGatewayStore {
         return true
     }
 
+    static func isStructuredCrossDeviceResult(_ text: String) -> Bool {
+        (text.first == "{" && text.last == "}") || (text.first == "[" && text.last == "]")
+    }
+
     static func formatCrossDeviceCallAssistantMessage(
         owner: CrossDevicePendingCall,
         receipt: CrossDeviceInboxCallReceipt,
         client: MacGatewayClient?
-    ) async -> (text: String, imageDataURLs: [String]) {
+    ) async -> (text: String, imageDataURLs: [String], files: [CrossDeviceCardAttachment]) {
         let obj = receipt.result?.objectValue
         let accepted = owner.tool == "mac_run_task" && obj?["accepted"] == .bool(true)
         var textLines: [String] = []
@@ -1011,7 +1019,7 @@ extension MacGatewayStore {
             let humanBody = ["detailText", "reply", "answer", "text", "output", "summary", "message"]
                 .lazy
                 .compactMap { obj?[$0]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .first { !$0.isEmpty }
+                .first { !$0.isEmpty && !isStructuredCrossDeviceResult($0) }
             if let humanBody {
                 textLines.append(humanBody)
             } else if accepted {
@@ -1021,8 +1029,9 @@ extension MacGatewayStore {
             }
         }
         var imageDataURLs: [String] = []
+        var files: [CrossDeviceCardAttachment] = []
         let attachments = CrossDeviceCardAttachment.deviceCallAttachments(from: obj) ?? []
-        for att in attachments {
+        for var att in attachments {
             if att.mimeType.lowercased().hasPrefix("image/") {
                 if let path = att.localPath, !path.isEmpty,
                    let data = try? Data(contentsOf: URL(fileURLWithPath: path)), !data.isEmpty {
@@ -1037,13 +1046,19 @@ extension MacGatewayStore {
                     continue
                 }
             }
+            if (att.localPath?.isEmpty ?? true), let relayId = att.relayId, let client,
+               let full = try? await client.getRelayItem(id: relayId),
+               let data = full.dataBase64.flatMap({ Data(base64Encoded: $0) }) ?? full.text.map({ Data($0.utf8) }) {
+                att.localPath = Self.persistCrossDeviceMedia(data: data, mimeType: att.mimeType, preferredName: att.name)
+            }
             if let path = att.localPath, !path.isEmpty {
+                files.append(att)
                 textLines.append("[附带文件：\(att.name)（\(path)）]")
             } else {
                 textLines.append("[附带文件：\(att.name)]")
             }
         }
-        return (textLines.joined(separator: "\n\n"), imageDataURLs)
+        return (IOSCredentialRedactor.redactCredentials(textLines.joined(separator: "\n\n")), imageDataURLs, files)
     }
 
     /// §2.3 Create a full-context conversation handoff. Handles HTTP 404 gracefully.
@@ -1355,7 +1370,8 @@ extension MacGatewayStore {
     /// Starts the 10-second foreground inbox polling loop on the chat page.
     func startForegroundCrossDeviceInboxPolling() {
         guard endpointRole == .cloud else { return }
-        guard crossDeviceInboxPollingTask == nil, !isCrossDeviceEventStreamConnected else { return }
+        guard crossDeviceInboxPollingTask == nil,
+              !isCrossDeviceEventStreamConnected || !deviceEventsPollSupported else { return }
         crossDeviceInboxPollingTask = Task { @MainActor [weak self] in
             while let self, !Task.isCancelled {
                 for slot in [self, self.mac] {
@@ -1364,10 +1380,14 @@ extension MacGatewayStore {
                     }
                 }
                 if self.client != nil {
-                    if self.cloudFeatureAvailability.crossDeviceInboxSupported {
-                        _ = await self.pollCrossDeviceInboxOnce()
-                    } else {
-                        await self.refreshPendingCrossDeviceApprovals()
+                    if !self.isCrossDeviceEventStreamConnected {
+                        if self.cloudFeatureAvailability.crossDeviceInboxSupported {
+                            _ = await self.pollCrossDeviceInboxOnce()
+                        } else {
+                            await self.refreshPendingCrossDeviceApprovals()
+                        }
+                    }
+                    if !self.deviceEventsPollSupported || !self.cloudFeatureAvailability.crossDeviceInboxSupported {
                         await self.refreshIncomingHandoffs()
                     }
                 }

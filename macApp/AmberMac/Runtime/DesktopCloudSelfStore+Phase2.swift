@@ -108,7 +108,11 @@ extension DesktopCloudSelfStore {
             phase2FeatureAvailability.sseSupported = true
             sseFallbackTimerTask?.cancel()
             sseFallbackTimerTask = nil
-            stopForegroundCrossDeviceInboxPolling()
+            if deviceEventsSupported {
+                stopForegroundCrossDeviceInboxPolling()
+            } else if NSApp?.isActive == true {
+                startForegroundCrossDeviceInboxPolling()
+            }
             deviceToolLoop?.setSSEConnected(true)
             macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.5)
         case .unsupported404:
@@ -218,7 +222,12 @@ extension DesktopCloudSelfStore {
             }
 
         case "handoff.created":
-            guard let item = try? decoder.decode(DesktopUnifiedHandoffItem.self, from: payloadData) else { return }
+            // Cloud SSE can carry only an ID. Fetch the full, target-filtered record.
+            guard (payloadAny as? [String: Any])?["expiresAtMs"] is NSNumber,
+                  let item = try? decoder.decode(DesktopUnifiedHandoffItem.self, from: payloadData) else {
+                await refreshIncomingHandoffs()
+                return
+            }
             if item.isReturnResult {
                 if let handler = activeReturnResultHandoffHandler, await handler(item) {
                     _ = await dismissUnifiedIncomingHandoff(id: item.id)
@@ -233,7 +242,7 @@ extension DesktopCloudSelfStore {
                 return
             }
             handoffRefreshGeneration += 1
-            if let autoAccept = activeIncomingHandoffAutoAcceptor, await autoAccept(item) {
+            if await autoAcceptIncomingHandoff(item) {
                 incomingHandoffs.removeAll { $0.id == item.id }
                 unifiedIncomingHandoffs.removeAll { $0.id == item.id }
             } else {
@@ -242,23 +251,8 @@ extension DesktopCloudSelfStore {
                     existing: unifiedIncomingHandoffs,
                     orderBy: { $0.createdAtMs > $1.createdAtMs }
                 )
-                let legacy = HandoffItem(
-                    id: item.id,
-                    conversationId: item.sourceConversationId ?? item.conversationId ?? "",
-                    host: item.host,
-                    title: item.title,
-                    summary: item.summary,
-                    recentMessages: item.resolvedMessages.map { HandoffRecentMessage(role: $0.role, text: $0.text) },
-                    sourceDeviceId: item.sourceDeviceId,
-                    sourceDeviceName: item.sourceDeviceName,
-                    sourcePlatform: item.sourcePlatform,
-                    targetDeviceId: item.targetDeviceId,
-                    createdAtMs: item.createdAtMs,
-                    expiresAtMs: item.expiresAtMs,
-                    continuity: item.continuity
-                )
                 incomingHandoffs = CrossDeviceInboxDeduplicator.mergeByKey(
-                    incoming: [legacy],
+                    incoming: [item.legacyDisplayItem],
                     existing: incomingHandoffs,
                     key: \.id,
                     orderBy: { $0.createdAtMs > $1.createdAtMs }
@@ -462,7 +456,7 @@ extension DesktopCloudSelfStore {
                     if att.mimeType.lowercased().hasPrefix("image/"), let path = resolvedPath, !path.isEmpty {
                         images.append(DesktopMessageImage(url: path, name: att.name, title: att.name))
                     } else if let path = resolvedPath, !path.isEmpty {
-                        fileLines.append("📎 \(att.name)（\(path)）")
+                        fileLines.append(Self.crossDeviceFileReference(name: att.name, path: path))
                     } else {
                         fileLines.append("📎 \(att.name)")
                     }

@@ -221,7 +221,7 @@ import CryptoKit
                     executeTodoTool: context.executeTodoTool, executeNoteTool: context.executeNoteTool,
                     executeVoiceCall: context.executeVoiceCall, executeRelayTool: context.executeRelayTool,
                     resolveEgressTarget: context.resolveEgressTarget,
-                    pairedDeviceIDs: Set(context.onlineDevicesForToolSpecs.map(\.deviceId)))
+                    currentPairedDeviceIDs: context.currentPairedDeviceIDs)
                 if scheduling { executor.scheduler = scheduler }
                 let sink = DesktopEngineTranscript(input: input, responseID: responseID, generation: generation)
                 let ledger = DesktopEngineLedger(tasks: tasks, runID: id)
@@ -612,7 +612,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
     @MainActor private var pendingEgress: (callId: String, grant: CrossDeviceEgressAuthorization)?
     let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?
-    let pairedDeviceIDs: Set<String>
+    let currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)?
     /// Only for conversation runs; nil makes `schedule_*` unavailable even if a model names them.
     weak var scheduler: DesktopScheduler?
 
@@ -648,7 +648,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil,
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
         resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))? = nil,
-        pairedDeviceIDs: Set<String> = []) {
+        currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)? = nil) {
         self.approvalPolicy = approvalPolicy
         self.isSpecialistBot = isSpecialistBot
         self.relayHop = relayHop
@@ -659,7 +659,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         self.executeVoiceCall = executeVoiceCall
         self.executeRelayTool = executeRelayTool
         self.resolveEgressTarget = resolveEgressTarget
-        self.pairedDeviceIDs = pairedDeviceIDs
+        self.currentPairedDeviceIDs = currentPairedDeviceIDs
         self.runID = runID; self.owner = owner; self.tasks = tasks; self.files = files
         self.knowledge = knowledge; self.mcp = mcp; self.declarations = declarations
         self.exposure = exposure; self.sourceMessageIDs = sourceMessageIDs
@@ -730,7 +730,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 name: tool.toolName,
                 arguments: tool.input,
                 isFullAutonomousInteractive: isFullAutonomousInteractive,
-                pairedDeviceIDs: pairedDeviceIDs,
+                pairedDeviceIDs: await MainActor.run { currentPairedDeviceIDs?() ?? [] },
                 resolvedTargetDeviceId: resolvedEgressForAutoApprove?.deviceId,
                 resolvedTargetConversationId: resolvedEgressForAutoApprove?.targetConversationId
             )

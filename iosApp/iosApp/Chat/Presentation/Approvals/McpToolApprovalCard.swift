@@ -116,7 +116,7 @@ struct McpToolApprovalCard: View {
             }
             return "确认后将按当前请求继续执行。"
         }
-        return raw
+        return IOSCredentialRedactor.redactCredentials(raw)
     }
 
     private func approvalAccessibilityLabel(allow: Bool) -> String {

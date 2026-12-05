@@ -378,7 +378,7 @@ enum DesktopToolRegistry {
                 .first { !$0.isEmpty }
         }
         func isKnownPairedDevice(_ id: String) -> Bool {
-            pairedDeviceIDs.isEmpty || pairedDeviceIDs.contains(id)
+            pairedDeviceIDs.contains(id)
         }
         let validPlatforms: Set<String> = ["ios", "macos", "android", "harmony", "harmonyos", "watchos"]
 
@@ -407,7 +407,7 @@ enum DesktopToolRegistry {
                     let hasOriginConv = resolvedTargetConversationId?.isEmpty == false
                     return hasOriginConv && isKnownPairedDevice(resolvedTargetDeviceId)
                 }
-                return true
+                return false
             }
             guard let targetId = optStr("deviceId") ?? resolvedTargetDeviceId, !targetId.isEmpty else {
                 return false

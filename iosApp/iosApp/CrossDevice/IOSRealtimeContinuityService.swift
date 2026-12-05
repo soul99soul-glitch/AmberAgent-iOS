@@ -840,9 +840,7 @@ extension MacGatewayStore {
                     guard !Task.isCancelled, self?.deviceEventsLongPollGeneration == generation,
                           self?.client === client else { return }
                     self?.deviceEventsPollSupported = false
-                    if self?.isCrossDeviceEventStreamConnected != true {
-                        self?.startForegroundCrossDeviceInboxPolling()
-                    }
+                    self?.startForegroundCrossDeviceInboxPolling()
                     return
                 } catch MacGatewayError.unauthorized {
                     guard !Task.isCancelled, self?.deviceEventsLongPollGeneration == generation,

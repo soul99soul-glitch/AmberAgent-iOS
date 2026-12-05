@@ -85,6 +85,7 @@ final class ChatViewModel {
 
     @ObservationIgnored var deferredGenerationStart: DeferredGenerationStart?
     @ObservationIgnored var wakeTaskStartsInFlight: Set<String> = []
+    @ObservationIgnored var acceptingHandoffIds = Set<String>()
     @ObservationIgnored var pendingHandoffAutoGreetByConversation: [String: PendingHandoffAutoGreet] = [:]
 
 #if DEBUG
@@ -1271,6 +1272,7 @@ final class ChatViewModel {
         }
         IOSChatBackgroundGenerationCoordinator.shared.onRunFinishedWithPendingTasks = {
             [weak self] conversationId, provider, params, bridge, policy in
+            self?.dispatchPendingHandoffAutoGreetIfIdle(for: conversationId)
             _ = await self?.orchestrationToolService.resumePendingTasks(
                 for: conversationId,
                 providerSetting: provider,

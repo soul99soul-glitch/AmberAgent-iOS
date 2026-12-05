@@ -549,6 +549,20 @@ enum CrossDeviceInboxCardHistory {
         defaults.set(history, forKey: "crossDevice.inboxCards.\(deviceId)")
     }
 
+    static func hasAcceptedHandoff(_ id: String, defaults: UserDefaults, deviceId: String?) -> Bool {
+        guard let deviceId else { return false }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        return load(defaults: defaults, deviceId: deviceId, now: now)["handoff:continued:\(id)"] != nil
+    }
+
+    static func recordAcceptedHandoff(_ id: String, expiresAtMs: Int64, defaults: UserDefaults, deviceId: String?) {
+        guard let deviceId else { return }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        var history = load(defaults: defaults, deviceId: deviceId, now: now)
+        history["handoff:continued:\(id)"] = expiresAtMs
+        save(history, defaults: defaults, deviceId: deviceId)
+    }
+
     /// A relay used to transport screen media is not an incoming Amber Drop card.
     @discardableResult
     static func recordScreenRelay(_ relayId: String, defaults: UserDefaults, deviceId: String?, expiresAt: Int64? = nil, includesPreview: Bool = false) -> Bool {

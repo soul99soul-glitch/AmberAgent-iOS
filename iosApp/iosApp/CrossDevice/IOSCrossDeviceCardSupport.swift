@@ -98,6 +98,7 @@ enum ChatCrossDeviceAttributionMetadata {
         text: String,
         sourceLabel: String,
         images: [UIMessagePart.Image] = [],
+        documents: [UIMessagePart.Document] = [],
         id: KotlinUuid = KotlinUuid.companion.random()
     ) -> UIMessage {
         let now = chatNowLocalDateTime()
@@ -112,7 +113,7 @@ enum ChatCrossDeviceAttributionMetadata {
         return UIMessage(
             id: id,
             role: MessageRole.assistant,
-            parts: [textPart] + images,
+            parts: [textPart] + images + documents,
             annotations: [],
             createdAt: now,
             finishedAt: now,

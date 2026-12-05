@@ -1,3 +1,4 @@
+import Synchronization
 import XCTest
 @preconcurrency import Shared
 @testable import iosApp
@@ -112,34 +113,79 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
 
     // MARK: - Requirement 2: Auto-accept incoming handoff (realtime + 404 fallback polling)
 
-    func testAutoAcceptIncomingHandoffsAcceptsWithoutManualTapAndProtectsAgainstDrop() async {
+    func testHandoffHintAnd404PollingFetchFullRecordAndRetryDeleteWithoutAcceptingAgain() async throws {
         let suiteName = "test.autoaccept.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
         let handoff = makeTestHandoff(id: "h-auto-1")
-        store.incomingHandoffs = [handoff]
-
-        // When acceptor fails (e.g. before bootstrap), handoff stays in incomingHandoffs.
-        var attempts = 0
-        store.activeIncomingHandoffAutoAcceptor = { (item: IOSHandoffItem) async -> Bool in
-            attempts += 1
-            XCTAssertEqual(item.id, "h-auto-1")
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let response = try JSONSerialization.data(withJSONObject: [
+            "items": [try JSONSerialization.jsonObject(with: JSONEncoder().encode(handoff))], "serverTimeMs": now
+        ])
+        let state = Mutex((deletes: 0, permitDelete: false, accepts: 0))
+        let client = MacGatewayClient(addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", token: "test-token",
+            transport: { request, _ in
+                let status: Int
+                let body: Data
+                if request.httpMethod == "DELETE" {
+                    let permit = state.withLock { state in
+                        state.deletes += 1
+                        return state.permitDelete
+                    }
+                    status = permit ? 200 : 503
+                    body = Data(#"{"deleted":true,"id":"h-auto-1"}"#.utf8)
+                } else if request.url?.path == "/v2/handoff/latest" {
+                    status = 200
+                    body = response
+                } else {
+                    status = 404
+                    body = Data()
+                }
+                return (body, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+            })
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios-self-1"),
+            client: client
+        )
+        store.activeIncomingHandoffAutoAcceptor = { item in
+            XCTAssertEqual(item.summary, handoff.summary)
+            XCTAssertEqual(item.resolvedMessages.count, 2)
+            state.withLock { $0.accepts += 1 }
             return false
         }
-        await store.processAutoAcceptIncomingHandoffsIfNeeded()
-        XCTAssertEqual(attempts, 1)
-        XCTAssertEqual(store.incomingHandoffs.count, 1, "Must keep handoff when local accept has not persisted")
+        let hint = CrossDeviceEventEnvelope(
+            eventSeq: 1, eventId: "1", type: "handoff.created", occurredAtMs: now, conversationId: nil,
+            payloadData: Data(#"{"id":"h-auto-1","sourceDeviceId":"mac-studio-1","targetPlatform":"ios"}"#.utf8)
+        )
+        await store.handleCrossDeviceStreamEvent(hint)
+        XCTAssertEqual(state.withLock { $0.accepts }, 1)
+        XCTAssertEqual(state.withLock { $0.deletes }, 0, "A failed local write must never delete the handoff")
 
-        // Once acceptor succeeds, handoff is dismissed automatically without user tap.
-        store.activeIncomingHandoffAutoAcceptor = { (item: IOSHandoffItem) async -> Bool in
-            attempts += 1
-            return item.id == "h-auto-1"
+        store.activeIncomingHandoffAutoAcceptor = { _ in
+            state.withLock { $0.accepts += 1 }
+            return true
         }
         await store.processAutoAcceptIncomingHandoffsIfNeeded()
-        XCTAssertEqual(attempts, 2)
-        XCTAssertTrue(store.incomingHandoffs.isEmpty, "Accepted handoff must be removed from pending queue")
+        XCTAssertEqual(state.withLock { $0.deletes }, 1)
+        XCTAssertEqual(store.incomingHandoffs.count, 1, "Keep a failed acknowledgement pending")
+
+        state.withLock { $0.permitDelete = true }
+        store.crossDeviceEventStreamState = .connected
+        store.startForegroundDeviceEventsConsumer()
+        defer {
+            store.stopForegroundDeviceEventsConsumer()
+            store.stopForegroundCrossDeviceInboxPolling()
+        }
+        for _ in 0..<100 {
+            if !store.deviceEventsPollSupported && store.incomingHandoffs.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(store.deviceEventsPollSupported)
+        XCTAssertNotNil(store.crossDeviceInboxPollingTask, "404 must enable polling with SSE still connected")
+        XCTAssertTrue(store.incomingHandoffs.isEmpty)
+        XCTAssertEqual(state.withLock { $0.accepts }, 2, "Delete retry must not reimport a durable handoff")
     }
 
     // MARK: - Requirement 3 & 4: Tool-free auto-greet, persistent continuity across turns, compact after compaction
@@ -394,7 +440,7 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
             dedupeKey: "device-call:call-99",
             text: "已经帮你整理好桌面文件了。",
             sourceLabel: "Mac",
-            images: [],
+            documents: [.init(url: "file:///tmp/report.pdf", fileName: "报告.pdf", mime: "application/pdf", metadata: nil)],
             targetConversationIdHex: convId.toHexDashString()
         )
         XCTAssertTrue(ok1)
@@ -402,6 +448,9 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         let first = viewModel.messages[0]
         XCTAssertEqual(first.role, MessageRole.assistant)
         XCTAssertNil(ChatCrossDeviceCardMetadata.card(for: first), "Remote prose result must be an ordinary assistant message, not a card")
+        let persisted = try await conversationStore.loadConversationForOrchestration(convId)
+        let document = persisted?.currentMessages.first?.parts.compactMap { $0 as? UIMessagePart.Document }.first
+        XCTAssertEqual(document?.fileName, "报告.pdf")
         XCTAssertEqual(ChatCrossDeviceAttributionMetadata.sourceLabel(for: first), "Mac")
         XCTAssertEqual(ChatAgentName.displayLabel(base: "Amber", sourceSuffix: ChatCrossDeviceAttributionMetadata.sourceLabel(for: first)), "Amber·Mac")
 
@@ -591,6 +640,18 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         XCTAssertFalse(preview.contains("{"))
         XCTAssertTrue(preview.contains("MacBook Pro"))
         XCTAssertTrue(preview.contains("汇总今天会议纪要"))
+
+        let key = "AQ." + String(repeating: "a", count: 24)
+        let secretPreview = ChatToolRuntime.humanizedCrossDeviceApprovalPreview(
+            toolName: CrossDeviceToolNames.delegateTo,
+            arguments: #"{"target":"cloud","task":"整理记录 \#(key)"}"#,
+            targetDeviceName: nil
+        )
+        XCTAssertFalse(secretPreview.contains(key))
+        XCTAssertTrue(secretPreview.contains("[REDACTED]"))
+        XCTAssertFalse(ChatToolDetailSheet.humanizedOutputSummary(
+            toolName: CrossDeviceToolNames.delegateTo, rawOutput: "", failureReason: "请求失败 \(key)"
+        ).contains(key))
 
         for toolName in CrossDeviceToolNames.unifiedToolNames {
             let display = McpToolApprovalRequest.displayName(for: toolName)

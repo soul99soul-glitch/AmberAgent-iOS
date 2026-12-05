@@ -15,7 +15,7 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
             guard let store = self?.workspace?.cloudSelf else { return }
             guard NSApp.isActive else { return }
             store.updateSSEDeviceState(active: true)
-            if store.sseState != .connected {
+            if store.sseState != .connected || !store.deviceEventsSupported {
                 store.startForegroundCrossDeviceInboxPolling()
             }
             _ = await store.reportLiveDevicePresence(foregroundState: "active")

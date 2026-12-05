@@ -250,7 +250,7 @@ struct ChatToolDetailSheet: View {
               let data = trimmed.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             if !trimmed.isEmpty && !trimmed.hasPrefix("{") && !trimmed.hasPrefix("[") {
-                return [HumanDetailField(label: "内容", value: String(trimmed.prefix(240)))]
+                return [HumanDetailField(label: "内容", value: String(IOSCredentialRedactor.redactCredentials(trimmed).prefix(240)))]
             }
             return []
         }
@@ -259,7 +259,7 @@ struct ChatToolDetailSheet: View {
             for key in keys {
                 if let s = dict[key] as? String {
                     let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !t.isEmpty { return t }
+                    if !t.isEmpty { return IOSCredentialRedactor.redactCredentials(t) }
                 }
             }
             return nil
@@ -309,14 +309,15 @@ struct ChatToolDetailSheet: View {
         if let nested = obj["arguments"] as? [String: Any] {
             for (k, label) in [("task", "任务"), ("prompt", "说明"), ("url", "链接"), ("path", "文件"), ("query", "关键词"), ("text", "内容")] {
                 if let val = nested[k] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let display = k == "path" ? (val as NSString).lastPathComponent : String(val.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+                    let redacted = IOSCredentialRedactor.redactCredentials(val).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let display = k == "path" ? (redacted as NSString).lastPathComponent : String(redacted.prefix(200))
                     if !fields.contains(where: { $0.label == label && $0.value == display }) {
                         fields.append(HumanDetailField(label: label, value: display))
                     }
                 }
             }
         }
-        return fields
+        return fields.map { HumanDetailField(label: $0.label, value: IOSCredentialRedactor.redactCredentials($0.value)) }
     }
 
     static func humanizedOutputSummary(
@@ -324,8 +325,13 @@ struct ChatToolDetailSheet: View {
         rawOutput: String,
         failureReason: String?
     ) -> String {
-        if let failure = failureReason?.trimmingCharacters(in: .whitespacesAndNewlines), !failure.isEmpty {
-            return failure
+        func humanText(_ value: String?) -> String? {
+            guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
+                  !(text.first == "{" && text.last == "}"), !(text.first == "[" && text.last == "]") else { return nil }
+            return IOSCredentialRedactor.redactCredentials(text)
+        }
+        if let failureReason, !failureReason.isEmpty {
+            return humanText(failureReason) ?? "操作未能完成。"
         }
         let trimmed = rawOutput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
@@ -334,20 +340,20 @@ struct ChatToolDetailSheet: View {
            let parsed = try? JSONSerialization.jsonObject(with: data) {
             if let dict = parsed as? [String: Any] {
                 for key in ["detailText", "reply", "answer", "summary", "message", "text", "output", "reason"] {
-                    if let s = dict[key] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let text = humanText(dict[key] as? String) {
+                        return text
                     }
                 }
                 if let nested = dict["result"] as? [String: Any] {
                     for key in ["detailText", "reply", "answer", "summary", "message", "text", "output"] {
-                        if let s = nested[key] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            return s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let text = humanText(nested[key] as? String) {
+                            return text
                         }
                     }
                 }
                 if let errorDict = dict["error"] as? [String: Any],
-                   let errMsg = errorDict["message"] as? String, !errMsg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return errMsg.trimmingCharacters(in: .whitespacesAndNewlines)
+                   let error = humanText(errorDict["message"] as? String) {
+                    return error
                 }
                 if dict["ok"] as? Bool == false {
                     return "操作未能完成。"
@@ -364,7 +370,7 @@ struct ChatToolDetailSheet: View {
             }
             if let arr = parsed as? [[String: Any]] {
                 if toolName == CrossDeviceToolNames.deviceList {
-                    let names = arr.compactMap { $0["name"] as? String }.filter { !$0.isEmpty }
+                    let names = arr.compactMap { humanText($0["name"] as? String) }
                     if names.isEmpty { return "当前没有在线的已配对设备。" }
                     return "已查到 \(names.count) 台设备：\(names.joined(separator: "、"))"
                 }
@@ -372,7 +378,7 @@ struct ChatToolDetailSheet: View {
             }
             return "操作已完成。"
         }
-        return trimmed
+        return humanText(trimmed) ?? "操作已完成。"
     }
 
     @ViewBuilder private var toolSections: some View {

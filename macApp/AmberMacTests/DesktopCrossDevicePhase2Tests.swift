@@ -185,6 +185,51 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(DesktopSSEParser.backoffSeconds(attempt: 10, jitterUnit: -1.0), 12.0, accuracy: 0.001)
     }
 
+    func testHandoffSSEHintFetchesUnifiedReturnResultWithAttachments() async throws {
+        let suite = "mac.handoff.sse.hint.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = DesktopCloudSelfStore(
+            settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            autoStartDeviceToolLoop: false
+        )
+        let owner = UUID().uuidString
+        let item = DesktopUnifiedHandoffItem(
+            id: "return-1", kind: "return_result", targetConversationId: owner,
+            summary: "已经完成", messages: [.init(role: "assistant", text: "这是完成结果", attachments: [
+                .init(relayId: "relay-1", mimeType: "application/pdf", name: "报告.pdf")
+            ])], sourceDeviceId: "phone", sourceDeviceName: "iPhone", sourcePlatform: "ios",
+            createdAtMs: 1_000, expiresAtMs: 9_999_999_999_000
+        )
+        let response = try JSONSerialization.data(withJSONObject: [
+            "items": [try JSONSerialization.jsonObject(with: JSONEncoder().encode(item))]
+        ])
+        ApprovalStubURLProtocol.setHandler { request in
+            if request.url?.path == "/v2/handoff/latest" { return (200, response) }
+            return (404, Data())
+        }
+        defer { ApprovalStubURLProtocol.setHandler(nil) }
+        store.client = DesktopCloudClient(
+            addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", token: "test-token",
+            protocolClasses: [ApprovalStubURLProtocol.self]
+        )
+        var results: [DesktopUnifiedHandoffItem] = []
+        store.activeReturnResultHandoffHandler = {
+            results.append($0)
+            return false
+        }
+        store.activeIncomingHandoffAutoAcceptor = { _ in
+            XCTFail("Return result must not enter the current conversation")
+            return false
+        }
+        let hint = #"{"type":"handoff.created","payload":{"id":"return-1","sourceDeviceId":"phone","targetPlatform":"macos"}}"#
+        await store.handleSSEFrame(.init(id: "1", event: "handoff.created", data: hint))
+        XCTAssertEqual(results.map(\.targetConversationId), [owner])
+        XCTAssertEqual(results.first?.resolvedMessages.first?.attachments?.first?.relayId, "relay-1")
+    }
+
     func testSSEFrameDispatchAndZeroBodyNotifications() async throws {
         let suite = "amber.xdev2.sse.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

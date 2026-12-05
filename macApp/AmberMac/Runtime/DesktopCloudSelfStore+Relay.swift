@@ -725,12 +725,12 @@ import Foundation
                     if att.mimeType.lowercased().hasPrefix("image/"), let path = resolvedPath, !path.isEmpty {
                         images.append(DesktopMessageImage(url: path, name: att.name, title: att.name))
                     } else if let path = resolvedPath, !path.isEmpty {
-                        fileLines.append("📎 \(att.name)（\(path)）")
+                        fileLines.append(Self.crossDeviceFileReference(name: att.name, path: path))
                     } else {
                         fileLines.append("📎 \(att.name)")
                     }
                 }
-                var body = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                var body = DesktopToolHumanDetailFormatter.remoteAssistantBody(detail, toolName: CrossDeviceToolNames.delegateTo)
                 if body.isEmpty {
                     body = outcome == nil || outcome == "completed"
                         ? (images.isEmpty && fileLines.isEmpty ? "已在\(label)完成处理。" : "已在\(label)完成处理，附带结果如下。")

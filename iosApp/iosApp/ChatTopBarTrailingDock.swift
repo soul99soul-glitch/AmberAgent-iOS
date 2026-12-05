@@ -250,14 +250,7 @@ struct ChatTopBarTrailingDock: View {
     private var dockButtonContent: some View {
         let diameter = ChatTopBarLayout.toolbarButtonDiameter
         if case .dewdrop(.clipboard) = state {
-            PasteButton(payloadType: String.self) { strings in
-                onPasteClipboard(strings)
-            }
-            .labelStyle(.iconOnly)
-            .buttonStyle(.plain)
-            .buttonBorderShape(.circle)
-            .tint(.clear)
-            .foregroundStyle(symbolTint)
+            clipboardButton
             .frame(width: diameter, height: diameter)
             .clipShape(Circle())
             .modifier(ChatTopBarDockGlass(tint: dockTint, diameter: diameter))
@@ -305,6 +298,23 @@ struct ChatTopBarTrailingDock: View {
             .accessibilityLabel(accessibilityLabel)
             .accessibilityHint(accessibilityHint)
             .accessibilityIdentifier("topbar-dock")
+        }
+    }
+
+    @ViewBuilder
+    private var clipboardButton: some View {
+        let button = PasteButton(payloadType: String.self) { strings in
+            onPasteClipboard(strings)
+        }
+        .labelStyle(.iconOnly)
+        .buttonBorderShape(.circle)
+        if #available(iOS 26.0, *) {
+            button
+                .buttonStyle(.plain)
+                .tint(.clear)
+                .foregroundStyle(symbolTint)
+        } else {
+            button.tint(symbolTint)
         }
     }
 

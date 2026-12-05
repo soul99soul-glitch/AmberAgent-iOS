@@ -278,10 +278,14 @@ extension MacGatewayStore {
                 crossDeviceEventStreamFallbackTimerTask?.cancel()
                 crossDeviceEventStreamFallbackTimerTask = nil
                 crossDeviceEventStreamState = .connected
-                stopForegroundCrossDeviceInboxPolling()
+                if deviceEventsPollSupported {
+                    stopForegroundCrossDeviceInboxPolling()
+                } else {
+                    startForegroundCrossDeviceInboxPolling()
+                }
                 stopCloudDialoguePolling()
                 await deviceToolLoop.pauseLongPollForEventStream()
-                await inboxPoll?.value
+                if deviceEventsPollSupported { await inboxPoll?.value }
                 await dialoguePoll?.value
                 guard !Task.isCancelled, crossDeviceEventStreamGeneration == generation else { return }
                 if needsCatchUp {
@@ -489,7 +493,13 @@ extension MacGatewayStore {
             await activeCrossDeviceCardStatusUpdater?("approval:\(resolved.id)", mappedStatus, resolved.conversationId ?? envelope.conversationId)
 
         case "handoff.created":
-            guard var item = try? decoder.decode(IOSHandoffItem.self, from: envelope.payloadData) else { return }
+            // Cloud SSE can carry only an ID. The handoff DTO supplies defaults for missing fields.
+            let payload = try? JSONSerialization.jsonObject(with: envelope.payloadData) as? [String: Any]
+            guard payload?["expiresAtMs"] is NSNumber,
+                  var item = try? decoder.decode(IOSHandoffItem.self, from: envelope.payloadData) else {
+                await refreshIncomingHandoffs()
+                return
+            }
             item.endpointRole = endpointRole
             item.pairingDeviceId = connection.deviceId
             if item.isReturnResult {
@@ -730,10 +740,12 @@ extension MacGatewayStore {
         var bodyParts: [String] = []
         let primaryText = detailLines.isEmpty ? summaryText : detailLines.joined(separator: "\n\n")
         if !primaryText.isEmpty {
-            bodyParts.append(primaryText)
+            bodyParts.append(Self.isStructuredCrossDeviceResult(primaryText)
+                ? ChatToolDetailSheet.humanizedOutputSummary(toolName: CrossDeviceToolNames.handoffToDevice, rawOutput: primaryText, failureReason: nil)
+                : primaryText)
         }
         bodyParts.append(contentsOf: nonImageAttachmentLines)
-        let finalText = bodyParts.joined(separator: "\n\n")
+        let finalText = IOSCredentialRedactor.redactCredentials(bodyParts.joined(separator: "\n\n"))
         let sourceName = item.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "另一台设备"
             : item.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -746,6 +758,7 @@ extension MacGatewayStore {
                 finalText.isEmpty ? "已从 \(sourceName) 带回结果。" : finalText,
                 sourceName,
                 imageDataURLs,
+                downloadedAttachments.filter { !$0.mimeType.lowercased().hasPrefix("image/") },
                 targetConvId
             )
         } else if let inserter = activeCrossDeviceCardInserter {

@@ -639,6 +639,10 @@ extension DesktopWorkspace {
                     executeVoiceCall: executeVoiceCall,
                     executeRelayTool: executeRelayTool,
                     resolveEgressTarget: resolveEgressTarget,
+                    currentPairedDeviceIDs: { [weak self] in
+                        guard let store = self?.cloudSelf, let selfID = store.connection?.deviceId else { return [] }
+                        return Set(store.pairedDevicesCapabilities.map(\.deviceId)).subtracting([selfID])
+                    },
                     onlineDevicesForToolSpecs: cloudSelf?.pairedDevicesCapabilities ?? []
                 )
             )
@@ -779,14 +783,18 @@ extension DesktopWorkspace {
             }
             clearTask(token: completedToken, conversationID: conversationID)
             if let greetId = active.autoGreetContinuityId {
-                inFlightAutoGreetKeys.remove(Self.autoGreetLockKey(conversationID: conversationID, continuityId: greetId))
                 let producedText = finalAssistant?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                if (terminal == .complete && producedText) || terminal == .cancelled {
-                    DesktopContinuityContextRecord.markAutoGreeted(
-                        continuityId: greetId,
-                        for: conversationID,
-                        defaults: cloudSelf?.defaults ?? .standard
-                    )
+                Task {
+                    await writer?.value
+                    inFlightAutoGreetKeys.remove(Self.autoGreetLockKey(conversationID: conversationID, continuityId: greetId))
+                    if (terminal == .complete && producedText && !unsavedConversationIDs.contains(conversationID))
+                        || terminal == .cancelled {
+                        DesktopContinuityContextRecord.markAutoGreeted(
+                            continuityId: greetId,
+                            for: conversationID,
+                            defaults: cloudSelf?.defaults ?? .standard
+                        )
+                    }
                 }
             }
             handleBotTurnFinished(
@@ -834,17 +842,8 @@ extension DesktopWorkspace {
             if terminal == .complete && !generatingConversationIDs.contains(conversationID) {
                 scheduleAutomaticCompaction(owner: conversationID)
             }
-            if terminal == .complete, selectedID == conversationID {
-                schedulePassiveCheckpoint(for: conversationID)
-            }
-            if !hasPendingSupplement, !hasPendingNewTask,
-               !generatingConversationIDs.contains(conversationID),
-               let pendingGreet = pendingAutoGreetByConversation.removeValue(forKey: conversationID) {
-                triggerHandoffAutoGreet(
-                    conversationID: conversationID,
-                    continuityId: pendingGreet.continuityId,
-                    sourceDeviceName: pendingGreet.sourceDeviceName
-                )
+            if !hasPendingSupplement, !hasPendingNewTask {
+                dispatchPendingHandoffAutoGreetIfIdle(for: conversationID)
             }
         } else if checkpoint, Date().timeIntervalSince(active.lastCheckpoint) >= 1 {
             active.lastCheckpoint = Date()
@@ -1359,6 +1358,16 @@ extension DesktopWorkspace {
         return true
     }
 
+    func dispatchPendingHandoffAutoGreetIfIdle(for conversationID: UUID) {
+        guard !generatingConversationIDs.contains(conversationID), !hasBackgroundWriter(conversationID),
+              let pending = pendingAutoGreetByConversation.removeValue(forKey: conversationID) else { return }
+        triggerHandoffAutoGreet(
+            conversationID: conversationID,
+            continuityId: pending.continuityId,
+            sourceDeviceName: pending.sourceDeviceName
+        )
+    }
+
     func activeTaskStatusForContinuity(conversationID: UUID) -> (status: String, label: String?) {
         if let approvalTask = agentTasks.records.first(where: { $0.conversationID == conversationID && $0.approval != nil }) {
             let label = approvalTask.approval?.name ?? approvalTask.title
@@ -1593,29 +1602,24 @@ extension DesktopWorkspace {
         switchToChatSurface: Bool = false
     ) async -> UUID? {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
-        guard handoff.expiresAtMs > nowMs else { return nil }
+        guard !handoff.isReturnResult, handoff.expiresAtMs > nowMs else { return nil }
         guard inFlightHandoffAcceptIds.insert(handoff.id).inserted else { return nil }
         defer { inFlightHandoffAcceptIds.remove(handoff.id) }
 
-        guard let targetID = resolveHandoffTargetConversationID(switchToChatSurface: switchToChatSurface),
-              let convIndex = conversations.firstIndex(where: { $0.id == targetID }) else {
-            return nil
+        let defaults = cloudSelf?.defaults ?? .standard
+        let deviceID = cloudSelf?.connection?.deviceId
+        let continuityId = DesktopContinuityContextRecord.handoffContinuityID(handoff.id)
+        let markerCardId = "handoff:continued:\(handoff.id)"
+        if let owner = conversations.first(where: { conversation in
+            conversation.messages.contains { $0.crossDeviceCard?.cardId == markerCardId }
+        }), CrossDeviceInboxCardHistory.hasAcceptedHandoff(handoff.id, defaults: defaults, deviceId: deviceID)
+            || DesktopContinuityContextRecord.record(for: owner.id, defaults: defaults)?.continuityId == continuityId {
+            _ = await cloudSelf?.dismissUnifiedIncomingHandoff(id: handoff.id)
+            return owner.id
         }
 
-        let defaults = cloudSelf?.defaults ?? .standard
-        let continuityId = DesktopContinuityContextRecord.handoffContinuityID(handoff.id)
-        // Idempotent re-entry check: same continuityId already accepted into this conversation.
-        if let existing = DesktopContinuityContextRecord.record(for: targetID, defaults: defaults),
-           existing.continuityId == continuityId {
-            _ = await cloudSelf?.dismissUnifiedIncomingHandoff(id: handoff.id)
-            if autoGreet && !existing.autoGreeted {
-                triggerHandoffAutoGreet(
-                    conversationID: targetID,
-                    continuityId: continuityId,
-                    sourceDeviceName: existing.sourceDeviceName
-                )
-            }
-            return targetID
+        guard let targetID = resolveHandoffTargetConversationID(switchToChatSurface: switchToChatSurface) else {
+            return nil
         }
 
         let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1674,7 +1678,6 @@ extension DesktopWorkspace {
             summaryText = summaryText.isEmpty ? note : "\(summaryText)\n\(note)"
         }
 
-        let markerCardId = "handoff:continued:\(handoff.id)"
         let markerCard = CrossDeviceCard(
             kind: .handoff,
             cardId: markerCardId,
@@ -1744,13 +1747,10 @@ extension DesktopWorkspace {
         )
         DesktopContinuityContextRecord.save(continuityRecord, for: targetID, defaults: defaults)
 
-        // Delete cloud handoff and clear banner/candidates only after local persistence succeeded.
-        if let store = cloudSelf {
-            _ = await store.dismissUnifiedIncomingHandoff(id: handoff.id)
-            store.incomingHandoffs.removeAll { $0.id == handoff.id }
-        }
+        CrossDeviceInboxCardHistory.recordAcceptedHandoff(
+            handoff.id, expiresAtMs: handoff.expiresAtMs, defaults: defaults, deviceId: deviceID
+        )
         updateCrossDeviceCardStatus(cardId: "handoff:in:\(handoff.id)", status: .done, conversationID: targetID)
-        _ = convIndex
 
         if autoGreet {
             triggerHandoffAutoGreet(
@@ -1758,6 +1758,9 @@ extension DesktopWorkspace {
                 continuityId: continuityId,
                 sourceDeviceName: sourceName
             )
+        }
+        if cloudSelf?.connection?.deviceId == deviceID {
+            _ = await cloudSelf?.dismissUnifiedIncomingHandoff(id: handoff.id)
         }
         return targetID
     }
@@ -1787,16 +1790,8 @@ extension DesktopWorkspace {
             conversationId: checkpointConvId,
             updatedAtMs: checkpoint.updatedAtMs
         )
-        if let existing = DesktopContinuityContextRecord.record(for: targetID, defaults: store.defaults),
-           existing.continuityId == continuityId {
+        if DesktopContinuityContextRecord.record(for: targetID, defaults: store.defaults)?.continuityId == continuityId {
             store.dismissPeerSessionCheckpoint(checkpoint)
-            if autoGreet && !existing.autoGreeted {
-                triggerHandoffAutoGreet(
-                    conversationID: targetID,
-                    continuityId: continuityId,
-                    sourceDeviceName: existing.sourceDeviceName
-                )
-            }
             return targetID
         }
 
@@ -1903,7 +1898,13 @@ extension DesktopWorkspace {
         }
         guard let index = conversations.firstIndex(where: { $0.id == targetID }) else { return false }
         if conversations[index].messages.contains(where: { $0.remoteResultID == resultID }) {
-            return true
+            await persistence?.value
+            guard let current = conversations.first(where: { $0.id == targetID }) else { return false }
+            if unsavedConversationIDs.contains(targetID) {
+                persist(current)
+                await persistence?.value
+            }
+            return !unsavedConversationIDs.contains(targetID)
         }
         let message = DesktopMessage.remoteAssistantReply(
             resultID: resultID,
@@ -1947,12 +1948,11 @@ extension DesktopWorkspace {
                         if !path.isEmpty { savedPath = path }
                     }
                 }
-                if resolvedMime.lowercased().hasPrefix("image/"), let savedPath {
+                guard let savedPath else { return false }
+                if resolvedMime.lowercased().hasPrefix("image/") {
                     images.append(DesktopMessageImage(url: savedPath, name: reference.name, title: reference.name))
-                } else if let savedPath {
-                    fileLines.append("📎 \(reference.name)（\(savedPath)）")
                 } else {
-                    fileLines.append("📎 \(reference.name)")
+                    fileLines.append(DesktopCloudSelfStore.crossDeviceFileReference(name: reference.name, path: savedPath))
                 }
             }
         }
@@ -1960,7 +1960,10 @@ extension DesktopWorkspace {
         let detailLines = handoff.resolvedMessages
             .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        var body = detailLines.isEmpty ? handoff.summary.trimmingCharacters(in: .whitespacesAndNewlines) : detailLines.joined(separator: "\n\n")
+        var body = DesktopToolHumanDetailFormatter.remoteAssistantBody(
+            detailLines.isEmpty ? handoff.summary : detailLines.joined(separator: "\n\n"),
+            toolName: CrossDeviceToolNames.handoffToDevice
+        )
         if !fileLines.isEmpty {
             let filesSection = fileLines.joined(separator: "\n")
             body = body.isEmpty ? filesSection : "\(body)\n\n\(filesSection)"

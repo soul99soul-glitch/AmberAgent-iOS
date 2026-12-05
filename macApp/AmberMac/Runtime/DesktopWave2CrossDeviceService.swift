@@ -390,6 +390,24 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
         continuity = try c.decodeIfPresent(HandoffContinuityPacket.self, forKey: .continuity)
     }
 
+    var legacyDisplayItem: HandoffItem {
+        HandoffItem(
+            id: id,
+            conversationId: sourceConversationId ?? conversationId ?? "",
+            host: host,
+            title: title,
+            summary: summary,
+            recentMessages: resolvedMessages.map { HandoffRecentMessage(role: $0.role, text: $0.text) },
+            sourceDeviceId: sourceDeviceId,
+            sourceDeviceName: sourceDeviceName,
+            sourcePlatform: sourcePlatform,
+            targetDeviceId: targetDeviceId,
+            createdAtMs: createdAtMs,
+            expiresAtMs: expiresAtMs,
+            continuity: continuity
+        )
+    }
+
     var resolvedMessages: [CrossDeviceHandoffMessage] {
         if let messages, !messages.isEmpty { return messages }
         return recentMessages.map { CrossDeviceHandoffMessage(role: $0.role, text: $0.text) }
@@ -624,27 +642,39 @@ extension DesktopCloudSelfStore {
     }
 
     func refreshIncomingHandoffs() async {
-        guard let client = activeCloudClient else { return }
+        guard let client = activeCloudClient, !Task.isCancelled else { return }
         handoffRefreshGeneration += 1
         let generation = handoffRefreshGeneration
         do {
-            let list = try await client.fetchLatestHandoffs(since: 0)
-            guard activeCloudClient === client, handoffRefreshGeneration == generation else { return }
+            let items = try await client.fetchUnifiedHandoffs()
+            guard activeCloudClient === client, handoffRefreshGeneration == generation, !Task.isCancelled else { return }
             let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
-            var remaining: [HandoffItem] = []
-            for item in list.items {
-                if item.expiresAtMs > nowMs,
-                   let autoAccept = activeIncomingHandoffAutoAcceptor,
-                   await autoAccept(DesktopUnifiedHandoffItem(legacy: item)) {
-                    guard activeCloudClient === client else { return }
-                    continue
+            let current = items.filter { $0.expiresAtMs > nowMs }.sorted { $0.createdAtMs < $1.createdAtMs }
+            unifiedIncomingHandoffs = current.filter { !$0.isReturnResult }
+            incomingHandoffs = unifiedIncomingHandoffs.map(\.legacyDisplayItem)
+            for item in current {
+                guard activeCloudClient === client, !Task.isCancelled else { return }
+                if item.isReturnResult {
+                    if let handler = activeReturnResultHandoffHandler, await handler(item),
+                       activeCloudClient === client {
+                        _ = await dismissUnifiedIncomingHandoff(id: item.id)
+                    }
+                } else {
+                    _ = await autoAcceptIncomingHandoff(item)
                 }
-                remaining.append(item)
             }
-            incomingHandoffs = remaining
         } catch {
             _ = handleWave2Error(error, for: client)
         }
+    }
+
+    @discardableResult
+    func autoAcceptIncomingHandoff(_ item: DesktopUnifiedHandoffItem) async -> Bool {
+        if CrossDeviceInboxCardHistory.hasAcceptedHandoff(item.id, defaults: defaults, deviceId: connection?.deviceId) {
+            return await dismissUnifiedIncomingHandoff(id: item.id)
+        }
+        guard let accept = activeIncomingHandoffAutoAcceptor else { return false }
+        return await accept(item)
     }
 
     @discardableResult
@@ -1100,7 +1130,7 @@ extension DesktopCloudSelfStore {
                     }
                     let cardId = "handoff:in:\(item.id)"
                     guard cardHistory[cardId] == nil else { continue }
-                    if let autoAccept = activeIncomingHandoffAutoAcceptor, await autoAccept(item) {
+                    if await autoAcceptIncomingHandoff(item) {
                         guard activeCloudClient === client, !Task.isCancelled else { return false }
                         cardHistory[cardId] = item.expiresAtMs
                         incomingHandoffs.removeAll { $0.id == item.id }
@@ -1176,26 +1206,26 @@ extension DesktopCloudSelfStore {
 
     func startForegroundCrossDeviceInboxPolling() {
         // §2.2: When SSE is connected, stop redundant 10s inbox polling.
-        if sseState == .connected {
+        if sseState == .connected && deviceEventsSupported {
             stopForegroundCrossDeviceInboxPolling()
             return
         }
         guard crossDeviceInboxPollingTask == nil else { return }
         crossDeviceInboxPollingTask = Task { @MainActor [weak self] in
             while let self, !Task.isCancelled {
-                if self.sseState == .connected { break }
-                await self.pollDelegatedResults()
-                if self.activeCloudClient != nil {
+                if self.sseState != .connected {
+                    await self.pollDelegatedResults()
                     if self.cloudFeatureAvailability.crossDeviceInboxSupported {
                         _ = await self.pollCrossDeviceInboxOnce()
                     } else {
                         await self.refreshPendingCrossDeviceApprovals()
-                        await self.refreshIncomingHandoffs()
                     }
+                }
+                if !self.deviceEventsSupported || !self.cloudFeatureAvailability.crossDeviceInboxSupported {
+                    await self.refreshIncomingHandoffs()
                 }
                 try? await Task.sleep(for: .seconds(10))
             }
-            if let self { self.crossDeviceInboxPollingTask = nil }
         }
     }
 
@@ -1222,6 +1252,9 @@ extension DesktopCloudSelfStore {
                 } catch DesktopCloudError.notFound {
                     guard let self, self.activeCloudClient === client, !Task.isCancelled else { break }
                     self.deviceEventsSupported = false
+                    if NSApp?.isActive == true {
+                        self.startForegroundCrossDeviceInboxPolling()
+                    }
                     break
                 } catch {
                     guard let self, self.activeCloudClient === client, !Task.isCancelled else { break }
@@ -1347,6 +1380,20 @@ extension DesktopCloudSelfStore {
             guard let self, !Task.isCancelled else { return }
             _ = await self.uploadPassiveSessionCheckpoint(request)
         }
+    }
+
+    nonisolated static func crossDeviceFileReference(name: String, path: String) -> String {
+        let file = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let mediaRoot = base.appendingPathComponent("AmberMacCrossDeviceMedia", isDirectory: true).resolvingSymlinksInPath()
+        let label = IOSCredentialRedactor.redactCredentials(name)
+            .components(separatedBy: .newlines).joined(separator: " ")
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "[", with: "\\[")
+            .replacingOccurrences(of: "]", with: "\\]")
+        guard file.path.hasPrefix(mediaRoot.path + "/") else { return "📎 \(label)" }
+        return "📎 [\(label)](<\(file.absoluteString)>)"
     }
 
     nonisolated static func persistCrossDeviceMedia(data: Data, mimeType: String, preferredName: String) -> String {

@@ -130,15 +130,28 @@ struct DesktopBoardView: View {
     }
 
     private func approvalBlock(_ item: AmberControl.BoardItem, _ approval: AmberControl.BoardItem.Approval) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let isCrossDevice = DesktopToolRegistry.fullAutonomousCrossDeviceTools.contains(approval.tool)
+        let arguments = fullArguments(item, approval) ?? approval.detail ?? ""
+        let title = isCrossDevice
+            ? DesktopToolHumanDetailFormatter.humanTitle(for: approval.tool, arguments: arguments)
+            : approval.tool
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text(approval.tool).font(.system(size: 12, design: .monospaced)).foregroundStyle(DesktopTheme.ink)
+                Text(title).font(.system(size: 12)).foregroundStyle(DesktopTheme.ink)
                 if approval.highRisk {
                     Text("高风险").font(.system(size: 11, weight: .medium)).foregroundStyle(DesktopTheme.danger)
                 }
             }
             // High risk is approvable here because the full call is on screen, as in DesktopToolApprovalCard.
-            if approval.highRisk, let full = fullArguments(item, approval) {
+            if isCrossDevice {
+                let details = DesktopToolHumanDetailFormatter.humanDetailItems(for: approval.tool, arguments: arguments)
+                ForEach(details.indices, id: \.self) { index in
+                    let detail = details[index]
+                    Text("\(detail.label)：\(detail.value)").font(.system(size: 11))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                        .textSelection(.enabled)
+                }
+            } else if approval.highRisk, let full = fullArguments(item, approval) {
                 ScrollView {
                     Text(full).font(.system(size: 11, design: .monospaced)).foregroundStyle(DesktopTheme.inkSecondary)
                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)

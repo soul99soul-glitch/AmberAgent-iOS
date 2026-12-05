@@ -215,13 +215,21 @@ struct AppShell: View {
         store.activeCrossDeviceCardInserter = { [chatViewModel] card, conversationId in
             await chatViewModel.appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: conversationId)
         }
-        let assistantInserter: @MainActor (String, String, String, [String], String?) async -> Bool = { [chatViewModel] dedupeKey, text, sourceLabel, imageDataURLs, conversationId in
+        let assistantInserter: @MainActor (String, String, String, [String], [CrossDeviceCardAttachment], String?) async -> Bool = { [chatViewModel] dedupeKey, text, sourceLabel, imageDataURLs, files, conversationId in
             let images = imageDataURLs.map { UIMessagePart.Image(url: $0, metadata: nil) }
+            let documents = files.compactMap { file -> UIMessagePart.Document? in
+                guard let path = file.localPath else { return nil }
+                return UIMessagePart.Document(
+                    url: URL(fileURLWithPath: path).absoluteString,
+                    fileName: file.name, mime: file.mimeType, metadata: nil
+                )
+            }
             return await chatViewModel.appendOrUpdateAttributedAssistantMessage(
                 dedupeKey: dedupeKey,
                 text: text,
                 sourceLabel: sourceLabel,
                 images: images,
+                documents: documents,
                 targetConversationIdHex: conversationId
             )
         }
