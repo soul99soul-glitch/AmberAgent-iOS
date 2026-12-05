@@ -616,9 +616,129 @@ struct CloudManualSearchSheet: View {
     }
 }
 
+// MARK: - Reusable Provider & Model Pool Pickers
+
+struct CloudPoolPickerRowLabel: View {
+    let title: String
+    let value: String
+    let truncation: Text.TruncationMode
+    var horizontalPadding: CGFloat = 16
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            Text(verbatim: title)
+                .font(.body)
+                .foregroundStyle(AmberTheme.foreground)
+                .fixedSize(horizontal: true, vertical: false)
+
+            if !dynamicTypeSize.isAccessibilitySize {
+                Spacer(minLength: 12)
+            }
+
+            HStack(spacing: 6) {
+                Text(verbatim: value)
+                    .font(.subheadline)
+                    .foregroundStyle(AmberTheme.foreground)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                    .truncationMode(truncation)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(AmberTheme.muted2)
+                    .fixedSize()
+            }
+        }
+        .frame(minHeight: 50)
+        .padding(.horizontal, horizontalPadding)
+        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 8 : 0)
+        .contentShape(Rectangle())
+    }
+}
+
+struct CloudProviderPoolPickerRow: View {
+    let providers: [IOSCloudProviderExportItem]
+    let selectedProviderId: String?
+    var horizontalPadding: CGFloat = 16
+    let onSelect: (IOSCloudProviderExportItem) -> Void
+
+    private var selectedProvider: IOSCloudProviderExportItem? {
+        providers.first { $0.providerId == selectedProviderId }
+    }
+
+    var body: some View {
+        let currentName = selectedProvider?.name ?? macGatewayL("选择")
+        Menu {
+            ForEach(providers) { provider in
+                Button {
+                    onSelect(provider)
+                } label: {
+                    HStack {
+                        Text(verbatim: provider.name)
+                        if selectedProviderId == provider.providerId {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            CloudPoolPickerRowLabel(
+                title: macGatewayL("服务商"),
+                value: currentName,
+                truncation: .tail,
+                horizontalPadding: horizontalPadding
+            )
+        }
+    }
+}
+
+struct CloudModelPoolPickerRow: View {
+    let provider: IOSCloudProviderExportItem
+    let selectedModelUuid: String?
+    var horizontalPadding: CGFloat = 16
+    let onSelect: (IOSCloudProviderExportItem.ChatModel) -> Void
+
+    private var selectedModel: IOSCloudProviderExportItem.ChatModel? {
+        provider.chatModels.first { $0.uuid == selectedModelUuid } ?? provider.chatModels.first
+    }
+
+    var body: some View {
+        let current = selectedModel?.displayName ?? macGatewayL("选择")
+        Menu {
+            ForEach(provider.chatModels) { model in
+                Button {
+                    onSelect(model)
+                } label: {
+                    HStack {
+                        let menuLabel = model.displayName == model.modelId
+                            ? model.modelId
+                            : "\(model.displayName) (\(model.modelId))"
+                        Text(verbatim: menuLabel)
+                        if selectedModel?.uuid == model.uuid {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            CloudPoolPickerRowLabel(
+                title: macGatewayL("模型"),
+                value: current,
+                truncation: .middle,
+                horizontalPadding: horizontalPadding
+            )
+        }
+    }
+}
+
 // MARK: - Background Lookup Model Sheet
 
 struct CloudBackgroundLookupSheet: View {
+    let localProviders: [IOSCloudProviderExportItem]
+    let preferredProviderId: String?
     let remote: IOSCloudConfigSnapshot?
     let latestRemote: IOSCloudConfigSnapshot?
     let isLoadingRemote: Bool
@@ -626,17 +746,17 @@ struct CloudBackgroundLookupSheet: View {
     let importing: Bool
     let onReview: () -> Void
     let onRefresh: () -> Void
-    let onApply: (IOSCloudConfigBundle.BackgroundLookupSection, Int?) -> Void
+    let onApply: (IOSCloudBackgroundLookupEditState.Selection, Int?) -> Void
     @Environment(\.dismiss) private var dismiss
 
     @State private var targetMode: IOSCloudConfigBundle.BackgroundLookupSection.Mode
-    @State private var provider: String
-    @State private var modelId: String
-    @State private var baseUrl: String
-    @State private var apiKey = ""
+    @State private var selectedProviderId: String?
+    @State private var selectedModelUuid: String?
     @State private var hasEditedFields = false
 
     init(
+        localProviders: [IOSCloudProviderExportItem],
+        preferredProviderId: String?,
         remote: IOSCloudConfigSnapshot?,
         latestRemote: IOSCloudConfigSnapshot?,
         isLoadingRemote: Bool,
@@ -644,8 +764,10 @@ struct CloudBackgroundLookupSheet: View {
         importing: Bool,
         onReview: @escaping () -> Void,
         onRefresh: @escaping () -> Void,
-        onApply: @escaping (IOSCloudConfigBundle.BackgroundLookupSection, Int?) -> Void
+        onApply: @escaping (IOSCloudBackgroundLookupEditState.Selection, Int?) -> Void
     ) {
+        self.localProviders = localProviders
+        self.preferredProviderId = preferredProviderId
         self.remote = remote
         self.latestRemote = latestRemote
         self.isLoadingRemote = isLoadingRemote
@@ -654,18 +776,24 @@ struct CloudBackgroundLookupSheet: View {
         self.onReview = onReview
         self.onRefresh = onRefresh
         self.onApply = onApply
-        let seed = (remote ?? latestRemote)?.backgroundLookup
+
+        let seedSnapshot = remote ?? latestRemote
+        let seedLookup = seedSnapshot?.backgroundLookup
         let initialMode: IOSCloudConfigBundle.BackgroundLookupSection.Mode =
-            seed?.effectiveStatus == .dedicated ? .dedicated : .followMain
-        let normalizedProvider = seed.flatMap {
-            IOSCloudConfigWire.normalizedBackgroundLookupProvider($0.provider).nilIfBlank
-        } ?? "deepseek"
+            seedLookup?.effectiveStatus == .dedicated ? .dedicated : .followMain
+        let supported = seedLookup?.supportedProviders ?? IOSCloudConfigWire.defaultBackgroundLookupProviders
+        let eligible = IOSCloudBackgroundLookupEditState.eligibleProviders(
+            from: localProviders,
+            supportedProviders: supported
+        )
+        let initial = IOSCloudBackgroundLookupEditState.initialSelection(
+            remote: seedSnapshot,
+            eligibleProviders: eligible,
+            preferredProviderId: preferredProviderId
+        )
         _targetMode = State(initialValue: initialMode)
-        _provider = State(initialValue: normalizedProvider)
-        _modelId = State(initialValue: seed?.modelId ?? "deepseek-chat")
-        _baseUrl = State(initialValue: seed?.baseUrl.isEmpty == false
-            ? (seed?.baseUrl ?? "")
-            : IOSCloudConfigWire.defaultBackgroundLookupBaseUrl(for: normalizedProvider))
+        _selectedProviderId = State(initialValue: initial.providerId)
+        _selectedModelUuid = State(initialValue: initial.modelUuid)
     }
 
     private var effectiveRemote: IOSCloudConfigSnapshot? {
@@ -681,24 +809,31 @@ struct CloudBackgroundLookupSheet: View {
     }
 
     private var supportedProviders: [String] {
-        let base = remoteLookup?.supportedProviders ?? IOSCloudConfigWire.defaultBackgroundLookupProviders
-        var ordered: [String] = []
-        for item in base {
-            let normalized = IOSCloudConfigWire.normalizedBackgroundLookupProvider(item)
-            if !ordered.contains(normalized) { ordered.append(normalized) }
-        }
-        if !ordered.contains(provider) { ordered.append(provider) }
-        return ordered
+        remoteLookup?.supportedProviders ?? IOSCloudConfigWire.defaultBackgroundLookupProviders
+    }
+
+    private var eligibleProviders: [IOSCloudProviderExportItem] {
+        IOSCloudBackgroundLookupEditState.eligibleProviders(
+            from: localProviders,
+            supportedProviders: supportedProviders
+        )
+    }
+
+    private var selectedProvider: IOSCloudProviderExportItem? {
+        eligibleProviders.first { $0.providerId == selectedProviderId } ?? eligibleProviders.first
+    }
+
+    private var selectedModel: IOSCloudProviderExportItem.ChatModel? {
+        guard let provider = selectedProvider else { return nil }
+        return provider.chatModels.first { $0.uuid == selectedModelUuid } ?? provider.chatModels.first
     }
 
     private var editState: IOSCloudBackgroundLookupEditState {
         IOSCloudBackgroundLookupEditState.evaluate(
             remote: effectiveRemote,
             targetMode: targetMode,
-            provider: provider,
-            modelId: modelId,
-            baseUrl: baseUrl,
-            apiKey: apiKey
+            selectedProvider: selectedProvider,
+            selectedModel: selectedModel
         )
     }
 
@@ -750,17 +885,38 @@ struct CloudBackgroundLookupSheet: View {
                 if remote == nil, let newValue {
                     if !hasEditedFields, let lookup = newValue.backgroundLookup {
                         targetMode = lookup.effectiveStatus == .dedicated ? .dedicated : .followMain
-                        let normalized = IOSCloudConfigWire.normalizedBackgroundLookupProvider(lookup.provider)
-                        if !normalized.isEmpty { provider = normalized }
-                        if !lookup.modelId.isEmpty { modelId = lookup.modelId }
-                        if !lookup.baseUrl.isEmpty { baseUrl = lookup.baseUrl }
+                        let eligible = IOSCloudBackgroundLookupEditState.eligibleProviders(
+                            from: localProviders,
+                            supportedProviders: lookup.supportedProviders
+                        )
+                        let aligned = IOSCloudBackgroundLookupEditState.initialSelection(
+                            remote: newValue,
+                            eligibleProviders: eligible,
+                            preferredProviderId: preferredProviderId
+                        )
+                        selectedProviderId = aligned.providerId
+                        selectedModelUuid = aligned.modelUuid
                     }
                     onReview()
                 }
             }
-            .onChange(of: modelId) { _, _ in hasEditedFields = true }
-            .onChange(of: baseUrl) { _, _ in hasEditedFields = true }
-            .onChange(of: apiKey) { _, _ in hasEditedFields = true }
+            .onChange(of: localProviders) { _, _ in
+                let eligible = eligibleProviders
+                if let currentId = selectedProviderId,
+                   let current = eligible.first(where: { $0.providerId == currentId }) {
+                    if selectedModelUuid == nil || !current.chatModels.contains(where: { $0.uuid == selectedModelUuid }) {
+                        selectedModelUuid = current.defaultModelUuid
+                    }
+                } else {
+                    let aligned = IOSCloudBackgroundLookupEditState.initialSelection(
+                        remote: effectiveRemote,
+                        eligibleProviders: eligible,
+                        preferredProviderId: preferredProviderId
+                    )
+                    selectedProviderId = aligned.providerId
+                    selectedModelUuid = aligned.modelUuid
+                }
+            }
         }
         .presentationDetents([.medium, .large])
     }
@@ -776,17 +932,21 @@ struct CloudBackgroundLookupSheet: View {
                         valueColor: summary.isUnavailable ? .orange : AmberTheme.foreground
                     )
                     if lookup.effectiveStatus == .dedicated {
-                        MacGatewayRowDivider()
+                        let providerName = IOSCloudBackgroundLookupEditState.matchedLocalProviderName(
+                            for: lookup,
+                            in: localProviders
+                        ) ?? IOSCloudConfigWire.backgroundLookupProviderDisplayName(for: lookup.provider)
+                        plainRowDivider
                         statusRow(
                             title: macGatewayL("服务商"),
-                            value: IOSCloudConfigWire.backgroundLookupProviderDisplayName(for: lookup.provider)
+                            value: providerName
                         )
-                        MacGatewayRowDivider()
+                        plainRowDivider
                         statusRow(
                             title: "Base URL",
                             value: IOSCloudConfigWire.displayBaseUrl(provider: lookup.provider, baseUrl: lookup.baseUrl)
                         )
-                        MacGatewayRowDivider()
+                        plainRowDivider
                         statusRow(
                             title: "API Key",
                             value: lookup.apiKeyConfigured ? macGatewayL("已配置") : macGatewayL("未配置")
@@ -801,7 +961,7 @@ struct CloudBackgroundLookupSheet: View {
                         Spacer(minLength: 0)
                     }
                     .frame(minHeight: 50)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 16)
                 }
             }
             if let warning = currentSummary?.warningText {
@@ -821,47 +981,49 @@ struct CloudBackgroundLookupSheet: View {
                         .tag(IOSCloudConfigBundle.BackgroundLookupSection.Mode.dedicated)
                 }
                 .pickerStyle(.segmented)
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 16)
                 .padding(.vertical, 12)
                 .onChange(of: targetMode) { _, _ in
                     hasEditedFields = true
                 }
 
                 if targetMode == .dedicated {
-                    MacGatewayRowDivider()
-                    providerMenu
-                    MacGatewayRowDivider()
-                    CloudConfigFieldRow(
-                        title: macGatewayL("模型"),
-                        text: $modelId,
-                        placeholder: "deepseek-chat",
-                        monospace: true
-                    )
-                    MacGatewayRowDivider()
-                    CloudConfigFieldRow(
-                        title: "Base URL",
-                        text: $baseUrl,
-                        placeholder: IOSCloudConfigWire.defaultBackgroundLookupBaseUrl(for: provider),
-                        monospace: true
-                    )
-                    MacGatewayRowDivider()
-                    CloudConfigFieldRow(
-                        title: editState.canKeepKey
-                            ? macGatewayL("API Key（已配置）")
-                            : "API Key",
-                        text: $apiKey,
-                        placeholder: editState.canKeepKey
-                            ? macGatewayL("已配置，留空表示不改")
-                            : macGatewayL("长按「粘贴」或 ⌘V 填入 API Key"),
-                        monospace: true,
-                        isSecure: true
-                    )
+                    plainRowDivider
+                    if !eligibleProviders.isEmpty {
+                        CloudProviderPoolPickerRow(
+                            providers: eligibleProviders,
+                            selectedProviderId: selectedProvider?.providerId
+                        ) { provider in
+                            selectedProviderId = provider.providerId
+                            selectedModelUuid = provider.defaultModelUuid
+                            hasEditedFields = true
+                        }
+                        if let provider = selectedProvider {
+                            plainRowDivider
+                            CloudModelPoolPickerRow(
+                                provider: provider,
+                                selectedModelUuid: selectedModel?.uuid
+                            ) { model in
+                                selectedModelUuid = model.uuid
+                                hasEditedFields = true
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 12) {
+                            Text(verbatim: macGatewayL("本机暂无云端支持的服务商"))
+                                .font(.subheadline)
+                                .foregroundStyle(AmberTheme.muted)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(minHeight: 50)
+                        .padding(.horizontal, 16)
+                    }
                 }
             }
 
             if targetMode == .dedicated {
                 MacGatewaySectionFooter(
-                    text: macGatewayL("仅用于云端后台补查；API Key 在内存中加密后上传，不回显明文。")
+                    text: macGatewayL("仅用于云端后台补查，自动使用本机服务商配置，Key 加密上传不回显。")
                 )
             } else if currentSummary?.isUnavailable == true {
                 MacGatewaySectionFooter(
@@ -885,8 +1047,8 @@ struct CloudBackgroundLookupSheet: View {
                 isSubmitting: importing,
                 onRefresh: onRefresh
             ) {
-                guard let section = editState.section else { return }
-                onApply(section, readiness.effectiveExpectedRevision)
+                guard let selection = editState.selection else { return }
+                onApply(selection, readiness.effectiveExpectedRevision)
             }
         } else {
             AmberFormGroup {
@@ -902,43 +1064,10 @@ struct CloudBackgroundLookupSheet: View {
         }
     }
 
-    private var providerMenu: some View {
-        Menu {
-            ForEach(supportedProviders, id: \.self) { option in
-                Button {
-                    let oldDefault = IOSCloudConfigWire.defaultBackgroundLookupBaseUrl(for: provider)
-                    let trimmedBase = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-                    provider = option
-                    hasEditedFields = true
-                    if trimmedBase.isEmpty || trimmedBase == oldDefault {
-                        baseUrl = IOSCloudConfigWire.defaultBackgroundLookupBaseUrl(for: option)
-                    }
-                } label: {
-                    HStack {
-                        Text(verbatim: IOSCloudConfigWire.backgroundLookupProviderDisplayName(for: option))
-                        if provider == option {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 12) {
-                Text(verbatim: macGatewayL("服务商"))
-                    .font(.body)
-                    .foregroundStyle(AmberTheme.foreground)
-                Spacer(minLength: 8)
-                Text(verbatim: IOSCloudConfigWire.backgroundLookupProviderDisplayName(for: provider))
-                    .font(.subheadline)
-                    .foregroundStyle(AmberTheme.foreground)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(AmberTheme.muted2)
-            }
-            .frame(minHeight: 52)
-            .padding(.horizontal, 14)
-            .contentShape(Rectangle())
-        }
+    private var plainRowDivider: some View {
+        Divider()
+            .overlay(AmberTheme.borderSoft)
+            .padding(.leading, 16)
     }
 
     private func statusRow(title: String, value: String, valueColor: Color = AmberTheme.muted) -> some View {
@@ -956,7 +1085,7 @@ struct CloudBackgroundLookupSheet: View {
                 .multilineTextAlignment(.trailing)
         }
         .frame(minHeight: 48)
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .accessibilityElement(children: .combine)
     }
 }

@@ -297,7 +297,8 @@ struct IOSCloudConfigActionReadiness: Equatable, Sendable {
         case missingDestinationApiKey
         case missingSearchApiKey(serviceName: String)
         case invalidHttpsBaseUrl
-        case missingBackgroundLookupApiKey
+        case missingBackgroundLookupLocalProviderApiKey
+        case noEligibleBackgroundLookupProvider
     }
 
     var effectiveReviewed: IOSCloudConfigSnapshot?
@@ -347,7 +348,7 @@ struct IOSCloudConfigActionReadiness: Equatable, Sendable {
         }
 
         if let formBlocker {
-            let (reason, step): (String, String) = switch formBlocker {
+            let (reason, step): (String, String?) = switch formBlocker {
             case .noSelection:
                 (
                     macGatewayL("无法继续：尚未勾选任何要导入的模型或搜索配置"),
@@ -373,10 +374,15 @@ struct IOSCloudConfigActionReadiness: Equatable, Sendable {
                     macGatewayL("无法切换：Base URL 必须为合法的 https 地址"),
                     macGatewayL("下一步：请填写以 https:// 开头的服务地址，或留空使用所选服务商默认地址")
                 )
-            case .missingBackgroundLookupApiKey:
+            case .missingBackgroundLookupLocalProviderApiKey:
                 (
-                    macGatewayL("无法切换：尚未填写 API Key"),
-                    macGatewayL("下一步：请在上方「API Key」输入框长按选择「粘贴」（或按 ⌘V）填入 API Key")
+                    macGatewayL("先在本机服务商里配置 Key"),
+                    nil
+                )
+            case .noEligibleBackgroundLookupProvider:
+                (
+                    macGatewayL("本机暂无云端支持的服务商"),
+                    macGatewayL("请先在本机服务商中添加云端支持的服务商与模型")
                 )
             }
             return IOSCloudConfigActionReadiness(
@@ -473,28 +479,120 @@ struct IOSCloudBackgroundLookupSummary: Equatable, Sendable {
 }
 
 /// Evaluates current vs target for the background follow-up model sheet:
-/// hides the primary switch button whenever target matches current, and validates
-/// dedicated inputs before submission.
+/// selects from local configured providers/models supported by the cloud,
+/// hides the switch button whenever target matches current, and never carries raw keys.
 struct IOSCloudBackgroundLookupEditState: Equatable, Sendable {
-    var canKeepKey = false
+    enum Selection: Equatable, Sendable {
+        case followMain
+        case dedicated(providerId: String, modelId: String)
+    }
+
     var isUnchanged: Bool
     var showsSubmitButton: Bool
     var actionTitle: String
     var formBlocker: IOSCloudConfigActionReadiness.FormBlocker?
-    var section: IOSCloudConfigBundle.BackgroundLookupSection?
+    var selection: Selection?
+
+    /// Filters local providers to those accepted by the cloud's `ProactiveL2ModelView.supportedProviders`:
+    /// enabled, non-OAuth, with at least one chat model and a valid HTTPS/default Base URL.
+    /// Providers without a local API Key remain selectable so the UI can guide the user to add a Key locally.
+    static func eligibleProviders(
+        from localProviders: [IOSCloudProviderExportItem],
+        supportedProviders: [String]
+    ) -> [IOSCloudProviderExportItem] {
+        localProviders.filter { provider in
+            provider.enabled
+                && provider.managedAuthLabel == nil
+                && !provider.chatModels.isEmpty
+                && IOSCloudConfigWire.isBackgroundLookupProviderSupported(
+                    provider.kind,
+                    supportedProviders: supportedProviders
+                )
+                && IOSCloudConfigWire.isValidCloudModelBaseUrl(provider.baseUrl)
+        }
+    }
+
+    /// Resolves the friendly local provider name matching the currently effective dedicated cloud lookup model.
+    static func matchedLocalProviderName(
+        for lookup: IOSCloudConfigSnapshot.BackgroundLookup?,
+        in localProviders: [IOSCloudProviderExportItem]
+    ) -> String? {
+        guard let lookup,
+              lookup.effectiveStatus == .dedicated,
+              !lookup.provider.isEmpty,
+              let remoteBaseUrl = IOSCloudConfigWire.normalizedBackgroundLookupBaseUrl(
+                  lookup.baseUrl,
+                  provider: lookup.provider
+              ) else {
+            return nil
+        }
+        let remoteProtocol = IOSCloudConfigWire.backgroundLookupWireProtocol(for: lookup.provider)
+        let ordered = localProviders.filter(\.hasApiKey) + localProviders.filter { !$0.hasApiKey }
+        return ordered.first { provider in
+            provider.managedAuthLabel == nil
+                && IOSCloudConfigWire.backgroundLookupWireProtocol(for: provider.kind.rawValue) == remoteProtocol
+                && IOSCloudConfigWire.normalizedBackgroundLookupBaseUrl(
+                    provider.baseUrl,
+                    provider: provider.kind.rawValue
+                ) == remoteBaseUrl
+        }?.name
+    }
+
+    /// Chooses the initial local provider + model for the dedicated picker:
+    /// 1. Matches the cloud's currently active dedicated endpoint + model when present locally;
+    /// 2. Falls back to the preferred active local provider (if eligible and keyed);
+    /// 3. Falls back to the first eligible keyed provider, then the first eligible provider.
+    static func initialSelection(
+        remote: IOSCloudConfigSnapshot?,
+        eligibleProviders: [IOSCloudProviderExportItem],
+        preferredProviderId: String? = nil
+    ) -> (providerId: String?, modelUuid: String?) {
+        if let lookup = remote?.backgroundLookup,
+           lookup.effectiveStatus == .dedicated,
+           !lookup.provider.isEmpty,
+           !lookup.modelId.isEmpty,
+           let remoteBaseUrl = IOSCloudConfigWire.normalizedBackgroundLookupBaseUrl(
+               lookup.baseUrl,
+               provider: lookup.provider
+           ) {
+            let remoteProtocol = IOSCloudConfigWire.backgroundLookupWireProtocol(for: lookup.provider)
+            let trimmedRemoteModelId = lookup.modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ordered = eligibleProviders.filter(\.hasApiKey) + eligibleProviders.filter { !$0.hasApiKey }
+            for provider in ordered {
+                guard IOSCloudConfigWire.backgroundLookupWireProtocol(for: provider.kind.rawValue) == remoteProtocol,
+                      IOSCloudConfigWire.normalizedBackgroundLookupBaseUrl(
+                          provider.baseUrl,
+                          provider: provider.kind.rawValue
+                      ) == remoteBaseUrl,
+                      let matchedModel = provider.chatModels.first(where: {
+                          $0.modelId.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedRemoteModelId
+                      }) else {
+                    continue
+                }
+                return (provider.providerId, matchedModel.uuid)
+            }
+        }
+
+        if let preferredProviderId,
+           let preferred = eligibleProviders.first(where: { $0.providerId == preferredProviderId && $0.hasApiKey }) {
+            return (preferred.providerId, preferred.defaultModelUuid)
+        }
+        if let firstKeyed = eligibleProviders.first(where: \.hasApiKey) {
+            return (firstKeyed.providerId, firstKeyed.defaultModelUuid)
+        }
+        if let first = eligibleProviders.first {
+            return (first.providerId, first.defaultModelUuid)
+        }
+        return (nil, nil)
+    }
 
     static func evaluate(
         remote: IOSCloudConfigSnapshot?,
         targetMode: IOSCloudConfigBundle.BackgroundLookupSection.Mode,
-        provider: String,
-        modelId: String,
-        baseUrl: String,
-        apiKey: String
+        selectedProvider: IOSCloudProviderExportItem?,
+        selectedModel: IOSCloudProviderExportItem.ChatModel?
     ) -> IOSCloudBackgroundLookupEditState {
         let lookup = remote?.backgroundLookup
-        let trimmedProvider = IOSCloudConfigWire.normalizedBackgroundLookupProvider(provider)
-        let trimmedModelId = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedApiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
         switch targetMode {
         case .followMain:
@@ -506,74 +604,67 @@ struct IOSCloudBackgroundLookupEditState: Equatable, Sendable {
                 showsSubmitButton: !alreadyFollowMain,
                 actionTitle: macGatewayL("切换为跟随主模型"),
                 formBlocker: nil,
-                section: alreadyFollowMain
-                    ? nil
-                    : IOSCloudConfigBundle.BackgroundLookupSection(
-                        mode: .followMain,
-                        credential: .delete
-                    )
+                selection: alreadyFollowMain ? nil : .followMain
             )
 
         case .dedicated:
-            let normalizedBaseUrl = IOSCloudConfigWire.normalizedBackgroundLookupBaseUrl(
-                baseUrl,
-                provider: trimmedProvider
-            )
-            let remoteNormalizedBaseUrl = lookup.flatMap {
-                IOSCloudConfigWire.normalizedBackgroundLookupBaseUrl($0.baseUrl, provider: $0.provider)
+            guard let provider = selectedProvider, let model = selectedModel else {
+                return IOSCloudBackgroundLookupEditState(
+                    isUnchanged: false,
+                    showsSubmitButton: true,
+                    actionTitle: macGatewayL("切换并使用"),
+                    formBlocker: .noEligibleBackgroundLookupProvider,
+                    selection: nil
+                )
             }
-            let canKeepKey = lookup.map {
-                $0.apiKeyConfigured && !$0.baseUrl.isEmpty
-                    && IOSCloudConfigWire.normalizedBackgroundLookupProvider($0.provider) == trimmedProvider
-                    && normalizedBaseUrl != nil && remoteNormalizedBaseUrl == normalizedBaseUrl
+
+            let trimmedModelId = model.modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let targetProtocol = IOSCloudConfigWire.backgroundLookupWireProtocol(for: provider.kind.rawValue)
+            let targetBaseUrl = IOSCloudConfigWire.normalizedBackgroundLookupBaseUrl(
+                provider.baseUrl,
+                provider: provider.kind.rawValue
+            )
+            let alreadySameDedicated = lookup.map { current in
+                current.effectiveStatus == .dedicated
+                    && current.apiKeyConfigured
+                    && IOSCloudConfigWire.backgroundLookupWireProtocol(for: current.provider) == targetProtocol
+                    && targetBaseUrl != nil
+                    && IOSCloudConfigWire.normalizedBackgroundLookupBaseUrl(
+                        current.baseUrl,
+                        provider: current.provider
+                    ) == targetBaseUrl
+                    && current.modelId.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedModelId
             } ?? false
-            let alreadySameDedicated = canKeepKey && lookup?.effectiveStatus == .dedicated
-                && lookup?.modelId.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedModelId
-                && trimmedApiKey.isEmpty
 
             if alreadySameDedicated {
                 return IOSCloudBackgroundLookupEditState(
-                    canKeepKey: true,
                     isUnchanged: true,
                     showsSubmitButton: false,
                     actionTitle: macGatewayL("切换并使用"),
                     formBlocker: nil,
-                    section: nil
+                    selection: nil
                 )
             }
 
             let blocker: IOSCloudConfigActionReadiness.FormBlocker?
             if trimmedModelId.isEmpty {
                 blocker = .missingModelId
-            } else if normalizedBaseUrl == nil {
+            } else if targetBaseUrl == nil {
                 blocker = .invalidHttpsBaseUrl
-            } else if !canKeepKey && trimmedApiKey.isEmpty {
-                blocker = .missingBackgroundLookupApiKey
+            } else if !provider.hasApiKey {
+                blocker = .missingBackgroundLookupLocalProviderApiKey
             } else {
                 blocker = nil
             }
 
-            let section = normalizedBaseUrl.map { validBaseUrl in
-                IOSCloudConfigBundle.BackgroundLookupSection(
-                    mode: .dedicated,
-                    provider: trimmedProvider,
-                    modelId: trimmedModelId,
-                    baseUrl: validBaseUrl,
-                    credential: trimmedApiKey.isEmpty ? .keep : .replace(trimmedApiKey)
-                )
-            }
-
-            let title = lookup?.effectiveStatus == .dedicated
-                ? macGatewayL("保存更改")
-                : macGatewayL("切换并使用")
-
             return IOSCloudBackgroundLookupEditState(
-                canKeepKey: canKeepKey,
                 isUnchanged: false,
                 showsSubmitButton: true,
-                actionTitle: title,
+                actionTitle: macGatewayL("切换并使用"),
                 formBlocker: blocker,
-                section: blocker == nil ? section : nil
+                selection: blocker == nil
+                    ? .dedicated(providerId: provider.providerId, modelId: trimmedModelId)
+                    : nil
             )
         }
     }

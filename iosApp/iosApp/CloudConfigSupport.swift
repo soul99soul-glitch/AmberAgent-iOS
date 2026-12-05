@@ -165,6 +165,27 @@ enum IOSCloudConfigWire {
         return provider == "anthropic" ? "claude" : provider
     }
 
+    /// Canonical wire protocol used to match remote background-lookup endpoints
+    /// against local providers: OpenAI-compatible services (including DeepSeek)
+    /// execute on the OpenAI protocol.
+    static func backgroundLookupWireProtocol(for provider: String) -> String {
+        switch normalizedBackgroundLookupProvider(provider) {
+        case "deepseek": return "openai"
+        case let normalized: return normalized
+        }
+    }
+
+    /// Checks whether a local provider kind is allowed by the cloud's
+    /// `ProactiveL2ModelView.supportedProviders`. OpenAI-compatible providers
+    /// map to `"openai"`; `"anthropic"` normalizes to `"claude"`.
+    static func isBackgroundLookupProviderSupported(
+        _ kind: IOSCloudProviderKind,
+        supportedProviders: [String]
+    ) -> Bool {
+        let supported = Set(supportedProviders.map(normalizedBackgroundLookupProvider))
+        return supported.contains(kind.rawValue)
+    }
+
     static func backgroundLookupProviderDisplayName(for provider: String) -> String {
         switch provider.lowercased() {
         case "deepseek": return "DeepSeek"
@@ -589,7 +610,7 @@ struct IOSCloudImportDraft: Equatable {
         )
     }
 
-    private static func kind(of provider: ProviderSetting) -> IOSCloudProviderKind {
+    static func kind(of provider: ProviderSetting) -> IOSCloudProviderKind {
         if provider is ProviderSetting.OpenAI { return .openAI }
         if provider is ProviderSetting.Claude { return .claude }
         return .google
@@ -597,7 +618,7 @@ struct IOSCloudImportDraft: Equatable {
 
     /// Account-bound credentials stay on the device: OAuth sign-ins, web cookie
     /// sessions and managed coding-plan sign-ins can't be imported to the cloud.
-    private static func managedAuthLabel(of provider: ProviderSetting) -> String? {
+    static func managedAuthLabel(of provider: ProviderSetting) -> String? {
         if IOSCodexProviderResolver.isChatGptSiwcProvider(provider) { return "Sign in with ChatGPT" }
         if IOSCodexProviderResolver.isCodexProvider(provider) { return "Codex OAuth" }
         if IOSGrokWebProviderResolver.isGrokWebProvider(provider) { return "Grok" }
@@ -1012,6 +1033,57 @@ extension IOSCloudImportDraft {
         if let service = service as? SearchServiceOptions.AmberAgentSearchOptions { return service.apiKey }
         if let service = service as? SearchServiceOptions.GrokOptions { return service.apiKey }
         return ""
+    }
+}
+
+extension IOSCloudBackgroundLookupEditState.Selection {
+    /// Materializes the wire `BackgroundLookupSection` at explicit user confirmation time.
+    /// Reads the provider's Base URL and API Key from the already-rehydrated in-memory
+    /// settings snapshot so secrets never enter view state, logs, or UI strings.
+    @MainActor
+    func resolveSection(
+        using sharedSettings: IOSSharedSettingsStore,
+        supportedProviders: [String]
+    ) -> IOSCloudConfigBundle.BackgroundLookupSection? {
+        switch self {
+        case .followMain:
+            return IOSCloudConfigBundle.BackgroundLookupSection(
+                mode: .followMain,
+                credential: .delete
+            )
+        case .dedicated(let providerId, let modelId):
+            let trimmedModelId = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedModelId.isEmpty,
+                  let setting = sharedSettings.snapshot.providers.first(where: { $0.id.description() == providerId }),
+                  setting.enabled,
+                  IOSCloudImportDraft.managedAuthLabel(of: setting) == nil else {
+                return nil
+            }
+            let kind = IOSCloudImportDraft.kind(of: setting)
+            guard IOSCloudConfigWire.isBackgroundLookupProviderSupported(
+                kind,
+                supportedProviders: supportedProviders
+            ) else {
+                return nil
+            }
+            let apiKey = ChatProviderConfiguration.apiKey(of: setting)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !apiKey.isEmpty else { return nil }
+            let rawBaseUrl = ChatProviderConfiguration.baseURL(of: setting)
+            guard let normalizedBaseUrl = IOSCloudConfigWire.normalizedBackgroundLookupBaseUrl(
+                rawBaseUrl,
+                provider: kind.rawValue
+            ) else {
+                return nil
+            }
+            return IOSCloudConfigBundle.BackgroundLookupSection(
+                mode: .dedicated,
+                provider: kind.rawValue,
+                modelId: trimmedModelId,
+                baseUrl: normalizedBaseUrl,
+                credential: .replace(apiKey)
+            )
+        }
     }
 }
 

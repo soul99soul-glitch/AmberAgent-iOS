@@ -154,6 +154,8 @@ struct CloudConfigSettingsView: View {
                 )
             case .backgroundLookup:
                 CloudBackgroundLookupSheet(
+                    localProviders: importDraft?.providers ?? [],
+                    preferredProviderId: importDraft?.providerId,
                     remote: manualSnapshot,
                     latestRemote: store.cloudConfig,
                     isLoadingRemote: store.cloudConfigLoading,
@@ -161,10 +163,10 @@ struct CloudConfigSettingsView: View {
                     importing: store.cloudImporting,
                     onReview: { manualSnapshot = store.cloudConfig; importError = nil },
                     onRefresh: { Task { await store.refreshCloudConfig() } },
-                    onApply: { section, expectedRevision in
+                    onApply: { selection, expectedRevision in
                         Task {
-                            await applyManual(
-                                bundle: .init(model: nil, search: [], freeSources: [], backgroundLookup: section),
+                            await applyBackgroundLookup(
+                                selection: selection,
                                 expectedRevision: expectedRevision
                             )
                         }
@@ -185,6 +187,25 @@ struct CloudConfigSettingsView: View {
             hasEditedSwitchSelection = false
             manualSheet = nil
         }
+    }
+
+    private func applyBackgroundLookup(
+        selection: IOSCloudBackgroundLookupEditState.Selection,
+        expectedRevision: Int?
+    ) async {
+        let supported = (manualSnapshot ?? store.cloudConfig)?.backgroundLookup?.supportedProviders
+            ?? IOSCloudConfigWire.defaultBackgroundLookupProviders
+        guard let section = selection.resolveSection(
+            using: sharedSettings,
+            supportedProviders: supported
+        ) else {
+            importError = macGatewayL("先在本机服务商里配置 Key")
+            return
+        }
+        await applyManual(
+            bundle: .init(model: nil, search: [], freeSources: [], backgroundLookup: section),
+            expectedRevision: expectedRevision
+        )
     }
 
     private func performDirectModelSwitch(using draft: IOSCloudImportDraft) {
@@ -367,93 +388,32 @@ struct CloudConfigSettingsView: View {
     }
 
     private func providerPickerRow(_ draft: IOSCloudImportDraft) -> some View {
-        let currentName = draft.selectedProvider?.name ?? macGatewayL("选择")
-        return Menu {
-            ForEach(draft.exportableProviders) { provider in
-                Button {
-                    var next = draft
-                    next.providerId = provider.providerId
-                    next.modelUuid = provider.defaultModelUuid
-                    hasEditedSwitchSelection = true
-                    switchError = nil
-                    store.notice = nil
-                    self.switchDraft = next
-                } label: {
-                    HStack {
-                        Text(verbatim: provider.name)
-                        if draft.providerId == provider.providerId {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-        } label: {
-            pickerRowContent(title: macGatewayL("服务商"), value: currentName, truncation: .tail)
+        CloudProviderPoolPickerRow(
+            providers: draft.exportableProviders,
+            selectedProviderId: draft.providerId
+        ) { provider in
+            var next = draft
+            next.providerId = provider.providerId
+            next.modelUuid = provider.defaultModelUuid
+            hasEditedSwitchSelection = true
+            switchError = nil
+            store.notice = nil
+            self.switchDraft = next
         }
     }
 
     private func modelPickerRow(_ provider: IOSCloudProviderExportItem, draft: IOSCloudImportDraft) -> some View {
-        let current = draft.selectedModel?.displayName ?? macGatewayL("选择")
-        return Menu {
-            ForEach(provider.chatModels) { model in
-                Button {
-                    var next = draft
-                    next.modelUuid = model.uuid
-                    hasEditedSwitchSelection = true
-                    switchError = nil
-                    store.notice = nil
-                    self.switchDraft = next
-                } label: {
-                    HStack {
-                        let menuLabel = model.displayName == model.modelId
-                            ? model.modelId
-                            : "\(model.displayName) (\(model.modelId))"
-                        Text(verbatim: menuLabel)
-                        if draft.selectedModel?.uuid == model.uuid {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-        } label: {
-            pickerRowContent(title: macGatewayL("模型"), value: current, truncation: .middle)
+        CloudModelPoolPickerRow(
+            provider: provider,
+            selectedModelUuid: draft.selectedModel?.uuid
+        ) { model in
+            var next = draft
+            next.modelUuid = model.uuid
+            hasEditedSwitchSelection = true
+            switchError = nil
+            store.notice = nil
+            self.switchDraft = next
         }
-    }
-
-    private func pickerRowContent(
-        title: String,
-        value: String,
-        truncation: Text.TruncationMode
-    ) -> some View {
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
-            : AnyLayout(HStackLayout(spacing: 12))
-        return layout {
-            Text(verbatim: title)
-                .font(.body)
-                .foregroundStyle(AmberTheme.foreground)
-                .fixedSize(horizontal: true, vertical: false)
-
-            if !dynamicTypeSize.isAccessibilitySize {
-                Spacer(minLength: 12)
-            }
-
-            HStack(spacing: 6) {
-                Text(verbatim: value)
-                    .font(.subheadline)
-                    .foregroundStyle(AmberTheme.foreground)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-                    .truncationMode(truncation)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(AmberTheme.muted2)
-                    .fixedSize()
-            }
-        }
-        .frame(minHeight: 50)
-        .padding(.horizontal, 16)
-        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 8 : 0)
-        .contentShape(Rectangle())
     }
 
     @ViewBuilder

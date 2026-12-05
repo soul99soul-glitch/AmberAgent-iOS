@@ -496,6 +496,101 @@ final class IOSCloudConfigTransportTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testBackgroundLookupPoolSelectionSealsLocalBaseUrlAndApiKeyWithoutLeakingSecret() async throws {
+        let key = try TestRSAKey()
+        let gwId = "gw-\(UUID().uuidString)"
+        defer { IOSCloudConfigClient.resetImportKeyTrust(gatewayId: gwId) }
+
+        let initialView = #"{"gatewayId":"\#(gwId)","revision":7,"model":{"provider":"openai","modelId":"gpt-5","baseUrl":"https://api.openai.com/v1"},"search":{"sources":["bing"],"mode":"fallback"},"credentials":{"modelApiKey":{"configured":true},"exaApiKey":{"configured":false},"braveApiKey":{"configured":false},"proactiveL2ApiKey":{"configured":false}},"supportedModelProviders":["openai","claude"],"supportedSearchSources":["bing","duckduckgo","exa","brave"],"proactiveL2":{"effectiveStatus":"follow_main","provider":"","modelId":"","baseUrl":"","apiKeyConfigured":false,"supportedProviders":["openai","claude","deepseek"]}}"#
+        let dedicatedView = #"{"gatewayId":"\#(gwId)","revision":8,"model":{"provider":"openai","modelId":"gpt-5","baseUrl":"https://api.openai.com/v1"},"search":{"sources":["bing"],"mode":"fallback"},"credentials":{"modelApiKey":{"configured":true},"exaApiKey":{"configured":false},"braveApiKey":{"configured":false},"proactiveL2ApiKey":{"configured":true}},"supportedModelProviders":["openai","claude"],"supportedSearchSources":["bing","duckduckgo","exa","brave"],"proactiveL2":{"effectiveStatus":"dedicated","provider":"openai","modelId":"deepseek-chat","baseUrl":"https://api.deepseek.com/v1","apiKeyConfigured":true,"supportedProviders":["openai","claude","deepseek"]}}"#
+
+        let harness = Harness(
+            importKeyJSON: key.importKeyJSON(gatewayId: gwId, deviceId: "dev-1"),
+            viewJSON: dedicatedView,
+            queuedViews: [initialView, dedicatedView],
+            postResponses: [
+                (200, #"{"requestId":"req-pool-l2","revision":8,"currentRevision":8,"replayed":false,"effective":"next_task"}"#),
+            ]
+        )
+
+        var fakeCreds: [String: String] = [:]
+        let settingsSuite = "CloudLookupPoolSettings.\(UUID().uuidString)"
+        let settingsDefaults = try XCTUnwrap(UserDefaults(suiteName: settingsSuite))
+        defer { settingsDefaults.removePersistentDomain(forName: settingsSuite) }
+        let sharedSettings = IOSSharedSettingsStore(
+            userDefaults: settingsDefaults,
+            loadCredential: { fakeCreds[$0] },
+            storeCredential: { k, v in fakeCreds[k] = v; return true },
+            deleteCredential: { fakeCreds.removeValue(forKey: $0); return true }
+        )
+        let localDeepSeek = sharedSettings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "DeepSeek",
+            apiKey: "sk-pool-secret-99999999",
+            baseUrl: "HTTPS://API.DeepSeek.COM/v1/",
+            modelName: "DeepSeek Chat",
+            modelId: "deepseek-chat"
+        ))
+
+        let gatewaySuite = "CloudLookupPoolGateway.\(UUID().uuidString)"
+        let gatewayDefaults = try XCTUnwrap(UserDefaults(suiteName: gatewaySuite))
+        defer { gatewayDefaults.removePersistentDomain(forName: gatewaySuite) }
+        let store = MacGatewayStore(defaults: gatewayDefaults)
+        store.configureForTesting(
+            connection: MacGatewayConnection(
+                gatewayId: gwId, name: "Cloud", addrs: ["127.0.0.1"],
+                port: 1, fingerprint: "", deviceId: "dev-1"
+            ),
+            client: harness.makeClient()
+        )
+
+        await store.refreshCloudConfig()
+        let draft = IOSCloudImportDraft.make(from: sharedSettings)
+        let supported = store.cloudConfig?.backgroundLookup?.supportedProviders ?? []
+        let eligible = IOSCloudBackgroundLookupEditState.eligibleProviders(
+            from: draft.providers,
+            supportedProviders: supported
+        )
+        let chosenProvider = try XCTUnwrap(eligible.first { $0.providerId == localDeepSeek.id.description() })
+        let chosenModel = try XCTUnwrap(chosenProvider.chatModels.first)
+
+        let editState = IOSCloudBackgroundLookupEditState.evaluate(
+            remote: store.cloudConfig,
+            targetMode: .dedicated,
+            selectedProvider: chosenProvider,
+            selectedModel: chosenModel
+        )
+        let section = try XCTUnwrap(
+            editState.selection?.resolveSection(using: sharedSettings, supportedProviders: supported)
+        )
+        let applyError = await store.applyCloudBundle(
+            IOSCloudConfigBundle(model: nil, search: [], freeSources: [], backgroundLookup: section),
+            expectedRevision: store.cloudConfig?.revision
+        )
+        XCTAssertNil(applyError)
+
+        let capturedJwe = await harness.lastPostJWE
+        let rawJwe = try XCTUnwrap(capturedJwe)
+        XCTAssertFalse(rawJwe.contains("sk-pool-secret-99999999"), "JWE 密文中不得出现明文 Key")
+        let decrypted = try XCTUnwrap(try harness.decryptPayload(rawJwe, key: key))
+        let config = try XCTUnwrap(decrypted["configuration"] as? [String: Any])
+        XCTAssertNil(config["model"], "切换后台补查模型不得改动主模型")
+        let l2 = try XCTUnwrap(config["proactiveL2"] as? [String: Any])
+        XCTAssertEqual(l2["mode"] as? String, "dedicated")
+        XCTAssertEqual(l2["provider"] as? String, "openai")
+        XCTAssertEqual(l2["modelId"] as? String, "deepseek-chat")
+        XCTAssertEqual(l2["baseUrl"] as? String, "https://api.deepseek.com/v1")
+        let creds = try XCTUnwrap(decrypted["credentials"] as? [String: Any])
+        let l2Key = try XCTUnwrap(creds["proactiveL2ApiKey"] as? [String: Any])
+        XCTAssertEqual(l2Key["action"] as? String, "replace")
+        XCTAssertEqual(l2Key["value"] as? String, "sk-pool-secret-99999999")
+        XCTAssertNil(creds["modelApiKey"])
+
+        XCTAssertEqual(store.cloudConfig?.revision, 8)
+        XCTAssertEqual(store.cloudConfig?.backgroundLookup?.effectiveStatus, .dedicated)
+        XCTAssertFalse(store.notice?.text.contains("sk-pool-secret") == true, "界面反馈不得泄露明文 Key")
+    }
+
     // MARK: - Helpers
 
     private func assertThrows(

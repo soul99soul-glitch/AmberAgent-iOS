@@ -962,7 +962,110 @@ final class IOSCloudConfigTests: XCTestCase {
         }
     }
 
-    func testBackgroundLookupEditStateHidesButtonWhenUnchangedAndValidatesDedicatedInputs() {
+    func testBackgroundLookupPoolFilteringAlignmentValidationAndResolution() throws {
+        let store = makeStore()
+        let deepseek = store.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "DeepSeek",
+            apiKey: "sk-fake-deepseek-secret",
+            baseUrl: "HTTPS://API.DeepSeek.COM/v1/",
+            modelName: "DeepSeek Chat",
+            modelId: "deepseek-chat"
+        ))
+        _ = store.upsertProviderChatModel(
+            providerId: deepseek.id.description(),
+            modelUuid: nil,
+            modelId: "deepseek-reasoner",
+            displayName: "DeepSeek Reasoner",
+            contextWindowTokens: nil,
+            modelType: .chat,
+            headers: []
+        )
+        let claude = store.addProvider(IosSettingsMutations.shared.buildClaudeProvider(
+            name: "Claude",
+            apiKey: "sk-fake-claude-secret",
+            baseUrl: "",
+            modelName: "Claude Sonnet",
+            modelId: "claude-sonnet"
+        ))
+        let noKeyOpenAI = store.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Moonshot",
+            apiKey: "",
+            baseUrl: "https://api.moonshot.cn/v1",
+            modelName: "Kimi",
+            modelId: "kimi-k2"
+        ))
+        let codex = store.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "CodexAcct",
+            apiKey: "sk-codex",
+            baseUrl: "https://chatgpt.com/backend-api/codex",
+            modelName: "Codex",
+            modelId: "gpt-5-codex"
+        ))
+        _ = store.setOpenAIAuthMode(providerId: codex.id.description(), authMode: OpenAIAuthMode.codexOauth)
+        let chatgptSiwc = store.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "ChatGPT",
+            apiKey: "sk-siwc",
+            baseUrl: "https://chatgpt.com/backend-api/codex",
+            modelName: "ChatGPT",
+            modelId: "gpt-5"
+        ))
+        _ = store.setOpenAIAuthMode(providerId: chatgptSiwc.id.description(), authMode: OpenAIAuthMode.chatgptSiwc)
+        _ = store.addProvider(IosSettingsMutations.shared.buildGoogleProvider(
+            name: "Gemini",
+            apiKey: "gemini-key",
+            baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+            modelName: "Gemini",
+            modelId: "gemini-2.5-pro"
+        ))
+        _ = store.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "LocalOllama",
+            apiKey: "sk-lan",
+            baseUrl: "http://192.168.1.20:11434/v1",
+            modelName: "Qwen",
+            modelId: "qwen2.5"
+        ))
+        let disabled = store.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "DisabledProvider",
+            apiKey: "sk-disabled",
+            baseUrl: "https://disabled.example/v1",
+            modelName: "Disabled",
+            modelId: "disabled-1"
+        ))
+        _ = store.updateProviderBasics(providerId: disabled.id.description(), name: "DisabledProvider", enabled: false)
+
+        let draft = IOSCloudImportDraft.make(from: store)
+        let supported = ["openai", "claude", "deepseek"]
+        let eligible = IOSCloudBackgroundLookupEditState.eligibleProviders(
+            from: draft.providers,
+            supportedProviders: supported
+        )
+        let eligibleNames = Set(eligible.map(\.name))
+
+        // Only supported non-OAuth enabled HTTPS providers appear; keyless supported providers remain selectable
+        XCTAssertTrue(eligibleNames.contains("DeepSeek"))
+        XCTAssertTrue(eligibleNames.contains("Claude"))
+        XCTAssertTrue(eligibleNames.contains("Moonshot"), "本机未配 Key 但云端支持的服务商应可被选中并提示先配置 Key")
+        XCTAssertFalse(eligibleNames.contains("CodexAcct"), "Codex OAuth 账号类服务商不得出现")
+        XCTAssertFalse(eligibleNames.contains("ChatGPT"), "ChatGPT 登录账号类服务商不得出现")
+        XCTAssertFalse(eligibleNames.contains("Gemini"), "supportedProviders 不包含 google 时不得出现")
+        XCTAssertFalse(eligibleNames.contains("LocalOllama"), "非 HTTPS 地址不得出现")
+        XCTAssertFalse(eligibleNames.contains("DisabledProvider"), "已停用服务商不得出现")
+
+        // Respects ProactiveL2ModelView.supportedProviders strictly
+        let claudeOnly = IOSCloudBackgroundLookupEditState.eligibleProviders(
+            from: draft.providers,
+            supportedProviders: ["claude"]
+        )
+        XCTAssertEqual(claudeOnly.map(\.name), ["Claude"])
+
+        let deepseekItem = try XCTUnwrap(eligible.first { $0.providerId == deepseek.id.description() })
+        let deepseekChat = try XCTUnwrap(deepseekItem.chatModels.first { $0.modelId == "deepseek-chat" })
+        let deepseekReasoner = try XCTUnwrap(deepseekItem.chatModels.first { $0.modelId == "deepseek-reasoner" })
+        let claudeItem = try XCTUnwrap(eligible.first { $0.providerId == claude.id.description() })
+        let claudeModel = try XCTUnwrap(claudeItem.chatModels.first { $0.modelId == "claude-sonnet" })
+        let noKeyItem = try XCTUnwrap(eligible.first { $0.providerId == noKeyOpenAI.id.description() })
+        let noKeyModel = try XCTUnwrap(noKeyItem.chatModels.first)
+
         var followRemote = makeRemote(
             revision: 2, provider: "openai", modelId: "gpt-5",
             baseUrl: "https://api.openai.com/v1", modelKeyConfigured: true,
@@ -973,95 +1076,144 @@ final class IOSCloudConfigTests: XCTestCase {
             provider: "deepseek",
             modelId: "deepseek-chat",
             baseUrl: "https://api.deepseek.com/v1",
-            apiKeyConfigured: false
+            apiKeyConfigured: false,
+            supportedProviders: supported
         )
 
-        // Same target (followMain -> followMain): button hidden
+        // 1. Same target (followMain -> followMain): button hidden
         let unchangedFollow = IOSCloudBackgroundLookupEditState.evaluate(
-            remote: followRemote, targetMode: .followMain,
-            provider: "deepseek", modelId: "deepseek-chat",
-            baseUrl: "https://api.deepseek.com/v1", apiKey: ""
+            remote: followRemote,
+            targetMode: .followMain,
+            selectedProvider: deepseekItem,
+            selectedModel: deepseekChat
         )
         XCTAssertTrue(unchangedFollow.isUnchanged)
         XCTAssertFalse(unchangedFollow.showsSubmitButton)
-        XCTAssertNil(unchangedFollow.section)
+        XCTAssertNil(unchangedFollow.selection)
 
-        // Switching to dedicated without key when none configured -> blocked
-        let missingKey = IOSCloudBackgroundLookupEditState.evaluate(
-            remote: followRemote, targetMode: .dedicated,
-            provider: "deepseek", modelId: "deepseek-chat",
-            baseUrl: "https://api.deepseek.com/v1", apiKey: ""
+        // 2. Selecting a keyless local provider -> exact single-sentence prompt, no manual input fallback
+        let missingKeyEdit = IOSCloudBackgroundLookupEditState.evaluate(
+            remote: followRemote,
+            targetMode: .dedicated,
+            selectedProvider: noKeyItem,
+            selectedModel: noKeyModel
         )
-        XCTAssertTrue(missingKey.showsSubmitButton)
-        XCTAssertEqual(missingKey.formBlocker, .missingBackgroundLookupApiKey)
-        XCTAssertNil(missingKey.section)
-
-        // Non-HTTPS base URL -> blocked
-        let nonHttps = IOSCloudBackgroundLookupEditState.evaluate(
-            remote: followRemote, targetMode: .dedicated,
-            provider: "deepseek", modelId: "deepseek-chat",
-            baseUrl: "http://api.deepseek.com/v1", apiKey: "sk-fake-l2"
+        XCTAssertTrue(missingKeyEdit.showsSubmitButton)
+        XCTAssertEqual(missingKeyEdit.formBlocker, .missingBackgroundLookupLocalProviderApiKey)
+        XCTAssertNil(missingKeyEdit.selection)
+        let missingKeyReadiness = IOSCloudConfigActionReadiness.evaluate(
+            reviewed: followRemote,
+            latest: followRemote,
+            formBlocker: missingKeyEdit.formBlocker
         )
-        XCTAssertEqual(nonHttps.formBlocker, .invalidHttpsBaseUrl)
-        XCTAssertNil(nonHttps.section)
+        XCTAssertFalse(missingKeyReadiness.canSubmit)
+        XCTAssertEqual(missingKeyReadiness.disabledReason, "先在本机服务商里配置 Key")
+        XCTAssertNil(missingKeyReadiness.nextStep)
 
-        // Dedicated already active: same fields + empty key -> unchanged, button hidden
+        // 3. Dedicated already active (remote "deepseek" matches local OpenAI-compatible DeepSeek) -> aligned & unchanged
         var dedicatedRemote = followRemote
         dedicatedRemote.backgroundLookup = .init(
             effectiveStatus: .dedicated,
             provider: "deepseek",
             modelId: "deepseek-chat",
             baseUrl: "https://api.deepseek.com/v1",
-            apiKeyConfigured: true
+            apiKeyConfigured: true,
+            supportedProviders: supported
+        )
+        let alignedDedicated = IOSCloudBackgroundLookupEditState.initialSelection(
+            remote: dedicatedRemote,
+            eligibleProviders: eligible
+        )
+        XCTAssertEqual(alignedDedicated.providerId, deepseekItem.providerId)
+        XCTAssertEqual(alignedDedicated.modelUuid, deepseekChat.uuid)
+        XCTAssertEqual(
+            IOSCloudBackgroundLookupEditState.matchedLocalProviderName(for: dedicatedRemote.backgroundLookup, in: draft.providers),
+            "DeepSeek"
         )
         let unchangedDedicated = IOSCloudBackgroundLookupEditState.evaluate(
-            remote: dedicatedRemote, targetMode: .dedicated,
-            provider: "deepseek", modelId: "deepseek-chat",
-            baseUrl: "https://api.deepseek.com/v1/", apiKey: ""
+            remote: dedicatedRemote,
+            targetMode: .dedicated,
+            selectedProvider: deepseekItem,
+            selectedModel: deepseekChat
         )
         XCTAssertTrue(unchangedDedicated.isUnchanged)
         XCTAssertFalse(unchangedDedicated.showsSubmitButton)
+        XCTAssertNil(unchangedDedicated.selection)
 
-        // Dedicated already active: change model with empty key -> keep existing key
-        let keepKeyEdit = IOSCloudBackgroundLookupEditState.evaluate(
-            remote: dedicatedRemote, targetMode: .dedicated,
-            provider: "deepseek", modelId: "deepseek-reasoner",
-            baseUrl: "https://api.deepseek.com/v1", apiKey: ""
-        )
-        XCTAssertTrue(keepKeyEdit.showsSubmitButton)
-        XCTAssertNil(keepKeyEdit.formBlocker)
-        XCTAssertEqual(keepKeyEdit.section?.modelId, "deepseek-reasoner")
-        XCTAssertEqual(keepKeyEdit.section?.credential, .keep)
-
-        for (provider, address) in [("openai", "https://api.deepseek.com/v1"), ("deepseek", "https://example.invalid/v1")] {
-            let changedDestination = IOSCloudBackgroundLookupEditState.evaluate(
-                remote: dedicatedRemote, targetMode: .dedicated, provider: provider, modelId: "replacement",
-                baseUrl: address, apiKey: ""
-            )
-            XCTAssertFalse(changedDestination.canKeepKey)
-            XCTAssertEqual(changedDestination.formBlocker, .missingBackgroundLookupApiKey)
-            XCTAssertNil(changedDestination.section)
-        }
-
+        // 4. Remote "anthropic" matches local Claude with default empty baseUrl -> unchanged
         var anthropicRemote = dedicatedRemote
         anthropicRemote.backgroundLookup?.provider = "anthropic"
         anthropicRemote.backgroundLookup?.baseUrl = "https://api.anthropic.com/v1"
         anthropicRemote.backgroundLookup?.modelId = "claude-sonnet"
-        let equivalentAlias = IOSCloudBackgroundLookupEditState.evaluate(
-            remote: anthropicRemote, targetMode: .dedicated, provider: "claude", modelId: "claude-sonnet",
-            baseUrl: "https://api.anthropic.com/v1", apiKey: ""
+        let alignedClaude = IOSCloudBackgroundLookupEditState.initialSelection(
+            remote: anthropicRemote,
+            eligibleProviders: eligible
         )
-        XCTAssertFalse(equivalentAlias.showsSubmitButton)
+        XCTAssertEqual(alignedClaude.providerId, claudeItem.providerId)
+        XCTAssertEqual(alignedClaude.modelUuid, claudeModel.uuid)
+        let unchangedClaude = IOSCloudBackgroundLookupEditState.evaluate(
+            remote: anthropicRemote,
+            targetMode: .dedicated,
+            selectedProvider: claudeItem,
+            selectedModel: claudeModel
+        )
+        XCTAssertTrue(unchangedClaude.isUnchanged)
+        XCTAssertFalse(unchangedClaude.showsSubmitButton)
 
-        // Dedicated -> followMain -> explicit delete
+        // 5. Switching to another model on local DeepSeek -> resolves wire provider "openai" + normalized Base URL + local API Key
+        let switchModelEdit = IOSCloudBackgroundLookupEditState.evaluate(
+            remote: dedicatedRemote,
+            targetMode: .dedicated,
+            selectedProvider: deepseekItem,
+            selectedModel: deepseekReasoner
+        )
+        XCTAssertTrue(switchModelEdit.showsSubmitButton)
+        XCTAssertNil(switchModelEdit.formBlocker)
+        let resolvedDedicated = try XCTUnwrap(
+            switchModelEdit.selection?.resolveSection(using: store, supportedProviders: supported)
+        )
+        XCTAssertEqual(resolvedDedicated.mode, .dedicated)
+        XCTAssertEqual(resolvedDedicated.provider, "openai", "OpenAI 兼容服务商按 openai 处理")
+        XCTAssertEqual(resolvedDedicated.modelId, "deepseek-reasoner")
+        XCTAssertEqual(resolvedDedicated.baseUrl, "https://api.deepseek.com/v1")
+        XCTAssertEqual(resolvedDedicated.credential, .replace("sk-fake-deepseek-secret"))
+
+        // Resolution rejects keyless / OAuth / unsupported providers even if invoked directly
+        XCTAssertNil(
+            IOSCloudBackgroundLookupEditState.Selection
+                .dedicated(providerId: noKeyOpenAI.id.description(), modelId: "kimi-k2")
+                .resolveSection(using: store, supportedProviders: supported)
+        )
+        XCTAssertNil(
+            IOSCloudBackgroundLookupEditState.Selection
+                .dedicated(providerId: codex.id.description(), modelId: "gpt-5-codex")
+                .resolveSection(using: store, supportedProviders: supported)
+        )
+
+        // 6. Dedicated -> followMain -> explicit delete (unchanged contract)
         let switchToFollow = IOSCloudBackgroundLookupEditState.evaluate(
-            remote: dedicatedRemote, targetMode: .followMain,
-            provider: "deepseek", modelId: "deepseek-chat",
-            baseUrl: "https://api.deepseek.com/v1", apiKey: ""
+            remote: dedicatedRemote,
+            targetMode: .followMain,
+            selectedProvider: deepseekItem,
+            selectedModel: deepseekChat
         )
         XCTAssertTrue(switchToFollow.showsSubmitButton)
-        XCTAssertEqual(switchToFollow.section?.mode, .followMain)
-        XCTAssertEqual(switchToFollow.section?.credential, .delete)
+        let resolvedFollow = try XCTUnwrap(
+            switchToFollow.selection?.resolveSection(using: store, supportedProviders: supported)
+        )
+        XCTAssertEqual(resolvedFollow.mode, .followMain)
+        XCTAssertEqual(resolvedFollow.credential, .delete)
+
+        // 7. No eligible providers -> blocked cleanly
+        let noEligible = IOSCloudBackgroundLookupEditState.evaluate(
+            remote: followRemote,
+            targetMode: .dedicated,
+            selectedProvider: nil,
+            selectedModel: nil
+        )
+        XCTAssertTrue(noEligible.showsSubmitButton)
+        XCTAssertEqual(noEligible.formBlocker, .noEligibleBackgroundLookupProvider)
+        XCTAssertNil(noEligible.selection)
     }
 
     // ---- helpers ----
