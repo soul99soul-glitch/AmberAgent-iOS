@@ -273,7 +273,7 @@ struct NativeChatTimelineView: View {
                                 hasActivityAnchor: hasActivityAnchor,
                                 contextCompactState: contextCompactState,
                                 callbacks: chunkCallbacks,
-                                placement: placement,
+                                delegatedAfterEntry: historySectionMeta.delegatedAfterEntry,
                                 presentationSignatureForChunk: { chunk in
                                     chunkPresentationSignature(
                                         chunk,
@@ -553,6 +553,7 @@ struct NativeChatTimelineView: View {
                 timelineUpdates?.setInlineApprovalRequestIDs(inlineApprovalIDs, owner: timelineStreamOwner)
                 if let pendingStage { turnStage = pendingStage }
                 updateGrowthFollowState()
+                historyStartIndex = startIndex
                 historyResetRevision = signal.revision
                 activeTailStartBlockIndex = activeStartBlock
                 // 重新进入页面时清除上一次的 fallback 粘连，给原生滚动 driver 一次重试机会。
@@ -611,8 +612,8 @@ struct NativeChatTimelineView: View {
                     turnStage = nil
                     historyRevealAnchor = nil
                     historyBoundaryIDs.removeAll()
-                    historyStartIndex = nil
-                    activeTailStartBlockIndex = nil
+                    historyStartIndex = startIndex
+                    activeTailStartBlockIndex = activeStartBlock
                     historyResetRevision = newSignal.revision
                     updateGrowthFollowState()
                 }
@@ -706,6 +707,7 @@ struct NativeChatTimelineView: View {
         let orderedMessageIDs: [String]
         let signature: Int
         let tracksSectionInvalidation: Bool
+        let delegatedAfterEntry: [String: [UnifiedDelegatedTimelineRow]]
     }
 
     private func makeHistorySectionMeta(
@@ -723,7 +725,7 @@ struct NativeChatTimelineView: View {
         var observesGen = false
         var observesIndep = false
         var hasResultCard = false
-        var hasDelegated = false
+        var delegatedAfterEntry: [String: [UnifiedDelegatedTimelineRow]] = [:]
         var hasConfigIssue = false
         var hasLiveContextMarker = false
         var hash = Hasher()
@@ -761,15 +763,9 @@ struct NativeChatTimelineView: View {
                 }
             }
             if !placement.afterEntry.isEmpty {
-                let rows = placement.rows(in: chunk)
-                if !rows.isEmpty {
-                    hasDelegated = true
-                    for entry in chunk.entries {
-                        if let entryRows = rows[entry.id] {
-                            hash.combine(entry.id)
-                            hash.combine(entryRows.count)
-                            for row in entryRows { hash.combine(row.id) }
-                        }
+                for entry in chunk.entries {
+                    if let rows = placement.afterEntry[entry.id] {
+                        delegatedAfterEntry[entry.id] = rows
                     }
                 }
             }
@@ -812,7 +808,8 @@ struct NativeChatTimelineView: View {
         return HistorySectionMeta(
             orderedMessageIDs: orderedIDs,
             signature: hash.finalize(),
-            tracksSectionInvalidation: !hasResultCard && !hasDelegated
+            tracksSectionInvalidation: !hasResultCard && delegatedAfterEntry.isEmpty,
+            delegatedAfterEntry: delegatedAfterEntry
         )
     }
 

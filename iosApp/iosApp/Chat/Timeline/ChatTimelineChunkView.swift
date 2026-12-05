@@ -140,7 +140,7 @@ struct ChatTimelineHistorySectionView<EntryContent: View, DelegatedContent: View
     let hasActivityAnchor: Bool
     let contextCompactState: ChatContextCompactState
     let callbacks: ChatTimelineChunkCallbacks
-    let placement: NativeTimelineDelegatedPlacement
+    let delegatedAfterEntry: [String: [UnifiedDelegatedTimelineRow]]
     let presentationSignatureForChunk: (NativeTimelineChunk) -> Int
     let delegatedRowView: (UnifiedDelegatedTimelineRow) -> DelegatedContent
     let entryView: (NativeTimelineEntry) -> EntryContent
@@ -148,7 +148,8 @@ struct ChatTimelineHistorySectionView<EntryContent: View, DelegatedContent: View
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.sectionSignature == rhs.sectionSignature &&
             lhs.activity == rhs.activity &&
-            lhs.hasActivityAnchor == rhs.hasActivityAnchor
+            lhs.hasActivityAnchor == rhs.hasActivityAnchor &&
+            lhs.delegatedAfterEntry == rhs.delegatedAfterEntry
     }
 
     var body: some View {
@@ -173,7 +174,9 @@ struct ChatTimelineHistorySectionView<EntryContent: View, DelegatedContent: View
                         hasActivityAnchor: hasActivityAnchor,
                         contextCompactState: contextCompactState,
                         callbacks: callbacks,
-                        delegatedAfterEntry: placement.rows(in: chunk),
+                        delegatedAfterEntry: Dictionary(uniqueKeysWithValues: chunk.entries.compactMap { entry in
+                            delegatedAfterEntry[entry.id].map { (entry.id, $0) }
+                        }),
                         delegatedRowView: delegatedRowView,
                         entryView: entryView
                     ).equatable()

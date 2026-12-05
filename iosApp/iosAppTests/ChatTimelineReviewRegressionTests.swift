@@ -5,6 +5,66 @@ import XCTest
 
 @MainActor
 final class ChatTimelineReviewRegressionTests: ChatNativeTimelineReplayTestCase {
+    func testBatchMessageUpdateKeepsDisplayTextForPreviouslyLoadedHistory() {
+        let result = makeAssistantMessage(
+            text: #"{"structured_summary":{"formatted_summary":"可读的历史子任务结果"}}"#,
+            finished: true
+        )
+        let pageSize = NativeChatTimelineView.historyPageSize
+        let history = [result] + (0..<pageSize).map { makeUserMessage("历史消息 \($0)") }
+        let updates = ChatTimelineUpdates()
+        let cache = updates.projectionCache
+        updates.publish(.init(revision: 1, reason: .conversationSwitch), messages: history)
+        XCTAssertEqual(cache.displayTexts(for: result)[0], "")
+        cache.prepareDisplayTexts(messages: history, from: 0, through: 1)
+        XCTAssertEqual(cache.displayTexts(for: result)[0], "可读的历史子任务结果")
+
+        let updated = history + [makeUserMessage("新问题"), makeAssistantMessage(text: "新回复", finished: true)]
+        updates.publish(.init(revision: 2, reason: .toolResultAppended), messages: updated)
+        XCTAssertEqual(cache.displayTexts(for: result)[0], "可读的历史子任务结果")
+    }
+
+    func testHistorySectionUpdatesDelegatedReplyWithStableID() {
+        let callbacks = ChatTimelineChunkCallbacks()
+        func row(_ text: String) -> UnifiedDelegatedTimelineRow {
+            .event(.init(seq: 1, id: "delegated-reply", kind: .assistantReply, role: "assistant",
+                         text: text, topicId: "topic"), nil)
+        }
+        func section(_ row: UnifiedDelegatedTimelineRow) -> ChatTimelineHistorySectionView<EmptyView, EmptyView> {
+            ChatTimelineHistorySectionView(
+                chunks: [], orderedMessageIDs: [], sectionSignature: 0, tracksSectionInvalidation: false,
+                firstEntryID: nil, historyLoadTriggerID: nil, historyBoundaryIDs: [], activity: nil,
+                hasActivityAnchor: true, contextCompactState: .idle, callbacks: callbacks,
+                delegatedAfterEntry: ["message-anchor": [row]], presentationSignatureForChunk: { _ in 0 },
+                delegatedRowView: { _ in EmptyView() }, entryView: { _ in EmptyView() }
+            )
+        }
+        let partial = row("正在整理")
+        let complete = row("已完成，结果如下")
+        XCTAssertEqual(partial.id, complete.id)
+        XCTAssertEqual(section(partial), section(partial))
+        XCTAssertNotEqual(section(partial), section(complete))
+    }
+
+    func testAppendingAfterConversationSwitchKeepsTheLoadedWindowStart() {
+        let fixture = makeFixture { model in
+            model.send(.initialLoad)
+        }
+        defer { fixture.tearDown() }
+        let history = longConversation(turns: NativeChatTimelineView.historyPageSize / 2 + 6)
+        let windowStart = history.count - NativeChatTimelineView.historyPageSize
+        let cache = fixture.model.timelineUpdates.projectionCache
+        fixture.model.messages = history
+        fixture.model.send(.conversationSwitch)
+        XCTAssertTrue(pumpUntil(timeout: 5) { cache.cachedLoadedStartIndex == windowStart })
+        pump(seconds: 0.2)
+
+        fixture.model.messages.append(makeUserMessage("追加新消息"))
+        fixture.model.send(.userAppend)
+        XCTAssertTrue(pumpUntil(timeout: 3) { cache.cachedMessageCount == history.count + 1 })
+        XCTAssertEqual(cache.cachedLoadedStartIndex, windowStart)
+    }
+
     func testReturnToBottomPreservesTheDirectionOfTheUsersDrag() {
         XCTAssertFalse(NativeTimelineScrollReturnPolicy.returnedToBottom(
             liveDistanceToBottom: 52, cachedNearBottom: true, threshold: 96, draggedAwayFromBottom: true),

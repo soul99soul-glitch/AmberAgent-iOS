@@ -40,9 +40,13 @@ final class NativeTimelineProjectionCache {
     /// window + active tail instead of synchronously traversing the entire history.
     func prepareDisplayTextsForWindowReset(messages: [UIMessage]) {
         let initialWindowStart = max(0, messages.count - NativeChatTimelineView.historyPageSize)
+        rebuildPreparedDisplayTexts(messages: messages, from: initialWindowStart)
+    }
+
+    private func rebuildPreparedDisplayTexts(messages: [UIMessage], from start: Int) {
         var prepared: [ObjectIdentifier: NativeTimelineMessageFacts] = [:]
-        prepared.reserveCapacity(max(0, messages.count - initialWindowStart))
-        for index in initialWindowStart ..< messages.count {
+        prepared.reserveCapacity(messages.count - start)
+        for index in start ..< messages.count {
             let message = messages[index]
             let key = ObjectIdentifier(message)
             if let cached = factsByObjectID[key],
@@ -59,7 +63,7 @@ final class NativeTimelineProjectionCache {
             }
         }
         factsByObjectID = prepared
-        preparedWindowStart = initialWindowStart
+        preparedWindowStart = start
         preparedMessagesSnapshot = messages
     }
 
@@ -165,9 +169,7 @@ final class NativeTimelineProjectionCache {
             prepareDisplayTextsForWindowReset(messages: messages)
             return
         }
-        let loadedStart = cachedProjection != nil
-            ? min(startIndex, preparedWindowStart)
-            : min(initialWindowStart, preparedWindowStart)
+        let loadedStart = min(cachedLoadedStartIndex ?? initialWindowStart, initialWindowStart, preparedWindowStart)
         if messages.count == baseline.count || messages.count == baseline.count + 1 {
             let sharedCount = baseline.count
             var allUnchanged = messages.count == sharedCount
@@ -214,7 +216,7 @@ final class NativeTimelineProjectionCache {
                 return
             }
         }
-        prepareDisplayTextsForWindowReset(messages: messages)
+        rebuildPreparedDisplayTexts(messages: messages, from: loadedStart)
     }
 
     func chunks(for projection: NativeTimelineProjection) -> [NativeTimelineChunk] {

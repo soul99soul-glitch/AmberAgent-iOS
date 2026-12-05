@@ -50,12 +50,7 @@ final class ChatTimelineUpdates {
         defer { signals.send(signal) }
         if signal.event == .assistantStreamDelta {
             guard let tail = messages.last else {
-                switch signal.event {
-        case .conversationLoaded, .conversationSwitched, .branchChanged:
-            projectionCache.prepareDisplayTextsForWindowReset(messages: messages)
-        default:
-            projectionCache.prepareDisplayTexts(messages: messages)
-        }
+                projectionCache.prepareDisplayTexts(messages: messages)
                 ChatRenderProbe.record("tail-fastpath:fail-no-tail")
                 structuralMessages = messages
                 trackedMessages = []
@@ -66,12 +61,7 @@ final class ChatTimelineUpdates {
                 return true
             }
             guard canBypassNextStreamDelta, let previousTailIdentity = lastTailIdentity else {
-                switch signal.event {
-        case .conversationLoaded, .conversationSwitched, .branchChanged:
-            projectionCache.prepareDisplayTextsForWindowReset(messages: messages)
-        default:
-            projectionCache.prepareDisplayTexts(messages: messages)
-        }
+                projectionCache.prepareDisplayTexts(messages: messages)
                 ChatRenderProbe.record("tail-fastpath:fail-no-prev-identity")
                 structuralMessages = messages
                 updateTrackedIdentities(for: messages)
@@ -96,12 +86,7 @@ final class ChatTimelineUpdates {
                     return false
                 }
             } else {
-                switch signal.event {
-        case .conversationLoaded, .conversationSwitched, .branchChanged:
-            projectionCache.prepareDisplayTextsForWindowReset(messages: messages)
-        default:
-            projectionCache.prepareDisplayTexts(messages: messages)
-        }
+                projectionCache.prepareDisplayTexts(messages: messages)
             }
             structuralMessages = messages
             updateTrackedIdentities(for: messages)
@@ -110,15 +95,18 @@ final class ChatTimelineUpdates {
             lastTailIdentity = canBypassNextStreamDelta ? loadedIdentitiesByObjectID[ObjectIdentifier(tail)] : nil
             return true
         }
+        let resetsWindow: Bool
         switch signal.event {
         case .conversationLoaded, .conversationSwitched, .branchChanged:
+            resetsWindow = true
             projectionCache.prepareDisplayTextsForWindowReset(messages: messages)
         default:
+            resetsWindow = false
             projectionCache.prepareDisplayTexts(messages: messages)
         }
         structuralMessages = messages
         if let tail = messages.last, Self.canPrepareStreamBypass(for: tail) {
-            updateTrackedIdentities(for: messages)
+            updateTrackedIdentities(for: messages, resetsWindow: resetsWindow)
             tailHasBodyText = Self.hasBodyText(tail)
             canBypassNextStreamDelta = true
             lastTailIdentity = loadedIdentitiesByObjectID[ObjectIdentifier(tail)]
@@ -145,8 +133,10 @@ final class ChatTimelineUpdates {
         return min(max(0, cachedStart), upper)
     }
 
-    private func updateTrackedIdentities(for messages: [UIMessage]) {
-        let metadataCheckStart = metadataCheckStartIndex(for: messages.count)
+    private func updateTrackedIdentities(for messages: [UIMessage], resetsWindow: Bool = false) {
+        let metadataCheckStart = resetsWindow
+            ? max(0, messages.count - NativeChatTimelineView.historyPageSize)
+            : metadataCheckStartIndex(for: messages.count)
         var nextLoaded: [ObjectIdentifier: ChatMessageContentIdentity] = [:]
         nextLoaded.reserveCapacity(max(0, messages.count - metadataCheckStart))
         for index in metadataCheckStart ..< messages.count {
