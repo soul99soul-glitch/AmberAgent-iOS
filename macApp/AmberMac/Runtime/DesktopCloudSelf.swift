@@ -152,6 +152,8 @@ enum DesktopCloudError: LocalizedError, Equatable {
     /// The cloud answered with a different certificate than the one pinned at pairing.
     case certificateMismatch
     case unauthorized
+    /// HTTP 403 when remote high-risk approval is suspended or requires confirmation on the target device.
+    case remoteHighRiskApprovalSuspended
     /// HTTP 409: a config update raced another writer; the caller keeps its draft and re-reads.
     case conflict(String)
     /// HTTP 410: the signed envelope outlived its window; sealing a fresh one and retrying is safe.
@@ -170,6 +172,8 @@ enum DesktopCloudError: LocalizedError, Equatable {
             "云端的证书与配对时不一致，请取消配对后重新连接"
         case .unauthorized:
             "此设备已在云端被吊销，请重新配对"
+        case .remoteHighRiskApprovalSuspended:
+            "远程高危批准已暂停，请在目标设备本机确认，或直接拒绝"
         case .conflict(let message):
             message
         case .envelopeExpired:
@@ -232,7 +236,7 @@ actor DesktopCloudClient {
     private let longPollSession: URLSession
     private var preferredAddress: String?
 
-    init(addrs: [String], port: Int, fingerprint: String, token: String?) {
+    init(addrs: [String], port: Int, fingerprint: String, token: String?, protocolClasses: [AnyClass]? = nil) {
         self.addrs = addrs
         self.port = port
         self.token = token
@@ -240,6 +244,7 @@ actor DesktopCloudClient {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.timeoutIntervalForRequest = timeout
             configuration.waitsForConnectivity = false
+            if let protocolClasses { configuration.protocolClasses = protocolClasses }
             return URLSession(configuration: configuration, delegate: DesktopCloudPinningDelegate(fingerprint: fingerprint), delegateQueue: nil)
         }
         session = makeSession(timeout: 5)
@@ -631,9 +636,20 @@ actor DesktopCloudClient {
     /// Maps a completed HTTP response to an error, or nil on 2xx. Pure so tests can cover every code.
     static func responseError(status: Int, data: Data) -> DesktopCloudError? {
         guard !(200..<300).contains(status) else { return nil }
-        let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let message = json?["error"] as? String
         switch status {
         case 401: return .unauthorized
+        case 403:
+            let code = (json?["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let requiresLocal = json?["requiresLocalApproval"] as? Bool == true
+            if requiresLocal
+                || code == "remote_l3_approval_suspended"
+                || code == "requires_local_approval"
+                || code == "untrusted_approval_surface" {
+                return .remoteHighRiskApprovalSuspended
+            }
+            return .server(message ?? "云端服务暂时不可用，请稍后重试")
         case 404: return .notFound
         case 409: return .conflict(message ?? "云端配置已被其它来源更新，请重新读取后再保存")
         case 410: return .envelopeExpired

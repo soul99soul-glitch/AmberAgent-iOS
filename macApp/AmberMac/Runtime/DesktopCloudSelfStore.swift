@@ -92,6 +92,8 @@ import Observation
 
     @ObservationIgnored var activeCrossDeviceCardInserter: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil
     @ObservationIgnored var activeCrossDeviceCardStatusUpdater: (@MainActor (String, CrossDeviceCard.Status) async -> Void)? = nil
+    @ObservationIgnored var approvalForegroundCheck: (@MainActor () -> Bool)? = nil
+    @ObservationIgnored var approvalBiometricVerifier: (@MainActor (DesktopPendingApprovalItem) async -> Bool)? = nil
     /// Phase 2 Cross-Device state (SSE, LAN Accel, Mac->Cloud bridge, Orchestration, F-lite video cards, return_result).
     var phase2FeatureAvailability = DesktopCloudPhase2FeatureAvailability()
     var sseState: DesktopCloudEventStreamClient.ConnectionState = .stopped

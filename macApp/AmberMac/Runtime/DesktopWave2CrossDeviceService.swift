@@ -476,19 +476,25 @@ extension DesktopCloudSelfStore {
 
         // D6 (2026-12-04 frozen): allow remote approval of L3 / requiresLocalApproval when foreground + biometric verified.
         var biometricVerified = false
+        let isForeground = approvalForegroundCheck?() ?? (NSApp?.isActive == true)
         if decision == "approve", item.isHighRiskOrL3 || item.requiresLocalApproval {
-            guard NSApp.isActive else { return false }
-            let context = LAContext()
-            biometricVerified = (try? await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
-                localizedReason: "确认批准「\(CrossDeviceCapabilityDisplay.humanLabel(for: item.toolName))」")) == true
+            guard isForeground else { return false }
+            if let verifier = approvalBiometricVerifier {
+                biometricVerified = await verifier(item)
+            } else {
+                let context = LAContext()
+                biometricVerified = (try? await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
+                    localizedReason: "确认批准「\(CrossDeviceCapabilityDisplay.humanLabel(for: item.toolName))」")) == true
+            }
             guard activeCloudClient === client else { return false }
-            guard biometricVerified, NSApp.isActive else {
+            let stillForeground = approvalForegroundCheck?() ?? (NSApp?.isActive == true)
+            guard biometricVerified, stillForeground else {
                 notice = .init(text: "高风险审批需在 App 前台完成生物识别验证", isError: true)
                 return false
             }
         }
         guard activeCloudClient === client, pendingCrossDeviceApprovals.contains(item) else { return false }
-        let isActive = NSApp.isActive
+        let isActive = approvalForegroundCheck?() ?? (NSApp?.isActive == true)
         let req = DesktopApprovalResolveRequest(
             decision: decision,
             answer: answer,
@@ -517,6 +523,10 @@ extension DesktopCloudSelfStore {
             }
             notice = .init(text: msg, isError: false)
             return true
+        } catch DesktopCloudError.remoteHighRiskApprovalSuspended {
+            guard activeCloudClient === client else { return false }
+            notice = .init(text: DesktopCloudError.remoteHighRiskApprovalSuspended.localizedDescription, isError: true)
+            return false
         } catch {
             guard activeCloudClient === client else { return false }
             if !handleWave2Error(error, for: client) {

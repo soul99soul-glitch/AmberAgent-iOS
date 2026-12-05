@@ -1021,6 +1021,290 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         )
         XCTAssertFalse(duplicateApproved)
     }
+
+    // MARK: - 14. Hotfix A3 Compatibility (`approval.status_synced` & Remote L3 403 Suspended)
+
+    func testApprovalStatusSyncedCollapsesInboxCardWithoutWakingLocalTask() async throws {
+        let suite = "amber.phase2.status-synced.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("amber-phase2-sync-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let tasks = DesktopAgentTasks(directory: tmp)
+        await tasks.waitUntilLoaded()
+        let transport = MockMacReportingTransport()
+        var availability = DesktopCloudPhase2FeatureAvailability()
+        let bridge = DesktopCloudMacBridge(
+            paths: GatewayPaths(stateDir: tmp),
+            tasks: tasks,
+            transportProvider: { transport },
+            availabilityProvider: { availability },
+            availabilityUpdater: { mutate in mutate(&availability) },
+            deviceIdProvider: { "mac-self" }
+        )
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: MemoryCloudTokens()
+        )
+        store.macCloudBridge = bridge
+        var updatedCards: [(String, CrossDeviceCard.Status)] = []
+        store.activeCrossDeviceCardStatusUpdater = { cardId, status in
+            updatedCards.append((cardId, status))
+        }
+
+        let convId = UUID()
+        let runId = try await tasks.begin(conversationID: convId, title: "本地高危审批", cancel: {})
+        let approval = DesktopToolApproval(id: "tc-sync", name: "terminal_exec", arguments: #"{"command":"rm -rf /tmp/y"}"#, reason: "清理临时目录")
+        try await tasks.requestApproval(runID: runId, approval: approval)
+        let canonicalId = DesktopCloudMacBridge.canonicalApprovalId(runID: runId, toolCallId: "tc-sync")
+
+        var localExecutionCount = 0
+        let localWaiter = Task { @MainActor in
+            _ = await tasks.awaitDecision(runID: runId, toolID: "tc-sync")
+            if !Task.isCancelled {
+                localExecutionCount += 1
+            }
+        }
+        defer { localWaiter.cancel() }
+        await Task.yield()
+
+        let pendingItem = DesktopPendingApprovalItem(
+            id: canonicalId,
+            kind: "tool_approval",
+            toolCallId: "tc-sync",
+            toolName: "terminal_exec",
+            detail: "rm -rf /tmp/y",
+            highRisk: true,
+            riskLevel: "L3",
+            requiresLocalApproval: true,
+            createdAtMs: 2_000
+        )
+        store.pendingCrossDeviceApprovals = [pendingItem]
+
+        // 1) Server `approval.status_synced` with statusOnly/localSync/owner_local_sync collapses inbox card without waking local task
+        let statusSyncedJSON = """
+        {"eventSeq":20,"type":"approval.status_synced","payload":{"id":"\(canonicalId)","status":"approved","actorDeviceId":"mac-self","ownerDeviceId":"mac-self","statusOnly":true,"localSync":true,"origin":"owner_local_sync","toolCallId":"tc-sync"}}
+        """
+        await store.handleSSEFrame(DesktopCloudSSEFrame(id: "20", event: "approval.status_synced", data: statusSyncedJSON))
+        await Task.yield()
+
+        XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty)
+        XCTAssertEqual(updatedCards.last?.0, "approval:\(canonicalId)")
+        XCTAssertEqual(updatedCards.last?.1, .done)
+        XCTAssertEqual(tasks.records.first(where: { $0.id == runId })?.status, .waiting)
+        XCTAssertEqual(localExecutionCount, 0)
+
+        // 2) `approval.status_synced` even with independent actorDeviceId and omitted statusOnly flag still never wakes local task
+        store.pendingCrossDeviceApprovals = [pendingItem]
+        let statusSyncedIndependentJSON = """
+        {"eventSeq":21,"type":"approval.status_synced","payload":{"id":"\(canonicalId)","status":"denied","actorDeviceId":"ios-1","toolCallId":"tc-sync"}}
+        """
+        await store.handleSSEFrame(DesktopCloudSSEFrame(id: "21", event: "approval.status_synced", data: statusSyncedIndependentJSON))
+        await Task.yield()
+
+        XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty)
+        XCTAssertEqual(updatedCards.last?.0, "approval:\(canonicalId)")
+        XCTAssertEqual(updatedCards.last?.1, .failed)
+        XCTAssertEqual(tasks.records.first(where: { $0.id == runId })?.status, .waiting)
+        XCTAssertEqual(localExecutionCount, 0)
+    }
+
+    func testRemoteL3Approval403KeepsCardPendingShowsSuspendedNoticeAndAllowsDeny() async throws {
+        // Verify pure HTTP 403 mapping for all server codes & requiresLocalApproval=true
+        let expectedSuspended = DesktopCloudError.remoteHighRiskApprovalSuspended
+        XCTAssertEqual(
+            DesktopCloudClient.responseError(
+                status: 403,
+                data: Data(#"{"error":"操作（L3）远程批准已暂挂，任务保持等待，请在目标设备本机确认或直接拒绝","code":"remote_l3_approval_suspended","requiresLocalApproval":true,"riskLevel":"L3"}"#.utf8)
+            ),
+            expectedSuspended
+        )
+        XCTAssertEqual(
+            DesktopCloudClient.responseError(
+                status: 403,
+                data: Data(#"{"error":"local only","code":"requires_local_approval","requiresLocalApproval":true}"#.utf8)
+            ),
+            expectedSuspended
+        )
+        XCTAssertEqual(
+            DesktopCloudClient.responseError(
+                status: 403,
+                data: Data(#"{"error":"untrusted","code":"untrusted_approval_surface","requiresLocalApproval":false}"#.utf8)
+            ),
+            expectedSuspended
+        )
+        XCTAssertEqual(
+            DesktopCloudClient.responseError(
+                status: 403,
+                data: Data(#"{"error":"local only","requiresLocalApproval":true}"#.utf8)
+            ),
+            expectedSuspended
+        )
+
+        let suite = "amber.phase2.l3-403.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let paired = DesktopCloudConnection(
+            gatewayId: "gw-l3",
+            name: "Cloud",
+            addrs: ["127.0.0.1"],
+            port: 47821,
+            fingerprint: "test-fp",
+            deviceId: "mac-self"
+        )
+        defaults.set(try JSONEncoder().encode(paired), forKey: "desktop.cloudSelf.connection.v1")
+        let tokens = MemoryCloudTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "tok-l3")
+
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: tokens
+        )
+
+        let counter = ApprovalHTTPStubCounter()
+        ApprovalStubURLProtocol.setHandler { request in
+            let bodyData: Data = {
+                if let direct = request.httpBody { return direct }
+                guard let stream = request.httpBodyStream else { return Data() }
+                stream.open()
+                defer { stream.close() }
+                var collected = Data()
+                var buffer = [UInt8](repeating: 0, count: 1024)
+                while stream.hasBytesAvailable {
+                    let read = stream.read(&buffer, maxLength: buffer.count)
+                    if read > 0 { collected.append(buffer, count: read) } else { break }
+                }
+                return collected
+            }()
+            let body = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            let decision = body["decision"] as? String
+            if decision == "deny" {
+                counter.recordDeny()
+                return (200, Data(#"{"resolved":true,"id":"apr-l3-403","status":"denied"}"#.utf8))
+            }
+            counter.recordApprove()
+            return (
+                403,
+                Data(#"{"error":"操作（L3）远程批准已暂挂，任务保持等待，请在目标设备本机确认或直接拒绝","code":"remote_l3_approval_suspended","requiresLocalApproval":true,"riskLevel":"L3"}"#.utf8)
+            )
+        }
+        defer { ApprovalStubURLProtocol.setHandler(nil) }
+
+        store.client = DesktopCloudClient(
+            addrs: paired.addrs,
+            port: paired.port,
+            fingerprint: paired.fingerprint,
+            token: "tok-l3",
+            protocolClasses: [ApprovalStubURLProtocol.self]
+        )
+        store.approvalForegroundCheck = { true }
+        store.approvalBiometricVerifier = { _ in true }
+
+        let l3Item = DesktopPendingApprovalItem(
+            id: "apr-l3-403",
+            kind: "tool_approval",
+            toolCallId: "tc-l3-403",
+            toolName: "terminal_exec",
+            detail: "sudo reboot",
+            highRisk: true,
+            riskLevel: "L3",
+            requiresLocalApproval: false,
+            sourceDeviceId: "cloud",
+            sourcePlatform: "linux",
+            createdAtMs: 3_000,
+            expiresAtMs: 9_999_999_999_000
+        )
+        store.pendingCrossDeviceApprovals = [l3Item]
+
+        // 1) Approve -> HTTP 403 remote_l3_approval_suspended: card stays pending, exact notice, no retry, no "请重试"
+        let approveOK = await store.resolveCrossDeviceApproval(item: l3Item, decision: "approve")
+        XCTAssertFalse(approveOK)
+        XCTAssertEqual(store.pendingCrossDeviceApprovals, [l3Item])
+        XCTAssertEqual(store.notice?.isError, true)
+        XCTAssertEqual(store.notice?.text, "远程高危批准已暂停，请在目标设备本机确认，或直接拒绝")
+        XCTAssertFalse(store.notice?.text.contains("请重试") ?? true)
+        XCTAssertEqual(counter.snapshot().approves, 1)
+
+        // 2) Deny path remains usable and resolves cleanly
+        let denyOK = await store.resolveCrossDeviceApproval(item: l3Item, decision: "deny")
+        XCTAssertTrue(denyOK)
+        XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty)
+        XCTAssertEqual(store.notice, .init(text: "已拒绝操作", isError: false))
+        XCTAssertEqual(counter.snapshot().denies, 1)
+    }
+}
+
+private final class ApprovalHTTPStubCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var approves = 0
+    private var denies = 0
+
+    func recordApprove() {
+        lock.lock()
+        approves += 1
+        lock.unlock()
+    }
+
+    func recordDeny() {
+        lock.lock()
+        denies += 1
+        lock.unlock()
+    }
+
+    func snapshot() -> (approves: Int, denies: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (approves, denies)
+    }
+}
+
+private final class ApprovalStubURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) -> (Int, Data))?
+
+    static func setHandler(_ newHandler: (@Sendable (URLRequest) -> (Int, Data))?) {
+        lock.lock()
+        handler = newHandler
+        lock.unlock()
+    }
+
+    private static func currentHandler() -> (@Sendable (URLRequest) -> (Int, Data))? {
+        lock.lock()
+        defer { lock.unlock() }
+        return handler
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.currentHandler(),
+              let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let (status, data) = handler(request)
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: status,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 // MARK: - Test Doubles
