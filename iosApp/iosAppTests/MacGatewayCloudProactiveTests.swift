@@ -228,6 +228,8 @@ struct MacGatewayCloudProactiveTests {
         #expect(summary.restraint.pulseEnabled == true)
         #expect(summary.restraint.pulseTime == "08:30")
         #expect(summary.restraint.commitmentExtractionEnabled == true)
+        #expect(summary.restraint.dailyMaxNotifications == 3)
+        #expect(summary.restraint.notificationsToday == 0)
         #expect(summary.restraint.mutedTopics.isEmpty)
         #expect(summary.recentRuns.map(\.outcome) == ["feedback_mute_topic", "future_server_outcome_v9"])
 
@@ -286,6 +288,15 @@ struct MacGatewayCloudProactiveTests {
         #expect(fullSummary.wakeups[0].status == "pending")
         #expect(fullSummary.wakeups[0].detail == "")
         #expect(fullSummary.wakeups[0].userRequested == true)
+
+        // Explicit dailyMaxNotifications & notificationsToday decode and patch encode round-trip.
+        let notifJSON = Data(#"{"dailyMaxPushes":5,"dailyMaxNotifications":2,"pushesToday":4,"notificationsToday":2}"#.utf8)
+        let notifSnapshot = try JSONDecoder().decode(CloudProactiveRestraintSnapshot.self, from: notifJSON)
+        #expect(notifSnapshot.dailyMaxNotifications == 2)
+        #expect(notifSnapshot.notificationsToday == 2)
+        let patchData = try JSONEncoder().encode(CloudProactiveRestraintPatch(dailyMaxNotifications: 4))
+        let patchObj = try #require(JSONSerialization.jsonObject(with: patchData) as? [String: Any])
+        #expect(patchObj["dailyMaxNotifications"] as? Int == 4)
     }
 
     // MARK: - 2. Dialogue Visibility & Causal Isolation

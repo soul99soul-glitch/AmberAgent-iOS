@@ -89,6 +89,10 @@ enum CloudProactiveCenterPresentation {
         min(100, max(1, value))
     }
 
+    static func clampDailyMaxNotifications(_ value: Int) -> Int {
+        min(5, max(0, value))
+    }
+
     static func shouldShowHeartbeatTip(
         connected: Bool,
         intervalMinutes: Int?,
@@ -907,6 +911,16 @@ struct CloudProactiveCenterView: View {
             }
         )
 
+        let clampedMaxNotifications = CloudProactiveCenterPresentation.clampDailyMaxNotifications(restraint.dailyMaxNotifications)
+        let maxNotificationsBinding = Binding<Int>(
+            get: { clampedMaxNotifications },
+            set: { newValue in
+                let clamped = CloudProactiveCenterPresentation.clampDailyMaxNotifications(newValue)
+                guard clamped != restraint.dailyMaxNotifications else { return }
+                applyRestraintPatch(CloudProactiveRestraintPatch(dailyMaxNotifications: clamped))
+            }
+        )
+
         let pulseToggleBinding = Binding<Bool>(
             get: { restraint.pulseEnabled },
             set: { newValue in
@@ -988,7 +1002,7 @@ struct CloudProactiveCenterView: View {
                 MacGatewayRowDivider()
                 Stepper(value: maxPushesBinding, in: 1...100) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: macGatewayL("每日普通推送上限"))
+                        Text(verbatim: macGatewayL("每日最多新增动态"))
                             .font(.body)
                             .foregroundStyle(AmberTheme.foreground)
                         Text(verbatim: "\(snapshot.clampedDailyMaxPushes) " + macGatewayL("条/天"))
@@ -999,6 +1013,26 @@ struct CloudProactiveCenterView: View {
                 .disabled(isUpdatingRestraint)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
+
+                MacGatewayRowDivider()
+                Stepper(value: maxNotificationsBinding, in: 0...5) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: macGatewayL("每日最多通知"))
+                            .font(.body)
+                            .foregroundStyle(AmberTheme.foreground)
+                        Text(verbatim: "\(clampedMaxNotifications) " + macGatewayL("条/天"))
+                            .font(.caption)
+                            .foregroundStyle(AmberTheme.muted)
+                        Text(verbatim: macGatewayL("超出的仍会贴在动态墙，只是不响铃"))
+                            .font(.caption2)
+                            .foregroundStyle(AmberTheme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .disabled(isUpdatingRestraint)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .accessibilityIdentifier("proactive.restraint.dailyMaxNotificationsStepper")
 
                 MacGatewayRowDivider()
                 Toggle(isOn: pulseToggleBinding) {
