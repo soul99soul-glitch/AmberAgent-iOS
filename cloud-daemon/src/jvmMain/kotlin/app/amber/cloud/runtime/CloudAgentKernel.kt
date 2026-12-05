@@ -362,6 +362,13 @@ class CloudAgentKernel(
         deviceContextStore = gatewayState.deviceContextStore,
         pairedDevicesProvider = gatewayState::loadDevicesStrict,
     )
+    val calendarConflictTriggerSource: app.amber.cloud.proactive.CalendarConflictTriggerSource =
+        app.amber.cloud.proactive.CalendarConflictTriggerSource(
+            restraintGate = proactiveEngine.restraintGate,
+            l1Filter = proactiveEngine.l1Filter,
+            deviceContextStore = gatewayState.deviceContextStore,
+            pairedDevicesProvider = gatewayState::loadDevicesStrict,
+        )
     val agentReactionService: app.amber.cloud.proactive.CloudAgentReactionService =
         app.amber.cloud.proactive.CloudAgentReactionService(
             dialogueStore = orchestrationStore.dialogue,
@@ -464,6 +471,7 @@ class CloudAgentKernel(
         proactiveEngine.registerTriggerSource(deviceContextPrepTriggerSource)
         proactiveEngine.registerTriggerSource(selfWakeupTriggerSource)
         proactiveEngine.registerTriggerSource(dailyPulseTriggerSource)
+        proactiveEngine.registerTriggerSource(calendarConflictTriggerSource)
         app.amber.cloud.tasks.TaskExecutionTools(taskWorkspace, taskProcesses).register(toolRegistry)
         app.amber.cloud.tasks.TaskNetworkTools(publicHttp, taskWorkspace).register(toolRegistry)
         search.register(toolRegistry) {

@@ -241,6 +241,9 @@ class L1DeterministicFilter(
             return conflicts
         }
 
+        fun conflictSignature(datePrefix: String, pair: CalendarConflictPair): String =
+            "$datePrefix:${pair.first.id}@${pair.first.startTime}-${pair.first.endTime}|${pair.second.id}@${pair.second.startTime}-${pair.second.endTime}"
+
         private fun parseMinutes(dateTimeStr: String): Int? {
             if (dateTimeStr.length < 16) return null
             val parts = dateTimeStr.substring(11, 16).split(":")
@@ -278,13 +281,16 @@ class L1DeterministicFilter(
     fun hasProcessedDeduplicationKey(key: String): Boolean = processedDeduplicationKeys.contains(key)
 
     @Synchronized
+    fun hasReportedConflictSignature(signature: String): Boolean = reportedConflictSignatures.contains(signature)
+
+    @Synchronized
     fun evaluate(
         signal: ProactiveTriggerSignal,
         zoneId: ZoneId = zoneIdProvider(),
     ): L1Outcome {
         val outcome = when (signal) {
             is ProactiveTriggerSignal.WatchtowerPageSignal -> evaluateWatchtower(signal)
-            is ProactiveTriggerSignal.CalendarSnapshotSignal -> evaluateCalendar(signal)
+            is ProactiveTriggerSignal.CalendarSnapshotSignal -> evaluateCalendar(signal, zoneId)
             is ProactiveTriggerSignal.UpcomingEventPrepSignal -> evaluateUpcomingEventPrep(signal)
             is ProactiveTriggerSignal.WebhookInboundSignal -> evaluateWebhookInbound(signal)
             is ProactiveTriggerSignal.ClockCronSignal -> evaluateClockCron(signal, zoneId)
@@ -303,6 +309,18 @@ class L1DeterministicFilter(
         if (added && processedDeduplicationKeys.size > MAX_DEDUP_KEYS) {
             val iter = processedDeduplicationKeys.iterator()
             while (processedDeduplicationKeys.size > MAX_DEDUP_KEYS && iter.hasNext()) {
+                iter.next()
+                iter.remove()
+            }
+        }
+        return added
+    }
+
+    private fun recordConflictSignature(sig: String): Boolean {
+        val added = reportedConflictSignatures.add(sig)
+        if (added && reportedConflictSignatures.size > MAX_DEDUP_KEYS) {
+            val iter = reportedConflictSignatures.iterator()
+            while (reportedConflictSignatures.size > MAX_DEDUP_KEYS && iter.hasNext()) {
                 iter.next()
                 iter.remove()
             }
@@ -450,19 +468,22 @@ class L1DeterministicFilter(
         )
     }
 
-    private fun evaluateCalendar(signal: ProactiveTriggerSignal.CalendarSnapshotSignal): L1Outcome {
+    private fun evaluateCalendar(
+        signal: ProactiveTriggerSignal.CalendarSnapshotSignal,
+        zoneId: ZoneId,
+    ): L1Outcome {
         val allConflicts = computeCalendarConflicts(signal.datePrefix, signal.events)
         if (allConflicts.isEmpty()) {
             return L1Outcome.DroppedUnchanged(reason = "${signal.datePrefix} 无日程时间冲突")
         }
 
         val newConflicts = allConflicts.filter { pair ->
-            val sig = "${signal.datePrefix}:${pair.first.id}@${pair.first.startTime}-${pair.first.endTime}|${pair.second.id}@${pair.second.startTime}-${pair.second.endTime}"
-            reportedConflictSignatures.add(sig)
+            recordConflictSignature(conflictSignature(signal.datePrefix, pair))
         }
         if (newConflicts.isEmpty()) {
             return L1Outcome.DroppedUnchanged(reason = "${signal.datePrefix} 冲突日程此前已预警过")
         }
+        persistToDisk()
 
         val freeSlots = FeishuCalendarClient.computeFreeSlots(
             datePrefix = signal.datePrefix,
@@ -482,14 +503,30 @@ class L1DeterministicFilter(
             }
         }.trim()
 
+        val today = Instant.ofEpochMilli(signal.timestampEpochMs).atZone(zoneId).toLocalDate()
+        val conflictDate = runCatching { LocalDate.parse(signal.datePrefix) }.getOrElse { today }
+        val dayLabel = when (conflictDate) {
+            today -> "今天"
+            today.plusDays(1) -> "明天"
+            else -> signal.datePrefix
+        }
+        val latestOverlapEndMin = newConflicts.maxOf { it.overlapEndMinutes }
+        val expiresAtEpochMs = conflictDate
+            .atStartOfDay(zoneId)
+            .plusMinutes(latestOverlapEndMin.toLong())
+            .toInstant()
+            .toEpochMilli()
+
         return L1Outcome.PassedWithDelta(
             signalId = signal.signalId,
             category = signal.category,
             topicKey = signal.topicKey,
-            title = "日程冲突预警 · ${signal.datePrefix}",
+            title = "$dayLabel 有 ${newConflicts.size} 处日程重叠",
             deltaSummary = deltaSummary,
             conflicts = newConflicts,
             suggestedFreeSlots = freeSlots,
+            skipL2 = true,
+            expiresAtEpochMs = expiresAtEpochMs,
         )
     }
 

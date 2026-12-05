@@ -73,63 +73,14 @@ class DailyPulseTriggerSource(
         activeDate: LocalDate,
         zoneId: ZoneId,
         nowEpochMs: Long,
-    ): List<FeishuCalendarEvent> {
-        val pairedIds = runCatching { pairedDevicesProvider().filter { it.platform == "ios" }.map { it.id }.toSet() }.getOrDefault(emptySet())
-        if (pairedIds.isEmpty()) return emptyList()
-        val snapshots = deviceContextStore.listActiveSnapshots(
-            nowEpochMs = nowEpochMs,
-            allowedDeviceIds = pairedIds,
-        )
-        if (snapshots.isEmpty()) return emptyList()
-
-        val dayStartZoned = activeDate.atStartOfDay(zoneId)
-        val nextDayStartZoned = activeDate.plusDays(1).atStartOfDay(zoneId)
-        val dayStartMs = dayStartZoned.toInstant().toEpochMilli()
-        val dayEndMs = nextDayStartZoned.toInstant().toEpochMilli()
-        val datePrefix = activeDate.toString()
-
-        val seenSignatures = LinkedHashSet<String>()
-        val mapped = mutableListOf<FeishuCalendarEvent>()
-
-        for (snap in snapshots) {
-            val deviceLabel = CredentialRedactor.redact(snap.deviceName.ifBlank { snap.deviceId }).take(40)
-            for (item in snap.freshCalendarItems(nowEpochMs)) {
-                if (item.endMs <= item.startMs && !item.allDay) continue
-                val effectiveEndMs = if (item.endMs > item.startMs) item.endMs else item.startMs + 60_000L
-                val overlapsToday = item.startMs < dayEndMs && effectiveEndMs > dayStartMs
-                if (!overlapsToday) continue
-
-                val normalizedTitle = item.title.trim().replace(WHITESPACE_REGEX, " ").lowercase()
-                val sig = L1DeterministicFilter.sha256Hex(
-                    "$normalizedTitle|${item.startMs}|${item.allDay}"
-                ).take(16)
-                if (!seenSignatures.add(sig)) continue
-
-                val safeTitle = CredentialRedactor.redact(item.title.trim()).take(120).ifBlank { "未命名日程" }
-                val (startText, endText) = if (item.allDay) {
-                    "$datePrefix 00:00" to "$datePrefix 23:59"
-                } else {
-                    val clampedStartMs = maxOf(item.startMs, dayStartMs)
-                    val clampedEndMs = minOf(effectiveEndMs, dayEndMs - 60_000L).coerceAtLeast(clampedStartMs + 60_000L)
-                    val startStr = Instant.ofEpochMilli(clampedStartMs).atZone(zoneId).format(CALENDAR_TIME_FMT)
-                    val endStr = Instant.ofEpochMilli(clampedEndMs).atZone(zoneId).format(CALENDAR_TIME_FMT)
-                    startStr to endStr
-                }
-
-                mapped.add(
-                    FeishuCalendarEvent(
-                        id = "devcal_$sig",
-                        summary = safeTitle,
-                        startTime = startText,
-                        endTime = endText,
-                        location = deviceLabel.ifBlank { "设备日历" },
-                        source = "device_context",
-                    )
-                )
-            }
-        }
-        return mapped.sortedBy { it.startTime }
-    }
+    ): List<FeishuCalendarEvent> = collectDeviceCalendarEventsForDate(
+        deviceContextStore = deviceContextStore,
+        pairedDevicesProvider = pairedDevicesProvider,
+        activeDate = activeDate,
+        zoneId = zoneId,
+        nowEpochMs = nowEpochMs,
+        freshnessMaxAgeMs = null,
+    ).map { it.event }
 
     companion object {
         const val SCHEDULE_NAME = "morning_briefing"
@@ -137,6 +88,93 @@ class DailyPulseTriggerSource(
         private const val PULSE_WINDOW_SECONDS = PULSE_WINDOW_HOURS * 3_600L
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val CALENDAR_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+
+        internal data class CollectedCalendarEvent(
+            val event: FeishuCalendarEvent,
+            val allDay: Boolean,
+            val routine: Boolean,
+            val startMs: Long,
+            val endMs: Long,
+        )
+
+        internal fun collectDeviceCalendarEventsForDate(
+            deviceContextStore: DeviceContextSnapshotStore,
+            pairedDevicesProvider: () -> List<PairedDevice>,
+            activeDate: LocalDate,
+            zoneId: ZoneId,
+            nowEpochMs: Long,
+            freshnessMaxAgeMs: Long? = null,
+        ): List<CollectedCalendarEvent> {
+            val pairedIds = runCatching { pairedDevicesProvider().filter { it.platform == "ios" }.map { it.id }.toSet() }.getOrDefault(emptySet())
+            if (pairedIds.isEmpty()) return emptyList()
+            val snapshots = deviceContextStore.listActiveSnapshots(
+                nowEpochMs = nowEpochMs,
+                allowedDeviceIds = pairedIds,
+            )
+            if (snapshots.isEmpty()) return emptyList()
+
+            val dayStartZoned = activeDate.atStartOfDay(zoneId)
+            val nextDayStartZoned = activeDate.plusDays(1).atStartOfDay(zoneId)
+            val dayStartMs = dayStartZoned.toInstant().toEpochMilli()
+            val dayEndMs = nextDayStartZoned.toInstant().toEpochMilli()
+            val datePrefix = activeDate.toString()
+
+            val seenSignatures = LinkedHashSet<String>()
+            val mapped = mutableListOf<CollectedCalendarEvent>()
+
+            for (snap in snapshots) {
+                val deviceLabel = CredentialRedactor.redact(snap.deviceName.ifBlank { snap.deviceId }).take(40)
+                val items = if (freshnessMaxAgeMs == null) {
+                    snap.freshCalendarItems(nowEpochMs)
+                } else {
+                    val calendar = snap.domains.calendarUpcoming ?: continue
+                    val calendarCapturedAt = calendar.capturedAtEpochMs ?: snap.capturedAtEpochMs
+                    if (calendarCapturedAt < nowEpochMs - freshnessMaxAgeMs) continue
+                    calendar.items
+                }
+                for (item in items) {
+                    if (item.endMs <= item.startMs && !item.allDay) continue
+                    val effectiveEndMs = if (item.endMs > item.startMs) item.endMs else item.startMs + 60_000L
+                    val overlapsToday = item.startMs < dayEndMs && effectiveEndMs > dayStartMs
+                    if (!overlapsToday) continue
+
+                    val normalizedTitle = item.title.trim().replace(WHITESPACE_REGEX, " ").lowercase()
+                    val sig = L1DeterministicFilter.sha256Hex(
+                        "$normalizedTitle|${item.startMs}|${item.allDay}"
+                    ).take(16)
+                    if (!seenSignatures.add(sig)) continue
+
+                    val safeTitle = CredentialRedactor.redact(item.title.trim()).take(120).ifBlank { "未命名日程" }
+                    val (startText, endText) = if (item.allDay) {
+                        "$datePrefix 00:00" to "$datePrefix 23:59"
+                    } else {
+                        val clampedStartMs = maxOf(item.startMs, dayStartMs)
+                        val clampedEndMs = minOf(effectiveEndMs, dayEndMs - 60_000L).coerceAtLeast(clampedStartMs + 60_000L)
+                        val startStr = Instant.ofEpochMilli(clampedStartMs).atZone(zoneId).format(CALENDAR_TIME_FMT)
+                        val endStr = Instant.ofEpochMilli(clampedEndMs).atZone(zoneId).format(CALENDAR_TIME_FMT)
+                        startStr to endStr
+                    }
+
+                    mapped.add(
+                        CollectedCalendarEvent(
+                            event = FeishuCalendarEvent(
+                                id = "devcal_$sig",
+                                summary = safeTitle,
+                                startTime = startText,
+                                endTime = endText,
+                                location = deviceLabel.ifBlank { "设备日历" },
+                                source = "device_context",
+                            ),
+                            allDay = item.allDay,
+                            routine = item.routine,
+                            startMs = item.startMs,
+                            endMs = effectiveEndMs,
+                        )
+                    )
+                }
+            }
+            return mapped.sortedBy { it.event.startTime }
+        }
 
         /**
          * 判断给定时间是否落在某天 `[pulseTime, pulseTime + 3h)` 窗口内，返回对应本地日期；
