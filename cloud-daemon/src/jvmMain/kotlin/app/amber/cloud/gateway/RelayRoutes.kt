@@ -17,6 +17,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
 /**
@@ -93,6 +94,17 @@ internal fun Application.configureRelayRoutes(
                         },
                         targetDeviceId = meta.targetDeviceId,
                         eventId = "relay_created:${meta.id}",
+                    )
+                    state.deviceEventBus.publish(
+                        type = DeviceEventTypes.RELAY_CREATED,
+                        sourceDevice = device,
+                        targetDeviceId = meta.targetDeviceId,
+                        targetPlatform = meta.targetPlatform,
+                        entityId = meta.id,
+                        payload = json.encodeToJsonElement(
+                            RelayItemMetadata.serializer(),
+                            meta.copy(filename = meta.filename?.let(::redactContinuityText)),
+                        ).jsonObject,
                     )
                     state.sendToPairedDevices(
                         failureAudit = "relay-push-failed",

@@ -149,7 +149,7 @@ class RelayStore(
 
         val ttlSec = (request.ttlSeconds ?: DEFAULT_TTL_SECONDS).coerceIn(MIN_TTL_SECONDS, MAX_TTL_SECONDS)
         val expiresAtMs = now + ttlSec * 1_000L
-        val preview = text?.takeIf { kind != "clipboard" }?.take(160)?.trim()
+        val preview = text?.takeIf { kind != "clipboard" }?.let(::redactContinuityText)?.take(160)?.trim()
             ?.replace(Regex("\\s+"), " ")?.takeIf { it.isNotEmpty() }
 
         val id = generateId()
@@ -157,7 +157,7 @@ class RelayStore(
             id = id,
             kind = kind,
             sourceDeviceId = device.id,
-            sourceDeviceName = device.name,
+            sourceDeviceName = redactContinuityText(device.name),
             sourcePlatform = device.platform.trim().lowercase().ifEmpty { "ios" },
             targetDeviceId = targetDeviceId,
             targetPlatform = targetPlatform,

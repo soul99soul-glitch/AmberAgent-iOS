@@ -46,7 +46,7 @@ data class ApnsConfig(
  * - `.p8` 私钥与签发 JWT 永不写入日志、异常消息或审计；
  * - 收到 `410` / `BadDeviceToken` / `Unregistered` 时回调 [onInvalidToken] 清理设备 token；
  * - 收到 `403 ExpiredProviderToken` 时立即重签 Provider token 并重试一次；
- * - `passive` / `silent` 推送绝不携带 `sound` 与 `content-available`，`apns-priority` 为 `5`。
+ * - 普通 `passive` / `silent` 通知无声音，接力唤醒使用单独的后台推送。
  */
 class ApnsPushSender(
     private val config: ApnsConfig,
@@ -82,6 +82,7 @@ class ApnsPushSender(
         val nowSec = nowMs / 1000L
         val interruptionLevel = resolveInterruptionLevel(payload)
         val isPassive = interruptionLevel == "passive"
+        val isBackground = payload.category == HANDOFF_WAKEUP_CATEGORY
         val collapseId = resolveCollapseId(payload)
         val bodyJson = buildApnsPayloadJson(payload, interruptionLevel)
 
@@ -92,6 +93,7 @@ class ApnsPushSender(
             jwt = firstJwt,
             bodyJson = bodyJson,
             isPassive = isPassive,
+            isBackground = isBackground,
             expirationEpochSec = nowSec + DEFAULT_EXPIRATION_SECONDS,
             collapseId = collapseId,
         )
@@ -109,6 +111,7 @@ class ApnsPushSender(
                 jwt = synchronized(tokenLock) { getOrSignJwt(retryNowMs, forceRefresh = cachedToken == firstJwt) },
                 bodyJson = bodyJson,
                 isPassive = isPassive,
+                isBackground = isBackground,
                 expirationEpochSec = (retryNowMs / 1000L) + DEFAULT_EXPIRATION_SECONDS,
                 collapseId = collapseId,
             )
@@ -139,6 +142,7 @@ class ApnsPushSender(
         jwt: String,
         bodyJson: String,
         isPassive: Boolean,
+        isBackground: Boolean,
         expirationEpochSec: Long,
         collapseId: String?,
     ): Result<Unit> {
@@ -147,9 +151,9 @@ class ApnsPushSender(
                 val response = client.post("$baseUrl/3/device/$deviceToken") {
                     contentType(ContentType.Application.Json)
                     header("authorization", "bearer $jwt")
-                    header("apns-push-type", "alert")
+                    header("apns-push-type", if (isBackground) "background" else "alert")
                     header("apns-topic", config.topic)
-                    header("apns-priority", if (isPassive) "5" else "10")
+                    header("apns-priority", if (isPassive || isBackground) "5" else "10")
                     header("apns-expiration", expirationEpochSec.toString())
                     if (!collapseId.isNullOrEmpty()) {
                         header("apns-collapse-id", collapseId)
@@ -236,6 +240,12 @@ class ApnsPushSender(
     }
 
     private fun buildApnsPayloadJson(payload: PushMessagePayload, interruptionLevel: String): String {
+        if (payload.category == HANDOFF_WAKEUP_CATEGORY) {
+            return compactJson.encodeToString(JsonObject.serializer(), buildJsonObject {
+                putJsonObject("aps") { put("content-available", 1) }
+                put("type", "handoff")
+            })
+        }
         val isPassive = interruptionLevel == "passive"
         val blockLockscreenAction = payload.highRisk && payload.type == "approval"
         val root = buildJsonObject {
@@ -283,6 +293,7 @@ class ApnsPushSender(
         const val SANDBOX_BASE_URL = "https://api.sandbox.push.apple.com"
         const val PRODUCTION_BASE_URL = "https://api.push.apple.com"
         const val PROACTIVE_CATEGORY = "amber.proactive.card"
+        const val HANDOFF_WAKEUP_CATEGORY = "amber.handoff.wakeup"
         const val PROACTIVE_THREAD_ID = "amber.proactive"
         const val TOKEN_CACHE_TTL_MS = 50 * 60_000L
         const val REQUEST_TIMEOUT_MS = 8_000L

@@ -284,7 +284,21 @@ class ApnsPushSenderTest {
         val aps2 = json.parseToJsonElement((req2.body as TextContent).text).jsonObject["aps"]!!.jsonObject
         assertEquals("passive", aps2["interruption-level"]!!.jsonPrimitive.content)
         assertNull(aps2["sound"], "passive 推送绝不能包含 sound")
-        assertNull(aps2["content-available"], "silent 推送绝不能发送 content-available")
+        assertNull(aps2["content-available"], "普通静音提醒不唤醒后台")
+
+        val wakeup = sender.send(PushMessagePayload(
+            deviceId = sandPaired.deviceId, platform = "ios", pushToken = "token-sand-01",
+            title = "接力", body = "已收到接力", category = ApnsPushSender.HANDOFF_WAKEUP_CATEGORY,
+            highRisk = false, silent = true,
+        ))
+        assertTrue(wakeup.isSuccess)
+        val wakeupRequest = requests.last()
+        assertEquals("background", wakeupRequest.headers["apns-push-type"])
+        assertEquals("5", wakeupRequest.headers["apns-priority"])
+        val wakeupBody = json.parseToJsonElement((wakeupRequest.body as TextContent).text).jsonObject
+        assertEquals("handoff", wakeupBody["type"]?.jsonPrimitive?.content)
+        assertEquals(setOf("content-available"), wakeupBody["aps"]?.jsonObject?.keys)
+        assertEquals("1", wakeupBody["aps"]?.jsonObject?.get("content-available")?.jsonPrimitive?.content)
 
         // 3. Past 50 minutes -> fresh JWT is signed
         clock.addAndGet(45 * 60_000L)

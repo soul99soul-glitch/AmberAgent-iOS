@@ -19,6 +19,39 @@ data class HandoffRecentMessage(
 )
 
 @Serializable
+data class HandoffToolSummary(
+    val toolName: String,
+    val status: String,
+    val summary: String,
+    val timestampMs: Long = 0L,
+)
+
+@Serializable
+data class HandoffArtifactRef(
+    val id: String,
+    val kind: String,
+    val title: String,
+    val relayId: String? = null,
+    val mimeType: String? = null,
+    val previewText: String? = null,
+)
+
+@Serializable
+data class HandoffContinuityPacket(
+    val mode: String = "explicit_handoff",
+    val topicTitle: String? = null,
+    val whatJustHappened: String = "",
+    val toolSummaries: List<HandoffToolSummary> = emptyList(),
+    val artifactRefs: List<HandoffArtifactRef> = emptyList(),
+    val workingMemories: List<String> = emptyList(),
+    val openLoops: List<String> = emptyList(),
+    val memoryRev: Long? = null,
+    val soulRev: Long? = null,
+    val activeTaskStatus: String? = null,
+    val activeTaskLabel: String? = null,
+)
+
+@Serializable
 data class HandoffCreateRequest(
     val kind: String? = null,
     val conversationId: String? = null,
@@ -34,6 +67,7 @@ data class HandoffCreateRequest(
     val pendingTask: String? = null,
     val targetDeviceId: String? = null,
     val targetPlatform: String? = null,
+    val continuity: HandoffContinuityPacket? = null,
 )
 
 @Serializable
@@ -57,6 +91,7 @@ data class HandoffItem(
     val targetPlatform: String? = null,
     val createdAtMs: Long,
     val expiresAtMs: Long,
+    val continuity: HandoffContinuityPacket? = null,
 )
 
 @Serializable
@@ -102,46 +137,47 @@ class HandoffStore(
         if (host !in ALLOWED_HOSTS) {
             return HandoffCreateOutcome.Invalid(400, "invalid_handoff_host")
         }
+        val sanitizedContinuity = request.continuity?.let {
+            sanitizeContinuityPacket(it, defaultMode = "explicit_handoff")
+        }
         val usesContractFields = request.sourceConversationId != null || request.sourceDeviceName != null ||
             request.messages != null || request.pendingTask != null ||
             request.kind != null || request.targetConversationId != null
-        val summary = CredentialRedactor.redact(request.summary).trim().take(
-            if (usesContractFields) MAX_CONTRACT_SUMMARY_CHARS else MAX_SUMMARY_CHARS,
-        )
+        val summaryLimit = if (usesContractFields) MAX_CONTRACT_SUMMARY_CHARS else MAX_SUMMARY_CHARS
+        val summary = redactContinuityText(request.summary).trim().take(summaryLimit)
+            .ifEmpty { sanitizedContinuity?.whatJustHappened?.take(summaryLimit).orEmpty() }
         if (summary.isEmpty()) {
             return HandoffCreateOutcome.Invalid(400, "empty_handoff_summary")
         }
         val targetDeviceId = request.targetDeviceId?.trim()?.takeIf { it.isNotEmpty() }
-        if (targetDeviceId != null && (targetDeviceId.length > 128 || targetDeviceId.any(Char::isISOControl))) {
+        if (targetDeviceId != null && (targetDeviceId.length > 128 || targetDeviceId.hasControlCharacters())) {
             return HandoffCreateOutcome.Invalid(400, "invalid_target_device")
         }
         val targetPlatform = request.targetPlatform?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
         if (targetPlatform != null && targetPlatform !in DeviceToolMailbox.ALLOWED_PLATFORMS) {
             return HandoffCreateOutcome.Invalid(400, "invalid_target_platform")
         }
-        val targetConversationId = request.targetConversationId?.trim()?.takeIf { it.isNotEmpty() }
-        if (targetConversationId != null && (targetConversationId.length > 128 || targetConversationId.any(Char::isISOControl))) {
+        val rawTargetConversation = request.targetConversationId?.trim()
+        if (rawTargetConversation != null && (rawTargetConversation.length > 128 || rawTargetConversation.hasControlCharacters())) {
             return HandoffCreateOutcome.Invalid(400, "invalid_target_conversation_id")
         }
-        val conversationId = request.sourceConversationId?.trim()?.takeIf { it.isNotEmpty() }?.take(128)
-            ?: request.conversationId?.trim()?.takeIf { it.isNotEmpty() }?.take(128)
-        val sourceDeviceName = request.sourceDeviceName?.let { CredentialRedactor.redact(it) }
-            ?.replace('\r', ' ')
-            ?.replace('\n', ' ')
-            ?.trim()
-            ?.take(64)
+        val targetConversationId = rawTargetConversation?.let { sanitizeHandoffText(it, 128) }?.takeIf { it.isNotEmpty() }
+        if (kind == KIND_RETURN_RESULT && (targetDeviceId == null || targetConversationId == null)) {
+            return HandoffCreateOutcome.Invalid(400, "missing_return_result_target")
+        }
+        val legacyConversationId = request.conversationId?.let { sanitizeHandoffText(it, 128) }?.takeIf { it.isNotEmpty() }
+        val explicitSourceConversationId = request.sourceConversationId?.let { sanitizeHandoffText(it, 128) }?.takeIf { it.isNotEmpty() }
+        val sourceDeviceName = request.sourceDeviceName?.let { sanitizeHandoffText(it, 64, singleLine = true) }
             ?.takeIf { it.isNotEmpty() }
-            ?: CredentialRedactor.redact(device.name).take(64)
-        val workItemId = request.workItemId?.trim()?.takeIf { it.isNotEmpty() }?.take(128)
-        val title = request.title?.let { CredentialRedactor.redact(it) }
+            ?: sanitizeHandoffText(device.name, 64, singleLine = true).ifEmpty { device.id }
+        val workItemId = request.workItemId?.let(::redactContinuityText)?.trim()?.takeIf { it.isNotEmpty() }?.take(128)
+        val title = request.title?.let(::redactContinuityText)
             ?.replace('\r', ' ')
             ?.replace('\n', ' ')
             ?.trim()
             ?.take(MAX_TITLE_CHARS)
             ?.takeIf { it.isNotEmpty() }
-        val pendingTask = request.pendingTask?.let { CredentialRedactor.redact(it) }
-            ?.trim()
-            ?.take(MAX_PENDING_TASK_CHARS)
+        val pendingTask = request.pendingTask?.let { sanitizeHandoffText(it, MAX_PENDING_TASK_CHARS) }
             ?.takeIf { it.isNotEmpty() }
 
         val rawMessages = request.messages ?: request.recentMessages.orEmpty()
@@ -166,7 +202,7 @@ class HandoffStore(
             }
             val cleanAttachments = attachments.map { att ->
                 val relayId = att.relayId.trim()
-                if (relayId.isEmpty() || relayId.length > 128 || relayId.any(Char::isISOControl)) {
+                if (relayId.isEmpty() || relayId.length > 128 || relayId.hasControlCharacters()) {
                     return HandoffCreateOutcome.Invalid(400, "invalid_attachment_relay_id")
                 }
                 val mimeType = att.mimeType.trim()
@@ -183,11 +219,7 @@ class HandoffStore(
                 if (!reachesRecipient || relay.mimeType != mimeType) {
                     return HandoffCreateOutcome.Invalid(400, "invalid_attachment_relay_id")
                 }
-                val cleanName = att.name?.let { CredentialRedactor.redact(it) }
-                    ?.replace('\r', ' ')
-                    ?.replace('\n', ' ')
-                    ?.trim()
-                    ?.take(200)
+                val cleanName = att.name?.let { sanitizeHandoffText(it, 200, singleLine = true) }
                     ?.takeIf { it.isNotEmpty() }
                 HandoffMessageAttachment(
                     relayId = relayId,
@@ -195,8 +227,11 @@ class HandoffStore(
                     name = cleanName,
                 )
             }
-            val cleanText = CredentialRedactor.redact(msg.text).trim()
-            val text = if (legacyMessages) cleanText.take(MAX_LEGACY_MESSAGE_TEXT_CHARS) else cleanText
+            val text = if (legacyMessages) {
+                sanitizeHandoffText(msg.text, MAX_MESSAGE_TEXT_CHARS)
+            } else {
+                sanitizeHandoffText(msg.text, MAX_RICH_MESSAGE_TEXT_CHARS)
+            }
             if (text.isEmpty() && cleanAttachments.isEmpty()) {
                 null
             } else {
@@ -208,8 +243,8 @@ class HandoffStore(
         val item = HandoffItem(
             id = generateId(),
             kind = kind,
-            conversationId = conversationId,
-            sourceConversationId = conversationId,
+            conversationId = legacyConversationId ?: explicitSourceConversationId,
+            sourceConversationId = explicitSourceConversationId ?: legacyConversationId,
             targetConversationId = targetConversationId,
             workItemId = workItemId,
             host = host,
@@ -218,7 +253,7 @@ class HandoffStore(
             recentMessages = if (legacyMessages) cleanMessages else cleanMessages
                 .filter { it.text.isNotEmpty() }
                 .takeLast(MAX_LEGACY_MESSAGES)
-                .map { HandoffRecentMessage(role = it.role, text = it.text.take(MAX_LEGACY_MESSAGE_TEXT_CHARS)) },
+                .map { HandoffRecentMessage(role = it.role, text = it.text.takeHandoffCharacters(MAX_MESSAGE_TEXT_CHARS)) },
             messages = cleanMessages,
             pendingTask = pendingTask,
             sourceDeviceId = device.id,
@@ -228,6 +263,7 @@ class HandoffStore(
             targetPlatform = targetPlatform,
             createdAtMs = now,
             expiresAtMs = now + ttlSeconds * 1_000L,
+            continuity = sanitizedContinuity,
         )
 
         synchronized(lock) {
@@ -270,11 +306,10 @@ class HandoffStore(
         existing
     }
 
-    private fun HandoffItem.isTarget(device: PairedDevice): Boolean = when {
-        targetDeviceId != null -> targetDeviceId == device.id
-        targetPlatform != null -> targetPlatform == device.platform.trim().lowercase() && sourceDeviceId != device.id
-        else -> sourceDeviceId != device.id
-    }
+    private fun HandoffItem.isTarget(device: PairedDevice): Boolean =
+        sourceDeviceId != device.id &&
+            (if (targetDeviceId != null) targetDeviceId == device.id
+             else targetPlatform == null || targetPlatform == device.platform.trim().lowercase())
 
     private fun HandoffItem.canAccess(device: PairedDevice): Boolean =
         sourceDeviceId == device.id || isTarget(device)
@@ -304,12 +339,116 @@ class HandoffStore(
         const val MAX_PENDING_TASK_CHARS: Int = 1_000
         const val MAX_RECENT_MESSAGES: Int = 30
         private const val MAX_LEGACY_MESSAGES: Int = 12
-        private const val MAX_LEGACY_MESSAGE_TEXT_CHARS: Int = 1_000
+        const val MAX_MESSAGE_TEXT_CHARS: Int = 1_000
+        private const val MAX_RICH_MESSAGE_TEXT_CHARS: Int = 4_000
         const val MAX_ATTACHMENTS_PER_MESSAGE: Int = 10
+        const val MAX_CONTINUITY_WHAT_HAPPENED_CHARS: Int = 600
+        const val MAX_CONTINUITY_TOOL_SUMMARIES: Int = 6
+        const val MAX_CONTINUITY_ARTIFACT_REFS: Int = 6
+        const val MAX_CONTINUITY_WORKING_MEMORIES: Int = 6
+        const val MAX_CONTINUITY_OPEN_LOOPS: Int = 5
 
         const val KIND_CONTINUE: String = "continue"
         const val KIND_RETURN_RESULT: String = "return_result"
         val ALLOWED_KINDS: Set<String> = setOf(KIND_CONTINUE, KIND_RETURN_RESULT)
         val ALLOWED_HOSTS: Set<String> = setOf("cloud", "mac", "local")
+        val ALLOWED_MESSAGE_ROLES: Set<String> = setOf("user", "assistant", "system")
+        val ALLOWED_CONTINUITY_MODES: Set<String> = setOf("explicit_handoff", "passive_checkpoint")
+        val ALLOWED_ACTIVE_TASK_STATUSES: Set<String> = setOf("idle", "running", "waiting_approval")
+
+        fun sanitizeContinuityPacket(
+            packet: HandoffContinuityPacket,
+            defaultMode: String = "explicit_handoff",
+        ): HandoffContinuityPacket {
+            val mode = packet.mode.trim().lowercase().takeIf { it in ALLOWED_CONTINUITY_MODES } ?: defaultMode
+            val topicTitle = packet.topicTitle?.let { redactContinuityText(it) }
+                ?.replace('\r', ' ')
+                ?.replace('\n', ' ')
+                ?.trim()
+                ?.take(MAX_TITLE_CHARS)
+                ?.takeIf { it.isNotEmpty() }
+            val whatJustHappened = redactContinuityText(packet.whatJustHappened)
+                .trim()
+                .take(MAX_CONTINUITY_WHAT_HAPPENED_CHARS)
+            val toolSummaries = packet.toolSummaries
+                .take(MAX_CONTINUITY_TOOL_SUMMARIES)
+                .mapNotNull { item ->
+                    val toolName = redactContinuityText(item.toolName).trim().take(64)
+                    val status = redactContinuityText(item.status).trim().lowercase().take(32)
+                    val summary = redactContinuityText(item.summary).trim().take(200)
+                    if (toolName.isEmpty() && summary.isEmpty()) null
+                    else HandoffToolSummary(
+                        toolName = toolName.ifEmpty { "tool" },
+                        status = status.ifEmpty { "completed" },
+                        summary = summary,
+                        timestampMs = item.timestampMs.coerceAtLeast(0L),
+                    )
+                }
+            val artifactRefs = packet.artifactRefs
+                .take(MAX_CONTINUITY_ARTIFACT_REFS)
+                .mapNotNull { ref ->
+                    val id = redactContinuityText(ref.id).trim().take(128)
+                    val kind = redactContinuityText(ref.kind).trim().lowercase().take(32)
+                    val title = redactContinuityText(ref.title).replace('\r', ' ').replace('\n', ' ').trim().take(160)
+                    if (id.isEmpty() && title.isEmpty()) null
+                    else HandoffArtifactRef(
+                        id = id.ifEmpty { title.take(64) },
+                        kind = kind.ifEmpty { "file" },
+                        title = title.ifEmpty { id },
+                        relayId = ref.relayId?.let(::redactContinuityText)?.trim()?.takeIf { it.isNotEmpty() }?.take(128),
+                        mimeType = ref.mimeType?.let(::redactContinuityText)?.trim()?.takeIf { it.isNotEmpty() }?.take(96),
+                        previewText = ref.previewText?.let { redactContinuityText(it) }?.trim()?.take(240)?.takeIf { it.isNotEmpty() },
+                    )
+                }
+            val workingMemories = packet.workingMemories
+                .mapNotNull { redactContinuityText(it).replace('\r', ' ').replace('\n', ' ').trim().take(200).takeIf(String::isNotEmpty) }
+                .take(MAX_CONTINUITY_WORKING_MEMORIES)
+            val openLoops = packet.openLoops
+                .mapNotNull { redactContinuityText(it).replace('\r', ' ').replace('\n', ' ').trim().take(200).takeIf(String::isNotEmpty) }
+                .take(MAX_CONTINUITY_OPEN_LOOPS)
+            val activeTaskStatus = packet.activeTaskStatus?.trim()?.lowercase()?.takeIf { it in ALLOWED_ACTIVE_TASK_STATUSES }
+            val activeTaskLabel = packet.activeTaskLabel?.let { redactContinuityText(it) }
+                ?.replace('\r', ' ')
+                ?.replace('\n', ' ')
+                ?.trim()
+                ?.take(120)
+                ?.takeIf { it.isNotEmpty() }
+            return HandoffContinuityPacket(
+                mode = mode,
+                topicTitle = topicTitle,
+                whatJustHappened = whatJustHappened,
+                toolSummaries = toolSummaries,
+                artifactRefs = artifactRefs,
+                workingMemories = workingMemories,
+                openLoops = openLoops,
+                memoryRev = packet.memoryRev?.takeIf { it >= 0L },
+                soulRev = packet.soulRev?.takeIf { it >= 0L },
+                activeTaskStatus = activeTaskStatus,
+                activeTaskLabel = activeTaskLabel,
+            )
+        }
     }
+}
+
+private val googleAuthorizationKey = Regex("""(?<![A-Za-z0-9_])AQ\.[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*""")
+private val handoffCharacter = Regex("""\X""")
+
+internal fun redactContinuityText(text: String): String =
+    CredentialRedactor.redact(googleAuthorizationKey.replace(text, CredentialRedactor.MASK))
+
+private fun sanitizeHandoffText(text: String, limit: Int, singleLine: Boolean = false): String {
+    val redacted = redactContinuityText(text)
+    val normalized = if (singleLine) redacted.replace('\r', ' ').replace('\n', ' ') else redacted
+    return normalized.trim().takeHandoffCharacters(limit)
+}
+
+// Match Swift's Character-based limits on the wire, including emoji and combining marks.
+private fun String.takeHandoffCharacters(limit: Int): String {
+    if (length <= limit) return this
+    val last = handoffCharacter.findAll(this).take(limit).last()
+    return substring(0, last.range.last + 1)
+}
+
+private fun String.hasControlCharacters(): Boolean = codePoints().anyMatch { codePoint ->
+    Character.isISOControl(codePoint) || Character.getType(codePoint) == Character.FORMAT.toInt()
 }

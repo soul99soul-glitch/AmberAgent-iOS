@@ -14,10 +14,13 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
 /**
@@ -30,11 +33,13 @@ internal fun Application.configureHandoffRoutes(
     state: CloudGatewayState,
     handoffStore: HandoffStore,
 ) {
+    val appScope = this
     val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
         explicitNulls = false
     }
+    val handoffRequestJson = Json(json) { coerceInputValues = true }
 
     suspend fun ApplicationCall.respondError(code: Int, error: String) {
         respondText(
@@ -75,7 +80,7 @@ internal fun Application.configureHandoffRoutes(
             } ?: return@post call.respondError(413, "handoff_payload_too_large")
 
             val req = try {
-                json.decodeFromString<HandoffCreateRequest>(raw)
+                handoffRequestJson.decodeFromString<HandoffCreateRequest>(raw)
             } catch (_: SerializationException) {
                 return@post call.respondError(400, "invalid_handoff_payload")
             } catch (_: IllegalArgumentException) {
@@ -105,18 +110,37 @@ internal fun Application.configureHandoffRoutes(
                         conversationId = createdItem.targetConversationId ?: createdItem.sourceConversationId,
                         eventId = "handoff_created:${createdItem.id}",
                     )
+                    state.deviceEventBus.publish(
+                        type = DeviceEventTypes.HANDOFF_CREATED,
+                        sourceDevice = device,
+                        targetDeviceId = createdItem.targetDeviceId,
+                        targetPlatform = createdItem.targetPlatform,
+                        entityId = createdItem.id,
+                        payload = json.encodeToJsonElement(HandoffItem.serializer(), createdItem).jsonObject,
+                    )
                     state.sendToPairedDevices(
                         failureAudit = "handoff-push-failed",
                         urgent = true,
                         filterDevice = { target ->
                             when {
-                                createdItem.targetDeviceId != null -> target.id == createdItem.targetDeviceId
+                                createdItem.targetDeviceId != null -> target.id == createdItem.targetDeviceId && target.id != device.id
                                 createdItem.targetPlatform != null -> target.platform.equals(createdItem.targetPlatform, ignoreCase = true) && target.id != device.id
                                 else -> target.id != device.id
                             }
                         },
                     ) { target ->
                         state.buildHandoffPushPayload(target, createdItem)
+                    }
+                    if (state.pushConfigured) {
+                        appScope.launch(Dispatchers.IO) {
+                            try {
+                                state.sendHandoffWakeupPush(createdItem)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                state.recordAudit("handoff-wakeup-push-failed", mapOf("handoffId" to createdItem.id))
+                            }
+                        }
                     }
                     call.respondText(
                         json.encodeToString(HandoffItem.serializer(), createdItem),

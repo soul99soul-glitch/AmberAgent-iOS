@@ -21,6 +21,7 @@ import app.amber.cloud.channels.OwnerBindingManager
 import app.amber.cloud.gateway.CloudGatewayState
 import app.amber.cloud.gateway.PendingApprovalDto
 import app.amber.cloud.gateway.SessionDto
+import app.amber.cloud.gateway.redactContinuityText
 import app.amber.cloud.orchestration.AutomationTurnOutput
 import app.amber.cloud.orchestration.CloudOrchestrationStore
 import app.amber.cloud.orchestration.CloudPrincipal
@@ -1088,6 +1089,33 @@ class CloudAgentKernel(
             }
             // Fail closed: never deliver externally when durable event persistence fails.
             return pushed
+        }
+
+        // 1b. Publish real-time proactive.whisper event for paired devices on `/v2/devices/self/events`
+        runCatching {
+            val summaryLine = card.markdownBody
+                .lineSequence()
+                .map { it.trim().removePrefix("**摘要**：").removePrefix("**摘要**:").trim() }
+                .firstOrNull { it.isNotEmpty() }
+                ?: card.title
+            gatewayState.deviceEventBus.publish(
+                type = app.amber.cloud.gateway.DeviceEventTypes.PROACTIVE_WHISPER,
+                sourceDeviceId = "cloud-daemon",
+                sourceDeviceName = "Amber 云端",
+                sourcePlatform = "cloud",
+                entityId = signalId,
+                payload = buildJsonObject {
+                    put("signalId", signalId)
+                    put("title", redactContinuityText(card.title).take(160))
+                    put("summary", redactContinuityText(summaryLine).take(220))
+                    put("markdownBody", redactContinuityText(card.markdownBody).take(1_200))
+                    put("category", delta.category.name)
+                    put("urgency", urgencyWire)
+                    put("sourceLabel", resolveProactiveSourceLabel(delta))
+                    put("topicKey", safeTopicKey)
+                    delta.wakeupId?.let { put("wakeupId", it) }
+                },
+            )
         }
 
         // 2. Record the proactive card in the primary timeline so context is continuous across restarts

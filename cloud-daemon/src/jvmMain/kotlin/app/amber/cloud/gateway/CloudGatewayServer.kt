@@ -107,6 +107,7 @@ fun Application.configureCloudGateway(
     configureApprovalsRoutes(state, agentApi)
     configureTodoSyncRoutes(state, state.todoSyncStore)
     configureHandoffRoutes(state, state.handoffStore)
+    configureDeviceEventRoutes(state, state.deviceEventBus, state.sessionCheckpointStore)
     configureCrossDeviceInboxRoutes(state)
     configureCrossDeviceEventsRoutes(state, state.eventBus)
     configureMacGatewayMergeRoutes(state)
