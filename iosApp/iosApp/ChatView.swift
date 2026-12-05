@@ -47,6 +47,7 @@ struct ChatView: View {
     @State var failureNoticeToken = 0
     @State var showsTaskFailure = false
     @State var failureMessageID: String?
+    @State var topBarRecoverableFailureReason: String?
     @State var dockTapRegions = ChatDockTapRegions()
     @State var artifactShelfStripHeight: CGFloat = 0
     @State var messageEditDraft: ChatMessageEditDraft?
@@ -62,6 +63,9 @@ struct ChatView: View {
     @State var duetSelectedToolTarget: ToolDetailTarget?
     @State var selectedVoiceCallSheet: VoiceCallTranscriptSheetTarget?
     @State var activeMacApprovalCard: MacGatewayApprovalCardItem?
+    @State var topBarDynamicSignals = ChatTopBarDynamicSignalController()
+    @State var isPresentingRemoteScreenPeek = false
+    @State var remoteScreenPeekTargetDeviceId: String? = nil
     @State var voiceCallSession = VoiceCallSession.appSession
     @State private var lastSyncedSwitchRevision: Int?
     @State private var lastSyncedCurrentRevision: Int?
@@ -589,6 +593,17 @@ struct ChatView: View {
         .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: voiceCallSession.isActive)
         .onAppear {
             IOSTTSPlayer.shared.attachSettingsStore(sharedSettings)
+            topBarDynamicSignals.startObservingScreenshots()
+        }
+        .onDisappear {
+            topBarDynamicSignals.stopObservingScreenshots()
+        }
+        .sheet(isPresented: $isPresentingRemoteScreenPeek) {
+            IOSRemoteScreenPeekSheet(
+                store: MacGatewayStore.shared,
+                targetDeviceId: remoteScreenPeekTargetDeviceId
+            )
+            .amberFloatingSheet(detents: [.large])
         }
         .sheet(item: $activeMacApprovalCard) { approval in
             MacReadOnlyDiffApprovalSheet(
@@ -766,9 +781,17 @@ struct ChatView: View {
             refreshChatListSummary()
             syncIslandPresentation()
         }
-        .onChange(of: scenePhase) { _, _ in
+        .onChange(of: scenePhase) { _, newPhase in
             updateSpecialistBotReadState()
             syncIslandPresentation()
+            if newPhase == .background {
+                topBarDynamicSignals.noteEnteredBackground()
+            } else if newPhase == .active {
+                topBarDynamicSignals.noteReturnedToForeground(isUserTyping: !viewModel.inputText.isEmpty)
+            }
+        }
+        .onChange(of: viewModel.inputText.isEmpty) { _, isEmpty in
+            topBarDynamicSignals.noteUserTypingChanged(isTyping: !isEmpty)
         }
     }
 
@@ -1031,20 +1054,39 @@ struct ChatView: View {
             failureNoticeToken &+= 1
             let token = failureNoticeToken
             showsTaskFailure = true
-            failureMessageID = viewModel.messages.last(where: ChatViewModel.isLocalGenerationError)
-                .map(ChatMessageProjector.messageId(for:))
+            let failure = viewModel.messages.last(where: ChatViewModel.isLocalGenerationError)
+            failureMessageID = failure.map(ChatMessageProjector.messageId(for:))
+            topBarRecoverableFailureReason = failure.flatMap {
+                ChatTopBarDynamicSignalController.recoverableFailureReason(from: $0.toText())
+            }
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(3))
                 guard !Task.isCancelled, failureNoticeToken == token else { return }
                 showsTaskFailure = false
             }
             handleBackgroundContentLanded()
-        case .generationCompleted, .generationCancelled:
+        case .generationCompleted:
+            failureMessageID = nil
+            handleBackgroundContentLanded()
+            updateLatestTurnArtifactForDynamicDock()
+            if !viewModel.currentRun.state.isOrchestratedChild {
+                MacGatewayStore.shared.schedulePassiveSessionCheckpoint(
+                    conversationId: currentConversationIdString,
+                    title: conversationStore.currentConversation?.title,
+                    messages: viewModel.messages
+                )
+            }
+        case .generationCancelled:
             handleBackgroundContentLanded()
         case .conversationLoaded, .conversationSwitched, .branchChanged, .userMessageAppended:
             failureNoticeToken &+= 1
             showsTaskFailure = false
             failureMessageID = nil
+            if signal.event == .userMessageAppended {
+                topBarDynamicSignals.noteUserSentMessage()
+            } else {
+                topBarDynamicSignals.recordLatestTurnArtifact(nil)
+            }
         default:
             break
         }
@@ -1343,6 +1385,23 @@ struct ChatView: View {
                     isPresentingEmbodimentHome = true
                 }
             },
+            dynamicDockSignals: resolvedTopBarDockSignals,
+            dismissedDockIDs: topBarDynamicSignals.dismissedIDs,
+            onDismissDynamicDock: { topBarDynamicSignals.dismiss(id: $0) },
+            onTriggerEmergencyStop: handleTopBarEmergencyStop,
+            onTriggerFallbackRetry: handleTopBarFallbackRetry,
+            onFocusLocalAskUser: handleTopBarFocusLocalAskUser,
+            onAcceptContinuity: handleTopBarAcceptContinuity,
+            onOpenRemoteScreenPeek: { deviceId in
+                remoteScreenPeekTargetDeviceId = deviceId
+                isPresentingRemoteScreenPeek = true
+            },
+            onImportScreenshotDewdrop: handleTopBarImportScreenshotDewdrop,
+            onPasteClipboardDewdrop: handleTopBarPasteClipboardDewdrop,
+            onExpandWhisperToChat: handleTopBarExpandWhisper,
+            onAddWhisperToTodo: handleTopBarAddWhisperToTodo,
+            onDismissWhisper: handleTopBarDismissWhisper,
+            onOpenOffscreenArtifact: handleTopBarOpenOffscreenArtifact,
             dialogue: AnyView(dialogue)
         )
             .onAppear { syncIslandPresentation() }

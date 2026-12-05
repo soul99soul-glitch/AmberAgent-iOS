@@ -57,7 +57,7 @@ typealias IOSTodoBatchRequest = CrossDeviceTodoBatchRequest
 typealias IOSTodoBatchResponse = CrossDeviceTodoBatchResponse
 typealias IOSRemoteScreenPeekResponse = CrossDeviceRemoteScreenPeekResponse
 
-struct IOSHandoffRecentMessage: Codable, Equatable, Sendable {
+struct IOSHandoffRecentMessage: Codable, Equatable, Hashable, Sendable {
     var role: String
     var text: String
 }
@@ -71,6 +71,7 @@ struct IOSHandoffCreateRequest: Codable, Equatable, Sendable {
     var recentMessages: [IOSHandoffRecentMessage]? = nil
     var targetDeviceId: String? = nil
     var targetPlatform: String? = nil
+    var continuity: IOSHandoffContinuityPacket? = nil
 }
 
 struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
@@ -93,13 +94,14 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
     var targetPlatform: String? = nil
     var createdAtMs: Int64
     var expiresAtMs: Int64
+    var continuity: IOSHandoffContinuityPacket? = nil
     var endpointRole: MacGatewayEndpointRole = .cloud
     var pairingDeviceId: String? = nil
 
     private enum CodingKeys: String, CodingKey {
         case id, kind, conversationId, sourceConversationId, targetConversationId, workItemId, host, title, summary
         case recentMessages, messages, pendingTask, sourceDeviceId, sourceDeviceName
-        case sourcePlatform, targetDeviceId, targetPlatform, createdAtMs, expiresAtMs
+        case sourcePlatform, targetDeviceId, targetPlatform, createdAtMs, expiresAtMs, continuity
     }
 
     init(
@@ -122,6 +124,7 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
         targetPlatform: String? = nil,
         createdAtMs: Int64,
         expiresAtMs: Int64,
+        continuity: IOSHandoffContinuityPacket? = nil,
         endpointRole: MacGatewayEndpointRole = .cloud,
         pairingDeviceId: String? = nil
     ) {
@@ -144,6 +147,7 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
         self.targetPlatform = targetPlatform
         self.createdAtMs = createdAtMs
         self.expiresAtMs = expiresAtMs
+        self.continuity = continuity
         self.endpointRole = endpointRole
         self.pairingDeviceId = pairingDeviceId
     }
@@ -169,6 +173,7 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
         targetPlatform = try c.decodeIfPresent(String.self, forKey: .targetPlatform)
         createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? Int64(Date().timeIntervalSince1970 * 1_000)
         expiresAtMs = try c.decodeIfPresent(Int64.self, forKey: .expiresAtMs) ?? (createdAtMs + 15 * 60 * 1_000)
+        continuity = try c.decodeIfPresent(IOSHandoffContinuityPacket.self, forKey: .continuity)
     }
 
     var isReturnResult: Bool {
@@ -419,12 +424,12 @@ extension MacGatewayStore {
     }
 
     func refreshPendingCrossDeviceApprovals() async {
-        guard let client, let connection else { return }
+        guard !Task.isCancelled, let client, let connection else { return }
         approvalRefreshGeneration += 1
         let generation = approvalRefreshGeneration
         do {
             let response = try await client.fetchPendingApprovals()
-            guard self.client === client, approvalRefreshGeneration == generation else { return }
+            guard !Task.isCancelled, self.client === client, approvalRefreshGeneration == generation else { return }
             pendingCrossDeviceApprovals = response.items.map { item in
                 var scoped = item
                 scoped.endpointRole = endpointRole
@@ -650,12 +655,12 @@ extension MacGatewayStore {
     }
 
     func refreshIncomingHandoffs() async {
-        guard let client, let connection else { return }
+        guard !Task.isCancelled, let client, let connection else { return }
         handoffRefreshGeneration += 1
         let generation = handoffRefreshGeneration
         do {
             let list = try await client.fetchLatestHandoffs(since: 0)
-            guard self.client === client, handoffRefreshGeneration == generation else { return }
+            guard !Task.isCancelled, self.client === client, handoffRefreshGeneration == generation else { return }
             let scoped = list.items.map { item in
                 var item = item
                 item.endpointRole = endpointRole
@@ -681,7 +686,8 @@ extension MacGatewayStore {
         summary: String,
         recentMessages: [IOSHandoffRecentMessage] = [],
         targetDeviceId: String? = nil,
-        targetPlatform: String? = nil
+        targetPlatform: String? = nil,
+        continuity: IOSHandoffContinuityPacket? = nil
     ) async -> IOSHandoffItem? {
         let targetSlot = client == nil ? (macSlot ?? self) : self
         guard let client = targetSlot.client else {
@@ -701,9 +707,10 @@ extension MacGatewayStore {
                     host: host,
                     title: title,
                     summary: String(trimmedSummary.prefix(2_000)),
-                    recentMessages: Array(recentMessages.suffix(8)),
+                    recentMessages: Array(recentMessages.suffix(10)),
                     targetDeviceId: targetDeviceId,
-                    targetPlatform: targetPlatform
+                    targetPlatform: targetPlatform,
+                    continuity: continuity
                 )
             )
             guard targetSlot.client === client else { return nil }
@@ -920,7 +927,16 @@ extension MacGatewayStore {
         do {
             let created = try await client.createUnifiedHandoff(request)
             guard self.client === client else { return nil }
-            guard created.messages != nil else { cloudFeatureAvailability.handoffSupported = false; return nil }
+            if request.kind == "return_result",
+               !created.isReturnResult || created.targetConversationId != request.targetConversationId ||
+                created.targetDeviceId != request.targetDeviceId {
+                notice = Notice(text: localized("当前云端不支持将结果带回原对话"), isError: true)
+                return nil
+            }
+            guard created.messages != nil || !created.recentMessages.isEmpty || created.continuity != nil else {
+                cloudFeatureAvailability.handoffSupported = false
+                return nil
+            }
             cloudFeatureAvailability.handoffSupported = true
             notice = Notice(text: localized("已发起对话接力，15 分钟内可在目标设备继续"), isError: false)
             return created

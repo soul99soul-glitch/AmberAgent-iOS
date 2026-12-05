@@ -193,6 +193,7 @@ enum IOSPairingBootstrapCrypto {
     private static let forbiddenQRSecretPatterns: [NSRegularExpression] = [
         #"sk-[A-Za-z0-9_-]{12,}"#,
         #"AIza[0-9A-Za-z_-]{20,}"#,
+        IOSCredentialRedactor.googleAuthorizationKeyPattern,
         #"ghp_[A-Za-z0-9]{20,}"#,
         #"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"#,
         #"(api[_-]?key|oauth[_-]?token|refresh[_-]?token|access[_-]?token)\s*[:=]"#,

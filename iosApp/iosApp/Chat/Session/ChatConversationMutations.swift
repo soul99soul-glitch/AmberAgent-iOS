@@ -576,11 +576,153 @@ extension ChatViewModel {
                 importedThroughMessageId: importedThrough
             )
             IOSHandoffOriginStore.save(origin, for: convId.toHexDashString())
+            let pendingContinuity = PendingCrossDeviceContinuityContext(
+                sourceDeviceName: sourceName,
+                sourcePlatform: handoff.sourcePlatform,
+                topicTitle: handoff.title ?? handoff.continuity?.topicTitle,
+                summary: handoff.summary,
+                recentMessages: handoff.resolvedMessages.suffix(10).map {
+                    IOSHandoffRecentMessage(role: $0.role, text: $0.text)
+                },
+                continuity: handoff.continuity,
+                createdAtMs: handoff.createdAtMs,
+                consumed: false
+            )
+            IOSCrossDeviceContinuityStore.shared.save(pendingContinuity, for: convId.toHexDashString())
         }
         if let convId = owner.conversationId, let store = conversationStore {
             await store.renameConversation(id: convId, title: conversationTitle)
         }
         return persisted
+    }
+
+    /// Plan A Phase 1: Continues an explicit handoff directly inside the current conversation stream.
+    /// Inserts a compact collapsible continuity source bar and arms one-shot `<cross-device-continuity>` injection.
+    @discardableResult
+    func continueFromCrossDeviceHandoffInCurrentConversation(_ handoff: IOSHandoffItem) async -> Bool {
+        guard handoff.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return false }
+        if currentConversationId == nil {
+            guard await startNewConversation(reuseEmpty: true) else { return false }
+        }
+        guard let convId = currentConversationId?.toHexDashString() else { return false }
+        let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank ?? "另一台设备"
+        let topic = (handoff.title ?? handoff.continuity?.topicTitle)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank ?? "跨端对话"
+        let detailText = Self.continuityCardDetailText(
+            summary: handoff.continuity?.whatJustHappened.nilIfBlank ?? handoff.summary,
+            continuity: handoff.continuity,
+            pendingTask: handoff.pendingTask
+        )
+        let card = CrossDeviceCard(
+            kind: .handoff,
+            cardId: "handoff:continued:\(handoff.id)",
+            sourceDeviceId: handoff.sourceDeviceId,
+            sourceDeviceName: sourceName,
+            title: "已从 \(sourceName) 接续 · \(String(topic.prefix(36)))",
+            status: .done,
+            createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
+            payload: CrossDeviceCardPayload(
+                summary: detailText,
+                detailText: detailText,
+                handoffId: handoff.id,
+                direction: "in",
+                messageCount: handoff.resolvedMessages.count,
+                pendingTask: handoff.pendingTask
+            )
+        )
+        let saved = await appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: convId)
+        guard saved else { return false }
+        let pendingContinuity = PendingCrossDeviceContinuityContext(
+            sourceDeviceName: sourceName,
+            sourcePlatform: handoff.sourcePlatform,
+            topicTitle: topic,
+            summary: handoff.summary,
+            recentMessages: handoff.resolvedMessages.suffix(10).map {
+                IOSHandoffRecentMessage(role: $0.role, text: $0.text)
+            },
+            continuity: handoff.continuity,
+            createdAtMs: handoff.createdAtMs,
+            consumed: false
+        )
+        IOSCrossDeviceContinuityStore.shared.save(pendingContinuity, for: convId)
+        let origin = CrossDeviceHandoffOriginPointer(
+            handoffId: handoff.id,
+            sourceDeviceId: handoff.sourceDeviceId,
+            sourceDeviceName: sourceName,
+            sourceConversationId: handoff.resolvedConversationId ?? "",
+            importedThroughMessageId: messages.last.map(ChatMessageProjector.messageId(for:))
+        )
+        IOSHandoffOriginStore.save(origin, for: convId)
+        return true
+    }
+
+    /// Plan A Phase 1: Continues a remote device's passive session checkpoint directly inside the current conversation stream.
+    @discardableResult
+    func continueFromRemoteCheckpointInCurrentConversation(_ checkpoint: IOSDeviceSessionCheckpoint) async -> Bool {
+        guard checkpoint.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return false }
+        if currentConversationId == nil {
+            guard await startNewConversation(reuseEmpty: true) else { return false }
+        }
+        guard let convId = currentConversationId?.toHexDashString() else { return false }
+        let sourceName = checkpoint.deviceName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank ?? "另一台设备"
+        let topic = checkpoint.resolvedTitle
+        let detailText = Self.continuityCardDetailText(
+            summary: checkpoint.resolvedWhatJustHappened,
+            continuity: checkpoint.continuity,
+            pendingTask: checkpoint.continuity?.openLoops.first
+        )
+        let card = CrossDeviceCard(
+            kind: .handoff,
+            cardId: "checkpoint:continued:\(checkpoint.deviceId):\(checkpoint.updatedAtMs)",
+            sourceDeviceId: checkpoint.deviceId,
+            sourceDeviceName: sourceName,
+            title: "已从 \(sourceName) 接续 · \(String(topic.prefix(36)))",
+            status: .done,
+            createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
+            payload: CrossDeviceCardPayload(
+                summary: detailText,
+                detailText: detailText,
+                direction: "in",
+                messageCount: checkpoint.recentMessages.count,
+                pendingTask: checkpoint.continuity?.openLoops.first
+            )
+        )
+        let saved = await appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: convId)
+        guard saved else { return false }
+        let pendingContinuity = PendingCrossDeviceContinuityContext(
+            sourceDeviceName: sourceName,
+            sourcePlatform: checkpoint.platform,
+            topicTitle: topic,
+            summary: checkpoint.summary,
+            recentMessages: Array(checkpoint.recentMessages.suffix(6)),
+            continuity: checkpoint.continuity,
+            createdAtMs: checkpoint.updatedAtMs,
+            consumed: false
+        )
+        IOSCrossDeviceContinuityStore.shared.save(pendingContinuity, for: convId)
+        return true
+    }
+
+    private static func continuityCardDetailText(
+        summary: String,
+        continuity: IOSHandoffContinuityPacket?,
+        pendingTask: String?
+    ) -> String {
+        var parts: [String] = []
+        let cleanSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSummary.isEmpty {
+            parts.append(String(cleanSummary.prefix(240)))
+        }
+        if let continuity {
+            var meta: [String] = []
+            if !continuity.toolSummaries.isEmpty { meta.append("\(continuity.toolSummaries.count) 条工具记录") }
+            if !continuity.artifactRefs.isEmpty { meta.append("\(continuity.artifactRefs.count) 份产物") }
+            if !continuity.workingMemories.isEmpty { meta.append("\(continuity.workingMemories.count) 条记忆") }
+            if !meta.isEmpty { parts.append(meta.joined(separator: " · ")) }
+        }
+        if let pending = pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+            parts.append("待继续：\(String(pending.prefix(120)))")
+        }
+        return parts.joined(separator: "\n")
     }
 
     /// Only an exact, explicit reference attaches the user's latest card draft to ordinary chat.

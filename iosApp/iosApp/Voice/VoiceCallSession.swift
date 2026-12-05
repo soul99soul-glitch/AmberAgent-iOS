@@ -2705,6 +2705,10 @@ final class VoiceCallSession {
 
         if let owner = keepAliveOwner {
             VoiceCallRuntimeRegistry.shared.deactivate(conversationId: activeConversationId)
+            VoiceCallRuntimeRegistry.shared.recordCompletedCall(
+                durationSeconds: durationSeconds,
+                conversationId: activeConversationId
+            )
             keepAliveOwner = nil
             BackgroundAudioKeepAlive.shared.resume(for: owner)
         }

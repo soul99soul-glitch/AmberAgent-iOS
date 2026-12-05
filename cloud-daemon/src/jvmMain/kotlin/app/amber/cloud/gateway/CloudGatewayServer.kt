@@ -100,6 +100,7 @@ fun Application.configureCloudGateway(
     configureApprovalsRoutes(state, agentApi)
     configureTodoSyncRoutes(state, state.todoSyncStore)
     configureHandoffRoutes(state, state.handoffStore)
+    configureDeviceEventRoutes(state, state.deviceEventBus, state.sessionCheckpointStore)
 
     suspend fun ApplicationCall.respondJson(status: Int, payload: String) =
         respondGatewayJson(payload, HttpStatusCode.fromValue(status))

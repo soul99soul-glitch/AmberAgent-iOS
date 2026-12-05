@@ -50,6 +50,41 @@ final class CrossDevicePhase2Tests: XCTestCase {
         )
     }
 
+    func testDeviceEventPollingResumesFromRestartedStream() async throws {
+        let suite = "test.xdev2.device-events.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = "crossDevice.selfEventsSeq.gw.ios"
+        let oldID = UUID().uuidString.lowercased()
+        let newID = UUID().uuidString.lowercased()
+        defaults.set(["seq": 20, "streamId": oldID], forKey: key)
+        let resumed = expectation(description: "Client reuses the new stream and cursor")
+        let store = makeStore(defaults: defaults)
+        defer { store.stopForegroundDeviceEventsConsumer() }
+        let client = makeStubClient { request in
+            guard let url = request.url, url.path == "/v2/devices/self/events" else { return (404, Data()) }
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let streamID = query.first { $0.name == "streamId" }?.value
+            let sinceSeq = query.first { $0.name == "sinceSeq" }?.value
+            if streamID == oldID && sinceSeq == "20" {
+                return (200, Data("""
+                    {"events":[],"latestSeq":2,"serverTimeMs":100,"streamId":"\(newID)","needsSnapshot":true}
+                    """.utf8))
+            }
+            XCTAssertEqual(streamID, newID)
+            XCTAssertEqual(sinceSeq, "2")
+            resumed.fulfill()
+            return (404, Data())
+        }
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios"),
+            client: client
+        )
+        store.startForegroundDeviceEventsConsumer()
+        await fulfillment(of: [resumed], timeout: 2)
+        XCTAssertEqual(defaults.dictionary(forKey: key)?["seq"] as? Int, 2)
+    }
+
     // MARK: - 1. §1 Handoff Completion (Target Selection, Origin Pointer & `return_result` Write-Back)
 
     func testHandoffV2FieldsOriginStoreAndReturnResultWriteBack() async throws {

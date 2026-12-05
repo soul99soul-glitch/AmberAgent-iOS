@@ -18,6 +18,7 @@ final class AmberAPIKeyTextField: UITextField {
     /// without touching the system pasteboard.
     var pasteboardStringProvider: () -> String? = { UIPasteboard.general.string }
     private(set) var hasTypedInCurrentFocus = false
+    private var isApplyingPaste = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -138,7 +139,8 @@ final class AmberAPIKeyTextField: UITextField {
 
         hasTypedInCurrentFocus = false
         self.text = updated
-        onTextChange?(updated)
+        isApplyingPaste = true
+        defer { isApplyingPaste = false }
         sendActions(for: .editingChanged)
         return true
     }
@@ -148,7 +150,9 @@ final class AmberAPIKeyTextField: UITextField {
     }
 
     @objc private func handleEditingChanged() {
-        hasTypedInCurrentFocus = true
+        if !isApplyingPaste {
+            hasTypedInCurrentFocus = true
+        }
         onTextChange?(text ?? "")
     }
 }

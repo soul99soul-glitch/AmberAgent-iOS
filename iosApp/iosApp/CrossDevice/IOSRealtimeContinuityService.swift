@@ -1,0 +1,816 @@
+import Foundation
+import SwiftUI
+@preconcurrency import Shared
+
+// MARK: - Plan A Phase 1 Locked Wire DTOs (Byte-Aligned with cloud-daemon & Mac)
+
+struct IOSHandoffToolSummary: Codable, Equatable, Hashable, Sendable {
+    var toolName: String
+    var status: String
+    var summary: String
+    var timestampMs: Int64 = 0
+}
+
+struct IOSHandoffArtifactRef: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var id: String
+    var kind: String
+    var title: String
+    var relayId: String? = nil
+    var mimeType: String? = nil
+    var previewText: String? = nil
+}
+
+struct IOSHandoffContinuityPacket: Codable, Equatable, Hashable, Sendable {
+    var mode: String = "explicit_handoff"
+    var topicTitle: String? = nil
+    var whatJustHappened: String = ""
+    var toolSummaries: [IOSHandoffToolSummary] = []
+    var artifactRefs: [IOSHandoffArtifactRef] = []
+    var workingMemories: [String] = []
+    var openLoops: [String] = []
+    var memoryRev: Int64? = nil
+    var soulRev: Int64? = nil
+    var activeTaskStatus: String? = nil
+    var activeTaskLabel: String? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case mode, topicTitle, whatJustHappened, toolSummaries, artifactRefs
+        case workingMemories, openLoops, memoryRev, soulRev, activeTaskStatus, activeTaskLabel
+    }
+
+    init(
+        mode: String = "explicit_handoff",
+        topicTitle: String? = nil,
+        whatJustHappened: String = "",
+        toolSummaries: [IOSHandoffToolSummary] = [],
+        artifactRefs: [IOSHandoffArtifactRef] = [],
+        workingMemories: [String] = [],
+        openLoops: [String] = [],
+        memoryRev: Int64? = nil,
+        soulRev: Int64? = nil,
+        activeTaskStatus: String? = nil,
+        activeTaskLabel: String? = nil
+    ) {
+        self.mode = mode
+        self.topicTitle = topicTitle
+        self.whatJustHappened = whatJustHappened
+        self.toolSummaries = toolSummaries
+        self.artifactRefs = artifactRefs
+        self.workingMemories = workingMemories
+        self.openLoops = openLoops
+        self.memoryRev = memoryRev
+        self.soulRev = soulRev
+        self.activeTaskStatus = activeTaskStatus
+        self.activeTaskLabel = activeTaskLabel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "explicit_handoff"
+        topicTitle = try c.decodeIfPresent(String.self, forKey: .topicTitle)
+        whatJustHappened = try c.decodeIfPresent(String.self, forKey: .whatJustHappened) ?? ""
+        toolSummaries = try c.decodeIfPresent([IOSHandoffToolSummary].self, forKey: .toolSummaries) ?? []
+        artifactRefs = try c.decodeIfPresent([IOSHandoffArtifactRef].self, forKey: .artifactRefs) ?? []
+        workingMemories = try c.decodeIfPresent([String].self, forKey: .workingMemories) ?? []
+        openLoops = try c.decodeIfPresent([String].self, forKey: .openLoops) ?? []
+        memoryRev = try c.decodeIfPresent(Int64.self, forKey: .memoryRev)
+        soulRev = try c.decodeIfPresent(Int64.self, forKey: .soulRev)
+        activeTaskStatus = try c.decodeIfPresent(String.self, forKey: .activeTaskStatus)
+        activeTaskLabel = try c.decodeIfPresent(String.self, forKey: .activeTaskLabel)
+    }
+}
+
+struct IOSDeviceEvent: Codable, Equatable, Sendable {
+    var seq: Int64
+    var type: String
+    var sourceDeviceId: String
+    var sourceDeviceName: String
+    var sourcePlatform: String
+    var targetDeviceId: String? = nil
+    var targetPlatform: String? = nil
+    var entityId: String? = nil
+    var createdAtMs: Int64
+    var payload: [String: CrossDeviceJSONValue]? = nil
+
+    func decodePayload<T: Decodable>(_ type: T.Type) -> T? {
+        guard let payload else { return nil }
+        guard let data = try? JSONEncoder().encode(payload) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+}
+
+struct IOSDeviceEventsResponse: Codable, Equatable, Sendable {
+    var events: [IOSDeviceEvent]
+    var latestSeq: Int64
+    var serverTimeMs: Int64
+    var needsSnapshot: Bool? = nil
+    var streamId: String? = nil
+}
+
+struct IOSDeviceSessionCheckpointPutRequest: Codable, Equatable, Sendable {
+    var conversationId: String? = nil
+    var title: String? = nil
+    var summary: String
+    var recentMessages: [IOSHandoffRecentMessage]? = nil
+    var continuity: IOSHandoffContinuityPacket? = nil
+}
+
+struct IOSDeviceSessionCheckpoint: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var deviceId: String
+    var deviceName: String
+    var platform: String
+    var conversationId: String? = nil
+    var title: String? = nil
+    var summary: String
+    var recentMessages: [IOSHandoffRecentMessage] = []
+    var continuity: IOSHandoffContinuityPacket? = nil
+    var updatedAtMs: Int64
+    var expiresAtMs: Int64
+
+    var id: String { deviceId }
+
+    var resolvedTitle: String {
+        let t = (title ?? continuity?.topicTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? "最近对话" : t
+    }
+
+    var resolvedWhatJustHappened: String {
+        let happened = (continuity?.whatJustHappened ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return happened.isEmpty ? summary : happened
+    }
+
+    var isRunningTask: Bool {
+        continuity?.activeTaskStatus?.lowercased() == "running"
+    }
+}
+
+struct IOSDeviceSessionCheckpointsResponse: Codable, Equatable, Sendable {
+    var checkpoints: [IOSDeviceSessionCheckpoint]
+    var serverTimeMs: Int64
+}
+
+struct IOSProactiveWhisperEvent: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var signalId: String
+    var title: String
+    var summary: String
+    var markdownBody: String? = nil
+    var category: String? = nil
+    var urgency: String? = nil
+    var sourceLabel: String? = nil
+    var topicKey: String? = nil
+    var wakeupId: String? = nil
+    var createdAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+
+    var id: String { signalId }
+
+    private enum CodingKeys: String, CodingKey {
+        case signalId, title, summary, markdownBody, category, urgency, sourceLabel, topicKey, wakeupId, createdAtMs
+    }
+
+    init(
+        signalId: String,
+        title: String,
+        summary: String,
+        markdownBody: String? = nil,
+        category: String? = nil,
+        urgency: String? = nil,
+        sourceLabel: String? = nil,
+        topicKey: String? = nil,
+        wakeupId: String? = nil,
+        createdAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+    ) {
+        self.signalId = signalId
+        self.title = title
+        self.summary = summary
+        self.markdownBody = markdownBody
+        self.category = category
+        self.urgency = urgency
+        self.sourceLabel = sourceLabel
+        self.topicKey = topicKey
+        self.wakeupId = wakeupId
+        self.createdAtMs = createdAtMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        signalId = try c.decodeIfPresent(String.self, forKey: .signalId) ?? UUID().uuidString.lowercased()
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Amber 提醒"
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? title
+        markdownBody = try c.decodeIfPresent(String.self, forKey: .markdownBody)
+        category = try c.decodeIfPresent(String.self, forKey: .category)
+        urgency = try c.decodeIfPresent(String.self, forKey: .urgency)
+        sourceLabel = try c.decodeIfPresent(String.self, forKey: .sourceLabel)
+        topicKey = try c.decodeIfPresent(String.self, forKey: .topicKey)
+        wakeupId = try c.decodeIfPresent(String.self, forKey: .wakeupId)
+        createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? Int64(Date().timeIntervalSince1970 * 1_000)
+    }
+}
+
+// MARK: - Pending Cross-Device Continuity Store (Injects `<cross-device-continuity>` Once on Next Turn)
+
+struct PendingCrossDeviceContinuityContext: Codable, Equatable, Sendable {
+    var sourceDeviceName: String
+    var sourcePlatform: String
+    var topicTitle: String? = nil
+    var summary: String
+    var recentMessages: [IOSHandoffRecentMessage] = []
+    var continuity: IOSHandoffContinuityPacket? = nil
+    var createdAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+    var consumed: Bool = false
+
+    func renderSystemContextBlock() -> String {
+        func esc(_ raw: String, limit: Int) -> String {
+            String(
+                IOSContextCompactionFidelity.redactCredentials(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "&", with: "&amp;")
+                    .replacingOccurrences(of: "<", with: "&lt;")
+                    .replacingOccurrences(of: ">", with: "&gt;")
+                    .prefix(limit)
+            )
+        }
+        var lines: [String] = []
+        lines.append("<cross-device-continuity>")
+        let devLabel = esc(sourceDeviceName.isEmpty ? "另一台设备" : sourceDeviceName, limit: 64)
+        let platformLabel = esc(sourcePlatform.isEmpty ? "device" : sourcePlatform, limit: 24)
+        lines.append("来源设备：\(devLabel) (\(platformLabel))")
+        if let title = (topicTitle ?? continuity?.topicTitle)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            lines.append("主题：\(esc(title, limit: 120))")
+        }
+        let happened = (continuity?.whatJustHappened.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? continuity!.whatJustHappened
+            : summary
+        if !happened.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("刚才进展：\(esc(happened, limit: 600))")
+        }
+        if let status = continuity?.activeTaskStatus, !status.isEmpty {
+            let label = continuity?.activeTaskLabel.map { " · \(esc($0, limit: 100))" } ?? ""
+            lines.append("来源任务状态：\(esc(status, limit: 32))\(label)")
+        }
+        if let tools = continuity?.toolSummaries, !tools.isEmpty {
+            lines.append("近期工具轨迹：")
+            for t in tools.prefix(6) {
+                lines.append("- [\(esc(t.status, limit: 24))] \(esc(t.toolName, limit: 64)): \(esc(t.summary, limit: 160))")
+            }
+        }
+        if let refs = continuity?.artifactRefs, !refs.isEmpty {
+            lines.append("相关产物：")
+            for ref in refs.prefix(6) {
+                let preview = ref.previewText.map { " — \(esc($0, limit: 120))" } ?? ""
+                lines.append("- (\(esc(ref.kind, limit: 24))) \(esc(ref.title, limit: 100))\(preview)")
+            }
+        }
+        if let memories = continuity?.workingMemories, !memories.isEmpty {
+            lines.append("工作记忆：")
+            for mem in memories.prefix(6) {
+                lines.append("- \(esc(mem, limit: 180))")
+            }
+        }
+        if let loops = continuity?.openLoops, !loops.isEmpty {
+            lines.append("未闭环事项：")
+            for loop in loops.prefix(5) {
+                lines.append("- \(esc(loop, limit: 180))")
+            }
+        }
+        if !recentMessages.isEmpty {
+            lines.append("最近对话轮次：")
+            for msg in recentMessages.suffix(10) {
+                let roleLabel = msg.role == "user" ? "用户" : "助手"
+                lines.append("- \(roleLabel)：\(esc(msg.text, limit: 280))")
+            }
+        }
+        lines.append("请自然承接上述跨端上下文继续协助用户，不必机械复述本系统块。")
+        lines.append("</cross-device-continuity>")
+        return lines.joined(separator: "\n")
+    }
+}
+
+final class IOSCrossDeviceContinuityStore: @unchecked Sendable {
+    static let shared = IOSCrossDeviceContinuityStore()
+    private static let storageKey = "crossDevice.pendingContinuity.v1"
+
+    private let lock = NSLock()
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    private func normalizedKey(_ conversationId: String) -> String {
+        conversationId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private func loadAllLocked() -> [String: PendingCrossDeviceContinuityContext] {
+        guard let data = defaults.data(forKey: Self.storageKey),
+              let decoded = try? JSONDecoder().decode([String: PendingCrossDeviceContinuityContext].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func saveAllLocked(_ map: [String: PendingCrossDeviceContinuityContext]) {
+        var trimmed = map
+        if trimmed.count > 60 {
+            let sortedKeys = trimmed.sorted { $0.value.createdAtMs < $1.value.createdAtMs }.map(\.key)
+            for key in sortedKeys.prefix(trimmed.count - 60) {
+                trimmed.removeValue(forKey: key)
+            }
+        }
+        if let data = try? JSONEncoder().encode(trimmed) {
+            defaults.set(data, forKey: Self.storageKey)
+        }
+    }
+
+    func save(_ context: PendingCrossDeviceContinuityContext, for conversationId: String) {
+        let key = normalizedKey(conversationId)
+        guard !key.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var map = loadAllLocked()
+        if var existing = map[key] {
+            existing.consumed = context.consumed
+            if existing == context { return }
+        }
+        map[key] = context
+        saveAllLocked(map)
+    }
+
+    func pending(for conversationId: String) -> PendingCrossDeviceContinuityContext? {
+        let key = normalizedKey(conversationId)
+        guard !key.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let ctx = loadAllLocked()[key], !ctx.consumed else { return nil }
+        return ctx
+    }
+
+    func markConsumed(_ context: PendingCrossDeviceContinuityContext, for conversationId: String) {
+        let key = normalizedKey(conversationId)
+        guard !key.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var map = loadAllLocked()
+        guard var existing = map[key], !existing.consumed, existing == context else { return }
+        existing.consumed = true
+        map[key] = existing
+        saveAllLocked(map)
+    }
+
+    func remove(for conversationId: String) {
+        let key = normalizedKey(conversationId)
+        guard !key.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var map = loadAllLocked()
+        if map.removeValue(forKey: key) != nil {
+            saveAllLocked(map)
+        }
+    }
+}
+
+// MARK: - Continuity Packet Assembler
+
+enum IOSCrossDeviceContinuityAssembler {
+    static let maxExplicitRecentMessages = 10
+    static let maxCheckpointRecentMessages = 6
+
+    @MainActor
+    static func assemble(
+        messages: [UIMessage],
+        title: String?,
+        mode: String = "explicit_handoff",
+        pendingTask: String? = nil,
+        activeTaskStatus: String? = nil,
+        activeTaskLabel: String? = nil,
+        artifacts: ConversationArtifactIndex? = nil,
+        memoryRecords: [MemoryRecord]? = nil,
+        openTodos: [String]? = nil,
+        memoryRev: Int64? = nil,
+        soulRev: Int64? = nil
+    ) -> (summary: String, recentMessages: [IOSHandoffRecentMessage], continuity: IOSHandoffContinuityPacket)? {
+        let maxRecent = (mode == "passive_checkpoint") ? maxCheckpointRecentMessages : maxExplicitRecentMessages
+        let conversationTurns = Array(messages.reversed().lazy.filter {
+            ($0.role == MessageRole.user || $0.role == MessageRole.assistant) && !ChatViewModel.isLocalGenerationError($0)
+        }.prefix(12).reversed())
+        func safe(_ text: String, limit: Int) -> String {
+            String(IOSContextCompactionFidelity.redactCredentials(text)
+                .trimmingCharacters(in: .whitespacesAndNewlines).prefix(limit))
+        }
+        let recentMessages: [IOSHandoffRecentMessage] = conversationTurns.suffix(maxRecent).compactMap { msg in
+            let role = (msg.role == MessageRole.user) ? "user" : "assistant"
+            let text = safe(msg.toText(), limit: 1_000)
+            guard !text.isEmpty else { return nil }
+            return IOSHandoffRecentMessage(role: role, text: text)
+        }
+        guard !recentMessages.isEmpty else { return nil }
+
+        let resolvedTitle = title.flatMap { safe($0, limit: 120).nilIfBlank }
+
+        // Synthesize "what just happened" from the latest user intent + assistant response + pending task
+        let latestUser = recentMessages.last(where: { $0.role == "user" })?.text
+        let latestAssistant = recentMessages.last(where: { $0.role == "assistant" })?.text
+        var happenedParts: [String] = []
+        if let latestUser, !latestUser.isEmpty {
+            happenedParts.append("刚讨论：\(String(latestUser.prefix(180)))")
+        }
+        if let latestAssistant, !latestAssistant.isEmpty {
+            happenedParts.append("最新结论：\(String(latestAssistant.prefix(320)))")
+        }
+        if let pending = pendingTask.flatMap({ safe($0, limit: 140).nilIfBlank }) {
+            happenedParts.append("待继续：\(pending)")
+        }
+        let whatJustHappened = String(happenedParts.joined(separator: "；").prefix(600))
+        let summary = whatJustHappened.isEmpty
+            ? String((recentMessages.last?.text ?? resolvedTitle ?? "继续当前对话").prefix(600))
+            : whatJustHappened
+
+        // Extract up to 6 recent tool call summaries
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        var toolSummaries: [IOSHandoffToolSummary] = []
+        for msg in conversationTurns.reversed() {
+            for tool in msg.getTools().reversed() {
+                let outputText = tool.output
+                    .compactMap { ($0 as? UIMessagePart.Text)?.text }
+                    .joined(separator: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let status: String
+                if tool.output.isEmpty {
+                    status = "running"
+                } else if ChatToolOutputFormatter.analysis(for: tool).failureReason != nil {
+                    status = "failed"
+                } else {
+                    status = "completed"
+                }
+                let detail = outputText.isEmpty ? tool.input : outputText
+                toolSummaries.append(
+                    IOSHandoffToolSummary(
+                        toolName: safe(tool.toolName, limit: 64),
+                        status: status,
+                        summary: safe(detail, limit: 180).replacingOccurrences(of: "\n", with: " "),
+                        timestampMs: nowMs
+                    )
+                )
+                if toolSummaries.count >= 6 { break }
+            }
+            if toolSummaries.count >= 6 { break }
+        }
+        toolSummaries.reverse()
+
+        // Extract up to 6 artifact references
+        let resolvedArtifacts = artifacts ?? ConversationArtifactIndex.make(
+            from: mode == "passive_checkpoint" ? conversationTurns : messages
+        )
+        var artifactRefs: [IOSHandoffArtifactRef] = []
+        for img in resolvedArtifacts.images.suffix(2) {
+            artifactRefs.append(IOSHandoffArtifactRef(id: safe(img.id, limit: 128), kind: "image", title: "图片产物", mimeType: "image/png"))
+        }
+        for page in resolvedArtifacts.htmlPages.suffix(2) {
+            artifactRefs.append(IOSHandoffArtifactRef(id: safe(page.id, limit: 128), kind: "html", title: safe(page.title, limit: 100), mimeType: "text/html"))
+        }
+        for file in resolvedArtifacts.files.suffix(2) {
+            let name = (file.path as NSString).lastPathComponent
+            artifactRefs.append(IOSHandoffArtifactRef(id: safe(file.id, limit: 128), kind: "file", title: safe(name.isEmpty ? file.path : name, limit: 100)))
+        }
+        if artifactRefs.count > 6 {
+            artifactRefs = Array(artifactRefs.suffix(6))
+        }
+
+        // Extract up to 6 working memories (pinned / most recent)
+        let records = memoryRecords ?? (mode == "passive_checkpoint" ? [] : IosMemoryFactory.shared.getAllRecords())
+        let workingMemories = records
+            .sorted { (lhs: MemoryRecord, rhs: MemoryRecord) in
+                if lhs.pinned != rhs.pinned { return lhs.pinned && !rhs.pinned }
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            .prefix(6)
+            .filter { !$0.archived && !isSensitiveMemoryContent($0.content) }
+            .map { safe($0.content, limit: 180).replacingOccurrences(of: "\n", with: " ") }
+            .filter { !$0.isEmpty }
+
+        // Extract up to 5 open loops
+        var openLoops: [String] = []
+        if let pending = pendingTask.flatMap({ safe($0, limit: 180).nilIfBlank }) {
+            openLoops.append(pending)
+        }
+        let todos = openTodos ?? (mode == "passive_checkpoint" ? [] : PersonalTodoStore.shared.list()
+            .filter { !$0.isDoneBucket }
+            .prefix(4)
+            .map(\.title))
+        for todo in todos where openLoops.count < 5 {
+            let clean = safe(todo, limit: 180)
+            if !clean.isEmpty, !openLoops.contains(clean) {
+                openLoops.append(clean)
+            }
+        }
+
+        let resolvedMemRev = memoryRev ?? {
+            let rev = MacGatewayStore.shared.cloudMemoryCursor()
+            return rev > 0 ? rev : nil
+        }()
+        let resolvedSoulRev = soulRev ?? {
+            let rev = MacGatewayStore.shared.status?.soulRevision ?? 0
+            return rev > 0 ? rev : nil
+        }()
+
+        let packet = IOSHandoffContinuityPacket(
+            mode: mode,
+            topicTitle: resolvedTitle,
+            whatJustHappened: whatJustHappened,
+            toolSummaries: toolSummaries,
+            artifactRefs: artifactRefs,
+            workingMemories: workingMemories,
+            openLoops: openLoops,
+            memoryRev: resolvedMemRev,
+            soulRev: resolvedSoulRev,
+            activeTaskStatus: activeTaskStatus ?? "idle",
+            activeTaskLabel: activeTaskLabel.flatMap { safe($0, limit: 120).nilIfBlank }
+        )
+        return (summary, recentMessages, packet)
+    }
+}
+
+// MARK: - MacGatewayClient Realtime Events & Session Checkpoints Transport
+
+extension MacGatewayClient {
+    func pollDeviceEvents(sinceSeq: Int64, waitSeconds: Int = 20, streamID: UUID? = nil) async throws -> IOSDeviceEventsResponse {
+        let clampedWait = min(25, max(0, waitSeconds))
+        var path = "/v2/devices/self/events?sinceSeq=\(max(0, sinceSeq))&wait=\(clampedWait)"
+        if let streamID { path += "&streamId=\(streamID.uuidString.lowercased())" }
+        let response = try await requestData("GET", path, slow: clampedWait > 0)
+        switch response.status {
+        case 200..<300:
+            return try JSONDecoder().decode(IOSDeviceEventsResponse.self, from: response.data)
+        case 401:
+            throw MacGatewayError.unauthorized
+        case 404:
+            throw MacGatewayError.notFound
+        default:
+            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode ?? "HTTP \(response.status)"
+            throw MacGatewayError.server(message)
+        }
+    }
+
+    func putDeviceSessionCheckpoint(_ request: IOSDeviceSessionCheckpointPutRequest) async throws -> IOSDeviceSessionCheckpoint {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let response = try await requestData("PUT", "/v2/devices/self/checkpoint", bodyData: try encoder.encode(request), slow: false)
+        switch response.status {
+        case 200..<300:
+            return try JSONDecoder().decode(IOSDeviceSessionCheckpoint.self, from: response.data)
+        case 401:
+            throw MacGatewayError.unauthorized
+        case 404:
+            throw MacGatewayError.notFound
+        default:
+            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode ?? "HTTP \(response.status)"
+            throw MacGatewayError.server(message)
+        }
+    }
+
+    func fetchDeviceSessionCheckpoints() async throws -> IOSDeviceSessionCheckpointsResponse {
+        let response = try await requestData("GET", "/v2/devices/checkpoints", slow: false)
+        switch response.status {
+        case 200..<300:
+            return try JSONDecoder().decode(IOSDeviceSessionCheckpointsResponse.self, from: response.data)
+        case 401:
+            throw MacGatewayError.unauthorized
+        case 404:
+            throw MacGatewayError.notFound
+        default:
+            let message = Self.extractErrorMessage(from: response.data) ?? response.errorCode ?? "HTTP \(response.status)"
+            throw MacGatewayError.server(message)
+        }
+    }
+}
+
+// MARK: - MacGatewayStore Realtime Long-Poll Consumer & Passive Checkpoint Uploader
+
+extension MacGatewayStore {
+    private var deviceEventSeqCursorKey: String {
+        "crossDevice.selfEventsSeq.\(connection?.gatewayId ?? "").\(connection?.deviceId ?? "")"
+    }
+
+    /// Fresh remote passive checkpoints updated within the given window (default 3 minutes).
+    func freshRemoteSessionCheckpoints(withinSeconds: TimeInterval = 180, now: Date = .now) -> [IOSDeviceSessionCheckpoint] {
+        let nowMs = Int64(now.timeIntervalSince1970 * 1_000)
+        let minUpdatedMs = nowMs - Int64(withinSeconds * 1_000)
+        return remoteSessionCheckpoints
+            .filter { $0.expiresAtMs > nowMs && $0.updatedAtMs >= minUpdatedMs }
+            .sorted { $0.updatedAtMs > $1.updatedAtMs }
+    }
+
+    func dismissRemoteSessionCheckpoint(deviceId: String) {
+        remoteSessionCheckpoints.removeAll { $0.deviceId == deviceId }
+    }
+
+    func dismissProactiveWhisper(signalId: String) {
+        pendingProactiveWhispers.removeAll { $0.signalId == signalId }
+    }
+
+    /// Starts the foreground long-poll consumer (`GET /v2/devices/self/events`)
+    /// with exponential backoff, pausing on background and catching up immediately on foreground return.
+    func startForegroundDeviceEventsConsumer() {
+        guard endpointRole == .cloud else { return }
+        guard let client else {
+            stopForegroundDeviceEventsConsumer()
+            return
+        }
+        guard deviceEventsPollSupported else { return }
+        guard deviceEventsLongPollTask == nil else { return }
+
+        let saved = defaults.dictionary(forKey: deviceEventSeqCursorKey)
+        lastDeviceEventSeq = saved?["seq"] as? Int64
+            ?? defaults.object(forKey: deviceEventSeqCursorKey) as? Int64
+            ?? lastDeviceEventSeq
+        lastDeviceEventStreamID = (saved?["streamId"] as? String).flatMap(UUID.init(uuidString:))
+        deviceEventsLongPollGeneration &+= 1
+        let generation = deviceEventsLongPollGeneration
+
+        deviceEventsLongPollTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.deviceEventsLongPollGeneration == generation {
+                    self?.deviceEventsLongPollTask = nil
+                }
+            }
+            await self?.refreshRemoteSessionCheckpoints()
+            await self?.refreshPendingCrossDeviceApprovals()
+            await self?.refreshIncomingHandoffs()
+            await self?.refreshRelayInbox()
+
+            var attempt = 0
+            while !Task.isCancelled,
+                  self?.deviceEventsLongPollGeneration == generation,
+                  self?.client === client,
+                  let cursor = self?.lastDeviceEventSeq {
+                do {
+                    // Leave response headroom inside MacGatewayClient's 25-second timeout.
+                    let response = try await client.pollDeviceEvents(sinceSeq: cursor, streamID: self?.lastDeviceEventStreamID)
+                    guard let self, !Task.isCancelled, self.deviceEventsLongPollGeneration == generation,
+                          self.client === client else { return }
+                    attempt = 0
+
+                    let types = Set(response.events.map(\.type))
+                    let needsSnapshot = response.needsSnapshot == true || response.latestSeq < cursor
+                    if needsSnapshot || types.contains("handoff.created") {
+                        await self.refreshIncomingHandoffs()
+                    }
+                    if needsSnapshot || types.contains("handoff.checkpoint") {
+                        await self.refreshRemoteSessionCheckpoints()
+                    }
+                    if needsSnapshot || types.contains("relay.created") {
+                        await self.refreshRelayInbox()
+                    }
+                    if needsSnapshot || types.contains("approval.pending") {
+                        await self.refreshPendingCrossDeviceApprovals()
+                    }
+                    for event in response.events {
+                        guard !Task.isCancelled, self.deviceEventsLongPollGeneration == generation,
+                              self.client === client else { return }
+                        await self.handleRealtimeDeviceEvent(event)
+                    }
+                    guard !Task.isCancelled, self.deviceEventsLongPollGeneration == generation,
+                          self.client === client else { return }
+                    let streamID = response.streamId.flatMap(UUID.init(uuidString:))
+                    if response.latestSeq != cursor || streamID != self.lastDeviceEventStreamID {
+                        self.lastDeviceEventSeq = response.latestSeq
+                        self.lastDeviceEventStreamID = streamID
+                        var saved: [String: Any] = ["seq": response.latestSeq]
+                        if let streamID { saved["streamId"] = streamID.uuidString.lowercased() }
+                        self.defaults.set(saved, forKey: self.deviceEventSeqCursorKey)
+                    }
+                } catch MacGatewayError.notFound {
+                    guard !Task.isCancelled, self?.deviceEventsLongPollGeneration == generation,
+                          self?.client === client else { return }
+                    self?.deviceEventsPollSupported = false
+                    return
+                } catch MacGatewayError.unauthorized {
+                    guard !Task.isCancelled, self?.deviceEventsLongPollGeneration == generation,
+                          self?.client === client else { return }
+                    _ = self?.forgetIfRevoked(MacGatewayError.unauthorized, for: client)
+                    return
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled, self?.deviceEventsLongPollGeneration == generation,
+                          self?.client === client,
+                          let schedule = self?.crossDeviceEventStreamReconnectBaseSeconds else { return }
+                    let delay = CrossDeviceSSEBackoff.delaySeconds(attempt: attempt, schedule: schedule)
+                    attempt += 1
+                    try? await Task.sleep(for: .seconds(delay))
+                }
+            }
+        }
+    }
+
+    func stopForegroundDeviceEventsConsumer() {
+        deviceEventsLongPollGeneration &+= 1
+        deviceEventsLongPollTask?.cancel()
+        deviceEventsLongPollTask = nil
+    }
+
+    func refreshRemoteSessionCheckpoints() async {
+        guard !Task.isCancelled, endpointRole == .cloud, let client, deviceSessionCheckpointsSupported else { return }
+        checkpointRefreshGeneration &+= 1
+        let generation = checkpointRefreshGeneration
+        do {
+            let response = try await client.fetchDeviceSessionCheckpoints()
+            guard !Task.isCancelled, self.client === client, checkpointRefreshGeneration == generation else { return }
+            let nowMs = response.serverTimeMs
+            let checkpoints = response.checkpoints
+                .filter { $0.expiresAtMs > nowMs }
+                .sorted { $0.updatedAtMs > $1.updatedAtMs }
+            if remoteSessionCheckpoints != checkpoints {
+                remoteSessionCheckpoints = checkpoints
+            }
+        } catch MacGatewayError.notFound {
+            if !Task.isCancelled, self.client === client, checkpointRefreshGeneration == generation {
+                deviceSessionCheckpointsSupported = false
+            }
+        } catch {
+            _ = forgetIfRevoked(error, for: client)
+        }
+    }
+
+    private func handleRealtimeDeviceEvent(_ event: IOSDeviceEvent) async {
+        switch event.type {
+        case "approval.resolved":
+            let resolvedId = event.payload?["id"]?.stringValue ?? event.entityId
+            guard let status = event.payload?["status"]?.stringValue?.lowercased() else { return }
+            let convId = event.payload?["conversationId"]?.stringValue
+            if let resolvedId, !resolvedId.isEmpty {
+                approvalRefreshGeneration += 1
+                pendingCrossDeviceApprovals.removeAll { $0.id == resolvedId }
+                let mapped: CrossDeviceCard.Status = switch status {
+                case "approved", "answered": .done
+                case "expired": .expired
+                default: .failed
+                }
+                await activeCrossDeviceCardStatusUpdater?("approval:\(resolvedId)", mapped, convId)
+            }
+
+        case "proactive.whisper":
+            let whisper: IOSProactiveWhisperEvent
+            if var decoded = event.decodePayload(IOSProactiveWhisperEvent.self) {
+                decoded.createdAtMs = event.createdAtMs
+                whisper = decoded
+            } else {
+                whisper = IOSProactiveWhisperEvent(
+                    signalId: event.entityId ?? "whisper-\(event.seq)",
+                    title: "Amber 悄悄话",
+                    summary: "有新的主动提醒",
+                    createdAtMs: event.createdAtMs
+                )
+            }
+            pendingProactiveWhispers = Array(
+                CrossDeviceInboxDeduplicator.mergeByID(
+                    incoming: [whisper],
+                    existing: pendingProactiveWhispers,
+                    orderBy: { $0.createdAtMs > $1.createdAtMs }
+                ).prefix(10)
+            )
+
+        default:
+            break
+        }
+    }
+
+    /// Fire-and-forget debounced passive session checkpoint upload (`PUT /v2/devices/self/checkpoint`).
+    /// Never blocks the main conversation turn.
+    func schedulePassiveSessionCheckpoint(
+        conversationId: String?,
+        title: String?,
+        messages: [UIMessage],
+        debounceSeconds: Double = 2.0
+    ) {
+        guard endpointRole == .cloud,
+              let client,
+              deviceSessionCheckpointsSupported,
+              !messages.isEmpty else { return }
+        passiveCheckpointDebounceTask?.cancel()
+        passiveCheckpointDebounceTask = Task { @MainActor [weak self] in
+            if debounceSeconds > 0 {
+                try? await Task.sleep(for: .seconds(debounceSeconds))
+            }
+            guard let self, !Task.isCancelled, self.client === client,
+                  self.deviceSessionCheckpointsSupported,
+                  let assembled = IOSCrossDeviceContinuityAssembler.assemble(
+                      messages: messages, title: title, mode: "passive_checkpoint", activeTaskStatus: "idle"
+                  ) else { return }
+            let request = IOSDeviceSessionCheckpointPutRequest(
+                conversationId: conversationId,
+                title: assembled.continuity.topicTitle,
+                summary: assembled.summary,
+                recentMessages: assembled.recentMessages,
+                continuity: assembled.continuity
+            )
+            do {
+                _ = try await client.putDeviceSessionCheckpoint(request)
+            } catch MacGatewayError.notFound {
+                if self.client === client {
+                    self.deviceSessionCheckpointsSupported = false
+                }
+            } catch {
+                _ = self.forgetIfRevoked(error, for: client)
+            }
+        }
+    }
+}

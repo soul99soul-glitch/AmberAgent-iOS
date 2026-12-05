@@ -359,6 +359,13 @@ final class VoiceCallGracefulHangup {
     }
 }
 
+struct VoiceCallRecapCandidate: Equatable, Sendable {
+    let id: String
+    let durationSeconds: Int
+    let conversationId: String?
+    let endedAt: Date
+}
+
 /// Lightweight registry tracking which conversations currently have an active voice call
 /// so `ChatRuntimeContextBuilder` injects `VoiceCallPromptPolicy.spokenStylePrompt` only while connected.
 @MainActor
@@ -368,6 +375,7 @@ final class VoiceCallRuntimeRegistry {
 
     private var activeConversationIds: Set<String> = []
     private var anonymousCallCount = 0
+    var lastCompletedRecapCandidate: VoiceCallRecapCandidate?
 
     var hasActiveCall: Bool { !activeConversationIds.isEmpty || anonymousCallCount > 0 }
 
@@ -387,6 +395,26 @@ final class VoiceCallRuntimeRegistry {
         }
     }
 
+    func recordCompletedCall(durationSeconds: Int, conversationId: String?, endedAt: Date = .now) {
+        guard durationSeconds > 20 else { return }
+        lastCompletedRecapCandidate = VoiceCallRecapCandidate(
+            id: "voice-recap:\(Int64(endedAt.timeIntervalSince1970 * 1_000))",
+            durationSeconds: durationSeconds,
+            conversationId: Self.normalizedId(conversationId),
+            endedAt: endedAt
+        )
+    }
+
+    func clearRecapCandidate(id: String? = nil) {
+        if let id {
+            if lastCompletedRecapCandidate?.id == id {
+                lastCompletedRecapCandidate = nil
+            }
+        } else {
+            lastCompletedRecapCandidate = nil
+        }
+    }
+
     func isActive(forConversationId conversationId: String?) -> Bool {
         if let normalized = Self.normalizedId(conversationId) {
             return activeConversationIds.contains(normalized)
@@ -397,6 +425,7 @@ final class VoiceCallRuntimeRegistry {
     func resetForTesting() {
         activeConversationIds.removeAll()
         anonymousCallCount = 0
+        lastCompletedRecapCandidate = nil
     }
 
     private static func normalizedId(_ id: String?) -> String? {

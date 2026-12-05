@@ -185,7 +185,9 @@ struct CrossDeviceHandoffCreateRequest: Codable, Equatable, Sendable {
     var title: String
     var summary: String
     var messages: [CrossDeviceHandoffMessage]
+    var recentMessages: [IOSHandoffRecentMessage]? = nil
     var pendingTask: String? = nil
+    var continuity: IOSHandoffContinuityPacket? = nil
 }
 
 /// Persisted origin pointer for conversations created by accepting an incoming handoff.
@@ -303,7 +305,8 @@ enum CrossDeviceHandoffBuilder {
         title: String?,
         summary: String,
         messages: [CrossDeviceHandoffMessage],
-        pendingTask: String? = nil
+        pendingTask: String? = nil,
+        continuity: IOSHandoffContinuityPacket? = nil
     ) -> CrossDeviceHandoffCreateRequest {
         let trimmedKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let resolvedKind = (trimmedKind == "continue" || trimmedKind == "return_result") ? trimmedKind : nil
@@ -315,16 +318,16 @@ enum CrossDeviceHandoffBuilder {
             ? "Amber"
             : sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTitle = {
-            let trimmed = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = IOSContextCompactionFidelity.redactCredentials(title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "接力对话" : String(trimmed.prefix(120))
         }()
         let resolvedSummary = {
-            let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = IOSContextCompactionFidelity.redactCredentials(summary).trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 return String(trimmed.prefix(maxSummaryCharacters))
             }
             let fallback = messages.last?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? resolvedTitle
-            return String(fallback.prefix(maxSummaryCharacters))
+            return String(IOSContextCompactionFidelity.redactCredentials(fallback).prefix(maxSummaryCharacters))
         }()
         let trimmedPending = pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedPending = (trimmedPending?.isEmpty == false) ? String(trimmedPending!.prefix(600)) : nil
@@ -354,7 +357,12 @@ enum CrossDeviceHandoffBuilder {
         encoder.outputFormatting = [.withoutEscapingSlashes]
 
         func makeCandidate(_ msgs: [CrossDeviceHandoffMessage]) -> CrossDeviceHandoffCreateRequest {
-            CrossDeviceHandoffCreateRequest(
+            let recent: [IOSHandoffRecentMessage] = msgs.suffix(10).compactMap { msg in
+                let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                return IOSHandoffRecentMessage(role: msg.role, text: String(trimmed.prefix(1_000)))
+            }
+            return CrossDeviceHandoffCreateRequest(
                 kind: resolvedKind,
                 targetDeviceId: resolvedTarget,
                 targetConversationId: resolvedTargetConv,
@@ -363,7 +371,9 @@ enum CrossDeviceHandoffBuilder {
                 title: resolvedTitle,
                 summary: resolvedSummary,
                 messages: msgs,
-                pendingTask: resolvedPending
+                recentMessages: recent.isEmpty ? nil : recent,
+                pendingTask: resolvedPending,
+                continuity: continuity
             )
         }
 

@@ -14,6 +14,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import java.io.File
 import java.nio.channels.FileChannel
@@ -274,6 +275,8 @@ class CloudGatewayState(
         clockMs = { (clockEpochSeconds() * 1_000.0).toLong() },
     )
     val handoffStore = HandoffStore(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
+    val deviceEventBus = DeviceEventBus(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
+    val sessionCheckpointStore = DeviceSessionCheckpointStore(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
 
     val identity: GatewayIdentity
 
@@ -475,6 +478,8 @@ class CloudGatewayState(
         saveDevicesStrict(current.filterNot { it.id == deviceId })
         deviceToolMailbox.removeDevice(deviceId)
         deviceContextStore.delete(deviceId)
+        deviceEventBus.removeDevice(deviceId)
+        sessionCheckpointStore.removeDevice(deviceId)
         var scheduleChanged = false
         for ((schedId, schedule) in schedules.toMap()) {
             if (schedule.ownerDeviceId == deviceId) {
@@ -494,6 +499,28 @@ class CloudGatewayState(
     @Synchronized
     fun findDeviceById(deviceId: String): PairedDevice? =
         runCatching { loadDevicesStrict().firstOrNull { it.id == deviceId } }.getOrNull()
+
+    @Synchronized
+    internal fun storeSessionCheckpoint(
+        device: PairedDevice,
+        request: DeviceSessionCheckpointPutRequest,
+    ): CheckpointPutOutcome {
+        val current = try {
+            loadDevicesStrict().firstOrNull { it.id == device.id && it.tokenHash == device.tokenHash }
+        } catch (_: Exception) {
+            return CheckpointPutOutcome.Invalid(500, "paired_devices_unavailable")
+        } ?: return CheckpointPutOutcome.Invalid(401, "unauthorized")
+        val outcome = sessionCheckpointStore.put(current, request)
+        if (outcome is CheckpointPutOutcome.Stored) {
+            deviceEventBus.publish(
+                type = DeviceEventTypes.HANDOFF_CHECKPOINT,
+                sourceDevice = current,
+                entityId = current.id,
+                payload = gatewayJson.encodeToJsonElement(DeviceSessionCheckpoint.serializer(), outcome.checkpoint).jsonObject,
+            )
+        }
+        return outcome
+    }
 
     private fun PairedDevice.apnsToken(): String? {
         if (platform.lowercase() !in setOf("ios", "watchos", "watch")) return null
@@ -553,6 +580,49 @@ class CloudGatewayState(
             }
         }
         if (completed == null) recordAudit(failureAudit, mapOf("reason" to "batch_timeout"))
+    }
+
+    internal suspend fun sendHandoffWakeupPush(item: HandoffItem) {
+        if (!pushConfigured) return
+        val devices = runCatching { loadDevicesStrict() }.getOrNull() ?: return
+        val targets = devices.filter { candidate ->
+            candidate.id != item.sourceDeviceId && candidate.apnsToken() != null && when {
+                item.targetDeviceId != null -> candidate.id == item.targetDeviceId
+                item.targetPlatform != null -> candidate.platform.trim().lowercase() == item.targetPlatform
+                else -> true
+            }
+        }
+        if (targets.isEmpty()) return
+        val title = CredentialRedactor.redact("来自 ${item.sourceDeviceName} 的对话接力").take(80)
+        val body = CredentialRedactor.redact(item.title?.takeIf { it.isNotBlank() } ?: item.summary).take(140)
+        val attemptedTokens = ConcurrentHashMap.newKeySet<String>()
+        withTimeoutOrNull(10_000L) {
+            coroutineScope {
+                for (paired in targets) launch {
+                    pushSlots.withPermit {
+                        val fresh = findDeviceById(paired.id) ?: return@withPermit
+                        val token = fresh.apnsToken() ?: return@withPermit
+                        if (!attemptedTokens.add(token)) return@withPermit
+                        val payload = PushMessagePayload(
+                            deviceId = fresh.id,
+                            platform = fresh.platform,
+                            pushToken = token,
+                            title = title,
+                            body = body,
+                            category = ApnsPushSender.HANDOFF_WAKEUP_CATEGORY,
+                            highRisk = false,
+                            deepLink = "amber://handoff/${item.id}",
+                            silent = true,
+                            signalId = "handoff:${item.id}",
+                            interruptionLevel = "passive",
+                        )
+                        if (sendPush(payload).isFailure) {
+                            recordAudit("handoff-wakeup-push-failed", mapOf("device" to fresh.id, "handoffId" to item.id))
+                        }
+                    }
+                }
+            }
+        }
     }
 
     internal suspend fun sendPush(payload: PushMessagePayload): Result<Unit> {
@@ -750,6 +820,7 @@ class CloudGatewayState(
 
     @Synchronized
     fun upsertSession(session: SessionDto) {
+        val previous = sessions[session.key]
         val safeApproval = session.pendingApproval?.let {
             it.copy(
                 detail = it.detail?.let(CredentialRedactor::redact),
@@ -758,12 +829,48 @@ class CloudGatewayState(
                 diffPreview = it.diffPreview?.let(CredentialRedactor::redact),
             )
         }
-        sessions[session.key] = session.copy(
+        val stored = session.copy(
             subject = CredentialRedactor.redact(session.subject),
             summary = session.summary?.let(CredentialRedactor::redact),
             pendingApproval = safeApproval,
         )
+        sessions[session.key] = stored
         persistSessions()
+
+        if (safeApproval != null && stored.state == "waiting" &&
+            (previous?.state != "waiting" || previous.pendingApproval?.toolCallId != safeApproval.toolCallId)
+        ) {
+            val riskLevel = when (safeApproval.riskLevel?.uppercase()) {
+                "L1", "L2", "L3" -> safeApproval.riskLevel.uppercase()
+                else -> if (safeApproval.highRisk) "L3" else "L2"
+            }
+            val approvalId = unifiedApprovalId(stored.key, safeApproval.toolCallId)
+            val workId = stored.key.removePrefix("amber:work:").takeIf { stored.key.startsWith("amber:work:") }
+            val item = PendingApprovalItem(
+                id = approvalId,
+                kind = "tool_approval",
+                sessionId = stored.key,
+                workItemId = workId,
+                toolCallId = safeApproval.toolCallId,
+                toolName = safeApproval.tool,
+                detail = CredentialRedactor.redact(safeApproval.detail ?: safeApproval.targetSummary ?: stored.subject).take(600),
+                highRisk = safeApproval.highRisk,
+                riskLevel = riskLevel,
+                requiresLocalApproval = safeApproval.needsLocalDecision,
+                sourceDeviceId = safeApproval.targetDevice,
+                sourcePlatform = inferPlatform(safeApproval.targetDevice),
+                createdAtMs = (stored.updatedAt * 1_000.0).toLong(),
+                expiresAtMs = null,
+            )
+            deviceEventBus.publish(
+                type = DeviceEventTypes.APPROVAL_PENDING,
+                sourceDeviceId = safeApproval.targetDevice ?: "cloud-daemon",
+                sourceDeviceName = safeApproval.targetDevice ?: "Amber 云端",
+                sourcePlatform = inferPlatform(safeApproval.targetDevice) ?: "cloud",
+                entityId = approvalId,
+                payload = gatewayJson.encodeToJsonElement(PendingApprovalItem.serializer(), item).jsonObject,
+            )
+        }
     }
 
     @Synchronized
@@ -1025,7 +1132,24 @@ class CloudGatewayState(
         }
 
         val outcome = if (allow) "approved" else "denied"
-        recordResolvedApproval(unifiedApprovalId(sessionKey, toolCallId), outcome)
+        val approvalId = unifiedApprovalId(sessionKey, toolCallId)
+        recordResolvedApproval(approvalId, outcome)
+        val actorDev = findDeviceById(actorDevice)
+        deviceEventBus.publish(
+            type = DeviceEventTypes.APPROVAL_RESOLVED,
+            sourceDeviceId = actorDevice,
+            sourceDeviceName = actorDev?.name ?: actorDevice,
+            sourcePlatform = actorDev?.platform ?: "cloud",
+            entityId = approvalId,
+            payload = buildJsonObject {
+                put("id", approvalId)
+                put("status", outcome)
+                put("toolCallId", toolCallId)
+                put("toolName", pending.tool)
+                session.conversationId?.let { put("conversationId", it) }
+                put("actorDeviceId", actorDevice)
+            },
+        )
         recordAudit(
             "amber-decision-result",
             mapOf(
@@ -1053,7 +1177,16 @@ class CloudGatewayState(
         )
         pendingAskUsers[cleanId] = normalized
         resolvedApprovalStatuses.remove(cleanId)
-        return normalized.toPendingApprovalItem()
+        val item = normalized.toPendingApprovalItem()
+        deviceEventBus.publish(
+            type = DeviceEventTypes.APPROVAL_PENDING,
+            sourceDeviceId = normalized.sourceDeviceId ?: "cloud-daemon",
+            sourceDeviceName = normalized.sourceDeviceId?.let { findDeviceById(it)?.name ?: it } ?: "Amber 云端",
+            sourcePlatform = normalized.sourcePlatform ?: "cloud",
+            entityId = item.id,
+            payload = gatewayJson.encodeToJsonElement(PendingApprovalItem.serializer(), item).jsonObject,
+        )
+        return item
     }
 
     @Synchronized
@@ -1161,6 +1294,22 @@ class CloudGatewayState(
                 pendingAskUsers.remove(cleanId)
                 recordResolvedApproval(cleanId, resolvedStatus)
             }
+            val actorDev = findDeviceById(actorDeviceId)
+            deviceEventBus.publish(
+                type = DeviceEventTypes.APPROVAL_RESOLVED,
+                sourceDeviceId = actorDeviceId,
+                sourceDeviceName = actorDev?.name ?: actorDeviceId,
+                sourcePlatform = actorPlatform ?: actorDev?.platform ?: "cloud",
+                entityId = cleanId,
+                payload = buildJsonObject {
+                    put("id", cleanId)
+                    put("status", resolvedStatus)
+                    put("toolCallId", askRecord.toolCallId)
+                    put("toolName", askRecord.toolName)
+                    askRecord.conversationId?.let { put("conversationId", it) }
+                    put("actorDeviceId", actorDeviceId)
+                },
+            )
             recordAudit(
                 "amber-approval-resolve",
                 buildMap {

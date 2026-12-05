@@ -7,6 +7,9 @@ enum ChatTopBarPanel: Hashable, Identifiable {
     case shelfCollapsed
     case notices
     case recap
+    case approval
+    case continuity
+    case whisper
 
     var id: Self { self }
 }
@@ -71,6 +74,22 @@ struct ChatTopBarView: View {
     var onAvatarTap: (() -> Void)? = nil
     var onAvatarFrameChange: ((CGRect) -> Void)? = nil
 
+    // Plan A Phase 1: 7-state unified top-bar dynamic dock signals & actions
+    var dynamicDockSignals: ChatTopBarDockSignals? = nil
+    var dismissedDockIDs: Set<String> = []
+    var onDismissDynamicDock: (String) -> Void = { _ in }
+    var onTriggerEmergencyStop: () -> Void = {}
+    var onTriggerFallbackRetry: () -> Void = {}
+    var onFocusLocalAskUser: () -> Void = {}
+    var onAcceptContinuity: (ChatTopBarContinuityCandidate) -> Void = { _ in }
+    var onOpenRemoteScreenPeek: (String?) -> Void = { _ in }
+    var onImportScreenshotDewdrop: () -> Void = {}
+    var onPasteClipboardDewdrop: ([String]) -> Void = { _ in }
+    var onExpandWhisperToChat: (ChatTopBarWhisperCandidate) -> Void = { _ in }
+    var onAddWhisperToTodo: (ChatTopBarWhisperCandidate) -> Void = { _ in }
+    var onDismissWhisper: (ChatTopBarWhisperCandidate) -> Void = { _ in }
+    var onOpenOffscreenArtifact: (ChatTopBarOffscreenArtifact) -> Void = { _ in }
+
     var dialogue: AnyView? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -80,8 +99,6 @@ struct ChatTopBarView: View {
     @State var arrivalState = ChatTopBarArrivalState()
     @State private var pressedAnnouncementID: String?
     @State private var islandScale: CGFloat = 1
-    @State private var flightProgress: CGFloat = 0
-    @State private var flightVisible = false
     @State private var locatedArtifactTitle = "产物架"
     @State private var noticeHeaderHeight: CGFloat = 0
     @State private var noticeRowsHeight: CGFloat?
@@ -102,12 +119,26 @@ struct ChatTopBarView: View {
         artifactShelfState?.index ?? artifacts
     }
 
-    private var dockState: ChatTopBarDockState {
-        .resolve(
-            hasMessages: hasMessages || !snippets.isEmpty || backgroundRunningCount > 0,
-            notices: notices,
-            artifactCount: resolvedArtifacts.count + snippets.count + backgroundRunningCount
+    private var resolvedDockSignals: ChatTopBarDockSignals {
+        if let dynamicDockSignals {
+            return dynamicDockSignals
+        }
+        return ChatTopBarDockSignals(
+            awaitingUserNotice: notices.first(where: { $0.kind == .awaitingUser }),
+            whisperCandidate: notices.first(where: { $0.kind == .completed }).map {
+                ChatTopBarWhisperCandidate(
+                    id: "whisper:notice:\($0.conversationId)",
+                    title: $0.title,
+                    summary: $0.preview ?? "后台任务已完成",
+                    sourceLabel: "后台已完成",
+                    source: .backgroundNotice($0)
+                )
+            }
         )
+    }
+
+    private var dockState: ChatTopBarDockState {
+        .resolve(signals: resolvedDockSignals, dismissedIDs: dismissedDockIDs)
     }
 
     var body: some View {
@@ -167,11 +198,7 @@ struct ChatTopBarView: View {
             if !reduceMotion {
                 withAnimation(.spring(response: 0.2, dampingFraction: 0.65)) { islandScale = 1.06 }
                 do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
-                flightVisible = true
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.8)) { islandScale = 1 }
-                withAnimation(.easeInOut(duration: 0.4)) { flightProgress = 1 }
-                do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
-                flightVisible = false
             }
             do { try await Task.sleep(for: .seconds(reduceMotion ? 2.5 : 1.94)) } catch { return }
         }
@@ -217,7 +244,13 @@ struct ChatTopBarView: View {
             if !hasMessages && (panel == .shelf || panel == .shelfCollapsed) { panel = nil }
         }
         .onChange(of: reduceMotion) { _, reduced in
-            if reduced { islandScale = 1; flightVisible = false }
+            if reduced { islandScale = 1 }
+        }
+        .onChange(of: dockState.dismissID) { _, newID in
+            if newID == nil { tapRegions.dock = .null }
+            if panel == .approval || panel == .continuity || panel == .whisper {
+                panel = nil
+            }
         }
     }
 
@@ -245,22 +278,16 @@ struct ChatTopBarView: View {
                 }
             }
             Spacer()
-            ChatTopBarTrailingDockSlot(
-                artifactShelfState: artifactShelfState,
-                fallbackArtifactsCount: artifacts.count,
-                fallbackArrival: artifactArrival,
-                hasMessages: hasMessages,
-                snippetsCount: snippets.count,
-                backgroundRunningCount: backgroundRunningCount,
-                notices: notices,
-                reduceMotion: reduceMotion,
+            ChatTopBarTrailingDock(
+                state: dockState,
                 onTap: tapDock,
-                onDismiss: onDismiss,
+                onDismiss: handleDismissDock,
                 onNewConversation: onNewConversation,
                 loadPreview: loadPreview,
                 previewRevision: previewRevision,
                 onOpenShelf: { panel = .shelf },
-                onExportConversation: onExportConversation
+                onExportConversation: onExportConversation,
+                onPasteClipboard: onPasteClipboardDewdrop
             )
             .onGeometryChange(for: CGRect.self) {
                 ChatSheetDismissSmoothnessPolicy.effectiveGlobalTapFrame(
@@ -269,7 +296,7 @@ struct ChatTopBarView: View {
                     isModalSheetPresented: isUnderlyingSheetPresented || isModalSheetPresented
                 )
             } action: { rect in
-                guard !rect.isNull else { return }
+                guard !dockState.isHidden, !rect.isNull else { return }
                 tapRegions.dock = rect
             }
         }
@@ -295,20 +322,6 @@ struct ChatTopBarView: View {
                         guard !rect.isNull else { return }
                         tapRegions.island = rect
                     }
-
-                if flightVisible, !reduceMotion {
-                    Circle()
-                        .fill(arrivalState.arrival?.kind.tint ?? AmberTheme.accent)
-                        .frame(width: 5, height: 5)
-                        .shadow(color: arrivalState.arrival?.kind.tint ?? AmberTheme.accent, radius: 5)
-                        .position(
-                            x: width / 2 + (width / 2 - 22) * flightProgress,
-                            y: ChatTopBarLayout.controlsHeight - 22 - sin(flightProgress * .pi) * 12
-                        )
-                        .opacity(1 - flightProgress * 0.5)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
             }
             .frame(width: width, height: ChatTopBarLayout.controlsHeight, alignment: .top)
             .overlay(alignment: .topTrailing) {
@@ -316,6 +329,12 @@ struct ChatTopBarView: View {
                     panelChrome(dockPanel)
                         .frame(width: min(340, width - (44 - ChatTopBarLayout.toolbarButtonDiameter)))
                         .frame(height: shelfHeight, alignment: .top)
+                        .padding(.trailing, (44 - ChatTopBarLayout.toolbarButtonDiameter) / 2)
+                        .padding(.top, ChatTopBarLayout.controlsHeight + 8)
+                        .transition(panelTransition(anchor: .topTrailing))
+                } else if panel == .approval || panel == .continuity || panel == .whisper {
+                    panelChrome(contextualFloatingPanel)
+                        .frame(width: min(344, width - (44 - ChatTopBarLayout.toolbarButtonDiameter)))
                         .padding(.trailing, (44 - ChatTopBarLayout.toolbarButtonDiameter) / 2)
                         .padding(.top, ChatTopBarLayout.controlsHeight + 8)
                         .transition(panelTransition(anchor: .topTrailing))
@@ -353,13 +372,6 @@ struct ChatTopBarView: View {
                         .padding(.top, ChatTopBarLayout.controlsHeight + 8)
                         .transition(panelTransition(anchor: .top))
                 }
-            }
-            .overlay(alignment: .topTrailing) {
-                ChatTopBarArtifactFlightOverlay(
-                    artifactShelfState: artifactShelfState,
-                    fallbackArrival: artifactArrival,
-                    reduceMotion: reduceMotion
-                )
             }
             .padding(.horizontal, ChatTopBarLayout.horizontalInset)
         }
@@ -400,11 +412,15 @@ struct ChatTopBarView: View {
                     pressedAnnouncementID = announcement?.conversationId
                 }
             }, perform: {
-                guard isGenerating, pressedPresentation != nil else { return }
                 pressedPresentation = nil
                 pressedAnnouncementID = nil
-                onCancel()
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                if isGenerating {
+                    onCancel()
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                } else {
+                    panel = .shelf
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
             })
             .overlay(alignment: .top) {
                 if let onAvatarTap {
@@ -458,6 +474,14 @@ struct ChatTopBarView: View {
                                     .contentShape(Circle())
                             }
                             .buttonStyle(AmberCircularAvatarPressStyle())
+                            .simultaneousGesture(
+                                LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+                                    if !isGenerating {
+                                        panel = .shelf
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    }
+                                }
+                            )
                         }
                     }
                     .frame(width: maxWidth, height: ChatTopBarLayout.avatarDiameter, alignment: .top)
@@ -486,6 +510,9 @@ struct ChatTopBarView: View {
                     Button("形象人设") {
                         onAvatarTap()
                     }
+                }
+                Button("打开产物架") {
+                    panel = .shelf
                 }
                 if isGenerating {
                     Button("停止生成") {
@@ -592,6 +619,180 @@ struct ChatTopBarView: View {
         }
     }
 
+    @ViewBuilder
+    private var contextualFloatingPanel: some View {
+        switch panel {
+        case .approval:
+            inPlaceApprovalFloatingCard
+        case .continuity:
+            if case let .crossDeviceContinuity(candidate) = dockState {
+                continuityPreviewFloatingCard(candidate)
+            } else {
+                EmptyView()
+            }
+        case .whisper:
+            if case let .whisper(candidate) = dockState {
+                whisperFloatingCard(candidate)
+            } else {
+                EmptyView()
+            }
+        default:
+            EmptyView()
+        }
+    }
+
+    private var inPlaceApprovalFloatingCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("就地确认", systemImage: "checkmark.shield")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AmberTheme.foreground)
+                Spacer()
+                Button {
+                    panel = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AmberTheme.muted)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            IOSCrossDeviceApprovalsBanner(store: MacGatewayStore.shared)
+                .padding(.bottom, 6)
+        }
+        .accessibilityIdentifier("topbar-approval-floating-card")
+    }
+
+    private func continuityPreviewFloatingCard(_ candidate: ChatTopBarContinuityCandidate) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: candidate.deviceSymbolName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AmberTheme.foreground)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(candidate.sourceDeviceName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AmberTheme.muted)
+                    Text(candidate.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(AmberTheme.foreground)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    panel = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AmberTheme.muted)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+            }
+            Text(candidate.whatJustHappened)
+                .font(.footnote)
+                .foregroundStyle(AmberTheme.foreground.opacity(0.88))
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+            let metaTags: [String] = [
+                candidate.artifactCount > 0 ? "\(candidate.artifactCount) 份产物" : nil,
+                candidate.memoryCount > 0 ? "\(candidate.memoryCount) 条记忆" : nil,
+                candidate.toolCount > 0 ? "\(candidate.toolCount) 条工具记录" : nil,
+                candidate.isRemoteRunning ? "他端执行中" : nil
+            ].compactMap { $0 }
+            if !metaTags.isEmpty {
+                Text(metaTags.joined(separator: " · "))
+                    .font(.caption2)
+                    .foregroundStyle(AmberTheme.muted)
+            }
+            HStack(spacing: 8) {
+                Button("一键接续") {
+                    panel = nil
+                    onAcceptContinuity(candidate)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AmberTheme.accent)
+                .controlSize(.small)
+
+                if candidate.supportsRemoteScreen {
+                    Button("远程看屏") {
+                        panel = nil
+                        onOpenRemoteScreenPeek(candidate.sourceDeviceId)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Spacer()
+            }
+        }
+        .padding(14)
+        .accessibilityIdentifier("topbar-continuity-floating-card")
+    }
+
+    private func whisperFloatingCard(_ candidate: ChatTopBarWhisperCandidate) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkle")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AmberTheme.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(candidate.sourceLabel)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(AmberTheme.accent)
+                    Text(candidate.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(AmberTheme.foreground)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    panel = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AmberTheme.muted)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+            }
+            Text(candidate.summary)
+                .font(.footnote)
+                .foregroundStyle(AmberTheme.foreground.opacity(0.88))
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button("展开聊") {
+                    panel = nil
+                    onExpandWhisperToChat(candidate)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AmberTheme.accent)
+                .controlSize(.small)
+
+                Button("记待办") {
+                    panel = nil
+                    onAddWhisperToTodo(candidate)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("知道了") {
+                    panel = nil
+                    onDismissWhisper(candidate)
+                }
+                .buttonStyle(.plain)
+                .font(.footnote)
+                .foregroundStyle(AmberTheme.muted)
+                Spacer()
+            }
+        }
+        .padding(14)
+        .accessibilityIdentifier("topbar-whisper-floating-card")
+    }
+
     private func panelChrome(_ content: some View) -> some View {
         let shape = RoundedRectangle(cornerRadius: ChatTopBarLayout.dockPanelCornerRadius, style: .continuous)
         return content
@@ -636,8 +837,6 @@ struct ChatTopBarView: View {
 
     private func resetArrivalMotion() {
         islandScale = 1
-        flightProgress = 0
-        flightVisible = false
     }
 
     private func locateArtifact(_ source: ConversationArtifactIndex.Source) {
@@ -646,16 +845,51 @@ struct ChatTopBarView: View {
         panel = .shelfCollapsed
     }
 
-    private func tapDock() {
-        if panel == .shelf || panel == .notices {
-            panel = nil
-            return
+    private func handleDismissDock(_ dismissID: String) {
+        if case let .approval(_, _, _, .some(notice)) = dockState {
+            onDismiss(notice.conversationId)
         }
+        if case let .whisper(candidate) = dockState {
+            onDismissWhisper(candidate)
+        }
+        onDismissDynamicDock(dismissID)
+        if panel == .approval || panel == .continuity || panel == .whisper || panel == .notices {
+            panel = nil
+        }
+    }
+
+    private func tapDock() {
         switch dockState {
-        case .hidden, .shelf: panel = .shelf
-        case .satellite(let notice, let extraCount):
-            if extraCount == 0 { open(notice.conversationId) }
-            else { panel = .notices }
+        case .hidden:
+            panel = nil
+        case .approval(_, _, let isCrossDevice, let notice):
+            if isCrossDevice {
+                panel = (panel == .approval) ? nil : .approval
+            } else if notice != nil {
+                panel = (panel == .notices) ? nil : .notices
+            } else {
+                panel = nil
+                onFocusLocalAskUser()
+            }
+        case .emergencyStop:
+            panel = nil
+            onTriggerEmergencyStop()
+        case .retry:
+            panel = nil
+            onTriggerFallbackRetry()
+        case .crossDeviceContinuity:
+            panel = (panel == .continuity) ? nil : .continuity
+        case .dewdrop(.screenshot):
+            panel = nil
+            onImportScreenshotDewdrop()
+        case .dewdrop(.clipboard):
+            // Handled directly by native no-prompt PasteButton
+            break
+        case .whisper:
+            panel = (panel == .whisper) ? nil : .whisper
+        case .offscreenArtifact(let artifact):
+            panel = nil
+            onOpenOffscreenArtifact(artifact)
         }
     }
 
@@ -715,119 +949,6 @@ private struct ChatTopBarNoticeRow: View {
         .buttonStyle(.plain)
         .accessibilityLabel("\(notice.title)，\(notice.kind.statusTitle)，\(notice.preview ?? "")")
         .accessibilityAction(named: Text("清除提醒"), onDismiss)
-    }
-}
-
-private struct ChatTopBarTrailingDockSlot: View {
-    let artifactShelfState: ChatArtifactShelfBox?
-    let fallbackArtifactsCount: Int
-    let fallbackArrival: ChatArtifactArrival?
-    let hasMessages: Bool
-    let snippetsCount: Int
-    let backgroundRunningCount: Int
-    let notices: [ConversationActivityNotice]
-    let reduceMotion: Bool
-    let onTap: () -> Void
-    let onDismiss: (String) -> Void
-    let onNewConversation: () -> Void
-    let loadPreview: (String) async -> String?
-    let previewRevision: (String) -> String?
-    let onOpenShelf: () -> Void
-    let onExportConversation: (IOSConversationExportFormat) -> Void
-
-    @State private var dockScale: CGFloat = 1
-    @State private var activeArrivalID: String?
-
-    private var resolvedArrival: ChatArtifactArrival? {
-        artifactShelfState?.arrival ?? fallbackArrival
-    }
-
-    private var dockState: ChatTopBarDockState {
-        let count = artifactShelfState?.index.count ?? fallbackArtifactsCount
-        return .resolve(
-            hasMessages: hasMessages || snippetsCount > 0 || backgroundRunningCount > 0,
-            notices: notices,
-            artifactCount: count + snippetsCount + backgroundRunningCount
-        )
-    }
-
-    var body: some View {
-        ChatTopBarTrailingDock(
-            state: dockState,
-            onTap: onTap,
-            onDismiss: onDismiss,
-            onNewConversation: onNewConversation,
-            loadPreview: loadPreview,
-            previewRevision: previewRevision,
-            onOpenShelf: onOpenShelf,
-            onExportConversation: onExportConversation
-        )
-        .scaleEffect(reduceMotion ? 1 : dockScale)
-        .task(id: resolvedArrival?.id) {
-            guard !Task.isCancelled else { return }
-            activeArrivalID = resolvedArrival?.id
-            dockScale = 1
-            guard let arrival = resolvedArrival, !reduceMotion else { return }
-            defer {
-                if activeArrivalID == arrival.id {
-                    dockScale = 1
-                    activeArrivalID = nil
-                }
-            }
-            do { try await Task.sleep(for: .milliseconds(420)) } catch { return }
-            withAnimation(.spring(response: 0.18, dampingFraction: 0.6)) { dockScale = 1.12 }
-            do { try await Task.sleep(for: .milliseconds(130)) } catch { return }
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.7)) { dockScale = 1 }
-        }
-    }
-}
-
-private struct ChatTopBarArtifactFlightOverlay: View {
-    let artifactShelfState: ChatArtifactShelfBox?
-    let fallbackArrival: ChatArtifactArrival?
-    let reduceMotion: Bool
-
-    @State private var flightProgress: CGFloat = 0
-    @State private var flightVisible = false
-    @State private var activeArrivalID: String?
-
-    private var resolvedArrival: ChatArtifactArrival? {
-        artifactShelfState?.arrival ?? fallbackArrival
-    }
-
-    var body: some View {
-        ZStack {
-            if flightVisible, !reduceMotion, let arrival = resolvedArrival {
-                Image(systemName: arrival.systemImage)
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(AmberTheme.accent)
-                    .frame(width: 36, height: 36)
-                    .background(AmberTheme.background, in: RoundedRectangle(cornerRadius: AmberTheme.radiusMedium))
-                    .scaleEffect(1 - flightProgress * 0.55)
-                    .offset(x: -4 - (1 - flightProgress) * 32,
-                            y: 4 + (1 - flightProgress) * 84)
-                    .opacity(1 - flightProgress * 0.5)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
-        .task(id: resolvedArrival?.id) {
-            guard !Task.isCancelled else { return }
-            activeArrivalID = resolvedArrival?.id
-            flightVisible = false
-            flightProgress = 0
-            guard let arrival = resolvedArrival, !reduceMotion else { return }
-            defer {
-                if activeArrivalID == arrival.id {
-                    flightVisible = false
-                    activeArrivalID = nil
-                }
-            }
-            flightVisible = true
-            withAnimation(.easeInOut(duration: 0.42)) { flightProgress = 1 }
-            do { try await Task.sleep(for: .milliseconds(420)) } catch { return }
-            flightVisible = false
-        }
     }
 }
 

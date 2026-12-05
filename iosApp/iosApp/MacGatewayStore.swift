@@ -331,6 +331,17 @@ final class MacGatewayStore {
     @ObservationIgnored var lastLivePresencePushAt: Date? = nil
     @ObservationIgnored var lastLivePresenceState: String? = nil
     var incomingHandoffs: [IOSHandoffItem] = []
+    /// Plan A Phase 1: Real-time device events consumer, remote passive checkpoints, and proactive whispers.
+    var remoteSessionCheckpoints: [IOSDeviceSessionCheckpoint] = []
+    var pendingProactiveWhispers: [IOSProactiveWhisperEvent] = []
+    @ObservationIgnored var deviceEventsPollSupported = true
+    @ObservationIgnored var deviceSessionCheckpointsSupported = true
+    @ObservationIgnored var deviceEventsLongPollTask: Task<Void, Never>?
+    @ObservationIgnored var deviceEventsLongPollGeneration: UInt64 = 0
+    @ObservationIgnored var lastDeviceEventSeq: Int64 = 0
+    @ObservationIgnored var lastDeviceEventStreamID: UUID?
+    @ObservationIgnored var checkpointRefreshGeneration = 0
+    @ObservationIgnored var passiveCheckpointDebounceTask: Task<Void, Never>?
     var remoteScreenPeekImageData: Data? = nil
     var remoteScreenPeekDeviceID: String? = nil
     var activeRemoteScreenCardID: String? = nil
@@ -398,6 +409,17 @@ final class MacGatewayStore {
             pendingCrossDeviceApprovals = []
             busyCrossDeviceApprovalIds = []
             incomingHandoffs = []
+            remoteSessionCheckpoints = []
+            pendingProactiveWhispers = []
+            deviceEventsPollSupported = true
+            deviceSessionCheckpointsSupported = true
+            deviceEventsLongPollGeneration &+= 1
+            deviceEventsLongPollTask?.cancel()
+            deviceEventsLongPollTask = nil
+            lastDeviceEventSeq = 0
+            lastDeviceEventStreamID = nil
+            passiveCheckpointDebounceTask?.cancel()
+            passiveCheckpointDebounceTask = nil
             todoSyncTask?.cancel()
             todoSyncTask = nil
             remoteScreenPeekImageData = nil
@@ -1612,12 +1634,12 @@ final class MacGatewayStore {
     }
 
     func refreshRelayInbox(targetSelf: Bool = true) async {
-        guard let client, !isRefreshingRelay else { return }
+        guard !Task.isCancelled, let client, !isRefreshingRelay else { return }
         isRefreshingRelay = true
         defer { if self.client === client { isRefreshingRelay = false } }
         do {
             let list = try await client.listRelayItems(since: 0, targetSelf: targetSelf)
-            guard self.client === client else { return }
+            guard !Task.isCancelled, self.client === client else { return }
             relayInboxItems = list.items
             relayError = nil
         } catch {

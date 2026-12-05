@@ -328,7 +328,12 @@ final class ChatTopBarLayoutTests: XCTestCase {
                     Text("上划验证").font(.headline)
                     Spacer()
                     ChatTopBarTrailingDock(
-                        state: .satellite(notice: probe, extraCount: 0),
+                        state: .approval(
+                            id: "approval:notice:\(probe.conversationId)",
+                            label: "等待确认：\(probe.title)",
+                            isCrossDevice: false,
+                            notice: probe
+                        ),
                         onTap: { tapCount += 1 },
                         onDismiss: { _ in dismissCount += 1 },
                         onNewConversation: {},

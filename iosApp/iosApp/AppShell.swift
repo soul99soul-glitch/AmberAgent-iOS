@@ -294,10 +294,17 @@ struct AppShell: View {
             let title = (currentTitle?.isEmpty == false ? currentTitle : nil)
                 ?? (summaryTitle?.isEmpty == false ? summaryTitle : nil)
                 ?? "对话接力"
+            let assembled = IOSCrossDeviceContinuityAssembler.assemble(
+                messages: source,
+                title: title,
+                mode: "explicit_handoff",
+                pendingTask: pendingTask,
+                activeTaskStatus: chatViewModel.isGenerationActive ? "running" : (chatViewModel.hasPendingUserGate ? "waiting_approval" : "idle")
+            )
             let summaryLines = messages.suffix(3).map {
                 "\($0.role == "user" ? "用户" : "助手")：\($0.text.prefix(200))"
             }.joined(separator: "\n")
-            let summary = summaryLines.isEmpty ? (pendingTask ?? title) : summaryLines
+            let summary = assembled?.summary ?? (summaryLines.isEmpty ? (pendingTask ?? title) : summaryLines)
             return CrossDeviceHandoffBuilder.buildRequest(
                 targetDeviceId: targetDeviceId,
                 sourceDeviceName: UIDevice.current.name,
@@ -305,30 +312,11 @@ struct AppShell: View {
                 title: title,
                 summary: summary,
                 messages: messages,
-                pendingTask: pendingTask
+                pendingTask: pendingTask,
+                continuity: assembled?.continuity
             )
         }
         store.activeConversationHandoffProvider = { [chatViewModel, conversationStore] in
-            let recent: [IOSHandoffRecentMessage] = chatViewModel.messages.suffix(CrossDeviceHandoffBuilder.maxMessageCount).compactMap { msg in
-                let role: String
-                if msg.role == MessageRole.user {
-                    role = "user"
-                } else if msg.role == MessageRole.assistant {
-                    role = "assistant"
-                } else {
-                    return nil
-                }
-                let text = msg.toText().trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { return nil }
-                return IOSHandoffRecentMessage(role: role, text: String(text.prefix(800)))
-            }
-            guard !recent.isEmpty else { return nil }
-            let host: String
-            switch MacGatewayStore.shared.effectiveComposerTarget {
-            case .cloud: host = "cloud"
-            case .mac: host = "mac"
-            case .local: host = "local"
-            }
             let convId = chatViewModel.currentConversationId
             let currentTitle = conversationStore.currentConversation?.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let summaryTitle = conversationStore.summaries.first { $0.id == convId }?.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -337,13 +325,25 @@ struct AppShell: View {
                 if let summaryTitle, !summaryTitle.isEmpty { return summaryTitle }
                 return nil
             }()
-            let summary = recent.last?.text ?? "继续当前对话"
+            guard let assembled = IOSCrossDeviceContinuityAssembler.assemble(
+                messages: chatViewModel.messages,
+                title: title,
+                mode: "explicit_handoff",
+                activeTaskStatus: chatViewModel.isGenerationActive ? "running" : (chatViewModel.hasPendingUserGate ? "waiting_approval" : "idle")
+            ) else { return nil }
+            let host: String
+            switch MacGatewayStore.shared.effectiveComposerTarget {
+            case .cloud: host = "cloud"
+            case .mac: host = "mac"
+            case .local: host = "local"
+            }
             return IOSHandoffCreateRequest(
                 conversationId: convId?.toHexDashString(),
                 host: host,
                 title: title,
-                summary: String(summary.prefix(CrossDeviceHandoffBuilder.maxSummaryCharacters)),
-                recentMessages: recent
+                summary: String(assembled.summary.prefix(CrossDeviceHandoffBuilder.maxSummaryCharacters)),
+                recentMessages: assembled.recentMessages,
+                continuity: assembled.continuity
             )
         }
 

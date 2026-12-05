@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 @preconcurrency import Shared
 @testable import iosApp
 
@@ -523,6 +524,33 @@ final class IOSCloudConfigTests: XCTestCase {
     }
 
     // ---- Key Paste & Switching Usability ----
+
+    func testTwoConsecutivePastesInFocusedSecureFieldReplaceTheKey() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        let field = AmberAPIKeyTextField(frame: CGRect(x: 20, y: 100, width: 240, height: 44))
+        controller.view.addSubview(field)
+        window.makeKeyAndVisible()
+        defer {
+            field.resignFirstResponder()
+            window.isHidden = true
+            previousWindow?.makeKey()
+        }
+        XCTAssertTrue(field.becomeFirstResponder())
+        var changes: [String] = []
+        field.onTextChange = { changes.append($0) }
+        field.pasteboardStringProvider = { "  first-test-key  " }
+        XCTAssertTrue(field.performExplicitUserPaste())
+        let end = field.endOfDocument
+        field.selectedTextRange = field.textRange(from: end, to: end)
+        field.pasteboardStringProvider = { "second-test-key" }
+        XCTAssertTrue(field.performExplicitUserPaste())
+        XCTAssertEqual(field.text, "second-test-key")
+        XCTAssertEqual(changes, ["first-test-key", "second-test-key"])
+    }
 
     func testLongKeyPasteTrimsWhitespaceAndNewlinesAndReadsPasteboardOnlyOnExplicitPaste() {
         let longKeyCore = "exa_live_" + String(repeating: "9f8e7d6c5b4a3210", count: 12)

@@ -201,6 +201,8 @@ extension MacGatewayStore {
             stopForegroundCrossDeviceEventStream()
             return
         }
+        // Always start the Plan A Phase 1 device-scoped real-time long-poll consumer (`/v2/devices/self/events`).
+        startForegroundDeviceEventsConsumer()
         guard cloudFeatureAvailability.eventStreamSupported else {
             crossDeviceEventStreamState = .fallbackPolling
             startForegroundCrossDeviceInboxPolling()
@@ -227,6 +229,7 @@ extension MacGatewayStore {
 
     /// Stops the SSE stream immediately (e.g. when entering background or unpairing).
     func stopForegroundCrossDeviceEventStream() {
+        stopForegroundDeviceEventsConsumer()
         crossDeviceEventStreamGeneration &+= 1
         crossDeviceEventStreamTask?.cancel()
         crossDeviceEventStreamTask = nil
@@ -247,6 +250,7 @@ extension MacGatewayStore {
             await refreshPendingCrossDeviceApprovals()
             await refreshIncomingHandoffs()
         }
+        await refreshRemoteSessionCheckpoints()
         if includeCloudDialogue && (isCloudMainDialogueSelected || hasActiveCloudDialogueWork) {
             _ = await pollCloudDialogueEvents(reconcileSubmissions: false)
         }

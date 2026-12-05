@@ -311,6 +311,7 @@ enum IOSContextCompactionFidelity {
             in: output,
             with: redactionMask
         )
+        output = replacingRegex(IOSCredentialRedactor.googleAuthorizationKeyPattern, in: output, with: redactionMask)
 
         // 5. api_key / token / secret / password 赋值（JSON、YAML、env、shell、header）与 CLI 参数
         output = replacingRegex(

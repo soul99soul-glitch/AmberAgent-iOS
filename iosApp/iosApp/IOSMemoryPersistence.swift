@@ -1132,6 +1132,7 @@ func isSensitiveMemoryContent(_ content: String) -> Bool {
         #"\bsk-[A-Za-z0-9_\-]{12,}"#,
         #"\b(?:gh[pousr]_[A-Za-z0-9]{12,}|glpat-[A-Za-z0-9_\-]{12,}|xox[abprs]-[A-Za-z0-9\-]{10,})"#,
         #"\b(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{24,})"#,
+        IOSCredentialRedactor.googleAuthorizationKeyPattern,
         #"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"#,
         #"whsec_[0-9a-f]{64}"#,
         #"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{8,}"#,

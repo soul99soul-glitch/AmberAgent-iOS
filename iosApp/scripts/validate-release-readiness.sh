@@ -47,8 +47,8 @@ def declared_privacy(path, label):
 
 
 background_modes = info.get("UIBackgroundModes", [])
-if set(background_modes) != {"audio", "processing"}:
-    errors.append("stable background modes must contain only audio (voice calls) and processing")
+if set(background_modes) != {"audio", "processing", "remote-notification"}:
+    errors.append("stable background modes must match voice calls, continued processing, and handoff wakeups")
 
 
 ats = info.get("NSAppTransportSecurity", {})

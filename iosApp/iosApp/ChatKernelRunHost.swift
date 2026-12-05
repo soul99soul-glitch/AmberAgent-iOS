@@ -1489,6 +1489,7 @@ final class ChatKernelRunHost {
             backgroundCoordinator.discardDurableResponse(runId: runId)
         }
         if terminalEvent == .generationCompleted {
+            uploadPreparation?.completeContinuity()
             backgroundExecution.updateProgress(
                 runId,
                 completed: reportsPhoneWorkProgress ? 0 : 4,

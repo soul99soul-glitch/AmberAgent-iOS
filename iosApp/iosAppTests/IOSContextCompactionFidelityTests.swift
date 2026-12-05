@@ -7,6 +7,15 @@ import XCTest
 @MainActor
 final class IOSContextCompactionFidelityTests: XCTestCase {
 
+    func testGoogleAuthorizationKeysAreRedactedOrRejectedAtStorageBoundaries() {
+        let key = "AQ.test_only_google_authorization_value.more"
+        let text = "之前复制了\(key)"
+        XCTAssertFalse(IOSContextCompactionFidelity.redactCredentials(text).contains(key))
+        XCTAssertTrue(isSensitiveMemoryContent(text))
+        XCTAssertTrue(IOSPairingBootstrapCrypto.containsForbiddenSecretPattern(text))
+        XCTAssertFalse(IOSProceduralRuleGuard.redactSecrets(text).contains(key))
+    }
+
     private let needles: [(kind: IOSHandoffEntityKind, value: String)] = [
         (.file, "Sources/Amber/ContextCoordinator.swift"),
         (.command, "xcodebuild -scheme iosApp test"),

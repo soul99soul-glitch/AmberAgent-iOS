@@ -23,6 +23,8 @@ final class ChatRunUploadPreparation {
     var retryIssue: String?
     private var uploadRoundIndex = 0
     private var recallWarmup: (userID: String?, task: Task<Void, Never>)?
+    private let continuity: PendingCrossDeviceContinuityContext?
+    private var didPrepareContinuity = false
 
     init(
         runId: String,
@@ -44,6 +46,14 @@ final class ChatRunUploadPreparation {
         self.fastFirstRound = fastFirstRound
         self.isCurrentRun = isCurrentRun
         self.onPreparedUpload = onPreparedUpload
+        self.continuity = conversationId.flatMap {
+            IOSCrossDeviceContinuityStore.shared.pending(for: $0.toHexDashString())
+        }
+    }
+
+    func completeContinuity() {
+        guard didPrepareContinuity, let continuity, let conversationId else { return }
+        IOSCrossDeviceContinuityStore.shared.markConsumed(continuity, for: conversationId.toHexDashString())
     }
 
     func cancelRecallWarmup() {
@@ -56,8 +66,13 @@ final class ChatRunUploadPreparation {
         memoryRecallOverride: ChatMemoryContextBuilder.RecallResult?,
         recordRuleHits: Bool
     ) -> [UIMessage] {
-        bindings.messagesByInjectingRuntimeContextForRun?(messages, mcpEnabled(), memoryRecallOverride, recordRuleHits)
+        let withRuntime = bindings.messagesByInjectingRuntimeContextForRun?(messages, mcpEnabled(), memoryRecallOverride, recordRuleHits)
             ?? bindings.messagesByInjectingRuntimeContext(messages)
+        guard let continuity else { return withRuntime }
+        return [PromptTranscript.shared.sectionMessage(
+            name: "crossDeviceContinuity",
+            text: continuity.renderSystemContextBlock()
+        )] + withRuntime
     }
 
     /// 每轮上传前的完整准备。压缩失败抛错,沿引擎
@@ -315,6 +330,7 @@ final class ChatRunUploadPreparation {
         // 召回标记(P2-b):不 force,去抖生效(CG-C :2049-2050)。
         bindings.recordMemoryUsage(selectedMemoryIds, false)
         try onPreparedUpload(provider, effectiveParams, finalUploadMessages)
+        didPrepareContinuity = continuity != nil
         completedFastFirstUpload = true
         return finalUploadMessages
     }

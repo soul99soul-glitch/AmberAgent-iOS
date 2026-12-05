@@ -16,6 +16,7 @@ import Foundation
 /// coverage to search/TTS/MCP/assistant-header classes.
 enum IOSCredentialRedactor {
     static let mask = "__MASKED_BY_AMBERAGENT_IOS__"
+    static let googleAuthorizationKeyPattern = #"(?<![A-Za-z0-9_])AQ\.[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*"#
     // A separate sentinel keeps JSON-valued credentials distinguishable from
     // legacy raw strings, including strings that happen to contain valid JSON.
     private static let jsonMask = "__MASKED_BY_AMBERAGENT_IOS_JSON__"

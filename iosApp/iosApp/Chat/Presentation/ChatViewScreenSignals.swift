@@ -659,6 +659,7 @@ extension ChatView {
         // ChatScrollToBottomOverlay 独立观察 scrollToBottomState.isVisible；
         // 避免拖拽/惯性/跨回底阈值时触发整棵 ChatView（顶栏、输入栏、时间线外壳）重算。
         scrollToBottomState.setVisibleDeferred(newState.showScrollToBottom)
+        topBarDynamicSignals.updateViewportScrolledOffBottom(!newState.isAtBottom)
     }
 
 }

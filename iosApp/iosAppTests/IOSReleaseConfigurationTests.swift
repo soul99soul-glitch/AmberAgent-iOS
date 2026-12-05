@@ -12,7 +12,7 @@ final class IOSReleaseConfigurationTests: XCTestCase {
     func testStableInfoPlistUsesReleaseSafeBackgroundAndTransportPolicy() throws {
         let info = try plist("iosApp/Info.plist")
         let modes = try XCTUnwrap(info["UIBackgroundModes"] as? [String])
-        XCTAssertEqual(modes, ["audio", "processing"])
+        XCTAssertEqual(modes, ["audio", "processing", "remote-notification"])
 
         let defaults = UserDefaults(suiteName: "amber.release.audio.\(UUID().uuidString)")!
         defaults.set(true, forKey: IOSExecutionPreferenceKeys.audioKeepAlive)
@@ -105,7 +105,7 @@ final class IOSReleaseConfigurationTests: XCTestCase {
         let modes = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(project[modesRange].utf8)) as? [String]
         )
-        XCTAssertEqual(Set(modes), ["audio", "processing", "location"])
+        XCTAssertEqual(Set(modes), ["audio", "processing", "location", "remote-notification"])
         XCTAssertFalse(project.contains("Enable Experimental Audio Background Mode"))
         XCTAssertTrue(project.contains("AmberAgentExperimentalConfiguredEntitlements"))
         XCTAssertTrue(project.contains("APS_ENVIRONMENT: production"))

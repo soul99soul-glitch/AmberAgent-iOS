@@ -2,19 +2,124 @@ import SwiftUI
 
 enum ChatTopBarDockState: Equatable {
     case hidden
-    case shelf(count: Int)
-    case satellite(notice: ConversationActivityNotice, extraCount: Int)
+    case approval(id: String, label: String, isCrossDevice: Bool, notice: ConversationActivityNotice?)
+    case emergencyStop(id: String, label: String)
+    case retry(id: String, reason: String)
+    case crossDeviceContinuity(ChatTopBarContinuityCandidate)
+    case dewdrop(ChatTopBarDewdropKind)
+    case whisper(ChatTopBarWhisperCandidate)
+    case offscreenArtifact(ChatTopBarOffscreenArtifact)
 
-    static func resolve(
-        hasMessages: Bool,
-        notices: [ConversationActivityNotice],
-        artifactCount: Int = 0
-    ) -> Self {
-        if let notice = notices.first {
-            return .satellite(notice: notice, extraCount: notices.count - 1)
+    var dismissID: String? {
+        switch self {
+        case .hidden:
+            return nil
+        case .approval(let id, _, _, _):
+            return id
+        case .emergencyStop(let id, _):
+            return id
+        case .retry(let id, _):
+            return id
+        case .crossDeviceContinuity(let candidate):
+            return candidate.id
+        case .dewdrop(let kind):
+            return kind.dismissID
+        case .whisper(let candidate):
+            return candidate.id
+        case .offscreenArtifact(let artifact):
+            return artifact.id
         }
-        guard hasMessages else { return .hidden }
-        return .shelf(count: artifactCount)
+    }
+
+    var isHidden: Bool {
+        if case .hidden = self { return true }
+        return false
+    }
+
+    /// 7-state pure boolean priority state machine (zero LLM judgment, at most 1 active button).
+    /// Idle returns `.hidden` (0px completely empty).
+    static func resolve(
+        signals: ChatTopBarDockSignals,
+        dismissedIDs: Set<String> = []
+    ) -> Self {
+        // L1-1: Approval (cross-device pending approval, offscreen local ask_user, or awaitingUser notice)
+        if let approval = signals.pendingCrossDeviceApproval {
+            let id = "approval:\(approval.id)"
+            if !dismissedIDs.contains(id) {
+                return .approval(
+                    id: id,
+                    label: "跨端待确认：\(approval.displayToolName)",
+                    isCrossDevice: true,
+                    notice: nil
+                )
+            }
+        }
+        if let askUserID = signals.offscreenAskUserID, !dismissedIDs.contains("approval:ask_user:\(askUserID)") {
+            return .approval(
+                id: "approval:ask_user:\(askUserID)",
+                label: "当前对话待你回答",
+                isCrossDevice: false,
+                notice: nil
+            )
+        }
+        if let notice = signals.awaitingUserNotice {
+            let id = "approval:notice:\(notice.conversationId)"
+            if !dismissedIDs.contains(id) {
+                return .approval(
+                    id: id,
+                    label: "等待确认：\(notice.title)",
+                    isCrossDevice: false,
+                    notice: notice
+                )
+            }
+        }
+
+        // L1-2: Emergency Stop (local or remote device takeover running outside live control screen)
+        if signals.isTakeoverActiveOutsideLiveControl {
+            let label = signals.activeTakeoverLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedLabel = (label?.isEmpty == false) ? label! : "急停当前接管任务"
+            let id = "stop:\(signals.activeTakeoverID ?? resolvedLabel)"
+            if !dismissedIDs.contains(id) {
+                return .emergencyStop(id: id, label: resolvedLabel)
+            }
+        }
+
+        // L1-3: Recoverable Retry (auth / 429 / network failure on current turn, not yet retried)
+        if let failureID = signals.recoverableFailureID,
+           !failureID.isEmpty,
+           !signals.hasRetriedFailure {
+            let id = "retry:\(failureID)"
+            if !dismissedIDs.contains(id) {
+                return .retry(
+                    id: id,
+                    reason: signals.recoverableFailureReason ?? "可切换备选模型重试"
+                )
+            }
+        }
+
+        // L2-4: Cross-Device Continuity (real-time handoff.created / relay.created / fresh <=3min checkpoint)
+        if let candidate = signals.continuityCandidate, !dismissedIDs.contains(candidate.id) {
+            return .crossDeviceContinuity(candidate)
+        }
+
+        // L2-5: 15-20s Foreground Dewdrop (recent screenshot or high-intent clipboard; auto-hides when typing)
+        if !signals.isUserTyping,
+           let dewdrop = signals.dewdrop,
+           !dismissedIDs.contains(dewdrop.dismissID) {
+            return .dewdrop(dewdrop)
+        }
+
+        // L2-6: Amber Whisper (proactive.whisper / background wakeup landed / >20s voice call recap)
+        if let whisper = signals.whisperCandidate, !dismissedIDs.contains(whisper.id) {
+            return .whisper(whisper)
+        }
+
+        // L3-7: Offscreen High-Value Artifact from the current turn
+        if let artifact = signals.offscreenArtifact, !dismissedIDs.contains(artifact.id) {
+            return .offscreenArtifact(artifact)
+        }
+
+        return .hidden
     }
 }
 
@@ -23,10 +128,11 @@ struct ChatTopBarTrailingDock: View {
     let onTap: () -> Void
     let onDismiss: (String) -> Void
     let onNewConversation: () -> Void
-    let loadPreview: (String) async -> String?
+    var loadPreview: (String) async -> String? = { _ in nil }
     var previewRevision: (String) -> String? = { _ in nil }
     var onOpenShelf: () -> Void = {}
     var onExportConversation: (IOSConversationExportFormat) -> Void = { _ in }
+    var onPasteClipboard: ([String]) -> Void = { _ in }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var loadedPreview: String?
@@ -37,52 +143,95 @@ struct ChatTopBarTrailingDock: View {
         let revision: String?
     }
 
-    private var notice: ConversationActivityNotice? {
-        guard case let .satellite(notice, _) = state else { return nil }
+    private var approvalNotice: ConversationActivityNotice? {
+        guard case let .approval(_, _, _, notice) = state else { return nil }
         return notice
     }
 
     private var previewRequest: PreviewRequest? {
-        notice.map { PreviewRequest(conversationId: $0.conversationId, occurredAt: $0.occurredAt, revision: previewRevision($0.conversationId)) }
+        approvalNotice.map {
+            PreviewRequest(
+                conversationId: $0.conversationId,
+                occurredAt: $0.occurredAt,
+                revision: previewRevision($0.conversationId)
+            )
+        }
     }
 
     var body: some View {
-        dockButton
-        .task(id: previewRequest) {
-            guard let previewRequest else {
+        dockContainer
+            .animation(dockAnimation, value: state)
+            .task(id: previewRequest) {
+                guard let previewRequest else {
+                    loadedPreview = nil
+                    return
+                }
                 loadedPreview = nil
-                return
+                let preview = await loadPreview(previewRequest.conversationId)
+                guard !Task.isCancelled else { return }
+                loadedPreview = preview
             }
-            loadedPreview = nil
-            let preview = await loadPreview(previewRequest.conversationId)
-            guard !Task.isCancelled else { return }
-            loadedPreview = preview
+    }
+
+    @ViewBuilder
+    private var dockContainer: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 12) {
+                activeDockContent
+            }
+        } else {
+            activeDockContent
         }
     }
 
-    private var dockButton: some View {
-        Group {
-            if case let .satellite(notice, _) = state {
-                dockButtonContent
-                    .highPriorityGesture(dismissGesture)
-                    .accessibilityAction(named: Text("关闭提醒")) {
-                        onDismiss(notice.conversationId)
-                    }
-                    .contextMenu {
-                        Button("产物架", systemImage: "tray.full", action: onOpenShelf)
-                        Button("新对话", systemImage: "plus.message", action: onNewConversation)
-                        // 这里的预览是其他会话的提醒，不放「导出对话」，避免误以为导出的是预览里的会话。
-                    } preview: {
-                        noticePreview(notice)
-                    }
-            } else {
-                dockButtonContent
-                    .contextMenu {
-                        Button("新对话", systemImage: "plus.message", action: onNewConversation)
-                        exportMenu
-                    }
-            }
+    @ViewBuilder
+    private var activeDockContent: some View {
+        if !state.isHidden {
+            dockButton
+                .transition(dockTransition)
         }
+    }
+
+    private var dockTransition: AnyTransition {
+        if reduceMotion {
+            return .opacity
+        }
+        return .asymmetric(
+            insertion: .offset(x: -24).combined(with: .scale(scale: 0.68)).combined(with: .opacity),
+            removal: .offset(x: -24).combined(with: .scale(scale: 0.68)).combined(with: .opacity)
+        )
+    }
+
+    @ViewBuilder
+    private var dockButton: some View {
+        if case let .approval(_, _, _, .some(notice)) = state {
+            dockButtonContent
+                .highPriorityGesture(dismissGesture)
+                .accessibilityAction(named: Text("收起按钮")) {
+                    if let dismissID = state.dismissID { onDismiss(dismissID) }
+                }
+                .contextMenu {
+                    fallbackContextMenuItems
+                } preview: {
+                    noticePreview(notice)
+                }
+        } else {
+            dockButtonContent
+                .highPriorityGesture(dismissGesture)
+                .accessibilityAction(named: Text("收起按钮")) {
+                    if let dismissID = state.dismissID { onDismiss(dismissID) }
+                }
+                .contextMenu {
+                    fallbackContextMenuItems
+                }
+        }
+    }
+
+    @ViewBuilder
+    private var fallbackContextMenuItems: some View {
+        Button("产物架", systemImage: "tray.full", action: onOpenShelf)
+        exportMenu
+        Button("新话题", systemImage: "plus.message", action: onNewConversation)
     }
 
     private var exportMenu: some View {
@@ -97,55 +246,63 @@ struct ChatTopBarTrailingDock: View {
         }
     }
 
+    @ViewBuilder
     private var dockButtonContent: some View {
-        Button(action: onTap) {
-            Image(systemName: symbolName)
-                .symbolRenderingMode(dockTint == nil ? .monochrome : .hierarchical)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(symbolTint)
-                .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
-                .frame(width: ChatTopBarLayout.toolbarButtonDiameter,
-                       height: ChatTopBarLayout.toolbarButtonDiameter)
-                .modifier(ChatTopBarDockGlass(tint: dockTint))
-                .overlay {
-                    if case let .satellite(notice, _) = state,
-                       notice.kind == .awaitingUser,
-                       !reduceMotion {
-                        Circle()
-                            .stroke(AmberTheme.accentAmber.opacity(0.52), lineWidth: 1.5)
-                            .phaseAnimator([false, true]) { content, phase in
-                                content
-                                    .scaleEffect(phase ? 1.12 : 0.92)
-                                    .opacity(phase ? 0.18 : 0.72)
-                            } animation: { _ in
-                                .easeInOut(duration: 1.15)
-                            }
-                            .allowsHitTesting(false)
+        if case .dewdrop(.clipboard) = state {
+            PasteButton(payloadType: String.self) { strings in
+                onPasteClipboard(strings)
+            }
+            .labelStyle(.iconOnly)
+            .buttonBorderShape(.circle)
+            .tint(symbolTint)
+            .frame(width: ChatTopBarLayout.toolbarButtonDiameter,
+                   height: ChatTopBarLayout.toolbarButtonDiameter)
+            .clipShape(Circle())
+            .modifier(ChatTopBarDockGlass(tint: dockTint))
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Circle())
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityHint(accessibilityHint)
+            .accessibilityIdentifier("topbar-dock")
+        } else {
+            Button(action: onTap) {
+                Image(systemName: symbolName)
+                    .symbolRenderingMode(.monochrome)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(symbolTint)
+                    .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+                    .frame(width: ChatTopBarLayout.toolbarButtonDiameter,
+                           height: ChatTopBarLayout.toolbarButtonDiameter)
+                    .modifier(ChatTopBarDockGlass(tint: dockTint))
+                    .overlay {
+                        if isApprovalPulseActive {
+                            Circle()
+                                .stroke(AmberTheme.accent.opacity(0.52), lineWidth: 1.5)
+                                .phaseAnimator([false, true]) { content, phase in
+                                    content
+                                        .scaleEffect(phase ? 1.12 : 0.92)
+                                        .opacity(phase ? 0.18 : 0.72)
+                                } animation: { _ in
+                                    .easeInOut(duration: 1.15)
+                                }
+                                .allowsHitTesting(false)
+                        } else if isRemoteRunningArcActive {
+                            Circle()
+                                .trim(from: 0.0, to: 0.34)
+                                .stroke(AmberTheme.accent, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                                .padding(1.5)
+                                .allowsHitTesting(false)
+                        }
                     }
-                }
-                .overlay(alignment: .topTrailing) {
-                    if let badgeText {
-                        Text(badgeText)
-                            .font(.system(size: 9, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 4)
-                            .frame(minWidth: 15, minHeight: 15)
-                            .background(badgeTint, in: Capsule())
-                            .overlay(Capsule().stroke(.white.opacity(0.86), lineWidth: 1))
-                            .padding(1)
-                            .transition(reduceMotion ? .opacity : .scale.combined(with: .opacity))
-                            .accessibilityHidden(true)
-                    }
-                }
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Circle())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.9, haptic: .lightImpact))
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityHint(accessibilityHint)
+            .accessibilityIdentifier("topbar-dock")
         }
-        .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.9, haptic: .lightImpact))
-        .accessibilityLabel(accessibilityLabel)
-        .accessibilityValue(accessibilityValue)
-        .accessibilityHint(accessibilityHint)
-        .accessibilityIdentifier("topbar-dock")
-        .animation(dockAnimation, value: state)
     }
 
     private func noticePreview(_ notice: ConversationActivityNotice) -> some View {
@@ -163,25 +320,53 @@ struct ChatTopBarTrailingDock: View {
         .frame(maxHeight: 300, alignment: .topLeading)
     }
 
+    private var isApprovalPulseActive: Bool {
+        if case .approval = state, !reduceMotion { return true }
+        return false
+    }
+
+    private var isRemoteRunningArcActive: Bool {
+        if case let .crossDeviceContinuity(candidate) = state, candidate.isRemoteRunning {
+            return true
+        }
+        return false
+    }
+
     private var symbolName: String {
         switch state {
-        case .hidden, .shelf:
-            "tray.full"
-        case let .satellite(notice, _):
-            switch notice.kind {
-            case .awaitingUser: "questionmark.bubble.fill"
-            case .failed: "exclamationmark.triangle.fill"
-            case .completed: "checkmark"
-            }
+        case .hidden:
+            return ""
+        case .approval:
+            return "checkmark.shield"
+        case .emergencyStop:
+            return "stop.fill"
+        case .retry:
+            return "arrow.clockwise"
+        case .crossDeviceContinuity(let candidate):
+            return candidate.deviceSymbolName
+        case .dewdrop(let kind):
+            return kind.symbolName
+        case .whisper:
+            return "sparkle"
+        case .offscreenArtifact:
+            return "square.stack.3d.up"
         }
     }
 
+    /// Strict 3-tier color system:
+    /// - Neutral (`nil` tint + `AmberTheme.foreground`): continuity, dewdrop, offscreen artifact
+    /// - Theme Accent (`AmberTheme.accent`): L1 approval, L2 Amber whisper
+    /// - Status: L1 emergency stop (red), L1 retry (warm orange)
     private var dockTint: Color? {
-        guard case let .satellite(notice, _) = state else { return nil }
-        return switch notice.kind {
-        case .awaitingUser: AmberTheme.accentAmber
-        case .failed: AmberTheme.accentRed
-        case .completed: AmberTheme.accentGreen
+        switch state {
+        case .approval, .whisper:
+            return AmberTheme.accent
+        case .emergencyStop:
+            return AmberTheme.accentRed
+        case .retry:
+            return AmberTheme.accentAmber
+        case .hidden, .crossDeviceContinuity, .dewdrop, .offscreenArtifact:
+            return nil
         }
     }
 
@@ -189,55 +374,47 @@ struct ChatTopBarTrailingDock: View {
         dockTint ?? AmberTheme.foreground
     }
 
-    private var badgeText: String? {
-        switch state {
-        case let .shelf(count):
-            count > 0 ? Self.badgeText(count) : nil
-        case let .satellite(_, extraCount):
-            extraCount > 0 ? Self.badgeText(extraCount + 1) : nil
-        case .hidden:
-            nil
-        }
-    }
-
-    private var badgeTint: Color {
-        dockTint ?? AmberTheme.accent
-    }
-
     private var accessibilityLabel: String {
         switch state {
         case .hidden:
-            "产物架，0 项"
-        case let .shelf(count):
-            "产物架，\(count) 项"
-        case let .satellite(notice, _):
-            switch notice.kind {
-            case .awaitingUser: "等待确认：\(notice.title)"
-            case .failed: "对话未完成：\(notice.title)"
-            case .completed: "对话已完成：\(notice.title)"
-            }
-        }
-    }
-
-    private var accessibilityValue: String {
-        switch state {
-        case .hidden:
-            "0 项成果"
-        case let .shelf(count):
-            "\(count) 项成果"
-        case let .satellite(_, extraCount):
-            extraCount > 0 ? "还有 \(extraCount) 条提醒" : ""
+            return ""
+        case .approval(_, let label, _, _):
+            return label
+        case .emergencyStop(_, let label):
+            return label
+        case .retry(_, let reason):
+            return "切换备选模型重试：\(reason)"
+        case .crossDeviceContinuity(let candidate):
+            return "来自 \(candidate.sourceDeviceName) 的跨端接力：\(candidate.title)"
+        case .dewdrop(.screenshot):
+            return "添加刚刚截取的屏幕截图"
+        case .dewdrop(.clipboard(_, let isURL)):
+            return isURL ? "粘贴刚刚复制的链接" : "粘贴刚刚复制的内容"
+        case .whisper(let candidate):
+            return "Amber 悄悄话：\(candidate.title)"
+        case .offscreenArtifact(let artifact):
+            return "查看成品：\(artifact.title)"
         }
     }
 
     private var accessibilityHint: String {
         switch state {
-        case .hidden, .shelf:
-            "轻点打开产物架，长按可新建对话"
-        case let .satellite(_, extraCount):
-            extraCount > 0
-                ? "轻点查看提醒列表，向上滑动可关闭当前提醒，长按可预览最后一条消息"
-                : "轻点进入对话，向上滑动可关闭提醒，长按可预览最后一条消息"
+        case .hidden:
+            return ""
+        case .approval:
+            return "轻点就地打开审批卡，上滑可收起，长按可打开产物架或开启新话题"
+        case .emergencyStop:
+            return "轻点立刻停止接管执行并保留已有结果"
+        case .retry:
+            return "轻点就地切换备选模型重试本轮回复，上滑可收起"
+        case .crossDeviceContinuity:
+            return "轻点展开跨端接力预览卡，上滑可收起，长按可打开产物架或开启新话题"
+        case .dewdrop:
+            return "轻点一步添加到输入区，上滑可收起"
+        case .whisper:
+            return "轻点展开 Amber 悄悄话浮卡，上滑可收起"
+        case .offscreenArtifact:
+            return "轻点查看本轮刚生成的成品，上滑可收起"
         }
     }
 
@@ -246,17 +423,13 @@ struct ChatTopBarTrailingDock: View {
             .onEnded { value in
                 guard value.translation.height < -24,
                       abs(value.translation.height) > abs(value.translation.width) * 1.2,
-                      let notice else { return }
-                onDismiss(notice.conversationId)
+                      let dismissID = state.dismissID else { return }
+                onDismiss(dismissID)
             }
     }
 
     private var dockAnimation: Animation? {
-        reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.28, dampingFraction: 0.78)
-    }
-
-    static func badgeText(_ count: Int) -> String {
-        count > 99 ? "99+" : String(count)
+        reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.30, dampingFraction: 0.78)
     }
 }
 

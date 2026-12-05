@@ -4,6 +4,38 @@ import XCTest
 
 @MainActor
 final class ChatRunUploadCancellationTests: IOSChatKernelRunHostTestCase {
+    func testContinuitySurvivesCancelledAttachmentPreparation() async throws {
+        let harness = makeHarness()
+        let conversationID = harness.conversationId.toHexDashString()
+        let store = IOSCrossDeviceContinuityStore.shared
+        let context = PendingCrossDeviceContinuityContext(
+            sourceDeviceName: "Test Mac", sourcePlatform: "macos", summary: "Continue reviewing the draft"
+        )
+        store.save(context, for: conversationID)
+        defer { store.remove(for: conversationID) }
+        harness.bindings.prepareImageAttachments = { messages, _, _, _ in
+            XCTAssertTrue(messages.contains { $0.toText().contains("<cross-device-continuity>") })
+            throw CancellationError()
+        }
+        let preparation = ChatRunUploadPreparation(
+            runId: "cancel-with-continuity",
+            conversationId: harness.conversationId,
+            settings: harness.dependencies.sharedSettings.snapshot,
+            toolExposureBridge: harness.toolExposureBridge,
+            mcpEnabled: { false },
+            bindings: harness.bindings,
+            isCurrentRun: { true },
+            onPreparedUpload: { _, _, _ in XCTFail("Cancelled upload cannot be published") }
+        )
+        do {
+            _ = try await preparation.prepareUploadMessages(
+                harness.messages, provider: harness.providerSetting, params: harness.params
+            )
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertEqual(store.pending(for: conversationID), context)
+    }
+
     @MainActor
     private final class RecallGate {
         var started = false

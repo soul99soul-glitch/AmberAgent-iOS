@@ -868,6 +868,18 @@ final class AmberAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency U
         IOSJevMetricsStore.setApplicationBackgroundState(false)
     }
 
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any]
+    ) async -> UIBackgroundFetchResult {
+        guard userInfo["type"] as? String == "handoff" else { return .noData }
+        let gateway = MacGatewayStore.shared
+        gateway.restorePairingIfNeeded()
+        let previous = gateway.incomingHandoffs
+        await gateway.refreshIncomingHandoffs()
+        return gateway.incomingHandoffs == previous ? .noData : .newData
+    }
+
     func handleWillPresent(
         identifier: String,
         categoryIdentifier: String,

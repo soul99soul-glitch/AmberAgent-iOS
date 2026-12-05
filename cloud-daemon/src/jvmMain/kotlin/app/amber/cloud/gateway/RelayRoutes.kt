@@ -7,6 +7,7 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.jsonObject
 
 /** Amber Drop short-lived cross-device relay endpoints (`/v2/relay/items`). */
 internal fun Application.configureRelayRoutes(state: CloudGatewayState, relayStore: RelayStore) {
@@ -21,16 +22,28 @@ internal fun Application.configureRelayRoutes(state: CloudGatewayState, relaySto
             }
             when (val outcome = relayStore.create(device, request)) {
                 is RelayCreateOutcome.Created -> {
+                    val meta = outcome.metadata
                     state.recordAudit(
                         "relay-item-create",
                         mapOf(
                             "device" to device.id,
-                            "itemId" to outcome.metadata.id,
-                            "kind" to outcome.metadata.kind,
-                            "byteSize" to outcome.metadata.byteSize.toString(),
+                            "itemId" to meta.id,
+                            "kind" to meta.kind,
+                            "byteSize" to meta.byteSize.toString(),
                         ),
                     )
-                    call.respondGatewayJson(gatewayJson.encodeToString(outcome.metadata), HttpStatusCode.Created)
+                    state.deviceEventBus.publish(
+                        type = DeviceEventTypes.RELAY_CREATED,
+                        sourceDevice = device,
+                        targetDeviceId = meta.targetDeviceId,
+                        targetPlatform = meta.targetPlatform,
+                        entityId = meta.id,
+                        payload = gatewayJson.encodeToJsonElement(
+                            RelayItemMetadata.serializer(),
+                            meta.copy(filename = meta.filename?.let(::redactContinuityText)),
+                        ).jsonObject,
+                    )
+                    call.respondGatewayJson(gatewayJson.encodeToString(meta), HttpStatusCode.Created)
                 }
                 is RelayCreateOutcome.Invalid -> call.respondGatewayError(outcome.statusCode, outcome.error)
             }
