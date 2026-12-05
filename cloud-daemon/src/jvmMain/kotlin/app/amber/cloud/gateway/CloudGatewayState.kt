@@ -1165,6 +1165,7 @@ class CloudGatewayState(
         actorDeviceId: String,
         conversationId: String?,
         toolCallId: String?,
+        ownerDeviceId: String? = null,
     ) {
         eventBus.publish(
             type = CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED,
@@ -1172,12 +1173,42 @@ class CloudGatewayState(
                 put("id", id)
                 put("status", status)
                 put("actorDeviceId", actorDeviceId)
+                ownerDeviceId?.let { put("ownerDeviceId", it) }
+                put("statusOnly", false)
+                put("origin", "remote_decision")
                 conversationId?.let { put("conversationId", it) }
                 toolCallId?.let { put("toolCallId", it) }
             },
             targetDeviceId = null,
             conversationId = conversationId,
             eventId = "approval_resolved:$id:$status",
+        )
+    }
+
+    internal fun publishApprovalStatusSynced(
+        id: String,
+        status: String,
+        actorDeviceId: String,
+        ownerDeviceId: String,
+        conversationId: String?,
+        toolCallId: String?,
+    ) {
+        eventBus.publish(
+            type = CrossDeviceEventBus.EVENT_APPROVAL_STATUS_SYNCED,
+            payload = buildJsonObject {
+                put("id", id)
+                put("status", status)
+                put("actorDeviceId", actorDeviceId)
+                put("ownerDeviceId", ownerDeviceId)
+                put("statusOnly", true)
+                put("localSync", true)
+                put("origin", "owner_local_sync")
+                conversationId?.let { put("conversationId", it) }
+                toolCallId?.let { put("toolCallId", it) }
+            },
+            targetDeviceId = null,
+            conversationId = conversationId,
+            eventId = "approval_status_synced:$id:$status",
         )
     }
 
@@ -1710,6 +1741,7 @@ class CloudGatewayState(
             if (deviceApproval.status != MacGatewayMergeStore.STATUS_PENDING) {
                 return UnifiedResolveResult(id = cleanId, status = "already_resolved", httpStatus = 200)
             }
+            val isOwnerDeviceActor = actorDeviceId.equals(deviceApproval.ownerDeviceId, ignoreCase = true)
             val resolvedStatus: String
             if (deviceApproval.kind == "ask_user") {
                 if (normalizedDecision == "approve") {
@@ -1726,7 +1758,7 @@ class CloudGatewayState(
                 }
                 val allow = normalizedDecision == "approve"
                 val needsHighRiskProof = deviceApproval.highRisk || deviceApproval.riskLevel == "L3" || deviceApproval.requiresLocalApproval
-                val isOwnerLocalSync = actorDeviceId == deviceApproval.ownerDeviceId && trustedNativeSurface
+                val isOwnerLocalSync = isOwnerDeviceActor && trustedNativeSurface
                 if (allow) {
                     val permitted = if (needsHighRiskProof) {
                         trustedForegroundSource || isOwnerLocalSync
@@ -1770,16 +1802,31 @@ class CloudGatewayState(
                     put("status", resolvedStatus)
                     put("device", actorDeviceId)
                     put("ownerDevice", deviceApproval.ownerDeviceId)
+                    put("ownerLocalSync", isOwnerDeviceActor.toString())
                     actorPlatform?.let { put("platform", it) }
                 },
             )
-            publishApprovalResolved(
-                id = cleanId,
-                status = resolvedStatus,
-                actorDeviceId = actorDeviceId,
-                conversationId = deviceApproval.conversationId,
-                toolCallId = deviceApproval.toolCallId,
-            )
+            // H-03: Separate owner's own local-sync receipt into status-only `approval.status_synced`
+            // so it only updates inbox/UI state and never re-enters the owner as an executable `approval.resolved`.
+            if (isOwnerDeviceActor) {
+                publishApprovalStatusSynced(
+                    id = cleanId,
+                    status = resolvedStatus,
+                    actorDeviceId = actorDeviceId,
+                    ownerDeviceId = deviceApproval.ownerDeviceId,
+                    conversationId = deviceApproval.conversationId,
+                    toolCallId = deviceApproval.toolCallId,
+                )
+            } else {
+                publishApprovalResolved(
+                    id = cleanId,
+                    status = resolvedStatus,
+                    actorDeviceId = actorDeviceId,
+                    conversationId = deviceApproval.conversationId,
+                    toolCallId = deviceApproval.toolCallId,
+                    ownerDeviceId = deviceApproval.ownerDeviceId,
+                )
+            }
             return UnifiedResolveResult(
                 id = cleanId,
                 status = resolvedStatus,

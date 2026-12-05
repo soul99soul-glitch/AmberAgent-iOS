@@ -6,9 +6,12 @@ import app.amber.cloud.gateway.AgentCentricApi
 import app.amber.cloud.gateway.ApprovalResolveRequest
 import app.amber.cloud.gateway.ApprovalResolveResponse
 import app.amber.cloud.gateway.CloudGatewayState
+import app.amber.cloud.gateway.CrossDeviceEventBus
+import app.amber.cloud.gateway.DeviceApprovalReportRequest
 import app.amber.cloud.gateway.DeviceCallResultRequest
 import app.amber.cloud.gateway.DeviceCapabilitiesRequest
 import app.amber.cloud.gateway.DeviceContextSnapshotStore
+import app.amber.cloud.gateway.EventReplayResult
 import app.amber.cloud.gateway.HandoffCreateRequest
 import app.amber.cloud.gateway.HandoffDeleteResponse
 import app.amber.cloud.gateway.HandoffItem
@@ -46,6 +49,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -570,6 +574,171 @@ class Wave2CrossDeviceTest {
             val inbox = client.get("/v2/relay/items?targetSelf=true") { header(HttpHeaders.Authorization, "Bearer $macToken") }
             assertTrue(json.decodeFromString<RelayItemListResponse>(inbox.bodyAsText()).items.isEmpty())
             assertFalse(peekJson["deviceName"]?.jsonPrimitive?.content.isNullOrBlank())
+        }
+    }
+
+    @Test
+    fun h03OwnerLocalSyncPublishesStatusOnlyEventAndRemoteApprovalResumesOnce() = testApplication {
+        val dir = tempDir("h03-owner-sync")
+        val state = CloudGatewayState(dir)
+        try {
+            val (macId, macToken) = pairDevice(state, "macos", "Studio Mac")
+            val (iosId, iosToken) = pairDevice(state, "ios", "iPhone 18")
+            val devices = state.loadDevicesStrict().associateBy { it.id }
+            val macDev = devices.getValue(macId)
+            val iosDev = devices.getValue(iosId)
+            application { configureCloudGateway(state) }
+
+            // 1) Mac reports an L3 approval and then syncs its own local approval back to cloud.
+            val reportL3 = client.post("/v2/devices/self/approvals") {
+                header(HttpHeaders.Authorization, "Bearer $macToken")
+                contentType(ContentType.Application.Json)
+                setBody(
+                    json.encodeToString(
+                        DeviceApprovalReportRequest(
+                            id = "mac-l3-sync",
+                            toolCallId = "tc-l3-sync",
+                            toolName = "terminal_exec",
+                            detail = "rm -rf /tmp/demo",
+                            riskLevel = "L3",
+                            highRisk = true,
+                            requiresLocalApproval = true,
+                        ),
+                    ),
+                )
+            }
+            assertEquals(HttpStatusCode.Created, reportL3.status)
+
+            val selfSync = client.post("/v2/approvals/mac-l3-sync/resolve") {
+                header(HttpHeaders.Authorization, "Bearer $macToken")
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+            }
+            assertEquals(HttpStatusCode.OK, selfSync.status)
+            assertEquals("approved", json.decodeFromString<ApprovalResolveResponse>(selfSync.bodyAsText()).status)
+
+            // Duplicate owner sync returns already_resolved and emits zero extra events.
+            val dupSelfSync = client.post("/v2/approvals/mac-l3-sync/resolve") {
+                header(HttpHeaders.Authorization, "Bearer $macToken")
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+            }
+            assertEquals(HttpStatusCode.OK, dupSelfSync.status)
+            assertEquals("already_resolved", json.decodeFromString<ApprovalResolveResponse>(dupSelfSync.bodyAsText()).status)
+
+            val macEventsAfterSync = (state.eventBus.replayAfter(macDev, 0L) as EventReplayResult.Events).events
+            val iosEventsAfterSync = (state.eventBus.replayAfter(iosDev, 0L) as EventReplayResult.Events).events
+            assertTrue(macEventsAfterSync.none { it.envelope.type == CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED })
+            assertTrue(iosEventsAfterSync.none { it.envelope.type == CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED })
+
+            val macStatusSync = macEventsAfterSync.filter { it.envelope.type == CrossDeviceEventBus.EVENT_APPROVAL_STATUS_SYNCED }
+            assertEquals(1, macStatusSync.size)
+            val syncPayload = macStatusSync.single().envelope.payload.jsonObject
+            assertEquals("mac-l3-sync", syncPayload["id"]?.jsonPrimitive?.content)
+            assertEquals("approved", syncPayload["status"]?.jsonPrimitive?.content)
+            assertEquals(macId, syncPayload["actorDeviceId"]?.jsonPrimitive?.content)
+            assertEquals(macId, syncPayload["ownerDeviceId"]?.jsonPrimitive?.content)
+            assertEquals(true, syncPayload["statusOnly"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(true, syncPayload["localSync"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("owner_local_sync", syncPayload["origin"]?.jsonPrimitive?.content)
+
+            // 2) Independent remote approval from another authorized native App resumes Mac ONCE.
+            val reportL2 = client.post("/v2/devices/self/approvals") {
+                header(HttpHeaders.Authorization, "Bearer $macToken")
+                contentType(ContentType.Application.Json)
+                setBody(
+                    json.encodeToString(
+                        DeviceApprovalReportRequest(
+                            id = "mac-l2-remote",
+                            toolCallId = "tc-l2-remote",
+                            toolName = "workspace_file_write",
+                            detail = "write draft",
+                            riskLevel = "L2",
+                            highRisk = false,
+                            requiresLocalApproval = false,
+                        ),
+                    ),
+                )
+            }
+            assertEquals(HttpStatusCode.Created, reportL2.status)
+
+            val remoteApprove = client.post("/v2/approvals/mac-l2-remote/resolve") {
+                header(HttpHeaders.Authorization, "Bearer $iosToken")
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+            }
+            assertEquals(HttpStatusCode.OK, remoteApprove.status)
+            assertEquals("approved", json.decodeFromString<ApprovalResolveResponse>(remoteApprove.bodyAsText()).status)
+
+            val dupRemoteApprove = client.post("/v2/approvals/mac-l2-remote/resolve") {
+                header(HttpHeaders.Authorization, "Bearer $iosToken")
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+            }
+            assertEquals(HttpStatusCode.OK, dupRemoteApprove.status)
+            assertEquals("already_resolved", json.decodeFromString<ApprovalResolveResponse>(dupRemoteApprove.bodyAsText()).status)
+
+            val macResolved = (state.eventBus.replayAfter(macDev, 0L) as EventReplayResult.Events).events
+                .filter { it.envelope.type == CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED }
+            assertEquals(1, macResolved.size)
+            val resolvedPayload = macResolved.single().envelope.payload.jsonObject
+            assertEquals("mac-l2-remote", resolvedPayload["id"]?.jsonPrimitive?.content)
+            assertEquals("approved", resolvedPayload["status"]?.jsonPrimitive?.content)
+            assertEquals(iosId, resolvedPayload["actorDeviceId"]?.jsonPrimitive?.content)
+            assertEquals(macId, resolvedPayload["ownerDeviceId"]?.jsonPrimitive?.content)
+            assertEquals(false, resolvedPayload["statusOnly"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("remote_decision", resolvedPayload["origin"]?.jsonPrimitive?.content)
+        } finally {
+            state.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun h03LegacySelfOriginatedApprovalResolvedIsSuppressedOnReplay() {
+        val dir = tempDir("h03-legacy-replay")
+        val state = CloudGatewayState(dir)
+        try {
+            val (macId, _) = pairDevice(state, "macos", "Studio Mac")
+            val (iosId, _) = pairDevice(state, "ios", "iPhone 18")
+            val devices = state.loadDevicesStrict().associateBy { it.id }
+            val macDev = devices.getValue(macId)
+            val iosDev = devices.getValue(iosId)
+
+            // Simulate a legacy pre-hotfix `approval.resolved` persisted without statusOnly/ownerDeviceId
+            state.eventBus.publish(
+                type = CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED,
+                payload = buildJsonObject {
+                    put("id", "legacy-mac-l3")
+                    put("status", "approved")
+                    put("actorDeviceId", macId)
+                    put("toolCallId", "tc-legacy")
+                },
+                eventId = "approval_resolved:legacy-mac-l3:approved",
+            )
+            // Also persist an independent remote approval from iOS
+            state.eventBus.publish(
+                type = CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED,
+                payload = buildJsonObject {
+                    put("id", "legacy-remote-ok")
+                    put("status", "approved")
+                    put("actorDeviceId", iosId)
+                    put("toolCallId", "tc-remote")
+                },
+                eventId = "approval_resolved:legacy-remote-ok:approved",
+            )
+
+            val macReplay = (state.eventBus.replayAfter(macDev, 0L) as EventReplayResult.Events).events
+                .filter { it.envelope.type == CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED }
+            assertEquals(listOf("legacy-remote-ok"), macReplay.map { it.envelope.payload.jsonObject["id"]?.jsonPrimitive?.content })
+
+            // Other devices still see legacy-mac-l3 to clear their inbox cards, and do not echo their own decision.
+            val iosReplay = (state.eventBus.replayAfter(iosDev, 0L) as EventReplayResult.Events).events
+                .filter { it.envelope.type == CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED }
+            assertEquals(listOf("legacy-mac-l3"), iosReplay.map { it.envelope.payload.jsonObject["id"]?.jsonPrimitive?.content })
+        } finally {
+            state.close()
+            dir.deleteRecursively()
         }
     }
 }
