@@ -1402,7 +1402,8 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         val privateAudience = if (scopedConv == null || viewerDeviceId == null) "" else
             "OR json_extract(e.payload,'$.audienceOwnerId') = ?"
         val audienceFilter = "AND (COALESCE(json_extract(e.payload,'$.privateAudienceOnly'), 0) = 0 $privateAudience)"
-        val sql = "SELECT e.seq,e.payload FROM dialogue_events e WHERE e.seq>? $legacyFilter $reactionFilter $dismissedProactiveFilter $conversationFilter $audienceFilter ORDER BY e.seq LIMIT ?"
+        val mailWatchGlobalFilter = if (scopedConv == null) "AND COALESCE(json_extract(e.payload,'$.proactive.category'),'') <> 'MAIL_WATCH'" else ""
+        val sql = "SELECT e.seq,e.payload FROM dialogue_events e WHERE e.seq>? $legacyFilter $reactionFilter $dismissedProactiveFilter $conversationFilter $audienceFilter $mailWatchGlobalFilter ORDER BY e.seq LIMIT ?"
         val primary = PRIMARY_CONVERSATION_ID.toString()
         val items = db.prepare(sql).use { stmt ->
             var idx = 1

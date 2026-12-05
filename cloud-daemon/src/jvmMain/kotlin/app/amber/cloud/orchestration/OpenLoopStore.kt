@@ -1245,6 +1245,15 @@ class OpenLoopStore(
         }
         val safeTitle = CredentialRedactor.redact(payload.title).trim().ifBlank { "补充进展" }.take(100)
         val safeBody = CredentialRedactor.redact(payload.deliveryText).trim().take(4_000)
+        val resolvedSourceLabel = if (payload.isPrivate) {
+            payload.sourceLabel
+        } else {
+            when (loop.details.intent) {
+                INTENT_RECALL_GAP -> "帮你补上"
+                INTENT_NEWS_FOLLOWUP -> "新闻后续"
+                else -> payload.sourceLabel
+            }
+        }.take(24)
         val event = DialogueEvent(
             id = eventId,
             kind = DialogueEventKinds.PROACTIVE_MESSAGE,
@@ -1261,8 +1270,9 @@ class OpenLoopStore(
                 title = safeTitle,
                 urgency = "normal",
                 silent = payload.isPrivate || payload.score < 20,
-                sourceLabel = payload.sourceLabel.take(24),
+                sourceLabel = resolvedSourceLabel,
                 actions = listOf("act", "mute"),
+                expiresAtMs = if (payload.isPrivate) null else nowMs + PUBLIC_OPEN_LOOP_EXPIRY_MS,
             ),
             replyTo = anchor,
             audienceOwnerId = if (payload.isPrivate) loop.ownerId else null,
@@ -1680,7 +1690,11 @@ class OpenLoopStore(
         const val PARTIAL_REPLY_DELAY_MS = 2L * 3_600_000L
         const val LOW_COMPLETENESS_RETRY_GAP_MS = 6L * 3_600_000L
         const val OBSERVING_LIFETIME_MS = 72L * 3_600_000L
+        const val PUBLIC_OPEN_LOOP_EXPIRY_MS = 72L * 3_600_000L
         const val MAX_LATENT_LIFETIME_MS = 7L * 24L * 3_600_000L
+
+        const val INTENT_RECALL_GAP = "recall_gap"
+        const val INTENT_NEWS_FOLLOWUP = "news_followup"
 
         val ACTIVE_OR_OBSERVING_STATUSES = setOf(
             OpenLoopRecord.STATUS_ACTIVE,

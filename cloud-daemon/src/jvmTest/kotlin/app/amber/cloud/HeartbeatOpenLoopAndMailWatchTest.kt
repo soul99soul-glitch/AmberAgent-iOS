@@ -1169,4 +1169,272 @@ class HeartbeatOpenLoopAndMailWatchTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `public open loop surfaces in unscoped page with 72h expiry while mail watch stays scoped even if unflagged`() = runBlocking {
+        val dir = Files.createTempDirectory("c1-openloop-audience").toFile()
+        val now = AtomicLong(epochMsAt(2026, 12, 5, 10, 0))
+        val model = BoundedStubModelClient { _, _ -> UIMessage.assistant("{}") }
+        val engine = ProactiveEngine(
+            l1Filter = L1DeterministicFilter(persistenceFile = File(dir, "proactive/l1-filter.json")),
+            l2Judge = CloudProactiveL2Judge(model),
+            restraintGate = ProactiveRestraintGate(
+                quietHours = QuietHoursConfig(zoneId = shanghai),
+                budgetConfig = InterruptionBudgetConfig(zoneId = shanghai),
+                persistenceFile = File(dir, "proactive/restraint-gate.json"),
+                heartbeatSeed = HeartbeatConfig(intervalMinutes = 30),
+            ),
+        )
+        val kernel = CloudAgentKernel(
+            dataDir = dir,
+            modelClient = model,
+            masterSecretOverride = "c1-audience-secret",
+            publicL2ModelClient = model,
+            proactiveEngine = engine,
+            timezone = shanghai,
+            clockMs = now::get,
+        )
+        try {
+            val owner = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "ios", "Owner") as CloudGatewayState.PairResult.Success
+            val convPublic = "conv-public-c1"
+            val convMail = "conv-mail-c1"
+            val convPrivateAnchor = "conv-private-anchor-c1"
+            val dialogue = kernel.orchestrationStore.dialogue
+            val openLoops = kernel.orchestrationStore.openLoops
+
+            assertTrue(
+                dialogue.append(
+                    DialogueEvent(
+                        id = "evt-pub-anchor",
+                        kind = DialogueEventKinds.USER_MESSAGE,
+                        role = "user",
+                        text = "北宋那几个年号我记不清了",
+                        topicId = "t-pub",
+                        conversationId = convPublic,
+                        ledgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                    )
+                )
+            )
+            assertTrue(
+                dialogue.append(
+                    DialogueEvent(
+                        id = "evt-mail-anchor",
+                        kind = DialogueEventKinds.USER_MESSAGE,
+                        role = "user",
+                        text = "盯着确认邮件",
+                        topicId = "t-mail",
+                        conversationId = convMail,
+                        ledgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                    )
+                )
+            )
+            assertTrue(
+                dialogue.append(
+                    DialogueEvent(
+                        id = "evt-priv-anchor",
+                        kind = DialogueEventKinds.USER_MESSAGE,
+                        role = "user",
+                        text = "私有锚点问题",
+                        topicId = "t-priv",
+                        conversationId = convPrivateAnchor,
+                        ledgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                        audienceOwnerId = owner.deviceId,
+                        privateAudienceOnly = true,
+                    )
+                )
+            )
+
+            // 1. Public OPEN_LOOP (recall_gap) commits with expiresAtMs = commit + 72h and sourceLabel = "帮你补上"
+            val pubLoop = openLoops.createOrUpdateLatentLoop(
+                ownerId = owner.deviceId,
+                conversationId = convPublic,
+                originLedgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                anchorEventId = "evt-pub-anchor",
+                anchorPreview = "北宋那几个年号我记不清了",
+                questionSummary = "北宋年号",
+                answerSummary = "未补全",
+                intent = OpenLoopStore.INTENT_RECALL_GAP,
+                completeness = 3,
+                stakes = 2,
+                searchQuery = "北宋年号顺序",
+                sourceHeadSeq = dialogue.findEvent("evt-pub-anchor")!!.seq,
+                nowMs = now.get(),
+            )!!
+            val commitAt = now.get()
+            val pubOutcome = openLoops.commitProactiveDeliveryInTransaction(
+                loopId = pubLoop.id,
+                expectedLoopVersion = pubLoop.version,
+                expectedSourceHeadSeq = pubLoop.sourceHeadSeq,
+                factKey = "fact-pub-1",
+                factVersion = "v1",
+                payload = app.amber.cloud.orchestration.PendingEvidencePayload(
+                    signalId = "sig-pub-c1",
+                    title = "北宋年号补上了",
+                    deliveryText = "建隆、乾德、开宝……",
+                    summary = "北宋年号",
+                    sourceLabel = "公开网页",
+                    factFingerprint = "fp-pub-1",
+                    score = 18,
+                    isPrivate = false,
+                ),
+                evidenceExpiresAtMs = commitAt + 3_600_000L,
+                nowMs = commitAt,
+                resolveLoopOnPublish = true,
+                isExternalStateValid = { true },
+                consumeGateOnce = { true },
+            )
+            val pubCommitted = assertIs<app.amber.cloud.orchestration.OpenLoopCommitOutcome.Published>(pubOutcome)
+
+            // 2. Private MAIL_WATCH commits scoped to owner
+            val (_, mailLoop) = openLoops.createMailWatch(
+                ownerId = owner.deviceId,
+                conversationId = convMail,
+                originLedgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                anchorEventId = "evt-mail-anchor",
+                anchorPreview = "盯着确认邮件",
+                pairedDeviceId = owner.deviceId,
+                accountBinding = "owner@example.test",
+                filter = MailWatchFilter(from = "pm@vendor.com", summary = "确认邮件"),
+                initialHistoryId = "100",
+                nowMs = commitAt,
+            )
+            val mailOutcome = openLoops.commitProactiveDeliveryInTransaction(
+                loopId = mailLoop.id,
+                expectedLoopVersion = mailLoop.version,
+                expectedSourceHeadSeq = mailLoop.sourceHeadSeq,
+                factKey = "fact-mail-1",
+                factVersion = "v1",
+                payload = app.amber.cloud.orchestration.PendingEvidencePayload(
+                    signalId = "sig-mail-c1",
+                    title = "确认邮件已到",
+                    deliveryText = "收到确认邮件。",
+                    summary = "确认邮件",
+                    sourceLabel = "邮件跟进",
+                    factFingerprint = "fp-mail-1",
+                    score = 18,
+                    isPrivate = true,
+                ),
+                evidenceExpiresAtMs = commitAt + 3_600_000L,
+                nowMs = commitAt,
+                resolveLoopOnPublish = true,
+                isExternalStateValid = { true },
+                consumeGateOnce = { true },
+            )
+            val mailCommitted = assertIs<app.amber.cloud.orchestration.OpenLoopCommitOutcome.Published>(mailOutcome)
+
+            // 3. Manually write a malformed privateAudienceOnly=false MAIL_WATCH fixture
+            assertTrue(
+                dialogue.append(
+                    DialogueEvent(
+                        id = "proactive:sig-mail-unflagged",
+                        kind = DialogueEventKinds.PROACTIVE_MESSAGE,
+                        role = "assistant",
+                        text = "不应该进全局流的邮件跟进",
+                        topicId = "proactive:sig-mail-unflagged",
+                        conversationId = convMail,
+                        proactive = app.amber.cloud.orchestration.ProactiveEventMeta(
+                            signalId = "sig-mail-unflagged",
+                            topicKey = "mail:watch:fixture",
+                            category = "MAIL_WATCH",
+                            title = "异常未标记私有的邮件跟进",
+                            silent = true,
+                            sourceLabel = "邮件跟进",
+                        ),
+                        privateAudienceOnly = false,
+                    )
+                )
+            )
+
+            // 4. Loop anchored on a private message cannot be created as a public latent loop
+            val privAnchorLoop = openLoops.createOrUpdateLatentLoop(
+                ownerId = owner.deviceId,
+                conversationId = convPrivateAnchor,
+                originLedgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                anchorEventId = "evt-priv-anchor",
+                anchorPreview = "私有锚点问题",
+                questionSummary = "私有锚点",
+                answerSummary = "未补全",
+                intent = "test",
+                completeness = 2,
+                stakes = 2,
+                searchQuery = "public query",
+                sourceHeadSeq = dialogue.findEvent("evt-priv-anchor")!!.seq,
+                nowMs = commitAt,
+            )
+            assertNull(privAnchorLoop)
+
+            // Even if a mail watch is anchored on a private message, attempting a public commit is aborted
+            val (_, privMailLoop) = openLoops.createMailWatch(
+                ownerId = owner.deviceId,
+                conversationId = convPrivateAnchor,
+                originLedgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                anchorEventId = "evt-priv-anchor",
+                anchorPreview = "私有锚点问题",
+                pairedDeviceId = owner.deviceId,
+                accountBinding = "owner@example.test",
+                filter = MailWatchFilter(from = "pm@vendor.com", summary = "私有锚点"),
+                initialHistoryId = "101",
+                nowMs = commitAt,
+            )
+            val privAbort = openLoops.commitProactiveDeliveryInTransaction(
+                loopId = privMailLoop.id,
+                expectedLoopVersion = privMailLoop.version,
+                expectedSourceHeadSeq = privMailLoop.sourceHeadSeq,
+                factKey = "fact-priv-anchor",
+                factVersion = "v1",
+                payload = app.amber.cloud.orchestration.PendingEvidencePayload(
+                    signalId = "sig-priv-anchor",
+                    title = "不应公开",
+                    deliveryText = "不应公开",
+                    summary = "不应公开",
+                    sourceLabel = "公开网页",
+                    factFingerprint = "fp-priv-anchor",
+                    score = 18,
+                    isPrivate = false,
+                ),
+                evidenceExpiresAtMs = commitAt + 3_600_000L,
+                nowMs = commitAt,
+                resolveLoopOnPublish = true,
+                isExternalStateValid = { true },
+                consumeGateOnce = { true },
+            )
+            assertEquals("anchor_unavailable", assertIs<app.amber.cloud.orchestration.OpenLoopCommitOutcome.Aborted>(privAbort).reason)
+
+            // Unscoped page (conversationId = null): includes public OPEN_LOOP, excludes BOTH MAIL_WATCH events
+            val unscoped = dialogue.page(
+                after = 0,
+                limit = 100,
+                conversationId = null,
+                legacyClient = false,
+                supportsReplyRef = true,
+                viewerDeviceId = owner.deviceId,
+            )
+            val pubEv = unscoped.items.singleOrNull { it.id == pubCommitted.event.id }
+            assertNotNull(pubEv)
+            assertEquals("evt-pub-anchor", pubEv.replyTo?.eventId)
+            assertNull(pubEv.mailConsentReceipt)
+            assertNull(pubEv.historyDeviceId)
+            assertEquals(commitAt + 72L * 3_600_000L, pubEv.proactive?.expiresAtMs)
+            assertEquals("帮你补上", pubEv.proactive?.sourceLabel)
+            assertTrue(unscoped.items.none { it.id == mailCommitted.event.id })
+            assertTrue(unscoped.items.none { it.id == "proactive:sig-mail-unflagged" })
+
+            // Scoped page for owner device DOES see their MAIL_WATCH event
+            val scopedOwner = dialogue.page(
+                after = 0,
+                limit = 100,
+                conversationId = convMail,
+                legacyClient = false,
+                supportsReplyRef = true,
+                viewerDeviceId = owner.deviceId,
+            )
+            val mailEv = scopedOwner.items.singleOrNull { it.id == mailCommitted.event.id }
+            assertNotNull(mailEv)
+            assertNull(mailEv.proactive?.expiresAtMs)
+            assertEquals("邮件跟进", mailEv.proactive?.sourceLabel)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
 }
