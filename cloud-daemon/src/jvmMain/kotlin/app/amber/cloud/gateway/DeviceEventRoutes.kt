@@ -59,7 +59,7 @@ internal fun Application.configureDeviceEventRoutes(
                 null
             }
             is CloudGatewayState.AuthResult.CorruptedStore -> {
-                respondError(500, auth.error)
+                respondError(500, "paired_devices_unavailable")
                 null
             }
         }
@@ -68,7 +68,11 @@ internal fun Application.configureDeviceEventRoutes(
     routing {
         get("/v2/devices/self/events") {
             val device = call.authenticateDevice() ?: return@get
-            val sinceRaw = call.request.queryParameters["sinceSeq"]
+            val accept = call.request.header(HttpHeaders.Accept).orEmpty().lowercase()
+            val format = call.request.queryParameters["format"]?.trim()?.lowercase()
+            val wantsSse = accept.contains("text/event-stream") || format == "sse"
+            val sinceRaw = call.request.queryParameters["sinceSeq"]?.takeIf { it.isNotBlank() }
+                ?: if (wantsSse) call.request.header("Last-Event-ID")?.trim() else null
             val sinceSeq = if (sinceRaw.isNullOrBlank()) {
                 0L
             } else {
@@ -83,55 +87,66 @@ internal fun Application.configureDeviceEventRoutes(
                 waitRaw.toIntOrNull()?.takeIf { it in 0..DeviceEventBus.MAX_WAIT_SECONDS }
                     ?: return@get call.respondError(400, "invalid_wait")
             }
-            val accept = call.request.header(HttpHeaders.Accept).orEmpty().lowercase()
-            val format = call.request.queryParameters["format"]?.trim()?.lowercase()
-            val wantsSse = accept.contains("text/event-stream") || format == "sse"
-
             if (!wantsSse) {
                 val response = eventBus.pollEvents(device, sinceSeq, waitSeconds, sinceStreamId)
-                call.authenticateDevice() ?: return@get
+                val current = call.authenticateDevice() ?: return@get
+                val visible = response.copy(events = response.events.mapNotNull { state.resolveDeviceEvent(it, current) })
                 call.response.header(HttpHeaders.CacheControl, "no-store")
                 call.respondText(
-                    json.encodeToString(DeviceEventsResponse.serializer(), response),
+                    json.encodeToString(DeviceEventsResponse.serializer(), visible),
                     ContentType.Application.Json,
                     HttpStatusCode.OK,
                 )
                 return@get
             }
 
-            call.response.header(HttpHeaders.CacheControl, "no-store")
+            val foreground = call.request.queryParameters["deviceState"] != "background"
+            call.response.header(HttpHeaders.CacheControl, "no-store, no-transform")
             call.response.header(HttpHeaders.Connection, "keep-alive")
+            call.response.header("X-Accel-Buffering", "no")
             call.respondTextWriter(
                 contentType = ContentType.Text.EventStream,
                 status = HttpStatusCode.OK,
             ) {
-                var cursor = sinceSeq
-                var streamId = sinceStreamId
-                val maxWindowMs = waitSeconds * 1_000L
-                val startedAt = TimeSource.Monotonic.markNow()
-                while (true) {
-                    val remainingMs = (maxWindowMs - startedAt.elapsedNow().inWholeMilliseconds).coerceAtLeast(0L)
-                    val stepWaitMs = minOf(DeviceEventBus.SSE_PING_INTERVAL_MS, remainingMs)
-                    val batch = eventBus.awaitNextEvents(device, cursor, stepWaitMs, streamId)
-                    if (state.findDeviceById(device.id)?.tokenHash != device.tokenHash) break
-                    cursor = batch.latestSeq
-                    streamId = batch.streamId
-                    if (batch.events.isNotEmpty()) {
-                        for (event in batch.events) {
-                            val data = json.encodeToString(DeviceEvent.serializer(), event)
-                            write("id: ${event.seq}\n")
-                            write("event: ${event.type}\n")
-                            write("data: $data\n\n")
+                val writeEvents: suspend () -> Unit = {
+                    var cursor = sinceSeq
+                    var streamId = sinceStreamId
+                    val maxWindowMs = waitSeconds * 1_000L
+                    val startedAt = TimeSource.Monotonic.markNow()
+                    while (true) {
+                        val remainingMs = (maxWindowMs - startedAt.elapsedNow().inWholeMilliseconds).coerceAtLeast(0L)
+                        val stepWaitMs = minOf(DeviceEventBus.SSE_PING_INTERVAL_MS, remainingMs)
+                        val batch = eventBus.awaitNextEvents(device, cursor, stepWaitMs, streamId)
+                        val current = state.findDeviceById(device.id)?.takeIf { it.tokenHash == device.tokenHash } ?: break
+                        cursor = batch.latestSeq
+                        streamId = batch.streamId
+                        if (batch.needsSnapshot) {
+                            val reset = json.encodeToString(buildJsonObject {
+                                put("needsSnapshot", true)
+                                put("latestSeq", cursor)
+                                streamId?.let { put("streamId", it) }
+                            })
+                            write("event: stream.reset\ndata: $reset\n\n")
                         }
-                        flush()
-                    } else {
-                        write(": ping\n\n")
-                        flush()
-                    }
-                    if (startedAt.elapsedNow().inWholeMilliseconds >= maxWindowMs) {
-                        break
+                        val events = batch.events.mapNotNull { state.resolveDeviceEvent(it, current) }
+                        if (events.isNotEmpty()) {
+                            for (event in events) {
+                                val data = json.encodeToString(DeviceEvent.serializer(), event)
+                                write("id: ${event.seq}\n")
+                                write("event: ${event.type}\n")
+                                write("data: $data\n\n")
+                            }
+                            flush()
+                        } else {
+                            write(": ping\n\n")
+                            flush()
+                        }
+                        if (startedAt.elapsedNow().inWholeMilliseconds >= maxWindowMs) {
+                            break
+                        }
                     }
                 }
+                if (foreground) eventBus.withForegroundStream(device.id, writeEvents) else writeEvents()
             }
         }
 

@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import java.util.ArrayDeque
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 object DeviceEventTypes {
     const val HANDOFF_CREATED = "handoff.created"
@@ -63,6 +64,19 @@ class DeviceEventBus(
     private var nextSeq: Long = 0L
     private val streamId = UUID.randomUUID().toString()
 
+    private val foregroundStreams = ConcurrentHashMap<String, Int>()
+
+    fun hasForegroundStream(deviceId: String): Boolean = foregroundStreams.containsKey(deviceId)
+
+    suspend fun <T> withForegroundStream(deviceId: String, block: suspend () -> T): T {
+        foregroundStreams.merge(deviceId, 1, Int::plus)
+        try {
+            return block()
+        } finally {
+            foregroundStreams.computeIfPresent(deviceId) { _, count -> (count - 1).takeIf { it > 0 } }
+        }
+    }
+
     fun latestSeq(): Long = synchronized(lock) { nextSeq }
 
     fun publish(
@@ -74,6 +88,7 @@ class DeviceEventBus(
         targetPlatform: String? = null,
         entityId: String? = null,
         payload: JsonObject? = null,
+        createdAtMs: Long? = null,
     ): DeviceEvent {
         val cleanTargetDevice = targetDeviceId?.trim()?.takeIf { it.isNotEmpty() }?.take(128)
         val cleanTargetPlatform = targetPlatform?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.take(32)
@@ -85,6 +100,9 @@ class DeviceEventBus(
         val event: DeviceEvent = synchronized(lock) {
             val now = clockMs()
             pruneExpiredLocked(now)
+            if (type == DeviceEventTypes.HANDOFF_CHECKPOINT) {
+                ring.removeIf { it.type == type && it.sourceDeviceId == sourceDeviceId }
+            }
             nextSeq += 1L
             val created = DeviceEvent(
                 seq = nextSeq,
@@ -95,7 +113,7 @@ class DeviceEventBus(
                 targetDeviceId = cleanTargetDevice,
                 targetPlatform = cleanTargetPlatform,
                 entityId = cleanEntityId,
-                createdAtMs = now,
+                createdAtMs = createdAtMs ?: now,
                 payload = payload,
             )
             while (ring.size >= capacity) {
@@ -125,6 +143,7 @@ class DeviceEventBus(
         targetPlatform: String? = null,
         entityId: String? = null,
         payload: JsonObject? = null,
+        createdAtMs: Long? = null,
     ): DeviceEvent = publish(
         type = type,
         sourceDeviceId = sourceDevice.id,
@@ -134,6 +153,7 @@ class DeviceEventBus(
         targetPlatform = targetPlatform,
         entityId = entityId,
         payload = payload,
+        createdAtMs = createdAtMs,
     )
 
     suspend fun pollEvents(
@@ -223,14 +243,7 @@ class DeviceEventBus(
             (if (targetDeviceId != null) targetDeviceId == deviceId else targetPlatform == null || targetPlatform == platform)
 
     private fun pruneExpiredLocked(now: Long) {
-        while (ring.isNotEmpty()) {
-            val oldest = ring.peekFirst()
-            if (now - oldest.createdAtMs >= ttlMs) {
-                ring.removeFirst()
-            } else {
-                break
-            }
-        }
+        ring.removeIf { now - it.createdAtMs >= ttlMs }
     }
 
     companion object {

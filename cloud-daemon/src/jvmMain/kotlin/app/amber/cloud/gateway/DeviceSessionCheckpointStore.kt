@@ -111,6 +111,12 @@ class DeviceSessionCheckpointStore(
         DeviceSessionCheckpointsResponse(checkpoints = list, serverTimeMs = now)
     }
 
+    internal fun getForDevice(sourceId: String, recipient: PairedDevice): DeviceSessionCheckpoint? =
+        synchronized(lock) {
+            pruneExpiredLocked(clockMs())
+            checkpointsByDevice[sourceId]?.takeUnless { it.deviceId == recipient.id }
+        }
+
     fun removeDevice(deviceId: String) = synchronized(lock) {
         checkpointsByDevice.remove(deviceId)
         Unit

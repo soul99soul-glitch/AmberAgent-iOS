@@ -32,6 +32,7 @@ import app.amber.cloud.proactive.RestraintVerdict
 import app.amber.cloud.proactive.TriggerCategory
 import app.amber.cloud.runtime.CloudAgentKernel
 import app.amber.cloud.runtime.CloudModelClient
+import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -402,6 +403,50 @@ class DeviceEventsAndContinuityTest {
         assertTrue(sseBody.contains("id: ${ev.seq}\n"))
         assertTrue(sseBody.contains("event: handoff.created\n"))
         assertTrue(sseBody.contains("data: "))
+    }
+
+    @Test
+    fun deviceEventReplayHonorsSseCursorAndDoesNotResurrectDeletedHandoffs() = testApplication {
+        val state = CloudGatewayState(tempDir("handoff-replay"))
+        val (_, sourceToken) = pairDevice(state, "macos", "Mac")
+        val (target, targetToken) = pairDevice(state, "android", "Android")
+        val (_, otherToken) = pairDevice(state, "android", "Other Android")
+        application { configureCloudGateway(state) }
+
+        val created = client.post("/v2/handoff") {
+            header(HttpHeaders.Authorization, "Bearer $sourceToken")
+            contentType(ContentType.Application.Json)
+            setBody(json.encodeToString(HandoffCreateRequest(summary = "只交给目标设备", targetDeviceId = target)))
+        }
+        assertEquals(HttpStatusCode.Created, created.status)
+        val handoff = json.decodeFromString<HandoffItem>(created.bodyAsText())
+        suspend fun poll(token: String): DeviceEventsResponse = json.decodeFromString(
+            client.get("/v2/devices/self/events?wait=0") {
+                header(HttpHeaders.Authorization, "Bearer $token")
+            }.bodyAsText(),
+        )
+        val event = poll(targetToken).events.single()
+        assertEquals(handoff.id, event.entityId)
+        assertTrue(poll(otherToken).events.isEmpty())
+
+        val resumed = client.get("/v2/devices/self/events?wait=0&format=sse") {
+            header(HttpHeaders.Authorization, "Bearer $targetToken")
+            header("Last-Event-ID", event.seq.toString())
+        }
+        assertEquals("no", resumed.headers["X-Accel-Buffering"])
+        assertFalse(resumed.bodyAsText().contains("event: handoff.created"))
+
+        val reset = client.get("/v2/devices/self/events?wait=0&format=sse&sinceSeq=9999") {
+            header(HttpHeaders.Authorization, "Bearer $targetToken")
+        }.bodyAsText()
+        assertTrue(reset.contains("event: stream.reset"))
+        assertTrue(reset.contains("streamId"))
+
+        val deleted = client.delete("/v2/handoff/${handoff.id}") {
+            header(HttpHeaders.Authorization, "Bearer $targetToken")
+        }
+        assertEquals(HttpStatusCode.OK, deleted.status)
+        assertTrue(poll(targetToken).events.isEmpty())
     }
 
     @Test

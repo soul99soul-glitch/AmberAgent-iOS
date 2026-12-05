@@ -17,7 +17,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
 /**
@@ -73,9 +72,10 @@ internal fun Application.configureRelayRoutes(
             val request = runCatching { json.decodeFromString<RelayItemCreateRequest>(raw) }.getOrElse {
                 return@post call.respondError(400, "invalid_relay_payload")
             }
-            when (val outcome = relayStore.create(device, request)) {
-                is RelayCreateOutcome.Created -> {
-                    val meta = outcome.metadata
+            val outcome = state.withPairedDevice(device) {
+                val created = relayStore.create(device, request)
+                if (created is RelayCreateOutcome.Created) {
+                    val meta = created.metadata
                     state.recordAudit(
                         "relay-item-create",
                         mapOf(
@@ -101,11 +101,14 @@ internal fun Application.configureRelayRoutes(
                         targetDeviceId = meta.targetDeviceId,
                         targetPlatform = meta.targetPlatform,
                         entityId = meta.id,
-                        payload = json.encodeToJsonElement(
-                            RelayItemMetadata.serializer(),
-                            meta.copy(filename = meta.filename?.let(::redactContinuityText)),
-                        ).jsonObject,
                     )
+                }
+                created
+            } ?: return@post call.respondError(401, "unauthorized")
+
+            when (outcome) {
+                is RelayCreateOutcome.Created -> {
+                    val meta = outcome.metadata
                     state.sendToPairedDevices(
                         failureAudit = "relay-push-failed",
                         urgent = false,

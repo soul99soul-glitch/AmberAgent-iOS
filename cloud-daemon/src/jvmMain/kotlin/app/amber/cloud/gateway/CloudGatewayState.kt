@@ -721,6 +721,41 @@ class CloudGatewayState(
         runCatching { loadDevicesStrict().firstOrNull { it.id == deviceId } }.getOrNull()
 
     @Synchronized
+    internal fun <T> withPairedDevice(device: PairedDevice, action: () -> T): T? {
+        val paired = try {
+            loadDevicesStrict()
+        } catch (_: Exception) {
+            error("paired_devices_unavailable")
+        }
+        if (paired.none { it.id == device.id && it.tokenHash == device.tokenHash }) return null
+        return action()
+    }
+
+    internal fun resolveDeviceEvent(event: DeviceEvent, device: PairedDevice): DeviceEvent? {
+        val payload = when (event.type) {
+            DeviceEventTypes.HANDOFF_CREATED ->
+                eventJson.encodeToJsonElement(
+                    HandoffItem.serializer(),
+                    handoffStore.getForTarget(event.entityId ?: return null, device) ?: return null,
+                )
+            DeviceEventTypes.RELAY_CREATED -> {
+                val item = relayStore.getMetadata(event.entityId ?: return null, device) ?: return null
+                eventJson.encodeToJsonElement(
+                    RelayItemMetadata.serializer(),
+                    item.copy(filename = item.filename?.let(::redactContinuityText)),
+                )
+            }
+            DeviceEventTypes.HANDOFF_CHECKPOINT -> {
+                val checkpoint = sessionCheckpointStore.getForDevice(event.sourceDeviceId, device) ?: return null
+                if (checkpoint.updatedAtMs != event.createdAtMs) return null
+                eventJson.encodeToJsonElement(DeviceSessionCheckpoint.serializer(), checkpoint)
+            }
+            else -> return event
+        }
+        return event.copy(payload = payload.jsonObject)
+    }
+
+    @Synchronized
     internal fun storeSessionCheckpoint(
         device: PairedDevice,
         request: DeviceSessionCheckpointPutRequest,
@@ -736,7 +771,7 @@ class CloudGatewayState(
                 type = DeviceEventTypes.HANDOFF_CHECKPOINT,
                 sourceDevice = current,
                 entityId = current.id,
-                payload = eventJson.encodeToJsonElement(DeviceSessionCheckpoint.serializer(), outcome.checkpoint).jsonObject,
+                createdAtMs = outcome.checkpoint.updatedAtMs,
             )
         }
         return outcome
@@ -748,13 +783,16 @@ class CloudGatewayState(
         return pushToken?.takeIf(::validPushToken)
     }
 
+    internal fun hasForegroundHandoffStream(deviceId: String): Boolean =
+        hasActiveForegroundSse(deviceId) || deviceEventBus.hasForegroundStream(deviceId)
+
     internal suspend fun sendHandoffWakeupPush(item: HandoffItem) {
         if (!pushConfigured) return
         val devices = runCatching { loadDevicesStrict() }.getOrNull() ?: return
         val targets = devices.filter { candidate ->
             candidate.id != item.sourceDeviceId &&
                 candidate.apnsToken() != null &&
-                !hasActiveForegroundSse(candidate.id) &&
+                !hasForegroundHandoffStream(candidate.id) &&
                 when {
                     item.targetDeviceId != null -> candidate.id == item.targetDeviceId
                     item.targetPlatform != null -> candidate.platform.trim().lowercase() == item.targetPlatform
@@ -771,7 +809,7 @@ class CloudGatewayState(
                 for (paired in targets) launch {
                     pushSlots.withPermit {
                         val fresh = findDeviceById(paired.id) ?: return@withPermit
-                        if (hasActiveForegroundSse(fresh.id)) return@withPermit
+                        if (hasForegroundHandoffStream(fresh.id)) return@withPermit
                         val token = fresh.apnsToken() ?: return@withPermit
                         if (!attemptedTokens.add(token)) return@withPermit
                         val payload = PushMessagePayload(

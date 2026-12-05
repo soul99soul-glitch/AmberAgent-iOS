@@ -20,7 +20,6 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
 /**
@@ -87,9 +86,10 @@ internal fun Application.configureHandoffRoutes(
                 return@post call.respondError(400, "invalid_handoff_payload")
             }
 
-            when (val outcome = handoffStore.create(device, req)) {
-                is HandoffCreateOutcome.Created -> {
-                    val createdItem = outcome.item
+            val outcome = state.withPairedDevice(device) {
+                val created = handoffStore.create(device, req)
+                if (created is HandoffCreateOutcome.Created) {
+                    val createdItem = created.item
                     state.recordAudit(
                         "handoff-create",
                         mapOf(
@@ -116,8 +116,25 @@ internal fun Application.configureHandoffRoutes(
                         targetDeviceId = createdItem.targetDeviceId,
                         targetPlatform = createdItem.targetPlatform,
                         entityId = createdItem.id,
-                        payload = json.encodeToJsonElement(HandoffItem.serializer(), createdItem).jsonObject,
                     )
+                }
+                created
+            } ?: return@post call.respondError(401, "unauthorized")
+
+            when (outcome) {
+                is HandoffCreateOutcome.Created -> {
+                    val createdItem = outcome.item
+                    if (state.pushConfigured) {
+                        appScope.launch(Dispatchers.IO) {
+                            try {
+                                state.sendHandoffWakeupPush(createdItem)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                state.recordAudit("handoff-wakeup-push-failed", mapOf("handoffId" to createdItem.id))
+                            }
+                        }
+                    }
                     state.sendToPairedDevices(
                         failureAudit = "handoff-push-failed",
                         urgent = true,
@@ -129,18 +146,8 @@ internal fun Application.configureHandoffRoutes(
                             }
                         },
                     ) { target ->
-                        state.buildHandoffPushPayload(target, createdItem)
-                    }
-                    if (state.pushConfigured) {
-                        appScope.launch(Dispatchers.IO) {
-                            try {
-                                state.sendHandoffWakeupPush(createdItem)
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (_: Exception) {
-                                state.recordAudit("handoff-wakeup-push-failed", mapOf("handoffId" to createdItem.id))
-                            }
-                        }
+                        if (state.hasForegroundHandoffStream(target.id)) null
+                        else state.buildHandoffPushPayload(target, createdItem)
                     }
                     call.respondText(
                         json.encodeToString(HandoffItem.serializer(), createdItem),
