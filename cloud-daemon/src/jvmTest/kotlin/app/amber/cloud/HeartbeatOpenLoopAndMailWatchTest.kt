@@ -41,6 +41,7 @@ import app.amber.cloud.proactive.ProactiveEngine
 import app.amber.cloud.proactive.ProactiveRestraintGate
 import app.amber.cloud.proactive.PublicEvidenceFetchResult
 import app.amber.cloud.proactive.QuietHoursConfig
+import app.amber.cloud.proactive.RestraintVerdict
 import app.amber.cloud.runtime.CloudAgentKernel
 import app.amber.cloud.runtime.CloudModelClient
 import io.ktor.client.request.bearerAuth
@@ -853,6 +854,15 @@ class HeartbeatOpenLoopAndMailWatchTest {
                 id = "u-topic-b", deviceId = "owner", requestId = "dinner", kind = "message",
                 text = "晚饭吃什么好？", topicId = "t3", conversationId = convA,
             )
+            kernel.orchestrationStore.dialogue.accept(
+                admittedB.copy(
+                    id = "u-private-stop",
+                    requestId = "private-stop",
+                    text = "私人查询不用再查",
+                    privateAudienceOnly = true,
+                ),
+                "private-stop",
+            )
             kernel.orchestrationStore.dialogue.accept(admittedB, "dinner")
             releaseFetch2.complete(Unit)
             val outcome2 = job2.await()
@@ -1281,7 +1291,7 @@ class HeartbeatOpenLoopAndMailWatchTest {
                 nowMs = commitAt,
                 resolveLoopOnPublish = true,
                 isExternalStateValid = { true },
-                consumeGateOnce = { true },
+                consumeGateOnce = { RestraintVerdict.AllowedToPush(4, 2, silentDelivery = true) },
             )
             val pubCommitted = assertIs<app.amber.cloud.orchestration.OpenLoopCommitOutcome.Published>(pubOutcome)
 
@@ -1318,7 +1328,7 @@ class HeartbeatOpenLoopAndMailWatchTest {
                 nowMs = commitAt,
                 resolveLoopOnPublish = true,
                 isExternalStateValid = { true },
-                consumeGateOnce = { true },
+                consumeGateOnce = { RestraintVerdict.AllowedToPush(4, 2, silentDelivery = true) },
             )
             val mailCommitted = assertIs<app.amber.cloud.orchestration.OpenLoopCommitOutcome.Published>(mailOutcome)
 
@@ -1396,7 +1406,7 @@ class HeartbeatOpenLoopAndMailWatchTest {
                 nowMs = commitAt,
                 resolveLoopOnPublish = true,
                 isExternalStateValid = { true },
-                consumeGateOnce = { true },
+                consumeGateOnce = { error("Private anchor must be rejected before consuming the budget") },
             )
             assertEquals("anchor_unavailable", assertIs<app.amber.cloud.orchestration.OpenLoopCommitOutcome.Aborted>(privAbort).reason)
 
@@ -1530,7 +1540,7 @@ class HeartbeatOpenLoopAndMailWatchTest {
             val body = if (!judgeDelta) {
                 """{"has_substantial_delta":false,"title":"暂无新进展","summary":"暂无新进展","delivery_text":"","score":8,"resolves_loop":false}"""
             } else {
-                """{"has_substantial_delta":true,"title":"欧盟AI法案有后续","summary":"欧盟理事会正式批准法案","delivery_text":"欧盟理事会今日正式批准AI法案（路透社，2026-12-06），补齐你昨天关注的最终表决结果。","score":18,"resolves_loop":true}"""
+                """{"has_substantial_delta":true,"title":"欧盟AI法案有后续","summary":"欧盟理事会正式批准法案","delivery_text":"欧盟理事会今日正式批准AI法案（路透社，2026-12-06），补齐你昨天关注的最终表决结果。","score":22,"resolves_loop":true}"""
             }
             UIMessage.assistant(body).copy(usage = TokenUsage(promptTokens = 140, completionTokens = 60, totalTokens = 200))
         }
@@ -1592,16 +1602,23 @@ class HeartbeatOpenLoopAndMailWatchTest {
                 assistantText = "我也一时没背全",
             )
             assertNotNull(recallPrepared, "RECALL_GAP cue must pass OpenLoopScorer.prepare")
+            val recallScore = app.amber.cloud.proactive.OpenLoopScoreDto(
+                intent = OpenLoopStore.INTENT_RECALL_GAP,
+                completeness = 3,
+                stakes = 1,
+                searchQuery = "北宋年号完整列表",
+            )
             scorer.apply(
                 prepared = recallPrepared,
-                parsed = app.amber.cloud.proactive.OpenLoopScoreDto(
-                    questionSummary = "北宋完整年号顺序",
-                    answerSummary = "只列了前几个",
-                    intent = OpenLoopStore.INTENT_RECALL_GAP,
-                    completeness = 3,
-                    stakes = 1,
-                    searchQuery = "北宋年号完整列表",
-                ),
+                parsed = recallScore.copy(searchQuery = null, targetUrl = "https://example.org/song"),
+                userText = "北宋前面几个年号我知道，后边我就不记得了",
+                assistantText = "我也一时没背全",
+                commitmentConversationId = convId,
+            )
+            assertTrue(openLoops.listLoops(conversationId = convId).isEmpty())
+            scorer.apply(
+                prepared = recallPrepared,
+                parsed = recallScore,
                 userText = "北宋前面几个年号我知道，后边我就不记得了",
                 assistantText = "我也一时没背全",
                 commitmentConversationId = convId,
@@ -1610,6 +1627,8 @@ class HeartbeatOpenLoopAndMailWatchTest {
             assertEquals(OpenLoopRecord.STATUS_ACTIVE, recallLoop.status)
             assertEquals(2, recallLoop.stakes)
             assertEquals(OpenLoopStore.INTENT_RECALL_GAP, recallLoop.details.intent)
+            assertEquals(recallScore.searchQuery, recallLoop.details.questionSummary)
+            assertEquals("", recallLoop.details.answerSummary)
 
             // Verify E1 judge prompt includes recall_gap & general constraints
             var fetchCount = 0
@@ -1660,6 +1679,14 @@ class HeartbeatOpenLoopAndMailWatchTest {
             )!!
             scorer.apply(
                 prepared = noQueryPrepared,
+                parsed = recallScore,
+                userText = "欧盟AI法案今天表决了吗？",
+                assistantText = "目前委员会已通过草案",
+                commitmentConversationId = convId,
+            )
+            assertTrue(openLoops.listLoops(statuses = OpenLoopStore.ACTIVE_OR_OBSERVING_STATUSES, conversationId = convId).isEmpty())
+            scorer.apply(
+                prepared = noQueryPrepared,
                 parsed = app.amber.cloud.proactive.OpenLoopScoreDto(
                     questionSummary = "欧盟AI法案表决",
                     answerSummary = "委员会已通过草案",
@@ -1676,16 +1703,17 @@ class HeartbeatOpenLoopAndMailWatchTest {
 
             // 3. E2 news_followup Turn 1 with c=8 & search_query -> OBSERVING, tick does NOT search
             val newsCreatedAt = now.get()
+            val newsScore = app.amber.cloud.proactive.OpenLoopScoreDto(
+                questionSummary = "欧盟AI法案最终表决",
+                answerSummary = "委员会已通过草案",
+                intent = OpenLoopStore.INTENT_NEWS_FOLLOWUP,
+                completeness = 8,
+                stakes = 2,
+                searchQuery = "EU AI Act final vote result",
+            )
             scorer.apply(
                 prepared = noQueryPrepared,
-                parsed = app.amber.cloud.proactive.OpenLoopScoreDto(
-                    questionSummary = "欧盟AI法案最终表决",
-                    answerSummary = "委员会已通过草案",
-                    intent = OpenLoopStore.INTENT_NEWS_FOLLOWUP,
-                    completeness = 8,
-                    stakes = 2,
-                    searchQuery = "EU AI Act final vote result",
-                ),
+                parsed = newsScore,
                 userText = "欧盟AI法案今天表决了吗？",
                 assistantText = "目前委员会已通过草案",
                 commitmentConversationId = convId,
@@ -1694,6 +1722,14 @@ class HeartbeatOpenLoopAndMailWatchTest {
             assertEquals(OpenLoopRecord.STATUS_OBSERVING, newsObserving.status)
             assertEquals(0, newsObserving.maxAttempts)
             assertEquals(newsCreatedAt + OpenLoopStore.OBSERVING_LIFETIME_MS, newsObserving.expiresAtMs)
+            scorer.apply(
+                prepared = noQueryPrepared.copy(candidates = listOf(newsObserving)),
+                parsed = newsScore.copy(reactivateLoopId = newsObserving.id),
+                userText = "欧盟AI法案今天表决了吗？",
+                assistantText = "目前委员会已通过草案",
+                commitmentConversationId = convId,
+            )
+            assertEquals(newsObserving, openLoops.getLoop(newsObserving.id))
 
             val fetchesBeforeObservingTick = fetchCount
             now.addAndGet(35 * 60_000L)
@@ -1762,14 +1798,18 @@ class HeartbeatOpenLoopAndMailWatchTest {
             assertTrue(newsPrompt.contains("新事实一句 + 出处"))
             assertTrue(newsPrompt.contains("has_substantial_delta=false"))
 
-            // +6h retry gap -> attempt 2: substantial delta -> published with sourceLabel="新闻后续" and expiresAtMs = commit + 72h
+            // A tier-3 result still publishes to the global page when notifications are disabled.
             now.addAndGet(OpenLoopStore.LOW_COMPLETENESS_RETRY_GAP_MS)
             val publishAt = now.get()
+            kernel.proactiveEngine.restraintGate.updateConfig(dailyMaxNotifications = 0, nowEpochMs = publishAt)
             judgeDelta = true
             val published = assertIs<HeartbeatTickOutcome.Published>(kernel.runHeartbeatDigTick(publishAt))
             val stored = dialogue.findEvent(published.eventId)!!
             assertEquals("新闻后续", stored.proactive?.sourceLabel)
             assertEquals(publishAt + 72L * 3_600_000L, stored.proactive?.expiresAtMs)
+            assertEquals(true, stored.proactive?.silent)
+            assertTrue(dialogue.page(0, 100).items.any { it.id == published.eventId })
+            assertEquals(0, kernel.proactiveEngine.restraintGate.statusSnapshot(publishAt).notificationsToday)
         } finally {
             closeKernel(kernel)
             dir.deleteRecursively()

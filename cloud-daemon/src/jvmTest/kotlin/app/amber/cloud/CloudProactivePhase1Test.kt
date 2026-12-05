@@ -356,7 +356,7 @@ class CloudProactivePhase1Test {
                 l2Calls.incrementAndGet()
             }
             UIMessage.assistant(
-                """{"noteworthy":true,"urgency":4,"importance":4,"actionable":true,"recommended_channel":"im_direct","summary":"记得回复合同邮件"}"""
+                """{"noteworthy":true,"urgency":4,"importance":4,"actionable":true,"recommended_channel":"im_direct","summary":"记得查看公开发布计划"}"""
             )
         }
         val kernel = CloudAgentKernel(dir, l2Client, masterSecretOverride = "p1-snooze-secret")
@@ -371,10 +371,10 @@ class CloudProactivePhase1Test {
             val sig = ProactiveTriggerSignal.EdgeNodeSensorSignal(
                 signalId = "sig_snooze_base",
                 nodeId = "mac",
-                eventKind = "mail",
+                eventKind = "release",
                 deduplicationKey = "snooze-base",
-                summaryText = "合同邮件待回复",
-                topicKey = "mail:contract",
+                summaryText = "公开发布计划已更新",
+                topicKey = "release:schedule",
                 timestampEpochMs = eveningMs,
             )
             assertIs<ProactiveRunResult.PushedAtL3>(kernel.triggerProactiveSignal(sig, nowOverrideMs = eveningMs))
@@ -408,6 +408,7 @@ class CloudProactivePhase1Test {
             assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(wakeupsFile.toPath())))
 
             // Fire at 23:30 (inside quiet hours 23:00-08:00) -> userRequested snooze penetrates quiet hours as URGENT, 0 L2 calls!
+            kernel.proactiveEngine.restraintGate.updateConfig(dailyMaxNotifications = 0, nowEpochMs = eveningMs)
             l2Calls.set(0)
             val l2CountBefore = kernel.proactiveEngine.metrics().l2ModelCallCount
             capturedPushes.clear()

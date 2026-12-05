@@ -426,6 +426,23 @@ class CloudProactivePersistenceTest {
             )
             assertEquals(3, hbVerdict.tier)
             assertTrue(hbVerdict.silentDelivery, "通知上限已满时心跳公开 tier-3 投递也必须静默")
+            val reopenedGate = ProactiveRestraintGate(persistenceFile = gateFile)
+            val replayed = assertIs<RestraintVerdict.AllowedToPush>(
+                reopenedGate.evaluateAndConsumeHeartbeatDelivery(
+                    signalId = "hb-tier3-over-cap",
+                    topicKey = "openloop:c1:1234",
+                    summary = "公开高分补查",
+                    score = 22,
+                    noteworthy = true,
+                    nowEpochMs = day1 + 7_000L,
+                    isPrivateSource = false,
+                )
+            )
+            assertTrue(replayed.silentDelivery)
+            val afterReplay = reopenedGate.statusSnapshot(day1 + 7_000L)
+            assertEquals(3, afterReplay.notificationsToday)
+            assertEquals(5, afterReplay.pushesToday)
+            assertEquals(1, afterReplay.heartbeatDeliveriesToday)
 
             // ③ Midnight rollover resets notificationsToday and categoryCountsToday
             val nextDayV1 = assertIs<RestraintVerdict.AllowedToPush>(

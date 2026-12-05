@@ -58,7 +58,7 @@ class CalendarConflictTriggerSourceTest {
     }
 
     @Test
-    fun `P1-C4 tomorrow one-off overlap produces 1 silent card with 0 L2 calls and exact overlap end expiry then deduplicates`(): Unit = runBlocking {
+    fun `P1-C4 mixed tomorrow overlaps omit the routine pair and publish one silent card then deduplicate`(): Unit = runBlocking {
         val dir = Files.createTempDirectory("cal-conflict-c4").toFile()
         val l2Calls = AtomicInteger(0)
         val model = CloudModelClient { messages, _ ->
@@ -75,15 +75,18 @@ class CalendarConflictTriggerSourceTest {
             val tomorrow1500 = epochMsAt(2026, 12, 6, 15, 0)
             val tomorrow1430 = epochMsAt(2026, 12, 6, 14, 30)
             val tomorrow1530 = epochMsAt(2026, 12, 6, 15, 30)
+            val tomorrow1440 = epochMsAt(2026, 12, 6, 14, 40)
+            val tomorrow1450 = epochMsAt(2026, 12, 6, 14, 50)
 
-            // ① Tomorrow two one-off meetings overlap (14:00-15:00 & 14:30-15:30 -> overlap ends at 15:00)
+            // All three pairs overlap. Only the two involving the one-off meeting are reportable.
             uploadCalendar(
                 kernel,
                 ios.deviceId,
                 eveningNow,
                 """
-                {"title":"客户方案评审","startMs":$tomorrow1400,"endMs":$tomorrow1500,"allDay":false,"routine":false},
-                {"title":"架构终审","startMs":$tomorrow1430,"endMs":$tomorrow1530,"allDay":false,"routine":false}
+                {"title":"例会甲","startMs":$tomorrow1400,"endMs":$tomorrow1500,"allDay":false,"routine":true},
+                {"title":"例会乙","startMs":$tomorrow1430,"endMs":$tomorrow1530,"allDay":false,"routine":true},
+                {"title":"客户方案评审","startMs":$tomorrow1440,"endMs":$tomorrow1450,"allDay":false,"routine":false}
                 """.trimIndent(),
             )
             // Before 18:00, tomorrow is NOT checked yet
@@ -94,18 +97,18 @@ class CalendarConflictTriggerSourceTest {
             val signal = assertIs<ProactiveTriggerSignal.CalendarSnapshotSignal>(polled.single())
             assertTrue(signal.signalId.startsWith("cal_"))
             assertEquals("calendar:2026-12-06", signal.topicKey)
-            assertEquals(2, signal.events.size)
+            assertEquals(3, signal.events.size)
 
             val cycle1 = kernel.runProactiveCycle(nowOverrideMs = eveningNow)
             val pushed = assertIs<ProactiveRunResult.PushedAtL3>(cycle1.single())
             assertEquals(0, l2Calls.get(), "确定性日程冲突不得调用 L2")
             assertEquals(null, pushed.l2Score, "skipL2=true 时不得产生 L2 打分")
-            assertEquals("明天 有 1 处日程重叠", pushed.l1Delta.title)
-            assertEquals(tomorrow1500, pushed.l1Delta.expiresAtEpochMs)
+            assertEquals("明天 有 2 处日程重叠", pushed.l1Delta.title)
+            assertEquals(tomorrow1450, pushed.l1Delta.expiresAtEpochMs)
             assertTrue(pushed.restraintVerdict.silentDelivery, "冲突卡按 12 分应走静默贴墙")
             val storedEvent = kernel.orchestrationStore.dialogue.findEvent("proactive:${signal.signalId}")
             assertNotNull(storedEvent)
-            assertEquals(tomorrow1500, storedEvent.proactive?.expiresAtMs)
+            assertEquals(tomorrow1450, storedEvent.proactive?.expiresAtMs)
 
             // ② Same snapshot polled again -> 0 signals
             assertTrue(kernel.calendarConflictTriggerSource.pollAll(eveningNow + 60_000L).isEmpty())
@@ -156,6 +159,14 @@ class CalendarConflictTriggerSourceTest {
                 """.trimIndent(),
             )
             assertTrue(kernel.calendarConflictTriggerSource.pollAll(nowMs).isEmpty())
+
+            // The next complete snapshot omits the canceled meeting before any card is emitted.
+            val retained = """{"title":"方案会","startMs":$s1,"endMs":$e1,"allDay":false}"""
+            val canceled = """{"title":"已取消的评审会","startMs":$s2,"endMs":$e2,"allDay":false}"""
+            uploadCalendar(kernel, ios.deviceId, nowMs + 1, "$retained,$canceled")
+            assertEquals(1, kernel.calendarConflictTriggerSource.pollAll(nowMs + 1).size)
+            uploadCalendar(kernel, ios.deviceId, nowMs + 2, retained)
+            assertTrue(kernel.calendarConflictTriggerSource.pollAll(nowMs + 2).isEmpty())
 
             // ⑥ Quiet hours (23:30) with tomorrow conflict -> 0 signals
             val quietNow = epochMsAt(2026, 12, 5, 23, 30)

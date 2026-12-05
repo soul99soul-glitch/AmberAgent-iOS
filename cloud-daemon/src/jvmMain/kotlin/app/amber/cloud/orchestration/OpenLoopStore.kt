@@ -3,6 +3,7 @@ package app.amber.cloud.orchestration
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.execSQL
 import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
+import app.amber.cloud.proactive.RestraintVerdict
 import app.amber.cloud.security.CredentialRedactor
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -387,9 +388,8 @@ class OpenLoopStore(
                     if (prev.reactivatedCount >= 1 || nowMs > prev.expiresAtMs) return@transaction prev
                     val reactivatingNews = isNewsFollowup || prev.details.intent == INTENT_NEWS_FOLLOWUP
                     val effectiveQuery = cleanQuery ?: prev.details.searchQuery
-                    if (reactivatingNews && effectiveQuery == null) return@transaction null
-                    val effectiveHasVerifiable = hasVerifiableEvidence || prev.details.searchQuery != null || prev.details.targetUrl != null
-                    if (!effectiveHasVerifiable && s < 2) return@transaction prev
+                    if (reactivatingNews && (anchorEventId == prev.anchorEventId || effectiveQuery == null)) return@transaction prev
+                    if (!reactivatingNews && !hasVerifiableEvidence && s < 2) return@transaction prev
                     val nextCheck = when {
                         reactivatingNews -> nowMs + NEWS_FIRST_CHECK_DELAY_MS
                         c <= 3 -> nowMs
@@ -419,7 +419,7 @@ class OpenLoopStore(
                         details = prev.details.copy(
                             questionSummary = cleanQuestion.ifBlank { prev.details.questionSummary },
                             answerSummary = cleanAnswer.ifBlank { prev.details.answerSummary },
-                            intent = cleanIntent.ifBlank { prev.details.intent },
+                            intent = if (reactivatingNews) INTENT_NEWS_FOLLOWUP else cleanIntent.ifBlank { prev.details.intent },
                             searchQuery = effectiveQuery,
                             targetUrl = cleanUrl ?: prev.details.targetUrl,
                             deadlineAtMs = deadlineAtMs ?: prev.details.deadlineAtMs,
@@ -1134,7 +1134,7 @@ class OpenLoopStore(
         nowMs: Long,
         resolveLoopOnPublish: Boolean,
         isExternalStateValid: () -> Boolean,
-        consumeGateOnce: () -> Boolean,
+        consumeGateOnce: () -> RestraintVerdict.AllowedToPush?,
     ): OpenLoopCommitOutcome = transaction {
         expireStaleLocked(nowMs)
         val loop = getLoopLocked(loopId)
@@ -1170,7 +1170,9 @@ class OpenLoopStore(
         val latestUser = dialogue.latestOwnerUserEventLocked(loop.conversationId)
         val latestSeq = latestUser?.seq ?: 0L
         if (latestSeq > expectedSourceHeadSeq) {
-            val stopped = dialogue.hasInterveningOwnerInputLocked(loop.conversationId, expectedSourceHeadSeq) { event ->
+            val stopped = dialogue.hasInterveningOwnerInputLocked(
+                loop.conversationId, expectedSourceHeadSeq, includePrivate = payload.isPrivate,
+            ) { event ->
                 val target = event.replyTo?.eventId
                 (target == null || target == loop.anchorEventId) && isUserResolutionOrStopText(event.text)
             }
@@ -1254,9 +1256,8 @@ class OpenLoopStore(
         }
 
         // Single consuming gate evaluation right before durable SQLite event write (§4.3.5).
-        if (!consumeGateOnce()) {
-            return@transaction OpenLoopCommitOutcome.Aborted("restraint_gate_suppressed")
-        }
+        val gateVerdict = consumeGateOnce()
+            ?: return@transaction OpenLoopCommitOutcome.Aborted("restraint_gate_suppressed")
 
         val topicKey = loop.details.topicKey.ifBlank {
             if (payload.isPrivate) "mail:watch:${loop.authRef ?: loop.id}" else "openloop:${loop.id}"
@@ -1287,7 +1288,7 @@ class OpenLoopStore(
                 category = if (payload.isPrivate) "MAIL_WATCH" else "OPEN_LOOP",
                 title = safeTitle,
                 urgency = "normal",
-                silent = payload.isPrivate || payload.score < 20,
+                silent = payload.isPrivate || gateVerdict.silentDelivery,
                 sourceLabel = resolvedSourceLabel,
                 actions = listOf("act", "mute"),
                 expiresAtMs = if (payload.isPrivate) null else nowMs + PUBLIC_OPEN_LOOP_EXPIRY_MS,

@@ -75,6 +75,7 @@ class CalendarConflictTriggerSource(
                     datePrefix = datePrefix,
                     events = conflictEvents,
                     timestampEpochMs = nowEpochMs,
+                    precomputedConflicts = conflicts,
                 )
             )
         }

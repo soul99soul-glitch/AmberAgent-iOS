@@ -472,7 +472,7 @@ class L1DeterministicFilter(
         signal: ProactiveTriggerSignal.CalendarSnapshotSignal,
         zoneId: ZoneId,
     ): L1Outcome {
-        val allConflicts = computeCalendarConflicts(signal.datePrefix, signal.events)
+        val allConflicts = signal.precomputedConflicts ?: computeCalendarConflicts(signal.datePrefix, signal.events)
         if (allConflicts.isEmpty()) {
             return L1Outcome.DroppedUnchanged(reason = "${signal.datePrefix} 无日程时间冲突")
         }

@@ -251,6 +251,7 @@ class ProactiveRestraintGate(
         val heartbeatLastCheckAtMs: Long? = null,
         val heartbeatConfigVersion: Long = 0L,
         val consumedHeartbeatSignalIds: List<String> = emptyList(),
+        val silentHeartbeatSignalIds: Set<String> = emptySet(),
     )
 
     companion object {
@@ -315,6 +316,7 @@ class ProactiveRestraintGate(
     private var heartbeatLastCheckAtMs: Long? = null
     private var heartbeatConfigVersion: Long = 0L
     private val consumedHeartbeatSignalIds = LinkedHashSet<String>()
+    private val silentHeartbeatSignalIds = mutableSetOf<String>()
     private val activeTokenReservations = LinkedHashMap<String, HeartbeatTokenReservation>()
     private var tokenReservationSeq: Long = 0L
 
@@ -671,7 +673,7 @@ class ProactiveRestraintGate(
             return RestraintVerdict.AllowedToPush(
                 remainingDailyBudget = (effectiveDailyCap - heartbeatDeliveriesToday).coerceAtLeast(0),
                 tier = tier,
-                silentDelivery = isPrivateSource || tier <= 2,
+                silentDelivery = isPrivateSource || tier <= 2 || cleanSignalId in silentHeartbeatSignalIds,
                 urgency = ProactiveUrgency.NORMAL,
             )
         }
@@ -693,14 +695,15 @@ class ProactiveRestraintGate(
             userRequested = false,
             signalId = cleanSignalId,
             allowMorningBuffer = false,
-        ) {
+        ) { silentDelivery ->
             // Record both budgets and the idempotency key in the same atomic gate write.
             heartbeatDeliveriesToday += 1
             consumedHeartbeatSignalIds.add(cleanSignalId)
+            if (silentDelivery) silentHeartbeatSignalIds.add(cleanSignalId)
             while (consumedHeartbeatSignalIds.size > MAX_CONSUMED_HEARTBEAT_SIGNALS) {
                 val iter = consumedHeartbeatSignalIds.iterator()
                 if (!iter.hasNext()) break
-                iter.next()
+                silentHeartbeatSignalIds.remove(iter.next())
                 iter.remove()
             }
         }
@@ -850,7 +853,7 @@ class ProactiveRestraintGate(
         userRequested: Boolean,
         signalId: String?,
         allowMorningBuffer: Boolean,
-        onNormalPush: () -> Unit = {},
+        onNormalPush: (silentDelivery: Boolean) -> Unit = {},
     ): RestraintVerdict {
         val cleanSignalId = signalId?.trim()?.takeIf { it.isNotEmpty() }
         val exemptFromImplicitIgnore = isScheduledBriefing || (urgency == ProactiveUrgency.URGENT && userRequested)
@@ -1100,7 +1103,7 @@ class ProactiveRestraintGate(
         }
         lastGlobalPushEpochMs = nowEpochMs
         lastPushByTopic[topicKey] = nowEpochMs
-        onNormalPush()
+        onNormalPush(silentDelivery)
         persistToDisk()
 
         return RestraintVerdict.AllowedToPush(
@@ -1211,6 +1214,8 @@ class ProactiveRestraintGate(
         heartbeatConfigVersion = state.heartbeatConfigVersion.coerceAtLeast(0L)
         consumedHeartbeatSignalIds.clear()
         consumedHeartbeatSignalIds.addAll(state.consumedHeartbeatSignalIds.takeLast(MAX_CONSUMED_HEARTBEAT_SIGNALS))
+        silentHeartbeatSignalIds.clear()
+        silentHeartbeatSignalIds.addAll(state.silentHeartbeatSignalIds.intersect(consumedHeartbeatSignalIds))
     }
 
     private fun persistToDisk(
@@ -1288,5 +1293,6 @@ class ProactiveRestraintGate(
         heartbeatLastCheckAtMs = heartbeatLastCheckAtMs,
         heartbeatConfigVersion = heartbeatConfigVersionValue,
         consumedHeartbeatSignalIds = consumedHeartbeatSignalIds.toList().takeLast(MAX_CONSUMED_HEARTBEAT_SIGNALS),
+        silentHeartbeatSignalIds = silentHeartbeatSignalIds.toSet(),
     )
 }

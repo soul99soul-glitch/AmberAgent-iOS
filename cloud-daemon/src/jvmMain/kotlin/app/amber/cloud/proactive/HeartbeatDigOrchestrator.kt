@@ -212,16 +212,19 @@ class OpenLoopScorer(
             }
         }
         val resolvedIntent = parsed.intent.trim().ifBlank { "public_followup" }
-        val hasSearchQuery = !parsed.searchQuery.isNullOrBlank()
-        if (resolvedIntent == OpenLoopStore.INTENT_NEWS_FOLLOWUP && !hasSearchQuery) return
-        if ((resolvedIntent != OpenLoopStore.INTENT_NEWS_FOLLOWUP && parsed.completeness >= 7) ||
-            hasMatchingWakeup(commitmentConversationId, parsed.questionSummary.ifBlank { userText })
-        ) return
-        val effectiveStakes = if (resolvedIntent == OpenLoopStore.INTENT_RECALL_GAP && hasSearchQuery) {
-            maxOf(parsed.stakes, 2)
-        } else {
-            parsed.stakes
+        val isRecall = resolvedIntent == OpenLoopStore.INTENT_RECALL_GAP
+        val isNews = resolvedIntent == OpenLoopStore.INTENT_NEWS_FOLLOWUP
+        val isPublicFollowupIntent = isRecall || isNews
+        val searchQuery = parsed.searchQuery?.trim()?.takeIf { it.isNotEmpty() }
+        if (isPublicFollowupIntent && searchQuery == null) return
+        if (isRecall && !RECALL_GAP.containsMatchIn(userText)) return
+        val question = parsed.questionSummary.ifBlank {
+            if (isPublicFollowupIntent) searchQuery.orEmpty() else userText
         }
+        if ((!isNews && parsed.completeness >= 7) ||
+            hasMatchingWakeup(commitmentConversationId, question)
+        ) return
+        val effectiveStakes = if (isRecall) maxOf(parsed.stakes, 2) else parsed.stakes
         val reactivateId = parsed.reactivateLoopId?.takeIf { id ->
             candidates.any { it.id == id && it.status == OpenLoopRecord.STATUS_OBSERVING }
         } ?: candidates.firstOrNull {
@@ -230,10 +233,10 @@ class OpenLoopScorer(
         store.createOrUpdateLatentLoop(
             ownerId = anchor.ownerId, conversationId = anchor.conversationId, originLedgerId = anchor.originLedgerId,
             anchorEventId = anchor.eventId, anchorPreview = userText,
-            questionSummary = parsed.questionSummary.ifBlank { userText.take(120) },
-            answerSummary = parsed.answerSummary.ifBlank { assistantText.take(120) },
+            questionSummary = question,
+            answerSummary = parsed.answerSummary.ifBlank { if (isPublicFollowupIntent) "" else assistantText.take(120) },
             intent = resolvedIntent, completeness = parsed.completeness, stakes = effectiveStakes,
-            searchQuery = parsed.searchQuery, targetUrl = parsed.targetUrl, sourceHeadSeq = anchor.sourceHeadSeq,
+            searchQuery = searchQuery, targetUrl = parsed.targetUrl, sourceHeadSeq = anchor.sourceHeadSeq,
             nowMs = now, existingLoopId = reactivateId,
         )
     }
@@ -755,7 +758,6 @@ class HeartbeatDigOrchestrator(
         }
         val watch = loop.authRef?.let(openLoopStore::getMailWatch)
         var gateTier = 2
-        var gateSilent = true
         val topicKey = loop.details.topicKey.ifBlank {
             if (payload.isPrivate) "mail:watch:${loop.authRef ?: loop.id}" else "openloop:${loop.id}"
         }
@@ -786,13 +788,7 @@ class HeartbeatDigOrchestrator(
                         nowEpochMs = clockMs(),
                         isPrivateSource = payload.isPrivate,
                     )
-                    if (verdict is RestraintVerdict.AllowedToPush) {
-                        gateTier = verdict.tier
-                        gateSilent = verdict.silentDelivery
-                        true
-                    } else {
-                        false
-                    }
+                    (verdict as? RestraintVerdict.AllowedToPush)?.also { gateTier = it.tier }
                 },
             )
         }
@@ -825,7 +821,7 @@ class HeartbeatDigOrchestrator(
                         payload.title,
                         outcome.event.text,
                         gateTier,
-                        gateSilent,
+                        outcome.event.proactive?.silent != false,
                     )
                 }
                 HeartbeatTickOutcome.Published(loop.id, outcome.event.id, payload.isPrivate)

@@ -828,12 +828,15 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
     internal fun hasInterveningOwnerInputLocked(
         conversationId: String,
         afterSeq: Long,
+        includePrivate: Boolean,
         matches: (DialogueEvent) -> Boolean,
     ): Boolean {
+        val audienceFilter = if (includePrivate) "" else "AND COALESCE(json_extract(payload,'$.privateAudienceOnly'),0)=0"
         val sql = """
             SELECT payload FROM dialogue_events
             WHERE seq > ? AND json_extract(payload,'$.kind') IN ('user_message','followup')
               AND COALESCE(json_extract(payload,'$.conversationId'), ?) = ?
+              $audienceFilter
             ORDER BY seq DESC
         """.trimIndent()
         return db.prepare(sql).use { stmt ->

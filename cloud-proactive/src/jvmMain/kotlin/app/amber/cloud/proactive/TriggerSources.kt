@@ -79,6 +79,7 @@ sealed interface ProactiveTriggerSignal {
         val events: List<FeishuCalendarEvent>,
         override val topicKey: String = "calendar:$datePrefix",
         override val timestampEpochMs: Long = System.currentTimeMillis(),
+        val precomputedConflicts: List<CalendarConflictPair>? = null,
     ) : ProactiveTriggerSignal {
         override val category: TriggerCategory = TriggerCategory.EXTERNAL_SENSOR
     }
