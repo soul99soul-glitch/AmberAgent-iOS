@@ -76,8 +76,16 @@ final class ChatViewModel {
         let anchorUserMessageId: String?
     }
 
+    struct PendingHandoffAutoGreet: Equatable {
+        let conversationId: KotlinUuid
+        let continuityId: String
+        let sourceDeviceName: String
+        let anchorMessageId: String?
+    }
+
     @ObservationIgnored var deferredGenerationStart: DeferredGenerationStart?
     @ObservationIgnored var wakeTaskStartsInFlight: Set<String> = []
+    @ObservationIgnored var pendingHandoffAutoGreetByConversation: [String: PendingHandoffAutoGreet] = [:]
 
 #if DEBUG
     @ObservationIgnored var beforeIdleMailboxPreviewApplyForTesting: (() async -> Void)?

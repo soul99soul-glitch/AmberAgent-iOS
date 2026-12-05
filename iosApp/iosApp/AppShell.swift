@@ -196,17 +196,17 @@ struct AppShell: View {
         }
     }
 
-    private func acceptIncomingHandoff(_ handoff: IOSHandoffItem) {
+    private func acceptIncomingHandoff(_ handoff: IOSHandoffItem, navigateToChat: Bool = true) {
         Task {
-            let sourceId = chatViewModel.currentConversationId?.toHexDashString()
-            guard await chatViewModel.startConversationFromHandoff(handoff) else {
+            guard await chatViewModel.continueFromCrossDeviceHandoffInCurrentConversation(handoff) else {
                 MacGatewayStore.shared.notice = .init(text: "暂时无法载入接力内容，请重试", isError: true)
                 return
             }
             _ = await MacGatewayStore.shared.dismissIncomingHandoff(handoff)
-            await chatViewModel.updateCrossDeviceCardStatus(cardId: "handoff:in:\(handoff.id)", status: .done, targetConversationIdHex: sourceId)
             MacGatewayStore.shared.composerExecutionTarget = .local
-            rootRouter.reset()
+            if navigateToChat {
+                rootRouter.reset()
+            }
         }
     }
 
@@ -215,6 +215,28 @@ struct AppShell: View {
         store.activeCrossDeviceCardInserter = { [chatViewModel] card, conversationId in
             await chatViewModel.appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: conversationId)
         }
+        let assistantInserter: @MainActor (String, String, String, [String], String?) async -> Bool = { [chatViewModel] dedupeKey, text, sourceLabel, imageDataURLs, conversationId in
+            let images = imageDataURLs.map { UIMessagePart.Image(url: $0, metadata: nil) }
+            return await chatViewModel.appendOrUpdateAttributedAssistantMessage(
+                dedupeKey: dedupeKey,
+                text: text,
+                sourceLabel: sourceLabel,
+                images: images,
+                targetConversationIdHex: conversationId
+            )
+        }
+        store.activeCrossDeviceAssistantMessageInserter = assistantInserter
+        store.macSlot?.activeCrossDeviceAssistantMessageInserter = assistantInserter
+        let autoAcceptor: @MainActor (IOSHandoffItem) async -> Bool = { [chatViewModel] handoff in
+            guard didBootstrapConversations else { return false }
+            let ok = await chatViewModel.continueFromCrossDeviceHandoffInCurrentConversation(handoff)
+            if ok {
+                MacGatewayStore.shared.composerExecutionTarget = .local
+            }
+            return ok
+        }
+        store.activeIncomingHandoffAutoAcceptor = autoAcceptor
+        store.macSlot?.activeIncomingHandoffAutoAcceptor = autoAcceptor
         store.activeCrossDeviceConversationExists = { id in
             guard !conversationStore.isImportingConversationDocuments else { return nil }
             guard let uuid = KotlinUuid.companion.parseOrNull(uuidString: id) else { return false }
@@ -251,16 +273,26 @@ struct AppShell: View {
                 guard targetDeviceId != nil,
                       let origin = IOSHandoffOriginStore.origin(for: convId.toHexDashString()) else { return nil }
                 let importedBoundary: Int
-                if let marker = origin.importedThroughMessageId {
-                    guard let index = source.firstIndex(where: { ChatMessageProjector.messageId(for: $0) == marker }) else { return nil }
+                if let marker = origin.importedThroughMessageId,
+                   let index = source.firstIndex(where: { ChatMessageProjector.messageId(for: $0) == marker }) {
                     importedBoundary = index + 1
-                } else if let index = source.firstIndex(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == "handoff:accepted:\(origin.handoffId)" }),
-                          let accepted = ChatCrossDeviceCardMetadata.card(for: source[index]) {
-                    importedBoundary = index + 1 + (accepted.payload.messageCount ?? 0) + (accepted.payload.pendingTask == nil ? 0 : 1)
+                } else if let index = source.firstIndex(where: {
+                    let cardId = ChatCrossDeviceCardMetadata.card(for: $0)?.cardId
+                    return cardId == "handoff:continued:\(origin.handoffId)" || cardId == "handoff:accepted:\(origin.handoffId)"
+                }) {
+                    let card = ChatCrossDeviceCardMetadata.card(for: source[index])
+                    if card?.cardId.hasPrefix("handoff:accepted:") == true, let accepted = card {
+                        importedBoundary = index + 1 + (accepted.payload.messageCount ?? 0) + (accepted.payload.pendingTask == nil ? 0 : 1)
+                    } else {
+                        importedBoundary = index + 1
+                    }
                 } else {
                     return nil
                 }
-                messagesToSend = source.dropFirst(importedBoundary).filter { $0.role == .assistant }.suffix(3)
+                messagesToSend = source
+                    .dropFirst(importedBoundary)
+                    .filter { $0.role == .assistant && !ChatCrossDeviceCardMetadata.isCrossDeviceCard($0) }
+                    .suffix(3)
                 guard !messagesToSend.isEmpty else { return nil }
             } else {
                 messagesToSend = source.filter { $0.role == .user || $0.role == .assistant }.suffix(CrossDeviceHandoffBuilder.maxMessageCount)
@@ -441,18 +473,22 @@ struct AppShell: View {
         router.onContinueHandoff = { [chatViewModel, rootRouter] card in
             guard let id = card.payload.handoffId else { return }
             let store = MacGatewayStore.shared
-            let sourceId = chatViewModel.currentConversationId?.toHexDashString()
             await store.refreshIncomingHandoffs()
-            guard let item = store.incomingHandoffs.first(where: { $0.id == id }) else {
+            guard let item = store.allIncomingHandoffs.first(where: { $0.id == id }) else {
+                // May already have been auto-continued during refresh.
+                if let convId = chatViewModel.currentConversationId?.toHexDashString(),
+                   IOSCrossDeviceContinuityStore.shared.active(for: convId)?.continuityId == PendingCrossDeviceContinuityContext.handoffContinuityId(id) {
+                    rootRouter.reset()
+                    return
+                }
                 store.notice = .init(text: "暂时找不到这条接力，请重试", isError: true)
                 return
             }
-            guard await chatViewModel.startConversationFromHandoff(item) else {
+            guard await chatViewModel.continueFromCrossDeviceHandoffInCurrentConversation(item) else {
                 store.notice = .init(text: "暂时无法载入接力内容，请重试", isError: true)
                 return
             }
             _ = await store.dismissIncomingHandoff(item)
-            await chatViewModel.updateCrossDeviceCardStatus(cardId: card.cardId, status: .done, targetConversationIdHex: sourceId)
             store.composerExecutionTarget = .local
             rootRouter.reset()
         }
@@ -460,8 +496,14 @@ struct AppShell: View {
             let store = MacGatewayStore.shared
             guard let currentConvId = chatViewModel.currentConversationId?.toHexDashString() else { return }
             let origin = IOSHandoffOriginStore.origin(for: currentConvId)
+            let matchesCard = origin.map { orig in
+                if let cardHandoffId = card.payload.handoffId, !cardHandoffId.isEmpty {
+                    return orig.handoffId == cardHandoffId
+                }
+                return !card.sourceDeviceId.isEmpty && orig.sourceDeviceId == card.sourceDeviceId
+            } ?? false
             guard let origin, !origin.sourceDeviceId.isEmpty, !origin.sourceConversationId.isEmpty,
-                  origin.handoffId == card.payload.handoffId,
+                  matchesCard,
                   var req = await store.activeConversationFullHandoffProvider?(origin.sourceDeviceId, nil, currentConvId, true) else {
                 store.notice = .init(text: "当前对话暂无可带回的结果", isError: true)
                 return
@@ -617,6 +659,12 @@ struct AppShell: View {
             MacGatewayStore.shared.setDeviceToolAppActive(phase == .active)
             if phase == .active {
                 MacGatewayStore.shared.startForegroundCrossDeviceEventStream()
+                if !MacGatewayStore.shared.deviceEventsPollSupported {
+                    Task {
+                        await MacGatewayStore.shared.refreshIncomingHandoffs()
+                        await MacGatewayStore.shared.macSlot?.refreshIncomingHandoffs()
+                    }
+                }
             } else {
                 MacGatewayStore.shared.stopForegroundCrossDeviceEventStream()
                 MacGatewayStore.shared.stopForegroundCrossDeviceInboxPolling()
@@ -781,6 +829,10 @@ struct AppShell: View {
             didBootstrapConversations = true
         }
         sharedSettings.repairCurrentChatModelIfNeeded(settingsStore)
+        Task { @MainActor in
+            await MacGatewayStore.shared.processAutoAcceptIncomingHandoffsIfNeeded()
+            await MacGatewayStore.shared.macSlot?.processAutoAcceptIncomingHandoffsIfNeeded()
+        }
         IOSSubAgentActivityStore.shared.start()
         conversationActivityCenter.start()
         await openPendingAgentActivityIfReady()
@@ -1293,13 +1345,23 @@ struct AppShell: View {
                 await gateway.triggerCrossDeviceFallbackSync(includeCloudDialogue: false)
                 await gateway.refreshPendingCrossDeviceApprovals()
             }
-        case .crossDeviceHandoff:
+        case .crossDeviceHandoff(let handoffId):
             let gateway = MacGatewayStore.shared
             gateway.restorePairingIfNeeded()
             rootRouter.path = [.chat]
             Task { @MainActor in
                 await gateway.triggerCrossDeviceFallbackSync(includeCloudDialogue: false)
                 await gateway.refreshIncomingHandoffs()
+                await gateway.macSlot?.refreshIncomingHandoffs()
+                let trimmedId = handoffId.trimmingCharacters(in: .whitespacesAndNewlines)
+                let targetHandoff: IOSHandoffItem? = trimmedId.isEmpty
+                    ? gateway.allIncomingHandoffs.first
+                    : gateway.allIncomingHandoffs.first(where: { $0.id == trimmedId })
+                if let targetHandoff,
+                   await chatViewModel.continueFromCrossDeviceHandoffInCurrentConversation(targetHandoff) {
+                    _ = await gateway.dismissIncomingHandoff(targetHandoff)
+                    gateway.composerExecutionTarget = .local
+                }
             }
         case .crossDeviceRelay:
             let gateway = MacGatewayStore.shared

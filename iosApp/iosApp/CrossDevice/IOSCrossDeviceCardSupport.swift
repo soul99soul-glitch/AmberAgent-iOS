@@ -56,6 +56,73 @@ enum ChatCrossDeviceCardMetadata {
     }
 }
 
+// MARK: - Attributed Ordinary Assistant Message Metadata (Cross-Device Results Without Card Chrome)
+
+enum ChatCrossDeviceAttributionMetadata {
+    static let sourceLabelKey = "amber_cross_device_source_label"
+    static let dedupeKey = "amber_cross_device_message_key"
+
+    private static func jsonStringElement(_ value: String) -> Kotlinx_serialization_jsonJsonElement {
+        let encoded = String(decoding: (try? JSONEncoder().encode(value)) ?? Data("\"\(value)\"".utf8), as: UTF8.self)
+        return Kotlinx_serialization_jsonJson.companion.parseToJsonElement(string: encoded)
+    }
+
+    static func sourceLabel(for message: UIMessage) -> String? {
+        for part in message.parts {
+            guard let textPart = part as? UIMessagePart.Text,
+                  let raw = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: sourceLabelKey)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                continue
+            }
+            return raw
+        }
+        return nil
+    }
+
+    static func dedupeKey(for message: UIMessage) -> String? {
+        for part in message.parts {
+            guard let textPart = part as? UIMessagePart.Text,
+                  let raw = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: dedupeKey)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                continue
+            }
+            return raw
+        }
+        return nil
+    }
+
+    static func makeMessage(
+        dedupeKey key: String,
+        text: String,
+        sourceLabel: String,
+        images: [UIMessagePart.Image] = [],
+        id: KotlinUuid = KotlinUuid.companion.random()
+    ) -> UIMessage {
+        let now = chatNowLocalDateTime()
+        let cleanSource = sourceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        var metadata: [String: Kotlinx_serialization_jsonJsonElement] = [
+            dedupeKey: jsonStringElement(key)
+        ]
+        if !cleanSource.isEmpty {
+            metadata[sourceLabelKey] = jsonStringElement(cleanSource)
+        }
+        let textPart = IosToolOutputJsonBridge.shared.textPart(text: text, metadata: metadata)
+        return UIMessage(
+            id: id,
+            role: MessageRole.assistant,
+            parts: [textPart] + images,
+            annotations: [],
+            createdAt: now,
+            finishedAt: now,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+    }
+}
+
 // MARK: - Stable Action Router for Cross-Device Cards in iOS Chat
 
 @MainActor
@@ -114,6 +181,7 @@ struct IOSCrossDeviceCardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.chatAgentDisplayNameOverride) private var displayNameOverride
     @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
+    @Environment(\.intelligentUIConversationID) private var conversationID
     @State private var isExpanded = false
     @State private var isBusy = false
     @State private var optimisticApprovalStatus: CrossDeviceCard.Status?
@@ -174,24 +242,50 @@ struct IOSCrossDeviceCardView: View {
         }
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: card.attributedAuthorName(baseName: baseAgentName))
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(AmberTheme.muted)
-                .padding(.leading, 4)
+    private var isInlineHandoffSourceBar: Bool {
+        card.kind == .handoff && card.payload.direction == "in" && effectiveStatus == .done
+    }
 
-            VStack(alignment: .leading, spacing: 10) {
-                headerRow
-                cardBody
+    private var inlineHandoffSourceTitle: String {
+        let cleanDevice = card.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let device = cleanDevice.isEmpty ? "另一台设备" : cleanDevice
+        var rawTopic = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["已从 \(device) 接续 · ", "从 \(device) 接力 · ", "来自 \(device) · "] {
+            if rawTopic.hasPrefix(prefix) {
+                rawTopic = String(rawTopic.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.75)
-            )
+        }
+        let genericTopics: Set<String> = ["", "跨端对话", "对话接力", "从 \(device) 接力", "来自 \(device)"]
+        if genericTopics.contains(rawTopic) {
+            return "来自 \(device)"
+        }
+        return "来自 \(device) · \(rawTopic)"
+    }
+
+    var body: some View {
+        Group {
+            if isInlineHandoffSourceBar {
+                inlineHandoffSourceBarView
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(verbatim: card.attributedAuthorName(baseName: baseAgentName))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(AmberTheme.muted)
+                        .padding(.leading, 4)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        headerRow
+                        cardBody
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.75)
+                    )
+                }
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.crossDeviceCard.\(card.kind.rawValue)")
@@ -335,7 +429,9 @@ struct IOSCrossDeviceCardView: View {
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 6)
-            statusBadge
+            if card.kind != .file {
+                statusBadge
+            }
         }
     }
 
@@ -858,6 +954,160 @@ struct IOSCrossDeviceCardView: View {
             }
             isBusy = false
         }
+    }
+
+    @ViewBuilder
+    private var inlineHandoffSourceBarView: some View {
+        let summaryText = (card.payload.summary ?? card.payload.detailText)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let pendingTask = card.payload.pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let attachments = card.payload.attachments ?? []
+        let hasOriginPointer: Bool = {
+            if let conversationID, let origin = IOSHandoffOriginStore.origin(for: conversationID) {
+                return !origin.sourceDeviceId.isEmpty && !origin.sourceConversationId.isEmpty
+            }
+            return !card.sourceDeviceId.isEmpty && (card.payload.handoffId?.isEmpty == false)
+        }()
+        let canReturnResult = hasOriginPointer && MacGatewayStore.shared.cloudFeatureAvailability.handoffSupported
+        let hasExpandableContent = !summaryText.isEmpty || !pendingTask.isEmpty || !attachments.isEmpty || canReturnResult
+
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                guard hasExpandableContent else { return }
+                withAnimation(.easeInOut(duration: 0.19)) {
+                    isExpanded.toggle()
+                }
+                if let layoutInvalidationID {
+                    ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(AmberTheme.muted)
+                        .accessibilityHidden(true)
+                    Text(verbatim: inlineHandoffSourceTitle)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(AmberTheme.foreground2)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    if hasExpandableContent {
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(AmberTheme.muted)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 34)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(inlineHandoffSourceTitle)
+
+            if isExpanded, hasExpandableContent {
+                Divider()
+                    .overlay(AmberTheme.borderSoft)
+                    .padding(.horizontal, 12)
+                VStack(alignment: .leading, spacing: 8) {
+                    if !summaryText.isEmpty {
+                        Text(verbatim: summaryText)
+                            .font(.footnote)
+                            .foregroundStyle(AmberTheme.foreground2)
+                            .lineLimit(5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !attachments.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(attachments, id: \.self) { att in
+                                Button {
+                                    openHandoffAttachment(att)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: att.mimeType.lowercased().hasPrefix("image/") ? "photo" : "doc")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(AmberTheme.accent)
+                                        Text(verbatim: att.name)
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(AmberTheme.foreground)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        Image(systemName: "arrow.up.forward")
+                                            .font(.caption2)
+                                            .foregroundStyle(AmberTheme.muted)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                                    .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    if !pendingTask.isEmpty {
+                        Text(verbatim: "待继续：\(pendingTask)")
+                            .font(.caption)
+                            .foregroundStyle(AmberTheme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if canReturnResult {
+                        secondaryCapsuleButton(
+                            isBusy ? "带回中…" : "把结果带回 \(card.sourceDeviceName)",
+                            disabled: isBusy
+                        ) {
+                            guard !isBusy else { return }
+                            isBusy = true
+                            Task {
+                                await IOSCrossDeviceCardActionRouter.shared.onReturnHandoffResult?(card)
+                                isBusy = false
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5)
+        )
+    }
+
+    private func openHandoffAttachment(_ attachment: CrossDeviceCardAttachment) {
+        if let localPath = attachment.localPath, !localPath.isEmpty,
+           FileManager.default.fileExists(atPath: localPath) {
+            let url = URL(fileURLWithPath: localPath)
+            if attachment.mimeType.lowercased().hasPrefix("image/") {
+                openedFileImage = ChatMediaItem(id: url.absoluteString, url: url.absoluteString, title: attachment.name)
+                return
+            }
+            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+               let rootVC = scene.windows.first(where: \.isKeyWindow)?.rootViewController {
+                let activity = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+                rootVC.present(activity, animated: true)
+                return
+            }
+        }
+        let tempCard = CrossDeviceCard(
+            kind: .file,
+            cardId: "\(card.cardId):att:\(attachment.relayId ?? attachment.name)",
+            sourceDeviceId: card.sourceDeviceId,
+            sourceDeviceName: card.sourceDeviceName,
+            title: attachment.name,
+            status: .done,
+            createdAt: card.createdAt,
+            payload: CrossDeviceCardPayload(
+                name: attachment.name,
+                mimeType: attachment.mimeType,
+                sizeBytes: attachment.sizeBytes,
+                relayId: attachment.relayId,
+                localPath: attachment.localPath
+            )
+        )
+        IOSCrossDeviceCardActionRouter.shared.onOpenFile?(tempCard)
     }
 
     @ViewBuilder

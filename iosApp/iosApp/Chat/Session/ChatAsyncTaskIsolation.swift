@@ -73,6 +73,9 @@ final class ChatAsyncTaskSlot {
     let params: TextGenerationParams
     let toolExposureBridge: IosToolExposureBridge?
     let recipeCatalogSnapshot: IOSDynamicToolCatalogSnapshot?
+    let transientInternalUserPrompt: String?
+    let suppressTools: Bool
+    let handoffAutoGreetKey: (conversationId: String, continuityId: String)?
 
     /// Conversation messages up to `anchorUserMessageId`, excluding in-flight outputs of other concurrent tasks.
     var baselineMessages: [UIMessage]
@@ -205,7 +208,10 @@ final class ChatAsyncTaskSlot {
         params: TextGenerationParams,
         toolExposureBridge: IosToolExposureBridge?,
         recipeCatalogSnapshot: IOSDynamicToolCatalogSnapshot?,
-        baselineMessages: [UIMessage]
+        baselineMessages: [UIMessage],
+        transientInternalUserPrompt: String? = nil,
+        suppressTools: Bool = false,
+        handoffAutoGreetKey: (conversationId: String, continuityId: String)? = nil
     ) {
         self.slotId = slotId
         self.runId = slotId
@@ -220,6 +226,9 @@ final class ChatAsyncTaskSlot {
         self.baselineMessages = baselineMessages
         self.baselineMessageIds = Set(baselineMessages.map { ChatMessageProjector.messageId(for: $0) })
         self.currentTranscript = baselineMessages
+        self.transientInternalUserPrompt = transientInternalUserPrompt
+        self.suppressTools = suppressTools
+        self.handoffAutoGreetKey = handoffAutoGreetKey
     }
 }
 
@@ -674,7 +683,9 @@ extension ChatViewModel {
             uploadMessages: slot.baselineMessages,
             toolExposureBridge: slot.toolExposureBridge,
             recipeCatalogSnapshot: slot.recipeCatalogSnapshot,
-            phoneControlUserInitiated: slot.phoneControlUserInitiated
+            phoneControlUserInitiated: slot.phoneControlUserInitiated,
+            transientInternalUserPrompt: slot.transientInternalUserPrompt,
+            suppressTools: slot.suppressTools
         )
         if let actualRunId = host.currentRunId, !actualRunId.isEmpty {
             ChatBotCollaborationRunner.shared.rebindQueuedTurn(from: slot.runId, to: actualRunId)

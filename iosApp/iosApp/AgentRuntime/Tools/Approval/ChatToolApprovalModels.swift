@@ -260,9 +260,21 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
         self.themePackPreview = themePackPreview
     }
 
+    var isCrossDeviceTool: Bool {
+        egressAuthorization != nil || CrossDeviceToolNames.allToolNames.contains(toolName)
+    }
+
     var title: String {
-        if egressAuthorization != nil {
-            "确认跨设备发送"
+        if isCrossDeviceTool {
+            switch toolName {
+            case CrossDeviceToolNames.handoffToDevice: "确认对话接力"
+            case CrossDeviceToolNames.delegateTo: "确认交给远端处理"
+            case CrossDeviceToolNames.deviceCall: "确认远程设备操作"
+            case CrossDeviceToolNames.deviceScreenSnapshot: "确认查看对方屏幕"
+            case CrossDeviceToolNames.deviceScreenRecord: "确认录制对方屏幕"
+            case CrossDeviceToolNames.deviceSendFile, CrossDeviceToolNames.relaySendToDevice: "确认跨设备发送"
+            default: "确认跨设备操作"
+            }
         } else if serverName == "iPhone" {
             switch toolName {
             case "phone_add_app": "确认扩展可控应用"
@@ -377,11 +389,37 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
             "ssh_key_generate": "生成 SSH 密钥",
             "ssh_key_import": "导入 SSH 密钥",
             "ssh_key_delete": "删除 SSH 密钥",
+            CrossDeviceToolNames.deviceList: "查看在线设备",
+            CrossDeviceToolNames.deviceCall: "远程设备操作",
+            CrossDeviceToolNames.deviceScreenSnapshot: "查看对方屏幕",
+            CrossDeviceToolNames.deviceScreenRecord: "录制对方屏幕",
+            CrossDeviceToolNames.deviceSendFile: "发送文件到其他设备",
+            CrossDeviceToolNames.handoffToDevice: "跨设备接力对话",
+            CrossDeviceToolNames.delegateTo: "交给远端处理",
+            CrossDeviceToolNames.relaySendToDevice: "发送到其他设备",
+            CrossDeviceToolNames.relayListInbox: "查看跨端收件箱",
+            CrossDeviceToolNames.relayReceiveItem: "接收跨端内容",
         ]
-        return names[toolName] ?? toolName
+        if let mapped = names[toolName] {
+            return mapped
+        }
+        let friendly = ChatToolStepModel.friendlyToolTitle(toolName, executed: false)
+        if !friendly.hasPrefix("调用 ") {
+            return friendly
+        }
+        return "外部操作"
     }
 
     var systemImage: String {
+        if isCrossDeviceTool {
+            switch toolName {
+            case CrossDeviceToolNames.deviceScreenSnapshot: return "display"
+            case CrossDeviceToolNames.deviceScreenRecord: return "video"
+            case CrossDeviceToolNames.deviceSendFile, CrossDeviceToolNames.relaySendToDevice: return "doc.badge.arrow.up"
+            case CrossDeviceToolNames.handoffToDevice: return "arrow.triangle.branch"
+            default: return "laptopcomputer.and.iphone"
+            }
+        }
         if toolName.hasPrefix("calendar_") { return "calendar.badge.clock" }
         if toolName.hasPrefix("reminder_") { return "checklist" }
         if toolName.hasPrefix("notification_") { return "bell.badge" }

@@ -199,7 +199,9 @@ final class ChatKernelRunHost {
         recipeCatalogSnapshot: IOSDynamicToolCatalogSnapshot? = nil,
         phoneControlUserInitiated: Bool = false,
         runId: String = UUID().uuidString,
-        externallyManagedBackgroundExecution: Bool = false
+        externallyManagedBackgroundExecution: Bool = false,
+        transientInternalUserPrompt: String? = nil,
+        suppressTools: Bool = false
     ) {
         if isRunning {
             cancel()
@@ -251,6 +253,8 @@ final class ChatKernelRunHost {
             mcpEnabled: { [weak self] in self?.mcpEnabledForRun ?? false },
             bindings: bindings,
             fastFirstRound: bindings.isForegroundRouterRun(),
+            transientInternalUserPrompt: transientInternalUserPrompt,
+            suppressTools: suppressTools,
             isCurrentRun: { [weak self] in self?.currentRunId == runId },
             onPreparedUpload: { [weak self] provider, effectiveParams, messages in
                 try self?.refreshBackgroundHandoff(
@@ -1489,7 +1493,6 @@ final class ChatKernelRunHost {
             backgroundCoordinator.discardDurableResponse(runId: runId)
         }
         if terminalEvent == .generationCompleted {
-            uploadPreparation?.completeContinuity()
             backgroundExecution.updateProgress(
                 runId,
                 completed: reportsPhoneWorkProgress ? 0 : 4,

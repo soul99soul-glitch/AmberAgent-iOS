@@ -281,8 +281,8 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         )
         let handoffObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(handoffResult.utf8)) as? [String: Any])
         XCTAssertEqual(handoffObj["handoffId"] as? String, "hoff-99")
-        XCTAssertEqual(insertedCards.last?.kind, .handoff)
-        XCTAssertEqual(insertedCards.last?.payload.direction, "out")
+        // Spec §5.2: outgoing handoff no longer inserts a heavy `handoff:out` timeline card.
+        XCTAssertFalse(insertedCards.contains { $0.kind == .handoff })
     }
 
     func testScreenRelayStaysInToolOutputAcrossEventsPollingAndExplicitReceive() async throws {
@@ -675,7 +675,9 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertEqual(store.incomingHandoffs.count, 1)
         XCTAssertEqual(store.relayInboxItems.count, 1)
         XCTAssertEqual(store.recentCallReceipts.count, 1)
-        XCTAssertEqual(insertedCards.count, 4, "Each card is written once across retries and boundary replay")
+        // Spec §5.2: incoming pending handoffs are auto-continued/surfaced via top bar instead of projecting a timeline card.
+        XCTAssertEqual(insertedCards.count, 3, "Approval, file, and call result cards are each written once across retries and boundary replay")
+        XCTAssertFalse(insertedCards.contains { $0.kind == .handoff })
     }
 
     func testHandoffBuilderDropsNonUserAssistantRolesAndEnforcesLimits() {

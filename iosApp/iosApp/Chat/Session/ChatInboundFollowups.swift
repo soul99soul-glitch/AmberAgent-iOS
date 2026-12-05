@@ -146,6 +146,9 @@ extension ChatViewModel {
     func sendLiveInterjection(text: String) -> Bool {
         let run = currentRun
         let state = run.state
+        if let convId = state.conversationId?.toHexDashString() {
+            cancelPendingHandoffAutoGreet(for: convId)
+        }
         let background = IOSChatBackgroundGenerationCoordinator.shared
         let slot = focusedActiveTask
         let target = slot?.runId ?? state.conversationId.flatMap(background.activeRunId(conversationId:))

@@ -4,7 +4,7 @@ import XCTest
 
 @MainActor
 final class IOSRealtimeContinuityAndTopBarDockTests: XCTestCase {
-    func testContinuityStorePersistsRendersBoundedBlockAndConsumesOnce() {
+    func testContinuityStorePersistsAcrossTurnsEnforcesCapsAndPreventsDuplicateAutoGreet() {
         let suiteName = "test.continuity.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -28,42 +28,84 @@ final class IOSRealtimeContinuityAndTopBarDockTests: XCTestCase {
             activeTaskStatus: "running",
             activeTaskLabel: "运行单测"
         )
+        let continuityId1 = PendingCrossDeviceContinuityContext.handoffContinuityId("h-1")
         let ctx = PendingCrossDeviceContinuityContext(
+            continuityId: continuityId1,
+            sourceDeviceId: "mac-1",
             sourceDeviceName: "MacBook Pro",
             sourcePlatform: "macos",
             topicTitle: "优化顶栏动效",
             summary: "刚完成协议对齐",
+            pendingTask: "继续检查对比度",
             recentMessages: [
                 IOSHandoffRecentMessage(role: "user", text: "帮我改成 40pt 圆钮"),
                 IOSHandoffRecentMessage(role: "assistant", text: "已经按三档配色重构好了")
             ],
             continuity: packet,
-            createdAtMs: 1_766_000_000_000,
-            consumed: false
+            localAttachments: [
+                IOSCrossDeviceLocalAttachment(name: "spec.md", mimeType: "text/markdown", localPath: "/tmp/spec.md")
+            ],
+            acceptedAtMs: 1_766_000_000_000,
+            autoGreeted: false
         )
 
-        store.save(ctx, for: convId)
-        let pending = store.pending(for: convId)
-        XCTAssertNotNil(pending)
+        XCTAssertTrue(store.save(ctx, for: convId))
+        let active = store.active(for: convId)
+        XCTAssertNotNil(active)
 
-        let block = pending!.renderSystemContextBlock()
+        let block = active!.renderSystemContextBlock(compact: false)
         XCTAssertTrue(block.hasPrefix("<cross-device-continuity>"))
         XCTAssertTrue(block.hasSuffix("</cross-device-continuity>"))
+        XCTAssertLessThanOrEqual(block.count, PendingCrossDeviceContinuityContext.fullMaxChars)
         XCTAssertTrue(block.contains("MacBook Pro"))
         XCTAssertTrue(block.contains("&lt;script&gt;"))
         XCTAssertTrue(block.contains("xcodebuild"))
         XCTAssertTrue(block.contains("偏好原生液态玻璃"))
         XCTAssertTrue(block.contains("验证深色主题对比度"))
+        XCTAssertTrue(block.contains("/tmp/spec.md"))
 
-        var newer = ctx
-        newer.summary = "下一次接续"
-        store.save(newer, for: convId)
-        store.markConsumed(ctx, for: convId)
-        XCTAssertEqual(store.pending(for: convId), newer)
-        store.markConsumed(newer, for: convId)
-        XCTAssertNil(store.pending(for: convId))
-        store.save(newer, for: convId)
-        XCTAssertNil(store.pending(for: convId), "Replaying the same handoff must not arm another turn")
+        // Auto-greet fires at most once, blocks concurrent re-entry, and stays suppressed after restart.
+        XCTAssertTrue(store.beginAutoGreet(continuityId: continuityId1, for: convId))
+        XCTAssertFalse(store.beginAutoGreet(continuityId: continuityId1, for: convId), "In-flight lock must block duplicate greet")
+        store.completeAutoGreet(continuityId: continuityId1, for: convId, markGreeted: true)
+        XCTAssertFalse(store.beginAutoGreet(continuityId: continuityId1, for: convId), "Greeted handoff must not greet again")
+
+        // Simulate app restart with a brand new store instance reading same defaults: continuity remains active, autoGreeted remains true.
+        let restartedStore = IOSCrossDeviceContinuityStore(defaults: defaults)
+        XCTAssertEqual(restartedStore.active(for: convId)?.continuityId, continuityId1)
+        XCTAssertEqual(restartedStore.active(for: convId)?.autoGreeted, true)
+        XCTAssertFalse(restartedStore.beginAutoGreet(continuityId: continuityId1, for: convId))
+
+        // Re-saving the same continuityId is idempotent and does not reset autoGreeted.
+        XCTAssertFalse(restartedStore.save(ctx, for: convId))
+        XCTAssertEqual(restartedStore.active(for: convId)?.autoGreeted, true)
+
+        // A new handoff overwrites the old continuity record and arms a fresh auto-greet.
+        let continuityId2 = PendingCrossDeviceContinuityContext.handoffContinuityId("h-2")
+        let newer = PendingCrossDeviceContinuityContext(
+            continuityId: continuityId2,
+            sourceDeviceId: "android-1",
+            sourceDeviceName: "小米 15",
+            sourcePlatform: "android",
+            topicTitle: "新接力话题",
+            summary: String(repeating: "这是一段非常长的背景摘要内容，用于验证截断上限。", count: 80),
+            recentMessages: (1...8).map { IOSHandoffRecentMessage(role: "user", text: "消息 \($0) " + String(repeating: "很长内容", count: 40)) },
+            acceptedAtMs: 1_766_000_050_000,
+            autoGreeted: false
+        )
+        XCTAssertTrue(restartedStore.save(newer, for: convId))
+        XCTAssertEqual(restartedStore.active(for: convId)?.continuityId, continuityId2)
+        XCTAssertEqual(restartedStore.active(for: convId)?.autoGreeted, false)
+
+        let fullCapped = newer.renderSystemContextBlock(compact: false)
+        XCTAssertLessThanOrEqual(fullCapped.count, PendingCrossDeviceContinuityContext.fullMaxChars)
+        XCTAssertTrue(fullCapped.hasSuffix("</cross-device-continuity>"))
+
+        let compactCapped = newer.renderSystemContextBlock(compact: true)
+        XCTAssertLessThanOrEqual(compactCapped.count, PendingCrossDeviceContinuityContext.compactMaxChars)
+        XCTAssertTrue(compactCapped.hasSuffix("</cross-device-continuity>"))
+        XCTAssertFalse(compactCapped.contains("近期对话："))
+        XCTAssertFalse(compactCapped.contains("近期工具轨迹："))
     }
 
     func testContinuityAssemblerBuildsStructuredPacketAndCapsRecentMessages() {

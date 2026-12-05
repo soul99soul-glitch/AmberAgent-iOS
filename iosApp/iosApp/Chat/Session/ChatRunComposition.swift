@@ -342,6 +342,11 @@ extension ChatViewModel {
                         if terminalStatus != .completed {
                             self.cancelUnconsumedFollowups(for: taskSlot, state: state)
                         }
+                        self.handleAutoGreetSlotTerminal(
+                            taskSlot,
+                            terminalStatus: terminalStatus,
+                            finalMessages: finalMessages
+                        )
                         if let run = self.runRegistry.existingRun(for: state.conversationId),
                            run.state === state {
                             self.markTaskSlotTerminal(taskSlot, in: run)
@@ -354,6 +359,9 @@ extension ChatViewModel {
                             self.scheduleTerminalHostRelease(for: taskSlot, in: nil)
                             self.dequeueNextPendingTasksIfPossible()
                         }
+                    }
+                    if let conversationId {
+                        self.dispatchPendingHandoffAutoGreetIfIdle(for: conversationId)
                     }
                     self.observeYieldedChildResults(state: state, runId: runId)
                     if let conversationId {
@@ -426,7 +434,13 @@ extension ChatViewModel {
                 isForegroundRouterRun: { !state.isOrchestratedChild },
                 recordTaskToolActivity: { [weak self, weak taskSlot] name, input in
                     guard let self, let taskSlot, !taskSlot.isTerminal else { return }
-                    let title = ChatToolStepModel.activeProgressTitle(toolName: name, input: input)
+                    let title = ChatToolStepModel.crossDeviceActiveProgressTitle(
+                        toolName: name,
+                        input: input,
+                        resolveDeviceName: { id in
+                            MacGatewayStore.shared.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
+                        }
+                    ) ?? ChatToolStepModel.activeProgressTitle(toolName: name, input: input)
                     let stageChanged = taskSlot.activityStage != .runningTool
                     if stageChanged {
                         taskSlot.activityStage = .runningTool

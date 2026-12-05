@@ -502,15 +502,7 @@ extension MacGatewayStore {
                 isRetained: { $0.expiresAtMs > envelope.occurredAtMs },
                 orderBy: { $0.createdAtMs > $1.createdAtMs }
             )
-            if let inserter = activeCrossDeviceCardInserter {
-                let cardId = "handoff:in:\(item.id)"
-                var history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: envelope.occurredAtMs)
-                if history[cardId] == nil,
-                   await inserter(Self.makeIncomingHandoffCard(for: item, cardId: cardId), envelope.conversationId) {
-                    history[cardId] = item.expiresAtMs
-                    CrossDeviceInboxCardHistory.save(history, defaults: defaults, deviceId: connection.deviceId)
-                }
-            }
+            await processAutoAcceptIncomingHandoffsIfNeeded()
 
         case "handoff.deleted":
             guard let deleted = try? decoder.decode(CrossDeviceIdOnlyPayload.self, from: envelope.payloadData) else { return }
@@ -676,12 +668,15 @@ extension MacGatewayStore {
         }
     }
 
-    /// Phase 2 §1.3 (4): Applies an incoming `kind = "return_result"` handoff directly into the original
-    /// conversation as a `crossDeviceCard(kind: .result)`, downloads referenced attachments locally,
-    /// and deletes the cloud handoff item only after local persistence succeeds.
+    /// Phase 2 §1.3 (4) & 2026-12-05 smooth spec §5.2: Applies an incoming `kind = "return_result"` handoff
+    /// directly into the original conversation as an ordinary attributed assistant message (without card chrome
+    /// and without re-polishing human prose), downloads referenced attachments locally, and deletes the cloud
+    /// handoff item only after local persistence succeeds.
     @discardableResult
     func applyReturnResultHandoff(_ item: IOSHandoffItem) async -> Bool {
-        guard item.isReturnResult, let connection, let inserter = activeCrossDeviceCardInserter,
+        let assistantInserter = activeCrossDeviceAssistantMessageInserter
+        guard item.isReturnResult, let connection,
+              (assistantInserter != nil || activeCrossDeviceCardInserter != nil),
               item.pairingDeviceId == nil || item.pairingDeviceId == connection.deviceId,
               let targetClient = slot(for: item.endpointRole).client else { return false }
         let cardId = "handoff:return:\(item.id)"
@@ -701,22 +696,30 @@ extension MacGatewayStore {
             return false
         }
         var downloadedAttachments: [CrossDeviceCardAttachment] = []
+        var imageDataURLs: [String] = []
+        var nonImageAttachmentLines: [String] = []
         for message in item.resolvedMessages {
             for attachment in message.attachments ?? [] {
                 guard let full = try? await targetClient.getRelayItem(id: attachment.relayId),
                       !Task.isCancelled, client === targetClient,
                       let data = full.dataBase64.flatMap({ Data(base64Encoded: $0) }) ?? full.text.map({ Data($0.utf8) })
                 else { return false }
+                let mime = full.mimeType.isEmpty ? attachment.mimeType : full.mimeType
                 let path = Self.persistCrossDeviceMedia(
                     data: data,
-                    mimeType: full.mimeType.isEmpty ? attachment.mimeType : full.mimeType,
+                    mimeType: mime,
                     preferredName: full.filename ?? attachment.name
                 )
                 guard !path.isEmpty else { return false }
                 downloadedAttachments.append(.init(
-                    name: attachment.name, mimeType: attachment.mimeType, sizeBytes: Int64(data.count),
+                    name: attachment.name, mimeType: mime, sizeBytes: Int64(data.count),
                     relayId: attachment.relayId, localPath: path
                 ))
+                if mime.lowercased().hasPrefix("image/") {
+                    imageDataURLs.append("data:\(mime);base64,\(data.base64EncodedString())")
+                } else {
+                    nonImageAttachmentLines.append("[附带文件：\(attachment.name)（\(path)）]")
+                }
             }
         }
 
@@ -724,31 +727,50 @@ extension MacGatewayStore {
             .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let summaryText = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        let detailText = detailLines.isEmpty ? summaryText : detailLines.joined(separator: "\n\n")
+        var bodyParts: [String] = []
+        let primaryText = detailLines.isEmpty ? summaryText : detailLines.joined(separator: "\n\n")
+        if !primaryText.isEmpty {
+            bodyParts.append(primaryText)
+        }
+        bodyParts.append(contentsOf: nonImageAttachmentLines)
+        let finalText = bodyParts.joined(separator: "\n\n")
         let sourceName = item.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "另一台设备"
             : item.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let card = CrossDeviceCard(
-            kind: .result,
-            cardId: cardId,
-            sourceDeviceId: item.sourceDeviceId,
-            sourceDeviceName: sourceName,
-            title: item.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                ? item.title!
-                : "来自 \(sourceName) 的处理结果",
-            status: .done,
-            createdAt: item.createdAtMs,
-            payload: CrossDeviceCardPayload(
-                targetLabel: sourceName,
-                summary: summaryText.isEmpty ? String(detailText.prefix(160)) : summaryText,
-                detailText: detailText,
-                attachments: downloadedAttachments.isEmpty ? nil : downloadedAttachments
-            )
-        )
-
         guard !Task.isCancelled, client === targetClient else { return false }
-        guard await inserter(card, targetConvId) else { return false }
+        let persisted: Bool
+        if let assistantInserter {
+            persisted = await assistantInserter(
+                cardId,
+                finalText.isEmpty ? "已从 \(sourceName) 带回结果。" : finalText,
+                sourceName,
+                imageDataURLs,
+                targetConvId
+            )
+        } else if let inserter = activeCrossDeviceCardInserter {
+            let card = CrossDeviceCard(
+                kind: .result,
+                cardId: cardId,
+                sourceDeviceId: item.sourceDeviceId,
+                sourceDeviceName: sourceName,
+                title: item.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                    ? item.title!
+                    : "来自 \(sourceName) 的处理结果",
+                status: .done,
+                createdAt: item.createdAtMs,
+                payload: CrossDeviceCardPayload(
+                    targetLabel: sourceName,
+                    summary: summaryText.isEmpty ? String(primaryText.prefix(160)) : summaryText,
+                    detailText: primaryText,
+                    attachments: downloadedAttachments.isEmpty ? nil : downloadedAttachments
+                )
+            )
+            persisted = await inserter(card, targetConvId)
+        } else {
+            persisted = false
+        }
+        guard persisted else { return false }
 
         var updatedHistory = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: nowMs)
         updatedHistory[cardId] = max(item.expiresAtMs, nowMs + 900_000)

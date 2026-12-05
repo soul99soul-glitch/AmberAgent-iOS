@@ -3,15 +3,232 @@ import Foundation
 
 @MainActor
 extension ChatToolRuntime {
+    /// Aligns with Android `5222eb301`: in full autonomous mode (`effectiveHighRiskAutoApproveEnabled`)
+    /// inside a normal (non-subagent) user turn, the 7 unified cross-device tools (plus legacy relay send)
+    /// targeting the user's own paired devices auto-approve without prompting while keeping H-01 egress
+    /// authorization intact. Cautious, Standard, SubAgent, and unpaired targets still require approval.
+    nonisolated static func isPairedCrossDeviceTarget(
+        toolName: String,
+        arguments: String,
+        pairedDeviceIds: Set<String>,
+        hasMacConnection: Bool,
+        hasCloudConnection: Bool,
+        originDeviceId: String? = nil,
+        originConversationId: String? = nil
+    ) -> Bool {
+        let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] ?? [:]
+        func optStr(_ keys: String...) -> String? {
+            for key in keys {
+                if let raw = args[key] as? String {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { return trimmed }
+                }
+            }
+            return nil
+        }
+        let hasPaired = !pairedDeviceIds.isEmpty
+        func isKnownPairedDevice(_ id: String) -> Bool {
+            pairedDeviceIds.contains(id)
+        }
+        switch toolName {
+        case CrossDeviceToolNames.deviceList:
+            return hasCloudConnection || hasMacConnection || hasPaired
+        case CrossDeviceToolNames.delegateTo:
+            switch optStr("target")?.lowercased() {
+            case "mac":
+                return hasMacConnection || hasPaired
+            case "cloud":
+                return hasCloudConnection
+            default:
+                return false
+            }
+        case CrossDeviceToolNames.deviceCall,
+             CrossDeviceToolNames.deviceSendFile:
+            guard let deviceId = optStr("deviceId") else { return false }
+            return isKnownPairedDevice(deviceId)
+        case CrossDeviceToolNames.handoffToDevice:
+            let kind = optStr("kind")?.lowercased()
+            if kind == "return_result" {
+                guard let origDev = originDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !origDev.isEmpty,
+                      let origConv = originConversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !origConv.isEmpty else {
+                    return false
+                }
+                return isKnownPairedDevice(origDev)
+            }
+            if let explicitId = optStr("deviceId") {
+                return isKnownPairedDevice(explicitId)
+            }
+            return pairedDeviceIds.count == 1
+        case CrossDeviceToolNames.deviceScreenSnapshot,
+             CrossDeviceToolNames.deviceScreenRecord:
+            if let explicitId = optStr("deviceId") {
+                return isKnownPairedDevice(explicitId)
+            }
+            return hasCloudConnection || hasMacConnection || hasPaired
+        case CrossDeviceToolNames.relaySendToDevice:
+            if let explicitId = optStr("deviceId", "targetDeviceId", "target_device_id") {
+                return isKnownPairedDevice(explicitId)
+            }
+            let rawPlatform = optStr("targetPlatform", "target_platform")?.lowercased()
+            let knownPlatforms: Set<String> = ["ios", "iphone", "ipad", "mac", "macos", "osx", "darwin", "android", "harmony", "harmonyos", "ohos", "cloud"]
+            return (rawPlatform == nil || knownPlatforms.contains(rawPlatform!)) && (hasCloudConnection || hasMacConnection || hasPaired)
+        default:
+            return false
+        }
+    }
+
+    func shouldAutoApproveCrossDeviceTool(
+        toolName: String,
+        arguments: String,
+        conversationId: String?,
+        isOrchestratedChild: Bool,
+        store: MacGatewayStore = .shared
+    ) -> Bool {
+        guard effectiveHighRiskAutoApproveEnabled, !isOrchestratedChild else { return false }
+        var pairedIds = Set(store.pairedDevicesCapabilities.map(\.deviceId))
+        if let selfId = store.connection?.deviceId {
+            pairedIds.remove(selfId)
+        }
+        if let macId = store.macSlot?.connection?.deviceId, !macId.isEmpty {
+            pairedIds.insert(macId)
+        }
+        let origin = conversationId.flatMap { IOSHandoffOriginStore.origin(for: $0) }
+        return Self.isPairedCrossDeviceTarget(
+            toolName: toolName,
+            arguments: arguments,
+            pairedDeviceIds: pairedIds,
+            hasMacConnection: store.hasMacConnection || store.pairedDevicesCapabilities.contains(where: { $0.platform.lowercased().contains("mac") }),
+            hasCloudConnection: store.hasCloudConnection,
+            originDeviceId: origin?.sourceDeviceId,
+            originConversationId: origin?.sourceConversationId
+        )
+    }
+
+    static func humanizedCrossDeviceApprovalPreview(
+        toolName: String,
+        arguments: String,
+        targetDeviceName: String?
+    ) -> String {
+        let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] ?? [:]
+        func optStr(_ keys: String...) -> String? {
+            for key in keys {
+                if let raw = args[key] as? String {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { return trimmed }
+                }
+            }
+            return nil
+        }
+        let target = targetDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank ?? "已配对设备"
+        var lines: [String] = []
+        switch toolName {
+        case CrossDeviceToolNames.handoffToDevice:
+            let kind = optStr("kind")?.lowercased()
+            lines.append("目标设备：\(target)")
+            lines.append(kind == "return_result" ? "方式：把当前处理结果与附件带回原对话" : "方式：把当前对话背景接力到对方继续")
+            if let pending = optStr("pendingTask") {
+                lines.append("待继续：\(String(pending.prefix(120)))")
+            }
+        case CrossDeviceToolNames.delegateTo:
+            let rawTarget = optStr("target")?.lowercased()
+            let label = rawTarget == "mac" ? "Mac" : (rawTarget == "cloud" ? "Amber 云端" : target)
+            lines.append("执行终端：\(label)")
+            if let task = optStr("task") {
+                lines.append("任务内容：\(String(task.prefix(160)))")
+            }
+        case CrossDeviceToolNames.deviceCall:
+            let subTool = optStr("tool") ?? ""
+            lines.append("目标设备：\(target)")
+            lines.append("操作：\(CrossDeviceCapabilityDisplay.humanLabel(for: subTool))")
+            if let inner = args["arguments"] as? [String: Any] {
+                for key in ["task", "prompt", "url", "path", "text", "query"] {
+                    if let val = inner[key] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        lines.append("内容：\(String(val.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140)))")
+                        break
+                    }
+                }
+            }
+        case CrossDeviceToolNames.deviceScreenSnapshot:
+            lines.append("目标设备：\(target)")
+            lines.append("操作：截取一张当前屏幕画面")
+        case CrossDeviceToolNames.deviceScreenRecord:
+            lines.append("目标设备：\(target)")
+            if let seconds = (args["durationSeconds"] as? NSNumber)?.intValue, seconds > 0 {
+                lines.append("操作：录制对方屏幕（约 \(seconds) 秒）")
+            } else {
+                lines.append("操作：录制对方屏幕画面")
+            }
+        case CrossDeviceToolNames.deviceSendFile:
+            lines.append("目标设备：\(target)")
+            if let path = optStr("path") {
+                lines.append("文件：\((path as NSString).lastPathComponent)")
+            } else {
+                lines.append("操作：发送对话附件")
+            }
+        case CrossDeviceToolNames.relaySendToDevice:
+            lines.append("目标设备：\(target)")
+            if let filename = optStr("filename") {
+                lines.append("文件：\(filename)")
+            } else if let path = optStr("path") {
+                lines.append("文件：\((path as NSString).lastPathComponent)")
+            } else {
+                lines.append("操作：发送内容到另一台设备")
+            }
+        default:
+            lines.append("目标设备：\(target)")
+            lines.append("操作：\(ChatToolStepModel.friendlyToolTitle(toolName, executed: false))")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     func egressApprovalRequest(for tool: UIMessagePart.Tool, conversationId: String?) -> McpToolApprovalRequest? {
         let resolved = resolveCrossDeviceEgressTarget(toolName: tool.toolName, arguments: tool.input, conversationId: conversationId)
         guard let grant = CrossDeviceEgressAuthorization(name: tool.toolName, arguments: tool.input, conversationId: conversationId,
             target: resolved.deviceId, targetConversationId: resolved.targetConversationId,
             pairingDeviceId: MacGatewayStore.shared.connection?.deviceId) else { return nil }
-        return McpToolApprovalRequest(id: UUID().uuidString, serverName: "local", toolName: tool.toolName,
-            argumentsPreview: ChatToolCallParsing.truncatedMcpArguments(ChatToolCallParsing.jsonObject(tool.input)),
+        return McpToolApprovalRequest(
+            id: UUID().uuidString,
+            serverName: "跨设备协作",
+            toolName: tool.toolName,
+            argumentsPreview: Self.humanizedCrossDeviceApprovalPreview(
+                toolName: tool.toolName,
+                arguments: tool.input,
+                targetDeviceName: resolved.displayName
+            ),
             reason: CrossDeviceToolNames.egressApprovalReason(for: tool.toolName, arguments: tool.input, targetDeviceName: resolved.displayName),
-            egressAuthorization: grant)
+            egressAuthorization: grant
+        )
+    }
+
+    func crossDeviceSingleApprovalRequest(for tool: UIMessagePart.Tool, conversationId: String?) -> McpToolApprovalRequest {
+        let args = (try? JSONSerialization.jsonObject(with: Data(tool.input.utf8))) as? [String: Any] ?? [:]
+        let rawDeviceId = ((args["deviceId"] as? String) ?? (args["targetDeviceId"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceName = rawDeviceId.flatMap { id in
+            MacGatewayStore.shared.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
+        } ?? "已配对设备"
+        let reason: String = switch tool.toolName {
+        case CrossDeviceToolNames.deviceScreenSnapshot:
+            "需要查看 \(deviceName) 的当前屏幕画面，请确认是否继续。"
+        case CrossDeviceToolNames.deviceScreenRecord:
+            "需要录制 \(deviceName) 的屏幕画面，请确认是否继续。"
+        case CrossDeviceToolNames.deviceSendFile, CrossDeviceToolNames.relaySendToDevice:
+            "需要将本地文件发送到 \(deviceName)，请确认是否继续。"
+        default:
+            "需要在 \(deviceName) 上执行跨设备操作，请确认是否继续。"
+        }
+        return McpToolApprovalRequest(
+            id: ChatToolCallParsing.requestId(for: tool),
+            serverName: "跨设备协作",
+            toolName: tool.toolName,
+            argumentsPreview: Self.humanizedCrossDeviceApprovalPreview(
+                toolName: tool.toolName,
+                arguments: tool.input,
+                targetDeviceName: deviceName
+            ),
+            reason: reason
+        )
     }
 
     private func resolveCrossDeviceEgressTarget(

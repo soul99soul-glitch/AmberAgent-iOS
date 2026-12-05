@@ -235,14 +235,153 @@ struct ChatToolDetailSheet: View {
         DisclosureGroup("调用详情") { toolSections }
     }
 
+    struct HumanDetailField: Equatable {
+        let label: String
+        let value: String
+    }
+
+    static func humanizedParameterLines(
+        toolName: String,
+        rawInput: String,
+        resolveDeviceName: (String) -> String? = { _ in nil }
+    ) -> [HumanDetailField] {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            if !trimmed.isEmpty && !trimmed.hasPrefix("{") && !trimmed.hasPrefix("[") {
+                return [HumanDetailField(label: "内容", value: String(trimmed.prefix(240)))]
+            }
+            return []
+        }
+
+        func optStr(_ dict: [String: Any], _ keys: String...) -> String? {
+            for key in keys {
+                if let s = dict[key] as? String {
+                    let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty { return t }
+                }
+            }
+            return nil
+        }
+
+        var fields: [HumanDetailField] = []
+        if let deviceId = optStr(obj, "deviceId", "targetDeviceId", "target_device_id") {
+            let name = resolveDeviceName(deviceId)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+                ?? optStr(obj, "deviceName", "targetDeviceName")
+                ?? "已配对设备"
+            fields.append(HumanDetailField(label: "目标设备", value: name))
+        } else if let target = optStr(obj, "target") {
+            let label = target.lowercased() == "mac" ? "Mac" : (target.lowercased() == "cloud" ? "Amber 云端" : target)
+            fields.append(HumanDetailField(label: "目标", value: label))
+        } else if let platform = optStr(obj, "targetPlatform", "target_platform") {
+            fields.append(HumanDetailField(label: "目标平台", value: CrossDeviceCapabilityDisplay.platformName(platform)))
+        }
+
+        if let subTool = optStr(obj, "tool") {
+            let human = CrossDeviceCapabilityDisplay.humanLabel(for: subTool)
+            fields.append(HumanDetailField(label: "操作", value: human == subTool ? "执行设备操作" : human))
+        }
+        if let kind = optStr(obj, "kind"), toolName == CrossDeviceToolNames.handoffToDevice {
+            fields.append(HumanDetailField(label: "方式", value: kind.lowercased() == "return_result" ? "把结果带回原对话" : "继续当前对话"))
+        }
+        if let task = optStr(obj, "task", "pendingTask", "objective", "prompt") {
+            fields.append(HumanDetailField(label: "任务", value: String(task.prefix(240))))
+        }
+        if let query = optStr(obj, "query", "q", "keyword") {
+            fields.append(HumanDetailField(label: "关键词", value: String(query.prefix(200))))
+        }
+        if let url = optStr(obj, "url", "link") {
+            fields.append(HumanDetailField(label: "链接", value: String(url.prefix(200))))
+        }
+        if let path = optStr(obj, "path", "filePath", "filename") {
+            fields.append(HumanDetailField(label: "文件", value: (path as NSString).lastPathComponent))
+        }
+        if let title = optStr(obj, "title", "name") {
+            fields.append(HumanDetailField(label: "名称", value: String(title.prefix(160))))
+        }
+        if let text = optStr(obj, "text", "message", "content") {
+            fields.append(HumanDetailField(label: "内容", value: String(text.prefix(240))))
+        }
+        if let seconds = (obj["durationSeconds"] as? NSNumber)?.intValue, seconds > 0 {
+            fields.append(HumanDetailField(label: "时长", value: "\(seconds) 秒"))
+        }
+        if let nested = obj["arguments"] as? [String: Any] {
+            for (k, label) in [("task", "任务"), ("prompt", "说明"), ("url", "链接"), ("path", "文件"), ("query", "关键词"), ("text", "内容")] {
+                if let val = nested[k] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let display = k == "path" ? (val as NSString).lastPathComponent : String(val.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+                    if !fields.contains(where: { $0.label == label && $0.value == display }) {
+                        fields.append(HumanDetailField(label: label, value: display))
+                    }
+                }
+            }
+        }
+        return fields
+    }
+
+    static func humanizedOutputSummary(
+        toolName: String,
+        rawOutput: String,
+        failureReason: String?
+    ) -> String {
+        if let failure = failureReason?.trimmingCharacters(in: .whitespacesAndNewlines), !failure.isEmpty {
+            return failure
+        }
+        let trimmed = rawOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
+           let data = trimmed.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) {
+            if let dict = parsed as? [String: Any] {
+                for key in ["detailText", "reply", "answer", "summary", "message", "text", "output", "reason"] {
+                    if let s = dict[key] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+                if let nested = dict["result"] as? [String: Any] {
+                    for key in ["detailText", "reply", "answer", "summary", "message", "text", "output"] {
+                        if let s = nested[key] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            return s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    }
+                }
+                if let errorDict = dict["error"] as? [String: Any],
+                   let errMsg = errorDict["message"] as? String, !errMsg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return errMsg.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if dict["ok"] as? Bool == false {
+                    return "操作未能完成。"
+                }
+                if let status = (dict["status"] as? String)?.lowercased() {
+                    switch status {
+                    case "pending": return "已发出请求，等待对方完成。"
+                    case "failed", "error", "denied": return "操作未能完成。"
+                    case "completed", "done", "ok": return "操作已完成。"
+                    default: break
+                    }
+                }
+                return "操作已完成。"
+            }
+            if let arr = parsed as? [[String: Any]] {
+                if toolName == CrossDeviceToolNames.deviceList {
+                    let names = arr.compactMap { $0["name"] as? String }.filter { !$0.isEmpty }
+                    if names.isEmpty { return "当前没有在线的已配对设备。" }
+                    return "已查到 \(names.count) 台设备：\(names.joined(separator: "、"))"
+                }
+                return "已返回 \(arr.count) 条结果。"
+            }
+            return "操作已完成。"
+        }
+        return trimmed
+    }
+
     @ViewBuilder private var toolSections: some View {
-        section("工具") {
-            Text(tool.toolName.isEmpty || tool.toolName == VoiceCallTool.name ? localizedFriendlyName : tool.toolName)
-                .font(.system(.footnote, design: .monospaced))
-                .foregroundStyle(AmberTheme.muted)
+        section("操作") {
+            Text(localizedFriendlyName)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(AmberTheme.foreground)
                 .lineLimit(nil)
                 .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
         }
         let parametersSource: String = {
             if IOSProviderConfigToolCatalog.toolNames.contains(tool.toolName) {
@@ -256,12 +395,37 @@ struct ChatToolDetailSheet: View {
             }
             return tool.input
         }()
-        if let pretty = Self.prettyJSON(parametersSource) {
-            section("参数") { codeBlock(pretty) }
+        let humanParams = Self.humanizedParameterLines(
+            toolName: tool.toolName,
+            rawInput: parametersSource,
+            resolveDeviceName: { id in
+                MacGatewayStore.shared.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
+            }
+        )
+        if !humanParams.isEmpty {
+            section("内容") {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(humanParams.enumerated()), id: \.offset) { _, field in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text("\(field.label)：")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(AmberTheme.muted)
+                            Text(field.value)
+                                .font(.footnote)
+                                .foregroundStyle(AmberTheme.foreground2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
         }
         section("结果") {
             if !executed {
-                statusLine("尚未执行或无返回")
+                statusLine("正在处理中…")
             } else {
                 if let notice = webMountUncertainNotice {
                     Label(notice, systemImage: "arrow.clockwise.circle")
@@ -269,7 +433,21 @@ struct ChatToolDetailSheet: View {
                         .foregroundStyle(AmberTheme.accent)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if !storedOutputText.isEmpty { codeBlock(storedOutputText) }
+                let summary = Self.humanizedOutputSummary(
+                    toolName: tool.toolName,
+                    rawOutput: storedOutputText,
+                    failureReason: outputFailureReason
+                )
+                if !summary.isEmpty {
+                    Text(summary)
+                        .font(.footnote)
+                        .foregroundStyle(outputFailureReason != nil ? AmberTheme.accentRed : AmberTheme.foreground2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
                 ForEach(Array(outputImages.enumerated()), id: \.offset) { _, img in
                     AsyncImage(url: Self.imageURL(from: img.url)) { image in
                         image.resizable().scaledToFit()
@@ -279,8 +457,8 @@ struct ChatToolDetailSheet: View {
                     .frame(maxWidth: .infinity)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                if storedOutputText.isEmpty && outputImages.isEmpty {
-                    statusLine("(无文本结果)")
+                if summary.isEmpty && outputImages.isEmpty {
+                    statusLine("已完成")
                 }
             }
         }
@@ -643,8 +821,15 @@ struct ChatToolDetailSheet: View {
                     ? "Remote SSH 作业控制"
                     : "终端作业控制")
         }
-        if tool.toolName.isEmpty { return "工具调用" }
-        return tool.toolName
+        if CrossDeviceToolNames.allToolNames.contains(tool.toolName) {
+            return McpToolApprovalRequest.displayName(for: tool.toolName)
+        }
+        if tool.toolName.isEmpty { return "工具操作" }
+        let friendly = ChatToolStepModel.friendlyToolTitle(tool.toolName, executed: executed)
+        if !friendly.hasPrefix("调用 ") {
+            return friendly
+        }
+        return "工具操作"
     }
 
     @ViewBuilder private func section<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {

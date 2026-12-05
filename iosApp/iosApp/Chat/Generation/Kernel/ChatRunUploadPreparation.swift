@@ -16,6 +16,8 @@ final class ChatRunUploadPreparation {
     let mcpEnabled: () -> Bool
     let bindings: ChatGenerationBindings
     let fastFirstRound: Bool
+    let transientInternalUserPrompt: String?
+    let suppressTools: Bool
     let isCurrentRun: () -> Bool
     let onPreparedUpload: (ProviderSetting, TextGenerationParams, [UIMessage]) throws -> Void
     var requirement: IOSGenerativeUiRequirement = .none
@@ -23,8 +25,6 @@ final class ChatRunUploadPreparation {
     var retryIssue: String?
     private var uploadRoundIndex = 0
     private var recallWarmup: (userID: String?, task: Task<Void, Never>)?
-    private let continuity: PendingCrossDeviceContinuityContext?
-    private var didPrepareContinuity = false
 
     init(
         runId: String,
@@ -34,6 +34,8 @@ final class ChatRunUploadPreparation {
         mcpEnabled: @escaping () -> Bool,
         bindings: ChatGenerationBindings,
         fastFirstRound: Bool = false,
+        transientInternalUserPrompt: String? = nil,
+        suppressTools: Bool = false,
         isCurrentRun: @escaping () -> Bool,
         onPreparedUpload: @escaping (ProviderSetting, TextGenerationParams, [UIMessage]) throws -> Void
     ) {
@@ -44,16 +46,10 @@ final class ChatRunUploadPreparation {
         self.mcpEnabled = mcpEnabled
         self.bindings = bindings
         self.fastFirstRound = fastFirstRound
+        self.transientInternalUserPrompt = transientInternalUserPrompt
+        self.suppressTools = suppressTools
         self.isCurrentRun = isCurrentRun
         self.onPreparedUpload = onPreparedUpload
-        self.continuity = conversationId.flatMap {
-            IOSCrossDeviceContinuityStore.shared.pending(for: $0.toHexDashString())
-        }
-    }
-
-    func completeContinuity() {
-        guard didPrepareContinuity, let continuity, let conversationId else { return }
-        IOSCrossDeviceContinuityStore.shared.markConsumed(continuity, for: conversationId.toHexDashString())
     }
 
     func cancelRecallWarmup() {
@@ -68,10 +64,14 @@ final class ChatRunUploadPreparation {
     ) -> [UIMessage] {
         let withRuntime = bindings.messagesByInjectingRuntimeContextForRun?(messages, mcpEnabled(), memoryRecallOverride, recordRuleHits)
             ?? bindings.messagesByInjectingRuntimeContext(messages)
-        guard let continuity else { return withRuntime }
+        guard let conversationId,
+              let activeContinuity = IOSCrossDeviceContinuityStore.shared.active(for: conversationId.toHexDashString()) else {
+            return withRuntime
+        }
+        let isCompacted = IOSContextCompactionCoordinator.shared.hasCompletedCompaction(conversationId: conversationId)
         return [PromptTranscript.shared.sectionMessage(
             name: "crossDeviceContinuity",
-            text: continuity.renderSystemContextBlock()
+            text: activeContinuity.renderSystemContextBlock(compact: isCompacted)
         )] + withRuntime
     }
 
@@ -97,19 +97,20 @@ final class ChatRunUploadPreparation {
         let isFastFirstUpload = fastFirstRound && uploadRoundIndex == 0
         uploadRoundIndex += 1
         let effectiveParams = params.replacingTools(
-            toolExposureBridge.visibleTools()
+            suppressTools ? [] : toolExposureBridge.visibleTools()
         )
         let plan = IOSGenerativeUiRequestPolicy.plan(
             setting: settings.agentRuntime.generativeUi,
             messages: messages,
             params: effectiveParams,
-            suppressForMiniApp: settings.agentRuntime.miniApp.enabled
-                && ChatRuntimeContextBuilder.miniAppTurnContext(in: messages) != nil
+            suppressForMiniApp: suppressTools
+                || (settings.agentRuntime.miniApp.enabled
+                    && ChatRuntimeContextBuilder.miniAppTurnContext(in: messages) != nil)
         )
         if !fallbackAttempted {
             requirement = plan.requirement
         }
-        let requestMessages: [UIMessage]
+        var requestMessages: [UIMessage]
         if let issue = retryIssue {
             requestMessages = IOSGenerativeUiRequestPolicy.retryMessages(
                 plan.uploadMessages,
@@ -118,6 +119,10 @@ final class ChatRunUploadPreparation {
             )
         } else {
             requestMessages = plan.uploadMessages
+        }
+        if let transientPrompt = transientInternalUserPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !transientPrompt.isEmpty {
+            requestMessages.append(UIMessage.companion.user(prompt: transientPrompt))
         }
         // 记忆候选只依赖本轮 canonical 用户输入；尽早启动，使网络等待与
         // 压缩、上下文投影、图片准备重叠。本轮选择仍只在注入前读取一次。
@@ -330,7 +335,6 @@ final class ChatRunUploadPreparation {
         // 召回标记(P2-b):不 force,去抖生效(CG-C :2049-2050)。
         bindings.recordMemoryUsage(selectedMemoryIds, false)
         try onPreparedUpload(provider, effectiveParams, finalUploadMessages)
-        didPrepareContinuity = continuity != nil
         completedFastFirstUpload = true
         return finalUploadMessages
     }

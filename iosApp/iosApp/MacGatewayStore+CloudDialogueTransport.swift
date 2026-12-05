@@ -948,8 +948,10 @@ extension MacGatewayStore {
                !event.topicId.isEmpty, sub.receipt?.topicId == event.topicId { return true }
             return false
         }
+        let assistantInserter = activeCrossDeviceAssistantMessageInserter
+        let cardInserter = inserterOverride ?? activeCrossDeviceCardInserter ?? MacGatewayStore.shared.activeCrossDeviceCardInserter
         guard let matchingSubmission, let conversationId = matchingSubmission.conversationId, !conversationId.isEmpty,
-              let inserter = inserterOverride ?? activeCrossDeviceCardInserter ?? MacGatewayStore.shared.activeCrossDeviceCardInserter else {
+              (inserterOverride != nil || assistantInserter != nil || cardInserter != nil) else {
             return false
         }
         let dedupeKey = "\(endpointRole.rawValue):\(matchingSubmission.requestId)"
@@ -986,7 +988,42 @@ extension MacGatewayStore {
         )
         let currentClient = client
         Task { @MainActor in
-            let saved = await inserter(card, conversationId)
+            let saved: Bool
+            if let inserterOverride {
+                saved = await inserterOverride(card, conversationId)
+            } else if let assistantInserter {
+                var textParts: [String] = []
+                if !detail.isEmpty {
+                    textParts.append(detail)
+                } else if rawAttachments.isEmpty {
+                    textParts.append(status == .failed ? "\(targetLabel)未能完成这项任务。" : "\(targetLabel)已完成这项任务。")
+                }
+                var imageDataURLs: [String] = []
+                for att in rawAttachments {
+                    if att.mimeType.lowercased().hasPrefix("image/"),
+                       let relayId = att.relayId, !relayId.isEmpty,
+                       let currentClient,
+                       let full = try? await currentClient.getRelayItem(id: relayId),
+                       let b64 = full.dataBase64, !b64.isEmpty {
+                        let mime = full.mimeType.isEmpty ? att.mimeType : full.mimeType
+                        imageDataURLs.append("data:\(mime);base64,\(b64)")
+                    } else {
+                        textParts.append("[附带文件：\(att.filename ?? "附件")]")
+                    }
+                }
+                guard client === currentClient else { return }
+                saved = await assistantInserter(
+                    "result:\(dedupeKey)",
+                    textParts.joined(separator: "\n\n"),
+                    targetLabel,
+                    imageDataURLs,
+                    conversationId
+                )
+            } else if let cardInserter {
+                saved = await cardInserter(card, conversationId)
+            } else {
+                saved = false
+            }
             guard client === currentClient else { return }
             if saved {
                 retryDelegatedResults.removeValue(forKey: dedupeKey)

@@ -1246,26 +1246,7 @@ enum IOSRelayToolService {
                 let targetName = targetDeviceId.flatMap { id in
                     store.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
                 } ?? "其他设备"
-                let card = CrossDeviceCard(
-                    kind: .handoff,
-                    cardId: "handoff:out:\(created.id)",
-                    sourceDeviceId: targetDeviceId ?? "",
-                    sourceDeviceName: targetName,
-                    title: kind == "return_result" ? "已把结果带回 \(targetName)" : request.title,
-                    status: .done,
-                    createdAt: created.createdAtMs,
-                    payload: CrossDeviceCardPayload(
-                        summary: request.summary,
-                        handoffId: created.id,
-                        direction: "out",
-                        messageCount: request.messages.count,
-                        pendingTask: request.pendingTask
-                    )
-                )
-                if let resolvedInserter {
-                    _ = await resolvedInserter(card, conversationId)
-                }
-                return encodeJSON(["handoffId": created.id, "kind": kind])
+                return encodeJSON(["ok": true, "handoffId": created.id, "kind": kind, "targetDeviceName": targetName])
 
             case IOSRelayToolCatalog.delegateToToolName:
                 guard let rawTarget = (args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -1299,33 +1280,17 @@ enum IOSRelayToolService {
                 }
                 switch execResult {
                 case .success(let outcome):
-                    let card = CrossDeviceCard(
-                        kind: .result,
-                        cardId: outcome.deviceCallId.map { "device-call:\($0)" }
-                            ?? "result:\(rawTarget):\(outcome.requestId ?? outcome.workItemId ?? UUID().uuidString.lowercased())",
-                        sourceDeviceId: rawTarget,
-                        sourceDeviceName: targetLabel,
-                        title: String(task.prefix(60)),
-                        status: outcome.status,
-                        createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
-                        payload: CrossDeviceCardPayload(
-                            targetLabel: targetLabel,
-                            summary: outcome.summary,
-                            detailText: outcome.detailText,
-                            attachments: outcome.attachments.isEmpty ? nil : outcome.attachments
-                        )
-                    )
-                    if let resolvedInserter {
-                        _ = await resolvedInserter(card, conversationId)
-                    }
+                    let messageKey = outcome.deviceCallId.map { "device-call:\($0)" }
+                        ?? "result:\(rawTarget):\(outcome.requestId ?? outcome.workItemId ?? UUID().uuidString.lowercased())"
                     return encodeJSON([
                         "ok": outcome.status != .failed,
                         "target": rawTarget,
+                        "targetLabel": targetLabel,
                         "status": outcome.status.rawValue,
                         "summary": outcome.summary,
                         "detailText": outcome.detailText,
                         "workItemId": outcome.workItemId ?? "",
-                        "cardId": card.cardId
+                        "messageKey": messageKey
                     ])
                 case .failure(let error):
                     return encodeJSON(["ok": false, "error": "delegate_failed", "message": error.localizedDescription])

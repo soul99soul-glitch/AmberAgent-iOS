@@ -33,11 +33,53 @@ struct IOSPendingApprovalItem: Codable, Equatable, Sendable, Identifiable {
     }
 
     var displayToolName: String {
-        toolName == "screen.record" ? "录制屏幕" : toolName
+        let trimmed = toolName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "跨设备操作" }
+        if trimmed == "screen.record" || trimmed == CrossDeviceToolNames.deviceScreenRecord {
+            return "录制屏幕"
+        }
+        if trimmed == "screen.snapshot" || trimmed == CrossDeviceToolNames.deviceScreenSnapshot {
+            return "查看屏幕"
+        }
+        let mapped = CrossDeviceCapabilityDisplay.humanLabel(for: trimmed)
+        if mapped != trimmed {
+            return mapped
+        }
+        let friendly = ChatToolStepModel.friendlyToolTitle(trimmed, executed: false)
+        if !friendly.hasPrefix("调用 ") {
+            return friendly
+        }
+        return "跨设备操作"
     }
+
     var displayDetail: String {
-        if let question { return question }
-        return toolName == "screen.record" ? (detail.components(separatedBy: " · ").first ?? detail) : detail
+        if let question = question?.trimmingCharacters(in: .whitespacesAndNewlines), !question.isEmpty {
+            return question
+        }
+        let raw = toolName == "screen.record"
+            ? (detail.components(separatedBy: " · ").first ?? detail)
+            : detail
+        return Self.humanizedApprovalDetail(raw, toolName: toolName)
+    }
+
+    private static func humanizedApprovalDetail(_ raw: String, toolName: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "请求执行一项跨设备操作，请确认是否批准。" }
+        if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
+           let data = trimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for key in ["summary", "reason", "task", "message", "command", "path", "url", "title"] {
+                if let val = obj[key] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return String(val.trimmingCharacters(in: .whitespacesAndNewlines).prefix(220))
+                }
+            }
+            return "请求执行一项跨设备操作，请确认是否批准。"
+        }
+        let stripped = trimmed
+            .replacingOccurrences(of: "\(toolName):", with: "")
+            .replacingOccurrences(of: "\(toolName) ", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? "请求执行一项跨设备操作，请确认是否批准。" : stripped
     }
     var isAskUser: Bool { kind == "ask_user" }
     var isHighRiskOrL3: Bool { highRisk || riskLevel.uppercased() == "L3" }
@@ -667,8 +709,31 @@ extension MacGatewayStore {
                 guard self.client === client, !Task.isCancelled else { return }
                 _ = await applyReturnResultHandoff(item)
             }
+            await processAutoAcceptIncomingHandoffsIfNeeded()
         } catch {
             _ = forgetIfRevoked(error, for: client)
+        }
+    }
+
+    /// Automatically accepts incoming explicit handoffs directly into the active conversation without
+    /// requiring manual refresh or tap (covering chat view, other views, and background-to-foreground resume).
+    func processAutoAcceptIncomingHandoffsIfNeeded() async {
+        guard let acceptor = activeIncomingHandoffAutoAcceptor else {
+            return
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        let candidates = incomingHandoffs
+            .filter { !$0.isReturnResult && $0.expiresAtMs > nowMs }
+            .sorted { $0.createdAtMs < $1.createdAtMs }
+        for item in candidates {
+            guard !Task.isCancelled else { return }
+            guard autoAcceptingHandoffIds.insert(item.id).inserted else { continue }
+            defer { autoAcceptingHandoffIds.remove(item.id) }
+            let accepted = await acceptor(item)
+            if accepted {
+                _ = await dismissIncomingHandoff(item)
+                incomingHandoffs.removeAll { $0.id == item.id }
+            }
         }
     }
 
@@ -886,30 +951,99 @@ extension MacGatewayStore {
     func writeBackCrossDeviceCall(_ receipt: CrossDeviceInboxCallReceipt, now: Int64) async -> Bool {
         guard receipt.status != "pending", let connection, let client,
               let owner = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)[receipt.callId] else { return true }
-        guard let inserter = activeCrossDeviceCardInserter,
-              callWritebacksInFlight.insert(receipt.callId).inserted else { return false }
+        guard callWritebacksInFlight.insert(receipt.callId).inserted else { return false }
         defer { callWritebacksInFlight.remove(receipt.callId) }
 
         let response = CrossDeviceCallResponse(callId: receipt.callId, status: receipt.status, result: receipt.result, error: receipt.error)
         if owner.tool == "screen.record", receipt.status == "completed" {
-            guard let video = await IOSRelayToolService.screenRecordingCard(
-                response: response, deviceId: owner.deviceId, deviceName: owner.deviceName, client: client
-            ), self.client === client, !Task.isCancelled,
-                await inserter(video, owner.conversationId) else { return false }
+            guard let inserter = activeCrossDeviceCardInserter,
+                  let video = await IOSRelayToolService.screenRecordingCard(
+                    response: response, deviceId: owner.deviceId, deviceName: owner.deviceName, client: client
+                  ), self.client === client, !Task.isCancelled,
+                  await inserter(video, owner.conversationId) else { return false }
         }
         if let step = owner.orchestration, let taskId = step.card.payload.taskId {
-            guard let card = IOSCrossDeviceOrchestrationTracker.shared.finishStep(
-                taskId: taskId, stepId: step.stepId, response: response, errorMessage: receipt.resolvedErrorMessage,
-                isFinalStep: step.isFinalStep, finalSummary: step.finalSummary, restoring: step.card
-            ), await inserter(card, owner.conversationId) else { return false }
+            guard let inserter = activeCrossDeviceCardInserter,
+                  let card = IOSCrossDeviceOrchestrationTracker.shared.finishStep(
+                    taskId: taskId, stepId: step.stepId, response: response, errorMessage: receipt.resolvedErrorMessage,
+                    isFinalStep: step.isFinalStep, finalSummary: step.finalSummary, restoring: step.card
+                  ), await inserter(card, owner.conversationId) else { return false }
         } else if owner.tool != "screen.record" || receipt.status != "completed" {
-            guard await inserter(owner.card(for: receipt, now: now), owner.conversationId) else { return false }
+            let formatted = await Self.formatCrossDeviceCallAssistantMessage(
+                owner: owner,
+                receipt: receipt,
+                client: client
+            )
+            guard self.client === client, !Task.isCancelled else { return false }
+            if let assistantInserter = activeCrossDeviceAssistantMessageInserter {
+                guard await assistantInserter(
+                    "device-call:\(receipt.callId)",
+                    formatted.text,
+                    owner.deviceName,
+                    formatted.imageDataURLs,
+                    owner.conversationId
+                ) else { return false }
+            } else if let inserter = activeCrossDeviceCardInserter {
+                guard await inserter(owner.card(for: receipt, now: now), owner.conversationId) else { return false }
+            } else {
+                return false
+            }
         }
         guard self.client === client, !Task.isCancelled else { return false }
         var remaining = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
         remaining.removeValue(forKey: receipt.callId)
         CrossDevicePendingCall.save(remaining, to: defaults, deviceId: connection.deviceId)
         return true
+    }
+
+    static func formatCrossDeviceCallAssistantMessage(
+        owner: CrossDevicePendingCall,
+        receipt: CrossDeviceInboxCallReceipt,
+        client: MacGatewayClient?
+    ) async -> (text: String, imageDataURLs: [String]) {
+        let obj = receipt.result?.objectValue
+        let accepted = owner.tool == "mac_run_task" && obj?["accepted"] == .bool(true)
+        var textLines: [String] = []
+        if receipt.status != "completed" {
+            let errText = receipt.resolvedErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            textLines.append((errText?.isEmpty == false) ? errText! : "在 \(owner.deviceName) 上未能完成这项操作。")
+        } else {
+            let humanBody = ["detailText", "reply", "answer", "text", "output", "summary", "message"]
+                .lazy
+                .compactMap { obj?[$0]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+            if let humanBody {
+                textLines.append(humanBody)
+            } else if accepted {
+                textLines.append("\(owner.deviceName) 已接手这项任务。")
+            } else {
+                textLines.append("已在 \(owner.deviceName) 上完成\(CrossDeviceCapabilityDisplay.humanLabel(for: owner.tool))。")
+            }
+        }
+        var imageDataURLs: [String] = []
+        let attachments = CrossDeviceCardAttachment.deviceCallAttachments(from: obj) ?? []
+        for att in attachments {
+            if att.mimeType.lowercased().hasPrefix("image/") {
+                if let path = att.localPath, !path.isEmpty,
+                   let data = try? Data(contentsOf: URL(fileURLWithPath: path)), !data.isEmpty {
+                    imageDataURLs.append("data:\(att.mimeType);base64,\(data.base64EncodedString())")
+                    continue
+                }
+                if let relayId = att.relayId, !relayId.isEmpty, let client,
+                   let full = try? await client.getRelayItem(id: relayId),
+                   let b64 = full.dataBase64, !b64.isEmpty {
+                    let mime = full.mimeType.isEmpty ? att.mimeType : full.mimeType
+                    imageDataURLs.append("data:\(mime);base64,\(b64)")
+                    continue
+                }
+            }
+            if let path = att.localPath, !path.isEmpty {
+                textLines.append("[附带文件：\(att.name)（\(path)）]")
+            } else {
+                textLines.append("[附带文件：\(att.name)]")
+            }
+        }
+        return (textLines.joined(separator: "\n\n"), imageDataURLs)
     }
 
     /// §2.3 Create a full-context conversation handoff. Handles HTTP 404 gracefully.
@@ -1142,6 +1276,8 @@ extension MacGatewayStore {
                 )
             }
             guard self.client === client, !Task.isCancelled else { return false }
+            await processAutoAcceptIncomingHandoffsIfNeeded()
+            guard self.client === client, !Task.isCancelled else { return false }
 
             relayInboxItems = CrossDeviceInboxDeduplicator.mergeByID(
                 incoming: response.relayItems,
@@ -1170,16 +1306,8 @@ extension MacGatewayStore {
                         cardsSaved = false
                     }
                 }
-                for item in continueHandoffs where resetVisibleHandoffs {
-                    let cardId = "handoff:in:\(item.id)"
-                    guard cardHistory[cardId] == nil else { continue }
-                    if await inserter(Self.makeIncomingHandoffCard(for: item, cardId: cardId), nil) {
-                        guard self.client === client, !Task.isCancelled else { return false }
-                        cardHistory[cardId] = item.expiresAtMs
-                    } else {
-                        cardsSaved = false
-                    }
-                }
+                // Incoming explicit handoffs are auto-continued directly into the active conversation
+                // (or surfaced via the top-bar dynamic dock); do not project legacy pending handoff cards.
                 for item in response.relayItems where item.kind == "file" || item.kind == "image" || item.mimeType.lowercased().hasPrefix("video/") {
                     let cardId = "file:in:\(item.id)"
                     let latestHistory = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: response.now)
