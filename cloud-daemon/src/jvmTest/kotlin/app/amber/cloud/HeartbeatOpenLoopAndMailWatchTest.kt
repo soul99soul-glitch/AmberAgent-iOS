@@ -1437,4 +1437,342 @@ class HeartbeatOpenLoopAndMailWatchTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `E1 recall_gap and E2 news_followup lifecycle delay prompt constraints and heartbeat gate`() = runBlocking {
+        // 1. Heartbeat disabled: "...后边我就不记得了" -> 0 loops, 0 model calls
+        run {
+            val dir = Files.createTempDirectory("c2-hb-off").toFile()
+            val now = AtomicLong(epochMsAt(2026, 12, 5, 10, 0))
+            val modelCalls = AtomicInteger(0)
+            val model = BoundedStubModelClient { _, _ ->
+                modelCalls.incrementAndGet()
+                UIMessage.assistant("""{"commitments":[],"openLoop":{"question_summary":"北宋年号","answer_summary":"未补全","intent":"recall_gap","completeness":3,"stakes":1,"search_query":"北宋年号"}}""")
+            }
+            val engine = ProactiveEngine(
+                l1Filter = L1DeterministicFilter(persistenceFile = File(dir, "proactive/l1-filter.json")),
+                l2Judge = CloudProactiveL2Judge(model),
+                restraintGate = ProactiveRestraintGate(
+                    quietHours = QuietHoursConfig(zoneId = shanghai),
+                    budgetConfig = InterruptionBudgetConfig(zoneId = shanghai),
+                    persistenceFile = File(dir, "proactive/restraint-gate.json"),
+                    heartbeatSeed = HeartbeatConfig(intervalMinutes = 0),
+                ),
+            )
+            val kernel = CloudAgentKernel(
+                dataDir = dir,
+                modelClient = model,
+                masterSecretOverride = "c2-off-secret",
+                publicL2ModelClient = model,
+                proactiveEngine = engine,
+                timezone = shanghai,
+                clockMs = now::get,
+            )
+            try {
+                val convId = "conv-c2-off"
+                assertTrue(
+                    kernel.orchestrationStore.dialogue.append(
+                        DialogueEvent(
+                            id = "evt-c2-off",
+                            kind = DialogueEventKinds.USER_MESSAGE,
+                            role = "user",
+                            text = "北宋前面几个年号我知道，后边我就不记得了",
+                            topicId = "t-off",
+                            conversationId = convId,
+                        )
+                    )
+                )
+                val scorerOff = app.amber.cloud.proactive.OpenLoopScorer(
+                    store = kernel.orchestrationStore.openLoops,
+                    restraintGate = kernel.proactiveEngine.restraintGate,
+                    wakeupStore = kernel.proactiveWakeupStore,
+                    memoryModeProvider = { app.amber.core.model.ConversationMemoryMode.ENABLED },
+                    clockMs = now::get,
+                )
+                val anchorOff = app.amber.cloud.proactive.OpenLoopTurnAnchor(
+                    ownerId = "owner",
+                    conversationId = convId,
+                    originLedgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                    eventId = "evt-c2-off",
+                    sourceHeadSeq = kernel.orchestrationStore.dialogue.findEvent("evt-c2-off")!!.seq,
+                    quotedEventId = null,
+                )
+                val prepared = scorerOff.prepare(
+                    anchor = anchorOff,
+                    userText = "北宋前面几个年号我知道，后边我就不记得了",
+                    assistantText = "我也一时没背全",
+                )
+                assertNull(prepared)
+                assertFalse(
+                    kernel.commitmentExtractor.enqueue(
+                        conversationId = convId,
+                        userText = "北宋前面几个年号我知道，后边我就不记得了",
+                        assistantText = "我也一时没背全",
+                        openLoopAnchor = anchorOff,
+                    )
+                )
+                kernel.commitmentExtractor.awaitIdle()
+                assertEquals(0, modelCalls.get())
+                assertTrue(kernel.orchestrationStore.openLoops.listLoops().isEmpty())
+            } finally {
+                closeKernel(kernel)
+                dir.deleteRecursively()
+            }
+        }
+
+        // 2-6. Heartbeat enabled: E1 recall_gap + E2 news_followup + no search_query + judge system prompts
+        val dir = Files.createTempDirectory("c2-e1-e2").toFile()
+        val now = AtomicLong(epochMsAt(2026, 12, 5, 9, 0))
+        val capturedSystemPrompts = CopyOnWriteArrayList<String>()
+        var judgeDelta = false
+        val l2Model = BoundedStubModelClient { messages, _ ->
+            capturedSystemPrompts.add(messages.first().toText())
+            val body = if (!judgeDelta) {
+                """{"has_substantial_delta":false,"title":"暂无新进展","summary":"暂无新进展","delivery_text":"","score":8,"resolves_loop":false}"""
+            } else {
+                """{"has_substantial_delta":true,"title":"欧盟AI法案有后续","summary":"欧盟理事会正式批准法案","delivery_text":"欧盟理事会今日正式批准AI法案（路透社，2026-12-06），补齐你昨天关注的最终表决结果。","score":18,"resolves_loop":true}"""
+            }
+            UIMessage.assistant(body).copy(usage = TokenUsage(promptTokens = 140, completionTokens = 60, totalTokens = 200))
+        }
+        val engine = ProactiveEngine(
+            l1Filter = L1DeterministicFilter(persistenceFile = File(dir, "proactive/l1-filter.json")),
+            l2Judge = CloudProactiveL2Judge(l2Model),
+            restraintGate = ProactiveRestraintGate(
+                quietHours = QuietHoursConfig(enabled = false, zoneId = shanghai),
+                budgetConfig = InterruptionBudgetConfig(zoneId = shanghai),
+                persistenceFile = File(dir, "proactive/restraint-gate.json"),
+                heartbeatSeed = HeartbeatConfig(intervalMinutes = 30),
+            ),
+        )
+        val kernel = CloudAgentKernel(
+            dataDir = dir,
+            modelClient = l2Model,
+            masterSecretOverride = "c2-e1-e2-secret",
+            publicL2ModelClient = l2Model,
+            proactiveEngine = engine,
+            timezone = shanghai,
+            clockMs = now::get,
+        )
+        try {
+            val convId = "conv-c2-main"
+            val dialogue = kernel.orchestrationStore.dialogue
+            val openLoops = kernel.orchestrationStore.openLoops
+            val scorer = app.amber.cloud.proactive.OpenLoopScorer(
+                store = openLoops,
+                restraintGate = kernel.proactiveEngine.restraintGate,
+                wakeupStore = kernel.proactiveWakeupStore,
+                memoryModeProvider = { app.amber.core.model.ConversationMemoryMode.ENABLED },
+                clockMs = now::get,
+            )
+            kernel.conversationStorage.saveConversation(Conversation(PRIMARY_CONVERSATION_ID, DEFAULT_ASSISTANT_ID, messageNodes = emptyList()))
+
+            // 2. E1 recall_gap: user says "...后边我就不记得了", model returns recall_gap c=3 s=1 with search_query -> ACTIVE with s=2
+            assertTrue(
+                dialogue.append(
+                    DialogueEvent(
+                        id = "evt-recall-1",
+                        kind = DialogueEventKinds.USER_MESSAGE,
+                        role = "user",
+                        text = "北宋前面几个年号我知道，后边我就不记得了",
+                        topicId = "t-r1",
+                        conversationId = convId,
+                    )
+                )
+            )
+            val recallPrepared = scorer.prepare(
+                anchor = app.amber.cloud.proactive.OpenLoopTurnAnchor(
+                    ownerId = "owner",
+                    conversationId = convId,
+                    originLedgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                    eventId = "evt-recall-1",
+                    sourceHeadSeq = dialogue.findEvent("evt-recall-1")!!.seq,
+                    quotedEventId = null,
+                ),
+                userText = "北宋前面几个年号我知道，后边我就不记得了",
+                assistantText = "我也一时没背全",
+            )
+            assertNotNull(recallPrepared, "RECALL_GAP cue must pass OpenLoopScorer.prepare")
+            scorer.apply(
+                prepared = recallPrepared,
+                parsed = app.amber.cloud.proactive.OpenLoopScoreDto(
+                    questionSummary = "北宋完整年号顺序",
+                    answerSummary = "只列了前几个",
+                    intent = OpenLoopStore.INTENT_RECALL_GAP,
+                    completeness = 3,
+                    stakes = 1,
+                    searchQuery = "北宋年号完整列表",
+                ),
+                userText = "北宋前面几个年号我知道，后边我就不记得了",
+                assistantText = "我也一时没背全",
+                commitmentConversationId = convId,
+            )
+            val recallLoop = openLoops.listLoops(conversationId = convId).single()
+            assertEquals(OpenLoopRecord.STATUS_ACTIVE, recallLoop.status)
+            assertEquals(2, recallLoop.stakes)
+            assertEquals(OpenLoopStore.INTENT_RECALL_GAP, recallLoop.details.intent)
+
+            // Verify E1 judge prompt includes recall_gap & general constraints
+            var fetchCount = 0
+            kernel.heartbeatDigOrchestrator.publicFetcherOverride = {
+                fetchCount++
+                PublicEvidenceFetchResult(
+                    sourceLabel = "公开搜索",
+                    sourceUrl = "https://example.org/song",
+                    factId = "song-$fetchCount",
+                    factVersion = "v$fetchCount",
+                    normalizedText = "北宋年号：建隆、乾德、开宝、太平兴国……",
+                    rawSnippet = "北宋年号：建隆、乾德、开宝、太平兴国……",
+                )
+            }
+            judgeDelta = false
+            assertIs<HeartbeatTickOutcome.NoDeltaSilent>(kernel.runHeartbeatDigTick(now.get()))
+            val recallPrompt = capturedSystemPrompts.last()
+            assertTrue(recallPrompt.contains("不超过 18 字"))
+            assertTrue(recallPrompt.contains("第一句就是新事实本身"))
+            assertTrue(recallPrompt.contains("补上了"))
+            assertTrue(recallPrompt.contains("昨天没接上的"))
+            openLoops.closeLoop(recallLoop.id, OpenLoopRecord.STATUS_RESOLVED, now.get())
+
+            // 5. E2 news_followup WITHOUT search_query -> 0 loops created
+            assertTrue(
+                dialogue.append(
+                    DialogueEvent(
+                        id = "evt-news-noq",
+                        kind = DialogueEventKinds.USER_MESSAGE,
+                        role = "user",
+                        text = "欧盟AI法案今天表决了吗？",
+                        topicId = "t-n0",
+                        conversationId = convId,
+                    )
+                )
+            )
+            val noQueryPrepared = scorer.prepare(
+                anchor = app.amber.cloud.proactive.OpenLoopTurnAnchor(
+                    ownerId = "owner",
+                    conversationId = convId,
+                    originLedgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                    eventId = "evt-news-noq",
+                    sourceHeadSeq = dialogue.findEvent("evt-news-noq")!!.seq,
+                    quotedEventId = null,
+                ),
+                userText = "欧盟AI法案今天表决了吗？",
+                assistantText = "目前委员会已通过草案",
+            )!!
+            scorer.apply(
+                prepared = noQueryPrepared,
+                parsed = app.amber.cloud.proactive.OpenLoopScoreDto(
+                    questionSummary = "欧盟AI法案表决",
+                    answerSummary = "委员会已通过草案",
+                    intent = OpenLoopStore.INTENT_NEWS_FOLLOWUP,
+                    completeness = 8,
+                    stakes = 2,
+                    searchQuery = null,
+                ),
+                userText = "欧盟AI法案今天表决了吗？",
+                assistantText = "目前委员会已通过草案",
+                commitmentConversationId = convId,
+            )
+            assertTrue(openLoops.listLoops(statuses = OpenLoopStore.ACTIVE_OR_OBSERVING_STATUSES, conversationId = convId).isEmpty())
+
+            // 3. E2 news_followup Turn 1 with c=8 & search_query -> OBSERVING, tick does NOT search
+            val newsCreatedAt = now.get()
+            scorer.apply(
+                prepared = noQueryPrepared,
+                parsed = app.amber.cloud.proactive.OpenLoopScoreDto(
+                    questionSummary = "欧盟AI法案最终表决",
+                    answerSummary = "委员会已通过草案",
+                    intent = OpenLoopStore.INTENT_NEWS_FOLLOWUP,
+                    completeness = 8,
+                    stakes = 2,
+                    searchQuery = "EU AI Act final vote result",
+                ),
+                userText = "欧盟AI法案今天表决了吗？",
+                assistantText = "目前委员会已通过草案",
+                commitmentConversationId = convId,
+            )
+            val newsObserving = openLoops.listLoops(statuses = OpenLoopStore.ACTIVE_OR_OBSERVING_STATUSES, conversationId = convId).single()
+            assertEquals(OpenLoopRecord.STATUS_OBSERVING, newsObserving.status)
+            assertEquals(0, newsObserving.maxAttempts)
+            assertEquals(newsCreatedAt + OpenLoopStore.OBSERVING_LIFETIME_MS, newsObserving.expiresAtMs)
+
+            val fetchesBeforeObservingTick = fetchCount
+            now.addAndGet(35 * 60_000L)
+            assertIs<HeartbeatTickOutcome.Skipped>(kernel.runHeartbeatDigTick(now.get()))
+            assertEquals(fetchesBeforeObservingTick, fetchCount, "OBSERVING news loop must not trigger search")
+
+            // 4. E2 Turn 2 reactivation: <12h does NOT dig; >=12h digs; no-delta -> silent; delta -> published with "新闻后续" and +72h expiry
+            assertTrue(
+                dialogue.append(
+                    DialogueEvent(
+                        id = "evt-news-reask",
+                        kind = DialogueEventKinds.USER_MESSAGE,
+                        role = "user",
+                        text = "欧盟AI法案表决有新消息吗？",
+                        topicId = "t-n1",
+                        conversationId = convId,
+                    )
+                )
+            )
+            val reactivateAt = now.get()
+            val newsReaskPrepared = scorer.prepare(
+                anchor = app.amber.cloud.proactive.OpenLoopTurnAnchor(
+                    ownerId = "owner",
+                    conversationId = convId,
+                    originLedgerId = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                    eventId = "evt-news-reask",
+                    sourceHeadSeq = dialogue.findEvent("evt-news-reask")!!.seq,
+                    quotedEventId = null,
+                ),
+                userText = "欧盟AI法案表决有新消息吗？",
+                assistantText = "暂时还是草案阶段",
+            )!!
+            scorer.apply(
+                prepared = newsReaskPrepared,
+                parsed = app.amber.cloud.proactive.OpenLoopScoreDto(
+                    questionSummary = "欧盟AI法案最终表决",
+                    answerSummary = "暂时还是草案阶段",
+                    intent = OpenLoopStore.INTENT_NEWS_FOLLOWUP,
+                    completeness = 8,
+                    stakes = 2,
+                    searchQuery = "EU AI Act final vote result",
+                    reactivateLoopId = newsObserving.id,
+                ),
+                userText = "欧盟AI法案表决有新消息吗？",
+                assistantText = "暂时还是草案阶段",
+                commitmentConversationId = convId,
+            )
+            val newsActive = openLoops.getLoop(newsObserving.id)!!
+            assertEquals(OpenLoopRecord.STATUS_ACTIVE, newsActive.status)
+            assertEquals(reactivateAt + OpenLoopStore.NEWS_FIRST_CHECK_DELAY_MS, newsActive.nextCheckAtMs)
+            assertEquals(2, newsActive.maxAttempts)
+            assertEquals(minOf(newsCreatedAt + OpenLoopStore.MAX_LATENT_LIFETIME_MS, reactivateAt + OpenLoopStore.OBSERVING_LIFETIME_MS), newsActive.expiresAtMs)
+
+            // 11h after reactivation (<12h) -> must NOT dig
+            now.set(reactivateAt + 11L * 3_600_000L)
+            assertIs<HeartbeatTickOutcome.Skipped>(kernel.runHeartbeatDigTick(now.get()))
+            assertEquals(fetchesBeforeObservingTick, fetchCount, "News loop must wait 12h before first dig")
+
+            // 12h after reactivation -> attempt 1: no substantial delta -> silent + verify E2 judge prompt
+            now.set(reactivateAt + 12L * 3_600_000L)
+            judgeDelta = false
+            assertIs<HeartbeatTickOutcome.NoDeltaSilent>(kernel.runHeartbeatDigTick(now.get()))
+            assertEquals(fetchesBeforeObservingTick + 1, fetchCount)
+            val newsPrompt = capturedSystemPrompts.last()
+            assertTrue(newsPrompt.contains("有后续"))
+            assertTrue(newsPrompt.contains("新事实一句 + 出处"))
+            assertTrue(newsPrompt.contains("has_substantial_delta=false"))
+
+            // +6h retry gap -> attempt 2: substantial delta -> published with sourceLabel="新闻后续" and expiresAtMs = commit + 72h
+            now.addAndGet(OpenLoopStore.LOW_COMPLETENESS_RETRY_GAP_MS)
+            val publishAt = now.get()
+            judgeDelta = true
+            val published = assertIs<HeartbeatTickOutcome.Published>(kernel.runHeartbeatDigTick(publishAt))
+            val stored = dialogue.findEvent(published.eventId)!!
+            assertEquals("新闻后续", stored.proactive?.sourceLabel)
+            assertEquals(publishAt + 72L * 3_600_000L, stored.proactive?.expiresAtMs)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
 }

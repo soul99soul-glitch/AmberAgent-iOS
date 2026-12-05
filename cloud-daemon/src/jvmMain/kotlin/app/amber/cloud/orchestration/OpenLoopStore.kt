@@ -347,7 +347,9 @@ class OpenLoopStore(
         if (dialogue.findEvent(anchorEventId)?.privateAudienceOnly == true) return@transaction null
         val c = completeness.coerceIn(0, 10)
         val s = stakes.coerceIn(1, 3)
-        if (c >= 7) {
+        val cleanIntent = intent.trim().take(64)
+        val isNewsFollowup = cleanIntent == INTENT_NEWS_FOLLOWUP
+        if (c >= 7 && !isNewsFollowup) {
             if (existingLoopId != null) {
                 val prev = getLoopLocked(existingLoopId)
                 if (prev != null && prev.status in ACTIVE_OR_OBSERVING_STATUSES && sourceHeadSeq >= prev.sourceHeadSeq) {
@@ -380,11 +382,25 @@ class OpenLoopStore(
                 if (prev.status !in ACTIVE_OR_OBSERVING_STATUSES) return@transaction null
                 if (sourceHeadSeq > 0L && sourceHeadSeq < prev.sourceHeadSeq) return@transaction null
 
-                // Reactivation of a 72h observing item on relevant re-ask: at most 1 reactivation restoring 1 check.
+                // Reactivation of a 72h observing item on relevant re-ask: at most 1 reactivation restoring checks.
                 if (prev.status == OpenLoopRecord.STATUS_OBSERVING) {
                     if (prev.reactivatedCount >= 1 || nowMs > prev.expiresAtMs) return@transaction prev
-                    if (!hasVerifiableEvidence && s < 2) return@transaction prev
-                    val nextCheck = if (c <= 3) nowMs else nowMs + PARTIAL_REPLY_DELAY_MS
+                    val reactivatingNews = isNewsFollowup || prev.details.intent == INTENT_NEWS_FOLLOWUP
+                    val effectiveQuery = cleanQuery ?: prev.details.searchQuery
+                    if (reactivatingNews && effectiveQuery == null) return@transaction null
+                    val effectiveHasVerifiable = hasVerifiableEvidence || prev.details.searchQuery != null || prev.details.targetUrl != null
+                    if (!effectiveHasVerifiable && s < 2) return@transaction prev
+                    val nextCheck = when {
+                        reactivatingNews -> nowMs + NEWS_FIRST_CHECK_DELAY_MS
+                        c <= 3 -> nowMs
+                        else -> nowMs + PARTIAL_REPLY_DELAY_MS
+                    }
+                    val reactivatedMaxAttempts = if (reactivatingNews) prev.attempts + 2 else prev.attempts + 1
+                    val reactivatedExpiresAtMs = if (reactivatingNews) {
+                        minOf(prev.createdAtMs + MAX_LATENT_LIFETIME_MS, nowMs + OBSERVING_LIFETIME_MS)
+                    } else {
+                        minOf(prev.createdAtMs + MAX_LATENT_LIFETIME_MS, nowMs + MAX_LATENT_LIFETIME_MS)
+                    }
                     val reactivated = prev.copy(
                         originLedgerId = cleanLedger,
                         anchorEventId = anchorEventId,
@@ -395,16 +411,16 @@ class OpenLoopStore(
                         stakes = maxOf(s, 2),
                         sourceHeadSeq = maxOf(prev.sourceHeadSeq, sourceHeadSeq),
                         nextCheckAtMs = nextCheck,
-                        expiresAtMs = minOf(prev.createdAtMs + MAX_LATENT_LIFETIME_MS, nowMs + MAX_LATENT_LIFETIME_MS),
-                        maxAttempts = prev.attempts + 1,
+                        expiresAtMs = reactivatedExpiresAtMs,
+                        maxAttempts = reactivatedMaxAttempts,
                         reactivatedCount = prev.reactivatedCount + 1,
                         lastRelevantChatAtMs = nowMs,
                         updatedAtMs = nowMs,
                         details = prev.details.copy(
                             questionSummary = cleanQuestion.ifBlank { prev.details.questionSummary },
                             answerSummary = cleanAnswer.ifBlank { prev.details.answerSummary },
-                            intent = intent.trim().take(64).ifBlank { prev.details.intent },
-                            searchQuery = cleanQuery ?: prev.details.searchQuery,
+                            intent = cleanIntent.ifBlank { prev.details.intent },
+                            searchQuery = effectiveQuery,
                             targetUrl = cleanUrl ?: prev.details.targetUrl,
                             deadlineAtMs = deadlineAtMs ?: prev.details.deadlineAtMs,
                         ),
@@ -414,6 +430,8 @@ class OpenLoopStore(
                 }
             }
         }
+
+        if (isNewsFollowup && cleanQuery == null) return@transaction null
 
         // Enforce 20 active/observing cap without evicting explicit mail watches.
         val currentCount = countActiveOrObservingLocked()
@@ -428,7 +446,7 @@ class OpenLoopStore(
             }
         }
 
-        val isObservingOnly = s < 2 || !hasVerifiableEvidence
+        val isObservingOnly = isNewsFollowup || s < 2 || !hasVerifiableEvidence
         val status = if (isObservingOnly) OpenLoopRecord.STATUS_OBSERVING else OpenLoopRecord.STATUS_ACTIVE
         val maxAttempts = when {
             isObservingOnly -> 0
@@ -1689,6 +1707,7 @@ class OpenLoopStore(
 
         const val PARTIAL_REPLY_DELAY_MS = 2L * 3_600_000L
         const val LOW_COMPLETENESS_RETRY_GAP_MS = 6L * 3_600_000L
+        const val NEWS_FIRST_CHECK_DELAY_MS = 12L * 3_600_000L
         const val OBSERVING_LIFETIME_MS = 72L * 3_600_000L
         const val PUBLIC_OPEN_LOOP_EXPIRY_MS = 72L * 3_600_000L
         const val MAX_LATENT_LIFETIME_MS = 7L * 24L * 3_600_000L

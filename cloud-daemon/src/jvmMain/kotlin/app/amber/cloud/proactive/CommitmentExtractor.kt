@@ -340,7 +340,7 @@ class CommitmentExtractor(
         private const val MAX_INPUT_ASSISTANT_CHARS = 1_500
 
         private val DIRECT_REMINDER_OR_FOLLOWUP_REGEX = Regex(
-            pattern = """(提醒我|叫我|通知我|喊我|别忘了|不要忘|记得|待办|跟进|回访|确认一下|问一下|催一下|截止|交稿|汇报|复查|续费|到期|缴费|还款|打卡|\b(?:remind(?:\s+me)?|follow\s*up|check\s+back|don['’]t\s+forget|remember\s+to|deadline|due\s+(?:by|on|at|in|tomorrow|next)|todo|to-do|ping\s+me|notify\s+me)\b)""",
+            pattern = """(提醒我|叫我|通知我|喊我|别忘了|不要忘|(?<!不)记得|待办|跟进|回访|确认一下|问一下|催一下|截止|交稿|汇报|复查|续费|到期|缴费|还款|打卡|\b(?:remind(?:\s+me)?|follow\s*up|check\s+back|don['’]t\s+forget|remember\s+to|deadline|due\s+(?:by|on|at|in|tomorrow|next)|todo|to-do|ping\s+me|notify\s+me)\b)""",
             option = RegexOption.IGNORE_CASE,
         )
 
