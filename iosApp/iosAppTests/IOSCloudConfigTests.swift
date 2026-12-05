@@ -903,6 +903,147 @@ final class IOSCloudConfigTests: XCTestCase {
         XCTAssertEqual(crossState, .readyToSwitch(changeHint: "当前：opencode go · deepseek-v4.1-flash"))
     }
 
+    // ---- Background lookup model presentation & edit state ----
+
+    func testBackgroundLookupPresentationThreeStatesAndHiddenWhenAbsent() throws {
+        // Legacy cloud without proactiveL2 field -> section hidden (nil summary)
+        let legacy = makeRemote(
+            revision: 1, provider: "openai", modelId: "gpt-5",
+            baseUrl: "https://api.openai.com/v1", modelKeyConfigured: true,
+            sources: ["bing"], mode: "fallback"
+        )
+        XCTAssertNil(IOSCloudBackgroundLookupSummary.resolve(snapshot: legacy))
+
+        // 1. Follow main model
+        var followMain = legacy
+        followMain.backgroundLookup = .init(
+            effectiveStatus: .followMain,
+            provider: "deepseek",
+            modelId: "deepseek-chat",
+            baseUrl: "https://api.deepseek.com/v1",
+            apiKeyConfigured: false
+        )
+        let followSummary = try XCTUnwrap(IOSCloudBackgroundLookupSummary.resolve(snapshot: followMain))
+        XCTAssertEqual(followSummary.statusText, "跟随主模型 · 当前是 gpt-5")
+        XCTAssertNil(followSummary.warningText)
+        XCTAssertFalse(followSummary.isUnavailable)
+
+        // 2. Dedicated model
+        var dedicated = legacy
+        dedicated.backgroundLookup = .init(
+            effectiveStatus: .dedicated,
+            provider: "deepseek",
+            modelId: "deepseek-chat",
+            baseUrl: "https://api.deepseek.com/v1",
+            apiKeyConfigured: true
+        )
+        let dedicatedSummary = try XCTUnwrap(IOSCloudBackgroundLookupSummary.resolve(snapshot: dedicated))
+        XCTAssertEqual(dedicatedSummary.statusText, "单独指定 · deepseek-chat")
+        XCTAssertNil(dedicatedSummary.warningText)
+        XCTAssertFalse(dedicatedSummary.isUnavailable)
+
+        // 3. Unavailable (main model does not support bounded output and no dedicated key)
+        var unavailable = legacy
+        unavailable.backgroundLookup = .init(
+            effectiveStatus: .unavailable,
+            provider: "deepseek",
+            modelId: "deepseek-chat",
+            baseUrl: "https://api.deepseek.com/v1",
+            apiKeyConfigured: false
+        )
+        let unavailableSummary = try XCTUnwrap(IOSCloudBackgroundLookupSummary.resolve(snapshot: unavailable))
+        XCTAssertEqual(unavailableSummary.statusText, "不可用")
+        XCTAssertEqual(unavailableSummary.warningText, "当前主模型不支持后台补查，请单独指定一个模型")
+        XCTAssertTrue(unavailableSummary.isUnavailable)
+
+        for text in [followSummary.statusText, dedicatedSummary.statusText, unavailableSummary.statusText, unavailableSummary.warningText ?? ""] {
+            XCTAssertFalse(text.contains("L2"), "用户文案不得暴露内部术语 L2")
+            XCTAssertFalse(text.contains("OPEN_LOOP"), "用户文案不得暴露内部术语 OPEN_LOOP")
+        }
+    }
+
+    func testBackgroundLookupEditStateHidesButtonWhenUnchangedAndValidatesDedicatedInputs() {
+        var followRemote = makeRemote(
+            revision: 2, provider: "openai", modelId: "gpt-5",
+            baseUrl: "https://api.openai.com/v1", modelKeyConfigured: true,
+            sources: ["bing"], mode: "fallback"
+        )
+        followRemote.backgroundLookup = .init(
+            effectiveStatus: .followMain,
+            provider: "deepseek",
+            modelId: "deepseek-chat",
+            baseUrl: "https://api.deepseek.com/v1",
+            apiKeyConfigured: false
+        )
+
+        // Same target (followMain -> followMain): button hidden
+        let unchangedFollow = IOSCloudBackgroundLookupEditState.evaluate(
+            remote: followRemote, targetMode: .followMain,
+            provider: "deepseek", modelId: "deepseek-chat",
+            baseUrl: "https://api.deepseek.com/v1", apiKey: ""
+        )
+        XCTAssertTrue(unchangedFollow.isUnchanged)
+        XCTAssertFalse(unchangedFollow.showsSubmitButton)
+        XCTAssertNil(unchangedFollow.section)
+
+        // Switching to dedicated without key when none configured -> blocked
+        let missingKey = IOSCloudBackgroundLookupEditState.evaluate(
+            remote: followRemote, targetMode: .dedicated,
+            provider: "deepseek", modelId: "deepseek-chat",
+            baseUrl: "https://api.deepseek.com/v1", apiKey: ""
+        )
+        XCTAssertTrue(missingKey.showsSubmitButton)
+        XCTAssertEqual(missingKey.formBlocker, .missingBackgroundLookupApiKey)
+        XCTAssertNil(missingKey.section)
+
+        // Non-HTTPS base URL -> blocked
+        let nonHttps = IOSCloudBackgroundLookupEditState.evaluate(
+            remote: followRemote, targetMode: .dedicated,
+            provider: "deepseek", modelId: "deepseek-chat",
+            baseUrl: "http://api.deepseek.com/v1", apiKey: "sk-fake-l2"
+        )
+        XCTAssertEqual(nonHttps.formBlocker, .invalidHttpsBaseUrl)
+        XCTAssertNil(nonHttps.section)
+
+        // Dedicated already active: same fields + empty key -> unchanged, button hidden
+        var dedicatedRemote = followRemote
+        dedicatedRemote.backgroundLookup = .init(
+            effectiveStatus: .dedicated,
+            provider: "deepseek",
+            modelId: "deepseek-chat",
+            baseUrl: "https://api.deepseek.com/v1",
+            apiKeyConfigured: true
+        )
+        let unchangedDedicated = IOSCloudBackgroundLookupEditState.evaluate(
+            remote: dedicatedRemote, targetMode: .dedicated,
+            provider: "deepseek", modelId: "deepseek-chat",
+            baseUrl: "https://api.deepseek.com/v1/", apiKey: ""
+        )
+        XCTAssertTrue(unchangedDedicated.isUnchanged)
+        XCTAssertFalse(unchangedDedicated.showsSubmitButton)
+
+        // Dedicated already active: change model with empty key -> keep existing key
+        let keepKeyEdit = IOSCloudBackgroundLookupEditState.evaluate(
+            remote: dedicatedRemote, targetMode: .dedicated,
+            provider: "deepseek", modelId: "deepseek-reasoner",
+            baseUrl: "https://api.deepseek.com/v1", apiKey: ""
+        )
+        XCTAssertTrue(keepKeyEdit.showsSubmitButton)
+        XCTAssertNil(keepKeyEdit.formBlocker)
+        XCTAssertEqual(keepKeyEdit.section?.modelId, "deepseek-reasoner")
+        XCTAssertEqual(keepKeyEdit.section?.credential, .keep)
+
+        // Dedicated -> followMain -> explicit delete
+        let switchToFollow = IOSCloudBackgroundLookupEditState.evaluate(
+            remote: dedicatedRemote, targetMode: .followMain,
+            provider: "deepseek", modelId: "deepseek-chat",
+            baseUrl: "https://api.deepseek.com/v1", apiKey: ""
+        )
+        XCTAssertTrue(switchToFollow.showsSubmitButton)
+        XCTAssertEqual(switchToFollow.section?.mode, .followMain)
+        XCTAssertEqual(switchToFollow.section?.credential, .delete)
+    }
+
     // ---- helpers ----
 
     private func makeStore() -> IOSSharedSettingsStore {

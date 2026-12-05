@@ -413,6 +413,89 @@ final class IOSCloudConfigTransportTests: XCTestCase {
         XCTAssertNil(store.notice, "新提交失败时必须清除上一次残留的成功横幅")
     }
 
+    func testDecodeLegacyViewWithoutProactiveL2AndNewViewAndSealBackgroundLookupUpdates() async throws {
+        // 1. Legacy cloud response without proactiveL2 / proactiveL2ApiKey decodes cleanly with nil backgroundLookup
+        let legacyJSON = viewJSON(revision: 3)
+        let legacyDTO = try JSONDecoder().decode(IOSCloudConfigViewDTO.self, from: Data(legacyJSON.utf8))
+        let legacySnapshot = IOSCloudConfigClient.makeSnapshot(from: legacyDTO)
+        XCTAssertNil(legacySnapshot.backgroundLookup, "旧云端不返回 proactiveL2 时必须兼容解码并置为 nil")
+        XCTAssertEqual(legacySnapshot.revision, 3)
+
+        // 2. New cloud response with proactiveL2 decodes all fields cleanly
+        let dedicatedJSON = #"{"gatewayId":"gw","revision":4,"model":{"provider":"openai","modelId":"gpt-5","baseUrl":"https://api.openai.com/v1"},"search":{"sources":["bing"],"mode":"fallback"},"credentials":{"modelApiKey":{"configured":true},"exaApiKey":{"configured":false},"braveApiKey":{"configured":false},"proactiveL2ApiKey":{"configured":true}},"supportedModelProviders":["openai","claude"],"supportedSearchSources":["bing","duckduckgo","exa","brave"],"proactiveL2":{"effectiveStatus":"dedicated","provider":"deepseek","modelId":"deepseek-chat","baseUrl":"https://api.deepseek.com/v1","apiKeyConfigured":true,"supportedProviders":["openai","claude","deepseek"]}}"#
+        let dedicatedDTO = try JSONDecoder().decode(IOSCloudConfigViewDTO.self, from: Data(dedicatedJSON.utf8))
+        let dedicatedSnapshot = IOSCloudConfigClient.makeSnapshot(from: dedicatedDTO)
+        XCTAssertEqual(dedicatedSnapshot.backgroundLookup?.effectiveStatus, .dedicated)
+        XCTAssertEqual(dedicatedSnapshot.backgroundLookup?.provider, "deepseek")
+        XCTAssertEqual(dedicatedSnapshot.backgroundLookup?.modelId, "deepseek-chat")
+        XCTAssertEqual(dedicatedSnapshot.backgroundLookup?.baseUrl, "https://api.deepseek.com/v1")
+        XCTAssertEqual(dedicatedSnapshot.backgroundLookup?.apiKeyConfigured, true)
+        XCTAssertTrue(dedicatedSnapshot.keyConfigured(forCredentialKey: IOSCloudConfigWire.proactiveL2CredentialKey))
+
+        // 3. Sealing dedicated & follow_main updates + 400 invalid_configuration mapping
+        let key = try TestRSAKey()
+        let harness = Harness(
+            importKeyJSON: key.importKeyJSON(gatewayId: "gw", deviceId: "dev-1"),
+            viewJSON: dedicatedJSON,
+            postResponses: [
+                (200, #"{"requestId":"req-l2-1","revision":5,"currentRevision":5,"replayed":false,"effective":"next_task"}"#),
+                (200, #"{"requestId":"req-l2-2","revision":6,"currentRevision":6,"replayed":false,"effective":"next_task"}"#),
+                (400, #"{"error":"invalid_configuration"}"#),
+            ]
+        )
+        let transport = IOSCloudConfigClient(
+            client: harness.makeClient(), gatewayId: "gw",
+            kidStore: harness.kidStore, now: { key.serverTime }
+        )
+
+        let dedicatedBundle = IOSCloudConfigBundle(
+            model: nil, search: [], freeSources: [],
+            backgroundLookup: .init(
+                mode: .dedicated,
+                provider: "deepseek",
+                modelId: "deepseek-chat",
+                baseUrl: "https://api.deepseek.com/v1",
+                credential: .replace("sk-fake-l2-secret")
+            )
+        )
+        _ = try await transport.applyCloudConfiguration(dedicatedBundle, requestId: "req-l2-1", expectedRevision: 4)
+        let rawJwe1 = await harness.lastPostJWE
+        let jwe1 = try XCTUnwrap(rawJwe1)
+        let payload1 = try XCTUnwrap(try harness.decryptPayload(jwe1, key: key))
+        let config1 = try XCTUnwrap(payload1["configuration"] as? [String: Any])
+        let l2Patch1 = try XCTUnwrap(config1["proactiveL2"] as? [String: Any])
+        XCTAssertEqual(l2Patch1["mode"] as? String, "dedicated")
+        XCTAssertEqual(l2Patch1["provider"] as? String, "deepseek")
+        XCTAssertEqual(l2Patch1["modelId"] as? String, "deepseek-chat")
+        XCTAssertEqual(l2Patch1["baseUrl"] as? String, "https://api.deepseek.com/v1")
+        let creds1 = try XCTUnwrap(payload1["credentials"] as? [String: Any])
+        let l2Key1 = try XCTUnwrap(creds1["proactiveL2ApiKey"] as? [String: Any])
+        XCTAssertEqual(l2Key1["action"] as? String, "replace")
+        XCTAssertEqual(l2Key1["value"] as? String, "sk-fake-l2-secret")
+
+        let followBundle = IOSCloudConfigBundle(
+            model: nil, search: [], freeSources: [],
+            backgroundLookup: .init(mode: .followMain, credential: .delete)
+        )
+        _ = try await transport.applyCloudConfiguration(followBundle, requestId: "req-l2-2", expectedRevision: 5)
+        let rawJwe2 = await harness.lastPostJWE
+        let jwe2 = try XCTUnwrap(rawJwe2)
+        let payload2 = try XCTUnwrap(try harness.decryptPayload(jwe2, key: key))
+        let config2 = try XCTUnwrap(payload2["configuration"] as? [String: Any])
+        let l2Patch2 = try XCTUnwrap(config2["proactiveL2"] as? [String: Any])
+        XCTAssertEqual(l2Patch2["mode"] as? String, "follow_main")
+        let creds2 = try XCTUnwrap(payload2["credentials"] as? [String: Any])
+        let l2Key2 = try XCTUnwrap(creds2["proactiveL2ApiKey"] as? [String: Any])
+        XCTAssertEqual(l2Key2["action"] as? String, "delete")
+        XCTAssertNil(l2Key2["value"])
+
+        await assertThrows(
+            try await transport.applyCloudConfiguration(followBundle, requestId: "req-l2-3", expectedRevision: 6)
+        ) {
+            XCTAssertEqual($0 as? IOSCloudConfigError, .invalidConfiguration)
+        }
+    }
+
     // MARK: - Helpers
 
     private func assertThrows(

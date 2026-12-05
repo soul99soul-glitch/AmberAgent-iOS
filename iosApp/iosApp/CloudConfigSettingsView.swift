@@ -35,6 +35,7 @@ struct CloudConfigSettingsView: View {
                         } else {
                             feedbackBanner
                             primarySwitchSection
+                            backgroundLookupSection
                             localSyncSection
                             remoteSearchSection
                             advancedSection
@@ -146,6 +147,24 @@ struct CloudConfigSettingsView: View {
                         Task {
                             await applyManual(
                                 bundle: .init(model: nil, search: entry.map { [$0] } ?? [], freeSources: [], extraCredentials: extras),
+                                expectedRevision: expectedRevision
+                            )
+                        }
+                    }
+                )
+            case .backgroundLookup:
+                CloudBackgroundLookupSheet(
+                    remote: manualSnapshot,
+                    latestRemote: store.cloudConfig,
+                    isLoadingRemote: store.cloudConfigLoading,
+                    error: importError,
+                    importing: store.cloudImporting,
+                    onReview: { manualSnapshot = store.cloudConfig; importError = nil },
+                    onRefresh: { Task { await store.refreshCloudConfig() } },
+                    onApply: { section, expectedRevision in
+                        Task {
+                            await applyManual(
+                                bundle: .init(model: nil, search: [], freeSources: [], backgroundLookup: section),
                                 expectedRevision: expectedRevision
                             )
                         }
@@ -520,6 +539,42 @@ struct CloudConfigSettingsView: View {
         .opacity(isWaitingInitialSnapshot ? 0.5 : 1)
     }
 
+    // MARK: - Secondary Section: 后台补查模型
+
+    @ViewBuilder
+    private var backgroundLookupSection: some View {
+        if let summary = IOSCloudBackgroundLookupSummary.resolve(snapshot: store.cloudConfig) {
+            VStack(spacing: 0) {
+                AmberSectionLabel(verbatim: macGatewayL("后台补查模型"))
+                AmberFormGroup {
+                    Button {
+                        openManualSheet(.backgroundLookup)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Text(verbatim: summary.statusText)
+                                .font(.body)
+                                .foregroundStyle(summary.isUnavailable ? .orange : AmberTheme.foreground)
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(AmberTheme.muted2)
+                        }
+                        .frame(minHeight: 50)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 8 : 0)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if let warning = summary.warningText {
+                    MacGatewaySectionFooter(text: warning, color: .orange)
+                }
+            }
+        }
+    }
+
     // MARK: - Secondary Section: 从本机同步
 
     private var localSyncSection: some View {
@@ -767,10 +822,11 @@ struct CloudConfigSettingsView: View {
         .accessibilityLabel(Text(verbatim: macGatewayL("刷新")))
     }
 
-    private enum ManualSheet: Identifiable {
+    private enum ManualSheet: Int, Identifiable {
         case model
         case searchKey
-        var id: Int { self == .model ? 0 : 1 }
+        case backgroundLookup
+        var id: Int { rawValue }
     }
 
     #if DEBUG

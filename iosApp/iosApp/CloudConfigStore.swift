@@ -117,6 +117,13 @@ extension MacGatewayStore {
                     ? trimmedDisplayName!
                     : IOSCloudConfigWire.shortProtocolName(for: model.providerKind)
                 summaryText = localized("已切换云端配置为 \(providerLabel) · \(model.modelId)，新任务开始使用")
+            } else if let backgroundLookup = bundle.backgroundLookup {
+                switch backgroundLookup.mode {
+                case .followMain:
+                    summaryText = localized("后台补查模型已切换为跟随主模型")
+                case .dedicated:
+                    summaryText = localized("后台补查模型已切换为 \(backgroundLookup.modelId)")
+                }
             } else {
                 summaryText = localized("云端配置已更新，新任务开始使用")
             }

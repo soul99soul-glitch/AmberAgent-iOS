@@ -296,6 +296,8 @@ struct IOSCloudConfigActionReadiness: Equatable, Sendable {
         case missingModelId
         case missingDestinationApiKey
         case missingSearchApiKey(serviceName: String)
+        case invalidHttpsBaseUrl
+        case missingBackgroundLookupApiKey
     }
 
     var effectiveReviewed: IOSCloudConfigSnapshot?
@@ -366,6 +368,16 @@ struct IOSCloudConfigActionReadiness: Equatable, Sendable {
                     macGatewayL("无法保存：尚未填写 \(serviceName) API Key"),
                     macGatewayL("下一步：请在上方输入框长按选择「粘贴」（或按 ⌘V）填入 API Key")
                 )
+            case .invalidHttpsBaseUrl:
+                (
+                    macGatewayL("无法切换：Base URL 必须为合法的 https 地址"),
+                    macGatewayL("下一步：请填写以 https:// 开头的服务地址，或留空使用所选服务商默认地址")
+                )
+            case .missingBackgroundLookupApiKey:
+                (
+                    macGatewayL("无法切换：尚未填写 API Key"),
+                    macGatewayL("下一步：请在上方「API Key」输入框长按选择「粘贴」（或按 ⌘V）填入 API Key")
+                )
             }
             return IOSCloudConfigActionReadiness(
                 effectiveReviewed: effectiveReviewed,
@@ -413,5 +425,157 @@ struct IOSCloudConfigActionReadiness: Equatable, Sendable {
             disabledReason: nil,
             nextStep: nil
         )
+    }
+}
+
+// MARK: - Background Lookup Model Presentation & Edit State
+
+/// Pure presentation model for the cloud's background follow-up model row and sheet.
+/// Never exposes internal terminology (such as L2 / OPEN_LOOP) to the user.
+struct IOSCloudBackgroundLookupSummary: Equatable, Sendable {
+    var statusText: String
+    var warningText: String?
+    var isUnavailable: Bool
+
+    static let unavailableMessage = macGatewayL("当前主模型不支持后台补查，请单独指定一个模型")
+
+    static func resolve(snapshot: IOSCloudConfigSnapshot?) -> IOSCloudBackgroundLookupSummary? {
+        guard let lookup = snapshot?.backgroundLookup else { return nil }
+        switch lookup.effectiveStatus {
+        case .followMain:
+            let mainModelId = snapshot?.model?.modelId.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let status = mainModelId.isEmpty
+                ? macGatewayL("跟随主模型")
+                : macGatewayL("跟随主模型 · 当前是 \(mainModelId)")
+            return IOSCloudBackgroundLookupSummary(
+                statusText: status,
+                warningText: nil,
+                isUnavailable: false
+            )
+        case .dedicated:
+            let modelId = lookup.modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let status = modelId.isEmpty
+                ? macGatewayL("单独指定")
+                : macGatewayL("单独指定 · \(modelId)")
+            return IOSCloudBackgroundLookupSummary(
+                statusText: status,
+                warningText: nil,
+                isUnavailable: false
+            )
+        case .unavailable:
+            return IOSCloudBackgroundLookupSummary(
+                statusText: macGatewayL("不可用"),
+                warningText: unavailableMessage,
+                isUnavailable: true
+            )
+        }
+    }
+}
+
+/// Evaluates current vs target for the background follow-up model sheet:
+/// hides the primary switch button whenever target matches current, and validates
+/// dedicated inputs before submission.
+struct IOSCloudBackgroundLookupEditState: Equatable, Sendable {
+    var isUnchanged: Bool
+    var showsSubmitButton: Bool
+    var actionTitle: String
+    var formBlocker: IOSCloudConfigActionReadiness.FormBlocker?
+    var section: IOSCloudConfigBundle.BackgroundLookupSection?
+
+    static func evaluate(
+        remote: IOSCloudConfigSnapshot?,
+        targetMode: IOSCloudConfigBundle.BackgroundLookupSection.Mode,
+        provider: String,
+        modelId: String,
+        baseUrl: String,
+        apiKey: String
+    ) -> IOSCloudBackgroundLookupEditState {
+        let lookup = remote?.backgroundLookup
+        let trimmedProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedModelId = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedApiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch targetMode {
+        case .followMain:
+            let alreadyFollowMain = lookup.map {
+                $0.effectiveStatus != .dedicated && !$0.apiKeyConfigured
+            } ?? false
+            return IOSCloudBackgroundLookupEditState(
+                isUnchanged: alreadyFollowMain,
+                showsSubmitButton: !alreadyFollowMain,
+                actionTitle: macGatewayL("切换为跟随主模型"),
+                formBlocker: nil,
+                section: alreadyFollowMain
+                    ? nil
+                    : IOSCloudConfigBundle.BackgroundLookupSection(
+                        mode: .followMain,
+                        credential: .delete
+                    )
+            )
+
+        case .dedicated:
+            let normalizedBaseUrl = IOSCloudConfigWire.normalizedBackgroundLookupBaseUrl(
+                baseUrl,
+                provider: trimmedProvider
+            )
+            let remoteNormalizedBaseUrl = lookup.flatMap {
+                IOSCloudConfigWire.normalizedBackgroundLookupBaseUrl($0.baseUrl, provider: $0.provider)
+            }
+            let alreadySameDedicated: Bool = {
+                guard let lookup,
+                      lookup.effectiveStatus == .dedicated,
+                      lookup.apiKeyConfigured,
+                      trimmedApiKey.isEmpty,
+                      let normalizedBaseUrl else {
+                    return false
+                }
+                return lookup.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == trimmedProvider
+                    && lookup.modelId.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedModelId
+                    && remoteNormalizedBaseUrl == normalizedBaseUrl
+            }()
+
+            if alreadySameDedicated {
+                return IOSCloudBackgroundLookupEditState(
+                    isUnchanged: true,
+                    showsSubmitButton: false,
+                    actionTitle: macGatewayL("切换并使用"),
+                    formBlocker: nil,
+                    section: nil
+                )
+            }
+
+            let blocker: IOSCloudConfigActionReadiness.FormBlocker?
+            if trimmedModelId.isEmpty {
+                blocker = .missingModelId
+            } else if normalizedBaseUrl == nil {
+                blocker = .invalidHttpsBaseUrl
+            } else if lookup?.apiKeyConfigured != true && trimmedApiKey.isEmpty {
+                blocker = .missingBackgroundLookupApiKey
+            } else {
+                blocker = nil
+            }
+
+            let section = normalizedBaseUrl.map { validBaseUrl in
+                IOSCloudConfigBundle.BackgroundLookupSection(
+                    mode: .dedicated,
+                    provider: trimmedProvider,
+                    modelId: trimmedModelId,
+                    baseUrl: validBaseUrl,
+                    credential: trimmedApiKey.isEmpty ? .keep : .replace(trimmedApiKey)
+                )
+            }
+
+            let title = lookup?.effectiveStatus == .dedicated
+                ? macGatewayL("保存更改")
+                : macGatewayL("切换并使用")
+
+            return IOSCloudBackgroundLookupEditState(
+                isUnchanged: false,
+                showsSubmitButton: true,
+                actionTitle: title,
+                formBlocker: blocker,
+                section: blocker == nil ? section : nil
+            )
+        }
     }
 }

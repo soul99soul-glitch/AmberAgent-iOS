@@ -616,6 +616,350 @@ struct CloudManualSearchSheet: View {
     }
 }
 
+// MARK: - Background Lookup Model Sheet
+
+struct CloudBackgroundLookupSheet: View {
+    let remote: IOSCloudConfigSnapshot?
+    let latestRemote: IOSCloudConfigSnapshot?
+    let isLoadingRemote: Bool
+    let error: String?
+    let importing: Bool
+    let onReview: () -> Void
+    let onRefresh: () -> Void
+    let onApply: (IOSCloudConfigBundle.BackgroundLookupSection, Int?) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var targetMode: IOSCloudConfigBundle.BackgroundLookupSection.Mode
+    @State private var provider: String
+    @State private var modelId: String
+    @State private var baseUrl: String
+    @State private var apiKey = ""
+    @State private var hasEditedFields = false
+
+    init(
+        remote: IOSCloudConfigSnapshot?,
+        latestRemote: IOSCloudConfigSnapshot?,
+        isLoadingRemote: Bool,
+        error: String?,
+        importing: Bool,
+        onReview: @escaping () -> Void,
+        onRefresh: @escaping () -> Void,
+        onApply: @escaping (IOSCloudConfigBundle.BackgroundLookupSection, Int?) -> Void
+    ) {
+        self.remote = remote
+        self.latestRemote = latestRemote
+        self.isLoadingRemote = isLoadingRemote
+        self.error = error
+        self.importing = importing
+        self.onReview = onReview
+        self.onRefresh = onRefresh
+        self.onApply = onApply
+        let seed = (remote ?? latestRemote)?.backgroundLookup
+        let initialMode: IOSCloudConfigBundle.BackgroundLookupSection.Mode =
+            seed?.effectiveStatus == .dedicated ? .dedicated : .followMain
+        let rawProvider = seed?.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "deepseek"
+        let normalizedProvider = rawProvider == "anthropic" ? "claude" : (rawProvider.isEmpty ? "deepseek" : rawProvider)
+        _targetMode = State(initialValue: initialMode)
+        _provider = State(initialValue: normalizedProvider)
+        _modelId = State(initialValue: seed?.modelId ?? "deepseek-chat")
+        _baseUrl = State(initialValue: seed?.baseUrl.isEmpty == false
+            ? (seed?.baseUrl ?? "")
+            : IOSCloudConfigWire.defaultBackgroundLookupBaseUrl(for: normalizedProvider))
+    }
+
+    private var effectiveRemote: IOSCloudConfigSnapshot? {
+        remote ?? latestRemote
+    }
+
+    private var remoteLookup: IOSCloudConfigSnapshot.BackgroundLookup? {
+        effectiveRemote?.backgroundLookup
+    }
+
+    private var currentSummary: IOSCloudBackgroundLookupSummary? {
+        IOSCloudBackgroundLookupSummary.resolve(snapshot: effectiveRemote)
+    }
+
+    private var supportedProviders: [String] {
+        let base = remoteLookup?.supportedProviders ?? IOSCloudConfigWire.defaultBackgroundLookupProviders
+        var ordered: [String] = []
+        for item in base {
+            let normalized = item.lowercased() == "anthropic" ? "claude" : item.lowercased()
+            if !ordered.contains(normalized) { ordered.append(normalized) }
+        }
+        if !ordered.contains(provider) { ordered.append(provider) }
+        return ordered
+    }
+
+    private var editState: IOSCloudBackgroundLookupEditState {
+        IOSCloudBackgroundLookupEditState.evaluate(
+            remote: effectiveRemote,
+            targetMode: targetMode,
+            provider: provider,
+            modelId: modelId,
+            baseUrl: baseUrl,
+            apiKey: apiKey
+        )
+    }
+
+    private var readiness: IOSCloudConfigActionReadiness {
+        IOSCloudConfigActionReadiness.evaluate(
+            reviewed: remote,
+            latest: latestRemote,
+            isLoading: isLoadingRemote,
+            isSubmitting: importing,
+            formBlocker: editState.formBlocker
+        )
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                AmberTheme.background.ignoresSafeArea()
+                ScrollView {
+                    VStack(spacing: 0) {
+                        currentEffectiveSection
+                        targetSection
+                        CloudConfigRevisionNotice(
+                            reviewed: remote,
+                            latest: latestRemote,
+                            isLoading: isLoadingRemote,
+                            error: error,
+                            onReview: onReview,
+                            onRefresh: onRefresh
+                        )
+                        actionSection
+                    }
+                    .padding(.bottom, 24)
+                }
+                .scrollIndicators(.hidden)
+            }
+            .navigationTitle(macGatewayL("后台补查模型"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(macGatewayL("取消")) { dismiss() }
+                }
+            }
+            .onAppear {
+                if remote == nil, latestRemote != nil {
+                    onReview()
+                }
+            }
+            .onChange(of: latestRemote) { _, newValue in
+                if remote == nil, let newValue {
+                    if !hasEditedFields, let lookup = newValue.backgroundLookup {
+                        targetMode = lookup.effectiveStatus == .dedicated ? .dedicated : .followMain
+                        let normalized = lookup.provider.lowercased() == "anthropic" ? "claude" : lookup.provider.lowercased()
+                        if !normalized.isEmpty { provider = normalized }
+                        if !lookup.modelId.isEmpty { modelId = lookup.modelId }
+                        if !lookup.baseUrl.isEmpty { baseUrl = lookup.baseUrl }
+                    }
+                    onReview()
+                }
+            }
+            .onChange(of: modelId) { _, _ in hasEditedFields = true }
+            .onChange(of: baseUrl) { _, _ in hasEditedFields = true }
+            .onChange(of: apiKey) { _, _ in hasEditedFields = true }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private var currentEffectiveSection: some View {
+        VStack(spacing: 0) {
+            AmberSectionLabel(verbatim: macGatewayL("当前生效"))
+            AmberFormGroup {
+                if let summary = currentSummary, let lookup = remoteLookup {
+                    statusRow(
+                        title: macGatewayL("状态"),
+                        value: summary.statusText,
+                        valueColor: summary.isUnavailable ? .orange : AmberTheme.foreground
+                    )
+                    if lookup.effectiveStatus == .dedicated {
+                        MacGatewayRowDivider()
+                        statusRow(
+                            title: macGatewayL("服务商"),
+                            value: IOSCloudConfigWire.backgroundLookupProviderDisplayName(for: lookup.provider)
+                        )
+                        MacGatewayRowDivider()
+                        statusRow(
+                            title: "Base URL",
+                            value: IOSCloudConfigWire.displayBaseUrl(provider: lookup.provider, baseUrl: lookup.baseUrl)
+                        )
+                        MacGatewayRowDivider()
+                        statusRow(
+                            title: "API Key",
+                            value: lookup.apiKeyConfigured ? macGatewayL("已配置") : macGatewayL("未配置")
+                        )
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(verbatim: macGatewayL("正在读取云端状态…"))
+                            .font(.subheadline)
+                            .foregroundStyle(AmberTheme.muted)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(minHeight: 50)
+                    .padding(.horizontal, 14)
+                }
+            }
+            if let warning = currentSummary?.warningText {
+                MacGatewaySectionFooter(text: warning, color: .orange)
+            }
+        }
+    }
+
+    private var targetSection: some View {
+        VStack(spacing: 0) {
+            AmberSectionLabel(verbatim: macGatewayL("切换目标"))
+            AmberFormGroup {
+                Picker(macGatewayL("模式"), selection: $targetMode) {
+                    Text(verbatim: macGatewayL("跟随主模型"))
+                        .tag(IOSCloudConfigBundle.BackgroundLookupSection.Mode.followMain)
+                    Text(verbatim: macGatewayL("单独指定"))
+                        .tag(IOSCloudConfigBundle.BackgroundLookupSection.Mode.dedicated)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .onChange(of: targetMode) { _, _ in
+                    hasEditedFields = true
+                }
+
+                if targetMode == .dedicated {
+                    MacGatewayRowDivider()
+                    providerMenu
+                    MacGatewayRowDivider()
+                    CloudConfigFieldRow(
+                        title: macGatewayL("模型"),
+                        text: $modelId,
+                        placeholder: "deepseek-chat",
+                        monospace: true
+                    )
+                    MacGatewayRowDivider()
+                    CloudConfigFieldRow(
+                        title: "Base URL",
+                        text: $baseUrl,
+                        placeholder: IOSCloudConfigWire.defaultBackgroundLookupBaseUrl(for: provider),
+                        monospace: true
+                    )
+                    MacGatewayRowDivider()
+                    CloudConfigFieldRow(
+                        title: remoteLookup?.apiKeyConfigured == true
+                            ? macGatewayL("API Key（已配置）")
+                            : "API Key",
+                        text: $apiKey,
+                        placeholder: remoteLookup?.apiKeyConfigured == true
+                            ? macGatewayL("已配置，留空表示不改")
+                            : macGatewayL("长按「粘贴」或 ⌘V 填入 API Key"),
+                        monospace: true,
+                        isSecure: true
+                    )
+                }
+            }
+
+            if targetMode == .dedicated {
+                MacGatewaySectionFooter(
+                    text: macGatewayL("仅用于云端后台补查；API Key 在内存中加密后上传，不回显明文。")
+                )
+            } else if currentSummary?.isUnavailable == true {
+                MacGatewaySectionFooter(
+                    text: IOSCloudBackgroundLookupSummary.unavailableMessage,
+                    color: .orange
+                )
+            } else {
+                MacGatewaySectionFooter(
+                    text: macGatewayL("切换为跟随主模型将清除已保存的独立 Key，改由当前云端主模型执行后台补查。")
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var actionSection: some View {
+        if editState.showsSubmitButton {
+            CloudPrimaryActionGroup(
+                title: editState.actionTitle,
+                readiness: readiness,
+                isSubmitting: importing,
+                onRefresh: onRefresh
+            ) {
+                guard let section = editState.section else { return }
+                onApply(section, readiness.effectiveExpectedRevision)
+            }
+        } else {
+            AmberFormGroup {
+                statusRow(
+                    title: macGatewayL("状态"),
+                    value: currentSummary?.isUnavailable == true
+                        ? macGatewayL("不可用")
+                        : macGatewayL("已在使用"),
+                    valueColor: currentSummary?.isUnavailable == true ? .orange : AmberTheme.muted
+                )
+            }
+            .padding(.top, 16)
+        }
+    }
+
+    private var providerMenu: some View {
+        Menu {
+            ForEach(supportedProviders, id: \.self) { option in
+                Button {
+                    let oldDefault = IOSCloudConfigWire.defaultBackgroundLookupBaseUrl(for: provider)
+                    let trimmedBase = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                    provider = option
+                    hasEditedFields = true
+                    if trimmedBase.isEmpty || trimmedBase == oldDefault {
+                        baseUrl = IOSCloudConfigWire.defaultBackgroundLookupBaseUrl(for: option)
+                    }
+                } label: {
+                    HStack {
+                        Text(verbatim: IOSCloudConfigWire.backgroundLookupProviderDisplayName(for: option))
+                        if provider == option {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Text(verbatim: macGatewayL("服务商"))
+                    .font(.body)
+                    .foregroundStyle(AmberTheme.foreground)
+                Spacer(minLength: 8)
+                Text(verbatim: IOSCloudConfigWire.backgroundLookupProviderDisplayName(for: provider))
+                    .font(.subheadline)
+                    .foregroundStyle(AmberTheme.foreground)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(AmberTheme.muted2)
+            }
+            .frame(minHeight: 52)
+            .padding(.horizontal, 14)
+            .contentShape(Rectangle())
+        }
+    }
+
+    private func statusRow(title: String, value: String, valueColor: Color = AmberTheme.muted) -> some View {
+        HStack(spacing: 12) {
+            Text(verbatim: title)
+                .font(.subheadline)
+                .foregroundStyle(AmberTheme.muted)
+                .fixedSize(horizontal: true, vertical: false)
+            Spacer(minLength: 12)
+            Text(verbatim: value)
+                .font(.subheadline)
+                .foregroundStyle(valueColor)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .multilineTextAlignment(.trailing)
+        }
+        .frame(minHeight: 48)
+        .padding(.horizontal, 14)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 // MARK: - Field Row & Structured Revision/Error Notice
 
 /// Labeled text/secure field row matching the gateway form style.
