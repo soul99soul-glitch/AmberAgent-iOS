@@ -5,33 +5,65 @@ import Foundation
 /// remains in its own stable block instead of moving as the history grows.
 struct NativeTimelineChunk: Identifiable {
     let id: String
+    let blockIndex: Int?
     let entries: [NativeTimelineEntry]
+    let orderedMessageIDs: [String]
     let messageIDs: Set<String>
+    let observesGenerationState: Bool
+    let observesIndependentTaskMode: Bool
+    let hasResultCrossDeviceCard: Bool
     let signature: Int
 
-    static func group(_ entries: [NativeTimelineEntry]) -> [Self] {
-        var groups: [(String, [NativeTimelineEntry])] = []
-        var previousMessageBlock: String?
+    static func group(_ entries: [NativeTimelineEntry], reusing previousChunks: [Self]? = nil) -> [Self] {
+        var groups: [(id: String, blockIndex: Int?, entries: [NativeTimelineEntry])] = []
+        var previousMessageBlock: (id: String, blockIndex: Int)?
         for entry in entries {
-            let block: String
+            let blockID: String
+            let blockIndex: Int?
             if let index = entry.index {
-                block = "chunk-\(index / 10)"
-                previousMessageBlock = block
+                let b = index / 10
+                blockID = "chunk-\(b)"
+                blockIndex = b
+                previousMessageBlock = (blockID, b)
             } else if entry.kind == .contextMarker, let previousMessageBlock,
-                      groups.last?.0 == previousMessageBlock {
-                block = previousMessageBlock
+                      groups.last?.id == previousMessageBlock.id {
+                blockID = previousMessageBlock.id
+                blockIndex = previousMessageBlock.blockIndex
             } else {
-                block = "decoration-\(entry.id)"
+                blockID = "decoration-\(entry.id)"
+                blockIndex = nil
             }
-            if groups.last?.0 == block {
-                groups[groups.count - 1].1.append(entry)
+            if groups.last?.id == blockID {
+                groups[groups.count - 1].entries.append(entry)
             } else {
-                groups.append((block, [entry]))
+                groups.append((blockID, blockIndex, [entry]))
             }
         }
-        return groups.map { id, entries in
+        var previousByID: [String: Self] = [:]
+        if let previousChunks, !previousChunks.isEmpty {
+            previousByID.reserveCapacity(previousChunks.count)
+            for chunk in previousChunks {
+                previousByID[chunk.id] = chunk
+            }
+        }
+        return groups.map { id, blockIndex, chunkEntries in
+            if let previous = previousByID[id],
+               Self.entriesMatch(previous.entries, chunkEntries) {
+                return previous
+            }
             var hash = Hasher()
-            for entry in entries {
+            var orderedIDs: [String] = []
+            orderedIDs.reserveCapacity(chunkEntries.count)
+            var observesGen = false
+            var observesIndep = false
+            var hasResultCard = false
+            for entry in chunkEntries {
+                if let messageId = entry.messageId {
+                    orderedIDs.append(messageId)
+                }
+                if entry.observesGenerationState { observesGen = true }
+                if entry.observesIndependentTaskMode { observesIndep = true }
+                if entry.crossDeviceCard?.kind == .result { hasResultCard = true }
                 hash.combine(entry.id); hash.combine(entry.renderDigest)
                 hash.combine(entry.renderToken); hash.combine(String(describing: entry.kind))
                 if entry.isGenerating && entry.isLastMessage { hash.combine(true) }
@@ -51,9 +83,49 @@ struct NativeTimelineChunk: Identifiable {
                     hash.combine(state.updatedAt); hash.combine(state.customCompletedTitle)
                 }
             }
-            return Self(id: id, entries: entries, messageIDs: Set(entries.compactMap(\.messageId)),
-                        signature: hash.finalize())
+            return Self(
+                id: id,
+                blockIndex: blockIndex,
+                entries: chunkEntries,
+                orderedMessageIDs: orderedIDs,
+                messageIDs: Set(orderedIDs),
+                observesGenerationState: observesGen,
+                observesIndependentTaskMode: observesIndep,
+                hasResultCrossDeviceCard: hasResultCard,
+                signature: hash.finalize()
+            )
         }
+    }
+
+    private static func entriesMatch(_ lhs: [NativeTimelineEntry], _ rhs: [NativeTimelineEntry]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for index in lhs.indices {
+            let a = lhs[index]
+            let b = rhs[index]
+            if a.id != b.id ||
+                a.renderDigest != b.renderDigest ||
+                a.renderToken != b.renderToken ||
+                a.kind != b.kind ||
+                a.isLastMessage != b.isLastMessage ||
+                a.isStreaming != b.isStreaming ||
+                a.hasEverStreamed != b.hasEverStreamed ||
+                a.canAnimateInsertion != b.canAnimateInsertion ||
+                a.isAssistantContinuation != b.isAssistantContinuation ||
+                a.isGlobalStatusOnly != b.isGlobalStatusOnly ||
+                a.isCompactedHistory != b.isCompactedHistory ||
+                a.isTaskLive != b.isTaskLive ||
+                a.variantInfo != b.variantInfo ||
+                a.phoneToolGroup != b.phoneToolGroup ||
+                a.assistantTurn != b.assistantTurn ||
+                a.automationScreenshotGroup != b.automationScreenshotGroup ||
+                a.renderState != b.renderState ||
+                a.compactState != b.compactState ||
+                a.message !== b.message ||
+                a.observesGenerationState != b.observesGenerationState {
+                return false
+            }
+        }
+        return true
     }
 }
 

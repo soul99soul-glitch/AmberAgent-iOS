@@ -699,11 +699,13 @@ enum NativeTimelineProjector {
 
     /// The cache verifies unchanged source shape before entering this path. Every
     /// changed loaded row is rebuilt through the same row/entry builders as a full
-    /// projection, including non-tail tool backfills and mailbox result cards.
+    /// projection, including non-tail tool backfills, structural fallbacks,
+    /// generation completion flips, and mailbox result cards.
     static func replacingToolMessages(
         in previous: NativeTimelineProjection,
         messages: [UIMessage], event: ChatEvent, startIndex: Int, unchangedMessageIDs: Set<String>,
-        isGenerationActive: Bool, viewportState: ChatViewportState,
+        isGenerationActive: Bool, previousIsGenerationActive: Bool? = nil,
+        viewportState: ChatViewportState,
         displaySettingSignature: Int, generativeUiSettingSignature: Int,
         renderStateRevision: UInt64, reasoningLevelLabel: String?,
         streamedMessageIDs: Set<String>, renderStateStore: ChatRenderStateStore,
@@ -713,7 +715,13 @@ enum NativeTimelineProjector {
         liveTaskTailIDs: Set<String> = [],
         factsByObjectID: [ObjectIdentifier: NativeTimelineMessageFacts]? = nil
     ) -> NativeTimelineProjection? {
-        guard event == .toolCallStarted || event == .toolResultAppended || event == .assistantStreamClosed else {
+        switch event {
+        case .toolCallStarted, .toolResultAppended, .assistantStreamClosed,
+             .assistantStreamDelta,
+             .generationCompleted, .generationFailed, .generationCancelled,
+             .generationHandedOffToBackground:
+            break
+        default:
             return nil
         }
         func resolvedFacts(at index: Int) -> NativeTimelineMessageFacts {
@@ -723,13 +731,52 @@ enum NativeTimelineProjector {
         }
         // Mailbox visibility is metadata-driven; it can change without replacing
         // a UIMessage object. A new/removed visible row requires the full planner.
-        let visibleIndices = messages.indices.dropFirst(max(0, startIndex)).filter {
-            resolvedFacts(at: $0).isVisibleInTimeline
+        let clampedStart = max(0, min(startIndex, messages.count))
+        var visibleCount = 0
+        var existingMessageIndicesMatch = true
+        var entryCursor = 0
+        let prevEntries = previous.entries
+        var lastVisibleIndex: Int?
+        for idx in clampedStart ..< messages.count {
+            guard resolvedFacts(at: idx).isVisibleInTimeline else { continue }
+            visibleCount += 1
+            lastVisibleIndex = idx
+            while entryCursor < prevEntries.count && prevEntries[entryCursor].index == nil {
+                entryCursor += 1
+            }
+            guard entryCursor < prevEntries.count, prevEntries[entryCursor].index == idx else {
+                existingMessageIndicesMatch = false
+                break
+            }
+            entryCursor += 1
         }
-        guard visibleIndices == previous.entries.compactMap(\.index) else { return nil }
-        let lastVisibleIndex = messages.indices.last { resolvedFacts(at: $0).isVisibleInTimeline }
-        var entries = previous.entries
+        if existingMessageIndicesMatch {
+            while entryCursor < prevEntries.count {
+                if prevEntries[entryCursor].index != nil {
+                    existingMessageIndicesMatch = false
+                    break
+                }
+                entryCursor += 1
+            }
+        }
+        guard existingMessageIndicesMatch else { return nil }
+        if lastVisibleIndex == nil {
+            for idx in messages.indices.reversed() {
+                if resolvedFacts(at: idx).isVisibleInTimeline {
+                    lastVisibleIndex = idx
+                    break
+                }
+            }
+        }
+        let lastMessageID = messages.isEmpty ? nil : resolvedFacts(at: messages.count - 1).messageId
+        let eventForRows: ChatEvent = event == .assistantStreamDelta && !liveTaskTailIDs.isEmpty &&
+            lastMessageID.map({ !liveTaskTailIDs.contains($0) }) == true ? .toolResultAppended : event
+        let generationActiveChanged = previousIsGenerationActive.map { $0 != isGenerationActive } ?? false
+
+        var entries = prevEntries
         var previousVisibleWasRawAssistant: Bool?
+        var minChangedEntryIndex: Int?
+        var maxChangedEntryIndex: Int?
         for entryIndex in entries.indices {
             let old = entries[entryIndex]
             guard old.kind == .message, let index = old.index, let id = old.messageId else { continue }
@@ -757,18 +804,32 @@ enum NativeTimelineProjector {
                old.isGlobalStatusOnly != messageFacts.isGlobalStatusOnly {
                 return nil
             }
-            // The tail also owns renderer/terminal state even if its payload did
-            // not change. Insertion flags and stream-close state must not linger.
-            if unchangedMessageIDs.contains(id), !old.isLastMessage, !old.isStreaming,
-               !old.canAnimateInsertion, old.hasEverStreamed == (!messageFacts.isSubAgentResult && streamedMessageIDs.contains(id)) {
-                continue
-            }
-            let message = messages[index]
             let isResult = messageFacts.isSubAgentResult
             let isLast = index == lastVisibleIndex
-            let isStreaming = false
-            let hasEverStreamed = !isResult && streamedMessageIDs.contains(id)
-            let canAnimateInsertion = (event == .toolResultAppended && isResult)
+            let isStreaming = eventForRows == .assistantStreamDelta && index == messages.count - 1 && messageFacts.rawRole == MessageRole.assistant
+            let hasEverStreamed = !isResult && (isStreaming || streamedMessageIDs.contains(id))
+            let canAnimateInsertion = (eventForRows == .toolResultAppended && isResult)
+            let isTaskLive = liveTaskTailIDs.contains(id)
+            let generationFlipAffectsOld = generationActiveChanged && (
+                old.observesGenerationState ||
+                old.assistantTurn?.progress?.isLive == true ||
+                old.assistantTurn?.progress?.hasPendingToolCall == true ||
+                old.phoneToolGroup?.headSummary?.isLive == true
+            )
+            // The tail also owns renderer/terminal state even if its payload did
+            // not change. Insertion flags and stream-close state must not linger.
+            if unchangedMessageIDs.contains(id),
+               !old.isLastMessage, !isLast,
+               !old.isStreaming, !isStreaming,
+               !old.canAnimateInsertion, !canAnimateInsertion,
+               old.hasEverStreamed == hasEverStreamed,
+               old.isTaskLive == isTaskLive,
+               !generationFlipAffectsOld {
+                continue
+            }
+            if minChangedEntryIndex == nil { minChangedEntryIndex = entryIndex }
+            maxChangedEntryIndex = entryIndex
+            let message = messages[index]
             let plannerRow = ChatMessageRowModel(
                 rowId: id,
                 messageId: id,
@@ -809,18 +870,55 @@ enum NativeTimelineProjector {
             entry.isCompactedHistory = old.isCompactedHistory
             entries[entryIndex] = entry
         }
-        // A backfilled step anywhere in a run changes its head's header.
-        ChatPhoneToolGrouping.annotate(
-            &entries,
-            messages: messages,
-            expandedGroupIDs: expandedPhoneToolGroupIDs,
-            isGenerationActive: isGenerationActive,
-            fromEntryIndex: 0,
-            factsByObjectID: factsByObjectID
-        )
-        let messageEntries = entries.filter { $0.kind == .message }
-        let latestToken = messageEntries.last.map {
-            "\(messageEntries.count):\($0.messageId ?? ""):\($0.renderToken):\(entries.contains { $0.kind == .pendingAssistant })"
+        // Converge grouping annotation to only the turn range spanning changed entries,
+        // so backfilled historical tools or tail updates never re-scan unrelated history.
+        if let minChanged = minChangedEntryIndex, let maxChanged = maxChangedEntryIndex {
+            let hasRelayScreenCards = entries.contains { entry in
+                guard let card = entry.crossDeviceCard else { return false }
+                return card.kind == .screen || CrossDeviceScreenRelay.legacyCardRelayID(card) != nil
+            }
+            let annotateStart: Int
+            let annotateEnd: Int
+            if hasRelayScreenCards {
+                annotateStart = 0
+                annotateEnd = entries.count
+            } else {
+                var startBound = 0
+                if minChanged > 0 {
+                    for cursor in stride(from: minChanged - 1, through: 0, by: -1) {
+                        let e = entries[cursor]
+                        if e.kind == .contextMarker || (e.kind == .message && e.role == MessageRole.user) {
+                            startBound = cursor + 1
+                            break
+                        }
+                    }
+                }
+                var endBound = entries.count
+                if maxChanged + 1 < entries.count {
+                    for cursor in (maxChanged + 1) ..< entries.count {
+                        let e = entries[cursor]
+                        if e.kind == .contextMarker || (e.kind == .message && e.role == MessageRole.user) {
+                            endBound = cursor
+                            break
+                        }
+                    }
+                }
+                annotateStart = startBound
+                annotateEnd = endBound
+            }
+            ChatPhoneToolGrouping.annotate(
+                &entries,
+                messages: messages,
+                expandedGroupIDs: expandedPhoneToolGroupIDs,
+                isGenerationActive: isGenerationActive,
+                fromEntryIndex: annotateStart,
+                throughEntryIndex: annotateEnd,
+                factsByObjectID: factsByObjectID
+            )
+        }
+        let hasPending = entries.contains { $0.kind == .pendingAssistant }
+        let latestToken = entries.last(where: { $0.kind == .message }).map {
+            "\(visibleCount):\($0.messageId ?? ""):\($0.renderToken):\(hasPending)"
         } ?? previous.latestRenderToken
         return NativeTimelineProjection(entries: entries, latestRenderToken: latestToken)
     }
@@ -831,7 +929,7 @@ enum NativeTimelineProjector {
         splitMessageIndex: Int,
         commonUnchangedPrefixCount: Int,
         messages: [UIMessage],
-        orderedFacts: [NativeTimelineMessageFacts],
+        orderedFacts: [NativeTimelineMessageFacts?],
         factsByObjectID: [ObjectIdentifier: NativeTimelineMessageFacts],
         event: ChatEvent,
         isGenerationActive: Bool,
@@ -851,13 +949,20 @@ enum NativeTimelineProjector {
         expandedPhoneToolGroupIDs: Set<String>
     ) -> NativeTimelineProjection {
         let shouldIncludePendingAssistant = includePendingAssistant ?? false
-        let lastMessageID = orderedFacts.last?.messageId
+        func resolvedFacts(at index: Int) -> NativeTimelineMessageFacts {
+            if let existing = orderedFacts[index] {
+                return existing
+            }
+            let message = messages[index]
+            return factsByObjectID[ObjectIdentifier(message)] ?? NativeTimelineMessageFacts(message: message, index: index)
+        }
+        let lastMessageID = messages.isEmpty ? nil : resolvedFacts(at: messages.count - 1).messageId
         let eventForRows: ChatEvent = event == .assistantStreamDelta && !liveTaskTailIDs.isEmpty &&
             lastMessageID.map({ !liveTaskTailIDs.contains($0) }) == true ? .toolResultAppended : event
 
         var lastVisibleIndex: Int?
-        for index in orderedFacts.indices.reversed() {
-            if orderedFacts[index].isVisibleInTimeline {
+        for index in stride(from: messages.count - 1, through: 0, by: -1) {
+            if resolvedFacts(at: index).isVisibleInTimeline {
                 lastVisibleIndex = index
                 break
             }
@@ -880,7 +985,7 @@ enum NativeTimelineProjector {
         var hasVisibleAssistantInTurn = false
 
         for index in splitMessageIndex ..< messages.count {
-            let messageFacts = orderedFacts[index]
+            let messageFacts = resolvedFacts(at: index)
             guard messageFacts.isVisibleInTimeline else { continue }
             visibleMessageCount += 1
 
@@ -955,7 +1060,7 @@ enum NativeTimelineProjector {
                 in: messages,
                 isAssistantContinuation: chatEntry.isAssistantContinuation,
                 variantInfoProvider: variantInfoProvider,
-                factsAt: { orderedFacts[$0] }
+                factsAt: resolvedFacts
             )
             let projected = nativeMessageEntry(
                 for: chatEntry,

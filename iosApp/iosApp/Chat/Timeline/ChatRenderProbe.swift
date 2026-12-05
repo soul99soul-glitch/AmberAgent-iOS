@@ -109,6 +109,31 @@ enum ChatRenderProbe {
     }
 
     @inline(__always)
+    static func recordSlowUs(_ scope: String, elapsedUs: Int, thresholdUs: Int = 500) {
+        #if DEBUG
+        guard elapsedUs >= thresholdUs, enabled else { return }
+        add(scope, elapsedUs)
+        #endif
+    }
+
+    @inline(__always)
+    static func measureUsIfSlow<T>(_ scope: String, thresholdUs: Int = 500, _ body: () throws -> T) rethrows -> T {
+        #if DEBUG
+        guard enabled else { return try body() }
+        let startWall = CACurrentMediaTime()
+        defer {
+            let elapsedUs = Int(((CACurrentMediaTime() - startWall) * 1_000_000.0).rounded())
+            if elapsedUs >= thresholdUs {
+                add(scope, elapsedUs)
+            }
+        }
+        return try body()
+        #else
+        return try body()
+        #endif
+    }
+
+    @inline(__always)
     static func beginScene(_ name: String, ttlSeconds: CFTimeInterval = 2.0, restart: Bool = true) {
         #if DEBUG
         state.withLock {
@@ -261,6 +286,9 @@ final class AmberLivePerfFlightRecorder: NSObject {
 
     private var isStarted = false
     private var displayLink: CADisplayLink?
+    private var runLoopObservers: [CFRunLoopObserver] = []
+    private var runLoopWakeWall: CFTimeInterval = 0
+    private var caCommitStartWall: CFTimeInterval = 0
     private var logFileURL: URL?
 
     var displayLinkRateRangeForTesting: CAFrameRateRange? {
@@ -292,6 +320,10 @@ final class AmberLivePerfFlightRecorder: NSObject {
         ParagraphUIViewLiveProbe.onRecord = { scope in
             ChatRenderProbe.record(scope)
         }
+        ParagraphUIViewLiveProbe.onDurationUs = { scope, elapsedUs in
+            ChatRenderProbe.recordSlowUs(scope, elapsedUs: elapsedUs, thresholdUs: 500)
+        }
+        installRunLoopPhaseObservers()
 
         let documentsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let fileURL = documentsDir.appendingPathComponent("amber-perf-live.jsonl")
@@ -307,8 +339,8 @@ final class AmberLivePerfFlightRecorder: NSObject {
             "ts": ts,
             "epochMs": epochMs,
             "pid": pid,
-            "commit": "76676f78+probes-v2",
-            "probeSchema": 2,
+            "commit": "e6f19f6b+probes-v3",
+            "probeSchema": 3,
             "bundleId": Bundle.main.bundleIdentifier ?? "app.amber.ios",
             "file": fileURL.path
         ]
@@ -376,6 +408,61 @@ final class AmberLivePerfFlightRecorder: NSObject {
         }
         link.add(to: .main, forMode: .common)
         displayLink = link
+    }
+
+    private func installRunLoopPhaseObservers() {
+        guard runLoopObservers.isEmpty else { return }
+        let mainRunLoop = CFRunLoopGetMain()
+        // Measure main-runloop active work before CA commit (threshold 4ms) and
+        // CoreAnimation commit / layer display (threshold 2ms) to attribute scroll-only spikes.
+        if let afterWake = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault,
+            CFRunLoopActivity.afterWaiting.rawValue,
+            true,
+            Int.min
+        ) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                self?.runLoopWakeWall = CACurrentMediaTime()
+            }
+        } {
+            CFRunLoopAddObserver(mainRunLoop, afterWake, .commonModes)
+            runLoopObservers.append(afterWake)
+        }
+        if let preCommit = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault,
+            CFRunLoopActivity.beforeWaiting.rawValue,
+            true,
+            Int.min
+        ) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let now = CACurrentMediaTime()
+                self.caCommitStartWall = now
+                if self.runLoopWakeWall > 0 {
+                    let workUs = Int(((now - self.runLoopWakeWall) * 1_000_000.0).rounded())
+                    ChatRenderProbe.recordSlowUs("us:runloop-work", elapsedUs: workUs, thresholdUs: 4_000)
+                }
+            }
+        } {
+            CFRunLoopAddObserver(mainRunLoop, preCommit, .commonModes)
+            runLoopObservers.append(preCommit)
+        }
+        if let postCommit = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault,
+            CFRunLoopActivity.beforeWaiting.rawValue,
+            true,
+            Int.max
+        ) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self, self.caCommitStartWall > 0 else { return }
+                let commitUs = Int(((CACurrentMediaTime() - self.caCommitStartWall) * 1_000_000.0).rounded())
+                self.caCommitStartWall = 0
+                ChatRenderProbe.recordSlowUs("us:ca-commit", elapsedUs: commitUs, thresholdUs: 2_000)
+            }
+        } {
+            CFRunLoopAddObserver(mainRunLoop, postCommit, .commonModes)
+            runLoopObservers.append(postCommit)
+        }
     }
 
     @objc private func handleAppWillResignActive() {

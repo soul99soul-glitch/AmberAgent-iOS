@@ -101,6 +101,7 @@ struct NativeChatTimelineView: View {
     @State private var islandToolHighlightTask: Task<Void, Never>?
     @State private var historyStartIndex: Int?
     @State private var historyResetRevision: Int?
+    @State private var activeTailStartBlockIndex: Int?
     @State private var historyRevealAnchor: HistoryRevealAnchor?
     @State private var historyBoundaryIDs: Set<String> = []
     @State private var laidOutHistoryFirstMessageID: String?
@@ -199,7 +200,7 @@ struct NativeChatTimelineView: View {
         let _ = chunkCallbacks.openLoadedReply = { reply in
             guard !reply.unavailable, let conversationID = currentConversationID,
                   reply.conversationId == conversationID, reply.originLedgerId == "local:\(conversationID)",
-                  projection.entries.contains(where: { $0.messageId == reply.eventId }) else { return false }
+                  projectionCache.messageIndex(for: reply.eventId, in: messages) != nil else { return false }
             onAction(.openLocalQuote(conversationID: conversationID, messageID: reply.eventId))
             return true
         }
@@ -214,6 +215,35 @@ struct NativeChatTimelineView: View {
                   messageAnchor == nil || messageAnchor == consumedMessageAnchor else { return }
             loadEarlierMessages(position: UnitPoint(x: 0.5, y: current))
         }
+        let allChunks = projectionCache.chunks(for: projection)
+        let activeStartBlock = resolvedActiveTailStartBlockIndex(chunks: allChunks)
+        let chunkSplitIndex: Int = {
+            for (index, chunk) in allChunks.enumerated() {
+                if let block = chunk.blockIndex {
+                    if block >= activeStartBlock { return index }
+                } else if index > 0 && allChunks[index - 1].blockIndex != nil {
+                    return index
+                }
+            }
+            return allChunks.count
+        }()
+        let historyChunks = chunkSplitIndex > 0 ? Array(allChunks[..<chunkSplitIndex]) : []
+        let activeChunks = chunkSplitIndex < allChunks.count ? Array(allChunks[chunkSplitIndex...]) : []
+        let historyActivity: ChatTimelineActivity? = activity.flatMap { value in
+            historyChunks.contains(where: { $0.messageIDs.contains(value.anchorMessageID) }) ? value : nil
+        }
+        let historySectionMeta = historyChunks.isEmpty
+            ? nil
+            : makeHistorySectionMeta(
+                chunks: historyChunks,
+                firstEntryID: firstLocalEntryID,
+                historyLoadTriggerID: historyLoadTriggerID,
+                display: displaySettingSignature,
+                generative: generativeUiSettingSignature,
+                turnStageAnchorID: entryContext.turnStageAnchorID,
+                historyActivity: historyActivity,
+                placement: placement
+            )
         ScrollViewReader { historyScrollProxy in
             ScrollView {
                 ZStack(alignment: .top) {
@@ -230,7 +260,35 @@ struct NativeChatTimelineView: View {
                         // Only materialize the loaded history window. Its eager height model
                         // keeps the existing live-tail and bottom-follow geometry stable.
                         ForEach(placement.leading, content: delegatedRowView)
-                        ForEach(projectionCache.chunks(for: projection)) { chunk in
+                        if let historySectionMeta {
+                            ChatTimelineHistorySectionView(
+                                chunks: historyChunks,
+                                orderedMessageIDs: historySectionMeta.orderedMessageIDs,
+                                sectionSignature: historySectionMeta.signature,
+                                tracksSectionInvalidation: historySectionMeta.tracksSectionInvalidation,
+                                firstEntryID: firstLocalEntryID,
+                                historyLoadTriggerID: historyLoadTriggerID,
+                                historyBoundaryIDs: historyBoundaryIDs,
+                                activity: historyActivity,
+                                hasActivityAnchor: hasActivityAnchor,
+                                contextCompactState: contextCompactState,
+                                callbacks: chunkCallbacks,
+                                placement: placement,
+                                presentationSignatureForChunk: { chunk in
+                                    chunkPresentationSignature(
+                                        chunk,
+                                        firstEntryID: firstLocalEntryID,
+                                        historyLoadTriggerID: historyLoadTriggerID,
+                                        display: displaySettingSignature,
+                                        generative: generativeUiSettingSignature,
+                                        turnStageAnchorID: entryContext.turnStageAnchorID
+                                    )
+                                },
+                                delegatedRowView: delegatedRowView,
+                                entryView: { entryView($0, context: entryContext) }
+                            ).equatable()
+                        }
+                        ForEach(activeChunks) { chunk in
                             let chunkActivity = activity.flatMap { value in
                                 chunk.messageIDs.contains(value.anchorMessageID) ||
                                     (!hasActivityAnchor && chunk.entries.contains { $0.kind == .bottomAnchor }) ? value : nil
@@ -495,8 +553,8 @@ struct NativeChatTimelineView: View {
                 timelineUpdates?.setInlineApprovalRequestIDs(inlineApprovalIDs, owner: timelineStreamOwner)
                 if let pendingStage { turnStage = pendingStage }
                 updateGrowthFollowState()
-                historyStartIndex = startIndex
                 historyResetRevision = signal.revision
+                activeTailStartBlockIndex = activeStartBlock
                 // 重新进入页面时清除上一次的 fallback 粘连，给原生滚动 driver 一次重试机会。
                 nativeScrollFallbackReason = nil
                 updateRendererMemory(event: signal.event, messages: messages)
@@ -553,7 +611,8 @@ struct NativeChatTimelineView: View {
                     turnStage = nil
                     historyRevealAnchor = nil
                     historyBoundaryIDs.removeAll()
-                    historyStartIndex = max(0, messagesProvider().count - Self.historyPageSize)
+                    historyStartIndex = nil
+                    activeTailStartBlockIndex = nil
                     historyResetRevision = newSignal.revision
                     updateGrowthFollowState()
                 }
@@ -633,6 +692,130 @@ struct NativeChatTimelineView: View {
         return min(historyStartIndex ?? tailStart, tailStart)
     }
 
+    private func resolvedActiveTailStartBlockIndex(chunks: [NativeTimelineChunk]) -> Int {
+        let tailBlock = chunks.last(where: { $0.blockIndex != nil })?.blockIndex ?? 0
+        if historyResetRevision != signal.revision,
+           signal.event == .conversationLoaded || signal.event == .conversationSwitched ||
+            signal.event == .branchChanged {
+            return tailBlock
+        }
+        return activeTailStartBlockIndex ?? tailBlock
+    }
+
+    private struct HistorySectionMeta {
+        let orderedMessageIDs: [String]
+        let signature: Int
+        let tracksSectionInvalidation: Bool
+    }
+
+    private func makeHistorySectionMeta(
+        chunks: [NativeTimelineChunk],
+        firstEntryID: String?,
+        historyLoadTriggerID: String?,
+        display: Int,
+        generative: Int,
+        turnStageAnchorID: String?,
+        historyActivity: ChatTimelineActivity?,
+        placement: NativeTimelineDelegatedPlacement
+    ) -> HistorySectionMeta {
+        var orderedIDs: [String] = []
+        orderedIDs.reserveCapacity(chunks.count * 10)
+        var observesGen = false
+        var observesIndep = false
+        var hasResultCard = false
+        var hasDelegated = false
+        var hasConfigIssue = false
+        var hasLiveContextMarker = false
+        var hash = Hasher()
+        hash.combine(display)
+        hash.combine(generative)
+        hash.combine(reasoningLevelLabel)
+        hash.combine(reduceMotion)
+        hash.combine(ObjectIdentifier(workspaceStore))
+        hash.combine(chunks.count)
+
+        let highlightID = highlightedMessageAnchor?.conversationID == currentConversationID
+            ? highlightedMessageAnchor?.messageID : nil
+        let islandID = islandToolHighlight?.messageID
+        let consumedID = consumedMessageAnchor?.messageID
+        var containsTurnStage = false
+        var containsHighlight = false
+        var containsIsland = false
+        var containsConsumed = false
+
+        for chunk in chunks {
+            hash.combine(chunk.id)
+            hash.combine(chunk.signature)
+            orderedIDs.append(contentsOf: chunk.orderedMessageIDs)
+            if chunk.observesGenerationState { observesGen = true }
+            if chunk.observesIndependentTaskMode { observesIndep = true }
+            if chunk.hasResultCrossDeviceCard { hasResultCard = true }
+            if let turnStageAnchorID, chunk.messageIDs.contains(turnStageAnchorID) { containsTurnStage = true }
+            if let highlightID, chunk.messageIDs.contains(highlightID) { containsHighlight = true }
+            if let islandID, chunk.messageIDs.contains(islandID) { containsIsland = true }
+            if let consumedID, chunk.messageIDs.contains(consumedID) { containsConsumed = true }
+            if chunk.blockIndex == nil {
+                for entry in chunk.entries {
+                    if case .configurationIssue = entry.kind { hasConfigIssue = true }
+                    if entry.kind == .contextMarker, entry.compactState == nil { hasLiveContextMarker = true }
+                }
+            }
+            if !placement.afterEntry.isEmpty {
+                let rows = placement.rows(in: chunk)
+                if !rows.isEmpty {
+                    hasDelegated = true
+                    for entry in chunk.entries {
+                        if let entryRows = rows[entry.id] {
+                            hash.combine(entry.id)
+                            hash.combine(entryRows.count)
+                            for row in entryRows { hash.combine(row.id) }
+                        }
+                    }
+                }
+            }
+        }
+        hash.combine(isGenerationActive && observesGen)
+        hash.combine(usesIndependentTasks && observesIndep)
+        hash.combine(firstEntryID)
+        hash.combine(historyLoadTriggerID)
+        if !historyBoundaryIDs.isEmpty {
+            for chunk in chunks {
+                for entry in chunk.entries where historyBoundaryIDs.contains(entry.id) {
+                    hash.combine(entry.id)
+                }
+            }
+        }
+        if containsTurnStage { hash.combine(turnStageAnchorID) }
+        if containsHighlight { hash.combine(highlightID) }
+        if containsIsland {
+            hash.combine(islandID)
+            hash.combine(islandToolHighlight?.toolCallID)
+            hash.combine(islandToolHighlight?.requestToken)
+        }
+        if containsConsumed {
+            hash.combine(consumedID)
+            hash.combine(imageAccessibilityFocusToolCallID)
+        }
+        if let historyActivity {
+            hash.combine(historyActivity.taskSlot?.currentRoundAssistantMessageId)
+        }
+        if hasConfigIssue {
+            hash.combine(configurationIssue?.title)
+            hash.combine(configurationIssue?.message)
+        }
+        if hasLiveContextMarker {
+            hash.combine(String(describing: contextCompactState.status))
+            hash.combine(contextCompactState.summary)
+            hash.combine(contextCompactState.updatedAt)
+            hash.combine(contextCompactState.customCompletedTitle)
+        }
+        return HistorySectionMeta(
+            orderedMessageIDs: orderedIDs,
+            signature: hash.finalize(),
+            tracksSectionInvalidation: !hasResultCard && !hasDelegated
+        )
+    }
+
     private static func scrollPhaseProbeScope(_ phase: ScrollPhase) -> String {
         switch phase {
         case .idle: "scroll:phase-idle"
@@ -650,8 +833,10 @@ struct NativeChatTimelineView: View {
         guard startIndex > 0, historyRevealAnchor == nil else { return }
         ChatRenderProbe.record("scroll:load-earlier")
         ChatRenderProbe.measureUs("us:scroll-load-earlier") {
+            let nextStart = max(0, startIndex - Self.historyPageSize)
+            projectionCache.prepareDisplayTexts(messages: messages, from: nextStart, through: startIndex)
             guard let firstVisible = messages.dropFirst(startIndex).first(where: ChatMessageProjector.isVisibleInTimeline) else {
-                historyStartIndex = max(0, startIndex - Self.historyPageSize)
+                historyStartIndex = nextStart
                 return
             }
             let anchorID = "message-\(ChatMessageProjector.messageId(for: firstVisible))"
@@ -668,7 +853,7 @@ struct NativeChatTimelineView: View {
             paused.followPaused = true
             paused.showScrollToBottom = true
             publishViewportState(paused)
-            historyStartIndex = max(0, startIndex - Self.historyPageSize)
+            historyStartIndex = nextStart
         }
     }
 
@@ -756,6 +941,39 @@ struct NativeChatTimelineView: View {
         }
     }
 
+    private func resolveAnchorTarget(
+        for request: ChatMessageAnchor,
+        in messages: [UIMessage]
+    ) -> (targetID: String, index: Int, imageToolCallIDs: Set<String>)? {
+        guard let index = projectionCache.messageIndex(for: request.messageID, in: messages),
+              messages.indices.contains(index) else {
+            return nil
+        }
+        let targetMessage = messages[index]
+        var imageToolCallIDs: Set<String> = []
+        var toolCallIDs: Set<String> = []
+        if request.toolCallID != nil {
+            for part in targetMessage.parts {
+                guard let tool = part as? UIMessagePart.Tool else { continue }
+                toolCallIDs.insert(tool.toolCallId)
+                if tool.toolName == "generate_image" {
+                    imageToolCallIDs.insert(tool.toolCallId)
+                }
+            }
+        }
+        guard let targetID = NativeTimelineMessageAnchorPolicy.targetEntryID(
+            request: request,
+            consumed: consumedMessageAnchor,
+            currentConversationID: currentConversationID,
+            availableMessageIDs: [request.messageID],
+            availableImageToolCallIDsByMessageID: imageToolCallIDs.isEmpty ? [:] : [request.messageID: imageToolCallIDs],
+            availableToolCallIDsByMessageID: toolCallIDs.isEmpty ? [:] : [request.messageID: toolCallIDs]
+        ) else {
+            return nil
+        }
+        return (targetID, index, imageToolCallIDs)
+    }
+
     @discardableResult
     private func scrollToMessageAnchorIfAvailable() -> Bool {
         guard let request = messageAnchor,
@@ -764,33 +982,25 @@ struct NativeChatTimelineView: View {
             return false
         }
         let messages = messagesProvider()
-        let availableMessageIDs = Set(messages.map(ChatMessageProjector.messageId(for:)))
-        let availableImageToolCallIDsByMessageID = Self.imageToolCallIDsByMessageID(in: messages)
-        let availableToolCallIDsByMessageID = Self.toolCallIDsByMessageID(in: messages)
-        guard let targetID = NativeTimelineMessageAnchorPolicy.targetEntryID(
-                request: request,
-                consumed: consumedMessageAnchor,
-                currentConversationID: currentConversationID,
-                availableMessageIDs: availableMessageIDs,
-                availableImageToolCallIDsByMessageID: availableImageToolCallIDsByMessageID,
-                availableToolCallIDsByMessageID: availableToolCallIDsByMessageID
-              ),
+        guard let resolved = resolveAnchorTarget(for: request, in: messages),
               NativeTimelineMessageAnchorPolicy.canSchedule(
                 nativeDriverActive: isNativeScrollDriverActive,
                 fallbackActive: nativeScrollFallbackReason != nil
               ) else {
             return false
         }
+        let targetID = resolved.targetID
         if expandPhoneToolGroupForAnchorIfNeeded(targetID) {
             return true
         }
 
         historyRevealAnchor = nil
-        if let index = messages.firstIndex(where: {
-            ChatMessageProjector.messageId(for: $0) == request.messageID
-        }) {
-            historyStartIndex = min(resolvedHistoryStartIndex(messages: messages), index)
+        let currentStart = resolvedHistoryStartIndex(messages: messages)
+        let nextStart = min(currentStart, resolved.index)
+        if nextStart < currentStart {
+            projectionCache.prepareDisplayTexts(messages: messages, from: nextStart, through: currentStart)
         }
+        historyStartIndex = nextStart
         if isNativeScrollDriverActive {
             scrollDriver.submit(.userDragBegan)
             updateGrowthFollowState()
@@ -813,14 +1023,7 @@ struct NativeChatTimelineView: View {
         Task { @MainActor in
             await Task.yield()
             let currentMessages = messagesProvider()
-            guard NativeTimelineMessageAnchorPolicy.targetEntryID(
-                request: request,
-                consumed: consumedMessageAnchor,
-                currentConversationID: currentConversationID,
-                availableMessageIDs: Set(currentMessages.map(ChatMessageProjector.messageId(for:))),
-                availableImageToolCallIDsByMessageID: Self.imageToolCallIDsByMessageID(in: currentMessages),
-                availableToolCallIDsByMessageID: Self.toolCallIDsByMessageID(in: currentMessages)
-            ) == targetID else {
+            guard resolveAnchorTarget(for: request, in: currentMessages)?.targetID == targetID else {
                 scheduledMessageAnchor = nil
                 return
             }
@@ -844,23 +1047,15 @@ struct NativeChatTimelineView: View {
         targetID: String
     ) {
         let currentMessages = messagesProvider()
-        let imageToolCallIDsByMessageID = Self.imageToolCallIDsByMessageID(in: currentMessages)
-        let toolCallIDsByMessageID = Self.toolCallIDsByMessageID(in: currentMessages)
         guard scheduledMessageAnchor == request,
-              NativeTimelineMessageAnchorPolicy.targetEntryID(
-                request: request,
-                consumed: consumedMessageAnchor,
-                currentConversationID: currentConversationID,
-                availableMessageIDs: Set(currentMessages.map(ChatMessageProjector.messageId(for:))),
-                availableImageToolCallIDsByMessageID: imageToolCallIDsByMessageID,
-                availableToolCallIDsByMessageID: toolCallIDsByMessageID
-              ) == targetID else {
+              let resolved = resolveAnchorTarget(for: request, in: currentMessages),
+              resolved.targetID == targetID else {
             scheduledMessageAnchor = nil
             return
         }
         if let toolCallID = request.toolCallID {
             imageAccessibilityFocusToolCallID = nil
-            if imageToolCallIDsByMessageID[request.messageID]?.contains(toolCallID) == true {
+            if resolved.imageToolCallIDs.contains(toolCallID) {
                 imageAccessibilityFocusToolCallID = toolCallID
                 if UIAccessibility.isVoiceOverRunning,
                    let announcement = Self.imageAnchorAnnouncement(
@@ -1177,46 +1372,48 @@ struct NativeChatTimelineView: View {
         messageId: String,
         context: EntryRenderContext
     ) -> ChatListMessageRenderModel {
-        let row = ChatMessageRowModel(
-            rowId: messageId,
-            messageId: messageId,
-            message: message,
-            role: entry.role ?? message.role,
-            parts: message.parts,
-            index: index,
-            isLast: entry.isLastMessage,
-            isStreaming: entry.isStreaming,
-            hasEverStreamed: entry.renderHasEverStreamed,
-            canAnimateInsertion: entry.canAnimateInsertion,
-            isAssistantContinuation: entry.isAssistantContinuation,
-            displayTexts: entry.displayTexts,
-            voiceCallCard: entry.voiceCallCard,
-            crossDeviceCard: entry.crossDeviceCard
-        )
-        let renderState = entry.renderState ?? context.renderStateStore.stateForRow(
-            row,
-            isLiveRenderingFarFromBottom: context.liveRenderingFarFromBottom,
-            isLiveTask: entry.isTaskLive
-        )
-        let liveTailModel = nativeLiveTailModelIfNeeded(
-            row: row,
-            renderState: renderState,
-            renderStateStore: context.renderStateStore
-        )
-        return ChatListMessageRenderModel(
-            row: row,
-            variantInfo: entry.variantInfo.map { .init(variantCount: $0.variantCount, selectedIndex: $0.selectedIndex) },
-            renderState: renderState,
-            isGenerationActive: isGenerationActive && entry.observesGenerationState,
-            renderIdentity: ChatListSnapshotBuilder.renderIdentityForRow(row, renderState: renderState),
-            liveTailModel: liveTailModel,
-            phoneToolGroup: entry.phoneToolGroup?.headSummary,
-            assistantTurn: entry.assistantTurn,
-            automationScreenshotGroup: entry.automationScreenshotGroup?.headSummary,
-            isTaskLive: entry.isTaskLive,
-            usesIndependentTasks: usesIndependentTasks && entry.observesIndependentTaskMode,
-            contentObservesGenerationState: entry.contentObservesGenerationState ?? false
-        )
+        ChatRenderProbe.measureUsIfSlow("us:row-config", thresholdUs: 500) {
+            let row = ChatMessageRowModel(
+                rowId: messageId,
+                messageId: messageId,
+                message: message,
+                role: entry.role ?? message.role,
+                parts: message.parts,
+                index: index,
+                isLast: entry.isLastMessage,
+                isStreaming: entry.isStreaming,
+                hasEverStreamed: entry.renderHasEverStreamed,
+                canAnimateInsertion: entry.canAnimateInsertion,
+                isAssistantContinuation: entry.isAssistantContinuation,
+                displayTexts: entry.displayTexts,
+                voiceCallCard: entry.voiceCallCard,
+                crossDeviceCard: entry.crossDeviceCard
+            )
+            let renderState = entry.renderState ?? context.renderStateStore.stateForRow(
+                row,
+                isLiveRenderingFarFromBottom: context.liveRenderingFarFromBottom,
+                isLiveTask: entry.isTaskLive
+            )
+            let liveTailModel = nativeLiveTailModelIfNeeded(
+                row: row,
+                renderState: renderState,
+                renderStateStore: context.renderStateStore
+            )
+            return ChatListMessageRenderModel(
+                row: row,
+                variantInfo: entry.variantInfo.map { .init(variantCount: $0.variantCount, selectedIndex: $0.selectedIndex) },
+                renderState: renderState,
+                isGenerationActive: isGenerationActive && entry.observesGenerationState,
+                renderIdentity: ChatListSnapshotBuilder.renderIdentityForRow(row, renderState: renderState),
+                liveTailModel: liveTailModel,
+                phoneToolGroup: entry.phoneToolGroup?.headSummary,
+                assistantTurn: entry.assistantTurn,
+                automationScreenshotGroup: entry.automationScreenshotGroup?.headSummary,
+                isTaskLive: entry.isTaskLive,
+                usesIndependentTasks: usesIndependentTasks && entry.observesIndependentTaskMode,
+                contentObservesGenerationState: entry.contentObservesGenerationState ?? false
+            )
+        }
     }
 
     /// Animate the user's presentation toggle; scrolling remains owned by the driver.
@@ -1295,6 +1492,7 @@ struct NativeChatTimelineView: View {
                 event: event,
                 messages: messages
             )
+            let isConversationReset = event == .conversationLoaded || event == .conversationSwitched || event == .branchChanged
             let isMonotonicEvent: Bool = {
                 switch event {
                 case .userMessageAppended, .toolCallStarted, .toolResultAppended,
@@ -1306,8 +1504,8 @@ struct NativeChatTimelineView: View {
                     return false
                 }
             }()
-            if !isMonotonicEvent {
-                let currentIDs = Set(messages.map(ChatMessageProjector.messageId(for:)))
+            if !isMonotonicEvent && !isConversationReset {
+                let currentIDs = projectionCache.availableMessageIDs(in: messages)
                 if let turnStage, !currentIDs.contains(turnStage.anchorMessageID) { self.turnStage = nil }
                 renderStateStore.retain(ids: currentIDs)
                 contentHashCache.retain(ids: currentIDs)

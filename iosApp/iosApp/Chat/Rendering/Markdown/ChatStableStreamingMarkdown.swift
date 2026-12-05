@@ -479,6 +479,7 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
             }.value
             let parseElapsedMs = (CACurrentMediaTime() - parseStartWall) * 1000.0
             ChatRenderProbe.record(Self.parseDurationBucket(parseElapsedMs))
+            ChatRenderProbe.recordSlowUs("us:md-parse", elapsedUs: Int((parseElapsedMs * 1000.0).rounded()), thresholdUs: 500)
         }
         guard !Task.isCancelled else { return }
         let hasNonEmptyRenderable = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
