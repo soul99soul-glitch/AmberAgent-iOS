@@ -263,20 +263,40 @@ class CloudConfigurationTest {
             assertTrue(k.publicL2ModelClient!!.supportsBoundedOutput)
             assertEquals("fake-proactive-l2-secret-99999",k.vault.getSecret(CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY))
 
-            // 4. Update dedicated without key -> keeps existing key
+            // 4. A model-only edit may keep the key. A provider or endpoint edit must supply a key.
             val updateKeepKey=payload(key,"l2-dedicated-keep-key",1,
-                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("dedicated","openai","gpt-4.1-mini","https://api.openai.com/v1")))
+                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("dedicated","deepseek","deepseek-reasoner","https://api.deepseek.com/v1")))
             assertEquals(200,post(seal(key,updateKeepKey)).status.value)
+            val runtimeBeforeSwitch=k.publicL2ModelClient
+            val updateDestination=payload(key,"l2-dedicated-new-destination",2,
+                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("dedicated","openai","gpt-4.1-mini","https://api.openai.com/v1")))
+            val updateAddress=updateDestination.copy(requestId="l2-dedicated-new-address",
+                configuration=ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("dedicated","deepseek","deepseek-reasoner","https://example.invalid/v1")))
+            for (request in listOf(updateDestination, updateAddress)) {
+                val rejected=post(seal(key,request))
+                assertEquals(422,rejected.status.value)
+                assertContains(rejected.bodyAsText(),"credential_action_required")
+                assertFalse(rejected.bodyAsText().contains("fake-proactive-l2-secret"))
+            }
+            val keptView=json.decodeFromString<ConfigurationView>(getViewRaw().bodyAsText())
+            assertEquals(2,keptView.revision)
+            assertEquals("deepseek-reasoner",keptView.proactiveL2?.modelId)
+            assertSame(runtimeBeforeSwitch,k.publicL2ModelClient)
+            assertEquals("fake-proactive-l2-secret-99999",k.vault.getSecret(CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY))
+            val replaceDestination=updateDestination.copy(
+                credentials=CredentialPatch(proactiveL2ApiKey=CredentialMutation("replace","fake-new-destination-key")))
+            assertEquals(200,post(seal(key,replaceDestination)).status.value)
+            assertNotSame(runtimeBeforeSwitch,k.publicL2ModelClient)
             val updatedView=json.decodeFromString<ConfigurationView>(getViewRaw().bodyAsText())
             assertEquals("dedicated",updatedView.proactiveL2?.effectiveStatus)
             assertEquals("openai",updatedView.proactiveL2?.provider)
             assertEquals("gpt-4.1-mini",updatedView.proactiveL2?.modelId)
             assertEquals("https://api.openai.com/v1",updatedView.proactiveL2?.baseUrl)
             assertEquals(true,updatedView.proactiveL2?.apiKeyConfigured)
-            assertEquals("fake-proactive-l2-secret-99999",k.vault.getSecret(CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY))
+            assertEquals("fake-new-destination-key",k.vault.getSecret(CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY))
 
             // 5. Switch back to follow_main -> clears L2 key and hot reloads to follow_main
-            val followMain=payload(key,"l2-follow-main",2,
+            val followMain=payload(key,"l2-follow-main",3,
                 ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("follow_main")))
             assertEquals(200,post(seal(key,followMain)).status.value)
             val followView=json.decodeFromString<ConfigurationView>(getViewRaw().bodyAsText())
@@ -287,7 +307,7 @@ class CloudConfigurationTest {
             assertNull(k.publicL2ModelClient,"切回跟随主模型后立即释放独立 L2 客户端")
 
             // 6. Delete main model key so main no longer supports bounded output -> unavailable
-            val deleteMainKey=payload(key,"delete-main-key",3,
+            val deleteMainKey=payload(key,"delete-main-key",4,
                 credentials=CredentialPatch(modelApiKey=CredentialMutation("delete")))
             assertEquals(200,post(seal(key,deleteMainKey)).status.value)
             val unavailableView=json.decodeFromString<ConfigurationView>(getViewRaw().bodyAsText())
@@ -308,4 +328,43 @@ class CloudConfigurationTest {
             } finally { close(restarted) }
         } finally { close(k); dir.deleteRecursively() }
     }
+    @Test fun legacyManagedMainModelStillLoadsBootstrapLookupWithoutEchoingItsKey() = runBlocking {
+        val dir = Files.createTempDirectory("configuration-legacy-lookup").toFile()
+        try {
+            val initial = loadConfiguredDaemon(dir, env = env).kernel
+            try {
+                // Vault state written before the optional proactiveL2 field existed.
+                initial.vault.putSecret(
+                    CloudConfigurationManager.STATE_KEY,
+                    """{"revision":1,"model":{"provider":"openai","modelId":"gpt-5","baseUrl":""},"search":{"sources":["bing"],"mode":"fallback"}}""",
+                )
+            } finally { close(initial) }
+
+            val bootKey = "fake-bootstrap-lookup-key"
+            val withLookup = loadConfiguredDaemon(
+                dir,
+                env = env + mapOf(
+                    CloudConfigLoader.ENV_PROACTIVE_L2_API_KEY to bootKey,
+                    CloudConfigLoader.ENV_PROACTIVE_L2_BASE_URL to "https://example.invalid/v1?token=$bootKey",
+                ),
+            ).kernel
+            try {
+                val pair = withLookup.gatewayState.pairDevice(withLookup.gatewayState.issuePairingTicket(), "ios", "fixture")
+                assertIs<CloudGatewayState.PairResult.Success>(pair)
+                val manager = withLookup.configurationManager!!
+                val device = withLookup.gatewayState.loadDevicesStrict().single()
+                val view = manager.view(device)
+                assertEquals("dedicated", view.proactiveL2?.effectiveStatus)
+                assertTrue(view.credentials.proactiveL2ApiKey.configured)
+                assertNotNull(withLookup.publicL2ModelClient)
+                assertFalse(json.encodeToString(view).contains(bootKey))
+                val key = manager.importKey(device)
+                val rotation = payload(key, "rotate-legacy-key", view.revision,
+                    credentials = CredentialPatch(proactiveL2ApiKey = CredentialMutation("replace", "fake-new-lookup-key")))
+                assertFailsWith<ConfigurationApiException> { manager.update(device, seal(key, rotation)) }
+                assertEquals(bootKey, withLookup.vault.getSecret(CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY))
+            } finally { close(withLookup) }
+        } finally { dir.deleteRecursively() }
+    }
+
 }

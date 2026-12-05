@@ -306,8 +306,7 @@ class HeartbeatDigOrchestrator(
     private val runHistoryStore: ProactiveRunHistoryStore,
     private val deviceToolMailbox: DeviceToolMailbox,
     private val pairedDevicesProvider: () -> List<app.amber.cloud.gateway.PairedDevice>,
-    private val mainModelProvider: () -> CloudModelClient,
-    private val publicJudgeModelProvider: () -> CloudModelClient? = { null },
+    private val judgeModelsProvider: () -> Pair<CloudModelClient?, CloudModelClient>,
     private val useMainModelForPublicDig: Boolean = false,
     private val searchProvider: () -> CloudSearch,
     private val publicHttp: PublicHttp,
@@ -365,9 +364,9 @@ class HeartbeatDigOrchestrator(
         // Spread continuous mail watches across remaining awake hours & remaining digs so other loops get turns (§4.1).
         val remainingDigs = (snap.heartbeatMaxDigsPerDay - snap.heartbeatDigsToday).coerceAtLeast(1)
         val mailSpreadMs = ((15L * 3_600_000L) / remainingDigs).coerceAtLeast(snap.heartbeatIntervalMinutes * 60_000L)
-        val dedicatedJudge = publicJudgeModelProvider()
-        val publicJudge = (dedicatedJudge ?: if (useMainModelForPublicDig) mainModelProvider() else null)
-            ?.takeIf { it.supportsBoundedOutput }
+        val (configuredJudge, mainModel) = judgeModelsProvider()
+        val dedicatedJudge = configuredJudge?.takeIf { it.supportsBoundedOutput }
+        val publicJudge = dedicatedJudge ?: mainModel.takeIf { useMainModelForPublicDig && it.supportsBoundedOutput }
         val loop = openLoopStore.selectNextDueLoop(nowMs, mailSpreadMs, includePublicLoops = publicJudge != null)
             ?: return HeartbeatTickOutcome.Skipped("no_due_loop")
 
@@ -515,7 +514,7 @@ class HeartbeatDigOrchestrator(
             return HeartbeatTickOutcome.AbortedBeforePublish(loop.id, "account_binding_changed")
         }
 
-        val destination = mainModelProvider().mailDestination
+        val destination = judgeModelsProvider().second.mailDestination
         if (destination == null || caps.mailModelDestination != destination) {
             openLoopStore.updateMailWatchCheckStatus(watch.id, watch.version, "mail_destination_unconfirmed", nextCheckAtMs = retryAt, nowMs = nowMs)
             return HeartbeatTickOutcome.MailWatchWaiting(watch.id, "mail_destination_unconfirmed")
@@ -646,7 +645,7 @@ class HeartbeatDigOrchestrator(
     ): HeartbeatTickOutcome {
         // Private mail material goes ONLY to the authorized main model (NEVER to independent L2!).
         val nowMs = clockMs()
-        val mainClient = mainModelProvider()
+        val mainClient = judgeModelsProvider().second
         if (updatedWatch.pendingCandidates.any { it.mailModelDestination != mainClient.mailDestination } ||
             !heartbeatAllowed(configVersionAtClaim, nowMs) || updatedWatch.expiresAtMs <= nowMs ||
             openLoopStore.getMailWatch(updatedWatch.id)?.version != updatedWatch.version ||
@@ -720,7 +719,7 @@ class HeartbeatDigOrchestrator(
     }
 
     private fun mailAuthorizationCurrent(watch: MailWatchRecord, destination: String?): Boolean {
-        if (destination == null || destination != mainModelProvider().mailDestination) return false
+        if (destination == null || destination != judgeModelsProvider().second.mailDestination) return false
         val paired = pairedDevicesProvider()
         if (paired.none { it.id == watch.pairedDeviceId } || paired.none { it.id == watch.ownerId }) return false
         val caps = deviceToolMailbox.capabilitiesOf(watch.pairedDeviceId) ?: return false

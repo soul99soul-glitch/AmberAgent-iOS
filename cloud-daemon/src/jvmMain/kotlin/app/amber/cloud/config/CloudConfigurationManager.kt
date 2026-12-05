@@ -50,7 +50,6 @@ class CloudConfigurationManager internal constructor(
             0,
             ManagedModelSettings(bootstrap.modelProvider, bootstrap.modelId, bootstrap.modelBaseUrl),
             ManagedSearchSettings(bootstrap.searchSources.split(',').map(String::trim).filter(String::isNotEmpty), bootstrap.searchMode),
-            proactiveL2 = ManagedProactiveL2Settings(bootstrap.proactiveL2Provider, bootstrap.proactiveL2Model, bootstrap.proactiveL2BaseUrl),
         )
     private var keys = KEY_NAMES.values.associateWith(vault::getSecret)
     private val active = AtomicReference(buildSnapshot(state, keys))
@@ -97,6 +96,14 @@ class CloudConfigurationManager internal constructor(
             publicDigUseMainModel && snap.model.supportsBoundedOutput -> PROACTIVE_L2_STATUS_FOLLOW_MAIN
             else -> PROACTIVE_L2_STATUS_UNAVAILABLE
         }
+        fun publicLookupField(value: String): String = value.takeUnless {
+            keys.values.filterNotNull().any { secret ->
+                secret.isNotBlank() && (value == secret || secret.length >= 8 && value.contains(secret))
+            }
+        }.orEmpty()
+        val publicLookupUrl = runCatching { URI(l2.baseUrl) }.getOrNull()
+            ?.takeIf { it.userInfo == null && it.rawQuery == null && it.rawFragment == null }
+            ?.let { publicLookupField(l2.baseUrl) }.orEmpty()
         return ConfigurationView(
             gatewayId,
             state.revision,
@@ -111,9 +118,9 @@ class CloudConfigurationManager internal constructor(
             mailModelDestination = snap.model.mailDestination,
             proactiveL2 = ProactiveL2ModelView(
                 effectiveStatus = effectiveStatus,
-                provider = l2.provider,
-                modelId = l2.modelId,
-                baseUrl = l2.baseUrl,
+                provider = publicLookupField(l2.provider),
+                modelId = publicLookupField(l2.modelId),
+                baseUrl = publicLookupUrl,
                 apiKeyConfigured = l2KeyConfigured,
             ),
         )
@@ -231,23 +238,34 @@ class CloudConfigurationManager internal constructor(
         } ?: state.model
         if (model != null) validateRemoteModel(nextModel)
         val candidateKeys = keys.toMutableMap().apply { putAll(mutations) }.toMap()
+        val l2KeyName = CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY
+        val currentProactiveL2 = state.resolvedProactiveL2(bootstrap)
+        val lookupPatch = patch?.proactiveL2 ?: mutations[l2KeyName]?.let {
+            ProactiveL2SettingsPatch(PROACTIVE_L2_MODE_DEDICATED,
+                currentProactiveL2.provider, currentProactiveL2.modelId, currentProactiveL2.baseUrl)
+        }
         val nextProactiveL2 = resolveNextProactiveL2(
-            patch = patch?.proactiveL2,
-            current = state.resolvedProactiveL2(bootstrap),
+            patch = lookupPatch,
+            current = currentProactiveL2,
             credentialMutation = payload.credentials?.proactiveL2ApiKey,
-            candidateKey = candidateKeys[CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY],
+            candidateKey = candidateKeys[l2KeyName],
         )
         val next = state.copy(
             revision = state.revision + 1,
             model = nextModel,
             search = payload.configuration?.search ?: state.search,
             requests = state.requests + RequestRecord(device.id, payload.requestId, "v2:$hash", state.revision + 1),
-            proactiveL2 = nextProactiveL2,
+            proactiveL2 = if (lookupPatch != null || l2KeyName in mutations) {
+                nextProactiveL2
+            } else state.proactiveL2,
         )
         validateSearch(next.search)
         // Retention is not permission to forward a credential to a different provider/address.
         if (!keys[CloudConfigLoader.KEY_MODEL_API_KEY].isNullOrBlank() && destination(state.model) != destination(next.model) &&
             CloudConfigLoader.KEY_MODEL_API_KEY !in mutations) fail(422, "credential_action_required")
+        if (!keys[l2KeyName].isNullOrBlank() && l2KeyName !in mutations &&
+            !sameProactiveL2Destination(currentProactiveL2, nextProactiveL2)
+        ) fail(422, "credential_action_required")
         val allSecrets = (keys.values + candidateKeys.values).filterNotNull().filter(String::isNotBlank)
         val outwardValues = listOf(next.model.provider, next.model.modelId, next.model.baseUrl, next.search.mode, payload.requestId) + next.search.sources
         if (allSecrets.any { secret ->
@@ -347,6 +365,15 @@ class CloudConfigurationManager internal constructor(
         }
     }
 
+    private fun sameProactiveL2Destination(first: ManagedProactiveL2Settings, second: ManagedProactiveL2Settings): Boolean {
+        fun provider(value: String) = value.trim().lowercase().let { if (it == "anthropic") "claude" else it }
+        fun url(value: String) = value.trim().trimEnd('/')
+        if (provider(first.provider) != provider(second.provider)) return false
+        val firstUrl = url(first.baseUrl)
+        val secondUrl = url(second.baseUrl)
+        return firstUrl == secondUrl || runCatching { URI(firstUrl) == URI(secondUrl) }.getOrDefault(false)
+    }
+
     private fun destination(model: ManagedModelSettings): String {
         val provider = model.provider.trim().lowercase()
         val url = model.baseUrl.trim().ifBlank { if (provider == "claude") "https://api.anthropic.com/v1" else "https://api.openai.com/v1" }.trimEnd('/')
@@ -381,6 +408,9 @@ class CloudConfigurationManager internal constructor(
             "braveApiKey" to "search.brave_key",
             "proactiveL2ApiKey" to CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY,
         )
+        internal fun hasManagedProactiveL2(vault: EnvelopeCredentialVault): Boolean =
+            vault.getSecret(STATE_KEY)?.let { Json.decodeFromString<State>(it).proactiveL2 != null } ?: false
+
         fun requireManagementDevice(device: PairedDevice) {
             if (!device.trustedApprovalSurface || device.platform !in setOf("ios", "macos", "android", "harmony")) throw ConfigurationApiException(403, "untrusted_device")
         }

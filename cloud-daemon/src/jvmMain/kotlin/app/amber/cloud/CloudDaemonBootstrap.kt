@@ -44,7 +44,10 @@ internal fun loadConfiguredDaemon(
     val zoneId = config.resolveZoneId()
     val proactive = ProactiveEngine(
         l1Filter = L1DeterministicFilter(persistenceFile = File(proactiveDir, "l1-filter.json")),
-        l2Judge = CloudProactiveL2Judge { manager.snapshot().proactiveL2Model ?: manager.modelClient },
+        l2Judge = CloudProactiveL2Judge {
+            val snapshot = manager.snapshot()
+            snapshot.proactiveL2Model ?: snapshot.model
+        },
         restraintGate = ProactiveRestraintGate(
             quietHours = config.toQuietHoursConfig(zoneId),
             budgetConfig = config.toInterruptionBudgetConfig(zoneId),

@@ -425,8 +425,10 @@ class CloudAgentKernel(
             runHistoryStore = proactiveRunHistoryStore,
             deviceToolMailbox = gatewayState.deviceToolMailbox,
             pairedDevicesProvider = { runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList()) },
-            mainModelProvider = { configurationManager?.snapshot()?.model ?: modelClient },
-            publicJudgeModelProvider = { publicL2ModelClient },
+            judgeModelsProvider = {
+                val snapshot = configurationManager?.snapshot()
+                (explicitPublicL2ModelClient ?: snapshot?.proactiveL2Model) to (snapshot?.model ?: modelClient)
+            },
             useMainModelForPublicDig = publicDigUseMainModel,
             searchProvider = { configurationManager?.snapshot()?.search ?: search },
             publicHttp = publicHttp,
