@@ -93,6 +93,27 @@ enum CloudProactiveCenterPresentation {
         min(5, max(0, value))
     }
 
+    static let defaultRecommendedHeartbeatIntervalMinutes = 60
+
+    static let heartbeatTipIntervalChoices: [(label: String, minutes: Int)] = [
+        ("15分钟", 15),
+        ("30分钟", 30),
+        ("60分钟 · 推荐", 60),
+        ("2小时", 120),
+        ("4小时", 240),
+    ]
+
+    static func heartbeatTipBodyText(intervalMinutes: Int) -> String {
+        let cadenceText: String
+        if intervalMinutes >= 60 && intervalMinutes % 60 == 0 {
+            let hours = intervalMinutes / 60
+            cadenceText = hours == 1 ? "每 60 分钟" : "每 \(hours) 小时"
+        } else {
+            cadenceText = "每 \(intervalMinutes) 分钟"
+        }
+        return "你问过但当时没定论的事、聊过的新闻后续，我\(cadenceText)悄悄查一次，有实质进展才贴到这里。每天最多查 8 次。"
+    }
+
     static func shouldShowHeartbeatTip(
         connected: Bool,
         intervalMinutes: Int?,
@@ -1119,7 +1140,7 @@ struct CloudProactiveCenterView: View {
                     Text(verbatim: macGatewayL("后台心跳补挖"))
                         .font(.body)
                         .foregroundStyle(AmberTheme.foreground)
-                    Text(verbatim: macGatewayL("按间隔检查未完公开事项与已授权邮件跟进，0 即关闭，推荐 30 分钟"))
+                    Text(verbatim: macGatewayL("按间隔检查未完公开事项与已授权邮件跟进，0 即关闭，推荐 60 分钟"))
                         .font(.caption)
                         .foregroundStyle(AmberTheme.muted)
                         .fixedSize(horizontal: false, vertical: true)

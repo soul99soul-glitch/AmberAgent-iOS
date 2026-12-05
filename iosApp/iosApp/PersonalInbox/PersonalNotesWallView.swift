@@ -73,6 +73,7 @@ private struct PersonalNotesWallContent: View {
     @ObservedObject private var proactiveStore: CloudProactiveStore = .shared
     @State private var selectedNoteId: String? = nil
     @State private var heartbeatTipDismissedAt: Double = UserDefaults.standard.double(forKey: "amber.wall.heartbeatTipDismissedAt")
+    @State private var selectedHeartbeatMinutes: Int = CloudProactiveCenterPresentation.defaultRecommendedHeartbeatIntervalMinutes
     @State private var isEnablingHeartbeat = false
     @State private var heartbeatEnableError: String? = nil
 
@@ -345,13 +346,34 @@ private struct PersonalNotesWallContent: View {
                 .font(.system(size: 14.5, weight: .semibold))
                 .foregroundStyle(AmberTheme.foreground)
 
-            Text(IOSAppLocalization.string(
-                "你问过但当时没定论的事、聊过的新闻后续，我每 30 分钟悄悄查一次，有实质进展才贴到这里。每天最多查 8 次。",
-                defaultValue: "你问过但当时没定论的事、聊过的新闻后续，我每 30 分钟悄悄查一次，有实质进展才贴到这里。每天最多查 8 次。"
-            ))
-            .font(.system(size: 12.5))
-            .foregroundStyle(AmberTheme.muted)
-            .fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: CloudProactiveCenterPresentation.heartbeatTipBodyText(intervalMinutes: selectedHeartbeatMinutes))
+                .font(.system(size: 12.5))
+                .foregroundStyle(AmberTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(CloudProactiveCenterPresentation.heartbeatTipIntervalChoices, id: \.minutes) { choice in
+                        let selected = selectedHeartbeatMinutes == choice.minutes
+                        Button {
+                            selectedHeartbeatMinutes = choice.minutes
+                        } label: {
+                            Text(verbatim: choice.label)
+                                .font(.caption.weight(selected ? .semibold : .medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .foregroundStyle(selected ? .white : AmberTheme.foreground2)
+                                .background(
+                                    selected ? AmberTheme.accent : AmberTheme.surface2,
+                                    in: Capsule(style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isEnablingHeartbeat)
+                        .accessibilityIdentifier("notes.heartbeatTip.interval.\(choice.minutes)")
+                    }
+                }
+            }
 
             if let error = heartbeatEnableError, !error.isEmpty {
                 Text(verbatim: error)
@@ -413,7 +435,7 @@ private struct PersonalNotesWallContent: View {
         heartbeatEnableError = nil
         Task { @MainActor in
             defer { isEnablingHeartbeat = false }
-            await proactiveStore.updateRestraint(CloudProactiveRestraintPatch(heartbeatIntervalMinutes: 30))
+            await proactiveStore.updateRestraint(CloudProactiveRestraintPatch(heartbeatIntervalMinutes: selectedHeartbeatMinutes))
             if let error = proactiveStore.lastError, !error.isEmpty {
                 heartbeatEnableError = error
             } else if (proactiveStore.summary?.restraint.heartbeatIntervalMinutes ?? 0) == 0 {

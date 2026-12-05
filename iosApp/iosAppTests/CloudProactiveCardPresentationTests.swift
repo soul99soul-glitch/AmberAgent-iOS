@@ -313,6 +313,17 @@ struct CloudProactiveCardPresentationTests {
         // 已连接 + 间隔为 0 + 未关掉 -> true
         #expect(CloudProactiveCenterPresentation.shouldShowHeartbeatTip(connected: true, intervalMinutes: 0, dismissedAt: nil) == true)
         #expect(CloudProactiveCenterPresentation.shouldShowHeartbeatTip(connected: true, intervalMinutes: 0, dismissedAt: 0) == true)
+
+        // 引导默认推荐并预选 60 分钟，同时提供其他可选档位；总开关默认仍为关闭（0）
+        #expect(CloudProactiveCenterPresentation.defaultRecommendedHeartbeatIntervalMinutes == 60)
+        #expect(CloudProactiveRestraintSnapshot().heartbeatIntervalMinutes == 0)
+        let choiceMinutes = CloudProactiveCenterPresentation.heartbeatTipIntervalChoices.map(\.minutes)
+        #expect(choiceMinutes.contains(60))
+        #expect(choiceMinutes.contains(30))
+        #expect(choiceMinutes.contains(120))
+        #expect(CloudProactiveCenterPresentation.heartbeatTipBodyText(intervalMinutes: 60).contains("每 60 分钟"))
+        #expect(CloudProactiveCenterPresentation.heartbeatTipBodyText(intervalMinutes: 30).contains("每 30 分钟"))
+        #expect(CloudProactiveCenterPresentation.heartbeatTipBodyText(intervalMinutes: 120).contains("每 2 小时"))
     }
 
     @Test func centerPreservesUnknownOutcomesSafelyAndMapsKnownOutcomes() {
