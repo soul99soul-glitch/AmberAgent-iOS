@@ -131,7 +131,20 @@ import Foundation
             cloudStore.activeIncomingHandoffAutoAcceptor = { [weak self] handoff in
                 guard let self else { return false }
                 await self.waitUntilLoaded()
+                if handoff.isUnifiedRoundtrip {
+                    return await self.ingestCrossDeviceRoundtripMessage(handoff, switchToChatSurface: false) != nil
+                }
                 return await self.continueFromHandoffInCurrentConversation(handoff, autoGreet: true, switchToChatSurface: false) != nil
+            }
+            cloudStore.activeConversationRecentContextProvider = { [weak self] sourceId, limit in
+                guard let self else { return [] }
+                await self.waitUntilLoaded()
+                return await self.recentCrossDeviceContextMessages(for: sourceId, limit: limit)
+            }
+            cloudStore.activeRoundtripResumeHandler = { [weak self] in
+                guard let self else { return }
+                await self.waitUntilLoaded()
+                await self.resumePendingCrossDeviceRoundtrips()
             }
             cloudStore.activeRemoteAssistantMessageInserter = { [weak self] resultID, sourceLabel, text, images, conversationId in
                 await self?.persistRemoteAssistantReply(

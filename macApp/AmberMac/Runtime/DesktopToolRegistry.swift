@@ -16,15 +16,12 @@ struct DesktopSkillToolScope: Sendable {
             DesktopPersonalTodoTools.listToolName,
             DesktopLeaveNoteTool.toolName,
             CrossDeviceToolNames.deviceList,
+            DesktopCrossDevicePhase2ToolNames.sendToDevice,
             CrossDeviceToolNames.deviceCall,
             CrossDeviceToolNames.deviceScreenSnapshot,
             DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
             CrossDeviceToolNames.deviceSendFile,
-            CrossDeviceToolNames.handoffToDevice,
-            CrossDeviceToolNames.delegateTo,
-            "relay_send_to_device",
-            "relay_list_inbox",
-            "relay_receive_item"].contains(name) { return true }
+            CrossDeviceToolNames.delegateTo].contains(name) { return true }
         return allowed?.contains(name) ?? true
     }
 }
@@ -98,27 +95,31 @@ enum DesktopToolRegistry {
         DesktopLeaveNoteTool.declaration,
         voiceCallDeclaration,
         deviceListDeclaration,
-        deviceCallDeclaration,
+        sendToDeviceDeclaration,
+        deviceSendFileDeclaration,
         deviceScreenSnapshotDeclaration,
         deviceScreenRecordDeclaration,
-        deviceSendFileDeclaration,
-        handoffToDeviceDeclaration,
+        deviceCallDeclaration,
         delegateToDeclaration,
-        relaySendToDeviceDeclaration,
-        relayListInboxDeclaration,
-        relayReceiveItemDeclaration,
     ]
 
     static let deviceListDeclaration = DesktopToolDeclaration(
         name: CrossDeviceToolNames.deviceList,
-        description: "列出当前账号下已配对的所有设备、在线状态、最近活跃时间、可调用的能力清单以及每台设备的工具说明（toolSpecs）。",
+        description: "列出当前账号下已配对的所有设备、在线状态、最近活跃时间、可调用的能力清单以及每台设备的工具说明（toolSpecs）。发起跨端消息前如未知目标 deviceId 先调用此工具。",
         parametersJSON: #"{"type":"object","properties":{},"additionalProperties":false}"#,
         needsApproval: false
     )
 
+    static let sendToDeviceDeclaration = DesktopToolDeclaration(
+        name: DesktopCrossDevicePhase2ToolNames.sendToDevice,
+        description: "所有「给另一台已配对设备（iPhone、小米、Mac、鸿蒙等）发消息、提问、交代事情或带背景接着聊」的唯一入口。消息直接进入对方当前对话流，对方 Amber 自动处理并回复，回复自动带回当前对话。",
+        parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string","description":"目标设备 ID（来自 device_list）。若当前仅配对 1 台其他设备可省略自动选择；多台设备时请先查 device_list 填入精确 deviceId。"},"message":{"type":"string","description":"要发给目标设备 Amber 的明确消息、问题或任务指令（必填，直接进入对方对话流并触发对方自动回复，结果自动带回当前对话）。"},"includeContext":{"type":"boolean","description":"默认 false（只发 message，不带历史记录）。仅当用户明确要求把当前对话背景一起带过去接着聊时传 true。"},"attachmentIds":{"type":"array","items":{"type":"string"},"description":"可选：仅当用户明确要求顺带发送当前对话中的图片或文件时，传入对应附件 ID 或本地路径（最多 4 个）。"}},"required":["message"],"additionalProperties":false}"#,
+        needsApproval: true
+    )
+
     static let deviceCallDeclaration = DesktopToolDeclaration(
         name: CrossDeviceToolNames.deviceCall,
-        description: "调用另一台在线已配对设备声明的能力工具。连续多步跨设备协作时，可传 orchestrationId、orchestrationTitle 和 stepTitle 原地更新对话中的编排进度卡片。",
+        description: "仅用于调用目标在线设备声明的确定性底层能力（如 device_status、读写剪贴板等）；给对方发消息、让对方思考回答或办事必须使用 send_to_device。连续多步跨设备协作时，可传 orchestrationId、orchestrationTitle 和 stepTitle 原地更新对话中的编排进度卡片。",
         parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"},"orchestrationId":{"type":"string"},"orchestrationTitle":{"type":"string"},"stepTitle":{"type":"string"}},"required":["deviceId","tool","arguments"],"additionalProperties":false}"#,
         needsApproval: false
     )
@@ -166,45 +167,29 @@ enum DesktopToolRegistry {
 
     static let deviceSendFileDeclaration = DesktopToolDeclaration(
         name: CrossDeviceToolNames.deviceSendFile,
-        description: "将本地文件或附件发送到另一台已配对设备，并在对话中插入文件卡片。",
+        description: "仅用于跨端发送本地文件或图片本身（不带对话回复预期），并在对话中插入文件卡片；给对方发文字消息、提问或交代事情必须使用 send_to_device。",
         parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"},"path":{"type":"string"},"attachmentId":{"type":"string"}},"required":["deviceId"],"additionalProperties":false}"#,
-        needsApproval: true
-    )
-
-    static let handoffToDeviceDeclaration = DesktopToolDeclaration(
-        name: CrossDeviceToolNames.handoffToDevice,
-        description: "将当前对话的完整上下文与附件接力到指定目标设备继续（kind=continue），或把接力处理后的结论与产出带回原设备原对话（kind=return_result）。",
-        parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"},"pendingTask":{"type":"string"},"kind":{"type":"string","enum":["continue","return_result"]},"targetConversationId":{"type":"string"}},"additionalProperties":false}"#,
         needsApproval: true
     )
 
     static let delegateToDeclaration = DesktopToolDeclaration(
         name: CrossDeviceToolNames.delegateTo,
-        description: "将任务委派给 Mac 或云端执行，完成后把执行结果卡片写回当前本机对话。",
-        parametersJSON: #"{"type":"object","properties":{"target":{"type":"string","enum":["mac","cloud"]},"task":{"type":"string"}},"required":["target","task"],"additionalProperties":false}"#,
+        description: "将任务委派给 Amber 云端后台执行，完成后把执行结果写回当前对话。给另一台已配对设备（含 Mac / 手机）发消息或交代事情请使用 send_to_device。",
+        parametersJSON: #"{"type":"object","properties":{"target":{"type":"string","enum":["cloud"]},"task":{"type":"string"}},"required":["target","task"],"additionalProperties":false}"#,
         needsApproval: true
     )
 
-    static let relaySendToDeviceDeclaration = DesktopToolDeclaration(
-        name: "relay_send_to_device",
-        description: "（别名）通过跨端快传将剪贴板文本、图片或文件短时加密发送到用户的其他已配对设备；文件发送推荐使用 device_send_file。",
-        parametersJSON: #"{"type":"object","properties":{"kind":{"type":"string","enum":["clipboard","image","file"]},"deviceId":{"type":"string"},"targetDeviceId":{"type":"string"},"targetPlatform":{"type":"string","enum":["ios","macos","android","harmony"]},"path":{"type":"string"},"mimeType":{"type":"string"},"filename":{"type":"string"},"text":{"type":"string"},"dataBase64":{"type":"string"},"ttlSeconds":{"type":"integer"}},"required":["kind"],"additionalProperties":false}"#,
-        needsApproval: false
-    )
-
-    static let relayListInboxDeclaration = DesktopToolDeclaration(
-        name: "relay_list_inbox",
-        description: "查看跨端接力（Amber Drop）收件箱中发给本机或全部设备的短时接力条目列表（只读）。",
-        parametersJSON: #"{"type":"object","properties":{"since":{"type":"integer"},"targetSelf":{"type":"boolean"}},"additionalProperties":false}"#,
-        needsApproval: false
-    )
-
-    static let relayReceiveItemDeclaration = DesktopToolDeclaration(
-        name: "relay_receive_item",
-        description: "按接力 ID 接收文件或文本。普通文件使用同一张文件卡，工具截图随该步结果显示。",
-        parametersJSON: #"{"type":"object","properties":{"id":{"type":"string"},"copyToClipboard":{"type":"boolean"}},"required":["id"],"additionalProperties":false}"#,
-        needsApproval: false
-    )
+    /// §4.1: Physically strips cross-device messaging tools during an incoming roundtrip reply turn
+    /// while preserving all local tools.
+    static func filteredDeclarationsForRoundtrip(
+        _ declarations: [DesktopToolDeclaration],
+        roundtripId: String?
+    ) -> [DesktopToolDeclaration] {
+        guard let roundtripId = roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines), !roundtripId.isEmpty else {
+            return declarations
+        }
+        return declarations.filter { !DesktopCrossDevicePhase2ToolNames.roundtripBlockedToolNames.contains($0.name) }
+    }
 
     static let voiceCallDeclaration = DesktopToolDeclaration(
         name: VoiceCallTool.name, description: VoiceCallTool.description,
@@ -319,29 +304,26 @@ enum DesktopToolRegistry {
         "todo_complete",
         "leave_note",
         VoiceCallTool.name,
+        DesktopCrossDevicePhase2ToolNames.sendToDevice,
         CrossDeviceToolNames.deviceCall,
         CrossDeviceToolNames.deviceScreenSnapshot,
         DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
         CrossDeviceToolNames.deviceSendFile,
-        CrossDeviceToolNames.handoffToDevice,
         CrossDeviceToolNames.delegateTo,
-        "relay_send_to_device",
-        "relay_receive_item",
         "memory_tool",
         "memory_write",
     ]
 
-    /// The 7 cross-device tools eligible for unattended auto-approval ONLY in full autonomous mode
+    /// Cross-device tools eligible for unattended auto-approval ONLY in full autonomous mode
     /// (`autoApproveHighRisk == true` in an interactive user turn) when targeting the user's own paired devices.
-    /// Aligns with Android commit `5222eb301`. Cautious mode, standard mode, and unattended/scheduled runs stay gated.
+    /// Cautious mode, standard mode, subagents, and unattended/scheduled runs stay gated.
     static let fullAutonomousCrossDeviceTools: Set<String> = [
+        DesktopCrossDevicePhase2ToolNames.sendToDevice,
         CrossDeviceToolNames.deviceCall,
         CrossDeviceToolNames.deviceScreenSnapshot,
         DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
         CrossDeviceToolNames.deviceSendFile,
-        CrossDeviceToolNames.handoffToDevice,
         CrossDeviceToolNames.delegateTo,
-        CrossDeviceToolNames.relaySendToDevice
     ]
 
     static func shouldAutoApproveCrossDeviceTool(
@@ -380,39 +362,21 @@ enum DesktopToolRegistry {
         func isKnownPairedDevice(_ id: String) -> Bool {
             pairedDeviceIDs.contains(id)
         }
-        let validPlatforms: Set<String> = ["ios", "macos", "android", "harmony", "harmonyos", "watchos"]
 
         switch name {
-        case CrossDeviceToolNames.relaySendToDevice:
-            if let explicitId = optStr("deviceId", "targetDeviceId", "target_device_id") {
-                return isKnownPairedDevice(explicitId)
-            }
-            if let rawPlatform = optStr("targetPlatform", "target_platform")?.lowercased() {
-                return validPlatforms.contains(rawPlatform)
-            }
-            return true
-
-        case CrossDeviceToolNames.delegateTo:
-            let target = optStr("target")?.lowercased()
-            return target == "mac" || target == "cloud"
-
-        case CrossDeviceToolNames.deviceCall, CrossDeviceToolNames.deviceSendFile:
-            guard let deviceId = optStr("deviceId") else { return false }
-            return isKnownPairedDevice(deviceId)
-
-        case CrossDeviceToolNames.handoffToDevice:
-            let kind = optStr("kind")?.lowercased()
-            if kind == DesktopHandoffKind.returnResult.rawValue {
-                if let resolvedTargetDeviceId, !resolvedTargetDeviceId.isEmpty {
-                    let hasOriginConv = resolvedTargetConversationId?.isEmpty == false
-                    return hasOriginConv && isKnownPairedDevice(resolvedTargetDeviceId)
-                }
-                return false
-            }
+        case DesktopCrossDevicePhase2ToolNames.sendToDevice:
             guard let targetId = optStr("deviceId") ?? resolvedTargetDeviceId, !targetId.isEmpty else {
                 return false
             }
             return isKnownPairedDevice(targetId)
+
+        case CrossDeviceToolNames.delegateTo:
+            let target = optStr("target")?.lowercased()
+            return target == "cloud"
+
+        case CrossDeviceToolNames.deviceCall, CrossDeviceToolNames.deviceSendFile:
+            guard let deviceId = optStr("deviceId") else { return false }
+            return isKnownPairedDevice(deviceId)
 
         case CrossDeviceToolNames.deviceScreenSnapshot, DesktopCrossDevicePhase2ToolNames.deviceScreenRecord:
             if let deviceId = optStr("deviceId") {
@@ -532,11 +496,11 @@ enum DesktopToolRegistry {
              "plugin_list", "agent_soul_get", "bot_list", "get_time_info", "todo_list": return .pure
         case "agent_soul_update", "react_to_message", "bot_create", "bot_send_message",
              "todo_add", "todo_complete", "leave_note": return .idempotent
-        case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar", "relay_list_inbox", CrossDeviceToolNames.deviceList: return .networkRead
-        case "relay_send_to_device", "relay_receive_item",
+        case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar", CrossDeviceToolNames.deviceList: return .networkRead
+        case DesktopCrossDevicePhase2ToolNames.sendToDevice,
              CrossDeviceToolNames.deviceCall, CrossDeviceToolNames.deviceScreenSnapshot,
-             CrossDeviceToolNames.deviceSendFile, CrossDeviceToolNames.handoffToDevice,
-             CrossDeviceToolNames.delegateTo: return .sideEffect
+             DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
+             CrossDeviceToolNames.deviceSendFile, CrossDeviceToolNames.delegateTo: return .sideEffect
         case "memory_tool": return memoryEffect(arguments)
         case VoiceCallTool.name:
             return VoiceCallTool.Request.parse(arguments)?.action == .status ? .pure : .sideEffect

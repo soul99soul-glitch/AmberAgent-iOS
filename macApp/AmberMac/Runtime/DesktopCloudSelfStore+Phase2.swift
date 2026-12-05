@@ -96,6 +96,7 @@ extension DesktopCloudSelfStore {
                     await self.refreshPendingCrossDeviceApprovals()
                     await self.refreshIncomingHandoffs()
                 }
+                await self.activeRoundtripResumeHandler?()
             }
         }
     }
@@ -115,6 +116,9 @@ extension DesktopCloudSelfStore {
             }
             deviceToolLoop?.setSSEConnected(true)
             macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.5)
+            Task { @MainActor [weak self] in
+                await self?.activeRoundtripResumeHandler?()
+            }
         case .unsupported404:
             phase2FeatureAvailability.sseSupported = false
             sseFallbackTimerTask?.cancel()
@@ -262,7 +266,8 @@ extension DesktopCloudSelfStore {
                 _ = await notifications?.notifyCrossDeviceHandoff(
                     handoffId: item.id,
                     sourceDeviceName: item.sourceDeviceName,
-                    isReturnResult: false
+                    isReturnResult: false,
+                    autoReturn: item.autoReturn
                 )
             }
 
@@ -489,19 +494,26 @@ extension DesktopCloudSelfStore {
     // MARK: - §1 Phase 2 Handoff Creation (`kind`, `targetConversationId`)
 
     @discardableResult
-    func createPhase2ConversationHandoff(_ request: DesktopPhase2HandoffCreateRequest) async -> DesktopUnifiedHandoffItem? {
+    func createPhase2ConversationHandoff(
+        _ request: DesktopPhase2HandoffCreateRequest,
+        silentNotice: Bool = false
+    ) async -> DesktopUnifiedHandoffItem? {
         guard let client = activeCloudClient else {
-            notice = .init(text: "请先连接 Amber 云端后再发起接力", isError: true)
+            if !silentNotice {
+                notice = .init(text: "请先连接 Amber 云端后再发送", isError: true)
+            }
             return nil
         }
         do {
             let created = try await client.createPhase2Handoff(request)
             guard activeCloudClient === client else { return nil }
             cloudFeatureAvailability.handoffSupported = true
-            let msg = request.kind == DesktopHandoffKind.returnResult.rawValue
-                ? "已将处理结果带回原设备"
-                : "已发起对话接力，15 分钟内可在目标设备继续"
-            notice = .init(text: msg, isError: false)
+            if !silentNotice && !request.autoReturn && request.roundtripId == nil {
+                let msg = request.kind == DesktopHandoffKind.returnResult.rawValue
+                    ? "已将处理结果带回原设备"
+                    : "已发起对话接力，15 分钟内可在目标设备继续"
+                notice = .init(text: msg, isError: false)
+            }
             return created
         } catch DesktopCloudError.notFound {
             guard activeCloudClient === client else { return nil }
@@ -509,8 +521,8 @@ extension DesktopCloudSelfStore {
             return nil
         } catch {
             guard activeCloudClient === client else { return nil }
-            if !handleWave2Error(error, for: client) {
-                notice = .init(text: "暂时无法发起对话接力，请重试", isError: true)
+            if !handleWave2Error(error, for: client), !silentNotice {
+                notice = .init(text: "暂时无法发送到目标设备，请重试", isError: true)
             }
             return nil
         }

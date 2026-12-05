@@ -89,6 +89,8 @@ import Observation
     @ObservationIgnored var checkpointUploadTask: Task<Void, Never>?
     @ObservationIgnored var lastUploadedCheckpoint: (request: DeviceSessionCheckpointPutRequest, expiresAtMs: Int64)?
     @ObservationIgnored var activeConversationContinuityProvider: (@MainActor (_ conversationId: String?, _ pendingTask: String?) -> HandoffContinuityPacket?)? = nil
+    @ObservationIgnored var activeConversationRecentContextProvider: (@MainActor (_ conversationId: String?, _ limit: Int) async -> [CrossDeviceHandoffMessage])? = nil
+    @ObservationIgnored var activeRoundtripResumeHandler: (@MainActor () async -> Void)? = nil
     var remoteScreenPeekImageData: Data? = nil
     var remoteScreenPeekDeviceID: String? = nil
     var activeRemoteScreenCardID: String? = nil

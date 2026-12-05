@@ -278,6 +278,8 @@ extension DesktopCloudClient {
 struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
     var id: String
     var kind: String? = nil
+    var roundtripId: String? = nil
+    var autoReturn: Bool = false
     var conversationId: String? = nil
     var sourceConversationId: String? = nil
     var targetConversationId: String? = nil
@@ -299,8 +301,30 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
         kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == DesktopHandoffKind.returnResult.rawValue
     }
 
+    var isUnifiedRoundtrip: Bool {
+        !isReturnResult && autoReturn
+    }
+
+    var roundtripKey: String {
+        let trimmed = roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? id : trimmed
+    }
+
+    /// §3.2: Single priority order for extracting the incoming roundtrip message body:
+    /// `messages.last(where: { role == "user" }).text` -> `pendingTask` -> `summary`.
+    var incomingRoundtripMessageText: String {
+        if let lastUser = resolvedMessages.last(where: { $0.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "user" }) {
+            let trimmed = lastUser.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let pending = pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+            return pending
+        }
+        return summary.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private enum CodingKeys: String, CodingKey {
-        case id, kind, conversationId, sourceConversationId, targetConversationId, host, title, summary
+        case id, kind, roundtripId, autoReturn, conversationId, sourceConversationId, targetConversationId, host, title, summary
         case recentMessages, messages, pendingTask, sourceDeviceId, sourceDeviceName
         case sourcePlatform, targetDeviceId, createdAtMs, expiresAtMs, continuity
     }
@@ -308,6 +332,8 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
     init(
         id: String,
         kind: String? = nil,
+        roundtripId: String? = nil,
+        autoReturn: Bool = false,
         conversationId: String? = nil,
         sourceConversationId: String? = nil,
         targetConversationId: String? = nil,
@@ -327,6 +353,9 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
     ) {
         self.id = id
         self.kind = kind
+        let trimmedRoundtrip = roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.roundtripId = (trimmedRoundtrip?.isEmpty == false) ? trimmedRoundtrip : nil
+        self.autoReturn = autoReturn
         self.conversationId = conversationId
         self.sourceConversationId = sourceConversationId
         self.targetConversationId = targetConversationId
@@ -349,6 +378,8 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
         self.init(
             id: legacy.id,
             kind: DesktopHandoffKind.continue.rawValue,
+            roundtripId: nil,
+            autoReturn: false,
             conversationId: legacy.conversationId,
             sourceConversationId: legacy.conversationId,
             targetConversationId: nil,
@@ -372,6 +403,9 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        let rawRoundtrip = try c.decodeIfPresent(String.self, forKey: .roundtripId)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        roundtripId = (rawRoundtrip?.isEmpty == false) ? rawRoundtrip : nil
+        autoReturn = try c.decodeIfPresent(Bool.self, forKey: .autoReturn) ?? false
         conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId)
         sourceConversationId = try c.decodeIfPresent(String.self, forKey: .sourceConversationId)
         targetConversationId = try c.decodeIfPresent(String.self, forKey: .targetConversationId)
@@ -670,7 +704,8 @@ extension DesktopCloudSelfStore {
 
     @discardableResult
     func autoAcceptIncomingHandoff(_ item: DesktopUnifiedHandoffItem) async -> Bool {
-        if CrossDeviceInboxCardHistory.hasAcceptedHandoff(item.id, defaults: defaults, deviceId: connection?.deviceId) {
+        if !item.isUnifiedRoundtrip,
+           CrossDeviceInboxCardHistory.hasAcceptedHandoff(item.id, defaults: defaults, deviceId: connection?.deviceId) {
             return await dismissUnifiedIncomingHandoff(id: item.id)
         }
         guard let accept = activeIncomingHandoffAutoAcceptor else { return false }
@@ -1117,8 +1152,11 @@ extension DesktopCloudSelfStore {
                 }
                 for item in response.handoffs where resetVisibleHandoffs {
                     if item.isReturnResult {
-                        let cardId = "handoff:return:\(item.id)"
-                        guard cardHistory[cardId] == nil else { continue }
+                        let cardId = "handoff:return:\(item.roundtripKey)"
+                        if cardHistory[cardId] != nil {
+                            _ = await dismissUnifiedIncomingHandoff(id: item.id)
+                            continue
+                        }
                         if let handler = activeReturnResultHandoffHandler, await handler(item) {
                             guard activeCloudClient === client, !Task.isCancelled else { return false }
                             cardHistory[cardId] = item.expiresAtMs
@@ -1128,8 +1166,8 @@ extension DesktopCloudSelfStore {
                         }
                         continue
                     }
-                    let cardId = "handoff:in:\(item.id)"
-                    guard cardHistory[cardId] == nil else { continue }
+                    let cardId = item.isUnifiedRoundtrip ? "roundtrip:in:\(item.roundtripKey)" : "handoff:in:\(item.id)"
+                    if !item.isUnifiedRoundtrip, cardHistory[cardId] != nil { continue }
                     if await autoAcceptIncomingHandoff(item) {
                         guard activeCloudClient === client, !Task.isCancelled else { return false }
                         cardHistory[cardId] = item.expiresAtMs

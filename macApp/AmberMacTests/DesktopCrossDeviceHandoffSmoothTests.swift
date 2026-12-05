@@ -12,10 +12,18 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
             let toolsEnabled: Bool
             let subagentsEnabled: Bool
             let hasRelayTool: Bool
+            let roundtripId: String?
+        }
+
+        enum Outcome {
+            case complete(String)
+            case failed(String)
+            case cancelled
         }
 
         var calls: [StartCall] = []
         var replyText = "刚才我们在手机上把接口字段都对齐了，接下来我可以直接帮你核对 Mac 端的实现，现在要开始吗？"
+        var nextOutcome: Outcome? = nil
 
         func userMessage(id: UUID, text: String, attachments: [DesktopMessageAttachment]) throws -> DesktopMessage {
             DesktopMessage(id: id, role: .user, text: text)
@@ -27,12 +35,19 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
             messages: [DesktopMessage],
             responseID: UUID
         ) throws -> DesktopGeneration {
-            calls.append(StartCall(messages: messages, toolsEnabled: false, subagentsEnabled: false, hasRelayTool: false))
+            calls.append(StartCall(messages: messages, toolsEnabled: false, subagentsEnabled: false, hasRelayTool: false, roundtripId: nil))
             let gen = DesktopGeneration()
-            let text = replyText
+            let outcome = nextOutcome ?? .complete(replyText)
             Task { @MainActor in
-                gen.yield(.snapshot(text: text, reasoning: ""))
-                gen.yield(.complete)
+                switch outcome {
+                case .complete(let text):
+                    gen.yield(.snapshot(text: text, reasoning: ""))
+                    gen.yield(.complete)
+                case .failed(let message):
+                    gen.yield(.failed(message))
+                case .cancelled:
+                    gen.yield(.cancelled)
+                }
             }
             return gen
         }
@@ -48,13 +63,21 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
                 messages: messages,
                 toolsEnabled: context.toolsEnabled,
                 subagentsEnabled: context.subagentsEnabled,
-                hasRelayTool: context.executeRelayTool != nil
+                hasRelayTool: context.executeRelayTool != nil,
+                roundtripId: context.roundtripId
             ))
             let gen = DesktopGeneration()
-            let text = replyText
+            let outcome = nextOutcome ?? .complete(replyText)
             Task { @MainActor in
-                gen.yield(.snapshot(text: text, reasoning: ""))
-                gen.yield(.complete)
+                switch outcome {
+                case .complete(let text):
+                    gen.yield(.snapshot(text: text, reasoning: ""))
+                    gen.yield(.complete)
+                case .failed(let message):
+                    gen.yield(.failed(message))
+                case .cancelled:
+                    gen.yield(.cancelled)
+                }
             }
             return gen
         }
@@ -275,15 +298,16 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
 
         let cases: [(String, String, String)] = [
             (CrossDeviceToolNames.deviceList, "{}", "正在查看在线设备…"),
+            (DesktopCrossDevicePhase2ToolNames.sendToDevice, #"{"deviceId":"xiaomi-1","message":"帮我查明天北京天气"}"#, "正在发给 小米 15…"),
             (CrossDeviceToolNames.deviceCall, #"{"deviceId":"mac-1","tool":"mac_open_url","arguments":{"url":"https://apple.com"}}"#, "在 MacBook Pro 上打开链接…"),
             (CrossDeviceToolNames.deviceCall, #"{"deviceId":"mac-1","tool":"mac_run_task","arguments":{"task":"编译项目"}}"#, "在 MacBook Pro 上处理任务…"),
             (CrossDeviceToolNames.deviceCall, #"{"deviceId":"xiaomi-1","tool":"unknown_custom_spec"}"#, "正在 小米 15 上执行操作…"),
-            (CrossDeviceToolNames.delegateTo, #"{"target":"mac","task":"跑测试"}"#, "交给 Mac 处理中…"),
             (CrossDeviceToolNames.delegateTo, #"{"target":"cloud","task":"查日志"}"#, "交给云端处理中…"),
             (CrossDeviceToolNames.deviceScreenSnapshot, #"{"deviceId":"xiaomi-1"}"#, "正在看 小米 15 的屏幕…"),
             (CrossDeviceToolNames.deviceScreenSnapshot, "{}", "正在查看虚拟屏…"),
             (DesktopCrossDevicePhase2ToolNames.deviceScreenRecord, #"{"deviceId":"ios-1","seconds":8}"#, "正在录制 iPhone 18 Pro 的屏幕…"),
             (CrossDeviceToolNames.deviceSendFile, #"{"deviceId":"ios-1","path":"/tmp/report.pdf"}"#, "正在把文件发给 iPhone 18 Pro…"),
+            // Legacy read-only display compatibility for historical transcript bubbles
             (CrossDeviceToolNames.handoffToDevice, #"{"deviceId":"ios-1","kind":"continue"}"#, "正在接力到 iPhone 18 Pro…"),
             (CrossDeviceToolNames.handoffToDevice, #"{"deviceId":"ios-1","kind":"return_result"}"#, "正在把结果带回 iPhone 18 Pro…"),
         ]
@@ -293,41 +317,44 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
             XCTAssertFalse(act.summary.contains(name), "Must never expose raw English tool name \(name)")
         }
 
-        // Human formatter hides raw tool names & JSON in approval / detail / notification
+        // Human formatter hides raw tool names & JSON in approval / detail / notification for send_to_device
         let approval = DesktopToolApproval(
             id: "a1",
-            name: CrossDeviceToolNames.handoffToDevice,
-            arguments: #"{"deviceId":"ios-1","kind":"continue","pendingTask":"继续写报告"}"#,
-            reason: "将当前本地对话接力发送到 iPhone 18 Pro"
+            name: DesktopCrossDevicePhase2ToolNames.sendToDevice,
+            arguments: #"{"deviceId":"xiaomi-1","message":"帮我查明天北京天气"}"#,
+            reason: DesktopCrossDevicePhase2ToolNames.egressApprovalReason(
+                for: DesktopCrossDevicePhase2ToolNames.sendToDevice,
+                arguments: #"{"deviceId":"xiaomi-1","message":"帮我查明天北京天气"}"#,
+                targetDeviceName: "小米 15"
+            )
         )
         let title = DesktopToolHumanDetailFormatter.humanTitle(for: approval.name, arguments: approval.arguments)
-        XCTAssertFalse(title.contains("handoff_to_device"))
+        XCTAssertFalse(title.contains("send_to_device"))
         let details = DesktopToolHumanDetailFormatter.humanDetailItems(for: approval.name, arguments: approval.arguments)
-        XCTAssertTrue(details.contains(where: { $0.label == "目标设备" && $0.value == "iPhone 18 Pro" }))
-        XCTAssertTrue(details.contains(where: { $0.label == "待继续事项" && $0.value == "继续写报告" }))
+        XCTAssertTrue(details.contains(where: { $0.label == "目标设备" && $0.value == "小米 15" }))
+        XCTAssertTrue(details.contains(where: { $0.label == "消息内容" && $0.value == "帮我查明天北京天气" }))
         XCTAssertFalse(details.contains(where: { $0.value.contains("{") }))
 
         let notifBody = DesktopNotificationAction.approvalBody(approval)
-        XCTAssertFalse(notifBody.contains("handoff_to_device"))
+        XCTAssertFalse(notifBody.contains("send_to_device"))
         XCTAssertFalse(notifBody.contains("{"))
-        XCTAssertTrue(notifBody.contains("iPhone 18 Pro"))
+        XCTAssertTrue(notifBody.contains("小米 15"))
     }
 
-    // MARK: - 5. Full autonomous auto-approval for 7 paired cross-device tools (Android 5222eb301 parity)
+    // MARK: - 5. Full autonomous auto-approval for 6 converged paired cross-device tools
 
     func testFullAutonomousAutoApproves7PairedCrossDeviceToolsOnly() {
         let paired: Set<String> = ["ios-1", "mac-1", "xiaomi-1"]
         let validSamples: [(String, String, String?, String?)] = [
+            (DesktopCrossDevicePhase2ToolNames.sendToDevice, #"{"deviceId":"xiaomi-1","message":"查一下明天天气"}"#, "xiaomi-1", nil),
             (CrossDeviceToolNames.deviceCall, #"{"deviceId":"mac-1","tool":"mac_run_task"}"#, "mac-1", nil),
             (CrossDeviceToolNames.deviceScreenSnapshot, #"{"deviceId":"xiaomi-1"}"#, nil, nil),
             (DesktopCrossDevicePhase2ToolNames.deviceScreenRecord, #"{"deviceId":"ios-1","seconds":5}"#, nil, nil),
             (CrossDeviceToolNames.deviceSendFile, #"{"deviceId":"ios-1","path":"/tmp/a.pdf"}"#, nil, nil),
-            (CrossDeviceToolNames.handoffToDevice, #"{"deviceId":"ios-1","kind":"continue"}"#, "ios-1", nil),
             (CrossDeviceToolNames.delegateTo, #"{"target":"cloud","task":"总结"}"#, "cloud-gw", nil),
-            (CrossDeviceToolNames.relaySendToDevice, #"{"target_platform":"android","text":"hi"}"#, nil, nil),
         ]
 
-        // Full autonomous interactive -> ALL 7 auto-approved for paired targets
+        // Full autonomous interactive -> ALL 6 converged tools auto-approved for paired targets
         for (name, args, targetId, targetConv) in validSamples {
             XCTAssertTrue(
                 DesktopToolRegistry.shouldAutoApproveCrossDeviceTool(
@@ -354,31 +381,32 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
             )
         }
 
+        // Single-paired device omitted deviceId resolved via resolvedTargetDeviceId -> auto-approved
+        XCTAssertTrue(DesktopToolRegistry.shouldAutoApproveCrossDeviceTool(
+            name: DesktopCrossDevicePhase2ToolNames.sendToDevice,
+            arguments: #"{"message":"你好"}"#,
+            isFullAutonomousInteractive: true,
+            pairedDeviceIDs: paired,
+            resolvedTargetDeviceId: "xiaomi-1"
+        ))
+        // Unresolved or unpaired target device -> NOT auto-approved
         XCTAssertFalse(DesktopToolRegistry.shouldAutoApproveCrossDeviceTool(
-            name: CrossDeviceToolNames.handoffToDevice,
-            arguments: #"{"deviceId":"unknown","kind":"continue"}"#,
-            isFullAutonomousInteractive: true, pairedDeviceIDs: []
+            name: DesktopCrossDevicePhase2ToolNames.sendToDevice,
+            arguments: #"{"deviceId":"stranger-999","message":"你好"}"#,
+            isFullAutonomousInteractive: true,
+            pairedDeviceIDs: paired,
+            resolvedTargetDeviceId: "stranger-999"
         ))
         XCTAssertFalse(DesktopToolRegistry.shouldAutoApproveCrossDeviceTool(
-            name: CrossDeviceToolNames.handoffToDevice,
-            arguments: #"{"kind":"return_result"}"#,
-            isFullAutonomousInteractive: true, pairedDeviceIDs: paired
+            name: CrossDeviceToolNames.delegateTo,
+            arguments: #"{"target":"mac","task":"总结"}"#,
+            isFullAutonomousInteractive: true,
+            pairedDeviceIDs: paired
         ))
-
-        // Unpaired target device must NOT auto-approve even in full autonomous mode
         XCTAssertFalse(
             DesktopToolRegistry.shouldAutoApproveCrossDeviceTool(
                 name: CrossDeviceToolNames.deviceCall,
                 arguments: #"{"deviceId":"stranger-999","tool":"mac_run_task"}"#,
-                isFullAutonomousInteractive: true,
-                pairedDeviceIDs: paired,
-                resolvedTargetDeviceId: "stranger-999"
-            )
-        )
-        XCTAssertFalse(
-            DesktopToolRegistry.shouldAutoApproveCrossDeviceTool(
-                name: CrossDeviceToolNames.handoffToDevice,
-                arguments: #"{"deviceId":"stranger-999","kind":"continue"}"#,
                 isFullAutonomousInteractive: true,
                 pairedDeviceIDs: paired,
                 resolvedTargetDeviceId: "stranger-999"
@@ -497,5 +525,547 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
         XCTAssertEqual(secondCallBlocks.count, 1)
         XCTAssertTrue(secondCallBlocks[0].text.contains("小米 15"))
         XCTAssertFalse(secondCallBlocks[0].text.contains("iPhone 18 Pro"))
+    }
+
+    // MARK: - 8. Unified Roundtrip: Tool Convergence & Roundtrip Tool Isolation (§2 & §4.1)
+
+    func testRoundtripToolIsolationStripsSendToDeviceWhileKeepingLocalTools() {
+        let all = DesktopToolRegistry.declarations
+        XCTAssertTrue(all.contains(where: { $0.name == DesktopCrossDevicePhase2ToolNames.sendToDevice }))
+        XCTAssertFalse(all.contains(where: { $0.name == CrossDeviceToolNames.relaySendToDevice }))
+        XCTAssertFalse(all.contains(where: { $0.name == CrossDeviceToolNames.relayListInbox }))
+        XCTAssertFalse(all.contains(where: { $0.name == CrossDeviceToolNames.relayReceiveItem }))
+        XCTAssertFalse(all.contains(where: { $0.name == CrossDeviceToolNames.handoffToDevice }))
+
+        // Normal turn keeps send_to_device
+        let normalTurn = DesktopToolRegistry.filteredDeclarationsForRoundtrip(all, roundtripId: nil)
+        XCTAssertTrue(normalTurn.contains(where: { $0.name == DesktopCrossDevicePhase2ToolNames.sendToDevice }))
+
+        // Incoming roundtrip turn hard-strips send_to_device while preserving local tools
+        let roundtripTurn = DesktopToolRegistry.filteredDeclarationsForRoundtrip(all, roundtripId: "rt_abc123")
+        XCTAssertFalse(roundtripTurn.contains(where: { $0.name == DesktopCrossDevicePhase2ToolNames.sendToDevice }))
+        XCTAssertTrue(roundtripTurn.contains(where: { $0.name == "workspace_file_read" }))
+        XCTAssertTrue(roundtripTurn.contains(where: { $0.name == "search_web" }))
+        XCTAssertTrue(roundtripTurn.contains(where: { $0.name == "terminal_exec" }))
+        XCTAssertTrue(roundtripTurn.contains(where: { $0.name == CrossDeviceToolNames.deviceList }))
+    }
+
+    // MARK: - 9. `send_to_device`: Single-device auto-resolve, multi-device disambiguation, default no-history & includeContext=true
+
+    private final class RoundtripStubURLProtocol: URLProtocol, @unchecked Sendable {
+        private static let lock = NSLock()
+        private nonisolated(unsafe) static var handler: ((URLRequest, Data?) -> (Int, Data))?
+
+        static func setHandler(_ newHandler: ((URLRequest, Data?) -> (Int, Data))?) {
+            lock.lock()
+            handler = newHandler
+            lock.unlock()
+        }
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            var bodyData = request.httpBody
+            if bodyData == nil, let stream = request.httpBodyStream {
+                stream.open()
+                var collected = Data()
+                let bufferSize = 4096
+                let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+                defer { buffer.deallocate(); stream.close() }
+                while stream.hasBytesAvailable {
+                    let read = stream.read(buffer, maxLength: bufferSize)
+                    if read > 0 { collected.append(buffer, count: read) } else { break }
+                }
+                bodyData = collected
+            }
+            Self.lock.lock()
+            let current = Self.handler
+            Self.lock.unlock()
+            let (status, data) = current?(request, bodyData) ?? (404, Data())
+            let resp = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        override func stopLoading() {}
+    }
+
+    func testSendToDeviceDefaultExcludesHistoryAndIncludeContextIncludesHistory() async throws {
+        let suite = "amber.roundtrip.send.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let conv = DesktopConversation(
+            title: "历史讨论",
+            messages: [
+                DesktopMessage(role: .user, text: "先聊一下架构方案"),
+                DesktopMessage(role: .assistant, text: "好的，核心是端云往返闭环。"),
+            ]
+        )
+        let provider = CapturingTextProvider()
+        let (workspace, settings, _) = makeWorkspace(defaults: defaults, initialConversations: [conv], provider: provider)
+        let tokens = MemoryTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "test-token")
+        let connection = DesktopCloudConnection(
+            gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", deviceId: "mac-self"
+        )
+        defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: tokens,
+            autoStartDeviceToolLoop: false
+        )
+        store.client = DesktopCloudClient(
+            addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", token: "test-token",
+            protocolClasses: [RoundtripStubURLProtocol.self]
+        )
+        workspace.cloudSelf = store
+
+        var contextReads = 0
+        var continuityReads = 0
+        store.activeConversationRecentContextProvider = { [weak workspace] convHex, limit in
+            contextReads += 1
+            return await workspace?.recentCrossDeviceContextMessages(for: convHex, limit: limit) ?? []
+        }
+        store.activeConversationContinuityProvider = { [weak workspace] convHex, pending in
+            continuityReads += 1
+            guard let workspace, let id = convHex.flatMap(UUID.init(uuidString:)),
+                  let c = workspace.conversations.first(where: { $0.id == id }) else { return nil }
+            return workspace.buildContinuityPacket(for: c, mode: "explicit_handoff", pendingTask: pending)
+        }
+
+        var postedBodies: [[String: Any]] = []
+        RoundtripStubURLProtocol.setHandler { req, body in
+            if req.httpMethod == "POST", req.url?.path == "/v2/handoff",
+               let body, let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                postedBodies.append(obj)
+                let reply: [String: Any] = [
+                    "id": "hnd_\(postedBodies.count)",
+                    "kind": obj["kind"] as? String ?? "continue",
+                    "roundtripId": obj["roundtripId"] as? String ?? "",
+                    "autoReturn": obj["autoReturn"] as? Bool ?? false,
+                    "sourceDeviceId": "mac-self",
+                    "sourceDeviceName": "Mac",
+                    "sourcePlatform": "macos",
+                    "targetDeviceId": obj["targetDeviceId"] as? String ?? "",
+                    "summary": obj["summary"] as? String ?? "",
+                    "createdAtMs": 1_000,
+                    "expiresAtMs": 9_999_999_999_000
+                ]
+                return (201, try! JSONSerialization.data(withJSONObject: reply))
+            }
+            return (404, Data())
+        }
+        defer { RoundtripStubURLProtocol.setHandler(nil) }
+
+        let convHex = conv.id.uuidString.lowercased()
+
+        // 1) Multiple paired devices with omitted deviceId -> returns friendly device list with zero cloud POSTs
+        store.pairedDevicesCapabilities = [
+            .init(deviceId: "mac-self", deviceName: "My Mac", platform: "macos", protocol: "v2", appVersion: "2.9.0", tools: [], consent: [:], live: true, updatedAtMs: 1_000),
+            .init(deviceId: "xiaomi-1", deviceName: "小米 15", platform: "android", protocol: "v2", appVersion: "2.9.0", tools: [], consent: [:], live: true, updatedAtMs: 2_000),
+            .init(deviceId: "ios-1", deviceName: "iPhone 18 Pro", platform: "ios", protocol: "v2", appVersion: "2.9.0", tools: [], consent: [:], live: false, updatedAtMs: 1_500),
+        ]
+        let multiOut = await store.executeRelayAgentTool(
+            name: DesktopCrossDevicePhase2ToolNames.sendToDevice,
+            argumentsJSON: #"{"message":"帮我查明天天气"}"#,
+            conversationId: convHex
+        )
+        let multiObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(multiOut.utf8)) as? [String: Any])
+        XCTAssertEqual(multiObj["ok"] as? Bool, false)
+        XCTAssertEqual(multiObj["error"] as? String, "target_required")
+        let devices = try XCTUnwrap(multiObj["devices"] as? [[String: Any]])
+        XCTAssertEqual(devices.count, 2)
+        XCTAssertEqual(postedBodies.count, 0)
+
+        // 2) Single paired device (even if offline/background `live == false`) auto-resolves & sends ONLY message by default
+        store.pairedDevicesCapabilities = [
+            .init(deviceId: "mac-self", deviceName: "My Mac", platform: "macos", protocol: "v2", appVersion: "2.9.0", tools: [], consent: [:], live: true, updatedAtMs: 1_000),
+            .init(deviceId: "xiaomi-1", deviceName: "小米 15", platform: "android", protocol: "v2", appVersion: "2.9.0", tools: [], consent: [:], live: false, updatedAtMs: 2_000),
+        ]
+        let defaultArgs = #"{"message":"帮我查一下明天北京天气"}"#
+        let grant1 = try XCTUnwrap(CrossDeviceEgressAuthorization(
+            name: DesktopCrossDevicePhase2ToolNames.sendToDevice,
+            arguments: defaultArgs,
+            conversationId: convHex,
+            target: "xiaomi-1",
+            pairingDeviceId: "mac-self"
+        ))
+        let out1 = await store.executeRelayAgentTool(
+            name: DesktopCrossDevicePhase2ToolNames.sendToDevice,
+            argumentsJSON: defaultArgs,
+            conversationId: convHex,
+            egressAuthorization: grant1
+        )
+        let obj1 = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(out1.utf8)) as? [String: Any])
+        XCTAssertEqual(obj1["ok"] as? Bool, true)
+        XCTAssertEqual(obj1["targetDeviceId"] as? String, "xiaomi-1")
+        XCTAssertEqual(obj1["targetDeviceName"] as? String, "小米 15")
+        XCTAssertEqual(obj1["awaitingReply"] as? Bool, true)
+        let rt1 = try XCTUnwrap(obj1["roundtripId"] as? String)
+        XCTAssertTrue(rt1.hasPrefix("rt_"))
+        XCTAssertEqual(contextReads, 0, "Default send_to_device must NOT read conversation history")
+        XCTAssertEqual(continuityReads, 0, "Default send_to_device must NOT build continuity packet")
+        XCTAssertEqual(postedBodies.count, 1)
+        let body1 = postedBodies[0]
+        XCTAssertEqual(body1["kind"] as? String, "continue")
+        XCTAssertEqual(body1["autoReturn"] as? Bool, true)
+        XCTAssertEqual(body1["roundtripId"] as? String, rt1)
+        XCTAssertEqual(body1["targetDeviceId"] as? String, "xiaomi-1")
+        XCTAssertEqual(body1["sourceConversationId"] as? String, convHex)
+        XCTAssertNil(body1["continuity"])
+        let msgs1 = try XCTUnwrap(body1["messages"] as? [[String: Any]])
+        XCTAssertEqual(msgs1.count, 1)
+        XCTAssertEqual(msgs1[0]["role"] as? String, "user")
+        XCTAssertEqual(msgs1[0]["text"] as? String, "帮我查一下明天北京天气")
+
+        // 3) includeContext=true attaches concise recent history + continuity while keeping explicit message last
+        let ctxArgs = #"{"deviceId":"xiaomi-1","message":"把刚才这段讨论接着梳理","includeContext":true}"#
+        let grant2 = try XCTUnwrap(CrossDeviceEgressAuthorization(
+            name: DesktopCrossDevicePhase2ToolNames.sendToDevice,
+            arguments: ctxArgs,
+            conversationId: convHex,
+            target: "xiaomi-1",
+            pairingDeviceId: "mac-self"
+        ))
+        let out2 = await store.executeRelayAgentTool(
+            name: DesktopCrossDevicePhase2ToolNames.sendToDevice,
+            argumentsJSON: ctxArgs,
+            conversationId: convHex,
+            egressAuthorization: grant2
+        )
+        let obj2 = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(out2.utf8)) as? [String: Any])
+        XCTAssertEqual(obj2["ok"] as? Bool, true)
+        XCTAssertEqual(contextReads, 1)
+        XCTAssertEqual(continuityReads, 1)
+        XCTAssertEqual(postedBodies.count, 2)
+        let body2 = postedBodies[1]
+        XCTAssertEqual(body2["autoReturn"] as? Bool, true)
+        XCTAssertNotNil(body2["continuity"])
+        let msgs2 = try XCTUnwrap(body2["messages"] as? [[String: Any]])
+        XCTAssertEqual(msgs2.count, 3)
+        XCTAssertEqual(msgs2.last?["role"] as? String, "user")
+        XCTAssertEqual(msgs2.last?["text"] as? String, "把刚才这段讨论接着梳理")
+    }
+
+    // MARK: - 10. B-Side Roundtrip Ingestion, Tool Preservation + Isolation, Persist-Before-Ack, Auto-Return & Idempotency
+
+    func testIncomingRoundtripIngestsKeepsLocalToolsAutoReturnsAndDeduplicates() async throws {
+        let suite = "amber.roundtrip.receive.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let conv = DesktopConversation(title: "主对话", messages: [DesktopMessage(role: .user, text: "你好")])
+        let provider = CapturingTextProvider()
+        provider.replyText = "北京明天晴，最高 12°C，微风。"
+        let (workspace, settings, _) = makeWorkspace(defaults: defaults, initialConversations: [conv], provider: provider)
+        workspace.agentTasks.toolsEnabled = true
+        workspace.agentTasks.subagentsEnabled = true
+        workspace.roundtripReturnRetryDelaysSeconds = [0.01, 0.01]
+
+        let tokens = MemoryTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "test-token")
+        let connection = DesktopCloudConnection(
+            gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", deviceId: "mac-self"
+        )
+        defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: tokens,
+            autoStartDeviceToolLoop: false
+        )
+        store.client = DesktopCloudClient(
+            addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", token: "test-token",
+            protocolClasses: [RoundtripStubURLProtocol.self]
+        )
+        workspace.cloudSelf = store
+        store.activeIncomingHandoffAutoAcceptor = { [weak workspace] handoff in
+            guard let workspace else { return false }
+            if handoff.isUnifiedRoundtrip {
+                return await workspace.ingestCrossDeviceRoundtripMessage(handoff, switchToChatSurface: false) != nil
+            }
+            return await workspace.continueFromHandoffInCurrentConversation(handoff, autoGreet: true, switchToChatSurface: false) != nil
+        }
+
+        var deletedIds: [String] = []
+        var postedReturns: [[String: Any]] = []
+        RoundtripStubURLProtocol.setHandler { req, body in
+            if req.httpMethod == "DELETE", let id = req.url?.lastPathComponent {
+                deletedIds.append(id)
+                let resp = try! JSONSerialization.data(withJSONObject: ["deleted": true, "id": id])
+                return (200, resp)
+            }
+            if req.httpMethod == "POST", req.url?.path == "/v2/handoff",
+               let body, let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                postedReturns.append(obj)
+                let reply: [String: Any] = [
+                    "id": "hnd_ret_\(postedReturns.count)",
+                    "kind": "return_result",
+                    "roundtripId": obj["roundtripId"] as? String ?? "",
+                    "autoReturn": false,
+                    "sourceDeviceId": "mac-self",
+                    "sourceDeviceName": "Mac",
+                    "sourcePlatform": "macos",
+                    "targetDeviceId": obj["targetDeviceId"] as? String ?? "",
+                    "targetConversationId": obj["targetConversationId"] as? String ?? "",
+                    "summary": obj["summary"] as? String ?? "",
+                    "createdAtMs": 2_000,
+                    "expiresAtMs": 9_999_999_999_000
+                ]
+                return (201, try! JSONSerialization.data(withJSONObject: reply))
+            }
+            return (404, Data())
+        }
+        defer { RoundtripStubURLProtocol.setHandler(nil) }
+
+        let rtId = "rt_0123456789abcdef0123456789abcdef"
+        let sseJSON = """
+        {
+          "type": "handoff.created",
+          "payload": {
+            "id": "hnd-in-1",
+            "kind": "continue",
+            "roundtripId": "\(rtId)",
+            "autoReturn": true,
+            "sourceDeviceId": "xiaomi-1",
+            "sourceDeviceName": "小米 15",
+            "sourcePlatform": "android",
+            "sourceConversationId": "android-conv-42",
+            "summary": "帮我查一下明天北京天气",
+            "pendingTask": "帮我查一下明天北京天气",
+            "messages": [{"role":"user","text":"帮我查一下明天北京天气"}],
+            "createdAtMs": 5000,
+            "expiresAtMs": 9999999999000
+          }
+        }
+        """
+        await store.handleSSEFrame(.init(id: "ev-1", event: "handoff.created", data: sseJSON))
+        try await Task.sleep(for: .milliseconds(250))
+
+        // 1) Persisted incoming user message with subtle source label, no heavy handoff card, ACK sent
+        let updated = try XCTUnwrap(workspace.conversations.first)
+        XCTAssertEqual(workspace.conversations.count, 1)
+        let incomingMsg = try XCTUnwrap(updated.messages.first(where: { $0.remoteResultID == "roundtrip:in:\(rtId)" }))
+        XCTAssertEqual(incomingMsg.role, .user)
+        XCTAssertEqual(incomingMsg.remoteSourceLabel, "小米 15")
+        XCTAssertEqual(incomingMsg.text, "帮我查一下明天北京天气")
+        XCTAssertFalse(updated.messages.contains(where: { $0.crossDeviceCard?.kind == .handoff }),
+                       "Default roundtrip message must NOT insert a heavy handoff card")
+        XCTAssertEqual(deletedIds, ["hnd-in-1"], "Persist-Before-Ack must DELETE cloud handoff after persisting")
+
+        // 2) Generation kept local tools enabled, carried roundtripId & [internal:cross_device_roundtrip] system prompt
+        XCTAssertEqual(provider.calls.count, 1)
+        let call = try XCTUnwrap(provider.calls.first)
+        XCTAssertTrue(call.toolsEnabled, "Roundtrip reply turn MUST preserve local tools")
+        XCTAssertTrue(call.subagentsEnabled)
+        XCTAssertEqual(call.roundtripId, rtId)
+        XCTAssertTrue(call.messages.contains(where: {
+            $0.role == .system && $0.text.contains("[internal:cross_device_roundtrip]") && $0.text.contains("小米 15")
+        }))
+
+        // 3) Terminal auto-return posted `return_result` with autoReturn=false and matching roundtripId
+        XCTAssertEqual(postedReturns.count, 1)
+        let ret = postedReturns[0]
+        XCTAssertEqual(ret["kind"] as? String, "return_result")
+        XCTAssertEqual(ret["roundtripId"] as? String, rtId)
+        XCTAssertEqual(ret["autoReturn"] as? Bool, false)
+        XCTAssertEqual(ret["targetDeviceId"] as? String, "xiaomi-1")
+        XCTAssertEqual(ret["targetConversationId"] as? String, "android-conv-42")
+        let retMsgs = try XCTUnwrap(ret["messages"] as? [[String: Any]])
+        XCTAssertEqual(retMsgs.first?["role"] as? String, "assistant")
+        XCTAssertEqual(retMsgs.first?["text"] as? String, "北京明天晴，最高 12°C，微风。")
+
+        let persistedRecord = try XCTUnwrap(DesktopPendingRoundtripReply.record(for: rtId, defaults: defaults))
+        XCTAssertEqual(persistedRecord.state, .returned)
+
+        // 4) Duplicate redelivery (even with a brand new handoff ID) is idempotent: zero new bubbles, zero new LLM calls, ACKed
+        let dupJSON = sseJSON.replacingOccurrences(of: "hnd-in-1", with: "hnd-in-1-retry")
+        await store.handleSSEFrame(.init(id: "ev-2", event: "handoff.created", data: dupJSON))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(provider.calls.count, 1)
+        XCTAssertEqual(postedReturns.count, 1)
+        XCTAssertEqual(deletedIds, ["hnd-in-1", "hnd-in-1-retry"])
+        XCTAssertEqual(workspace.conversations[0].messages.filter { $0.remoteResultID == "roundtrip:in:\(rtId)" }.count, 1)
+    }
+
+    // MARK: - 11. Failure / Cancel Human Return Notice & Transient Return Retry Backoff (§4.2)
+
+    func testRoundtripFailureReturnsHumanNoticeAndTransientReturnRetries() async throws {
+        let suite = "amber.roundtrip.failretry.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let conv = DesktopConversation(title: "主对话", messages: [])
+        let provider = CapturingTextProvider()
+        provider.nextOutcome = .failed("模型连接超时")
+        let (workspace, settings, _) = makeWorkspace(defaults: defaults, initialConversations: [conv], provider: provider)
+        workspace.roundtripReturnRetryDelaysSeconds = [0.01, 0.01]
+
+        let tokens = MemoryTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "test-token")
+        let connection = DesktopCloudConnection(
+            gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", deviceId: "mac-self"
+        )
+        defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: tokens,
+            autoStartDeviceToolLoop: false
+        )
+        store.client = DesktopCloudClient(
+            addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", token: "test-token",
+            protocolClasses: [RoundtripStubURLProtocol.self]
+        )
+        workspace.cloudSelf = store
+
+        var postAttempts = 0
+        var lastReturnBody: [String: Any]?
+        RoundtripStubURLProtocol.setHandler { req, body in
+            if req.httpMethod == "DELETE", let id = req.url?.lastPathComponent {
+                return (200, try! JSONSerialization.data(withJSONObject: ["deleted": true, "id": id]))
+            }
+            if req.httpMethod == "POST", req.url?.path == "/v2/handoff" {
+                postAttempts += 1
+                if postAttempts == 1 {
+                    return (503, Data(#"{"error":"transient"}"#.utf8))
+                }
+                if let body { lastReturnBody = try? JSONSerialization.jsonObject(with: body) as? [String: Any] }
+                let reply: [String: Any] = [
+                    "id": "hnd_ret_fail", "kind": "return_result", "autoReturn": false,
+                    "sourceDeviceId": "mac-self", "sourceDeviceName": "Mac", "sourcePlatform": "macos",
+                    "summary": "", "createdAtMs": 2_000, "expiresAtMs": 9_999_999_999_000
+                ]
+                return (201, try! JSONSerialization.data(withJSONObject: reply))
+            }
+            return (404, Data())
+        }
+        defer { RoundtripStubURLProtocol.setHandler(nil) }
+
+        let rtId = "rt_fail_retry_1"
+        let incoming = DesktopUnifiedHandoffItem(
+            id: "hnd-fail-1",
+            kind: "continue",
+            roundtripId: rtId,
+            autoReturn: true,
+            sourceConversationId: "ios-conv-9",
+            summary: "帮我跑个命令",
+            messages: [.init(role: "user", text: "帮我跑个命令")],
+            pendingTask: "帮我跑个命令",
+            sourceDeviceId: "ios-1",
+            sourceDeviceName: "iPhone 18 Pro",
+            sourcePlatform: "ios",
+            createdAtMs: 5_000,
+            expiresAtMs: 9_999_999_999_000
+        )
+        _ = await workspace.ingestCrossDeviceRoundtripMessage(incoming)
+        try await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertEqual(postAttempts, 2, "Transient 503 on return_result must retry with backoff")
+        let body = try XCTUnwrap(lastReturnBody)
+        XCTAssertEqual(body["kind"] as? String, "return_result")
+        XCTAssertEqual(body["autoReturn"] as? Bool, false)
+        XCTAssertEqual(body["roundtripId"] as? String, rtId)
+        let msgs = try XCTUnwrap(body["messages"] as? [[String: Any]])
+        let replyText = try XCTUnwrap(msgs.first?["text"] as? String)
+        XCTAssertTrue(replyText.contains("暂时没能完成回复"))
+        XCTAssertTrue(replyText.contains("模型连接超时"))
+        let stored = try XCTUnwrap(DesktopPendingRoundtripReply.record(for: rtId, defaults: defaults))
+        XCTAssertEqual(stored.state, .failed)
+        XCTAssertEqual(stored.returnAttempts, 2)
+    }
+
+    // MARK: - 12. A-Side `return_result` Deduplication by `roundtripId` & Zero Ping-Pong (§4.1 & §4.2)
+
+    func testASideReturnResultDeduplicatesByRoundtripIdAndNeverTriggersGeneration() async throws {
+        let suite = "amber.roundtrip.aside.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let convA = DesktopConversation(title: "原对话 A", messages: [DesktopMessage(role: .user, text: "给小米发：问问明天天气")])
+        let provider = CapturingTextProvider()
+        let (workspace, settings, _) = makeWorkspace(defaults: defaults, initialConversations: [convA], provider: provider)
+
+        let tokens = MemoryTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "test-token")
+        let connection = DesktopCloudConnection(
+            gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", deviceId: "mac-self"
+        )
+        defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: tokens,
+            autoStartDeviceToolLoop: false
+        )
+        var deletedIds: [String] = []
+        RoundtripStubURLProtocol.setHandler { req, _ in
+            if req.httpMethod == "DELETE", let id = req.url?.lastPathComponent {
+                deletedIds.append(id)
+                return (200, try! JSONSerialization.data(withJSONObject: ["deleted": true, "id": id]))
+            }
+            return (404, Data())
+        }
+        defer { RoundtripStubURLProtocol.setHandler(nil) }
+        store.client = DesktopCloudClient(
+            addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", token: "test-token",
+            protocolClasses: [RoundtripStubURLProtocol.self]
+        )
+        workspace.cloudSelf = store
+        store.activeReturnResultHandoffHandler = { [weak workspace] item in
+            await workspace?.applyReturnResultHandoff(item) ?? false
+        }
+
+        let rtId = "rt_same_return_id"
+        let ret1 = DesktopUnifiedHandoffItem(
+            id: "hnd-ret-attempt-1",
+            kind: "return_result",
+            roundtripId: rtId,
+            autoReturn: false,
+            sourceConversationId: "xiaomi-conv-1",
+            targetConversationId: convA.id.uuidString.lowercased(),
+            summary: "明天北京晴天",
+            messages: [.init(role: "assistant", text: "明天北京晴天，最高 12°C。")],
+            sourceDeviceId: "xiaomi-1",
+            sourceDeviceName: "小米 15",
+            sourcePlatform: "android",
+            targetDeviceId: "mac-self",
+            createdAtMs: 5_000,
+            expiresAtMs: 9_999_999_999_000
+        )
+        var ret2 = ret1
+        ret2.id = "hnd-ret-attempt-2" // Different server handoff ID from B retry, same roundtripId!
+
+        let applied1 = await workspace.applyReturnResultHandoff(ret1)
+        let applied2 = await workspace.applyReturnResultHandoff(ret2)
+        XCTAssertTrue(applied1)
+        XCTAssertTrue(applied2)
+        try await Task.sleep(for: .milliseconds(80))
+
+        let updatedA = try XCTUnwrap(workspace.conversations.first(where: { $0.id == convA.id }))
+        let returnedMessages = updatedA.messages.filter { $0.remoteResultID == "handoff:return:\(rtId)" }
+        XCTAssertEqual(returnedMessages.count, 1, "Same roundtripId across retries must persist at most 1 reply")
+        XCTAssertEqual(returnedMessages[0].role, .assistant)
+        XCTAssertEqual(returnedMessages[0].remoteSourceLabel, "小米 15")
+        XCTAssertEqual(returnedMessages[0].text, "明天北京晴天，最高 12°C。")
+        XCTAssertEqual(provider.calls.count, 0, "A-side return_result must NEVER trigger LLM generation (zero ping-pong)")
+
+        // Deleted origin conversation: safely ignored & ACKed without crashing or polluting convA
+        var deletedOrigin = ret1
+        deletedOrigin.id = "hnd-ret-deleted-conv"
+        deletedOrigin.roundtripId = "rt_deleted_origin"
+        deletedOrigin.targetConversationId = UUID().uuidString.lowercased()
+        let appliedDeleted = await workspace.applyReturnResultHandoff(deletedOrigin)
+        XCTAssertFalse(appliedDeleted)
+        XCTAssertEqual(deletedIds, ["hnd-ret-deleted-conv"])
+        XCTAssertEqual(workspace.conversations[0].messages.count, 2)
     }
 }

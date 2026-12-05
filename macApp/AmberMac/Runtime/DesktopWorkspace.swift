@@ -382,6 +382,8 @@ final class DesktopWorkspace {
         var lastCheckpoint: Date
         var personaStatus: DesktopPersonaStatus?
         var autoGreetContinuityId: String? = nil
+        var roundtripId: String? = nil
+        var roundtripSourceDeviceName: String? = nil
     }
 
     @ObservationIgnored let storage: any DesktopConversationStorage
@@ -403,6 +405,11 @@ final class DesktopWorkspace {
     @ObservationIgnored var inFlightHandoffAcceptIds: Set<String> = []
     @ObservationIgnored var inFlightAutoGreetKeys: Set<String> = []
     @ObservationIgnored var pendingAutoGreetByConversation: [UUID: (continuityId: String, sourceDeviceName: String)] = [:]
+    @ObservationIgnored var inFlightRoundtripReplyIds: Set<String> = []
+    @ObservationIgnored var inFlightRoundtripReturnIds: Set<String> = []
+    @ObservationIgnored var pendingRoundtripQueueByConversation: [UUID: [String]] = [:]
+    /// Exponential backoff delays for `return_result` delivery retries (§4.2: 2s / 6s / 15s); injectable for tests.
+    @ObservationIgnored var roundtripReturnRetryDelaysSeconds: [TimeInterval] = [2, 6, 15]
     @ObservationIgnored var drafts: [UUID: String] = [:]
     @ObservationIgnored var attachments: [UUID: [DesktopImportedDocument]] = [:]
     @ObservationIgnored var attachmentDraftAnchors: [UUID: [UUID: String]] = [:]
@@ -1128,6 +1135,7 @@ final class DesktopWorkspace {
     func requestMessages(_ history: [DesktopMessage], conversationID: UUID,
                                  configuration: DesktopProviderConfiguration,
                                  continuityContext: String = "",
+                                 roundtripSystemPrompt: String = "",
                                  now: Date = Date(),
                                  timeZone: TimeZone = .current) throws -> [DesktopMessage] {
         let model = configuration.selectedModel
@@ -1159,6 +1167,7 @@ final class DesktopWorkspace {
                             DesktopIntelligentUIRequestPolicy.systemPrompt(enabled: settings.intelligentUIEnabled),
                             ASSISTANT_BUBBLE_SPLIT_PROMPT,
                             voiceCallPrompt,
+                            roundtripSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
                             DesktopDeepSeekBoost.systemSuffix(enabled: boost.isEnabled(conversationID), configuration: configuration)]
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
         // The budget has to measure the whole request, but trimming may only touch turns: fit the history first

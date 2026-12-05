@@ -440,11 +440,17 @@ extension DesktopWorkspace {
         voiceCallID: String? = nil,
         transientUserPrompt: String? = nil,
         disableTools: Bool = false,
-        autoGreetContinuityId: String? = nil
+        autoGreetContinuityId: String? = nil,
+        roundtripId: String? = nil,
+        roundtripSourceDeviceName: String? = nil
     ) {
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else {
             if let greetId = autoGreetContinuityId {
                 inFlightAutoGreetKeys.remove(Self.autoGreetLockKey(conversationID: conversationID, continuityId: greetId))
+            }
+            if let roundtripId {
+                inFlightRoundtripReplyIds.remove(roundtripId)
+                Task { await self.finalizeCrossDeviceRoundtrip(roundtripId: roundtripId, terminal: .failed, replyText: "", replyImages: [], failureReason: "原会话不可用") }
             }
             return
         }
@@ -455,6 +461,9 @@ extension DesktopWorkspace {
             guard let reply = messages.last, reply.id == preparedResponseID, reply.role == .assistant else {
                 if let greetId = autoGreetContinuityId {
                     inFlightAutoGreetKeys.remove(Self.autoGreetLockKey(conversationID: conversationID, continuityId: greetId))
+                }
+                if let roundtripId {
+                    inFlightRoundtripReplyIds.remove(roundtripId)
                 }
                 return
             }
@@ -483,12 +492,16 @@ extension DesktopWorkspace {
         let continuityContext = activeContinuityContext(for: conversationID).map {
             DesktopContinuityPromptBuilder.renderContextBlock(record: $0, compact: hasCompaction)
         } ?? ""
+        let roundtripPrompt = roundtripId != nil
+            ? Self.crossDeviceRoundtripSystemPrompt(sourceDeviceName: roundtripSourceDeviceName ?? "另一台设备")
+            : ""
         do {
             providerHistory = try requestMessages(
                 providerHistory,
                 conversationID: conversationID,
                 configuration: configuration,
-                continuityContext: continuityContext
+                continuityContext: continuityContext,
+                roundtripSystemPrompt: roundtripPrompt
             )
         } catch {
             if let greetId = autoGreetContinuityId {
@@ -499,6 +512,11 @@ extension DesktopWorkspace {
             }
             persist(conversations[index])
             recordError("读取本地知识上下文失败。\(error.localizedDescription)", owner: conversationID)
+            if let roundtripId {
+                inFlightRoundtripReplyIds.remove(roundtripId)
+                let reason = error.localizedDescription
+                Task { await self.finalizeCrossDeviceRoundtrip(roundtripId: roundtripId, terminal: .failed, replyText: "", replyImages: [], failureReason: reason) }
+            }
             return
         }
         if !unsavedConversationIDs.contains(conversationID), !unsavedMetadataIDs.contains(conversationID) {
@@ -536,26 +554,25 @@ extension DesktopWorkspace {
                 resolveEgressTarget = { [weak self] toolName, argsJSON in
                     guard let store = self?.cloudSelf else { return (nil, nil, nil, nil) }
                     let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8))) as? [String: Any] ?? [:]
+                    if toolName == DesktopCrossDevicePhase2ToolNames.sendToDevice {
+                        let others = store.pairedDevicesCapabilities.filter { $0.deviceId != store.connection?.deviceId }
+                        let explicit = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let matched: DesktopCloudClient.PairedDeviceCapabilitiesSnapshot?
+                        if let explicit, !explicit.isEmpty {
+                            matched = others.first(where: { $0.deviceId == explicit })
+                        } else if others.count == 1 {
+                            matched = others.first
+                        } else {
+                            matched = nil
+                        }
+                        return (matched?.deviceId, matched?.deviceName, nil, store.connection?.deviceId)
+                    }
                     if toolName == CrossDeviceToolNames.delegateTo {
                         return (store.connection?.gatewayId, store.connection?.name, nil, store.connection?.deviceId)
                     }
                     if toolName == CrossDeviceToolNames.deviceCall {
                         let id = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                         return (id, store.pairedDevicesCapabilities.first { $0.deviceId == id }?.deviceName ?? id, nil, store.connection?.deviceId)
-                    }
-                    let rawKind = (args["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if rawKind == DesktopHandoffKind.returnResult.rawValue {
-                        if let pointer = DesktopHandoffSourcePointer.pointer(for: conversationID, defaults: store.defaults) {
-                            let sourceId = pointer.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let resolvedId = sourceId.isEmpty ? nil : sourceId
-                            let sourceConv = pointer.sourceConversationId.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let sourceName = pointer.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let resolvedName = sourceName.isEmpty
-                                ? resolvedId.flatMap { id in store.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName }
-                                : sourceName
-                            return sourceConv.isEmpty ? (nil, nil, nil, nil) : (resolvedId, resolvedName, sourceConv, store.connection?.deviceId)
-                        }
-                        return (nil, nil, nil, nil)
                     }
                     let explicit = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                     var resolvedId = (explicit?.isEmpty == false) ? explicit : nil
@@ -643,7 +660,8 @@ extension DesktopWorkspace {
                         guard let store = self?.cloudSelf, let selfID = store.connection?.deviceId else { return [] }
                         return Set(store.pairedDevicesCapabilities.map(\.deviceId)).subtracting([selfID])
                     },
-                    onlineDevicesForToolSpecs: cloudSelf?.pairedDevicesCapabilities ?? []
+                    onlineDevicesForToolSpecs: cloudSelf?.pairedDevicesCapabilities ?? [],
+                    roundtripId: roundtripId
                 )
             )
             var state = ActiveGeneration(
@@ -660,7 +678,9 @@ extension DesktopWorkspace {
                 usesTools: usesTools,
                 task: nil,
                 lastCheckpoint: Date(),
-                autoGreetContinuityId: autoGreetContinuityId
+                autoGreetContinuityId: autoGreetContinuityId,
+                roundtripId: roundtripId,
+                roundtripSourceDeviceName: roundtripSourceDeviceName
             )
             if !isSpecialistBotSession {
                 state.personaStatus = makePersonaStatus(configuration: configuration, apiKey: apiKey)
@@ -690,6 +710,11 @@ extension DesktopWorkspace {
             }
             persist(conversations[index])
             recordError("无法开始生成，请检查服务商设置后重试。", owner: conversationID)
+            if let roundtripId {
+                inFlightRoundtripReplyIds.remove(roundtripId)
+                let reason = error.localizedDescription
+                Task { await self.finalizeCrossDeviceRoundtrip(roundtripId: roundtripId, terminal: .failed, replyText: "", replyImages: [], failureReason: reason) }
+            }
         }
     }
 
@@ -706,6 +731,7 @@ extension DesktopWorkspace {
               active.conversationID == conversationID,
               let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
         var terminal: DesktopMessageState?
+        var failureMessage: String?
         for event in events {
             switch event {
             case .snapshot(let text, let reasoning, let canonicalJSON, let unsupportedPartCount, let tools):
@@ -738,6 +764,7 @@ extension DesktopWorkspace {
                 terminal = .cancelled
             case .failed(let message):
                 terminal = .failed
+                failureMessage = message
                 recordError(message, owner: conversationID)
             }
         }
@@ -774,6 +801,9 @@ extension DesktopWorkspace {
             let finalAssistant = conversations[index].messages.last {
                 $0.role == .assistant && ($0.id == active.assistantID || ownedSet.contains($0.id))
             }
+            let turnAssistants = conversations[index].messages.filter {
+                $0.role == .assistant && ($0.id == active.assistantID || ownedSet.contains($0.id))
+            }
             active.onVoiceReplyFinished?(finalAssistant)
             let notify = !active.usesTools && (terminal == .complete || terminal == .failed)
             let canonicalIDs = Set(conversations[index].messages.map(\.id))
@@ -782,6 +812,26 @@ extension DesktopWorkspace {
                 instructionQueue[queueIndex].status = .pending
             }
             clearTask(token: completedToken, conversationID: conversationID)
+            if let roundtripId = active.roundtripId {
+                let extractedText = turnAssistants
+                    .map { stripAssistantBubbleSplitMarkers(text: $0.text).trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n\n")
+                let extractedImages = turnAssistants.flatMap(\.images).filter { image in
+                    !CrossDeviceScreenRelay.isCapture(id: "", mimeType: "image/jpeg", filename: image.name ?? image.title, textPreview: nil)
+                }
+                let reason = failureMessage
+                Task { @MainActor [weak self] in
+                    await writer?.value
+                    await self?.finalizeCrossDeviceRoundtrip(
+                        roundtripId: roundtripId,
+                        terminal: terminal,
+                        replyText: extractedText,
+                        replyImages: extractedImages,
+                        failureReason: reason
+                    )
+                }
+            }
             if let greetId = active.autoGreetContinuityId {
                 let producedText = finalAssistant?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                 Task {
@@ -843,7 +893,9 @@ extension DesktopWorkspace {
                 scheduleAutomaticCompaction(owner: conversationID)
             }
             if !hasPendingSupplement, !hasPendingNewTask {
-                dispatchPendingHandoffAutoGreetIfIdle(for: conversationID)
+                if !dispatchNextPendingRoundtripIfIdle(for: conversationID) {
+                    dispatchPendingHandoffAutoGreetIfIdle(for: conversationID)
+                }
             }
         } else if checkpoint, Date().timeIntervalSince(active.lastCheckpoint) >= 1 {
             active.lastCheckpoint = Date()
@@ -1921,13 +1973,37 @@ extension DesktopWorkspace {
 
     /// §5.2 & §5.3: Handles an incoming `kind == "return_result"` handoff by downloading referenced attachments
     /// and writing the result directly into the original `targetConversationId` as an attributed normal assistant message.
+    /// Never triggers LLM generation, auto-greet, or tool execution (§4.1 rule 3).
     @discardableResult
     func applyReturnResultHandoff(_ handoff: DesktopUnifiedHandoffItem) async -> Bool {
         guard let localDeviceId = cloudSelf?.connection?.deviceId, handoff.targetDeviceId == localDeviceId,
-              let targetHex = handoff.targetConversationId, UUID(uuidString: targetHex) != nil else { return false }
+              let targetHex = handoff.targetConversationId, let targetUUID = UUID(uuidString: targetHex) else { return false }
         let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "另一台设备"
             : handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Ensure original conversation exists before downloading attachments; if deleted for a roundtrip return, safely discard & ACK (§4.2).
+        let conversationExists: Bool
+        if conversations.contains(where: { $0.id == targetUUID }) {
+            conversationExists = true
+        } else if let loaded = try? await storage.load(targetUUID) {
+            if !conversations.contains(where: { $0.id == targetUUID }) { conversations.append(loaded) }
+            conversationExists = true
+        } else {
+            conversationExists = false
+        }
+        if !conversationExists {
+            if handoff.roundtripId != nil {
+                _ = await cloudSelf?.dismissUnifiedIncomingHandoff(id: handoff.id)
+            }
+            return false
+        }
+
+        let returnKey = "handoff:return:\(handoff.roundtripKey)"
+        if let existing = conversations.first(where: { $0.id == targetUUID }),
+           existing.messages.contains(where: { $0.remoteResultID == returnKey }) {
+            return true
+        }
 
         var images: [DesktopMessageImage] = []
         var fileLines: [String] = []
@@ -1948,7 +2024,13 @@ extension DesktopWorkspace {
                         if !path.isEmpty { savedPath = path }
                     }
                 }
-                guard let savedPath else { return false }
+                guard let savedPath else {
+                    if handoff.roundtripId != nil {
+                        fileLines.append("📎 \(reference.name)")
+                        continue
+                    }
+                    return false
+                }
                 if resolvedMime.lowercased().hasPrefix("image/") {
                     images.append(DesktopMessageImage(url: savedPath, name: reference.name, title: reference.name))
                 } else {
@@ -1962,7 +2044,7 @@ extension DesktopWorkspace {
             .filter { !$0.isEmpty }
         var body = DesktopToolHumanDetailFormatter.remoteAssistantBody(
             detailLines.isEmpty ? handoff.summary : detailLines.joined(separator: "\n\n"),
-            toolName: CrossDeviceToolNames.handoffToDevice
+            toolName: DesktopCrossDevicePhase2ToolNames.sendToDevice
         )
         if !fileLines.isEmpty {
             let filesSection = fileLines.joined(separator: "\n")
@@ -1973,11 +2055,576 @@ extension DesktopWorkspace {
         }
 
         return await persistRemoteAssistantReply(
-            resultID: "handoff:return:\(handoff.id)",
+            resultID: returnKey,
             sourceLabel: sourceName,
             text: body,
             images: images,
             conversationIdHex: targetHex
         )
+    }
+
+    // MARK: - Unified Cross-Device Chat Roundtrip (2026-12-06 Spec §3–§4)
+
+    static func crossDeviceRoundtripSystemPrompt(sourceDeviceName: String) -> String {
+        let trimmed = sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeName = trimmed.isEmpty ? "另一台设备" : trimmed
+        return "[internal:cross_device_roundtrip] 本条用户消息由用户从「\(safeName)」跨端发来。请正常思考、按需使用本机工具并给出最终答复；你的最终回复会由系统自动带回「\(safeName)」的原对话，本轮无需也不应手动发回。"
+    }
+
+    static func chunkRoundtripReplyText(_ text: String, maxChunkChars: Int = 4_000) -> [String] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let limit = max(1, maxChunkChars)
+        if trimmed.count <= limit { return [trimmed] }
+        var chunks: [String] = []
+        var cursor = trimmed.startIndex
+        while cursor < trimmed.endIndex {
+            let next = trimmed.index(cursor, offsetBy: limit, limitedBy: trimmed.endIndex) ?? trimmed.endIndex
+            chunks.append(String(trimmed[cursor..<next]))
+            cursor = next
+        }
+        return chunks
+    }
+
+    /// Provides concise recent history (up to 6 turns) ONLY when `send_to_device` is called with `includeContext: true`.
+    func recentCrossDeviceContextMessages(for conversationIdHex: String?, limit: Int = 6) async -> [CrossDeviceHandoffMessage] {
+        let conv: DesktopConversation?
+        if let hex = conversationIdHex, let id = UUID(uuidString: hex) {
+            if let loaded = conversations.first(where: { $0.id == id }) {
+                conv = loaded
+            } else {
+                conv = try? await storage.load(id)
+            }
+        } else {
+            conv = selectedConversation
+        }
+        guard let conv else { return [] }
+        return conv.messages
+            .filter { ($0.role == .user || $0.role == .assistant) && $0.crossDeviceCard == nil && !$0.isHiddenFromTimeline }
+            .suffix(max(1, limit))
+            .compactMap { msg in
+                let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                return CrossDeviceHandoffMessage(
+                    role: msg.role == .user ? "user" : "assistant",
+                    text: String(IOSCredentialRedactor.redactCredentials(trimmed).prefix(1_000))
+                )
+            }
+    }
+
+    /// §4.2 B-side unified roundtrip ingestion:
+    /// 1) Idempotency check by `roundtripKey`;
+    /// 2) Best-effort attachment download;
+    /// 3) Atomic persistence of incoming `.user` message (`remoteIncomingUserMessage`) + `DesktopPendingRoundtripReply(pending_reply)`;
+    /// 4) Persist-Before-Ack (`DELETE /v2/handoff/{id}`);
+    /// 5) Dispatch or queue a normal reply turn (keeping local tools, hard-stripping `send_to_device`).
+    @discardableResult
+    func ingestCrossDeviceRoundtripMessage(
+        _ handoff: DesktopUnifiedHandoffItem,
+        switchToChatSurface: Bool = false
+    ) async -> UUID? {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        guard handoff.isUnifiedRoundtrip, handoff.expiresAtMs > nowMs else { return nil }
+        let sourceDeviceId = handoff.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourceConversationId = (handoff.sourceConversationId ?? handoff.conversationId)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !sourceDeviceId.isEmpty, !sourceConversationId.isEmpty else { return nil }
+
+        let roundtripId = handoff.roundtripKey
+        let lockKey = "roundtrip:\(roundtripId)"
+        guard inFlightHandoffAcceptIds.insert(lockKey).inserted else { return nil }
+        defer { inFlightHandoffAcceptIds.remove(lockKey) }
+
+        let defaults = cloudSelf?.defaults ?? .standard
+        let deviceID = cloudSelf?.connection?.deviceId
+        let incomingDedupID = "roundtrip:in:\(roundtripId)"
+
+        // Step 1: Idempotency check across persisted roundtrip store & local transcript.
+        if let existing = DesktopPendingRoundtripReply.record(for: roundtripId, defaults: defaults, nowMs: nowMs) {
+            _ = await cloudSelf?.dismissUnifiedIncomingHandoff(id: handoff.id)
+            switch existing.state {
+            case .pendingReply:
+                dispatchCrossDeviceRoundtripReply(roundtripId: roundtripId)
+            case .pendingReturn:
+                Task { @MainActor [weak self] in
+                    await self?.deliverPendingRoundtripReturn(roundtripId: roundtripId)
+                }
+            case .replying, .returned, .failed:
+                break
+            }
+            return UUID(uuidString: existing.conversationId)
+        }
+        if let existingOwner = conversations.first(where: { conv in
+            conv.messages.contains { $0.remoteResultID == incomingDedupID }
+        }) {
+            _ = await cloudSelf?.dismissUnifiedIncomingHandoff(id: handoff.id)
+            return existingOwner.id
+        }
+
+        guard let targetID = resolveHandoffTargetConversationID(switchToChatSurface: switchToChatSurface) else {
+            return nil
+        }
+
+        let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "另一台设备"
+            : handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Step 2: Best-effort attachment download (single attachment failure never blocks text).
+        let incomingAttachments: [CrossDeviceHandoffAttachment] = {
+            if let lastUser = handoff.resolvedMessages.last(where: { $0.role.lowercased() == "user" }),
+               let atts = lastUser.attachments, !atts.isEmpty {
+                return atts
+            }
+            return handoff.resolvedMessages.flatMap { $0.attachments ?? [] }
+        }()
+        var images: [DesktopMessageImage] = []
+        var fileLines: [String] = []
+        var localAttachments: [DesktopContinuityLocalAttachment] = []
+        for reference in incomingAttachments.prefix(4) {
+            var resolvedMime = reference.mimeType
+            var downloadedData: Data? = nil
+            var savedPath: String? = nil
+            if let client = cloudSelf?.activeCloudClient,
+               let item = try? await client.getRelayItem(id: reference.relayId) {
+                resolvedMime = item.mimeType
+                let data = item.dataBase64.flatMap { Data(base64Encoded: $0) } ?? item.text.map { Data($0.utf8) }
+                if let data, !data.isEmpty {
+                    downloadedData = data
+                    let path = DesktopCloudSelfStore.persistCrossDeviceMedia(
+                        data: data,
+                        mimeType: item.mimeType,
+                        preferredName: reference.name
+                    )
+                    if !path.isEmpty {
+                        savedPath = path
+                        localAttachments.append(DesktopContinuityLocalAttachment(
+                            name: reference.name,
+                            mimeType: item.mimeType,
+                            localPath: path
+                        ))
+                    }
+                }
+            }
+            if resolvedMime.lowercased().hasPrefix("image/"), let data = downloadedData, data.count <= 8 * 1_024 * 1_024 {
+                let dataURL = "data:\(resolvedMime);base64,\(data.base64EncodedString())"
+                images.append(DesktopMessageImage(url: dataURL, name: reference.name, title: reference.name))
+            } else if let savedPath {
+                fileLines.append(DesktopCloudSelfStore.crossDeviceFileReference(name: reference.name, path: savedPath))
+            } else {
+                fileLines.append("📎 \(reference.name)")
+            }
+        }
+
+        let postDownloadNowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        guard handoff.expiresAtMs > postDownloadNowMs,
+              let currentIndex = conversations.firstIndex(where: { $0.id == targetID }) else {
+            return nil
+        }
+
+        var messageText = handoff.incomingRoundtripMessageText
+        if !fileLines.isEmpty {
+            let filesBlock = fileLines.joined(separator: "\n")
+            messageText = messageText.isEmpty ? filesBlock : "\(messageText)\n\n\(filesBlock)"
+        }
+        if messageText.isEmpty {
+            messageText = images.isEmpty ? "来自 \(sourceName) 的消息" : "（附带图片）"
+        }
+
+        // Step 3: Atomic local persistence (no heavy handoff card unless includeContext carried continuity).
+        if let continuity = handoff.continuity {
+            let continuityId = DesktopContinuityContextRecord.handoffContinuityID(handoff.id)
+            let summaryText = continuity.whatJustHappened.trimmingCharacters(in: .whitespacesAndNewlines)
+            let markerCardId = "handoff:continued:\(handoff.id)"
+            if !conversations[currentIndex].messages.contains(where: { $0.crossDeviceCard?.cardId == markerCardId }) {
+                let rawTopic = (continuity.topicTitle ?? handoff.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let markerCard = CrossDeviceCard(
+                    kind: .handoff,
+                    cardId: markerCardId,
+                    sourceDeviceId: sourceDeviceId,
+                    sourceDeviceName: sourceName,
+                    title: rawTopic.isEmpty ? "来自 \(sourceName)" : rawTopic,
+                    status: .done,
+                    createdAt: handoff.createdAtMs,
+                    payload: CrossDeviceCardPayload(
+                        summary: summaryText.isEmpty ? nil : summaryText,
+                        handoffId: handoff.id,
+                        direction: "in",
+                        messageCount: handoff.resolvedMessages.count,
+                        pendingTask: handoff.pendingTask
+                    )
+                )
+                conversations[currentIndex].messages.append(DesktopMessage.crossDeviceCardMessage(card: markerCard))
+            }
+            let record = DesktopContinuityContextRecord(
+                continuityId: continuityId,
+                sourceDeviceId: sourceDeviceId,
+                sourceDeviceName: sourceName,
+                sourcePlatform: handoff.sourcePlatform,
+                mode: continuity.mode,
+                title: continuity.topicTitle ?? handoff.title,
+                summary: summaryText.isEmpty ? handoff.summary : summaryText,
+                pendingTask: handoff.pendingTask,
+                continuity: continuity,
+                recentMessages: handoff.resolvedMessages.dropLast().suffix(6).map { HandoffRecentMessage(role: $0.role, text: $0.text) },
+                localAttachments: localAttachments,
+                acceptedAtMs: postDownloadNowMs,
+                autoGreeted: true
+            )
+            DesktopContinuityContextRecord.save(record, for: targetID, defaults: defaults)
+        }
+
+        var incomingUserMessage = DesktopMessage.remoteIncomingUserMessage(
+            roundtripId: roundtripId,
+            sourceLabel: sourceName,
+            text: messageText,
+            images: images
+        )
+        let convHex = targetID.uuidString.lowercased()
+        incomingUserMessage.originRef = DesktopMessageOriginRef(
+            conversationId: convHex,
+            originLedgerId: "local:\(convHex)",
+            eventId: incomingUserMessage.id.uuidString.lowercased()
+        )
+        conversations[currentIndex].messages.append(incomingUserMessage)
+        if conversations[currentIndex].messages.count == 1 {
+            conversations[currentIndex].title = String(messageText.prefix(60))
+            persistMetadata(conversations[currentIndex])
+        }
+        conversations[currentIndex].updatedAt = Date()
+        persist(conversations[currentIndex])
+        await persistence?.value
+        guard !unsavedConversationIDs.contains(targetID) else { return nil }
+
+        let pendingRecord = DesktopPendingRoundtripReply(
+            roundtripId: roundtripId,
+            handoffId: handoff.id,
+            conversationId: convHex,
+            anchorMessageId: incomingUserMessage.id.uuidString.lowercased(),
+            sourceDeviceId: sourceDeviceId,
+            sourceDeviceName: sourceName,
+            sourceConversationId: sourceConversationId,
+            endpointRole: "cloud",
+            pairingDeviceId: deviceID,
+            state: .pendingReply,
+            replyText: nil,
+            replyAttachmentPaths: [],
+            returnAttempts: 0,
+            createdAtMs: postDownloadNowMs,
+            expiresAtMs: handoff.expiresAtMs,
+            updatedAtMs: postDownloadNowMs,
+            isFailureNotice: false
+        )
+        DesktopPendingRoundtripReply.save(pendingRecord, defaults: defaults, nowMs: postDownloadNowMs)
+
+        // Step 4: Persist-Before-Ack — delete cloud handoff ONLY after both message and pending record are durably stored.
+        if cloudSelf?.connection?.deviceId == deviceID {
+            _ = await cloudSelf?.dismissUnifiedIncomingHandoff(id: handoff.id)
+        }
+
+        // Step 5: Trigger normal reply generation (or queue behind busy turn without dropping).
+        dispatchCrossDeviceRoundtripReply(roundtripId: roundtripId)
+        return targetID
+    }
+
+    /// Starts (or queues) normal B-side reply generation for a persisted `pending_reply` roundtrip record.
+    @discardableResult
+    func dispatchCrossDeviceRoundtripReply(roundtripId: String) -> Bool {
+        let defaults = cloudSelf?.defaults ?? .standard
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        guard let record = DesktopPendingRoundtripReply.record(for: roundtripId, defaults: defaults, nowMs: nowMs),
+              record.state == .pendingReply else {
+            return false
+        }
+        guard record.expiresAtMs > nowMs else {
+            _ = DesktopPendingRoundtripReply.update(roundtripId: roundtripId, defaults: defaults, nowMs: nowMs) {
+                $0.state = .failed
+            }
+            return false
+        }
+        guard !inFlightRoundtripReplyIds.contains(roundtripId) else { return false }
+        guard let convID = UUID(uuidString: record.conversationId) else {
+            Task { @MainActor [weak self] in
+                await self?.finalizeCrossDeviceRoundtrip(
+                    roundtripId: roundtripId,
+                    terminal: .failed,
+                    replyText: "",
+                    replyImages: [],
+                    failureReason: "会话状态异常"
+                )
+            }
+            return false
+        }
+        guard conversations.contains(where: { $0.id == convID }) else {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let loaded = try? await self.storage.load(convID) {
+                    if !self.conversations.contains(where: { $0.id == convID }) {
+                        self.conversations.append(loaded)
+                    }
+                    _ = self.dispatchCrossDeviceRoundtripReply(roundtripId: roundtripId)
+                } else {
+                    await self.finalizeCrossDeviceRoundtrip(
+                        roundtripId: roundtripId,
+                        terminal: .failed,
+                        replyText: "",
+                        replyImages: [],
+                        failureReason: "原会话已不存在"
+                    )
+                }
+            }
+            return false
+        }
+
+        if generatingConversationIDs.contains(convID) || hasBackgroundWriter(convID) {
+            var queue = pendingRoundtripQueueByConversation[convID] ?? []
+            if !queue.contains(roundtripId) {
+                queue.append(roundtripId)
+                pendingRoundtripQueueByConversation[convID] = queue
+            }
+            return false
+        }
+
+        do {
+            let request = try requestConfiguration(conversationID: convID)
+            inFlightRoundtripReplyIds.insert(roundtripId)
+            _ = DesktopPendingRoundtripReply.update(roundtripId: roundtripId, defaults: defaults, nowMs: nowMs) {
+                $0.state = .replying
+            }
+            startGeneration(
+                conversationID: convID,
+                configuration: request.0,
+                apiKey: request.1,
+                triggerUserMessageID: UUID(uuidString: record.anchorMessageId),
+                taskTitle: "回复 \(record.sourceDeviceName)",
+                disableTools: false,
+                roundtripId: roundtripId,
+                roundtripSourceDeviceName: record.sourceDeviceName
+            )
+            return true
+        } catch {
+            let reason = error.localizedDescription
+            Task { @MainActor [weak self] in
+                await self?.finalizeCrossDeviceRoundtrip(
+                    roundtripId: roundtripId,
+                    terminal: .failed,
+                    replyText: "",
+                    replyImages: [],
+                    failureReason: reason
+                )
+            }
+            return false
+        }
+    }
+
+    @discardableResult
+    func dispatchNextPendingRoundtripIfIdle(for conversationID: UUID) -> Bool {
+        guard !generatingConversationIDs.contains(conversationID),
+              !hasBackgroundWriter(conversationID) else { return false }
+        while var queue = pendingRoundtripQueueByConversation[conversationID], !queue.isEmpty {
+            let nextId = queue.removeFirst()
+            pendingRoundtripQueueByConversation[conversationID] = queue.isEmpty ? nil : queue
+            if dispatchCrossDeviceRoundtripReply(roundtripId: nextId) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Resumes any persisted `pending_reply` or `pending_return` roundtrips on app launch / reconnect / foreground.
+    func resumePendingCrossDeviceRoundtrips() async {
+        let defaults = cloudSelf?.defaults ?? .standard
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        for pending in DesktopPendingRoundtripReply.pendingReturns(defaults: defaults, nowMs: nowMs) {
+            await deliverPendingRoundtripReturn(roundtripId: pending.roundtripId)
+        }
+        for pending in DesktopPendingRoundtripReply.pendingReplies(defaults: defaults, nowMs: nowMs) {
+            _ = dispatchCrossDeviceRoundtripReply(roundtripId: pending.roundtripId)
+        }
+    }
+
+    func finalizeCrossDeviceRoundtrip(
+        roundtripId: String,
+        terminal: DesktopMessageState,
+        replyText: String,
+        replyImages: [DesktopMessageImage],
+        failureReason: String?
+    ) async {
+        inFlightRoundtripReplyIds.remove(roundtripId)
+        let defaults = cloudSelf?.defaults ?? .standard
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        guard let current = DesktopPendingRoundtripReply.record(for: roundtripId, defaults: defaults, nowMs: nowMs),
+              !current.state.isTerminal else {
+            return
+        }
+
+        let localDeviceName = DesktopCloudSelfStore.deviceName
+        let trimmedReply = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let finalBody: String
+        var attachmentPaths: [String] = []
+        let isFailureNotice: Bool
+
+        if terminal == .cancelled {
+            finalBody = "已在 \(localDeviceName) 取消这次回复。"
+            isFailureNotice = true
+        } else if terminal == .complete, (!trimmedReply.isEmpty || !replyImages.isEmpty) {
+            finalBody = trimmedReply
+            isFailureNotice = false
+            for image in replyImages.prefix(4) {
+                if let file = CrossDeviceHandoffFile(dataURL: image.url, name: image.displayTitle) {
+                    let saved = DesktopCloudSelfStore.persistCrossDeviceMedia(
+                        data: file.data,
+                        mimeType: file.mimeType,
+                        preferredName: file.name
+                    )
+                    if !saved.isEmpty { attachmentPaths.append(saved) }
+                } else if FileManager.default.fileExists(atPath: image.url) {
+                    attachmentPaths.append(image.url)
+                }
+            }
+        } else {
+            let shortReason: String = {
+                guard let raw = failureReason?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return "" }
+                let clean = IOSCredentialRedactor.redactCredentials(raw)
+                    .split(whereSeparator: \.isWhitespace)
+                    .joined(separator: " ")
+                return clean.count > 60 ? String(clean.prefix(59)) + "…" : clean
+            }()
+            finalBody = shortReason.isEmpty
+                ? "\(localDeviceName) 暂时没能完成回复，你可以稍后再试。"
+                : "\(localDeviceName) 暂时没能完成回复（\(shortReason)），你可以稍后再试。"
+            isFailureNotice = true
+        }
+
+        _ = DesktopPendingRoundtripReply.update(roundtripId: roundtripId, defaults: defaults, nowMs: nowMs) {
+            $0.state = .pendingReturn
+            $0.replyText = finalBody
+            $0.replyAttachmentPaths = attachmentPaths
+            $0.isFailureNotice = isFailureNotice
+        }
+
+        await deliverPendingRoundtripReturn(roundtripId: roundtripId)
+    }
+
+    func deliverPendingRoundtripReturn(roundtripId: String) async {
+        guard inFlightRoundtripReturnIds.insert(roundtripId).inserted else { return }
+        defer { inFlightRoundtripReturnIds.remove(roundtripId) }
+
+        let defaults = cloudSelf?.defaults ?? .standard
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        guard let record = DesktopPendingRoundtripReply.record(for: roundtripId, defaults: defaults, nowMs: nowMs),
+              record.state == .pendingReturn else {
+            return
+        }
+        guard record.expiresAtMs > nowMs else {
+            _ = DesktopPendingRoundtripReply.update(roundtripId: roundtripId, defaults: defaults, nowMs: nowMs) {
+                $0.state = .failed
+            }
+            return
+        }
+        guard let store = cloudSelf else { return }
+
+        let replyText = record.replyText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let maxAttempts = 1 + roundtripReturnRetryDelaysSeconds.count
+
+        for attempt in 0..<maxAttempts {
+            let attemptNowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+            guard record.expiresAtMs > attemptNowMs else {
+                _ = DesktopPendingRoundtripReply.update(roundtripId: roundtripId, defaults: defaults, nowMs: attemptNowMs) {
+                    $0.state = .failed
+                }
+                return
+            }
+
+            var uploadedAttachments: [CrossDeviceHandoffAttachment] = []
+            if let client = store.activeCloudClient {
+                for path in record.replyAttachmentPaths.prefix(4) {
+                    let url = URL(fileURLWithPath: path)
+                    guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= RelayStore.maxItemBytes else { continue }
+                    let filename = url.lastPathComponent
+                    let ext = url.pathExtension.lowercased()
+                    let mimeType: String = switch ext {
+                    case "png": "image/png"
+                    case "jpg", "jpeg": "image/jpeg"
+                    case "webp": "image/webp"
+                    case "pdf": "application/pdf"
+                    case "txt", "md": "text/plain"
+                    default: "application/octet-stream"
+                    }
+                    let kind = mimeType.hasPrefix("image/") ? "image" : "file"
+                    if let meta = try? await client.createRelayItem(
+                        RelayItemCreateRequest(
+                            kind: kind,
+                            targetDeviceId: record.sourceDeviceId,
+                            mimeType: mimeType,
+                            filename: filename,
+                            dataBase64: data.base64EncodedString(),
+                            ttlSeconds: RelayStore.defaultTTLSeconds
+                        )
+                    ) {
+                        uploadedAttachments.append(CrossDeviceHandoffAttachment(
+                            relayId: meta.id,
+                            mimeType: mimeType,
+                            name: filename
+                        ))
+                    }
+                }
+            }
+
+            let chunks = Self.chunkRoundtripReplyText(replyText, maxChunkChars: 4_000)
+            var handoffMessages: [CrossDeviceHandoffMessage]
+            if chunks.isEmpty {
+                handoffMessages = [CrossDeviceHandoffMessage(
+                    role: "assistant",
+                    text: "",
+                    attachments: uploadedAttachments.isEmpty ? nil : uploadedAttachments
+                )]
+            } else {
+                handoffMessages = chunks.enumerated().map { idx, chunk in
+                    let isLast = idx == chunks.count - 1
+                    return CrossDeviceHandoffMessage(
+                        role: "assistant",
+                        text: chunk,
+                        attachments: (isLast && !uploadedAttachments.isEmpty) ? uploadedAttachments : nil
+                    )
+                }
+            }
+
+            let returnReq = DesktopPhase2HandoffCreateRequest(
+                kind: .returnResult,
+                roundtripId: record.roundtripId,
+                autoReturn: false,
+                host: "local",
+                targetDeviceId: record.sourceDeviceId,
+                targetConversationId: record.sourceConversationId,
+                sourceDeviceName: DesktopCloudSelfStore.deviceName,
+                sourceConversationId: record.conversationId,
+                title: "来自 \(DesktopCloudSelfStore.deviceName) 的回复",
+                summary: String(replyText.prefix(800)),
+                messages: handoffMessages,
+                pendingTask: nil,
+                continuity: nil
+            )
+
+            _ = DesktopPendingRoundtripReply.update(roundtripId: roundtripId, defaults: defaults, nowMs: attemptNowMs) {
+                $0.returnAttempts += 1
+            }
+
+            if await store.createPhase2ConversationHandoff(returnReq, silentNotice: true) != nil {
+                let doneMs = Int64(Date().timeIntervalSince1970 * 1_000)
+                _ = DesktopPendingRoundtripReply.update(roundtripId: roundtripId, defaults: defaults, nowMs: doneMs) {
+                    $0.state = record.isFailureNotice ? .failed : .returned
+                }
+                return
+            }
+
+            if attempt < roundtripReturnRetryDelaysSeconds.count {
+                let delay = roundtripReturnRetryDelaysSeconds[attempt]
+                if delay > 0 {
+                    try? await Task.sleep(for: .seconds(delay))
+                }
+                guard !Task.isCancelled else { return }
+            }
+        }
     }
 }

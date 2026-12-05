@@ -637,8 +637,11 @@ struct DesktopWorkspaceView: View {
                         guard !workspace.isLoading else { return }
                         let unified = store.unifiedIncomingHandoffs.first(where: { $0.id == handoff.id })
                             ?? DesktopUnifiedHandoffItem(legacy: handoff)
-                        guard await workspace.continueFromHandoffInCurrentConversation(unified, autoGreet: true, switchToChatSurface: true) != nil else {
-                            store.notice = .init(text: "暂时无法载入接力内容，请重试", isError: true)
+                        let accepted: UUID? = unified.isUnifiedRoundtrip
+                            ? await workspace.ingestCrossDeviceRoundtripMessage(unified, switchToChatSurface: true)
+                            : await workspace.continueFromHandoffInCurrentConversation(unified, autoGreet: true, switchToChatSurface: true)
+                        guard accepted != nil else {
+                            store.notice = .init(text: "暂时无法载入消息内容，请重试", isError: true)
                             return
                         }
                     }
@@ -673,7 +676,20 @@ struct DesktopWorkspaceView: View {
         store.activeIncomingHandoffAutoAcceptor = { [weak workspace] handoff in
             guard let workspace else { return false }
             await workspace.waitUntilLoaded()
+            if handoff.isUnifiedRoundtrip {
+                return await workspace.ingestCrossDeviceRoundtripMessage(handoff, switchToChatSurface: false) != nil
+            }
             return await workspace.continueFromHandoffInCurrentConversation(handoff, autoGreet: true, switchToChatSurface: false) != nil
+        }
+        store.activeConversationRecentContextProvider = { [weak workspace] sourceId, limit in
+            guard let workspace else { return [] }
+            await workspace.waitUntilLoaded()
+            return await workspace.recentCrossDeviceContextMessages(for: sourceId, limit: limit)
+        }
+        store.activeRoundtripResumeHandler = { [weak workspace] in
+            guard let workspace else { return }
+            await workspace.waitUntilLoaded()
+            await workspace.resumePendingCrossDeviceRoundtrips()
         }
         store.activeRemoteAssistantMessageInserter = { [weak workspace] resultID, sourceLabel, text, images, conversationId in
             await workspace?.persistRemoteAssistantReply(

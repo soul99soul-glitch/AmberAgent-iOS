@@ -660,6 +660,56 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         return message
     }
 
+    /// §5.3: Incoming cross-device roundtrip user message reusing existing `rawParts` metadata keys, zero schema change.
+    static func remoteIncomingUserMessage(
+        id: UUID = UUID(),
+        roundtripId: String,
+        sourceLabel: String,
+        text: String,
+        images: [DesktopMessageImage] = []
+    ) -> DesktopMessage {
+        let trimmedSource = sourceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSource = trimmedSource.isEmpty ? "另一台设备" : trimmedSource
+        var contentParts: [DesktopMessageContentPart] = []
+        if !text.isEmpty {
+            contentParts.append(.text(text))
+        }
+        for image in images {
+            contentParts.append(.image(image))
+        }
+        var message = DesktopMessage(
+            id: id,
+            role: .user,
+            text: text,
+            state: .complete,
+            images: images,
+            parts: contentParts
+        )
+        var rawParts: [[String: Any]] = [[
+            "type": "text",
+            "text": text,
+            "metadata": [
+                Self.remoteSourceLabelKey: resolvedSource,
+                Self.remoteResultIDKey: "roundtrip:in:\(roundtripId)"
+            ]
+        ]]
+        for image in images {
+            var part: [String: Any] = ["type": "image", "url": image.url]
+            if let name = image.name, !name.isEmpty { part["name"] = name }
+            if let title = image.title, !title.isEmpty { part["title"] = title }
+            rawParts.append(part)
+        }
+        let root: [String: Any] = [
+            "id": id.uuidString.lowercased(),
+            "role": DesktopMessageRole.user.rawValue,
+            "parts": rawParts
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: root) {
+            message.canonicalJSON = String(decoding: data, as: UTF8.self)
+        }
+        return message
+    }
+
     var remoteSourceLabel: String? {
         canonicalTextMetadataValue(forKey: Self.remoteSourceLabelKey)
     }
