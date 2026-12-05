@@ -40,9 +40,9 @@ class DeviceContextPrepTriggerSource(
         for (snap in snapshots) {
             val deviceLabel = snap.deviceName.ifBlank { snap.deviceId }
 
-            // 1. 会前 15–30 分钟临近日程（非全天、非高频周期会、日历域 24h 内新鲜）
+            // 1. 会前 15–30 分钟临近日程（非全天、非未标重点的周期会、日历域 24h 内新鲜）
             for (item in snap.freshCalendarItems(nowEpochMs)) {
-                if (item.allDay || item.routine) continue
+                if (item.allDay || (item.routine && !item.important)) continue
                 val deltaMs = item.startMs - nowEpochMs
                 if (deltaMs < UPCOMING_WINDOW_MIN_MS || deltaMs > UPCOMING_WINDOW_MAX_MS) continue
                 val normalizedTitle = item.title.trim().replace(WHITESPACE_REGEX, " ").lowercase()
@@ -64,6 +64,7 @@ class DeviceContextPrepTriggerSource(
                         .toList()
                 }
                 val minutesUntil = (deltaMs.toDouble() / 60_000.0).roundToInt().coerceIn(15, 30)
+                val topicKey = item.seriesKey?.let { "prep:event:s:$it" } ?: "prep:event:$sig"
                 signals.add(
                     ProactiveTriggerSignal.UpcomingEventPrepSignal(
                         signalId = "prep_ev_$sig",
@@ -74,6 +75,7 @@ class DeviceContextPrepTriggerSource(
                         minutesUntilStart = minutesUntil,
                         deviceName = deviceLabel,
                         recalledMemories = recalled,
+                        topicKey = topicKey,
                         timestampEpochMs = nowEpochMs,
                     )
                 )

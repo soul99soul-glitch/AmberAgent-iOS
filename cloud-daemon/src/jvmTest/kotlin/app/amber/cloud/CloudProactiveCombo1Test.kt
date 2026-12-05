@@ -1087,4 +1087,110 @@ class CloudProactiveCombo1Test {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `P1-C3 series topicKey important routine override per-occurrence triggers and series mute`(): Unit = runBlocking {
+        val dir = Files.createTempDirectory("proactive-p1c3-series").toFile()
+        val model = CloudModelClient { _, _ ->
+            UIMessage.assistant(
+                """{"noteworthy":true,"urgency":4,"importance":4,"actionable":true,"recommended_channel":"im_direct","summary":"1. 核对本周架构评审待决项"}"""
+            )
+        }
+        val kernel = CloudAgentKernel(dir, model, masterSecretOverride = "p1c3-series-secret")
+        try {
+            val ios = pairIosWithPush(kernel)
+            val device = kernel.gatewayState.findDeviceById(ios.deviceId)!!
+            kernel.memoryStore.upsertMemory("架构评审例会待决项：确认网关重试策略与限流阈值")
+
+            val day1Now = epochMsAt(2026, 12, 5, 14, 0)
+            val day1Start = day1Now + 20 * 60_000L
+            val day1End = day1Start + 60 * 60_000L
+            val day2Now = epochMsAt(2026, 12, 6, 14, 0)
+            val day2Start = day2Now + 20 * 60_000L
+            val day2End = day2Start + 60 * 60_000L
+            val seriesKey = "a1b2c3d4e5f60718"
+
+            fun uploadCalendar(capturedAt: Long, itemsJson: String) {
+                val payload = """
+                    {
+                      "capturedAtEpochMs": $capturedAt,
+                      "ttlSeconds": 86400,
+                      "domains": {
+                        "calendarUpcoming": {
+                          "items": [$itemsJson]
+                        }
+                      }
+                    }
+                """.trimIndent()
+                assertIs<app.amber.cloud.gateway.DeviceContextSnapshotStore.PutResult.Stored>(
+                    kernel.gatewayState.deviceContextStore.putRawJson(device, payload.toByteArray(), capturedAt)
+                )
+            }
+
+            // ④ routine without important -> 0 signals
+            uploadCalendar(
+                day1Now,
+                """{"title":"架构评审例会","startMs":$day1Start,"endMs":$day1End,"allDay":false,"routine":true,"seriesKey":"$seriesKey"}""",
+            )
+            assertTrue(kernel.deviceContextPrepTriggerSource.pollAll(day1Now).isEmpty())
+
+            // ② routine + important with relevant memory -> 1 signal with topicKey = prep:event:s:<seriesKey>
+            // ⑤ one-off meeting without seriesKey -> topicKey = prep:event:<sig>
+            uploadCalendar(
+                day1Now,
+                """
+                {"title":"架构评审例会","startMs":$day1Start,"endMs":$day1End,"allDay":false,"routine":true,"seriesKey":"$seriesKey","important":true},
+                {"title":"架构评审一次性加场","startMs":$day1Start,"endMs":$day1End,"allDay":false,"routine":false}
+                """.trimIndent(),
+            )
+            val day1Signals = kernel.deviceContextPrepTriggerSource.pollAll(day1Now)
+                .filterIsInstance<ProactiveTriggerSignal.UpcomingEventPrepSignal>()
+            assertEquals(2, day1Signals.size)
+            val seriesSigDay1 = day1Signals.single { it.eventTitle == "架构评审例会" }
+            val oneOffSig = day1Signals.single { it.eventTitle == "架构评审一次性加场" }
+            assertEquals("prep:event:s:$seriesKey", seriesSigDay1.topicKey)
+            assertEquals("prep:event:${oneOffSig.eventSignature}", oneOffSig.topicKey)
+
+            // ⑥ Same series triggers once per occurrence (Day 1 pushes, Day 2 also pushes when not muted)
+            uploadCalendar(
+                day1Now,
+                """{"title":"架构评审例会","startMs":$day1Start,"endMs":$day1End,"allDay":false,"routine":true,"seriesKey":"$seriesKey","important":true}""",
+            )
+            val day1Cycle = kernel.runProactiveCycle(nowOverrideMs = day1Now)
+            val day1Pushed = assertIs<ProactiveRunResult.PushedAtL3>(day1Cycle.single())
+            assertEquals("prep:event:s:$seriesKey", day1Pushed.l1Delta.topicKey)
+
+            uploadCalendar(
+                day2Now,
+                """{"title":"架构评审例会","startMs":$day2Start,"endMs":$day2End,"allDay":false,"routine":true,"seriesKey":"$seriesKey","important":true}""",
+            )
+            val seriesSigDay2 = kernel.deviceContextPrepTriggerSource.pollAll(day2Now)
+                .filterIsInstance<ProactiveTriggerSignal.UpcomingEventPrepSignal>().single()
+            assertEquals("prep:event:s:$seriesKey", seriesSigDay2.topicKey)
+            assertTrue(seriesSigDay2.signalId != seriesSigDay1.signalId, "同一系列不同场次 signalId 必须不同")
+            val day2Cycle = kernel.runProactiveCycle(nowOverrideMs = day2Now)
+            assertIs<ProactiveRunResult.PushedAtL3>(day2Cycle.single())
+
+            // ③ After mute_topic on the series topicKey, Day 3 is blocked at restraint gate (DeferredByBudget)
+            val day3Now = epochMsAt(2026, 12, 7, 14, 0)
+            val day3Start = day3Now + 20 * 60_000L
+            val day3End = day3Start + 60 * 60_000L
+            kernel.proactiveEngine.restraintGate.applyFeedback(
+                signalId = seriesSigDay2.signalId,
+                topicKey = seriesSigDay2.topicKey,
+                action = app.amber.cloud.proactive.ProactiveFeedbackAction.MUTE_TOPIC,
+                nowEpochMs = day2Now + 60_000L,
+            )
+            uploadCalendar(
+                day3Now,
+                """{"title":"架构评审例会","startMs":$day3Start,"endMs":$day3End,"allDay":false,"routine":true,"seriesKey":"$seriesKey","important":true}""",
+            )
+            val day3Cycle = kernel.runProactiveCycle(nowOverrideMs = day3Now)
+            val suppressed = assertIs<ProactiveRunResult.SuppressedAtGate>(day3Cycle.single())
+            assertIs<RestraintVerdict.DeferredByBudget>(suppressed.restraintVerdict)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
 }

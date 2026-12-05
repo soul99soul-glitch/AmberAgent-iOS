@@ -29,6 +29,8 @@ data class CalendarUpcomingItem(
     val endMs: Long,
     val allDay: Boolean,
     val routine: Boolean = false,
+    val seriesKey: String? = null,
+    val important: Boolean = false,
 )
 
 @Serializable
@@ -455,12 +457,30 @@ class DeviceContextSnapshotStore(
             } else {
                 false
             }
+            val seriesKey = if ("seriesKey" in itemObj) {
+                val prim = (itemObj["seriesKey"] as? JsonPrimitive)?.takeIf { it.isString }
+                    ?: error("calendar item seriesKey 必须为 16 位小写十六进制字符串")
+                val raw = prim.content
+                require(SERIES_KEY_REGEX.matches(raw)) { "calendar item seriesKey 必须匹配 ^[0-9a-f]{16}$" }
+                raw
+            } else {
+                null
+            }
+            val important = if ("important" in itemObj) {
+                val prim = (itemObj["important"] as? JsonPrimitive)?.takeUnless { it.isString }
+                    ?: error("calendar item important 必须为布尔值")
+                prim.booleanOrNull ?: error("calendar item important 必须为布尔值")
+            } else {
+                false
+            }
             CalendarUpcomingItem(
                 title = CredentialRedactor.redact(rawTitle).take(MAX_TITLE_CHARS),
                 startMs = startMs,
                 endMs = endMs,
                 allDay = allDay,
                 routine = routine,
+                seriesKey = seriesKey,
+                important = important,
             )
         }
         CalendarUpcomingDomain(items, capturedAtEpochMs = capturedAtEpochMs)
@@ -703,7 +723,8 @@ class DeviceContextSnapshotStore(
             "activeSummary",
         )
         val ALLOWED_DOMAIN_KEYS = setOf("calendarUpcoming", "remindersDue", "workspaceArtifacts")
-        val ALLOWED_CALENDAR_ITEM_KEYS = setOf("title", "startMs", "endMs", "allDay", "routine")
+        val ALLOWED_CALENDAR_ITEM_KEYS = setOf("title", "startMs", "endMs", "allDay", "routine", "seriesKey", "important")
+        private val SERIES_KEY_REGEX = Regex("^[0-9a-f]{16}$")
         val ALLOWED_REMINDER_ITEM_KEYS = setOf("title", "dueMs", "priority")
         val ALLOWED_ARTIFACT_ITEM_KEYS = setOf("id", "title", "type", "updatedAtMs", "summary")
 

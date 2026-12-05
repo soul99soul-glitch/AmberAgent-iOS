@@ -422,4 +422,107 @@ class DeviceContextSnapshotRoutesTest {
         }
     }
 
+    @Test
+    fun `P1-C3 seriesKey and important validation legacy payload and persisted snapshot compatibility`() = runBlocking {
+        val dir = Files.createTempDirectory("devctx-p1c3-series").toFile()
+        val kernel = CloudAgentKernel(dir, dummyModelClient(), masterSecretOverride = "devctx-p1c3")
+        try {
+            val ios = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "ios", "Owner Phone") as CloudGatewayState.PairResult.Success
+            val now = 1_796_300_000_000L
+            testApplication {
+                application { configureCloudGateway(kernel.gatewayState, agentApi = AgentCentricApi(kernel)) }
+
+                // Invalid seriesKey values -> 400
+                val badSeriesValues = listOf(
+                    "\"short123\"",
+                    "\"0123456789ABCDEF\"", // uppercase
+                    "\"0123456789abcdeg\"", // non-hex
+                    "\"0123456789abcdef0\"", // 17 chars
+                    "1234567890123456",
+                    "null",
+                )
+                for (bad in badSeriesValues) {
+                    assertEquals(
+                        400,
+                        client.put("/v2/device-context/snapshot") {
+                            bearerAuth(ios.token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"capturedAtEpochMs":$now,"domains":{"calendarUpcoming":{"items":[{"title":"周会","startMs":${now + 60_000},"endMs":${now + 120_000},"allDay":false,"seriesKey":$bad}]}}}""")
+                        }.status.value,
+                        "Expected 400 for seriesKey=$bad",
+                    )
+                }
+
+                // Invalid important values -> 400
+                for (bad in listOf("\"yes\"", "\"true\"", "1", "null")) {
+                    assertEquals(
+                        400,
+                        client.put("/v2/device-context/snapshot") {
+                            bearerAuth(ios.token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"capturedAtEpochMs":$now,"domains":{"calendarUpcoming":{"items":[{"title":"周会","startMs":${now + 60_000},"endMs":${now + 120_000},"allDay":false,"important":$bad}]}}}""")
+                        }.status.value,
+                        "Expected 400 for important=$bad",
+                    )
+                }
+
+                // Legacy payload without seriesKey/important -> 200
+                val legacyRes = client.put("/v2/device-context/snapshot") {
+                    bearerAuth(ios.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"capturedAtEpochMs":$now,"domains":{"calendarUpcoming":{"items":[{"title":"旧版日历","startMs":${now + 60_000},"endMs":${now + 120_000},"allDay":false,"routine":false}]}}}""")
+                }
+                assertEquals(200, legacyRes.status.value)
+                val legacyItem = (kernel.gatewayState.deviceContextStore.read(ios.deviceId, now) as DeviceContextSnapshotStore.ReadResult.Active)
+                    .snapshot.domains.calendarUpcoming!!.items.single()
+                assertEquals(null, legacyItem.seriesKey)
+                assertEquals(false, legacyItem.important)
+
+                // Valid seriesKey + important=true -> 200
+                val validRes = client.put("/v2/device-context/snapshot") {
+                    bearerAuth(ios.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"capturedAtEpochMs":${now + 1_000},"domains":{"calendarUpcoming":{"items":[{"title":"架构例会","startMs":${now + 60_000},"endMs":${now + 120_000},"allDay":false,"routine":true,"seriesKey":"0123456789abcdef","important":true}]}}}""")
+                }
+                assertEquals(200, validRes.status.value)
+                val validItem = (kernel.gatewayState.deviceContextStore.read(ios.deviceId, now + 1_000) as DeviceContextSnapshotStore.ReadResult.Active)
+                    .snapshot.domains.calendarUpcoming!!.items.single()
+                assertEquals("0123456789abcdef", validItem.seriesKey)
+                assertEquals(true, validItem.important)
+                assertEquals(true, validItem.routine)
+            }
+
+            // Legacy persisted snapshot on disk without seriesKey/important decodes cleanly
+            val diskAt = now + 2_000L
+            val snapFile = File(dir, "device-context/${DeviceContextSnapshotStore.sha256Hex(ios.deviceId)}.json")
+            snapFile.writeText(
+                """
+                {
+                  "deviceId": "${ios.deviceId}",
+                  "deviceName": "Owner Phone",
+                  "capturedAtEpochMs": $diskAt,
+                  "ttlSeconds": 86400,
+                  "expiresAtEpochMs": ${diskAt + 86_400_000L},
+                  "domains": {
+                    "calendarUpcoming": {
+                      "capturedAtEpochMs": $diskAt,
+                      "items": [
+                        {"title": "旧磁盘例会", "startMs": ${diskAt + 60_000L}, "endMs": ${diskAt + 120_000L}, "allDay": false, "routine": true}
+                      ]
+                    }
+                  }
+                }
+                """.trimIndent()
+            )
+            val decoded = (kernel.gatewayState.deviceContextStore.read(ios.deviceId, diskAt + 5_000L) as DeviceContextSnapshotStore.ReadResult.Active)
+                .snapshot.domains.calendarUpcoming!!.items.single()
+            assertEquals("旧磁盘例会", decoded.title)
+            assertEquals(null, decoded.seriesKey)
+            assertEquals(false, decoded.important)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
 }
