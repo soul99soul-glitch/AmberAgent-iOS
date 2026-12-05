@@ -459,11 +459,15 @@ extension DesktopWorkspace {
         // Exclude uncommitted in-flight assistant/tool messages owned by other concurrent tasks in this conversation
         // so this task's request history never contains an empty streaming assistant message or dangling tool call.
         var providerHistory = messages.filter { !otherOwnedIDs.contains($0.id) }
+        let continuityContext = pendingContinuityContext(for: conversationID).map {
+            DesktopContinuityPromptBuilder.renderContextBlock(record: $0)
+        } ?? ""
         do {
             providerHistory = try requestMessages(
                 providerHistory,
                 conversationID: conversationID,
-                configuration: configuration
+                configuration: configuration,
+                continuityContext: continuityContext
             )
         } catch {
             if let replyIndex = conversations[index].messages.firstIndex(where: { $0.id == replyID }) {
@@ -645,6 +649,9 @@ extension DesktopWorkspace {
             }
             activeTasks[token] = state
             syncConversationGenerationFlags(conversationID)
+            if !continuityContext.isEmpty, providerHistory.contains(where: { $0.role == .user && $0.text == continuityContext }) {
+                markContinuityContextInjected(for: conversationID)
+            }
         } catch {
             clearTask(token: token, conversationID: conversationID)
             if let replyIndex = conversations[index].messages.firstIndex(where: { $0.id == replyID }) {
@@ -788,6 +795,9 @@ extension DesktopWorkspace {
             if selectedID == conversationID { reloadFiles() }
             if terminal == .complete && !generatingConversationIDs.contains(conversationID) {
                 scheduleAutomaticCompaction(owner: conversationID)
+            }
+            if terminal == .complete, selectedID == conversationID {
+                schedulePassiveCheckpoint(for: conversationID)
             }
         } else if checkpoint, Date().timeIntervalSince(active.lastCheckpoint) >= 1 {
             active.lastCheckpoint = Date()
@@ -1243,6 +1253,191 @@ extension DesktopWorkspace {
         return DesktopHandoffSourcePointer.pointer(for: conversationID, defaults: cloudSelf?.defaults ?? .standard)
     }
 
+    // MARK: - Plan A Phase 1: Structured Continuity Packet, Auto Passive Checkpoint & Context Injection
+
+    func continuityContext(for conversationID: UUID?) -> DesktopContinuityContextRecord? {
+        guard let conversationID else { return nil }
+        return DesktopContinuityContextRecord.record(for: conversationID, defaults: cloudSelf?.defaults ?? .standard)
+    }
+
+    func pendingContinuityContext(for conversationID: UUID) -> DesktopContinuityContextRecord? {
+        guard let record = continuityContext(for: conversationID), !record.injectedIntoModel else { return nil }
+        return record
+    }
+
+    func markContinuityContextInjected(for conversationID: UUID) {
+        DesktopContinuityContextRecord.markInjected(for: conversationID, defaults: cloudSelf?.defaults ?? .standard)
+    }
+
+    func activeTaskStatusForContinuity(conversationID: UUID) -> (status: String, label: String?) {
+        if let approvalTask = agentTasks.records.first(where: { $0.conversationID == conversationID && $0.approval != nil }) {
+            let label = approvalTask.approval?.name ?? approvalTask.title
+            return ("waiting_approval", HandoffStore.sanitizeSingleLine(label, maxChars: 120))
+        }
+        if let running = activeTasks(in: conversationID).last {
+            return ("running", HandoffStore.sanitizeSingleLine(running.title, maxChars: 120))
+        }
+        if generatingConversationIDs.contains(conversationID) {
+            return ("running", nil)
+        }
+        return ("idle", nil)
+    }
+
+    func buildContinuityPacket(
+        for conversation: DesktopConversation,
+        mode: String = "explicit_handoff",
+        pendingTask: String? = nil,
+        uploadedArtifacts: [HandoffArtifactRef] = []
+    ) -> HandoffContinuityPacket {
+        let dialogueMessages = conversation.messages.filter { ($0.role == .user || $0.role == .assistant) && !$0.isHiddenFromTimeline && $0.crossDeviceCard == nil }
+        let recentSummaryLines = dialogueMessages.suffix(4).compactMap { msg -> String? in
+            let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let prefix = msg.role == .user ? "用户" : "助手"
+            return "\(prefix)：\(String(trimmed.prefix(140)))"
+        }
+        let whatJustHappened: String = {
+            if let pending = pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+                let tail = recentSummaryLines.suffix(2).joined(separator: "；")
+                return tail.isEmpty ? pending : "\(tail)；待继续：\(pending)"
+            }
+            if !recentSummaryLines.isEmpty {
+                return recentSummaryLines.joined(separator: "\n")
+            }
+            return conversation.title
+        }()
+
+        // Recent tool execution summaries (up to 6)
+        var toolSummaries: [HandoffToolSummary] = []
+        for msg in conversation.messages.suffix(12) {
+            for tool in msg.tools {
+                let status: String = switch tool.status {
+                case .running: "running"
+                case .pending: "pending"
+                case .complete: "completed"
+                case .denied: "denied"
+                }
+                let rawSummary = tool.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? tool.input
+                    : tool.output
+                toolSummaries.append(HandoffToolSummary(
+                    toolName: tool.name,
+                    status: status,
+                    summary: HandoffStore.sanitizeSingleLine(rawSummary, maxChars: 200),
+                    timestampMs: 0
+                ))
+            }
+        }
+        if toolSummaries.count > HandoffStore.maxToolSummaries {
+            toolSummaries = Array(toolSummaries.suffix(HandoffStore.maxToolSummaries))
+        }
+
+        // Artifact references: uploaded relay attachments + artifact shelf pins + cross-device file cards (up to 6)
+        var artifactRefs: [HandoffArtifactRef] = uploadedArtifacts
+        var seenArtifactIds = Set(artifactRefs.map(\.id))
+        for pin in artifactShelf.pins(for: conversation.id).prefix(HandoffStore.maxArtifactRefs) {
+            let pinId = "pin:\(pin.id.uuidString.lowercased())"
+            guard seenArtifactIds.insert(pinId).inserted else { continue }
+            artifactRefs.append(HandoffArtifactRef(
+                id: pinId,
+                kind: pin.kind == .code ? "code" : "snippet",
+                title: pin.codeLanguage.map { "\($0) 片段" } ?? "固定产物",
+                relayId: nil,
+                mimeType: pin.kind == .code ? "text/plain" : "text/markdown",
+                previewText: String(pin.text.prefix(180))
+            ))
+        }
+        for msg in conversation.messages.suffix(10) {
+            guard let card = msg.crossDeviceCard, card.kind == .file || card.kind == .screen else { continue }
+            let cid = card.cardId
+            guard seenArtifactIds.insert(cid).inserted else { continue }
+            artifactRefs.append(HandoffArtifactRef(
+                id: cid,
+                kind: card.kind == .screen ? "image" : "file",
+                title: card.payload.name ?? card.title,
+                relayId: card.payload.relayId,
+                mimeType: card.payload.mimeType,
+                previewText: card.payload.summary
+            ))
+        }
+        if artifactRefs.count > HandoffStore.maxArtifactRefs {
+            artifactRefs = Array(artifactRefs.prefix(HandoffStore.maxArtifactRefs))
+        }
+
+        // Hit working memories (up to 6)
+        let recallQuery = [
+            conversation.title,
+            dialogueMessages.last(where: { $0.role == .user })?.text ?? "",
+            pendingTask ?? "",
+        ].joined(separator: " ")
+        let workingMemories: [String] = knowledge
+            .recall(query: recallQuery, limit: HandoffStore.maxWorkingMemories)
+            .map { rec in
+                let heading = (rec.topicTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let body = rec.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if heading.isEmpty { return String(body.prefix(180)) }
+                if body.isEmpty { return heading }
+                return "\(heading)：\(String(body.prefix(140)))"
+            }
+
+        // Open loops: pending task + top open personal todos (up to 5)
+        var openLoops: [String] = []
+        if let pending = pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+            openLoops.append(pending)
+        }
+        for todo in personalTodos.list() where !todo.completed {
+            let trimmed = todo.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !openLoops.contains(trimmed) else { continue }
+            openLoops.append(trimmed)
+            if openLoops.count >= HandoffStore.maxOpenLoops { break }
+        }
+
+        let taskState = activeTaskStatusForContinuity(conversationID: conversation.id)
+        let rawPacket = HandoffContinuityPacket(
+            mode: mode,
+            topicTitle: conversation.title,
+            whatJustHappened: whatJustHappened,
+            toolSummaries: toolSummaries,
+            artifactRefs: artifactRefs,
+            workingMemories: workingMemories,
+            openLoops: openLoops,
+            memoryRev: cloudSelf?.currentMemoryRevForContinuity,
+            soulRev: cloudSelf?.currentSoulRevForContinuity,
+            activeTaskStatus: taskState.status,
+            activeTaskLabel: taskState.label
+        )
+        return HandoffStore.sanitizeContinuity(rawPacket, defaultMode: mode)
+    }
+
+    func buildPassiveCheckpointRequest(for conversation: DesktopConversation) -> DeviceSessionCheckpointPutRequest? {
+        let dialogueMessages = conversation.messages.filter { ($0.role == .user || $0.role == .assistant) && $0.crossDeviceCard == nil && !$0.isHiddenFromTimeline }
+        let recentMessages: [HandoffRecentMessage] = dialogueMessages.suffix(DeviceCheckpointStore.maxRecentMessages).compactMap { msg in
+            let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return HandoffRecentMessage(
+                role: msg.role == .user ? "user" : "assistant",
+                text: HandoffStore.sanitizeText(trimmed, maxChars: HandoffStore.maxMessageTextChars)
+            )
+        }
+        guard !recentMessages.isEmpty else { return nil }
+        let continuity = buildContinuityPacket(for: conversation, mode: "passive_checkpoint")
+        let summary = continuity.whatJustHappened.isEmpty ? (recentMessages.last?.text ?? conversation.title) : continuity.whatJustHappened
+        return DeviceSessionCheckpointPutRequest(
+            conversationId: conversation.id.uuidString.lowercased(),
+            title: conversation.title,
+            summary: String(summary.prefix(HandoffStore.maxSummaryChars)),
+            recentMessages: recentMessages,
+            continuity: continuity
+        )
+    }
+
+    func schedulePassiveCheckpoint(for conversationID: UUID, debounceSeconds: TimeInterval = 2.0) {
+        guard let store = cloudSelf, store.activeCloudClient != nil,
+              let conversation = conversations.first(where: { $0.id == conversationID }),
+              let request = buildPassiveCheckpointRequest(for: conversation) else { return }
+        store.schedulePassiveSessionCheckpoint(request, debounceSeconds: debounceSeconds)
+    }
+
     func updateCrossDeviceCardStatus(cardId: String, status: CrossDeviceCard.Status, conversationID: UUID? = nil) {
         guard let selectedID = conversationID ?? selectedID,
               let index = conversations.firstIndex(where: { $0.id == selectedID }),
@@ -1343,6 +1538,72 @@ extension DesktopWorkspace {
                 defaults: cloudSelf?.defaults ?? .standard
             )
         }
+        // Plan A Phase 1: Save structured continuity record for collapsible source bar and next-turn prompt injection.
+        let continuityRecord = DesktopContinuityContextRecord(
+            sourceDeviceId: handoff.sourceDeviceId,
+            sourceDeviceName: sourceName,
+            sourcePlatform: handoff.sourcePlatform,
+            mode: handoff.continuity?.mode ?? "explicit_handoff",
+            title: handoff.title,
+            summary: handoff.summary,
+            continuity: handoff.continuity,
+            recentMessages: handoff.resolvedMessages.suffix(10).map { HandoffRecentMessage(role: $0.role, text: $0.text) },
+            acceptedAtMs: Int64(Date().timeIntervalSince1970 * 1_000),
+            injectedIntoModel: false
+        )
+        DesktopContinuityContextRecord.save(continuityRecord, for: conversation.id, defaults: cloudSelf?.defaults ?? .standard)
+        select(conversation.id)
+        activeSurface = .chat
+        cloudDialoguePresented = false
+        return conversation.id
+    }
+
+    /// Plan A Phase 1: Resume a peer device's passive active-session checkpoint into a new local conversation,
+    /// attaching its structured continuity record for the collapsible source bar and next-turn model injection.
+    @discardableResult
+    func startConversationFromCheckpoint(_ checkpoint: DeviceSessionCheckpoint) async -> UUID? {
+        guard checkpoint.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return nil }
+        guard let store = cloudSelf,
+              !store.dismissedCheckpointKeys.contains(DesktopCloudSelfStore.checkpointDismissKey(for: checkpoint)) else { return nil }
+        let key = DesktopCloudSelfStore.checkpointDismissKey(for: checkpoint)
+        guard store.acceptingCheckpointKeys.insert(key).inserted else { return nil }
+        defer { store.acceptingCheckpointKeys.remove(key) }
+        let sourceName = checkpoint.deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "另一台设备"
+            : checkpoint.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseTitle = (checkpoint.continuity?.topicTitle ?? checkpoint.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let conversationTitle = baseTitle.isEmpty
+            ? "接续 \(sourceName)"
+            : "接续 \(sourceName) · \(String(baseTitle.prefix(40)))"
+
+        var messages: [DesktopMessage] = []
+        for msg in checkpoint.recentMessages.suffix(DeviceCheckpointStore.maxRecentMessages) {
+            guard msg.role == "user" || msg.role == "assistant" else { continue }
+            let body = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+            messages.append(DesktopMessage(role: msg.role == "user" ? .user : .assistant, text: body, state: .complete))
+        }
+
+        let conversation = DesktopConversation(title: conversationTitle, messages: messages)
+        conversations.insert(conversation, at: 0)
+        persist(conversation)
+        await persistence?.value
+        guard !unsavedConversationIDs.contains(conversation.id) else { return nil }
+
+        let continuityRecord = DesktopContinuityContextRecord(
+            sourceDeviceId: checkpoint.deviceId,
+            sourceDeviceName: sourceName,
+            sourcePlatform: checkpoint.platform,
+            mode: checkpoint.continuity?.mode ?? "passive_checkpoint",
+            title: checkpoint.title ?? checkpoint.continuity?.topicTitle,
+            summary: checkpoint.summary,
+            continuity: checkpoint.continuity,
+            recentMessages: checkpoint.recentMessages,
+            acceptedAtMs: Int64(Date().timeIntervalSince1970 * 1_000),
+            injectedIntoModel: false
+        )
+        DesktopContinuityContextRecord.save(continuityRecord, for: conversation.id, defaults: store.defaults)
+        store.dismissPeerSessionCheckpoint(checkpoint)
         select(conversation.id)
         activeSurface = .chat
         cloudDialoguePresented = false

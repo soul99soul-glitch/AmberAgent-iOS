@@ -413,10 +413,12 @@ import Foundation
                 guard let baseRequest else {
                     return encodeResult(["ok": false, "error": "handoff_failed", "message": "暂时无法准备对话接力内容，请重试"])
                 }
+                let continuity = activeConversationContinuityProvider?(conversationId, pendingTask)
                 let phase2Req = DesktopPhase2HandoffCreateRequest(
                     from: baseRequest,
                     kind: handoffKind,
-                    targetConversationId: resolvedTargetConvId
+                    targetConversationId: resolvedTargetConvId,
+                    continuity: continuity
                 )
                 guard let created = await createPhase2ConversationHandoff(phase2Req) else {
                     return encodeResult(["ok": false, "error": "handoff_failed", "message": "暂时无法发起对话接力，请确认已连接 Amber 云端"])

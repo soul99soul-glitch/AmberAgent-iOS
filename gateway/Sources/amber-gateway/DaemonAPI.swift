@@ -203,7 +203,9 @@ extension Daemon {
         }
 
         let negotiatedFeatures = Self.negotiatedDialogueFeatures(for: request)
-        let parsesOwnBody = request.path == "/v2/relay/items" || request.path == "/v2/handoff" ||
+        let parsesOwnBody = request.path == "/v2/relay/items" || request.path == "/v2/relay" ||
+            request.path == "/v2/handoff" ||
+            request.path == "/v2/devices/self/checkpoint" ||
             request.path == "/v2/dialogue/messages" ||
             request.path.hasPrefix("/v2/work-items/") ||
             request.path.hasPrefix("/v2/approvals/")
@@ -212,7 +214,17 @@ extension Daemon {
         switch (request.method, request.path) {
         case ("GET", "/v1/status"):
             respond(status(for: device, now: now))
-        case ("POST", "/v2/relay/items"):
+        case ("GET", "/v2/devices/self/events"):
+            handleDeviceEvents(request, device: device, respond: respond)
+        case ("PUT", "/v2/devices/self/checkpoint"):
+            handlePutDeviceCheckpoint(request, device: device, respond: respond)
+        case ("GET", "/v2/devices/checkpoints"):
+            let list = checkpointStore.listOthers(excludingDeviceId: device.id)
+            guard let data = try? JSONEncoder().encode(list) else {
+                return respond(.error(500, "encode_failed"))
+            }
+            respond(HTTPResponse(status: 200, body: data, headers: ["Cache-Control": "no-store"]))
+        case ("POST", "/v2/relay/items"), ("POST", "/v2/relay"):
             guard let createReq = try? JSONDecoder().decode(RelayItemCreateRequest.self, from: request.body) else {
                 return respond(.error(400, "invalid_relay_payload"))
             }
@@ -229,6 +241,21 @@ extension Daemon {
                     "kind": meta.kind,
                     "byteSize": String(meta.byteSize)
                 ])
+                deviceEventHub.publish(
+                    type: DeviceEventType.relayCreated,
+                    sourceDeviceId: device.id,
+                    sourceDeviceName: device.name,
+                    sourcePlatform: device.platform.rawValue,
+                    targetDeviceId: meta.targetDeviceId,
+                    targetPlatform: meta.targetPlatform,
+                    entityId: meta.id,
+                    payload: [
+                        "id": .string(meta.id),
+                        "kind": .string(meta.kind),
+                        "mimeType": .string(meta.mimeType),
+                        "byteSize": .int(meta.byteSize),
+                    ]
+                )
                 guard let data = try? JSONEncoder().encode(meta) else {
                     return respond(.error(500, "encode_failed"))
                 }
@@ -321,7 +348,22 @@ extension Daemon {
                 auditFields["tool"] = tool
             }
             audit.record("amber-decision", auditFields)
-            forwardToAmber(.init(action: .decide, sessionKey: key, toolCallId: call, allow: allow, deviceName: device.name), respond: respond)
+            forwardToAmber(.init(action: .decide, sessionKey: key, toolCallId: call, allow: allow, deviceName: device.name)) { [weak self] response in
+                if (200..<300).contains(response.status) {
+                    self?.deviceEventHub.publish(
+                        type: DeviceEventType.approvalResolved,
+                        sourceDeviceId: device.id,
+                        sourceDeviceName: device.name,
+                        sourcePlatform: device.platform.rawValue,
+                        entityId: call,
+                        payload: [
+                            "id": .string(call),
+                            "status": .string(allow ? "approved" : "denied"),
+                        ]
+                    )
+                }
+                respond(response)
+            }
         case ("GET", "/v1/amber/board"):
             forwardToAmber(.init(action: .board, deviceName: device.name), respond: respond)
         case ("GET", "/v2/approvals/pending"):
@@ -340,10 +382,28 @@ extension Daemon {
             }
             audit.record("amber-approval-resolve", ["device": device.id, "approvalId": approvalId])
             forwardRawJSONToAmber(
-                .init(action: .resolveApproval, deviceName: device.name, deviceId: device.id, rawBody: rawText, approvalId: approvalId),
-                respond: respond
-            )
+                .init(action: .resolveApproval, deviceName: device.name, deviceId: device.id, rawBody: rawText, approvalId: approvalId)
+            ) { [weak self] response in
+                if (200..<300).contains(response.status) {
+                    let resolvedStatus = ((try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any])?["status"] as? String ?? "resolved"
+                    self?.deviceEventHub.publish(
+                        type: DeviceEventType.approvalResolved,
+                        sourceDeviceId: device.id,
+                        sourceDeviceName: device.name,
+                        sourcePlatform: device.platform.rawValue,
+                        entityId: approvalId,
+                        payload: [
+                            "id": .string(approvalId),
+                            "status": .string(resolvedStatus),
+                        ]
+                    )
+                }
+                respond(response)
+            }
         case ("POST", "/v2/handoff"):
+            guard request.body.count <= HandoffStore.maxHttpBodyBytes else {
+                return respond(.error(413, "handoff_payload_too_large"))
+            }
             guard let createReq = try? JSONDecoder().decode(HandoffCreateRequest.self, from: request.body) else {
                 return respond(.error(400, "invalid_handoff_payload"))
             }
@@ -355,6 +415,27 @@ extension Daemon {
             ) {
             case .created(let item):
                 audit.record("handoff-create", ["device": device.id, "handoffId": item.id, "host": item.host])
+                var eventPayload: [String: JSONValue] = [
+                    "id": .string(item.id),
+                    "summary": .string(String(item.summary.prefix(240))),
+                    "host": .string(item.host),
+                ]
+                if let title = item.title { eventPayload["title"] = .string(title) }
+                if let kind = item.kind { eventPayload["kind"] = .string(kind) }
+                if let targetConversationId = item.targetConversationId {
+                    eventPayload["targetConversationId"] = .string(targetConversationId)
+                }
+                if let mode = item.continuity?.mode { eventPayload["mode"] = .string(mode) }
+                deviceEventHub.publish(
+                    type: DeviceEventType.handoffCreated,
+                    sourceDeviceId: device.id,
+                    sourceDeviceName: device.name,
+                    sourcePlatform: device.platform.rawValue,
+                    targetDeviceId: item.targetDeviceId,
+                    targetPlatform: item.targetPlatform,
+                    entityId: item.id,
+                    payload: eventPayload
+                )
                 guard let data = try? JSONEncoder().encode(item) else {
                     return respond(.error(500, "encode_failed"))
                 }
@@ -738,6 +819,116 @@ extension Daemon {
         }
         log("push token registered for \(device.id) (\(device.platform.rawValue)\(environment.map { ", \($0.rawValue)" } ?? ""))")
         return .json(200, [:])
+    }
+
+    private func handleDeviceEvents(
+        _ request: HTTPRequest,
+        device: PairedDevice,
+        respond: @escaping (HTTPResponse) -> Void
+    ) {
+        let params = request.queryParameters
+        let sinceSeq: Int64
+        if let rawSince = params["sinceSeq"], !rawSince.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let parsed = Int64(rawSince), parsed >= 0 else {
+                return respond(.error(400, "invalid_sinceSeq"))
+            }
+            sinceSeq = parsed
+        } else {
+            sinceSeq = 0
+        }
+
+        let waitSeconds: Int
+        if let rawWait = params["wait"], !rawWait.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let parsed = Int(rawWait), (0...DeviceEventHub.maxWaitSeconds).contains(parsed) else {
+                return respond(.error(400, "invalid_wait"))
+            }
+            waitSeconds = parsed
+        } else {
+            waitSeconds = DeviceEventHub.defaultWaitSeconds
+        }
+
+        let acceptHeader = (request.headers["accept"] ?? "").lowercased()
+        let formatParam = (params["format"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let wantsSSE = acceptHeader.contains("text/event-stream") || formatParam == "sse"
+
+        deviceEventHub.waitForEvents(
+            deviceId: device.id,
+            platform: device.platform.rawValue,
+            sinceSeq: sinceSeq,
+            waitSeconds: waitSeconds,
+            callbackQueue: queue
+        ) { [weak self] response in
+            guard let self else { return respond(.error(503, "gateway_unavailable")) }
+            do {
+                guard try request.bearerToken.flatMap({ try self.devices.device(forToken: $0) })?.id == device.id else {
+                    return respond(.error(401, "unauthorized"))
+                }
+            } catch {
+                return respond(.error(500, "device_registry_unavailable"))
+            }
+            if wantsSSE {
+                respond(HTTPResponse(
+                    status: 200,
+                    body: DeviceEventHub.formatSSE(response),
+                    headers: [
+                        "Content-Type": "text/event-stream; charset=utf-8",
+                        "Cache-Control": "no-cache",
+                    ]
+                ))
+                return
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.withoutEscapingSlashes]
+            guard let data = try? encoder.encode(response) else {
+                return respond(.error(500, "encode_failed"))
+            }
+            respond(HTTPResponse(status: 200, body: data, headers: ["Cache-Control": "no-store"]))
+        }
+    }
+
+    private func handlePutDeviceCheckpoint(
+        _ request: HTTPRequest,
+        device: PairedDevice,
+        respond: @escaping (HTTPResponse) -> Void
+    ) {
+        guard request.body.count <= DeviceCheckpointStore.maxHttpBodyBytes else {
+            return respond(.error(413, "checkpoint_payload_too_large"))
+        }
+        guard let putReq = try? JSONDecoder().decode(DeviceSessionCheckpointPutRequest.self, from: request.body) else {
+            return respond(.error(400, "invalid_checkpoint_payload"))
+        }
+        switch checkpointStore.upsert(
+            deviceId: device.id,
+            deviceName: device.name,
+            platform: device.platform.rawValue,
+            request: putReq
+        ) {
+        case .saved(let checkpoint):
+            audit.record("device-checkpoint-put", ["device": device.id])
+            var eventPayload: [String: JSONValue] = [
+                "deviceId": .string(checkpoint.deviceId),
+                "summary": .string(String(checkpoint.summary.prefix(240))),
+                "updatedAtMs": .int(checkpoint.updatedAtMs),
+            ]
+            if let title = checkpoint.title { eventPayload["title"] = .string(title) }
+            if let status = checkpoint.continuity?.activeTaskStatus { eventPayload["activeTaskStatus"] = .string(status) }
+            deviceEventHub.publish(
+                type: DeviceEventType.handoffCheckpoint,
+                sourceDeviceId: device.id,
+                sourceDeviceName: device.name,
+                sourcePlatform: device.platform.rawValue,
+                entityId: checkpoint.deviceId,
+                payload: eventPayload
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.withoutEscapingSlashes]
+            guard let data = try? encoder.encode(checkpoint) else {
+                return respond(.error(500, "encode_failed"))
+            }
+            respond(HTTPResponse(status: 200, body: data))
+        case .invalid(let status, let err):
+            respond(.error(status, err))
+        }
     }
 
     func updateDevice(_ id: String, _ change: (inout PairedDevice) -> Void) {

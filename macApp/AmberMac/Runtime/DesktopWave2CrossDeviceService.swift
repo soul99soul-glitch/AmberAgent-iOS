@@ -248,10 +248,33 @@ extension DesktopCloudClient {
     ) async throws -> CrossDeviceInboxResponse<DesktopPendingApprovalItem, DesktopUnifiedHandoffItem, RelayItemMetadata> {
         try decode(await send("GET", "/v2/cross-device/inbox?since=\(max(0, since))"))
     }
+
+    /// Plan A Phase 1: Unified device-level real-time event long-poll (`GET /v2/devices/self/events`).
+    func fetchDeviceEvents(sinceSeq: Int64, wait: Int = 25) async throws -> DeviceEventsResponse {
+        let clampedWait = min(DeviceEventHub.maxWaitSeconds, max(0, wait))
+        return try decode(await send(
+            "GET",
+            "/v2/devices/self/events?sinceSeq=\(max(0, sinceSeq))&wait=\(clampedWait)",
+            longPoll: true
+        ))
+    }
+
+    /// Plan A Phase 1: Passive active-session checkpoint upload (`PUT /v2/devices/self/checkpoint`).
+    func putDeviceCheckpoint(_ request: DeviceSessionCheckpointPutRequest) async throws -> DeviceSessionCheckpoint {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let body = try encoder.encode(request)
+        return try decode(await send("PUT", "/v2/devices/self/checkpoint", rawBody: body))
+    }
+
+    /// Plan A Phase 1: List active checkpoints from other paired devices (`GET /v2/devices/checkpoints`).
+    func fetchDeviceCheckpoints() async throws -> DeviceSessionCheckpointListResponse {
+        try decode(await send("GET", "/v2/devices/checkpoints"))
+    }
 }
 
 /// Decodes both frozen §2.3 handoff items (`messages`, `sourceConversationId`, `pendingTask`)
-/// and legacy `HandoffItem` (`recentMessages`, `conversationId`, `host`).
+/// and legacy `HandoffItem` (`recentMessages`, `conversationId`, `host`), plus Plan A Phase 1 `continuity`.
 struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
     var id: String
     var kind: String? = nil
@@ -270,6 +293,7 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
     var targetDeviceId: String? = nil
     var createdAtMs: Int64
     var expiresAtMs: Int64
+    var continuity: HandoffContinuityPacket? = nil
 
     var isReturnResult: Bool {
         kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == DesktopHandoffKind.returnResult.rawValue
@@ -278,7 +302,7 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
     private enum CodingKeys: String, CodingKey {
         case id, kind, conversationId, sourceConversationId, targetConversationId, host, title, summary
         case recentMessages, messages, pendingTask, sourceDeviceId, sourceDeviceName
-        case sourcePlatform, targetDeviceId, createdAtMs, expiresAtMs
+        case sourcePlatform, targetDeviceId, createdAtMs, expiresAtMs, continuity
     }
 
     init(
@@ -298,7 +322,8 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
         sourcePlatform: String,
         targetDeviceId: String? = nil,
         createdAtMs: Int64,
-        expiresAtMs: Int64
+        expiresAtMs: Int64,
+        continuity: HandoffContinuityPacket? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -317,6 +342,7 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
         self.targetDeviceId = targetDeviceId
         self.createdAtMs = createdAtMs
         self.expiresAtMs = expiresAtMs
+        self.continuity = continuity
     }
 
     init(legacy: HandoffItem) {
@@ -337,7 +363,8 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
             sourcePlatform: legacy.sourcePlatform,
             targetDeviceId: legacy.targetDeviceId,
             createdAtMs: legacy.createdAtMs,
-            expiresAtMs: legacy.expiresAtMs
+            expiresAtMs: legacy.expiresAtMs,
+            continuity: legacy.continuity
         )
     }
 
@@ -360,6 +387,7 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
         targetDeviceId = try c.decodeIfPresent(String.self, forKey: .targetDeviceId)
         createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? Int64(Date().timeIntervalSince1970 * 1_000)
         expiresAtMs = try c.decodeIfPresent(Int64.self, forKey: .expiresAtMs) ?? (createdAtMs + 15 * 60 * 1_000)
+        continuity = try c.decodeIfPresent(HandoffContinuityPacket.self, forKey: .continuity)
     }
 
     var resolvedMessages: [CrossDeviceHandoffMessage] {
@@ -1176,6 +1204,151 @@ extension DesktopCloudSelfStore {
         crossDeviceInboxPollingTask = nil
     }
 
+    // MARK: - Plan A Phase 1: Unified Real-Time Device Events & Passive Session Checkpoints
+
+    func startDeviceEventConsumer() {
+        guard deviceEventsSupported, let client = activeCloudClient, deviceEventLoopTask == nil else { return }
+        deviceEventLoopTask = Task { @MainActor [weak self] in
+            var attempt = 0
+            while let cursor = self?.deviceEventSeq, !Task.isCancelled,
+                  self?.activeCloudClient === client, self?.deviceEventsSupported == true {
+                do {
+                    let response = try await client.fetchDeviceEvents(sinceSeq: cursor, wait: DeviceEventHub.defaultWaitSeconds)
+                    guard let self, self.activeCloudClient === client, !Task.isCancelled else { break }
+                    attempt = 0
+                    await self.handleDeviceEventsResponse(response)
+                } catch is CancellationError {
+                    break
+                } catch DesktopCloudError.notFound {
+                    guard let self, self.activeCloudClient === client, !Task.isCancelled else { break }
+                    self.deviceEventsSupported = false
+                    break
+                } catch {
+                    guard let self, self.activeCloudClient === client, !Task.isCancelled else { break }
+                    if self.handleWave2Error(error, for: client) { break }
+                    let delay = DesktopSSEParser.backoffSeconds(attempt: attempt)
+                    attempt += 1
+                    try? await Task.sleep(for: .seconds(delay))
+                }
+            }
+            if let self, self.activeCloudClient === client, !Task.isCancelled {
+                self.deviceEventLoopTask = nil
+            }
+        }
+    }
+
+    func stopDeviceEventConsumer() {
+        deviceEventLoopTask?.cancel()
+        deviceEventLoopTask = nil
+    }
+
+    func handleDeviceEventsResponse(_ response: DeviceEventsResponse) async {
+        let previousSeq = deviceEventSeq
+        let reset = response.latestSeq < previousSeq
+        let fresh = response.events.filter { $0.seq > (reset ? 0 : previousSeq) }
+        deviceEventSeq = max(response.latestSeq, fresh.map(\.seq).max() ?? 0)
+        let client = activeCloudClient
+        let seenTypes = Set(fresh.map(\.type))
+        if reset || seenTypes.contains(DeviceEventType.handoffCreated) {
+            await refreshIncomingHandoffs()
+        }
+        guard !Task.isCancelled, activeCloudClient === client else { return }
+        if reset || seenTypes.contains(DeviceEventType.handoffCheckpoint) {
+            await refreshPeerSessionCheckpoints()
+        }
+        guard !Task.isCancelled, activeCloudClient === client else { return }
+        if reset || seenTypes.contains(DeviceEventType.relayCreated) {
+            await refreshRelayInbox()
+        }
+        guard !Task.isCancelled, activeCloudClient === client else { return }
+        if cloudFeatureAvailability.crossDeviceInboxSupported,
+           reset || seenTypes.contains(DeviceEventType.handoffCreated) || seenTypes.contains(DeviceEventType.relayCreated) {
+            _ = await pollCrossDeviceInboxOnce()
+        }
+        guard !Task.isCancelled, activeCloudClient === client else { return }
+        if reset || seenTypes.contains(DeviceEventType.approvalPending) || seenTypes.contains(DeviceEventType.approvalResolved) {
+            await refreshPendingCrossDeviceApprovals()
+        }
+        guard !Task.isCancelled, activeCloudClient === client else { return }
+        if reset || seenTypes.contains(DeviceEventType.proactiveWhisper) {
+            await refreshProactiveSummary()
+        }
+    }
+
+    func refreshPeerSessionCheckpoints() async {
+        guard deviceCheckpointsSupported, let client = activeCloudClient else { return }
+        do {
+            let response = try await client.fetchDeviceCheckpoints()
+            guard activeCloudClient === client else { return }
+            let nowMs = response.serverTimeMs > 0 ? response.serverTimeMs : Int64(Date().timeIntervalSince1970 * 1_000)
+            let selfId = connection?.deviceId
+            peerSessionCheckpoints = response.checkpoints
+                .filter { $0.expiresAtMs > nowMs && $0.deviceId != selfId }
+                .sorted { $0.updatedAtMs > $1.updatedAtMs }
+            dismissedCheckpointKeys.formIntersection(peerSessionCheckpoints.map(Self.checkpointDismissKey))
+        } catch DesktopCloudError.notFound {
+            guard activeCloudClient === client else { return }
+            deviceCheckpointsSupported = false
+        } catch {
+            _ = handleWave2Error(error, for: client)
+        }
+    }
+
+    static func checkpointDismissKey(for checkpoint: DeviceSessionCheckpoint) -> String {
+        "\(checkpoint.deviceId):\(checkpoint.updatedAtMs)"
+    }
+
+    var activeVisiblePeerCheckpoint: DeviceSessionCheckpoint? {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        return peerSessionCheckpoints.first { cp in
+            cp.expiresAtMs > nowMs && !dismissedCheckpointKeys.contains(Self.checkpointDismissKey(for: cp))
+        }
+    }
+
+    func dismissPeerSessionCheckpoint(_ checkpoint: DeviceSessionCheckpoint) {
+        dismissedCheckpointKeys.insert(Self.checkpointDismissKey(for: checkpoint))
+    }
+
+    @discardableResult
+    func uploadPassiveSessionCheckpoint(_ request: DeviceSessionCheckpointPutRequest) async -> Bool {
+        guard deviceCheckpointsSupported, let client = activeCloudClient else { return false }
+        if let uploaded = lastUploadedCheckpoint, uploaded.request == request,
+           uploaded.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) {
+            return true
+        }
+        do {
+            let saved = try await client.putDeviceCheckpoint(request)
+            guard activeCloudClient === client, !Task.isCancelled else { return false }
+            lastUploadedCheckpoint = (request, saved.expiresAtMs)
+            return true
+        } catch is CancellationError {
+            return false
+        } catch DesktopCloudError.notFound {
+            guard activeCloudClient === client else { return false }
+            deviceCheckpointsSupported = false
+            return false
+        } catch {
+            _ = handleWave2Error(error, for: client)
+            return false
+        }
+    }
+
+    func schedulePassiveSessionCheckpoint(
+        _ request: DeviceSessionCheckpointPutRequest,
+        debounceSeconds: TimeInterval = 2.0
+    ) {
+        guard deviceCheckpointsSupported, activeCloudClient != nil else { return }
+        checkpointUploadTask?.cancel()
+        let delay = max(0, debounceSeconds)
+        checkpointUploadTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard let self, !Task.isCancelled else { return }
+            _ = await self.uploadPassiveSessionCheckpoint(request)
+        }
+    }
+
     nonisolated static func persistCrossDeviceMedia(data: Data, mimeType: String, preferredName: String) -> String {
         let sanitized = preferredName
             .split(whereSeparator: { $0 == "/" || $0 == "\\" })
@@ -1320,40 +1493,111 @@ struct DesktopCrossDeviceApprovalsBanner: View {
 struct DesktopIncomingHandoffBanner: View {
     let store: DesktopCloudSelfStore
     let onAccept: (HandoffItem) -> Void
+    var onAcceptCheckpoint: ((DeviceSessionCheckpoint) -> Void)? = nil
 
     var body: some View {
-        if let latest = store.incomingHandoffs.first(where: { $0.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) }) {
-            HStack(spacing: 10) {
-                Image(systemName: "arrow.triangle.branch")
-                    .foregroundStyle(DesktopTheme.accent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("继续来自 \(latest.sourceDeviceName) 的对话")
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        if let latest = store.incomingHandoffs.first(where: { $0.expiresAtMs > nowMs }) {
+            let continuity = latest.continuity ?? store.unifiedIncomingHandoffs.first(where: { $0.id == latest.id })?.continuity
+            continuityCard(
+                sourceDeviceName: latest.sourceDeviceName,
+                sourcePlatform: latest.sourcePlatform,
+                headline: "来自 \(latest.sourceDeviceName) 的接力",
+                subtitle: (continuity?.whatJustHappened.isEmpty == false ? continuity?.whatJustHappened : nil) ?? latest.title ?? latest.summary,
+                continuity: continuity,
+                messageCount: latest.recentMessages.count,
+                primaryTitle: "接续",
+                onPrimary: { onAccept(latest) },
+                onDismiss: { Task { await store.dismissIncomingHandoff(latest) } }
+            )
+        } else if let checkpoint = store.activeVisiblePeerCheckpoint, let onAcceptCheckpoint {
+            continuityCard(
+                sourceDeviceName: checkpoint.deviceName,
+                sourcePlatform: checkpoint.platform,
+                headline: "\(checkpoint.deviceName) 刚刚在做",
+                subtitle: (checkpoint.continuity?.whatJustHappened.isEmpty == false ? checkpoint.continuity?.whatJustHappened : nil) ?? checkpoint.title ?? checkpoint.summary,
+                continuity: checkpoint.continuity,
+                messageCount: checkpoint.recentMessages.count,
+                primaryTitle: "接续",
+                onPrimary: { onAcceptCheckpoint(checkpoint) },
+                onDismiss: { store.dismissPeerSessionCheckpoint(checkpoint) }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func continuityCard(
+        sourceDeviceName: String,
+        sourcePlatform: String,
+        headline: String,
+        subtitle: String,
+        continuity: HandoffContinuityPacket?,
+        messageCount: Int,
+        primaryTitle: String,
+        onPrimary: @escaping () -> Void,
+        onDismiss: @escaping () -> Void
+    ) -> some View {
+        let pills = metadataPills(continuity: continuity, messageCount: messageCount)
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(DesktopTheme.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(headline)
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(DesktopTheme.ink)
-                    Text(latest.title ?? latest.summary)
-                        .font(.system(size: 11))
-                        .foregroundStyle(DesktopTheme.inkSecondary)
+                    if !sourcePlatform.isEmpty {
+                        Text(CrossDeviceCapabilityDisplay.platformName(sourcePlatform))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(DesktopTheme.paperDeep, in: Capsule())
+                    }
+                    if let status = continuity?.activeTaskStatus, status != "idle" {
+                        Text(status == "waiting_approval" ? "待确认" : "进行中")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(DesktopTheme.accent)
+                    }
+                }
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+                    .lineLimit(1)
+                if !pills.isEmpty {
+                    Text(pills.joined(separator: " · "))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
                         .lineLimit(1)
                 }
-                Spacer()
-                Button("续聊") { onAccept(latest) }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                Button("忽略") {
-                    Task { await store.dismissIncomingHandoff(latest) }
-                }
-                .controlSize(.small)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(DesktopTheme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(DesktopTheme.accent.opacity(0.35), lineWidth: 1)
-            )
-            .padding(.horizontal, 16)
-            .padding(.top, 4)
+            Spacer(minLength: 8)
+            Button(primaryTitle, action: onPrimary)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            Button("忽略", action: onDismiss)
+                .controlSize(.small)
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(DesktopTheme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(DesktopTheme.accent.opacity(0.32), lineWidth: 1)
+        )
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+    }
+
+    private func metadataPills(continuity: HandoffContinuityPacket?, messageCount: Int) -> [String] {
+        var result: [String] = []
+        if messageCount > 0 { result.append("\(messageCount) 条对话") }
+        if let memories = continuity?.workingMemories.count, memories > 0 { result.append("记忆 \(memories)") }
+        if let artifacts = continuity?.artifactRefs.count, artifacts > 0 { result.append("产物 \(artifacts)") }
+        if let tools = continuity?.toolSummaries.count, tools > 0 { result.append("工具 \(tools)") }
+        if let loops = continuity?.openLoops.count, loops > 0 { result.append("待办 \(loops)") }
+        return result
     }
 }
 

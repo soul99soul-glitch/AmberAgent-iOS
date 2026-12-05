@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import GatewayCore
 
 // MARK: - Phase 2 Cross-Device Contract Models (macOS-local extensions; iosApp untouched)
 
@@ -171,10 +172,13 @@ struct DesktopPhase2HandoffCreateRequest: Codable, Equatable, Sendable {
     var targetConversationId: String? = nil
     var sourceDeviceName: String
     var sourceConversationId: String
+    var conversationId: String?
     var title: String
     var summary: String
     var messages: [CrossDeviceHandoffMessage]
+    var recentMessages: [HandoffRecentMessage]? = nil
     var pendingTask: String? = nil
+    var continuity: HandoffContinuityPacket? = nil
 
     init(
         kind: DesktopHandoffKind = .continue,
@@ -185,33 +189,184 @@ struct DesktopPhase2HandoffCreateRequest: Codable, Equatable, Sendable {
         title: String,
         summary: String,
         messages: [CrossDeviceHandoffMessage],
-        pendingTask: String? = nil
+        recentMessages: [HandoffRecentMessage]? = nil,
+        pendingTask: String? = nil,
+        continuity: HandoffContinuityPacket? = nil
     ) {
         self.kind = kind.rawValue
         self.targetDeviceId = targetDeviceId
         self.targetConversationId = targetConversationId
         self.sourceDeviceName = sourceDeviceName
         self.sourceConversationId = sourceConversationId
+        self.conversationId = sourceConversationId
         self.title = title
         self.summary = summary
         self.messages = messages
+        self.recentMessages = recentMessages ?? messages.suffix(10).map {
+            HandoffRecentMessage(role: $0.role, text: HandoffStore.sanitizeText($0.text, maxChars: HandoffStore.maxMessageTextChars))
+        }
         self.pendingTask = pendingTask
+        self.continuity = continuity
     }
 
     init(
         from base: CrossDeviceHandoffCreateRequest,
         kind: DesktopHandoffKind = .continue,
-        targetConversationId: String? = nil
+        targetConversationId: String? = nil,
+        continuity: HandoffContinuityPacket? = nil
     ) {
         self.kind = kind.rawValue
         self.targetDeviceId = base.targetDeviceId
         self.targetConversationId = targetConversationId
         self.sourceDeviceName = base.sourceDeviceName
         self.sourceConversationId = base.sourceConversationId
+        self.conversationId = base.sourceConversationId
         self.title = base.title
         self.summary = base.summary
         self.messages = base.messages
+        self.recentMessages = base.messages.suffix(10).map {
+            HandoffRecentMessage(role: $0.role, text: HandoffStore.sanitizeText($0.text, maxChars: HandoffStore.maxMessageTextChars))
+        }
         self.pendingTask = base.pendingTask
+        self.continuity = continuity
+    }
+}
+
+/// Persisted continuity metadata for a local conversation resumed from a peer handoff or active checkpoint.
+/// Drives the collapsible source bar and one-shot bounded `<cross-device-continuity>` prompt injection.
+struct DesktopContinuityContextRecord: Codable, Equatable, Sendable {
+    var sourceDeviceId: String
+    var sourceDeviceName: String
+    var sourcePlatform: String
+    var mode: String
+    var title: String?
+    var summary: String
+    var continuity: HandoffContinuityPacket?
+    var recentMessages: [HandoffRecentMessage]
+    var acceptedAtMs: Int64
+    var injectedIntoModel: Bool = false
+
+    private static let storageKey = "desktop.crossDevice.continuityContexts.v1"
+
+    static func loadAll(from defaults: UserDefaults = .standard) -> [String: DesktopContinuityContextRecord] {
+        guard let data = defaults.data(forKey: storageKey),
+              let decoded = try? JSONDecoder().decode([String: DesktopContinuityContextRecord].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    static func record(for conversationID: UUID, defaults: UserDefaults = .standard) -> DesktopContinuityContextRecord? {
+        loadAll(from: defaults)[conversationID.uuidString.lowercased()]
+    }
+
+    static func save(_ record: DesktopContinuityContextRecord, for conversationID: UUID, defaults: UserDefaults = .standard) {
+        var all = loadAll(from: defaults)
+        all[conversationID.uuidString.lowercased()] = record
+        if all.count > 200 {
+            let sorted = all.sorted { $0.value.acceptedAtMs > $1.value.acceptedAtMs }
+            all = Dictionary(uniqueKeysWithValues: sorted.prefix(200).map { ($0.key, $0.value) })
+        }
+        if let data = try? JSONEncoder().encode(all) {
+            defaults.set(data, forKey: storageKey)
+        }
+    }
+
+    static func markInjected(for conversationID: UUID, defaults: UserDefaults = .standard) {
+        var all = loadAll(from: defaults)
+        let key = conversationID.uuidString.lowercased()
+        guard var current = all[key], !current.injectedIntoModel else { return }
+        current.injectedIntoModel = true
+        all[key] = current
+        if let data = try? JSONEncoder().encode(all) {
+            defaults.set(data, forKey: storageKey)
+        }
+    }
+
+    static func remove(for conversationID: UUID, defaults: UserDefaults = .standard) {
+        var all = loadAll(from: defaults)
+        all.removeValue(forKey: conversationID.uuidString.lowercased())
+        if let data = try? JSONEncoder().encode(all) {
+            defaults.set(data, forKey: storageKey)
+        }
+    }
+}
+
+enum DesktopContinuityPromptBuilder {
+    static let maxBlockChars = 2_400
+
+    static func renderContextBlock(record: DesktopContinuityContextRecord, maxChars: Int = maxBlockChars) -> String {
+        let packet = record.continuity.map { HandoffStore.sanitizeContinuity($0, defaultMode: record.mode) }
+        var lines: [String] = []
+        let deviceLabel = HandoffStore.sanitizeSingleLine(record.sourceDeviceName, maxChars: 64)
+        let platformLabel = HandoffStore.sanitizeSingleLine(record.sourcePlatform, maxChars: 24)
+        lines.append("source_device: \(deviceLabel.isEmpty ? "另一台设备" : deviceLabel)\(platformLabel.isEmpty ? "" : " (\(platformLabel))")")
+        lines.append("mode: \(packet?.mode ?? record.mode)")
+
+        let topic = packet?.topicTitle ?? record.title
+        if let topic, !topic.isEmpty {
+            lines.append("topic: \(HandoffStore.sanitizeSingleLine(topic, maxChars: 140))")
+        }
+
+        let whatHappened = {
+            let fromPacket = packet?.whatJustHappened.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !fromPacket.isEmpty { return fromPacket }
+            return HandoffStore.sanitizeText(record.summary, maxChars: HandoffStore.maxWhatJustHappenedChars)
+        }()
+        if !whatHappened.isEmpty {
+            lines.append("what_just_happened: \(whatHappened)")
+        }
+
+        if let taskStatus = packet?.activeTaskStatus, !taskStatus.isEmpty {
+            let label = packet?.activeTaskLabel.flatMap { $0.isEmpty ? nil : " - \($0)" } ?? ""
+            lines.append("active_task: \(taskStatus)\(label)")
+        }
+
+        if let tools = packet?.toolSummaries, !tools.isEmpty {
+            lines.append("recent_tools:")
+            for tool in tools.prefix(HandoffStore.maxToolSummaries) {
+                let detail = tool.summary.isEmpty ? "" : ": \(tool.summary)"
+                lines.append("- \(tool.toolName) [\(tool.status)]\(detail)")
+            }
+        }
+
+        if let artifacts = packet?.artifactRefs, !artifacts.isEmpty {
+            lines.append("artifacts:")
+            for ref in artifacts.prefix(HandoffStore.maxArtifactRefs) {
+                var desc = "- [\(ref.kind)] \(ref.title)"
+                if let relayId = ref.relayId, !relayId.isEmpty { desc += " (relayId=\(relayId))" }
+                if let preview = ref.previewText, !preview.isEmpty { desc += ": \(preview)" }
+                lines.append(desc)
+            }
+        }
+
+        if let memories = packet?.workingMemories, !memories.isEmpty {
+            lines.append("working_memories:")
+            for memory in memories.prefix(HandoffStore.maxWorkingMemories) {
+                lines.append("- \(memory)")
+            }
+        }
+
+        if let loops = packet?.openLoops, !loops.isEmpty {
+            lines.append("open_loops:")
+            for loop in loops.prefix(HandoffStore.maxOpenLoops) {
+                lines.append("- \(loop)")
+            }
+        }
+
+        var revParts: [String] = []
+        if let memRev = packet?.memoryRev { revParts.append("memoryRev=\(memRev)") }
+        if let soulRev = packet?.soulRev { revParts.append("soulRev=\(soulRev)") }
+        if !revParts.isEmpty {
+            lines.append("revisions: \(revParts.joined(separator: ", "))")
+        }
+
+        let openTag = "<cross-device-continuity>\n"
+        let closeTag = "\n</cross-device-continuity>"
+        let budget = max(120, maxChars - openTag.count - closeTag.count)
+        let joined = lines.joined(separator: "\n")
+        let boundedBody = joined.count <= budget ? joined : String(joined.prefix(max(0, budget - 1))) + "…"
+        return openTag + boundedBody + closeTag
     }
 }
 

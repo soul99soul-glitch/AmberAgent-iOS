@@ -611,7 +611,14 @@ struct DesktopMultiDeviceSettingsView: View {
                                             Button("接力到这台") {
                                                 Task {
                                                     if let req = await store.activeConversationFullHandoffProvider?(device.deviceId, nil, nil, .continue) {
-                                                        _ = await store.createUnifiedConversationHandoff(req)
+                                                        let continuity = store.activeConversationContinuityProvider?(req.sourceConversationId, req.pendingTask)
+                                                        let phase2 = DesktopPhase2HandoffCreateRequest(
+                                                            from: req,
+                                                            kind: .continue,
+                                                            targetConversationId: nil,
+                                                            continuity: continuity
+                                                        )
+                                                        _ = await store.createPhase2ConversationHandoff(phase2)
                                                     }
                                                 }
                                             }

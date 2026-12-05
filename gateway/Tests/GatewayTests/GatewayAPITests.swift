@@ -375,6 +375,74 @@ final class GatewayAPITests {
                                                     token: token2, body: ["token": "hms-token-1"])
         #expect(pushCode2 == 200)
 
+        let (checkpointCode, checkpoint) = try await client1.call(
+            "PUT", base.appendingPathComponent("v2/devices/self/checkpoint"), token: token1,
+            body: ["continuity": ["mode": "passive_checkpoint", "whatJustHappened": "继续测试"]])
+        #expect(checkpointCode == 200)
+        let checkpoints = base.appendingPathComponent("v2/devices/checkpoints")
+        let (listCode, list) = try await client2.call("GET", checkpoints, token: token2)
+        #expect(listCode == 200)
+        #expect((list["checkpoints"] as? [[String: Any]])?.first?["summary"] as? String == checkpoint["summary"] as? String)
+        let events = try #require(URL(string: "/v2/devices/self/events?sinceSeq=0&wait=0", relativeTo: base)?.absoluteURL)
+        let (eventsCode, batch) = try await client2.call("GET", events, token: token2)
+        #expect(eventsCode == 200)
+        #expect((batch["events"] as? [[String: Any]])?.first?["type"] as? String == DeviceEventType.handoffCheckpoint)
+
+        let handoffURL = base.appendingPathComponent("v2/handoff")
+        let targetDeviceId = try #require(pairJSON2["deviceId"] as? String)
+        var handoff: [String: Any] = [
+            "kind": " RETURN_RESULT ", "sourceConversationId": " result-thread ",
+            "targetConversationId": " original-thread ", "targetDeviceId": targetDeviceId,
+            "sourceDeviceName": "spoofed", "summary": "完成", "pendingTask": "Bearer test-token-not-real-123",
+            "messages": [
+                ["role": "assistant", "text": "Bearer test-token-not-real-123"],
+                ["role": "assistant", "attachments": [["relayId": "rly_1", "mimeType": "text/plain",
+                                                         "name": "Bearer test-token-not-real-123"]]],
+                ["role": "user", "text": " "],
+            ],
+            "padding": "",
+        ]
+        var invalid = handoff
+        invalid.removeValue(forKey: "targetConversationId")
+        let (missingCode, missing) = try await client1.call("POST", handoffURL, token: token1, body: invalid)
+        #expect(missingCode == 400)
+        #expect(missing["error"] as? String == "missing_return_result_target")
+        invalid = handoff
+        invalid["kind"] = "unknown"
+        let (kindCode, kindError) = try await client1.call("POST", handoffURL, token: token1, body: invalid)
+        #expect(kindCode == 400)
+        #expect(kindError["error"] as? String == "invalid_handoff_kind")
+
+        let fixedBytes = try JSONSerialization.data(withJSONObject: handoff).count
+        let padding = String(repeating: "a", count: 262_144 - fixedBytes)
+        handoff["padding"] = padding
+        let (createdCode, created) = try await client1.call("POST", handoffURL, token: token1, body: handoff)
+        #expect(createdCode == 201)
+        let item = try JSONDecoder().decode(HandoffItem.self, from: JSONSerialization.data(withJSONObject: created))
+        #expect(item.kind == "return_result")
+        #expect(item.targetConversationId == "original-thread")
+        #expect(item.sourceConversationId == "result-thread")
+        #expect(item.conversationId == item.sourceConversationId)
+        #expect(item.sourceDeviceName == "ios")
+        #expect(item.pendingTask == "[REDACTED]")
+        #expect(item.recentMessages.map(\.text) == ["[REDACTED]"])
+        #expect(item.messages?.count == 2)
+        #expect(item.messages?.last?.attachments == [.init(relayId: "rly_1", mimeType: "text/plain", name: "[REDACTED]")])
+
+        let latestURL = base.appendingPathComponent("v2/handoff/latest")
+        let (latestCode, latest) = try await client2.call("GET", latestURL, token: token2)
+        #expect(latestCode == 200)
+        let stored = try JSONDecoder().decode(HandoffListResponse.self, from: JSONSerialization.data(withJSONObject: latest))
+        #expect(stored.items == [item])
+        let (_, updatedBatch) = try await client2.call("GET", events, token: token2)
+        let published = try JSONDecoder().decode(DeviceEventsResponse.self, from: JSONSerialization.data(withJSONObject: updatedBatch))
+        let handoffEvent = try #require(published.events.first { $0.type == DeviceEventType.handoffCreated })
+        #expect(handoffEvent.payload?["kind"] == .string("return_result"))
+        #expect(handoffEvent.payload?["targetConversationId"] == .string("original-thread"))
+
+        handoff["padding"] = padding + "a"
+        #expect(try await client1.call("POST", handoffURL, token: token1, body: handoff).0 == 413)
+
         // 3. Error codes matrix checks (400, 404, 409)
         #expect(try await client1.call("POST", base.appendingPathComponent("v1/pair"), body: ["platform": "ios"]).0 == 400)
         #expect(try await client1.call("POST", base.appendingPathComponent("v1/test-push"), token: token1).0 == 409)

@@ -1123,6 +1123,7 @@ final class DesktopWorkspace {
     /// for the newest user text right before it, then a deterministic budget fit.
     func requestMessages(_ history: [DesktopMessage], conversationID: UUID,
                                  configuration: DesktopProviderConfiguration,
+                                 continuityContext: String = "",
                                  now: Date = Date(),
                                  timeZone: TimeZone = .current) throws -> [DesktopMessage] {
         let model = configuration.selectedModel
@@ -1159,16 +1160,19 @@ final class DesktopWorkspace {
         // The budget has to measure the whole request, but trimming may only touch turns: fit the history first
         // and pass the prefix and recall as overhead, so the system block can never be dropped.
         let timePrefix = settings.injectCurrentTimePerTurn ? DesktopCurrentTime.tag(now: now, timeZone: timeZone) + "\n\n" : ""
-        let overhead = [stableSystem, memoryContext, timePrefix].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let overhead = [stableSystem, memoryContext, continuityContext, timePrefix].filter { !$0.isEmpty }.joined(separator: "\n\n")
         let modelHistory = history.filter { !$0.isVoiceCallSummary }
         let fit = DesktopContextBudget.fitting(
             insights.prepare(messages: modelHistory, conversationID: conversationID), model: model, extraText: overhead)
         var messages = fit.messages
         if !stableSystem.isEmpty { messages.insert(DesktopMessage(role: .system, text: stableSystem), at: 0) }
         contextPrefixFingerprints[conversationID] = DesktopContextBudget.prefixFingerprint(messages)
-        // Recalled memories follow the newest user text and travel as a user turn: the Claude path flattens
-        // every system message into the top-level system prompt, so a `.system` recall would rewrite the
-        // turn-invariant prefix and read as a system rule.
+        // Recalled memories and one-shot cross-device continuity follow the newest user text as transient user context:
+        // the Claude path flattens every system message into the top-level system prompt, so a `.system` recall would
+        // rewrite the turn-invariant prefix and read as a system rule.
+        if !continuityContext.isEmpty, let lastUser = messages.lastIndex(where: { $0.role == .user }) {
+            messages.insert(DesktopMessage(role: .user, text: continuityContext), at: lastUser)
+        }
         if !memoryContext.isEmpty, let lastUser = messages.lastIndex(where: { $0.role == .user }) {
             messages.insert(DesktopMessage(role: .user, text: memoryContext), at: lastUser)
         }

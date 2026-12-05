@@ -1,4 +1,5 @@
 import Foundation
+import GatewayCore
 import Network
 import Security
 
@@ -72,6 +73,8 @@ public final class HTTPServer {
     static let maxHeaderBytes = 64 * 1024
     /// Clients read for 25 s, so a slow handler still answers before they give up and retry another address.
     static let connectionTimeout: TimeInterval = 20
+    /// Long-poll event streams may wait up to 25 s before answering.
+    static let longPollConnectionTimeout: TimeInterval = 35
     /// Reachable from the internet through the VPS tunnel: cap open sockets so idle connections can't exhaust
     /// the daemon's descriptors (hook socket, registry writes, push requests share them).
     static let maxConnections = 32
@@ -133,13 +136,14 @@ public final class HTTPServer {
             }
         }
         connection.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + Self.connectionTimeout) { [weak connection] in connection?.cancel() }
-        receive(connection, buffer: Data())
+        let timeoutWork = DispatchWorkItem { [weak connection] in connection?.cancel() }
+        queue.asyncAfter(deadline: .now() + Self.connectionTimeout, execute: timeoutWork)
+        receive(connection, buffer: Data(), timeoutWork: timeoutWork)
     }
 
-    private func receive(_ connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
+    private func receive(_ connection: NWConnection, buffer: Data, timeoutWork: DispatchWorkItem) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self, connection] data, _, isComplete, error in
+            guard let self else { return connection.cancel() }
             var buffer = buffer
             if let data { buffer.append(data) }
             if buffer.count > Self.maxLargeRequest + Self.maxHeaderBytes {
@@ -147,14 +151,25 @@ public final class HTTPServer {
             }
             switch Self.parse(buffer) {
             case .complete(let request):
-                self.handler(request) { self.respond(connection, $0) }
+                timeoutWork.cancel()
+                let handlerTimeout = request.path == "/v2/devices/self/events"
+                    ? Self.longPollConnectionTimeout
+                    : Self.connectionTimeout
+                let handlerWork = DispatchWorkItem { [weak connection] in connection?.cancel() }
+                self.queue.asyncAfter(deadline: .now() + handlerTimeout, execute: handlerWork)
+                self.handler(request) { response in
+                    self.respond(connection, response)
+                }
             case .tooLarge:
                 self.respond(connection, .error(413, "request too large"))
             case .invalid:
                 self.respond(connection, .error(400, "bad request"))
             case .incomplete:
-                if error != nil || isComplete { return connection.cancel() }
-                self.receive(connection, buffer: buffer)
+                if error != nil || isComplete {
+                    timeoutWork.cancel()
+                    return connection.cancel()
+                }
+                self.receive(connection, buffer: buffer, timeoutWork: timeoutWork)
             }
         }
     }
@@ -167,7 +182,11 @@ public final class HTTPServer {
             500: "Internal Server Error", 502: "Bad Gateway",
             503: "Service Unavailable", 504: "Gateway Timeout"
         ][response.status] ?? "Status"
-        var head = "HTTP/1.1 \(response.status) \(reason)\r\nContent-Type: application/json\r\n"
+        let hasContentType = response.headers.keys.contains { $0.lowercased() == "content-type" }
+        var head = "HTTP/1.1 \(response.status) \(reason)\r\n"
+        if !hasContentType {
+            head += "Content-Type: application/json\r\n"
+        }
         for (name, value) in response.headers.sorted(by: { $0.key < $1.key }) {
             let safeName = name.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
             let safeValue = value.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
@@ -188,7 +207,7 @@ public final class HTTPServer {
 
     static func allowsLargeBody(method: String, path: String) -> Bool {
         guard method == "POST" else { return false }
-        if path == "/v2/relay/items" || path == "/v2/dialogue/messages" { return true }
+        if path == "/v2/relay/items" || path == "/v2/relay" || path == "/v2/dialogue/messages" { return true }
         guard path.hasPrefix("/v2/work-items/") else { return false }
         let parts = path.dropFirst("/v2/work-items/".count).split(separator: "/", omittingEmptySubsequences: false)
         return parts.count == 2 && !parts[0].isEmpty && parts[1] == "inputs"
@@ -221,7 +240,12 @@ public final class HTTPServer {
         }
         let length = Int(headers["content-length"] ?? "0") ?? -1
         guard length >= 0 else { return .invalid }
-        let bodyLimit = allowsLargeBody(method: method, path: path) ? maxLargeRequest : maxRequest - end.upperBound
+        let bodyLimit: Int
+        if method == "POST", path == "/v2/handoff" {
+            bodyLimit = HandoffStore.maxHttpBodyBytes
+        } else {
+            bodyLimit = allowsLargeBody(method: method, path: path) ? maxLargeRequest : maxRequest - end.upperBound
+        }
         guard length <= bodyLimit else { return .tooLarge }
         let body = buffer[end.upperBound...]
         guard body.count >= length else { return .incomplete }

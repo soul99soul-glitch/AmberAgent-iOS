@@ -67,6 +67,17 @@ import Observation
     @ObservationIgnored var lastLivePresenceState: String? = nil
     @ObservationIgnored var livePresenceMutation: Task<Bool, Never>?
     var incomingHandoffs: [HandoffItem] = []
+    /// Plan A Phase 1: Real-time device events consumer & passive session checkpoints.
+    var peerSessionCheckpoints: [DeviceSessionCheckpoint] = []
+    var dismissedCheckpointKeys: Set<String> = []
+    @ObservationIgnored var acceptingCheckpointKeys: Set<String> = []
+    var deviceEventSeq: Int64 = 0
+    var deviceEventsSupported: Bool = true
+    var deviceCheckpointsSupported: Bool = true
+    @ObservationIgnored var deviceEventLoopTask: Task<Void, Never>?
+    @ObservationIgnored var checkpointUploadTask: Task<Void, Never>?
+    @ObservationIgnored var lastUploadedCheckpoint: (request: DeviceSessionCheckpointPutRequest, expiresAtMs: Int64)?
+    @ObservationIgnored var activeConversationContinuityProvider: (@MainActor (_ conversationId: String?, _ pendingTask: String?) -> HandoffContinuityPacket?)? = nil
     var remoteScreenPeekImageData: Data? = nil
     var remoteScreenPeekDeviceID: String? = nil
     var activeRemoteScreenCardID: String? = nil
@@ -144,6 +155,18 @@ import Observation
 
     var lastSoulSyncError: String? { soulCoordinator?.lastSyncError }
     var lastMemorySyncError: String? { memoryCoordinator?.lastSyncError }
+    var currentMemoryRevForContinuity: Int64? {
+        let local = memoryCoordinator?.memoryCursor ?? 0
+        let remote = status?.memoryRev ?? 0
+        let best = max(local, remote)
+        return best > 0 ? best : status?.memoryRev
+    }
+    var currentSoulRevForContinuity: Int64? {
+        let local = soulCoordinator?.syncedRevision ?? 0
+        let remote = status?.soulRevision ?? 0
+        let best = max(local, remote)
+        return best > 0 ? best : status?.soulRevision
+    }
     var isMemorySyncEnabled: Bool { memoryCoordinator?.isMemorySyncEnabled ?? true }
     var isMemorySyncing = false
 
@@ -278,6 +301,16 @@ import Observation
         pendingCrossDeviceApprovals = []
         busyCrossDeviceApprovalIds = []
         incomingHandoffs = []
+        peerSessionCheckpoints = []
+        dismissedCheckpointKeys = []
+        deviceEventSeq = 0
+        deviceEventsSupported = true
+        deviceCheckpointsSupported = true
+        deviceEventLoopTask?.cancel()
+        deviceEventLoopTask = nil
+        checkpointUploadTask?.cancel()
+        checkpointUploadTask = nil
+        lastUploadedCheckpoint = nil
         remoteScreenPeekImageData = nil
         remoteScreenPeekDeviceID = nil
         activeRemoteScreenCardID = nil
@@ -427,6 +460,7 @@ import Observation
             await refreshProactiveSummary()
             await refreshPendingCrossDeviceApprovals()
             await refreshIncomingHandoffs()
+            await refreshPeerSessionCheckpoints()
             _ = await syncCloudTodos()
             _ = await reportLiveDevicePresence(foregroundState: NSApp.isActive ? "active" : "background")
         } catch is CancellationError {
@@ -1013,6 +1047,16 @@ import Observation
         busyCrossDeviceApprovalIds = []
         incomingHandoffs = []
         unifiedIncomingHandoffs = []
+        peerSessionCheckpoints = []
+        dismissedCheckpointKeys = []
+        deviceEventSeq = 0
+        deviceEventsSupported = true
+        deviceCheckpointsSupported = true
+        deviceEventLoopTask?.cancel()
+        deviceEventLoopTask = nil
+        checkpointUploadTask?.cancel()
+        checkpointUploadTask = nil
+        lastUploadedCheckpoint = nil
         recentCallReceipts = []
         cloudFeatureAvailability.reset()
         phase2FeatureAvailability.reset()

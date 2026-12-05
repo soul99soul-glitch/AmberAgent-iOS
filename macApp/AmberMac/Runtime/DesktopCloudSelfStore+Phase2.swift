@@ -10,6 +10,10 @@ extension DesktopCloudSelfStore {
     func startPhase2Services(connection: DesktopCloudConnection, token: String) {
         startLanAccelServerIfNeeded()
         startEventStream(connection: connection, token: token)
+        startDeviceEventConsumer()
+        Task { @MainActor [weak self] in
+            await self?.refreshPeerSessionCheckpoints()
+        }
         macCloudBridge?.startLocalHookCollectionIfLegacyDaemonStopped()
         macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 1.0)
         macCloudBridge?.scheduleExternalSessionsPush(delaySeconds: 1.5)
@@ -21,6 +25,7 @@ extension DesktopCloudSelfStore {
         sseState = .stopped
         sseFallbackTimerTask?.cancel()
         sseFallbackTimerTask = nil
+        stopDeviceEventConsumer()
         deviceToolLoop?.setSSEConnected(false)
         lanAccelServer?.stop()
         lanAccelServer = nil
@@ -84,6 +89,7 @@ extension DesktopCloudSelfStore {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.pollDelegatedResults()
+                await self.refreshPeerSessionCheckpoints()
                 if self.cloudFeatureAvailability.crossDeviceInboxSupported {
                     _ = await self.pollCrossDeviceInboxOnce()
                 }
@@ -238,7 +244,8 @@ extension DesktopCloudSelfStore {
                 sourcePlatform: item.sourcePlatform,
                 targetDeviceId: item.targetDeviceId,
                 createdAtMs: item.createdAtMs,
-                expiresAtMs: item.expiresAtMs
+                expiresAtMs: item.expiresAtMs,
+                continuity: item.continuity
             )
             incomingHandoffs = CrossDeviceInboxDeduplicator.mergeByKey(
                 incoming: [legacy],

@@ -23,6 +23,8 @@ final class Daemon: @unchecked Sendable {
     let audit: AuditLog
     let relayStore = RelayStore()
     let handoffStore = HandoffStore()
+    let checkpointStore = DeviceCheckpointStore()
+    let deviceEventHub = DeviceEventHub()
     private let dispatcher: PushDispatcher
     private(set) var identity = GatewayIdentity(id: "", name: "")
     private(set) var config = GatewayConfig()
@@ -114,7 +116,25 @@ final class Daemon: @unchecked Sendable {
     }
 
     private func handle(_ event: GatewayEvent) {
+        let key = SessionRecord.key(event.agent, event.sessionId)
+        let previousApprovalId = registry.sessions[key]?.waitingToolCallId
         let effects = registry.ingest(event, config: config, now: Date(), presence: PresenceProbe.current)
+        if let rec = registry.sessions[key],
+           let pending = Self.pendingApproval(rec),
+           pending.toolCallId != previousApprovalId {
+            deviceEventHub.publish(
+                type: DeviceEventType.approvalPending,
+                sourceDeviceId: identity.id.isEmpty ? "gateway" : identity.id,
+                sourceDeviceName: identity.name.isEmpty ? "Mac Gateway" : identity.name,
+                sourcePlatform: "macos",
+                entityId: pending.toolCallId,
+                payload: [
+                    "toolCallId": .string(pending.toolCallId),
+                    "toolName": .string(pending.tool),
+                    "highRisk": .bool(pending.highRisk),
+                ]
+            )
+        }
         apply(effects)
         persist()
     }

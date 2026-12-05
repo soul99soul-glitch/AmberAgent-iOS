@@ -132,4 +132,204 @@ final class Wave2CrossDeviceTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(DesktopApprovalResolveResponse.self,
             from: Data(try XCTUnwrap(replay.rawJSON).utf8)).status, "already_resolved")
     }
+
+    func testPlanAContinuityPacketBuildingAndPassiveCheckpointRequest() throws {
+        let suite = "amber.planA.packet.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("mac-planA-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let knowledge = DesktopKnowledgeStore(directory: tmpDir.appendingPathComponent("knowledge", isDirectory: true))
+        let todos = DesktopPersonalTodoStore(storageFile: tmpDir.appendingPathComponent("todos.json"))
+        _ = try todos.add(title: "补充 Plan A 文档", note: "")
+
+        let toolMsg = DesktopMessage(
+            role: .assistant,
+            text: "已跑完 gateway 测试，全部通过。",
+            tools: [DesktopToolCall(id: "t1", name: "swift_test", input: "gateway", output: "5 tests passed Bearer secretToken1234567890", status: .complete)]
+        )
+        let messages = (0..<8).map { i in
+            DesktopMessage(role: i % 2 == 0 ? .user : .assistant, text: "对话轮次 \(i)")
+        } + [toolMsg]
+        let conv = DesktopConversation(title: "Plan A 连续性", messages: messages)
+        let storage = DesktopMemoryConversationStorage([conv])
+        final class NoopProvider: DesktopTextProvider {
+            func start(configuration: DesktopProviderConfiguration, apiKey: String, messages: [DesktopMessage], responseID: UUID) throws -> DesktopGeneration {
+                DesktopGeneration()
+            }
+        }
+        let workspace = DesktopWorkspace(
+            settings: settings,
+            storage: storage,
+            provider: NoopProvider(),
+            initialConversations: [conv],
+            knowledge: knowledge,
+            personalTodos: todos
+        )
+        workspace.artifactShelf.pin(messageID: toolMsg.id, kind: .code, text: "struct HandoffContinuityPacket {}", codeLanguage: "swift", in: conv.id)
+
+        let packet = workspace.buildContinuityPacket(for: conv, mode: "explicit_handoff", pendingTask: "验证 macApp 构建")
+        XCTAssertEqual(packet.mode, "explicit_handoff")
+        XCTAssertEqual(packet.topicTitle, "Plan A 连续性")
+        XCTAssertEqual(packet.toolSummaries.count, 1)
+        XCTAssertEqual(packet.toolSummaries[0].toolName, "swift_test")
+        XCTAssertFalse(packet.toolSummaries[0].summary.contains("secretToken1234567890"))
+        XCTAssertEqual(packet.artifactRefs.count, 1)
+        XCTAssertTrue(packet.openLoops.contains("验证 macApp 构建"))
+        XCTAssertTrue(packet.openLoops.contains("补充 Plan A 文档"))
+        XCTAssertEqual(packet.activeTaskStatus, "idle")
+
+        let checkpointReq = try XCTUnwrap(workspace.buildPassiveCheckpointRequest(for: conv))
+        XCTAssertEqual(checkpointReq.conversationId, conv.id.uuidString.lowercased())
+        XCTAssertEqual(checkpointReq.recentMessages?.count, 6)
+        XCTAssertEqual(checkpointReq.continuity?.mode, "passive_checkpoint")
+        XCTAssertEqual(checkpointReq.continuity?.activeTaskStatus, "idle")
+    }
+
+    func testPlanAContinuityContextPromptInjectionAndOneShotConsumption() async throws {
+        let suite = "amber.planA.inject.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let storage = DesktopMemoryConversationStorage([])
+        final class NoopProvider: DesktopTextProvider {
+            func start(configuration: DesktopProviderConfiguration, apiKey: String, messages: [DesktopMessage], responseID: UUID) throws -> DesktopGeneration {
+                DesktopGeneration()
+            }
+        }
+        let workspace = DesktopWorkspace(settings: settings, storage: storage, provider: NoopProvider(), initialConversations: [])
+        let cloudStore = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: PlanAMemoryCloudTokens()
+        )
+        workspace.cloudSelf = cloudStore
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        let checkpoint = DeviceSessionCheckpoint(
+            deviceId: "ios-1",
+            deviceName: "iPhone 18",
+            platform: "ios",
+            conversationId: "ios-conv-1",
+            title: "梳理发布说明",
+            summary: "在手机上写完了第一版提纲",
+            recentMessages: [
+                HandoffRecentMessage(role: "user", text: "先列一下发布重点"),
+                HandoffRecentMessage(role: "assistant", text: "已整理 3 个模块"),
+            ],
+            continuity: HandoffContinuityPacket(
+                mode: "passive_checkpoint",
+                topicTitle: "梳理发布说明",
+                whatJustHappened: "刚完成 3 个模块的提纲梳理",
+                toolSummaries: [HandoffToolSummary(toolName: "notes_search", status: "completed", summary: "命中 2 条笔记", timestampMs: nowMs)],
+                artifactRefs: [HandoffArtifactRef(id: "art-1", kind: "file", title: "release-notes.md", relayId: "rly_9")],
+                workingMemories: ["偏好简洁条目风格"],
+                openLoops: ["补充回滚步骤"],
+                memoryRev: 18,
+                soulRev: 4,
+                activeTaskStatus: "idle"
+            ),
+            updatedAtMs: nowMs,
+            expiresAtMs: nowMs + 1_800_000
+        )
+
+        let startedID = await workspace.startConversationFromCheckpoint(checkpoint)
+        let convID = try XCTUnwrap(startedID)
+        let record = try XCTUnwrap(workspace.continuityContext(for: convID))
+        XCTAssertEqual(record.sourceDeviceName, "iPhone 18")
+        XCTAssertFalse(record.injectedIntoModel)
+
+        let config = try XCTUnwrap(settings.selectedProvider)
+        let nextTurnHistory = [
+            DesktopMessage(role: .user, text: "先列一下发布重点"),
+            DesktopMessage(role: .assistant, text: "已整理 3 个模块"),
+            DesktopMessage(role: .user, text: "继续帮我补全回滚步骤"),
+        ]
+        let block = DesktopContinuityPromptBuilder.renderContextBlock(record: record)
+        let prepared = try workspace.requestMessages(nextTurnHistory, conversationID: convID, configuration: config, continuityContext: block)
+        let injected = prepared.first { $0.role == .user && $0.text.contains("<cross-device-continuity>") }
+        let injectedText = try XCTUnwrap(injected?.text)
+        XCTAssertTrue(injectedText.contains("iPhone 18"))
+        XCTAssertTrue(injectedText.contains("刚完成 3 个模块的提纲梳理"))
+        XCTAssertTrue(injectedText.contains("release-notes.md"))
+        XCTAssertTrue(injectedText.contains("memoryRev=18, soulRev=4"))
+        XCTAssertLessThanOrEqual(injectedText.count, DesktopContinuityPromptBuilder.maxBlockChars)
+
+        // Marking consumed prevents duplicate injection on subsequent turns
+        workspace.markContinuityContextInjected(for: convID)
+        XCTAssertNil(workspace.pendingContinuityContext(for: convID))
+        let preparedAgain = try workspace.requestMessages(nextTurnHistory, conversationID: convID, configuration: config)
+        XCTAssertFalse(preparedAgain.contains { $0.text.contains("<cross-device-continuity>") })
+    }
+
+    func testPlanADeviceEventsCursorAndPeerCheckpointVisibility() async throws {
+        let suite = "amber.planA.events.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: PlanAMemoryCloudTokens()
+        )
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        await store.handleDeviceEventsResponse(
+            DeviceEventsResponse(
+                events: [
+                    DeviceEvent(
+                        seq: 11,
+                        type: DeviceEventType.handoffCheckpoint,
+                        sourceDeviceId: "ios-1",
+                        sourceDeviceName: "iPhone",
+                        sourcePlatform: "ios",
+                        entityId: "ios-1",
+                        createdAtMs: nowMs
+                    )
+                ],
+                latestSeq: 12,
+                serverTimeMs: nowMs
+            )
+        )
+        XCTAssertEqual(store.deviceEventSeq, 12)
+        await store.handleDeviceEventsResponse(DeviceEventsResponse(events: [], latestSeq: 1, serverTimeMs: nowMs))
+        XCTAssertEqual(store.deviceEventSeq, 1)
+
+        let cp1 = DeviceSessionCheckpoint(
+            deviceId: "ios-1",
+            deviceName: "iPhone",
+            platform: "ios",
+            summary: "旧快照",
+            updatedAtMs: nowMs,
+            expiresAtMs: nowMs + 600_000
+        )
+        store.peerSessionCheckpoints = [cp1]
+        XCTAssertEqual(store.activeVisiblePeerCheckpoint?.summary, "旧快照")
+        store.dismissPeerSessionCheckpoint(cp1)
+        XCTAssertNil(store.activeVisiblePeerCheckpoint)
+
+        // Newer checkpoint from same peer becomes visible again
+        let cp2 = DeviceSessionCheckpoint(
+            deviceId: "ios-1",
+            deviceName: "iPhone",
+            platform: "ios",
+            summary: "新快照",
+            updatedAtMs: nowMs + 5_000,
+            expiresAtMs: nowMs + 605_000
+        )
+        store.peerSessionCheckpoints = [cp2]
+        XCTAssertEqual(store.activeVisiblePeerCheckpoint?.summary, "新快照")
+    }
+}
+
+private final class PlanAMemoryCloudTokens: DesktopCloudTokenStore, @unchecked Sendable {
+    private var values: [String: String] = [:]
+    func load(key: String) -> String? { values[key] }
+    @discardableResult func store(key: String, value: String) -> Bool { values[key] = value; return true }
+    @discardableResult func delete(key: String) -> Bool { values.removeValue(forKey: key); return true }
 }
