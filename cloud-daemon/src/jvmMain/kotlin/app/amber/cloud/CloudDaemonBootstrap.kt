@@ -33,17 +33,18 @@ internal fun loadConfiguredDaemon(
     val ownerBinding = OwnerBindingManager(persistenceFile = File(dataDir, "owner-bindings.json"))
     val config = CloudConfigLoader.loadAndIngest(configFile, env, vault, logger, ownerBinding)
     val gatewayId = CloudGatewayState(dataDir).use { it.identity.id }
-    val manager = CloudConfigurationManager(vault, gatewayId, config)
-    val proactiveDir = File(dataDir, "proactive").also { ProactiveFilePersistence.ensureOwnerOnlyDir(it) }
-    val l2ModelClient = CloudProactiveL2Judge.configuredModelClientOrNull(
-        config = config,
+    val publicDigUseMainModel = env["PROACTIVE_PUBLIC_DIG_USE_MAIN_MODEL"]?.trim()?.lowercase()?.toBooleanStrictOrNull() ?: true
+    val manager = CloudConfigurationManager(
         vault = vault,
-        env = env,
+        gatewayId = gatewayId,
+        bootstrap = config,
+        publicDigUseMainModel = publicDigUseMainModel,
     )
+    val proactiveDir = File(dataDir, "proactive").also { ProactiveFilePersistence.ensureOwnerOnlyDir(it) }
     val zoneId = config.resolveZoneId()
     val proactive = ProactiveEngine(
         l1Filter = L1DeterministicFilter(persistenceFile = File(proactiveDir, "l1-filter.json")),
-        l2Judge = CloudProactiveL2Judge(l2ModelClient ?: manager.modelClient),
+        l2Judge = CloudProactiveL2Judge { manager.snapshot().proactiveL2Model ?: manager.modelClient },
         restraintGate = ProactiveRestraintGate(
             quietHours = config.toQuietHoursConfig(zoneId),
             budgetConfig = config.toInterruptionBudgetConfig(zoneId),
@@ -58,8 +59,8 @@ internal fun loadConfiguredDaemon(
         searchSources = config.searchSources.split(',').map { it.trim() }.filter { it.isNotEmpty() }, searchMode = config.searchMode,
         workerApprovals = config.workerApprovals,
         timezone = zoneId,
-        publicL2ModelClient = l2ModelClient,
-        publicDigUseMainModel = env["PROACTIVE_PUBLIC_DIG_USE_MAIN_MODEL"]?.trim()?.lowercase()?.toBooleanStrictOrNull() ?: true,
+        publicL2ModelClient = null,
+        publicDigUseMainModel = publicDigUseMainModel,
     )
     val compositePushSender = CloudConfigLoader.createCompositePushSender(
         config = config,

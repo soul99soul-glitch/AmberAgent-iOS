@@ -165,4 +165,147 @@ class CloudConfigurationTest {
             assertFalse(assertFails {safe.generateReply(emptyList(),emptyList())}.message.orEmpty().contains("fake-new-provider-key"))
         }finally{release.complete(Unit);close(k)}
     }
+
+    @Test fun proactiveL2ConfigurationReadWriteValidationAndHotReload()=testApplication {
+        val dir=Files.createTempDirectory("configuration-proactive-l2").toFile()
+        val k=loadConfiguredDaemon(
+            dir,
+            env=env+mapOf(
+                "AMBER_MODEL_PROVIDER" to "openai",
+                "AMBER_MODEL_ID" to "gpt-5",
+                "AMBER_MODEL_API_KEY" to "fake-main-model-key-11111",
+            ),
+        ).kernel
+        val pair=k.gatewayState.pairDevice(k.gatewayState.issuePairingTicket(),"ios","fixture") as CloudGatewayState.PairResult.Success
+        application {configureCloudGateway(k.gatewayState,agentApi=AgentCentricApi(k))}
+        try {
+            suspend fun getViewRaw()=client.get("/v2/configuration"){bearerAuth(pair.token)}
+            suspend fun post(envelope:String)=client.post("/v2/configuration"){bearerAuth(pair.token);setBody(json.encodeToString(ConfigurationImportRequest(envelope)))}
+
+            val key=json.decodeFromString<ConfigurationImportKey>(client.get("/v2/configuration/import-key"){bearerAuth(pair.token)}.bodyAsText())
+
+            // 1. Default state: bounded main model + no L2 key -> follow_main
+            val initialBody=getViewRaw().bodyAsText()
+            val initialView=json.decodeFromString<ConfigurationView>(initialBody)
+            assertEquals("follow_main",initialView.proactiveL2?.effectiveStatus)
+            assertEquals("deepseek",initialView.proactiveL2?.provider)
+            assertEquals("deepseek-chat",initialView.proactiveL2?.modelId)
+            assertEquals("https://api.deepseek.com/v1",initialView.proactiveL2?.baseUrl)
+            assertEquals(false,initialView.proactiveL2?.apiKeyConfigured)
+            assertFalse(initialView.credentials.proactiveL2ApiKey.configured)
+            assertNull(k.publicL2ModelClient)
+
+            // 2. Invalid inputs must return 400 and leave state unchanged
+            val badProvider=payload(key,"bad-provider",0,
+                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("dedicated","gemini","gemini-2.5-flash","https://generativelanguage.googleapis.com/v1")),
+                CredentialPatch(proactiveL2ApiKey=CredentialMutation("replace","fake-proactive-l2-secret-99999")))
+            assertEquals(400,post(seal(key,badProvider)).status.value)
+
+            val badHttpUrl=payload(key,"bad-http",0,
+                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("dedicated","deepseek","deepseek-chat","http://api.deepseek.com/v1")),
+                CredentialPatch(proactiveL2ApiKey=CredentialMutation("replace","fake-proactive-l2-secret-99999")))
+            assertEquals(400,post(seal(key,badHttpUrl)).status.value)
+
+            val badQueryUrl=payload(key,"bad-query",0,
+                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("dedicated","openai","gpt-4.1-mini","https://api.openai.com/v1?x=1")),
+                CredentialPatch(proactiveL2ApiKey=CredentialMutation("replace","fake-proactive-l2-secret-99999")))
+            assertEquals(400,post(seal(key,badQueryUrl)).status.value)
+
+            val blankBaseUrl=payload(key,"bad-blank-url",0,
+                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("dedicated","openai","gpt-4.1-mini","")),
+                CredentialPatch(proactiveL2ApiKey=CredentialMutation("replace","fake-proactive-l2-secret-99999")))
+            assertEquals(400,post(seal(key,blankBaseUrl)).status.value)
+
+            val blankModel=payload(key,"bad-blank-model",0,
+                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("dedicated","deepseek","   ","https://api.deepseek.com/v1")),
+                CredentialPatch(proactiveL2ApiKey=CredentialMutation("replace","fake-proactive-l2-secret-99999")))
+            assertEquals(400,post(seal(key,blankModel)).status.value)
+
+            val badMode=payload(key,"bad-mode",0,
+                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("auto","deepseek","deepseek-chat","https://api.deepseek.com/v1")))
+            assertEquals(400,post(seal(key,badMode)).status.value)
+
+            val missingKey=payload(key,"missing-key",0,
+                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("dedicated","deepseek","deepseek-chat","https://api.deepseek.com/v1")))
+            assertEquals(400,post(seal(key,missingKey)).status.value)
+
+            val followWithKey=payload(key,"follow-with-key",0,
+                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("follow_main")),
+                CredentialPatch(proactiveL2ApiKey=CredentialMutation("replace","fake-proactive-l2-secret-99999")))
+            assertEquals(400,post(seal(key,followWithKey)).status.value)
+
+            val placeholderKey=payload(key,"placeholder-l2-key",0,
+                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("dedicated","deepseek","deepseek-chat","https://api.deepseek.com/v1")),
+                CredentialPatch(proactiveL2ApiKey=CredentialMutation("replace","<redacted>")))
+            assertEquals(400,post(seal(key,placeholderKey)).status.value)
+
+            assertEquals(0,json.decodeFromString<ConfigurationView>(getViewRaw().bodyAsText()).revision)
+
+            // 3. Switch to dedicated with key -> immediate hot reload, no plaintext key in GET response
+            val enableDedicated=payload(key,"l2-dedicated-1",0,
+                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("dedicated","deepseek","deepseek-chat","https://api.deepseek.com/v1/")),
+                CredentialPatch(proactiveL2ApiKey=CredentialMutation("replace","fake-proactive-l2-secret-99999")))
+            assertEquals(200,post(seal(key,enableDedicated)).status.value)
+
+            val dedicatedBody=getViewRaw().bodyAsText()
+            assertFalse(dedicatedBody.contains("fake-proactive-l2-secret"),"GET /v2/configuration 不得回传明文 Key")
+            assertFalse(dedicatedBody.contains("99999"))
+            assertFalse(File(dir,"secrets.enc.json").readText().contains("fake-proactive-l2-secret"))
+            val dedicatedView=json.decodeFromString<ConfigurationView>(dedicatedBody)
+            assertEquals(1,dedicatedView.revision)
+            assertEquals("dedicated",dedicatedView.proactiveL2?.effectiveStatus)
+            assertEquals("deepseek",dedicatedView.proactiveL2?.provider)
+            assertEquals("deepseek-chat",dedicatedView.proactiveL2?.modelId)
+            assertEquals("https://api.deepseek.com/v1",dedicatedView.proactiveL2?.baseUrl)
+            assertEquals(true,dedicatedView.proactiveL2?.apiKeyConfigured)
+            assertTrue(dedicatedView.credentials.proactiveL2ApiKey.configured)
+            assertNotNull(k.publicL2ModelClient,"保存后无需重启即生效")
+            assertTrue(k.publicL2ModelClient!!.supportsBoundedOutput)
+            assertEquals("fake-proactive-l2-secret-99999",k.vault.getSecret(CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY))
+
+            // 4. Update dedicated without key -> keeps existing key
+            val updateKeepKey=payload(key,"l2-dedicated-keep-key",1,
+                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("dedicated","openai","gpt-4.1-mini","https://api.openai.com/v1")))
+            assertEquals(200,post(seal(key,updateKeepKey)).status.value)
+            val updatedView=json.decodeFromString<ConfigurationView>(getViewRaw().bodyAsText())
+            assertEquals("dedicated",updatedView.proactiveL2?.effectiveStatus)
+            assertEquals("openai",updatedView.proactiveL2?.provider)
+            assertEquals("gpt-4.1-mini",updatedView.proactiveL2?.modelId)
+            assertEquals("https://api.openai.com/v1",updatedView.proactiveL2?.baseUrl)
+            assertEquals(true,updatedView.proactiveL2?.apiKeyConfigured)
+            assertEquals("fake-proactive-l2-secret-99999",k.vault.getSecret(CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY))
+
+            // 5. Switch back to follow_main -> clears L2 key and hot reloads to follow_main
+            val followMain=payload(key,"l2-follow-main",2,
+                ConfigurationPatch(proactiveL2=ProactiveL2SettingsPatch("follow_main")))
+            assertEquals(200,post(seal(key,followMain)).status.value)
+            val followView=json.decodeFromString<ConfigurationView>(getViewRaw().bodyAsText())
+            assertEquals("follow_main",followView.proactiveL2?.effectiveStatus)
+            assertEquals(false,followView.proactiveL2?.apiKeyConfigured)
+            assertFalse(followView.credentials.proactiveL2ApiKey.configured)
+            assertNull(k.vault.getSecret(CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY))
+            assertNull(k.publicL2ModelClient,"切回跟随主模型后立即释放独立 L2 客户端")
+
+            // 6. Delete main model key so main no longer supports bounded output -> unavailable
+            val deleteMainKey=payload(key,"delete-main-key",3,
+                credentials=CredentialPatch(modelApiKey=CredentialMutation("delete")))
+            assertEquals(200,post(seal(key,deleteMainKey)).status.value)
+            val unavailableView=json.decodeFromString<ConfigurationView>(getViewRaw().bodyAsText())
+            assertEquals("unavailable",unavailableView.proactiveL2?.effectiveStatus)
+            assertEquals(false,unavailableView.proactiveL2?.apiKeyConfigured)
+
+            // 7. Restart with obsolete env L2 key -> managed vault state stays follow_main/unavailable without resurrecting key
+            val restarted=loadConfiguredDaemon(
+                dir,
+                env=env+mapOf("AMBER_PROACTIVE_L2_API_KEY" to "fake-obsolete-l2-env-key"),
+            ).kernel
+            try {
+                val device=restarted.gatewayState.loadDevicesStrict().single()
+                val recovered=restarted.configurationManager!!.view(device)
+                assertEquals("unavailable",recovered.proactiveL2?.effectiveStatus)
+                assertEquals(false,recovered.proactiveL2?.apiKeyConfigured)
+                assertNull(restarted.publicL2ModelClient)
+            } finally { close(restarted) }
+        } finally { close(k); dir.deleteRecursively() }
+    }
 }

@@ -1,6 +1,7 @@
 package app.amber.cloud.config
 
 import app.amber.cloud.gateway.PairedDevice
+import app.amber.cloud.proactive.CloudProactiveL2Judge
 import app.amber.cloud.rules.ProceduralRuleRecord
 import app.amber.cloud.rules.ProceduralRuleStatus
 import app.amber.cloud.runtime.CloudModelClient
@@ -25,16 +26,32 @@ class CloudConfigurationManager internal constructor(
     private val clockSeconds: () -> Long = { System.currentTimeMillis() / 1000 },
     private val modelFactory: (CloudDaemonConfig, String?) -> CloudModelClient = { config, key -> configuredModelClient(config, key, allowUnconfigured = true) },
     private val http: PublicHttp = PublicHttp(),
+    private val proactiveL2ModelFactory: (CloudDaemonConfig, String?) -> CloudModelClient? = { config, key ->
+        CloudProactiveL2Judge.configuredModelClientOrNull(config = config, rawKey = key)
+    },
+    private val publicDigUseMainModel: Boolean = true,
 ) {
     @Serializable private data class RequestRecord(val deviceId: String, val requestId: String, val operationHash: String, val revision: Int)
     @Serializable private data class State(
         val revision: Int, val model: ManagedModelSettings, val search: ManagedSearchSettings,
         val requests: List<RequestRecord> = emptyList(),
-    )
+        val proactiveL2: ManagedProactiveL2Settings? = null,
+    ) {
+        fun resolvedProactiveL2(bootstrap: CloudDaemonConfig): ManagedProactiveL2Settings =
+            proactiveL2 ?: ManagedProactiveL2Settings(
+                provider = bootstrap.proactiveL2Provider,
+                modelId = bootstrap.proactiveL2Model,
+                baseUrl = bootstrap.proactiveL2BaseUrl,
+            )
+    }
     private val json = Json { encodeDefaults = true }
     private var state = vault.getSecret(STATE_KEY)?.let { json.decodeFromString<State>(it) }
-        ?: State(0, ManagedModelSettings(bootstrap.modelProvider, bootstrap.modelId, bootstrap.modelBaseUrl),
-            ManagedSearchSettings(bootstrap.searchSources.split(',').map(String::trim).filter(String::isNotEmpty), bootstrap.searchMode))
+        ?: State(
+            0,
+            ManagedModelSettings(bootstrap.modelProvider, bootstrap.modelId, bootstrap.modelBaseUrl),
+            ManagedSearchSettings(bootstrap.searchSources.split(',').map(String::trim).filter(String::isNotEmpty), bootstrap.searchMode),
+            proactiveL2 = ManagedProactiveL2Settings(bootstrap.proactiveL2Provider, bootstrap.proactiveL2Model, bootstrap.proactiveL2BaseUrl),
+        )
     private var keys = KEY_NAMES.values.associateWith(vault::getSecret)
     private val active = AtomicReference(buildSnapshot(state, keys))
     private val encryption = ConfigurationEncryption(vault, gatewayId)
@@ -72,9 +89,34 @@ class CloudConfigurationManager internal constructor(
     @Synchronized fun view(device: PairedDevice): ConfigurationView {
         requireManagementDevice(device)
         fun configured(name: String) = ConfiguredCredential(!keys[KEY_NAMES.getValue(name)].isNullOrBlank())
-        return ConfigurationView(gatewayId, state.revision, state.model, state.search,
-            ConfiguredCredentials(configured("modelApiKey"), configured("exaApiKey"), configured("braveApiKey")),
-            mailModelDestination = snapshot().model.mailDestination)
+        val snap = snapshot()
+        val l2 = state.resolvedProactiveL2(bootstrap)
+        val l2KeyConfigured = !keys[CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY].isNullOrBlank()
+        val effectiveStatus = when {
+            snap.proactiveL2Model?.supportsBoundedOutput == true -> PROACTIVE_L2_STATUS_DEDICATED
+            publicDigUseMainModel && snap.model.supportsBoundedOutput -> PROACTIVE_L2_STATUS_FOLLOW_MAIN
+            else -> PROACTIVE_L2_STATUS_UNAVAILABLE
+        }
+        return ConfigurationView(
+            gatewayId,
+            state.revision,
+            state.model,
+            state.search,
+            ConfiguredCredentials(
+                configured("modelApiKey"),
+                configured("exaApiKey"),
+                configured("braveApiKey"),
+                configured("proactiveL2ApiKey"),
+            ),
+            mailModelDestination = snap.model.mailDestination,
+            proactiveL2 = ProactiveL2ModelView(
+                effectiveStatus = effectiveStatus,
+                provider = l2.provider,
+                modelId = l2.modelId,
+                baseUrl = l2.baseUrl,
+                apiKeyConfigured = l2KeyConfigured,
+            ),
+        )
     }
 
     fun importKey(device: PairedDevice): ConfigurationImportKey {
@@ -155,7 +197,8 @@ class CloudConfigurationManager internal constructor(
             finally { bytes.fill(0) }
         if (payload.version != 1 || payload.gatewayId != gatewayId || payload.deviceId != device.id) fail(400, "invalid_envelope")
         if (!Regex("[A-Za-z0-9._:-]{1,128}").matches(payload.requestId) || payload.expectedRevision < 0) fail(400, "invalid_request")
-        val mutations = mutations(payload.credentials)
+        val patch = payload.configuration
+        val mutations = mutations(payload.credentials, patch?.proactiveL2)
         // Canonical typed patch + selected operations; excludes envelope randomness and expiry so a client can re-seal a retry.
         fun operationHash(configuration: ConfigurationPatch?): String {
             val operation = buildJsonObject {
@@ -164,7 +207,6 @@ class CloudConfigurationManager internal constructor(
             }
             return MessageDigest.getInstance("SHA-256").digest(operation.toString().toByteArray()).joinToString("") { "%02x".format(it) }
         }
-        val patch = payload.configuration
         val model = patch?.model
         val hash = operationHash(patch)
         state.requests.firstOrNull { it.deviceId == device.id && it.requestId == payload.requestId }?.let {
@@ -188,21 +230,33 @@ class CloudConfigurationManager internal constructor(
             ) else settings
         } ?: state.model
         if (model != null) validateRemoteModel(nextModel)
+        val candidateKeys = keys.toMutableMap().apply { putAll(mutations) }.toMap()
+        val nextProactiveL2 = resolveNextProactiveL2(
+            patch = patch?.proactiveL2,
+            current = state.resolvedProactiveL2(bootstrap),
+            credentialMutation = payload.credentials?.proactiveL2ApiKey,
+            candidateKey = candidateKeys[CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY],
+        )
         val next = state.copy(
             revision = state.revision + 1,
             model = nextModel,
             search = payload.configuration?.search ?: state.search,
             requests = state.requests + RequestRecord(device.id, payload.requestId, "v2:$hash", state.revision + 1),
+            proactiveL2 = nextProactiveL2,
         )
         validateSearch(next.search)
         // Retention is not permission to forward a credential to a different provider/address.
         if (!keys[CloudConfigLoader.KEY_MODEL_API_KEY].isNullOrBlank() && destination(state.model) != destination(next.model) &&
             CloudConfigLoader.KEY_MODEL_API_KEY !in mutations) fail(422, "credential_action_required")
-        val candidateKeys = keys.toMutableMap().apply { putAll(mutations) }.toMap()
+        val allSecrets = (keys.values + candidateKeys.values).filterNotNull().filter(String::isNotBlank)
         val outwardValues = listOf(next.model.provider, next.model.modelId, next.model.baseUrl, next.search.mode, payload.requestId) + next.search.sources
-        if ((keys.values + candidateKeys.values).filterNotNull().filter(String::isNotBlank).any { secret ->
+        if (allSecrets.any { secret ->
                 outwardValues.any { it == secret || secret.length >= 8 && it.contains(secret) }
             }) fail(422, "invalid_configuration")
+        val l2OutwardValues = listOf(nextProactiveL2.provider, nextProactiveL2.modelId, nextProactiveL2.baseUrl)
+        if (allSecrets.any { secret ->
+                l2OutwardValues.any { it == secret || secret.length >= 8 && it.contains(secret) }
+            }) fail(400, "invalid_configuration")
         val candidate = try { buildSnapshot(next, candidateKeys) }
             catch (_: Exception) { fail(422, "invalid_configuration") }
         // All validation/client construction precedes a single existing-vault atomic replacement.
@@ -216,27 +270,81 @@ class CloudConfigurationManager internal constructor(
 
     private fun buildSnapshot(config: State, credentials: Map<String, String?>): RuntimeConfigurationSnapshot {
         validateSearch(config.search)
-        val runtime = bootstrap.copy(modelProvider = config.model.provider, modelId = config.model.modelId, modelBaseUrl = config.model.baseUrl,
-            searchSources = config.search.sources.joinToString(","), searchMode = config.search.mode)
+        val l2 = config.resolvedProactiveL2(bootstrap)
+        val runtime = bootstrap.copy(
+            modelProvider = config.model.provider,
+            modelId = config.model.modelId,
+            modelBaseUrl = config.model.baseUrl,
+            searchSources = config.search.sources.joinToString(","),
+            searchMode = config.search.mode,
+            proactiveL2Provider = l2.provider,
+            proactiveL2Model = l2.modelId,
+            proactiveL2BaseUrl = l2.baseUrl,
+        )
         val model = credentialSafeModel(modelFactory(runtime, credentials[CloudConfigLoader.KEY_MODEL_API_KEY]), credentials.values)
+        val proactiveL2Model = proactiveL2ModelFactory(runtime, credentials[CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY])
+            ?.let { credentialSafeModel(it, credentials.values) }
         val search = CloudSearch(http, vault, config.search.sources, config.search.mode, credentialLookup = { credentials[it] })
-        return RuntimeConfigurationSnapshot(config.revision, model, search)
+        return RuntimeConfigurationSnapshot(config.revision, model, search, proactiveL2Model)
     }
 
-    private fun mutations(patch: CredentialPatch?): Map<String, String?> {
-        val values = mapOf("modelApiKey" to patch?.modelApiKey, "exaApiKey" to patch?.exaApiKey, "braveApiKey" to patch?.braveApiKey)
-        return buildMap { for ((name, change) in values) {
-            if (change == null) continue
-            val value = change.value?.trim().orEmpty()
-            when (change.action) {
-                "replace" -> if (value.isNotEmpty()) {
-                    if (value.length > 16_384 || value.any(Char::isISOControl) || CredentialRedactor.isPlaceholderCredential(value)) fail(422, "invalid_configuration")
-                    put(KEY_NAMES.getValue(name), value)
+    private fun mutations(patch: CredentialPatch?, proactiveL2Patch: ProactiveL2SettingsPatch?): Map<String, String?> {
+        val values = mapOf(
+            "modelApiKey" to patch?.modelApiKey,
+            "exaApiKey" to patch?.exaApiKey,
+            "braveApiKey" to patch?.braveApiKey,
+            "proactiveL2ApiKey" to patch?.proactiveL2ApiKey,
+        )
+        return buildMap {
+            for ((name, change) in values) {
+                if (change == null) continue
+                val invalidStatus = if (name == "proactiveL2ApiKey") 400 else 422
+                val value = change.value?.trim().orEmpty()
+                when (change.action) {
+                    "replace" -> if (value.isNotEmpty()) {
+                        if (value.length > 16_384 || value.any(Char::isISOControl) || CredentialRedactor.isPlaceholderCredential(value)) fail(invalidStatus, "invalid_configuration")
+                        put(KEY_NAMES.getValue(name), value)
+                    }
+                    "delete" -> { if (value.isNotEmpty()) fail(invalidStatus, "invalid_configuration"); put(KEY_NAMES.getValue(name), null) }
+                    else -> fail(invalidStatus, "invalid_configuration")
                 }
-                "delete" -> { if (value.isNotEmpty()) fail(422, "invalid_configuration"); put(KEY_NAMES.getValue(name), null) }
-                else -> fail(422, "invalid_configuration")
             }
-        } }
+            if (proactiveL2Patch?.mode?.trim()?.lowercase() == PROACTIVE_L2_MODE_FOLLOW_MAIN) {
+                val explicitL2 = patch?.proactiveL2ApiKey
+                if (explicitL2 != null && explicitL2.action == "replace" && !explicitL2.value.isNullOrBlank()) {
+                    fail(400, "invalid_configuration")
+                }
+                put(CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY, null)
+            }
+        }
+    }
+
+    private fun resolveNextProactiveL2(
+        patch: ProactiveL2SettingsPatch?,
+        current: ManagedProactiveL2Settings,
+        credentialMutation: CredentialMutation?,
+        candidateKey: String?,
+    ): ManagedProactiveL2Settings {
+        if (patch == null) return current
+        return when (patch.mode.trim().lowercase()) {
+            PROACTIVE_L2_MODE_FOLLOW_MAIN -> current
+            PROACTIVE_L2_MODE_DEDICATED -> {
+                if (credentialMutation?.action == "delete") fail(400, "invalid_configuration")
+                val provider = patch.provider?.trim()?.lowercase().orEmpty()
+                if (provider !in SUPPORTED_PROACTIVE_L2_PROVIDERS) fail(400, "invalid_configuration")
+                val modelId = patch.modelId?.trim().orEmpty()
+                if (modelId.isBlank() || modelId.length > 200 || modelId.any(Char::isISOControl)) fail(400, "invalid_configuration")
+                val baseUrl = patch.baseUrl?.trim()?.trimEnd('/').orEmpty()
+                if (baseUrl.isBlank() || baseUrl.any(Char::isISOControl)) fail(400, "invalid_configuration")
+                val uri = runCatching { URI(baseUrl) }.getOrNull()
+                if (uri == null || uri.scheme != "https" || uri.host.isNullOrBlank() ||
+                    uri.userInfo != null || uri.rawQuery != null || uri.rawFragment != null
+                ) fail(400, "invalid_configuration")
+                if (candidateKey.isNullOrBlank()) fail(400, "invalid_configuration")
+                ManagedProactiveL2Settings(provider = provider, modelId = modelId, baseUrl = baseUrl)
+            }
+            else -> fail(400, "invalid_configuration")
+        }
     }
 
     private fun destination(model: ManagedModelSettings): String {
@@ -260,8 +368,19 @@ class CloudConfigurationManager internal constructor(
 
     companion object {
         const val STATE_KEY = "daemon.configuration.state.v1"
+        const val PROACTIVE_L2_MODE_FOLLOW_MAIN = "follow_main"
+        const val PROACTIVE_L2_MODE_DEDICATED = "dedicated"
+        const val PROACTIVE_L2_STATUS_DEDICATED = "dedicated"
+        const val PROACTIVE_L2_STATUS_FOLLOW_MAIN = "follow_main"
+        const val PROACTIVE_L2_STATUS_UNAVAILABLE = "unavailable"
         val SUPPORTED_AUTH_MODES = setOf("apiKey", "chatgptSiwc", "plan")
-        val KEY_NAMES = mapOf("modelApiKey" to "model.api_key", "exaApiKey" to "search.exa_key", "braveApiKey" to "search.brave_key")
+        val SUPPORTED_PROACTIVE_L2_PROVIDERS = setOf("openai", "claude", "anthropic", "deepseek")
+        val KEY_NAMES = mapOf(
+            "modelApiKey" to "model.api_key",
+            "exaApiKey" to "search.exa_key",
+            "braveApiKey" to "search.brave_key",
+            "proactiveL2ApiKey" to CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY,
+        )
         fun requireManagementDevice(device: PairedDevice) {
             if (!device.trustedApprovalSurface || device.platform !in setOf("ios", "macos", "android", "harmony")) throw ConfigurationApiException(403, "untrusted_device")
         }

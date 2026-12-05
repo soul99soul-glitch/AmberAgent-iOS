@@ -14,6 +14,28 @@ import kotlinx.serialization.json.JsonObject
     val siwcConfigured: Boolean = false,
 )
 @Serializable data class ManagedSearchSettings(val sources: List<String>, val mode: String)
+@Serializable data class ManagedProactiveL2Settings(
+    val provider: String,
+    val modelId: String,
+    val baseUrl: String,
+)
+@Serializable data class ProactiveL2SettingsPatch(
+    val mode: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val provider: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val modelId: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val baseUrl: String? = null,
+)
+@Serializable data class ProactiveL2ModelView(
+    val effectiveStatus: String,
+    val provider: String,
+    val modelId: String,
+    val baseUrl: String,
+    val apiKeyConfigured: Boolean,
+    val supportedProviders: List<String> = listOf("openai", "claude", "deepseek"),
+)
 @Serializable data class ModelSettingsPatch(
     val provider: String,
     val modelId: String,
@@ -26,9 +48,20 @@ import kotlinx.serialization.json.JsonObject
     fun settings() = ManagedModelSettings(provider.trim().lowercase(), modelId.trim(), baseUrl.trim().trimEnd('/'),
         authMode?.trim()?.ifEmpty { "apiKey" } ?: "apiKey", siwcConfigured ?: false)
 }
-@Serializable data class ConfigurationPatch(val model: ModelSettingsPatch? = null, val search: ManagedSearchSettings? = null)
+@Serializable data class ConfigurationPatch(
+    val model: ModelSettingsPatch? = null,
+    val search: ManagedSearchSettings? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val proactiveL2: ProactiveL2SettingsPatch? = null,
+)
 @Serializable data class CredentialMutation(val action: String, val value: String? = null)
-@Serializable data class CredentialPatch(val modelApiKey: CredentialMutation? = null, val exaApiKey: CredentialMutation? = null, val braveApiKey: CredentialMutation? = null)
+@Serializable data class CredentialPatch(
+    val modelApiKey: CredentialMutation? = null,
+    val exaApiKey: CredentialMutation? = null,
+    val braveApiKey: CredentialMutation? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val proactiveL2ApiKey: CredentialMutation? = null,
+)
 @Serializable data class ConfigurationEnvelopePayload(
     val version: Int,
     val gatewayId: String,
@@ -42,13 +75,19 @@ import kotlinx.serialization.json.JsonObject
 )
 @Serializable data class ConfigurationImportRequest(val jwe: String)
 @Serializable data class ConfiguredCredential(val configured: Boolean)
-@Serializable data class ConfiguredCredentials(val modelApiKey: ConfiguredCredential, val exaApiKey: ConfiguredCredential, val braveApiKey: ConfiguredCredential)
+@Serializable data class ConfiguredCredentials(
+    val modelApiKey: ConfiguredCredential,
+    val exaApiKey: ConfiguredCredential,
+    val braveApiKey: ConfiguredCredential,
+    val proactiveL2ApiKey: ConfiguredCredential = ConfiguredCredential(false),
+)
 @Serializable data class ConfigurationView(
     val gatewayId: String, val revision: Int, val model: ManagedModelSettings, val search: ManagedSearchSettings,
     val credentials: ConfiguredCredentials,
     val mailModelDestination: String? = null,
     val supportedModelProviders: List<String> = listOf("openai", "claude"),
     val supportedSearchSources: List<String> = listOf("bing", "duckduckgo", "exa", "brave"),
+    val proactiveL2: ProactiveL2ModelView? = null,
 )
 @Serializable data class ConfigurationReceipt(val requestId: String, val revision: Int, val currentRevision: Int, val replayed: Boolean, val effective: String = "next_task")
 @Serializable data class ConfigurationImportKey(

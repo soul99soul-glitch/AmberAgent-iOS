@@ -104,7 +104,16 @@ class CloudProactiveL2Judge(
         ): CloudModelClient? {
             val rawKey = env[CloudConfigLoader.ENV_PROACTIVE_L2_API_KEY]?.trim()?.takeIf { it.isNotEmpty() }
                 ?: vault.getSecret(CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY)?.trim()?.takeIf { it.isNotEmpty() }
-            val l2Key = rawKey?.takeUnless { CredentialRedactor.isPlaceholderCredential(it) }
+            return configuredModelClientOrNull(config = config, rawKey = rawKey)
+        }
+
+        /** Explicit public L2 only from a pre-resolved optional secret. */
+        fun configuredModelClientOrNull(
+            config: CloudDaemonConfig,
+            rawKey: String?,
+        ): CloudModelClient? {
+            val l2Key = rawKey?.trim()?.takeIf { it.isNotEmpty() }
+                ?.takeUnless { CredentialRedactor.isPlaceholderCredential(it) }
             val l2Model = config.proactiveL2Model.trim()
             if (l2Key.isNullOrEmpty() || l2Model.isEmpty()) {
                 return null

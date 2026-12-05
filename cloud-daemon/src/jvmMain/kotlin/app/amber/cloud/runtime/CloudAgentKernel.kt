@@ -191,9 +191,13 @@ class CloudAgentKernel(
     proactiveDnsResolver: (String) -> List<java.net.InetAddress> = { java.net.InetAddress.getAllByName(it).toList() },
     val timezone: java.time.ZoneId = proactiveEngine.restraintGate.budgetConfig.zoneId,
     val clockMs: () -> Long = System::currentTimeMillis,
-    val publicL2ModelClient: CloudModelClient? = null,
+    publicL2ModelClient: CloudModelClient? = null,
     publicDigUseMainModel: Boolean = true,
 ) : ChannelIngress {
+
+    private val explicitPublicL2ModelClient: CloudModelClient? = publicL2ModelClient
+    val publicL2ModelClient: CloudModelClient?
+        get() = explicitPublicL2ModelClient ?: configurationManager?.snapshot()?.proactiveL2Model
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
