@@ -71,6 +71,8 @@ extension ChatView {
             Group {
                 if viewModel.hasPendingUserGate {
                     pendingUserGateCards
+                        .padding(.horizontal, ChatLayout.contentHorizontalInset)
+                        .padding(.top, composerState.isSubAgentBarVisible ? 4 : 8)
                         .transition(webMountApprovalTransition)
                 }
             }
@@ -78,592 +80,592 @@ extension ChatView {
 
             // Keep auxiliary cards and the UIKit input mounted while making room for
             // a short approval viewport. Their state and attachment controls return together.
-            VStack(alignment: .leading, spacing: 6) {
-                if viewModel.showsJevCompletionNotice {
-                    JevCompletionCheckNotice {
-                        viewModel.requestCompletionVerification()
-                    }
-                    .transition(.opacity)
-                }
-
-                if let record = displayedWebMountSession,
-                   !webMountSessionIsCompact(record) {
-                    AgentBrowserTaskCard(
-                        record: record,
-                        onCollapse: {
-                            browserState.collapsedWebMountSessionId = record.id
-                            browserState.expandedWebMountSessionId = nil
-                        },
-                        onHide: {
-                            webMountController.sessionStore.hideCard(sessionId: record.id)
-                            browserState.collapsedWebMountSessionId = nil
-                            browserState.expandedWebMountSessionId = nil
-                        },
-                        showsStatus: false
-                    ) {
-                        openWebMountSession(sessionId: record.id)
-                    }
-                    .id(record.id)
-                    .transition(browserTaskTransition)
-                }
-
-                if !viewModel.pendingImages.isEmpty {
-                    ComposerPendingImageStrip(
-                        items: viewModel.pendingImages.map {
-                            .init(id: $0.id, previewData: $0.previewData)
-                        },
-                        onRemove: { viewModel.removePendingImage($0) },
-                        status: chatImageAttachmentStatus
-                    )
-                }
-
-                if let preview = viewModel.pendingSelectedFilePreview {
-                    ComposerPendingFileCard(
-                        fileName: preview.fileName,
-                        byteSummary: preview.byteSummary,
-                        isTruncated: preview.isTruncated,
-                        footnote: IOSAppLocalization.string(
-                            "发送后，已解析文本会保存进此会话上下文。",
-                            defaultValue: "发送后，已解析文本会保存进此会话上下文。"
-                        ),
-                        onRemove: { viewModel.clearPendingSelectedFilePreview() }
-                    )
-                }
-
-                if let error = viewModel.selectedFileContextError {
-                    ComposerAttachmentStatusLabel(status: .error(error))
-                }
-
-                if viewModel.currentConversationIsOrchestratedChild,
-                   let message = ChatComposerSendBlockReason.orchestratedThread.userVisibleMessage {
-                    ComposerAttachmentStatusLabel(
-                        status: .muted(message, systemImage: "arrow.triangle.branch")
-                    )
-                }
-
-                if let error = viewModel.configurationError {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(AmberTheme.accentAmber)
-                        .lineLimit(3)
-                }
-
-                if composerState.isAttachExpanded {
-                    attachmentGlassPanel
-                        .transition(.scale(scale: 0.75, anchor: .bottomLeading).combined(with: .opacity))
-                }
-
-                if !viewModel.chatSuggestions.isEmpty, isCloudMainDialogueActive || !viewModel.isGenerationActive {
-                    ChatSuggestionStrip(suggestions: viewModel.chatSuggestions) { suggestion in
-                        viewModel.fillInputFromSuggestion(suggestion)
-                        composerState.isInputFocused = true
-                    }
-                    .onAppear { viewModel.suggestionDidAppear() }
-                    .onChange(of: viewModel.chatSuggestions) { _, _ in viewModel.suggestionDidAppear() }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                VStack(spacing: collapsesComposerForDuetPanel ? 0 : 8) {
-                        // Inline Argon Panels (02 Tasks / 03 Hubs) when composer input is collapsed
-                        if collapsesComposerForDuetPanel {
-                            let availableHeight = chatSize.height > 0 ? chatSize.height : 778
-                            let topClearance = ChatTopBarLayout.controlsHeight + ChatTopBarLayout.softEdgeExtension + artifactShelfStripHeight + 28
-                            let panelHeight = min(
-                                max(360, availableHeight - topClearance),
-                                availableHeight * 0.78
-                            )
-                            let panelShape = UnevenRoundedRectangle(
-                                topLeadingRadius: 28,
-                                bottomLeadingRadius: 0,
-                                bottomTrailingRadius: 0,
-                                topTrailingRadius: 28,
-                                style: .continuous
-                            )
-                            InlineDuetPanelDragScope { dragState in
-                                let handlePanelDragTranslationChanged: (CGSize) -> Void = { translation in
-                                    dragState.update(translation: translation)
-                                }
-                                let handlePanelDragTranslationEnded: (CGFloat, CGFloat) -> Void = { translationY, predictedEndTranslationY in
-                                    dragState.end(
-                                        translationY: translationY,
-                                        predictedEndTranslationY: predictedEndTranslationY
-                                    ) {
-                                        composerState.activeDuetTab = .chat
-                                    }
-                                }
-                                let handlePanelDragCancelled: () -> Void = {
-                                    dragState.cancel()
-                                }
-                                let handleHeaderDragChanged: (DragGesture.Value) -> Void = { value in
-                                    handlePanelDragTranslationChanged(value.translation)
-                                }
-                                let handleHeaderDragEnded: (DragGesture.Value) -> Void = { value in
-                                    handlePanelDragTranslationEnded(
-                                        value.translation.height,
-                                        value.predictedEndTranslation.height
-                                    )
-                                }
-
-                                AmberDuetSlidingPanels(selection: composerState.activeDuetTab) { tab in
-                                    if tab == .tasks {
-                                        AmberDuetTaskCenterCard(
-                                            gateway: MacGatewayStore.shared,
-                                            subAgentStore: activityStore,
-                                            hubStore: AmberHubStore.shared,
-                                            onOpenTask: { task in
-                                                composerState.activeDuetTab = .chat
-                                                openUnifiedTask(task)
-                                            },
-                                            onFollowupTask: { task in
-                                                withAnimation(.snappy(duration: 0.22)) {
-                                                    followupTaskInChat(task)
-                                                }
-                                            },
-                                            onOpenConversation: { convId in
-                                                composerState.activeDuetTab = .chat
-                                                if MacGatewayStore.shared.isCloudMainDialogueSelected {
-                                                    MacGatewayStore.shared.setCloudMainDialogueSelected(false)
-                                                }
-                                                Task { @MainActor in
-                                                    _ = await openSubAgentSourceConversation(convId)
-                                                }
-                                            },
-                                            onDelegateSuggestion: { prompt in
-                                                await delegatePromptToMainChat(prompt)
-                                            },
-                                            onDismissPanel: {
-                                                withAnimation(.snappy(duration: 0.22)) {
-                                                    composerState.activeDuetTab = .chat
-                                                }
-                                            },
-                                            onHeaderDragChanged: handleHeaderDragChanged,
-                                            onHeaderDragEnded: handleHeaderDragEnded
-                                        )
-                                        .equatable()
-                                        .transition(
-                                            AmberDuetPanelTransitionPolicy.transition(
-                                                for: .tasks,
-                                                reduceMotion: reduceMotion
-                                            )
-                                        )
-                                        .zIndex(0)
-                                    } else if tab == .hubs {
-                                        PersonalNotesWallPanel(
-                                            notesStore: AgentNotesStore.shared,
-                                            gateway: MacGatewayStore.shared,
-                                            agentSoulStore: AgentSoulStore.shared,
-                                            specialistBotStore: SpecialistBotStore.shared,
-                                            onContinueInChat: { entry in
-                                                withAnimation(.snappy(duration: 0.22)) {
-                                                    continueNoteInChat(entry)
-                                                }
-                                            },
-                                            onOpenProactiveSettings: {
-                                                composerState.activeDuetTab = .chat
-                                                router.navigate(to: .proactiveAutomationSettings)
-                                            },
-                                            onDismissPanel: {
-                                                withAnimation(.snappy(duration: 0.22)) {
-                                                    composerState.activeDuetTab = .chat
-                                                }
-                                            },
-                                            onHeaderDragChanged: handleHeaderDragChanged,
-                                            onHeaderDragEnded: handleHeaderDragEnded
-                                        )
-                                        .equatable()
-                                        .transition(
-                                            AmberDuetPanelTransitionPolicy.transition(
-                                                for: .hubs,
-                                                reduceMotion: reduceMotion
-                                            )
-                                        )
-                                        .zIndex(1)
-                                    }
-                                }
-                                .padding(.bottom, 64)
-                                .frame(maxWidth: .infinity)
-                                .frame(maxHeight: panelHeight, alignment: .top)
-                                .background {
-                                    #if DEBUG
-                                    if ChatTopBarLayout.onPanelFrameForTesting != nil {
-                                        Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
-                                            ChatTopBarLayout.onPanelFrameForTesting?($0)
-                                        }
-                                    }
-                                    #endif
-                                }
-                                .clipShape(panelShape)
-                                .background(AmberTheme.background, in: panelShape)
-                                .overlay {
-                                    // The dock continues into the safe area; its lower edge is open.
-                                    panelShape.stroke(AmberTheme.border, lineWidth: 0.8)
-                                        .mask { Rectangle().padding(.bottom, 0.8) }
-                                        .allowsHitTesting(false)
-                                }
-                                .modifier(
-                                    AmberInlinePanelDragCallbacksHost(
-                                        onChanged: handlePanelDragTranslationChanged,
-                                        onEnded: handlePanelDragTranslationEnded,
-                                        onCancelled: handlePanelDragCancelled
-                                    )
-                                )
+            VStack(spacing: 0) {
+                ZStack(alignment: .bottom) {
+                    // Base chat composer upper stack stays stationary in its .chat position
+                    // so inline Duet panels directly overlay it instead of pushing chips up.
+                    VStack(alignment: .leading, spacing: 6) {
+                        if viewModel.showsJevCompletionNotice {
+                            JevCompletionCheckNotice {
+                                viewModel.requestCompletionVerification()
                             }
-                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                            .transition(.opacity)
                         }
 
-                        VStack(spacing: 6) {
-                            if !isCloudMainDialogueActive,
-                               !collapsesComposerForDuetPanel,
-                               let followupId = composerState.unifiedMacFollowupWorkItemId {
-                                HStack(alignment: .center, spacing: 8) {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "arrow.turn.down.right")
-                                            .font(.caption.weight(.bold))
-                                            .foregroundStyle(AmberTheme.accent)
-                                        Text(verbatim: macGatewayL("向 \(activeUnifiedDelegationRole?.displayName ?? "Mac") 任务点名补充修改"))
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(AmberTheme.foreground)
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                        Button {
-                                            composerState.unifiedMacFollowupWorkItemId = nil
-                                            composerState.unifiedFollowupTargetRole = nil
-                                        } label: {
-                                            Image(systemName: "xmark.circle.fill")
-                                                .font(.caption)
-                                                .foregroundStyle(AmberTheme.muted)
-                                                .padding(.horizontal, 4)
-                                                .padding(.vertical, 4)
-                                                .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel(macGatewayL("取消点名补充"))
-                                    }
-                                    .padding(.leading, 11)
-                                    .padding(.trailing, 7)
-                                    .frame(minHeight: 30)
-                                    .background(AmberTheme.surface, in: Capsule(style: .continuous))
-                                    .overlay {
-                                        Capsule(style: .continuous)
-                                            .stroke(AmberTheme.accent.opacity(0.35), lineWidth: 0.75)
-                                    }
-                                    .accessibilityIdentifier("chat.composer.macFollowupChip.\(followupId)")
-
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.horizontal, 2)
+                        if let record = displayedWebMountSession,
+                           !webMountSessionIsCompact(record) {
+                            AgentBrowserTaskCard(
+                                record: record,
+                                onCollapse: {
+                                    browserState.collapsedWebMountSessionId = record.id
+                                    browserState.expandedWebMountSessionId = nil
+                                },
+                                onHide: {
+                                    webMountController.sessionStore.hideCard(sessionId: record.id)
+                                    browserState.collapsedWebMountSessionId = nil
+                                    browserState.expandedWebMountSessionId = nil
+                                },
+                                showsStatus: false
+                            ) {
+                                openWebMountSession(sessionId: record.id)
                             }
+                            .id(record.id)
+                            .transition(browserTaskTransition)
+                        }
 
-                            if !isCloudMainDialogueActive,
-                               !collapsesComposerForDuetPanel,
-                               let shareNotice = composerState.sharePrefillNotice,
-                               !shareNotice.isEmpty {
-                                Text(verbatim: shareNotice)
-                                    .font(.caption2)
-                                    .foregroundStyle(AmberTheme.muted)
-                                    .lineLimit(2)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 4)
+                        if !viewModel.pendingImages.isEmpty {
+                            ComposerPendingImageStrip(
+                                items: viewModel.pendingImages.map {
+                                    .init(id: $0.id, previewData: $0.previewData)
+                                },
+                                onRemove: { viewModel.removePendingImage($0) },
+                                status: chatImageAttachmentStatus
+                            )
+                        }
+
+                        if let preview = viewModel.pendingSelectedFilePreview {
+                            ComposerPendingFileCard(
+                                fileName: preview.fileName,
+                                byteSummary: preview.byteSummary,
+                                isTruncated: preview.isTruncated,
+                                footnote: IOSAppLocalization.string(
+                                    "发送后，已解析文本会保存进此会话上下文。",
+                                    defaultValue: "发送后，已解析文本会保存进此会话上下文。"
+                                ),
+                                onRemove: { viewModel.clearPendingSelectedFilePreview() }
+                            )
+                        }
+
+                        if let error = viewModel.selectedFileContextError {
+                            ComposerAttachmentStatusLabel(status: .error(error))
+                        }
+
+                        if viewModel.currentConversationIsOrchestratedChild,
+                           let message = ChatComposerSendBlockReason.orchestratedThread.userVisibleMessage {
+                            ComposerAttachmentStatusLabel(
+                                status: .muted(message, systemImage: "arrow.triangle.branch")
+                            )
+                        }
+
+                        if let error = viewModel.configurationError {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(AmberTheme.accentAmber)
+                                .lineLimit(3)
+                        }
+
+                        if composerState.isAttachExpanded {
+                            attachmentGlassPanel
+                                .transition(.scale(scale: 0.75, anchor: .bottomLeading).combined(with: .opacity))
+                        }
+
+                        if !viewModel.chatSuggestions.isEmpty, isCloudMainDialogueActive || !viewModel.isGenerationActive {
+                            ChatSuggestionStrip(suggestions: viewModel.chatSuggestions) { suggestion in
+                                viewModel.fillInputFromSuggestion(suggestion)
+                                composerState.isInputFocused = true
                             }
+                            .onAppear { viewModel.suggestionDidAppear() }
+                            .onChange(of: viewModel.chatSuggestions) { _, _ in viewModel.suggestionDidAppear() }
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
 
-                            if let cloudTarget = effectiveCloudDialogueTarget,
-                               !collapsesComposerForDuetPanel {
-                                let targetTitle = MacGatewayStore.shared.cloudDialogueWorkItemDisplayTitle(for: cloudTarget.workItemId)
-                                HStack(spacing: 8) {
+                        if !isCloudMainDialogueActive,
+                           let followupId = composerState.unifiedMacFollowupWorkItemId {
+                            HStack(alignment: .center, spacing: 8) {
+                                HStack(spacing: 6) {
                                     Image(systemName: "arrow.turn.down.right")
                                         .font(.caption.weight(.bold))
                                         .foregroundStyle(AmberTheme.accent)
-                                    Text(
-                                        composerState.isSubmittingCloudDialogue
-                                            ? "正在补充到「\(targetTitle)」…"
-                                            : "补充到「\(targetTitle)」"
-                                    )
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(AmberTheme.foreground)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                    Spacer(minLength: 4)
+                                    Text(verbatim: macGatewayL("向 \(activeUnifiedDelegationRole?.displayName ?? "Mac") 任务点名补充修改"))
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(AmberTheme.foreground)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
                                     Button {
-                                        var selectedId = MacGatewayStore.shared.selectedCloudDialogueWorkItemId
-                                        composerState.switchCloudDialogueToNewMessage(
-                                            currentTargetWorkItemId: cloudTarget.workItemId,
-                                            selectedWorkItemId: &selectedId
-                                        )
-                                        if MacGatewayStore.shared.selectedCloudDialogueWorkItemId != selectedId {
-                                            MacGatewayStore.shared.selectedCloudDialogueWorkItemId = selectedId
-                                        }
-                                    } label: {
-                                        Text("改为新消息")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(AmberTheme.accent)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityIdentifier("chat.composer.cloudSwitchToNewMessage")
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(AmberTheme.surface, in: Capsule(style: .continuous))
-                                .overlay {
-                                    Capsule(style: .continuous)
-                                        .stroke(AmberTheme.accent.opacity(0.28), lineWidth: 0.75)
-                                }
-                                .accessibilityIdentifier("chat.composer.cloudFollowupBar.\(cloudTarget.workItemId)")
-                            }
-
-                            if isCloudMainDialogueActive,
-                               effectiveCloudDialogueTarget == nil,
-                               let notice = composerState.cloudDialogueTaskNotice,
-                               !collapsesComposerForDuetPanel {
-                                Text(verbatim: notice)
-                                    .font(.caption)
-                                    .foregroundStyle(AmberTheme.muted)
-                            }
-
-                            if let activeReply = composerQuotePreview,
-                               !collapsesComposerForDuetPanel {
-                                HStack(spacing: 8) {
-                                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                                        .fill(AmberTheme.accent)
-                                        .frame(width: 3, height: 26)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(verbatim: activeReply.role == "user" ? macGatewayL("引用原问题") : macGatewayL("引用原回复"))
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(AmberTheme.muted)
-                                        Text(verbatim: activeReply.preview.isEmpty ? macGatewayL("原消息不可用") : activeReply.preview)
-                                            .font(.caption)
-                                            .foregroundStyle(AmberTheme.foreground2)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer(minLength: 4)
-                                    Button {
-                                        if isCloudMainDialogueActive {
-                                            MacGatewayStore.shared.cancelCloudReply()
-                                        }
-                                        composerState.scopedCloudReply = nil
-                                        composerState.localPendingReplyTo = nil
-                                        composerState.cloudDialogueErrorMessage = nil
+                                        composerState.unifiedMacFollowupWorkItemId = nil
+                                        composerState.unifiedFollowupTargetRole = nil
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
                                             .font(.caption)
                                             .foregroundStyle(AmberTheme.muted)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 4)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
-                                    .accessibilityLabel(Text(verbatim: macGatewayL("取消引用")))
-                                    .accessibilityIdentifier("chat.composer.cancelReplyDraft")
+                                    .accessibilityLabel(macGatewayL("取消点名补充"))
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .padding(.leading, 11)
+                                .padding(.trailing, 7)
+                                .frame(minHeight: 30)
+                                .background(AmberTheme.surface, in: Capsule(style: .continuous))
                                 .overlay {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .stroke(AmberTheme.borderSoft, lineWidth: 0.75)
+                                    Capsule(style: .continuous)
+                                        .stroke(AmberTheme.accent.opacity(0.35), lineWidth: 0.75)
                                 }
-                                .accessibilityIdentifier("chat.composer.replyDraftBar")
-                            }
+                                .accessibilityIdentifier("chat.composer.macFollowupChip.\(followupId)")
 
-                            if let cloudError = composerState.cloudDialogueErrorMessage,
-                               !collapsesComposerForDuetPanel {
-                                Text(verbatim: cloudError)
-                                    .font(.caption)
-                                    .foregroundStyle(MacDelegationSemanticInk.warning)
-                                    .lineLimit(2)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 4)
+                                Spacer(minLength: 0)
                             }
+                            .padding(.horizontal, 2)
+                        }
 
-                            // Apple Music dock：左侧输入胶囊 + 右侧发送键；
-                            // 通话激活且处于默认内联态时，输入栏原位平滑变身为 TalkBar（参考 Poki PR #250），
-                            // 让用户边通话边直接浏览上方时间线、卡片与工具产物。
-                            // 打开「任务」或「中心」面板时折叠高度为 0，但保持 UITextView 挂载以完整保留草稿。
-                            Group {
-                                if voiceCallSession.keepsCallSurfaceVisible
-                                    && voiceCallSession.presentationMode == .inlineTalkBar
-                                    && !collapsesComposerForDuetPanel {
-                                    VoiceCallTalkBarView(
-                                        session: voiceCallSession,
-                                        ttsLevelMeter: IOSTTSPlayer.shared.levelMeter,
-                                        onTakePhoto: presentCamera,
-                                        onPickPhoto: presentPhotosPicker
+                        if !isCloudMainDialogueActive,
+                           let shareNotice = composerState.sharePrefillNotice,
+                           !shareNotice.isEmpty {
+                            Text(verbatim: shareNotice)
+                                .font(.caption2)
+                                .foregroundStyle(AmberTheme.muted)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 4)
+                        }
+
+                        if let cloudTarget = effectiveCloudDialogueTarget {
+                            let targetTitle = MacGatewayStore.shared.cloudDialogueWorkItemDisplayTitle(for: cloudTarget.workItemId)
+                            HStack(spacing: 8) {
+                                Image(systemName: "arrow.turn.down.right")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(AmberTheme.accent)
+                                Text(
+                                    composerState.isSubmittingCloudDialogue
+                                        ? "正在补充到「\(targetTitle)」…"
+                                        : "补充到「\(targetTitle)」"
+                                )
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(AmberTheme.foreground)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                Spacer(minLength: 4)
+                                Button {
+                                    var selectedId = MacGatewayStore.shared.selectedCloudDialogueWorkItemId
+                                    composerState.switchCloudDialogueToNewMessage(
+                                        currentTargetWorkItemId: cloudTarget.workItemId,
+                                        selectedWorkItemId: &selectedId
                                     )
-                                    .transition(.asymmetric(
-                                        insertion: .opacity.combined(with: .scale(scale: 0.96)),
-                                        removal: .opacity.combined(with: .scale(scale: 0.96))
-                                    ))
-                                } else {
-                                    ChatComposerInputDockRow(
-                                        viewModel: viewModel,
-                                        sharedSettings: sharedSettings,
-                                        composerInputController: composerInputController,
-                                        isAttachExpanded: composerState.isAttachExpanded,
-                                        hasPendingComposerGate: hasPendingComposerGate,
-                                        isRunActive: isCurrentConversationRunActive,
-                                        isCloudMainDialogueActive: isCloudMainDialogueActive || isUnifiedMacDelegationTargeted,
-                                        isSubmittingCloudDialogue: composerState.isSubmittingCloudDialogue,
-                                        cloudStopTargetWorkItemId: isCloudMainDialogueActive ? effectiveCloudDialogueTargetWorkItemId : nil,
-                                        collapsesComposerForDuetPanel: collapsesComposerForDuetPanel,
-                                        inputPlaceholder: inputPlaceholder,
-                                        isInputFocused: inputFocusBinding,
-                                        onToggleAttach: {
-                                            withAnimation(.bouncy(duration: 0.42, extraBounce: 0.14)) {
-                                                composerState.isAttachExpanded.toggle()
-                                            }
-                                        },
-                                        isVoiceCallActive: voiceCallSession.isActive,
-                                        onStartVoiceCall: {
-                                            dismissKeyboard()
-                                            Task { @MainActor in
-                                                await voiceCallSession.startInChat(
-                                                    viewModel: viewModel,
-                                                    sharedSettings: sharedSettings
-                                                )
-                                            }
-                                        },
-                                        onSendMessage: sendComposerMessage,
-                                        onStopGeneration: {
-                                            if isCloudMainDialogueActive {
-                                                stopActiveCloudWorkItemFromComposer()
-                                            } else if viewModel.isRecognizingImages {
-                                                viewModel.cancelVisionRecognition()
-                                            } else {
-                                                viewModel.cancelGeneration()
-                                            }
+                                    if MacGatewayStore.shared.selectedCloudDialogueWorkItemId != selectedId {
+                                        MacGatewayStore.shared.selectedCloudDialogueWorkItemId = selectedId
+                                    }
+                                } label: {
+                                    Text("改为新消息")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(AmberTheme.accent)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("chat.composer.cloudSwitchToNewMessage")
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(AmberTheme.surface, in: Capsule(style: .continuous))
+                            .overlay {
+                                Capsule(style: .continuous)
+                                    .stroke(AmberTheme.accent.opacity(0.28), lineWidth: 0.75)
+                            }
+                            .accessibilityIdentifier("chat.composer.cloudFollowupBar.\(cloudTarget.workItemId)")
+                        }
+
+                        if isCloudMainDialogueActive,
+                           effectiveCloudDialogueTarget == nil,
+                           let notice = composerState.cloudDialogueTaskNotice {
+                            Text(verbatim: notice)
+                                .font(.caption)
+                                .foregroundStyle(AmberTheme.muted)
+                        }
+
+                        if let activeReply = composerQuotePreview {
+                            HStack(spacing: 8) {
+                                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                                    .fill(AmberTheme.accent)
+                                    .frame(width: 3, height: 26)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(verbatim: activeReply.role == "user" ? macGatewayL("引用原问题") : macGatewayL("引用原回复"))
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(AmberTheme.muted)
+                                    Text(verbatim: activeReply.preview.isEmpty ? macGatewayL("原消息不可用") : activeReply.preview)
+                                        .font(.caption)
+                                        .foregroundStyle(AmberTheme.foreground2)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                                Button {
+                                    if isCloudMainDialogueActive {
+                                        MacGatewayStore.shared.cancelCloudReply()
+                                    }
+                                    composerState.scopedCloudReply = nil
+                                    composerState.localPendingReplyTo = nil
+                                    composerState.cloudDialogueErrorMessage = nil
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(AmberTheme.muted)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(Text(verbatim: macGatewayL("取消引用")))
+                                .accessibilityIdentifier("chat.composer.cancelReplyDraft")
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(AmberTheme.borderSoft, lineWidth: 0.75)
+                            }
+                            .accessibilityIdentifier("chat.composer.replyDraftBar")
+                        }
+
+                        if let cloudError = composerState.cloudDialogueErrorMessage {
+                            Text(verbatim: cloudError)
+                                .font(.caption)
+                                .foregroundStyle(MacDelegationSemanticInk.warning)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 4)
+                        }
+
+                        // Apple Music dock：左侧输入胶囊 + 右侧发送键；
+                        // 通话激活且处于默认内联态时，输入栏原位平滑变身为 TalkBar（参考 Poki PR #250），
+                        // 让用户边通话边直接浏览上方时间线、卡片与工具产物。
+                        // 打开「任务」或「动态」面板时由面板直接覆盖在其上层，保持原位与草稿不变。
+                        Group {
+                            if voiceCallSession.keepsCallSurfaceVisible
+                                && voiceCallSession.presentationMode == .inlineTalkBar {
+                                VoiceCallTalkBarView(
+                                    session: voiceCallSession,
+                                    ttsLevelMeter: IOSTTSPlayer.shared.levelMeter,
+                                    onTakePhoto: presentCamera,
+                                    onPickPhoto: presentPhotosPicker
+                                )
+                                .transition(.asymmetric(
+                                    insertion: .opacity.combined(with: .scale(scale: 0.96)),
+                                    removal: .opacity.combined(with: .scale(scale: 0.96))
+                                ))
+                            } else {
+                                ChatComposerInputDockRow(
+                                    viewModel: viewModel,
+                                    sharedSettings: sharedSettings,
+                                    composerInputController: composerInputController,
+                                    isAttachExpanded: composerState.isAttachExpanded,
+                                    hasPendingComposerGate: hasPendingComposerGate,
+                                    isRunActive: isCurrentConversationRunActive,
+                                    isCloudMainDialogueActive: isCloudMainDialogueActive || isUnifiedMacDelegationTargeted,
+                                    isSubmittingCloudDialogue: composerState.isSubmittingCloudDialogue,
+                                    cloudStopTargetWorkItemId: isCloudMainDialogueActive ? effectiveCloudDialogueTargetWorkItemId : nil,
+                                    collapsesComposerForDuetPanel: collapsesComposerForDuetPanel,
+                                    inputPlaceholder: inputPlaceholder,
+                                    isInputFocused: inputFocusBinding,
+                                    onToggleAttach: {
+                                        withAnimation(.bouncy(duration: 0.42, extraBounce: 0.14)) {
+                                            composerState.isAttachExpanded.toggle()
                                         }
-                                    )
-                                    .frame(height: collapsesComposerForDuetPanel ? 0 : nil, alignment: .top)
-                                    .opacity(collapsesComposerForDuetPanel ? 0 : 1)
-                                    .allowsHitTesting(!collapsesComposerForDuetPanel)
-                                    .accessibilityHidden(collapsesComposerForDuetPanel)
-                                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
-                                }
-                            }
-                            .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: voiceCallSession.keepsCallSurfaceVisible)
-
-                            ZStack(alignment: .center) {
-                                if !collapsesComposerForDuetPanel {
-                                    AmberGlassGroup(spacing: 8) {
-                                        HStack {
-                                            Button {
-                                                openComposerModelSheet()
-                                            } label: {
-                                                Text(composerModelLabel)
-                                                    .font(.caption.weight(.semibold))
-                                                    .foregroundStyle(AmberTheme.foreground2)
-                                                    .lineLimit(1)
-                                                    .padding(.horizontal, 12)
-                                                    .frame(height: 30)
-                                                    .composerDockGlass(cornerRadius: 15)
-                                            }
-                                            .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.96, haptic: .selection))
-                                            .disabled(!composerModelPickerEnabled)
-                                            .frame(minHeight: 44)
-                                            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                                            .accessibilityLabel(composerModelPickerEnabled ? "切换模型，当前 \(composerModelLabel)" : "当前目标模型 \(composerModelLabel)")
-
-                                            Spacer()
-
-                                            HStack(spacing: 8) {
-                                                ComposerIconButton(
-                                                    koboyo: .solidThoughtCloud,
-                                                    accessibilityLabel: "设置思考等级",
-                                                    size: 34,
-                                                    symbolSize: 15
-                                                ) {
-                                                    toggleComposerPanel(.thinking)
-                                                }
-                                                .accessibilityValue(reasoningAccessibilityValue)
-                                                .popover(isPresented: popoverBinding(for: .thinking), arrowEdge: .bottom) {
-                                                    ComposerThinkingPanel(
-                                                        selectedOption: selectedReasoningBinding,
-                                                        options: availableReasoningOptions,
-                                                        isAvailable: reasoningIsAvailable
-                                                    ) { _ in composerState.activeComposerPanel = nil }
-                                                    .presentationCompactAdaptation(.popover)
-                                                    .presentationCornerRadius(16)
-                                                }
-
-                                                ChatContextControl(
-                                                    viewModel: viewModel,
-                                                    isPresented: popoverBinding(for: .context),
-                                                    jevSummaryRunId: jevSummaryRunId,
-                                                    onOpen: { toggleComposerPanel(.context) }
-                                                )
-                                            }
+                                    },
+                                    isVoiceCallActive: voiceCallSession.isActive,
+                                    onStartVoiceCall: {
+                                        dismissKeyboard()
+                                        Task { @MainActor in
+                                            await voiceCallSession.startInChat(
+                                                viewModel: viewModel,
+                                                sharedSettings: sharedSettings
+                                            )
+                                        }
+                                    },
+                                    onSendMessage: sendComposerMessage,
+                                    onStopGeneration: {
+                                        if isCloudMainDialogueActive {
+                                            stopActiveCloudWorkItemFromComposer()
+                                        } else if viewModel.isRecognizingImages {
+                                            viewModel.cancelVisionRecognition()
+                                        } else {
+                                            viewModel.cancelGeneration()
                                         }
                                     }
-                                    .padding(.horizontal, 2)
-                                    .padding(.top, 10)
-                                    .opacity(showsComposerMeta ? 1 : 0)
-                                    .allowsHitTesting(showsComposerMeta)
-                                    .accessibilityHidden(!showsComposerMeta)
-                                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showsComposerMeta)
-                                }
+                                )
+                                .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                            }
+                        }
+                        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: voiceCallSession.keepsCallSurfaceVisible)
+                    }
+                    .padding(.horizontal, ChatLayout.contentHorizontalInset)
+                    .padding(.top, viewModel.hasPendingUserGate ? 0 : (composerState.isSubAgentBarVisible ? 4 : 8))
+                    .padding(.bottom, 6)
+                    .allowsHitTesting(!collapsesComposerForDuetPanel)
+                    .accessibilityHidden(collapsesComposerForDuetPanel)
+                    .zIndex(0)
 
-                                AmberDuetBottomSwitcher(
-                                    selectedTab: composerState.activeDuetTab,
-                                    gateway: MacGatewayStore.shared,
-                                    subAgentStore: activityStore,
-                                    hubStore: AmberHubStore.shared,
-                                    onSelectTab: { tab in
-                                        animateDuetTabSelection(tab)
-                                    },
-                                    onOpenTasks: {
-                                        animateDuetTabSelection(.tasks)
-                                    },
-                                    onOpenWorkspace: {
-                                        animateDuetTabSelection(.hubs)
-                                    },
-                                    selectedExecutionTarget: effectiveExecutionTarget,
-                                    onSelectExecutionTarget: { target in
-                                        // Local Specialist Bots always execute locally without overwriting
-                                        // the main persona's persisted Cloud/Mac host choice.
-                                        guard activeSpecialistBot == nil else { return }
-                                        withAnimation(.snappy(duration: 0.2)) {
+                    // Inline Argon Panels (02 Tasks / 03 Hubs) overlay the composer and suggestion strip directly.
+                    if collapsesComposerForDuetPanel {
+                        let availableHeight = chatSize.height > 0 ? chatSize.height : 778
+                        let topClearance = ChatTopBarLayout.controlsHeight + ChatTopBarLayout.softEdgeExtension + artifactShelfStripHeight + 28
+                        let panelHeight = min(
+                            max(360, availableHeight - topClearance),
+                            availableHeight * 0.78
+                        )
+                        let panelShape = UnevenRoundedRectangle(
+                            topLeadingRadius: 28,
+                            bottomLeadingRadius: 0,
+                            bottomTrailingRadius: 0,
+                            topTrailingRadius: 28,
+                            style: .continuous
+                        )
+                        InlineDuetPanelDragScope { dragState in
+                            let handlePanelDragTranslationChanged: (CGSize) -> Void = { translation in
+                                dragState.update(translation: translation)
+                            }
+                            let handlePanelDragTranslationEnded: (CGFloat, CGFloat) -> Void = { translationY, predictedEndTranslationY in
+                                dragState.end(
+                                    translationY: translationY,
+                                    predictedEndTranslationY: predictedEndTranslationY
+                                ) {
+                                    composerState.activeDuetTab = .chat
+                                }
+                            }
+                            let handlePanelDragCancelled: () -> Void = {
+                                dragState.cancel()
+                            }
+                            let handleHeaderDragChanged: (DragGesture.Value) -> Void = { value in
+                                handlePanelDragTranslationChanged(value.translation)
+                            }
+                            let handleHeaderDragEnded: (DragGesture.Value) -> Void = { value in
+                                handlePanelDragTranslationEnded(
+                                    value.translation.height,
+                                    value.predictedEndTranslation.height
+                                )
+                            }
+
+                            AmberDuetSlidingPanels(selection: composerState.activeDuetTab) { tab in
+                                if tab == .tasks {
+                                    AmberDuetTaskCenterCard(
+                                        gateway: MacGatewayStore.shared,
+                                        subAgentStore: activityStore,
+                                        hubStore: AmberHubStore.shared,
+                                        onOpenTask: { task in
+                                            composerState.activeDuetTab = .chat
+                                            openUnifiedTask(task)
+                                        },
+                                        onFollowupTask: { task in
+                                            withAnimation(.snappy(duration: 0.22)) {
+                                                followupTaskInChat(task)
+                                            }
+                                        },
+                                        onOpenConversation: { convId in
+                                            composerState.activeDuetTab = .chat
                                             if MacGatewayStore.shared.isCloudMainDialogueSelected {
                                                 MacGatewayStore.shared.setCloudMainDialogueSelected(false)
                                             }
-                                            if composerState.activeDuetTab != .chat {
-                                                selectDuetTab(.chat)
+                                            Task { @MainActor in
+                                                _ = await openSubAgentSourceConversation(convId)
                                             }
-                                            MacGatewayStore.shared.composerExecutionTarget = target
-                                            composerState.unifiedMacFollowupWorkItemId = nil
-                                            composerState.unifiedFollowupTargetRole = nil
-                                            composerState.cloudDialogueErrorMessage = nil
-                                        }
-                                        if let role = target.endpointRole {
-                                            let slot = MacGatewayStore.shared.slot(for: role)
-                                            if slot.isReachable == nil {
-                                                Task { @MainActor in
-                                                    await slot.refresh(role: role)
-                                                }
+                                        },
+                                        onDelegateSuggestion: { prompt in
+                                            await delegatePromptToMainChat(prompt)
+                                        },
+                                        onDismissPanel: {
+                                            withAnimation(.snappy(duration: 0.22)) {
+                                                composerState.activeDuetTab = .chat
                                             }
-                                        }
-                                    },
-                                    onExitCloudMainDialogue: {
-                                        withAnimation(.snappy(duration: 0.24)) {
-                                            selectMainDialogueHost(useCloud: false)
-                                        }
-                                    },
-                                    onOpenMultiDeviceSettings: { tab in
-                                        multiDeviceSettingsInitialTab = tab
-                                        isPresentingCloudGatewaySettings = true
-                                    }
-                                )
-                                .padding(.horizontal, collapsesComposerForDuetPanel ? 18 : 0)
-                                .padding(.top, 8)
-                                .padding(.bottom, collapsesComposerForDuetPanel ? 16 : 0)
-                                .opacity(!collapsesComposerForDuetPanel && showsComposerMeta ? 0 : 1)
-                                .allowsHitTesting(collapsesComposerForDuetPanel || !showsComposerMeta)
-                                .accessibilityHidden(!collapsesComposerForDuetPanel && showsComposerMeta)
-                                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showsComposerMeta)
+                                        },
+                                        onHeaderDragChanged: handleHeaderDragChanged,
+                                        onHeaderDragEnded: handleHeaderDragEnded
+                                    )
+                                    .equatable()
+                                    .transition(
+                                        AmberDuetPanelTransitionPolicy.transition(
+                                            for: .tasks,
+                                            reduceMotion: reduceMotion
+                                        )
+                                    )
+                                    .zIndex(0)
+                                } else if tab == .hubs {
+                                    PersonalNotesWallPanel(
+                                        notesStore: AgentNotesStore.shared,
+                                        gateway: MacGatewayStore.shared,
+                                        agentSoulStore: AgentSoulStore.shared,
+                                        specialistBotStore: SpecialistBotStore.shared,
+                                        onContinueInChat: { entry in
+                                            withAnimation(.snappy(duration: 0.22)) {
+                                                continueNoteInChat(entry)
+                                            }
+                                        },
+                                        onOpenProactiveSettings: {
+                                            composerState.activeDuetTab = .chat
+                                            router.navigate(to: .proactiveAutomationSettings)
+                                        },
+                                        onDismissPanel: {
+                                            withAnimation(.snappy(duration: 0.22)) {
+                                                composerState.activeDuetTab = .chat
+                                            }
+                                        },
+                                        onHeaderDragChanged: handleHeaderDragChanged,
+                                        onHeaderDragEnded: handleHeaderDragEnded
+                                    )
+                                    .equatable()
+                                    .transition(
+                                        AmberDuetPanelTransitionPolicy.transition(
+                                            for: .hubs,
+                                            reduceMotion: reduceMotion
+                                        )
+                                    )
+                                    .zIndex(1)
+                                }
                             }
-                            .padding(.top, collapsesComposerForDuetPanel ? -66 : 0)
+                            .padding(.bottom, 64)
+                            .frame(maxWidth: .infinity)
+                            .frame(maxHeight: panelHeight, alignment: .top)
+                            .background {
+                                #if DEBUG
+                                if ChatTopBarLayout.onPanelFrameForTesting != nil {
+                                    Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                                        ChatTopBarLayout.onPanelFrameForTesting?($0)
+                                    }
+                                }
+                                #endif
+                            }
+                            .clipShape(panelShape)
+                            .background(AmberTheme.background, in: panelShape)
+                            .overlay {
+                                // The dock continues into the safe area; its lower edge is open.
+                                panelShape.stroke(AmberTheme.border, lineWidth: 0.8)
+                                    .mask { Rectangle().padding(.bottom, 0.8) }
+                                    .allowsHitTesting(false)
+                            }
+                            .modifier(
+                                AmberInlinePanelDragCallbacksHost(
+                                    onChanged: handlePanelDragTranslationChanged,
+                                    onEnded: handlePanelDragTranslationEnded,
+                                    onCancelled: handlePanelDragCancelled
+                                )
+                            )
                         }
+                        .padding(.bottom, -66)
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                        .zIndex(1)
+                    }
                 }
+                .zIndex(0)
+
+                ZStack(alignment: .center) {
+                    if !collapsesComposerForDuetPanel {
+                        AmberGlassGroup(spacing: 8) {
+                            HStack {
+                                Button {
+                                    openComposerModelSheet()
+                                } label: {
+                                    Text(composerModelLabel)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(AmberTheme.foreground2)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 12)
+                                        .frame(height: 30)
+                                        .composerDockGlass(cornerRadius: 15)
+                                }
+                                .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.96, haptic: .selection))
+                                .disabled(!composerModelPickerEnabled)
+                                .frame(minHeight: 44)
+                                .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                                .accessibilityLabel(composerModelPickerEnabled ? "切换模型，当前 \(composerModelLabel)" : "当前目标模型 \(composerModelLabel)")
+
+                                Spacer()
+
+                                HStack(spacing: 8) {
+                                    ComposerIconButton(
+                                        koboyo: .solidThoughtCloud,
+                                        accessibilityLabel: "设置思考等级",
+                                        size: 34,
+                                        symbolSize: 15
+                                    ) {
+                                        toggleComposerPanel(.thinking)
+                                    }
+                                    .accessibilityValue(reasoningAccessibilityValue)
+                                    .popover(isPresented: popoverBinding(for: .thinking), arrowEdge: .bottom) {
+                                        ComposerThinkingPanel(
+                                            selectedOption: selectedReasoningBinding,
+                                            options: availableReasoningOptions,
+                                            isAvailable: reasoningIsAvailable
+                                        ) { _ in composerState.activeComposerPanel = nil }
+                                        .presentationCompactAdaptation(.popover)
+                                        .presentationCornerRadius(16)
+                                    }
+
+                                    ChatContextControl(
+                                        viewModel: viewModel,
+                                        isPresented: popoverBinding(for: .context),
+                                        jevSummaryRunId: jevSummaryRunId,
+                                        onOpen: { toggleComposerPanel(.context) }
+                                    )
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 2)
+                        .padding(.top, 10)
+                        .opacity(showsComposerMeta ? 1 : 0)
+                        .allowsHitTesting(showsComposerMeta)
+                        .accessibilityHidden(!showsComposerMeta)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showsComposerMeta)
+                    }
+
+                    AmberDuetBottomSwitcher(
+                        selectedTab: composerState.activeDuetTab,
+                        gateway: MacGatewayStore.shared,
+                        subAgentStore: activityStore,
+                        hubStore: AmberHubStore.shared,
+                        onSelectTab: { tab in
+                            animateDuetTabSelection(tab)
+                        },
+                        onOpenTasks: {
+                            animateDuetTabSelection(.tasks)
+                        },
+                        onOpenWorkspace: {
+                            animateDuetTabSelection(.hubs)
+                        },
+                        selectedExecutionTarget: effectiveExecutionTarget,
+                        onSelectExecutionTarget: { target in
+                            // Local Specialist Bots always execute locally without overwriting
+                            // the main persona's persisted Cloud/Mac host choice.
+                            guard activeSpecialistBot == nil else { return }
+                            withAnimation(.snappy(duration: 0.2)) {
+                                if MacGatewayStore.shared.isCloudMainDialogueSelected {
+                                    MacGatewayStore.shared.setCloudMainDialogueSelected(false)
+                                }
+                                if composerState.activeDuetTab != .chat {
+                                    selectDuetTab(.chat)
+                                }
+                                MacGatewayStore.shared.composerExecutionTarget = target
+                                composerState.unifiedMacFollowupWorkItemId = nil
+                                composerState.unifiedFollowupTargetRole = nil
+                                composerState.cloudDialogueErrorMessage = nil
+                            }
+                            if let role = target.endpointRole {
+                                let slot = MacGatewayStore.shared.slot(for: role)
+                                if slot.isReachable == nil {
+                                    Task { @MainActor in
+                                        await slot.refresh(role: role)
+                                    }
+                                }
+                            }
+                        },
+                        onExitCloudMainDialogue: {
+                            withAnimation(.snappy(duration: 0.24)) {
+                                selectMainDialogueHost(useCloud: false)
+                            }
+                        },
+                        onOpenMultiDeviceSettings: { tab in
+                            multiDeviceSettingsInitialTab = tab
+                            isPresentingCloudGatewaySettings = true
+                        }
+                    )
+                    .padding(.top, 8)
+                    .opacity(!collapsesComposerForDuetPanel && showsComposerMeta ? 0 : 1)
+                    .allowsHitTesting(collapsesComposerForDuetPanel || !showsComposerMeta)
+                    .accessibilityHidden(!collapsesComposerForDuetPanel && showsComposerMeta)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showsComposerMeta)
+                }
+                .padding(.horizontal, ChatLayout.contentHorizontalInset)
+                .padding(.bottom, 16)
+                .zIndex(1)
             }
             .fixedSize(horizontal: false, vertical: viewModel.pendingWebMountApproval?.siteMemoryChanges != nil)
             .frame(height: collapsesComposerForSiteMemoryApproval ? 0 : nil, alignment: .top)
@@ -674,12 +676,13 @@ extension ChatView {
             .accessibilityHidden(collapsesComposerForSiteMemoryApproval)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                 guard viewModel.hasPendingUserGate else { return }
-                if abs(composerState.composerAuxiliaryHeight - height) > 0.5 { composerState.composerAuxiliaryHeight = height }
+                let auxiliaryHeight = max(0, height - 16)
+                if abs(composerState.composerAuxiliaryHeight - auxiliaryHeight) > 0.5 {
+                    composerState.composerAuxiliaryHeight = auxiliaryHeight
+                }
             }
         }
-        .padding(.horizontal, collapsesComposerForDuetPanel ? 0 : ChatLayout.contentHorizontalInset)
-        .padding(.top, collapsesComposerForDuetPanel ? 0 : (composerState.isSubAgentBarVisible ? 4 : 8))
-        .padding(.bottom, collapsesComposerForDuetPanel ? 0 : 16)
+        .padding(.bottom, collapsesComposerForSiteMemoryApproval ? 16 : 0)
         // Budget the panel and its mode bar together so the bottom inset cannot squeeze the top chrome.
         .frame(maxHeight: inlineDuetPanelMaximumHeight, alignment: .bottom)
         .background(alignment: .bottom) {
