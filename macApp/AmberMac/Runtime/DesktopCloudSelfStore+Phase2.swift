@@ -188,7 +188,7 @@ extension DesktopCloudSelfStore {
                 )
             }
 
-        case "approval.resolved":
+        case "approval.resolved", "approval.status_synced":
             guard let resolved = try? decoder.decode(DesktopSSEApprovalResolvedPayload.self, from: payloadData) else { return }
             approvalRefreshGeneration += 1
             pendingCrossDeviceApprovals.removeAll { $0.id == resolved.id }
@@ -198,9 +198,10 @@ extension DesktopCloudSelfStore {
             default: .failed
             }
             await activeCrossDeviceCardStatusUpdater?("approval:\(resolved.id)", mappedStatus)
-            // H-03: Status-only owner sync echoes only update UI state / collapse inbox cards;
+            // H-03: `approval.status_synced` and status-only/localSync echoes only update UI state / collapse inbox cards;
             // they must never resume a locally waiting approval.
-            if !resolved.isStatusOnlySync {
+            let isStatusOnly = eventType == "approval.status_synced" || resolved.isStatusOnlySync
+            if !isStatusOnly {
                 _ = await macCloudBridge?.applyCloudApprovalResolution(resolved)
             }
 
