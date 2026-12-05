@@ -242,6 +242,7 @@ data class PushMessagePayload(
     val relayId: String? = null,
     val conversationId: String? = null,
     val isTest: Boolean = false,
+    val roundtripId: String? = null,
 )
 
 fun interface PushSender {
@@ -800,9 +801,7 @@ class CloudGatewayState(
                 }
         }
         if (targets.isEmpty()) return
-        val isReturnResult = item.kind == HandoffStore.KIND_RETURN_RESULT
-        val title = CredentialRedactor.redact("来自 ${item.sourceDeviceName} 的对话接力").take(80)
-        val body = if (isReturnResult) "对方已返回处理结果，点击查看" else "点击继续对话"
+        val (title, body) = handoffPushTitleAndBody(item)
         val attemptedTokens = ConcurrentHashMap.newKeySet<String>()
         withTimeoutOrNull(10_000L) {
             coroutineScope {
@@ -831,6 +830,7 @@ class CloudGatewayState(
                             handoffId = item.id,
                             handoffKind = item.kind,
                             conversationId = item.targetConversationId ?: item.sourceConversationId,
+                            roundtripId = item.roundtripId,
                         )
                         if (sendPush(payload).isFailure) {
                             recordAudit("handoff-wakeup-push-failed", mapOf("device" to fresh.id, "handoffId" to item.id))
@@ -995,8 +995,17 @@ class CloudGatewayState(
         )
     }
 
+    private fun handoffPushTitleAndBody(handoff: HandoffItem): Pair<String, String> = when {
+        handoff.kind == HandoffStore.KIND_RETURN_RESULT ->
+            CredentialRedactor.redact("来自 ${handoff.sourceDeviceName} 的回复").take(80) to "已带回原对话，点击查看"
+        handoff.autoReturn ->
+            CredentialRedactor.redact("来自 ${handoff.sourceDeviceName} 的消息").take(80) to "点击查看并自动回复"
+        else ->
+            CredentialRedactor.redact("来自 ${handoff.sourceDeviceName} 的对话接力").take(80) to "点击继续对话"
+    }
+
     /**
-     * Zero-body push payload for cross-device handoff (§2.3).
+     * Zero-body push payload for cross-device handoff (§2.3 / §3.3).
      * Strictly excludes summary, message text, pendingTask, and attachments.
      */
     fun buildHandoffPushPayload(
@@ -1004,13 +1013,13 @@ class CloudGatewayState(
         handoff: HandoffItem,
     ): PushMessagePayload? {
         val (provider, pushToken) = device.pushRegistration() ?: return null
-        val isReturnResult = handoff.kind == HandoffStore.KIND_RETURN_RESULT
+        val (title, body) = handoffPushTitleAndBody(handoff)
         return PushMessagePayload(
             deviceId = device.id,
             platform = device.platform,
             pushToken = pushToken,
-            title = "来自 ${handoff.sourceDeviceName} 的对话接力",
-            body = if (isReturnResult) "对方已返回处理结果，点击查看" else "点击继续对话",
+            title = title,
+            body = body,
             highRisk = false,
             deepLink = "amber://handoff/${handoff.id}",
             interruptionLevel = "active",
@@ -1021,6 +1030,7 @@ class CloudGatewayState(
             handoffId = handoff.id,
             handoffKind = handoff.kind,
             conversationId = handoff.targetConversationId ?: handoff.sourceConversationId,
+            roundtripId = handoff.roundtripId,
         )
     }
 

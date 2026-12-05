@@ -244,6 +244,7 @@ class ApnsPushSender(
             return compactJson.encodeToString(JsonObject.serializer(), buildJsonObject {
                 putJsonObject("aps") { put("content-available", 1) }
                 put("type", "handoff")
+                payload.roundtripId?.takeIf { it.isNotBlank() }?.let { put("roundtripId", it) }
             })
         }
         val isPassive = interruptionLevel == "passive"
@@ -277,6 +278,7 @@ class ApnsPushSender(
             payload.approvalId?.takeIf { it.isNotBlank() }?.let { put("approvalId", it) }
             payload.handoffId?.takeIf { it.isNotBlank() }?.let { put("handoffId", it) }
             payload.handoffKind?.takeIf { it.isNotBlank() }?.let { put("handoffKind", it) }
+            payload.roundtripId?.takeIf { it.isNotBlank() }?.let { put("roundtripId", it) }
             payload.relayId?.takeIf { it.isNotBlank() }?.let { put("relayId", it) }
             payload.conversationId?.takeIf { it.isNotBlank() }?.let { put("conversationId", it) }
             if (payload.highRisk) {

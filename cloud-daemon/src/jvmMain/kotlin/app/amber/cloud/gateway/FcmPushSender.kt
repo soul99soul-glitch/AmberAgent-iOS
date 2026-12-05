@@ -266,6 +266,7 @@ class FcmPushSender(
                     payload.approvalId?.takeIf { it.isNotBlank() }?.let { put("approval_id", it) }
                     payload.handoffId?.takeIf { it.isNotBlank() }?.let { put("handoff_id", it) }
                     payload.handoffKind?.takeIf { it.isNotBlank() }?.let { put("handoff_kind", it) }
+                    payload.roundtripId?.takeIf { it.isNotBlank() }?.let { put("roundtrip_id", it) }
                     payload.relayId?.takeIf { it.isNotBlank() }?.let { put("relay_id", it) }
                     payload.conversationId?.takeIf { it.isNotBlank() }?.let { put("conversation_id", it) }
                     payload.workItemId?.takeIf { it.isNotBlank() }?.let { put("work_item_id", it) }

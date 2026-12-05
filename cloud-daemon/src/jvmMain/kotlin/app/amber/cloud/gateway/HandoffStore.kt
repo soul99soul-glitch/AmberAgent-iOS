@@ -68,6 +68,8 @@ data class HandoffCreateRequest(
     val targetDeviceId: String? = null,
     val targetPlatform: String? = null,
     val continuity: HandoffContinuityPacket? = null,
+    val roundtripId: String? = null,
+    val autoReturn: Boolean = false,
 )
 
 @Serializable
@@ -92,6 +94,8 @@ data class HandoffItem(
     val createdAtMs: Long,
     val expiresAtMs: Long,
     val continuity: HandoffContinuityPacket? = null,
+    val roundtripId: String? = null,
+    val autoReturn: Boolean = false,
 )
 
 @Serializable
@@ -142,13 +146,23 @@ class HandoffStore(
         }
         val usesContractFields = request.sourceConversationId != null || request.sourceDeviceName != null ||
             request.messages != null || request.pendingTask != null ||
-            request.kind != null || request.targetConversationId != null
+            request.kind != null || request.targetConversationId != null ||
+            request.roundtripId != null || request.autoReturn
         val summaryLimit = if (usesContractFields) MAX_CONTRACT_SUMMARY_CHARS else MAX_SUMMARY_CHARS
         val summary = redactContinuityText(request.summary).trim().take(summaryLimit)
             .ifEmpty { sanitizedContinuity?.whatJustHappened?.take(summaryLimit).orEmpty() }
         if (summary.isEmpty()) {
             return HandoffCreateOutcome.Invalid(400, "empty_handoff_summary")
         }
+        val rawRoundtripId = request.roundtripId
+        if (rawRoundtripId != null && rawRoundtripId.hasControlCharacters()) {
+            return HandoffCreateOutcome.Invalid(400, "invalid_roundtrip_id")
+        }
+        val roundtripId = rawRoundtripId?.trim()?.takeIf { it.isNotEmpty() }
+        if (roundtripId != null && roundtripId.length > 128) {
+            return HandoffCreateOutcome.Invalid(400, "invalid_roundtrip_id")
+        }
+        val autoReturn = if (kind == KIND_RETURN_RESULT) false else request.autoReturn
         val targetDeviceId = request.targetDeviceId?.trim()?.takeIf { it.isNotEmpty() }
         if (targetDeviceId != null && (targetDeviceId.length > 128 || targetDeviceId.hasControlCharacters())) {
             return HandoffCreateOutcome.Invalid(400, "invalid_target_device")
@@ -167,6 +181,15 @@ class HandoffStore(
         }
         val legacyConversationId = request.conversationId?.let { sanitizeHandoffText(it, 128) }?.takeIf { it.isNotEmpty() }
         val explicitSourceConversationId = request.sourceConversationId?.let { sanitizeHandoffText(it, 128) }?.takeIf { it.isNotEmpty() }
+        val resolvedSourceConversationId = explicitSourceConversationId ?: legacyConversationId
+        if (kind == KIND_CONTINUE && autoReturn) {
+            if (targetDeviceId == null) {
+                return HandoffCreateOutcome.Invalid(400, "missing_roundtrip_target")
+            }
+            if (resolvedSourceConversationId == null) {
+                return HandoffCreateOutcome.Invalid(400, "missing_roundtrip_source")
+            }
+        }
         val sourceDeviceName = request.sourceDeviceName?.let { sanitizeHandoffText(it, 64, singleLine = true) }
             ?.takeIf { it.isNotEmpty() }
             ?: sanitizeHandoffText(device.name, 64, singleLine = true).ifEmpty { device.id }
@@ -244,7 +267,7 @@ class HandoffStore(
             id = generateId(),
             kind = kind,
             conversationId = legacyConversationId ?: explicitSourceConversationId,
-            sourceConversationId = explicitSourceConversationId ?: legacyConversationId,
+            sourceConversationId = resolvedSourceConversationId,
             targetConversationId = targetConversationId,
             workItemId = workItemId,
             host = host,
@@ -264,6 +287,8 @@ class HandoffStore(
             createdAtMs = now,
             expiresAtMs = now + ttlSeconds * 1_000L,
             continuity = sanitizedContinuity,
+            roundtripId = roundtripId,
+            autoReturn = autoReturn,
         )
 
         synchronized(lock) {

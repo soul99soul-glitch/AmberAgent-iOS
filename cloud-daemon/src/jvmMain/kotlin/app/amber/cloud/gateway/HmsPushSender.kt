@@ -188,6 +188,7 @@ class HmsPushSender(
             payload.approvalId?.takeIf { it.isNotBlank() }?.let { put("approvalId", it) }
             payload.handoffId?.takeIf { it.isNotBlank() }?.let { put("handoffId", it) }
             payload.handoffKind?.takeIf { it.isNotBlank() }?.let { put("handoffKind", it) }
+            payload.roundtripId?.takeIf { it.isNotBlank() }?.let { put("roundtripId", it) }
             payload.relayId?.takeIf { it.isNotBlank() }?.let { put("relayId", it) }
             payload.conversationId?.takeIf { it.isNotBlank() }?.let { put("conversationId", it) }
             payload.workItemId?.takeIf { it.isNotBlank() }?.let { put("workItemId", it) }
