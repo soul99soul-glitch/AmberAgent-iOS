@@ -114,24 +114,26 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
             createdAtMs: 5_000,
             expiresAtMs: 9_999_999_999_000
         )
-        let startedConvID = await workspace.startConversationFromHandoff(incoming)
-        let newConvID = try XCTUnwrap(startedConvID)
-        let pointer = try XCTUnwrap(workspace.handoffSourcePointer(for: newConvID))
+        let startedConvID = await workspace.continueFromHandoffInCurrentConversation(incoming, autoGreet: false)
+        let activeConvID = try XCTUnwrap(startedConvID)
+        XCTAssertEqual(activeConvID, origConv.id, "Explicit handoff must continue inside the current conversation")
+        let pointer = try XCTUnwrap(workspace.handoffSourcePointer(for: activeConvID))
         XCTAssertEqual(pointer.sourceDeviceId, "ios-1")
         XCTAssertEqual(pointer.sourceDeviceName, "iPhone 18 Pro")
         XCTAssertEqual(pointer.sourceConversationId, origConv.id.uuidString.lowercased())
 
-        let imported = try XCTUnwrap(workspace.conversations.first { $0.id == newConvID }).messages
+        let imported = try XCTUnwrap(workspace.conversations.first { $0.id == activeConvID }).messages
+        XCTAssertEqual(imported.last?.crossDeviceCard?.cardId, "handoff:continued:hoff-cont-1")
         XCTAssertTrue(pointer.resultMessages(in: imported).isEmpty)
         let afterImport = imported + [DesktopMessage(role: .user, text: "继续处理", state: .complete),
                                      DesktopMessage(role: .assistant, text: "已整理", state: .complete)]
         XCTAssertEqual(pointer.resultMessages(in: afterImport).map(\.text), ["已整理"])
 
-        // Incoming return_result writes CrossDeviceCard(kind: .result) into origConv
+        // Incoming return_result writes an attributed normal assistant message directly into origConv
         let returned = DesktopUnifiedHandoffItem(
             id: "hoff-ret-1",
             kind: "return_result",
-            sourceConversationId: newConvID.uuidString.lowercased(),
+            sourceConversationId: activeConvID.uuidString.lowercased(),
             targetConversationId: origConv.id.uuidString.lowercased(),
             title: "合同分析结果",
             summary: "发现 3 处违约条款需修改",
@@ -149,13 +151,14 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         orphan.targetConversationId = UUID().uuidString
         let appliedOrphan = await workspace.applyReturnResultHandoff(orphan)
         XCTAssertFalse(appliedOrphan)
-        XCTAssertEqual(workspace.selectedID, newConvID)
+        XCTAssertEqual(workspace.selectedID, activeConvID)
         let updatedOrig = try XCTUnwrap(workspace.conversations.first(where: { $0.id == origConv.id }))
-        let card = try XCTUnwrap(updatedOrig.messages.last?.crossDeviceCard)
-        XCTAssertEqual(card.kind, .result)
-        XCTAssertEqual(card.cardId, "handoff:return:hoff-ret-1")
-        XCTAssertEqual(card.payload.summary, "发现 3 处违约条款需修改")
-        XCTAssertTrue(updatedOrig.messages.last?.text.contains("详细条款修改建议已整理完毕") == true)
+        let returnedMsg = try XCTUnwrap(updatedOrig.messages.last)
+        XCTAssertNil(returnedMsg.crossDeviceCard, "Human-readable return_result writes a normal assistant message")
+        XCTAssertEqual(returnedMsg.role, .assistant)
+        XCTAssertEqual(returnedMsg.remoteSourceLabel, "Mac Studio")
+        XCTAssertEqual(returnedMsg.remoteResultID, "handoff:return:hoff-ret-1")
+        XCTAssertTrue(returnedMsg.text.contains("详细条款修改建议已整理完毕"))
     }
 
     // MARK: - 2. §2 B SSE Parser, Backoff, Event Dispatch & Zero-Body Local Notifications

@@ -621,10 +621,14 @@ private struct DesktopMessageRow: View, Equatable {
 
     private var roleTitle: String {
         switch message.role {
-        case .user: settings.userDisplayName
-        case .assistant: assistantDisplayName
-        case .system: "系统"
-        case .tool: "工具"
+        case .user: return settings.userDisplayName
+        case .assistant:
+            if let source = message.remoteSourceLabel, !source.isEmpty {
+                return "\(assistantDisplayName) · \(source)"
+            }
+            return assistantDisplayName
+        case .system: return "系统"
+        case .tool: return "工具"
         }
     }
 

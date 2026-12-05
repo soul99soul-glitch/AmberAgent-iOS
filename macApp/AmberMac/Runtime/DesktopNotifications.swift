@@ -15,12 +15,16 @@ enum DesktopNotificationAction {
 
     static func approvalIdentifier(runID: UUID) -> String { "amber.approval." + runID.uuidString.lowercased() }
 
-    /// Body text for an approval prompt: tool name plus a whitespace-collapsed argument excerpt (≤ 120 characters).
+    /// Body text for an approval prompt in plain human language (no raw tool name or raw JSON).
     static func approvalBody(_ approval: DesktopToolApproval) -> String {
-        let collapsed = approval.arguments.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        let excerpt = collapsed.count > 120 ? String(collapsed.prefix(119)) + "…" : collapsed
+        let title = DesktopToolHumanDetailFormatter.humanTitle(for: approval.name, arguments: approval.arguments)
         let risk = DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3 ? "（高风险，请打开 Amber 核对后批准）" : ""
-        return "工具：\(approval.name)\(risk)" + (excerpt.isEmpty || excerpt == "{}" ? "" : "\n参数：\(excerpt)")
+        let details = DesktopToolHumanDetailFormatter.humanDetailItems(for: approval.name, arguments: approval.arguments)
+            .prefix(2)
+            .map { "\($0.label)：\($0.value)" }
+            .joined(separator: " · ")
+        let excerpt = details.count > 120 ? String(details.prefix(119)) + "…" : details
+        return "\(title)\(risk)" + (excerpt.isEmpty ? "" : "\n\(excerpt)")
     }
 }
 

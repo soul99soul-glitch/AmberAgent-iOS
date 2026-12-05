@@ -331,6 +331,100 @@ enum DesktopToolRegistry {
         "memory_write",
     ]
 
+    /// The 7 cross-device tools eligible for unattended auto-approval ONLY in full autonomous mode
+    /// (`autoApproveHighRisk == true` in an interactive user turn) when targeting the user's own paired devices.
+    /// Aligns with Android commit `5222eb301`. Cautious mode, standard mode, and unattended/scheduled runs stay gated.
+    static let fullAutonomousCrossDeviceTools: Set<String> = [
+        CrossDeviceToolNames.deviceCall,
+        CrossDeviceToolNames.deviceScreenSnapshot,
+        DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
+        CrossDeviceToolNames.deviceSendFile,
+        CrossDeviceToolNames.handoffToDevice,
+        CrossDeviceToolNames.delegateTo,
+        CrossDeviceToolNames.relaySendToDevice
+    ]
+
+    static func shouldAutoApproveCrossDeviceTool(
+        name: String,
+        arguments: String,
+        isFullAutonomousInteractive: Bool,
+        pairedDeviceIDs: Set<String>,
+        resolvedTargetDeviceId: String? = nil,
+        resolvedTargetConversationId: String? = nil
+    ) -> Bool {
+        guard isFullAutonomousInteractive,
+              fullAutonomousCrossDeviceTools.contains(name) else {
+            return false
+        }
+        return isPairedCrossDeviceTarget(
+            name: name,
+            arguments: arguments,
+            pairedDeviceIDs: pairedDeviceIDs,
+            resolvedTargetDeviceId: resolvedTargetDeviceId,
+            resolvedTargetConversationId: resolvedTargetConversationId
+        )
+    }
+
+    static func isPairedCrossDeviceTarget(
+        name: String,
+        arguments: String,
+        pairedDeviceIDs: Set<String>,
+        resolvedTargetDeviceId: String? = nil,
+        resolvedTargetConversationId: String? = nil
+    ) -> Bool {
+        let obj = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] ?? [:]
+        func optStr(_ keys: String...) -> String? {
+            keys.lazy.compactMap { (obj[$0] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+        }
+        func isKnownPairedDevice(_ id: String) -> Bool {
+            pairedDeviceIDs.isEmpty || pairedDeviceIDs.contains(id)
+        }
+        let validPlatforms: Set<String> = ["ios", "macos", "android", "harmony", "harmonyos", "watchos"]
+
+        switch name {
+        case CrossDeviceToolNames.relaySendToDevice:
+            if let explicitId = optStr("deviceId", "targetDeviceId", "target_device_id") {
+                return isKnownPairedDevice(explicitId)
+            }
+            if let rawPlatform = optStr("targetPlatform", "target_platform")?.lowercased() {
+                return validPlatforms.contains(rawPlatform)
+            }
+            return true
+
+        case CrossDeviceToolNames.delegateTo:
+            let target = optStr("target")?.lowercased()
+            return target == "mac" || target == "cloud"
+
+        case CrossDeviceToolNames.deviceCall, CrossDeviceToolNames.deviceSendFile:
+            guard let deviceId = optStr("deviceId") else { return false }
+            return isKnownPairedDevice(deviceId)
+
+        case CrossDeviceToolNames.handoffToDevice:
+            let kind = optStr("kind")?.lowercased()
+            if kind == DesktopHandoffKind.returnResult.rawValue {
+                if let resolvedTargetDeviceId, !resolvedTargetDeviceId.isEmpty {
+                    let hasOriginConv = resolvedTargetConversationId?.isEmpty == false
+                    return hasOriginConv && isKnownPairedDevice(resolvedTargetDeviceId)
+                }
+                return true
+            }
+            guard let targetId = optStr("deviceId") ?? resolvedTargetDeviceId, !targetId.isEmpty else {
+                return false
+            }
+            return isKnownPairedDevice(targetId)
+
+        case CrossDeviceToolNames.deviceScreenSnapshot, DesktopCrossDevicePhase2ToolNames.deviceScreenRecord:
+            if let deviceId = optStr("deviceId") {
+                return isKnownPairedDevice(deviceId)
+            }
+            return true
+
+        default:
+            return false
+        }
+    }
+
     /// Static L1/L2/L3 risk table. Unknown tools fail closed to L3.
     static func riskLevel(for name: String, arguments: String = "{}", pluginEffect: ((String) -> DesktopToolEffect)? = nil) -> DesktopToolRiskLevel {
         if isHighRisk(name) || alwaysAsks(name) {

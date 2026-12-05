@@ -423,26 +423,6 @@ import Foundation
                 guard let created = await createPhase2ConversationHandoff(phase2Req) else {
                     return encodeResult(["ok": false, "error": "handoff_failed", "message": "暂时无法发起对话接力，请确认已连接 Amber 云端"])
                 }
-                let targetName = targetDeviceId.flatMap { id in
-                    pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
-                } ?? "其他设备"
-                let card = CrossDeviceCard(
-                    kind: .handoff,
-                    cardId: "handoff:out:\(created.id)",
-                    sourceDeviceId: targetDeviceId ?? "",
-                    sourceDeviceName: targetName,
-                    title: handoffKind == .returnResult ? "已将结果带回 \(targetName)" : baseRequest.title,
-                    status: .done,
-                    createdAt: created.createdAtMs,
-                    payload: CrossDeviceCardPayload(
-                        summary: baseRequest.summary,
-                        handoffId: created.id,
-                        direction: "out",
-                        messageCount: baseRequest.messages.count,
-                        pendingTask: baseRequest.pendingTask
-                    )
-                )
-                _ = await resolvedInserter?(card, conversationId)
                 return encodeResult(["handoffId": created.id, "kind": handoffKind.rawValue])
 
             case CrossDeviceToolNames.delegateTo:
@@ -477,30 +457,13 @@ import Foundation
                 }
                 switch execOutcome {
                 case .success(let outcome):
-                    let card = CrossDeviceCard(
-                        kind: .result,
-                        cardId: "result:\(rawTarget):\(requestId)",
-                        sourceDeviceId: rawTarget,
-                        sourceDeviceName: targetLabel,
-                        title: String(task.prefix(60)),
-                        status: outcome.status,
-                        createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
-                        payload: CrossDeviceCardPayload(
-                            targetLabel: targetLabel,
-                            summary: outcome.summary,
-                            detailText: outcome.detailText,
-                            attachments: outcome.attachments.isEmpty ? nil : outcome.attachments
-                        )
-                    )
-                    _ = await resolvedInserter?(card, conversationId)
                     return encodeResult([
                         "ok": outcome.status != .failed,
                         "target": rawTarget,
                         "status": outcome.status.rawValue,
                         "summary": outcome.summary,
                         "detailText": outcome.detailText,
-                        "workItemId": "",
-                        "cardId": card.cardId
+                        "workItemId": ""
                     ])
                 case .failure(let err):
                     return encodeResult(["ok": false, "error": "delegate_failed", "message": err.localizedDescription])
@@ -705,7 +668,8 @@ import Foundation
     }
 
     func pollDelegatedResults() async {
-        guard !delegatedResultsPollInFlight, let inserter = activeCrossDeviceCardInserter else { return }
+        guard !delegatedResultsPollInFlight,
+              activeRemoteAssistantMessageInserter != nil || activeCrossDeviceCardInserter != nil else { return }
         delegatedResultsPollInFlight = true
         defer { delegatedResultsPollInFlight = false }
         let key = pendingDelegationsKey
@@ -742,14 +706,53 @@ import Foundation
                     .init(name: $0.filename ?? "附件", mimeType: $0.mimeType, sizeBytes: $0.byteSize, relayId: $0.relayId)
                 }
             }
-            let summary = detail.isEmpty ? (attachments.isEmpty ? "执行已结束" : "已返回附件") : String(detail.prefix(160))
-            let card = CrossDeviceCard(kind: .result, cardId: "result:\(pending.target):\(pending.requestId)",
-                sourceDeviceId: pending.target, sourceDeviceName: label, title: pending.title,
-                status: outcome == nil || outcome == "completed" ? .done : .failed,
-                createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
-                payload: .init(targetLabel: label, summary: summary, detailText: detail,
-                    attachments: attachments.isEmpty ? nil : attachments))
-            if await inserter(card, pending.conversationId) {
+            let resultID = "result:\(pending.target):\(pending.requestId)"
+            let inserted: Bool
+            if let messageInserter = activeRemoteAssistantMessageInserter {
+                var images: [DesktopMessageImage] = []
+                var fileLines: [String] = []
+                for att in attachments {
+                    var resolvedPath = att.localPath
+                    if (resolvedPath?.isEmpty ?? true), let relayId = att.relayId, !relayId.isEmpty,
+                       let client = activeCloudClient,
+                       let item = try? await client.getRelayItem(id: relayId) {
+                        let data = item.dataBase64.flatMap { Data(base64Encoded: $0) } ?? item.text.map { Data($0.utf8) }
+                        if let data, !data.isEmpty {
+                            let path = Self.persistCrossDeviceMedia(data: data, mimeType: item.mimeType, preferredName: att.name)
+                            if !path.isEmpty { resolvedPath = path }
+                        }
+                    }
+                    if att.mimeType.lowercased().hasPrefix("image/"), let path = resolvedPath, !path.isEmpty {
+                        images.append(DesktopMessageImage(url: path, name: att.name, title: att.name))
+                    } else if let path = resolvedPath, !path.isEmpty {
+                        fileLines.append("📎 \(att.name)（\(path)）")
+                    } else {
+                        fileLines.append("📎 \(att.name)")
+                    }
+                }
+                var body = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                if body.isEmpty {
+                    body = outcome == nil || outcome == "completed"
+                        ? (images.isEmpty && fileLines.isEmpty ? "已在\(label)完成处理。" : "已在\(label)完成处理，附带结果如下。")
+                        : "在\(label)执行未能完成。"
+                }
+                if !fileLines.isEmpty {
+                    body += "\n\n" + fileLines.joined(separator: "\n")
+                }
+                inserted = await messageInserter(resultID, label, body, images, pending.conversationId)
+            } else if let inserter = activeCrossDeviceCardInserter {
+                let summary = detail.isEmpty ? (attachments.isEmpty ? "执行已结束" : "已返回附件") : String(detail.prefix(160))
+                let card = CrossDeviceCard(kind: .result, cardId: resultID,
+                    sourceDeviceId: pending.target, sourceDeviceName: label, title: pending.title,
+                    status: outcome == nil || outcome == "completed" ? .done : .failed,
+                    createdAt: Int64(Date().timeIntervalSince1970 * 1_000),
+                    payload: .init(targetLabel: label, summary: summary, detailText: detail,
+                        attachments: attachments.isEmpty ? nil : attachments))
+                inserted = await inserter(card, pending.conversationId)
+            } else {
+                inserted = false
+            }
+            if inserted {
                 storeDelegation(nil, requestId: pending.requestId, key: key)
             }
         }

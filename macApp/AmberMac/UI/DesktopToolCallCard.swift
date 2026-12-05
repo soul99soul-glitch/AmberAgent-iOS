@@ -20,11 +20,9 @@ struct DesktopToolCallCard: View {
             forEachAudio(audios)
 
             if expanded {
+                let detailItems = DesktopToolHumanDetailFormatter.humanDetailItems(for: tool.name, arguments: tool.input)
+                let outputSummary = DesktopToolHumanDetailFormatter.humanOutputSummary(for: tool.name, output: tool.output)
                 VStack(alignment: .leading, spacing: 8) {
-                    if tool.name != VoiceCallTool.name {
-                        Text(tool.name).font(.system(size: 11, design: .monospaced)).foregroundStyle(DesktopTheme.inkTertiary)
-                            .textSelection(.enabled)
-                    }
                     if let pluginSummary = DesktopToolCallPreview.pluginSummary(for: tool) {
                         HStack(spacing: 8) {
                             Image(systemName: pluginSummary.symbol)
@@ -39,8 +37,30 @@ struct DesktopToolCallCard: View {
                         .padding(.vertical, 6)
                         .background(DesktopTheme.honeySoft, in: RoundedRectangle(cornerRadius: 7))
                     }
-                    section("参数", Self.prettyJSON(tool.input))
-                    if !tool.output.isEmpty { section("结果", Self.prettyJSON(tool.output)) }
+                    if !detailItems.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(Array(detailItems.enumerated()), id: \.offset) { _, item in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text(item.label)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(DesktopTheme.inkTertiary)
+                                        .frame(minWidth: 52, alignment: .leading)
+                                    Text(item.value)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(DesktopTheme.inkSecondary)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                    }
+                    if let outputSummary, !outputSummary.isEmpty {
+                        section("结果", outputSummary)
+                    } else if detailItems.isEmpty {
+                        Text(activity.summary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(DesktopTheme.inkSecondary)
+                    }
                 }
                 .padding(.leading, 12)
                 .padding(.vertical, 6)
@@ -109,7 +129,7 @@ struct DesktopToolCallCard: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
-            .help(tool.name == VoiceCallTool.name ? activity.title : tool.name)
+            .help(activity.summary)
             .accessibilityLabel("\(expanded ? "收起" : "展开")：\(activity.title)\(activity.detail.map { " " + $0 } ?? "")")
         }
 
@@ -128,7 +148,7 @@ struct DesktopToolCallCard: View {
             Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(DesktopTheme.inkTertiary)
             ScrollView(.vertical) {
                 Text(body.isEmpty ? "（空）" : body)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(.system(size: 12))
                     .foregroundStyle(DesktopTheme.inkSecondary)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -322,6 +342,8 @@ struct DesktopTurnToolProgressBar: View {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(progress.tools.enumerated()), id: \.element.id) { index, tool in
                         let activity = DesktopToolActivity(tool)
+                        let detailItems = DesktopToolHumanDetailFormatter.humanDetailItems(for: tool.name, arguments: tool.input)
+                        let outputSummary = DesktopToolHumanDetailFormatter.humanOutputSummary(for: tool.name, output: tool.output)
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 Text("\(index + 1).")
@@ -332,17 +354,18 @@ struct DesktopTurnToolProgressBar: View {
                                     .foregroundStyle(DesktopTheme.ink)
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
-                                if tool.name != VoiceCallTool.name {
-                                    Text(tool.name)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(DesktopTheme.inkTertiary)
-                                }
                             }
-                            if !tool.output.isEmpty {
-                                Text(DesktopToolCallCard.prettyJSON(tool.output))
-                                    .font(.system(size: 11, design: .monospaced))
+                            if !detailItems.isEmpty {
+                                Text(detailItems.prefix(2).map { "\($0.label)：\($0.value)" }.joined(separator: " · "))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(DesktopTheme.inkTertiary)
+                                    .lineLimit(2)
+                            }
+                            if let outputSummary, !outputSummary.isEmpty {
+                                Text(outputSummary)
+                                    .font(.system(size: 11.5))
                                     .foregroundStyle(DesktopTheme.inkSecondary)
-                                    .lineLimit(4)
+                                    .lineLimit(3)
                                     .textSelection(.enabled)
                             }
                         }

@@ -125,7 +125,7 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertEqual(updatedConv.messages.last?.crossDeviceCard, resultCard)
         XCTAssertTrue(updatedConv.messages.last?.text.contains("延迟 28ms") == true)
 
-        // 2) Accept incoming handoff -> opens a NEW local conversation with source title & injected messages (not draft!)
+        // 2) Accept incoming handoff -> continues in CURRENT local conversation with one-line marker + persistent continuity (not new conversation or draft!)
         let handoff = DesktopUnifiedHandoffItem(
             id: "hoff-ios-1",
             sourceConversationId: "ios-conv-1",
@@ -144,22 +144,27 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         )
         var expired = handoff
         expired.expiresAtMs = 1
-        let expiredID = await workspace.startConversationFromHandoff(expired)
+        let expiredID = await workspace.continueFromHandoffInCurrentConversation(expired, autoGreet: false)
         XCTAssertNil(expiredID)
         XCTAssertEqual(workspace.selectedID, mainID)
 
-        let acceptedID = await workspace.startConversationFromHandoff(handoff)
-        let newConvID = try XCTUnwrap(acceptedID)
-        XCTAssertNotEqual(newConvID, mainID)
-        XCTAssertEqual(workspace.selectedID, newConvID)
-        XCTAssertTrue(workspace.draft.isEmpty, "Handoff must create a real context conversation rather than pasting into draft")
+        let acceptedID = await workspace.continueFromHandoffInCurrentConversation(handoff, autoGreet: false)
+        let targetConvID = try XCTUnwrap(acceptedID)
+        XCTAssertEqual(targetConvID, mainID)
+        XCTAssertEqual(workspace.selectedID, mainID)
+        XCTAssertTrue(workspace.draft.isEmpty)
 
-        let handedOff = try XCTUnwrap(workspace.conversations.first(where: { $0.id == newConvID }))
-        XCTAssertTrue(handedOff.title.hasPrefix("从 iPhone 18 Pro 接力"))
-        XCTAssertEqual(handedOff.messages.first?.crossDeviceCard?.kind, .handoff)
-        XCTAssertTrue(handedOff.messages.contains(where: { $0.role == .user && $0.text == "先把四个端对齐" }))
-        XCTAssertTrue(handedOff.messages.contains(where: { $0.role == .assistant && $0.text == "好的，已按合同拆出 P0 清单" }))
-        XCTAssertTrue(handedOff.messages.contains(where: { $0.text.contains("跑完单测并提交") }))
+        let handedOff = try XCTUnwrap(workspace.conversations.first(where: { $0.id == mainID }))
+        let marker = try XCTUnwrap(handedOff.messages.last?.crossDeviceCard)
+        XCTAssertEqual(marker.kind, .handoff)
+        XCTAssertEqual(marker.cardId, "handoff:continued:hoff-ios-1")
+        XCTAssertEqual(marker.status, .done)
+        XCTAssertEqual(marker.payload.direction, "in")
+        XCTAssertFalse(handedOff.messages.contains(where: { $0.role == .user && $0.text == "先把四个端对齐" }))
+        let record = try XCTUnwrap(workspace.activeContinuityContext(for: mainID))
+        XCTAssertEqual(record.continuityId, "handoff:hoff-ios-1")
+        XCTAssertEqual(record.pendingTask, "跑完单测并提交")
+        XCTAssertEqual(record.recentMessages.count, 2)
     }
 
     func testCrossDevicePrivacyGatesCoverAliasesAndRemoteScreenArguments() {
