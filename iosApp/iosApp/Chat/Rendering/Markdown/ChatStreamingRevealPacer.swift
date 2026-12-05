@@ -1327,7 +1327,9 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
         func size(width: CGFloat) -> CGSize {
             if !hasMeasured || measuredWidth.map({ abs($0 - width) > 0.5 }) == true {
                 measuredWidth = width
-                let size = host.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
+                let size = ChatRenderProbe.measureUsIfSlow("us:host-size", thresholdUs: 500) {
+                    host.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
+                }
                 sizedView.height = size.height
                 hasMeasured = true
             }
@@ -1356,14 +1358,16 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
             return
         }
         ChatRenderProbe.record("graph-host-update")
-        controller.update(
-            content,
-            environment: context.environment,
-            isStreaming: isStreaming,
-            messageID: messageID,
-            contentSignature: contentSignature,
-            envKey: envKey
-        )
+        ChatRenderProbe.measureUsIfSlow("us:host-update", thresholdUs: 500) {
+            controller.update(
+                content,
+                environment: context.environment,
+                isStreaming: isStreaming,
+                messageID: messageID,
+                contentSignature: contentSignature,
+                envKey: envKey
+            )
+        }
     }
     func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: Controller, context: Context) -> CGSize? {
         guard let width = proposal.width, width > 0, width.isFinite else { return nil }

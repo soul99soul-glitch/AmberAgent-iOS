@@ -119,17 +119,19 @@ actor ChatDataImageLoader {
     private func decodePreparedImage(urlString: String, maxPixelSize: Int?) async -> UIImage? {
         onDecode?()
         return await Task.detached(priority: .userInitiated) {
-            guard let data = ChatDataImageLoadState.rawData(from: urlString) else {
-                return nil
+            ChatRenderProbe.measureUsIfSlow("us:data-image-decode", thresholdUs: 1_000) {
+                guard let data = ChatDataImageLoadState.rawData(from: urlString) else {
+                    return nil
+                }
+                let rawImage: UIImage?
+                if let maxPixelSize {
+                    rawImage = ChatImageEncoder.downsampledImage(from: data, maxPixelSize: maxPixelSize)
+                } else {
+                    rawImage = UIImage(data: data)
+                }
+                guard let rawImage else { return nil }
+                return rawImage.preparingForDisplay() ?? rawImage
             }
-            let rawImage: UIImage?
-            if let maxPixelSize {
-                rawImage = ChatImageEncoder.downsampledImage(from: data, maxPixelSize: maxPixelSize)
-            } else {
-                rawImage = UIImage(data: data)
-            }
-            guard let rawImage else { return nil }
-            return rawImage.preparingForDisplay() ?? rawImage
         }.value
     }
 

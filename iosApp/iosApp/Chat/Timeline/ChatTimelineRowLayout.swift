@@ -310,7 +310,9 @@ struct ChatTimelineRowLayout: Layout {
         let measurementProposal = (proposal.width != nil && proposal.width! > 0 && proposal.width!.isFinite)
             ? ProposedViewSize(width: proposal.width, height: nil)
             : proposal
-        let size = row.sizeThatFits(measurementProposal)
+        let size = ChatRenderProbe.measureUsIfSlow("us:row-height-measure", thresholdUs: 500) {
+            row.sizeThatFits(measurementProposal)
+        }
         if tracksRowInvalidation {
             cache.invalidationToken = ChatTimelineRowLayoutInvalidation.currentToken(
                 for: messageID,
@@ -331,7 +333,9 @@ struct ChatTimelineRowLayout: Layout {
             ChatTimelineRowLayoutInvalidation.placedRowBounds[messageID] = bounds
         }
         #endif
-        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: proposal)
+        ChatRenderProbe.measureUsIfSlow("us:row-layout-place", thresholdUs: 500) {
+            subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: proposal)
+        }
     }
 
     func explicitAlignment(

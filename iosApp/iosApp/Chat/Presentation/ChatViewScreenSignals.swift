@@ -9,12 +9,15 @@ extension ChatView {
     func refreshArtifactShelf(reason: ChatMessageUpdateReason) {
         let isReload = reason == .initialLoad || reason == .conversationSwitch || reason == .branchChange
             || reason == .settingsRefresh
-        artifactShelf.update(
+        let items = ChatRenderProbe.measureUsIfSlow("us:artifact-index", thresholdUs: 1_000) {
             ConversationArtifactIndex.make(
                 from: viewModel.messages,
                 widgetSettings: IOSGenerativeWidgetSettings(sharedSettings.agentRuntime.generativeUi),
                 contentCache: artifactContentCache
-            ),
+            )
+        }
+        artifactShelf.update(
+            items,
             conversationID: currentConversationIdString,
             isForegroundRunning: scenePhase == .active && viewModel.artifactUpdateWasRunning,
             allowArrival: !isReload

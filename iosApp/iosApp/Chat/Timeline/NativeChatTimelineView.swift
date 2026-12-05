@@ -1372,46 +1372,48 @@ struct NativeChatTimelineView: View {
         messageId: String,
         context: EntryRenderContext
     ) -> ChatListMessageRenderModel {
-        let row = ChatMessageRowModel(
-            rowId: messageId,
-            messageId: messageId,
-            message: message,
-            role: entry.role ?? message.role,
-            parts: message.parts,
-            index: index,
-            isLast: entry.isLastMessage,
-            isStreaming: entry.isStreaming,
-            hasEverStreamed: entry.renderHasEverStreamed,
-            canAnimateInsertion: entry.canAnimateInsertion,
-            isAssistantContinuation: entry.isAssistantContinuation,
-            displayTexts: entry.displayTexts,
-            voiceCallCard: entry.voiceCallCard,
-            crossDeviceCard: entry.crossDeviceCard
-        )
-        let renderState = entry.renderState ?? context.renderStateStore.stateForRow(
-            row,
-            isLiveRenderingFarFromBottom: context.liveRenderingFarFromBottom,
-            isLiveTask: entry.isTaskLive
-        )
-        let liveTailModel = nativeLiveTailModelIfNeeded(
-            row: row,
-            renderState: renderState,
-            renderStateStore: context.renderStateStore
-        )
-        return ChatListMessageRenderModel(
-            row: row,
-            variantInfo: entry.variantInfo.map { .init(variantCount: $0.variantCount, selectedIndex: $0.selectedIndex) },
-            renderState: renderState,
-            isGenerationActive: isGenerationActive && entry.observesGenerationState,
-            renderIdentity: ChatListSnapshotBuilder.renderIdentityForRow(row, renderState: renderState),
-            liveTailModel: liveTailModel,
-            phoneToolGroup: entry.phoneToolGroup?.headSummary,
-            assistantTurn: entry.assistantTurn,
-            automationScreenshotGroup: entry.automationScreenshotGroup?.headSummary,
-            isTaskLive: entry.isTaskLive,
-            usesIndependentTasks: usesIndependentTasks && entry.observesIndependentTaskMode,
-            contentObservesGenerationState: entry.contentObservesGenerationState ?? false
-        )
+        ChatRenderProbe.measureUsIfSlow("us:row-config", thresholdUs: 500) {
+            let row = ChatMessageRowModel(
+                rowId: messageId,
+                messageId: messageId,
+                message: message,
+                role: entry.role ?? message.role,
+                parts: message.parts,
+                index: index,
+                isLast: entry.isLastMessage,
+                isStreaming: entry.isStreaming,
+                hasEverStreamed: entry.renderHasEverStreamed,
+                canAnimateInsertion: entry.canAnimateInsertion,
+                isAssistantContinuation: entry.isAssistantContinuation,
+                displayTexts: entry.displayTexts,
+                voiceCallCard: entry.voiceCallCard,
+                crossDeviceCard: entry.crossDeviceCard
+            )
+            let renderState = entry.renderState ?? context.renderStateStore.stateForRow(
+                row,
+                isLiveRenderingFarFromBottom: context.liveRenderingFarFromBottom,
+                isLiveTask: entry.isTaskLive
+            )
+            let liveTailModel = nativeLiveTailModelIfNeeded(
+                row: row,
+                renderState: renderState,
+                renderStateStore: context.renderStateStore
+            )
+            return ChatListMessageRenderModel(
+                row: row,
+                variantInfo: entry.variantInfo.map { .init(variantCount: $0.variantCount, selectedIndex: $0.selectedIndex) },
+                renderState: renderState,
+                isGenerationActive: isGenerationActive && entry.observesGenerationState,
+                renderIdentity: ChatListSnapshotBuilder.renderIdentityForRow(row, renderState: renderState),
+                liveTailModel: liveTailModel,
+                phoneToolGroup: entry.phoneToolGroup?.headSummary,
+                assistantTurn: entry.assistantTurn,
+                automationScreenshotGroup: entry.automationScreenshotGroup?.headSummary,
+                isTaskLive: entry.isTaskLive,
+                usesIndependentTasks: usesIndependentTasks && entry.observesIndependentTaskMode,
+                contentObservesGenerationState: entry.contentObservesGenerationState ?? false
+            )
+        }
     }
 
     /// Animate the user's presentation toggle; scrolling remains owned by the driver.

@@ -32,17 +32,19 @@ struct ChatMediaItem: Identifiable, Equatable, Sendable, Decodable {
     }
 
     static func toolImages(_ output: [UIMessagePart]) -> [Self] {
-        var items: [Self] = []
-        for (index, part) in output.enumerated() {
-            if let image = part as? UIMessagePart.Image {
-                items.append(.image(image, id: "image:\(index)"))
-            } else if let raw = IosToolOutputJsonBridge.shared.metadataString(part: part, key: "app.amber.media.images"),
-                      let data = raw.data(using: .utf8),
-                      let decoded = try? JSONDecoder().decode([Self].self, from: data) {
-                items.append(contentsOf: decoded)
+        ChatRenderProbe.measureUsIfSlow("us:artifact-media-parse", thresholdUs: 500) {
+            var items: [Self] = []
+            for (index, part) in output.enumerated() {
+                if let image = part as? UIMessagePart.Image {
+                    items.append(.image(image, id: "image:\(index)"))
+                } else if let raw = IosToolOutputJsonBridge.shared.metadataString(part: part, key: "app.amber.media.images"),
+                          let data = raw.data(using: .utf8),
+                          let decoded = try? JSONDecoder().decode([Self].self, from: data) {
+                    items.append(contentsOf: decoded)
+                }
             }
+            return items
         }
-        return items
     }
 }
 
@@ -209,17 +211,21 @@ actor ChatMediaImageLoader {
     }
 
     static func decode(data: Data, pixelLimit: Int) throws -> UIImage {
-        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
-            throw URLError(.cannotDecodeContentData)
+        try ChatRenderProbe.measureUsIfSlow("us:media-image-decode", thresholdUs: 1_000) {
+            guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+                throw URLError(.cannotDecodeContentData)
+            }
+            return try thumbnail(source, pixelLimit: pixelLimit)
         }
-        return try thumbnail(source, pixelLimit: pixelLimit)
     }
 
     private static func decode(file: URL, pixelLimit: Int) throws -> UIImage {
-        guard let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
-            throw URLError(.cannotDecodeContentData)
+        try ChatRenderProbe.measureUsIfSlow("us:media-image-decode", thresholdUs: 1_000) {
+            guard let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+                throw URLError(.cannotDecodeContentData)
+            }
+            return try thumbnail(source, pixelLimit: pixelLimit)
         }
-        return try thumbnail(source, pixelLimit: pixelLimit)
     }
 
     private static func thumbnail(_ source: CGImageSource, pixelLimit: Int) throws -> UIImage {
@@ -305,7 +311,11 @@ struct ChatMediaImage: View {
             ChatMediaViewport.position(size: proxy.size,
                                       vertical: proxy.bounds(of: .scrollView(axis: .vertical)),
                                       horizontal: proxy.bounds(of: .scrollView(axis: .horizontal)))
-        } action: { if let position = $0 { viewport = position } }
+        } action: { position in
+            ChatRenderProbe.measureUsIfSlow("us:media-viewport", thresholdUs: 500) {
+                if let position { viewport = position }
+            }
+        }
         .task(id: LoadRequest(resource: resource, viewport: viewport, retry: retry)) {
             if loaded?.resource != resource { loaded = nil }
             if failure != resource { failure = nil }

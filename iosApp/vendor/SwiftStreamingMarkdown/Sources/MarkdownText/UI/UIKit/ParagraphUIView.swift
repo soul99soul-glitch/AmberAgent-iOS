@@ -4,6 +4,7 @@
 //
 
 import iosMath
+import QuartzCore
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -216,6 +217,15 @@ class ParagraphUIView: UITextView {
   }
 
   override func layoutSubviews() {
+    #if DEBUG
+    let probeStart = ParagraphUIViewLiveProbe.onDurationUs != nil ? CACurrentMediaTime() : 0
+    defer {
+      if probeStart > 0, let onDurationUs = ParagraphUIViewLiveProbe.onDurationUs {
+        let elapsedUs = Int(((CACurrentMediaTime() - probeStart) * 1_000_000.0).rounded())
+        if elapsedUs >= 500 { onDurationUs("us:md-typeset-layout", elapsedUs) }
+      }
+    }
+    #endif
     super.layoutSubviews()
     var needsIntrinsicSizeInvalidation = false
     if lastLaidOutWidth != bounds.width {
@@ -271,6 +281,13 @@ class ParagraphUIView: UITextView {
   override func sizeThatFits(_ size: CGSize) -> CGSize {
     #if DEBUG
     ParagraphUIViewLiveProbe.onRecord?("para-size")
+    let probeStart = ParagraphUIViewLiveProbe.onDurationUs != nil ? CACurrentMediaTime() : 0
+    defer {
+      if probeStart > 0, let onDurationUs = ParagraphUIViewLiveProbe.onDurationUs {
+        let elapsedUs = Int(((CACurrentMediaTime() - probeStart) * 1_000_000.0).rounded())
+        if elapsedUs >= 500 { onDurationUs("us:md-typeset-size", elapsedUs) }
+      }
+    }
     #endif
     guard usesTextKit1, size.width > 0, size.width.isFinite else {
       return super.sizeThatFits(size)
@@ -633,6 +650,13 @@ class ParagraphUIView: UITextView {
     }
     #if DEBUG
     ParagraphUIViewLiveProbe.onRecord?("para-set")
+    let probeStart = ParagraphUIViewLiveProbe.onDurationUs != nil ? CACurrentMediaTime() : 0
+    defer {
+      if probeStart > 0, let onDurationUs = ParagraphUIViewLiveProbe.onDurationUs {
+        let elapsedUs = Int(((CACurrentMediaTime() - probeStart) * 1_000_000.0).rounded())
+        if elapsedUs >= 500 { onDurationUs("us:md-typeset-set", elapsedUs) }
+      }
+    }
     #endif
 
     // Streaming publishes on the TextKit 1 path almost always extend the
@@ -1186,6 +1210,7 @@ enum ParagraphUIViewAppendPathTestHook {
 
 public enum ParagraphUIViewLiveProbe {
   public nonisolated(unsafe) static var onRecord: ((String) -> Void)?
+  public nonisolated(unsafe) static var onDurationUs: ((String, Int) -> Void)?
 }
 
 extension NSAttributedString {
