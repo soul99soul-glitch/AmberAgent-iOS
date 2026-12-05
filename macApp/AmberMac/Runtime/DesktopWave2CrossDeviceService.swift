@@ -630,7 +630,18 @@ extension DesktopCloudSelfStore {
         do {
             let list = try await client.fetchLatestHandoffs(since: 0)
             guard activeCloudClient === client, handoffRefreshGeneration == generation else { return }
-            incomingHandoffs = list.items
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+            var remaining: [HandoffItem] = []
+            for item in list.items {
+                if item.expiresAtMs > nowMs,
+                   let autoAccept = activeIncomingHandoffAutoAcceptor,
+                   await autoAccept(DesktopUnifiedHandoffItem(legacy: item)) {
+                    guard activeCloudClient === client else { return }
+                    continue
+                }
+                remaining.append(item)
+            }
+            incomingHandoffs = remaining
         } catch {
             _ = handleWave2Error(error, for: client)
         }
@@ -1058,7 +1069,10 @@ extension DesktopCloudSelfStore {
                         createdAt: item.createdAtMs,
                         payload: CrossDeviceCardPayload(
                             requestId: item.id,
-                            actionSummary: item.question ?? item.detail,
+                            actionSummary: DesktopToolHumanDetailFormatter.sanitizeApprovalText(
+                                item.question ?? item.detail,
+                                fallbackTitle: DesktopToolHumanDetailFormatter.humanTitle(for: item.toolName, arguments: "{}")
+                            ),
                             riskLevel: item.riskLevel,
                             expiresAt: item.expiresAtMs,
                             requiresLocalApproval: item.requiresLocalApproval
@@ -1086,26 +1100,12 @@ extension DesktopCloudSelfStore {
                     }
                     let cardId = "handoff:in:\(item.id)"
                     guard cardHistory[cardId] == nil else { continue }
-                    let card = CrossDeviceCard(
-                        kind: .handoff,
-                        cardId: cardId,
-                        sourceDeviceId: item.sourceDeviceId,
-                        sourceDeviceName: item.sourceDeviceName,
-                        title: item.title?.isEmpty == false ? item.title! : "来自 \(item.sourceDeviceName) 的对话",
-                        status: .pending,
-                        createdAt: item.createdAtMs,
-                        payload: CrossDeviceCardPayload(
-                            summary: item.summary,
-                            handoffId: item.id,
-                            direction: "in",
-                            messageCount: item.resolvedMessages.count,
-                            pendingTask: item.pendingTask
-                        )
-                    )
-                    if await inserter(card, nil) {
+                    if let autoAccept = activeIncomingHandoffAutoAcceptor, await autoAccept(item) {
                         guard activeCloudClient === client, !Task.isCancelled else { return false }
                         cardHistory[cardId] = item.expiresAtMs
-                    } else {
+                        incomingHandoffs.removeAll { $0.id == item.id }
+                        unifiedIncomingHandoffs.removeAll { $0.id == item.id }
+                    } else if activeIncomingHandoffAutoAcceptor != nil {
                         cardsSaved = false
                     }
                 }
@@ -1419,12 +1419,15 @@ struct DesktopCrossDeviceApprovalsBanner: View {
                     .foregroundStyle(DesktopTheme.ink)
                 Spacer()
                 if let platform = item.sourcePlatform {
-                    Text(platform.uppercased())
+                    Text(CrossDeviceCapabilityDisplay.platformName(platform))
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(DesktopTheme.inkTertiary)
                 }
             }
-            Text(item.question ?? item.detail)
+            Text(DesktopToolHumanDetailFormatter.sanitizeApprovalText(
+                item.question ?? item.detail,
+                fallbackTitle: DesktopToolHumanDetailFormatter.humanTitle(for: item.toolName, arguments: "{}")
+            ))
                 .font(.system(size: 11.5))
                 .foregroundStyle(DesktopTheme.inkSecondary)
                 .lineLimit(2)

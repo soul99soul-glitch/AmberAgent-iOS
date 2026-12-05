@@ -1,13 +1,63 @@
 import Foundation
 
-/// What a tool call is doing, in words: "正在读取记忆", "已搜索网页 · swift concurrency". The raw tool name stays
-/// available in the card's details; unknown tools fall back to it.
+/// What a tool call is doing, in words: "正在读取记忆", "已搜索网页 · swift concurrency".
+/// Never exposes raw English tool identifiers in user-facing titles or default details.
 struct DesktopToolActivity: Equatable {
     let title: String
     let englishTitle: String
     let detail: String?
 
     private static let detailLimit = 48
+    private static let deviceNameLock = NSLock()
+    private nonisolated(unsafe) static var knownDeviceNames: [String: String] = [:]
+
+    static func updateKnownDeviceNames(_ map: [String: String]) {
+        deviceNameLock.lock()
+        knownDeviceNames = map
+        deviceNameLock.unlock()
+    }
+
+    static func resolvedDeviceName(for deviceId: String?, fallbackName: String? = nil) -> String {
+        if let fallback = fallbackName?.trimmingCharacters(in: .whitespacesAndNewlines), !fallback.isEmpty {
+            return fallback
+        }
+        if let id = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            deviceNameLock.lock()
+            let hit = knownDeviceNames[id]
+            deviceNameLock.unlock()
+            if let hit = hit?.trimmingCharacters(in: .whitespacesAndNewlines), !hit.isEmpty {
+                return hit
+            }
+        }
+        return "另一台设备"
+    }
+
+    static func humanSubToolAction(for subTool: String?) -> String? {
+        guard let raw = subTool?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        switch raw {
+        case "mac_open_url": return "打开链接"
+        case "mac_run_task": return "处理任务"
+        case "android_virtual_screen_run": return "操控屏幕"
+        case "screen.snapshot", "android_virtual_screen_screenshot": return "查看屏幕"
+        case "screen.record": return "录制屏幕"
+        case "mac_schedule_control": return "调整定时任务"
+        case "device_clipboard_read": return "读取剪贴板"
+        case "device_clipboard_write": return "写入剪贴板"
+        case "device_status": return "查看设备状态"
+        case "local_calendar_list": return "查看日历"
+        case "local_reminders_list": return "查看提醒事项"
+        case "local_mail_search", "local_mail_read", "local_mail_delta": return "查看邮件"
+        case "local_history_search": return "搜索对话"
+        case "local_memory_search": return "搜索记忆"
+        case "device_media_latest", "device_media_search", "device_media_read": return "查看相册"
+        default:
+            let lowered = raw.lowercased()
+            if lowered.contains("open_file") || lowered.contains("file_open") { return "打开文件" }
+            if lowered.contains("file") { return "操作文件" }
+            if lowered.contains("url") || lowered.contains("browser") { return "打开网页" }
+            return nil
+        }
+    }
 
     var summary: String { detail.map { "\(title) · \($0)" } ?? title }
     var englishSummary: String { detail.map { "\(englishTitle) · \($0)" } ?? englishTitle }
@@ -139,15 +189,90 @@ struct DesktopToolActivity: Equatable {
             action = ("正在读取飞书云文档", "已读取飞书云文档"); detail = string("document")
         case "plugin__feishu_calendar__bot_create_doc":
             action = ("正在创建飞书云文档", "已创建飞书云文档"); detail = string("title")
+        case CrossDeviceToolNames.deviceList:
+            action = ("正在查看在线设备…", "已查看在线设备")
+            englishAction = ("Checking online devices…", "Checked online devices")
+        case CrossDeviceToolNames.deviceCall:
+            let deviceName = Self.resolvedDeviceName(
+                for: string("deviceId", "targetDeviceId"),
+                fallbackName: string("deviceName", "targetDeviceName")
+            )
+            if let subAction = Self.humanSubToolAction(for: string("tool")) {
+                action = ("在 \(deviceName) 上\(subAction)…", "已在 \(deviceName) 上\(subAction)")
+            } else {
+                action = ("正在 \(deviceName) 上执行操作…", "已在 \(deviceName) 上执行操作")
+            }
+            englishAction = ("Running action on \(deviceName)…", "Completed action on \(deviceName)")
+        case CrossDeviceToolNames.delegateTo:
+            switch string("target")?.lowercased() {
+            case "mac":
+                action = ("交给 Mac 处理中…", "已交给 Mac 处理")
+                englishAction = ("Delegating to Mac…", "Delegated to Mac")
+            case "cloud":
+                action = ("交给云端处理中…", "已交给云端处理")
+                englishAction = ("Delegating to Cloud…", "Delegated to Cloud")
+            default:
+                action = ("正在交由远端处理…", "已交由远端处理")
+                englishAction = ("Delegating task…", "Delegated task")
+            }
+        case CrossDeviceToolNames.deviceScreenSnapshot:
+            if let deviceId = string("deviceId", "targetDeviceId") {
+                let deviceName = Self.resolvedDeviceName(for: deviceId, fallbackName: string("deviceName", "targetDeviceName"))
+                action = ("正在看 \(deviceName) 的屏幕…", "已查看 \(deviceName) 的屏幕")
+                englishAction = ("Viewing \(deviceName)'s screen…", "Viewed \(deviceName)'s screen")
+            } else {
+                action = ("正在查看虚拟屏…", "已查看虚拟屏")
+                englishAction = ("Viewing virtual screen…", "Viewed virtual screen")
+            }
+        case DesktopCrossDevicePhase2ToolNames.deviceScreenRecord:
+            let deviceName = Self.resolvedDeviceName(
+                for: string("deviceId", "targetDeviceId"),
+                fallbackName: string("deviceName", "targetDeviceName")
+            )
+            action = ("正在录制 \(deviceName) 的屏幕…", "已录制 \(deviceName) 的屏幕")
+            englishAction = ("Recording \(deviceName)'s screen…", "Recorded \(deviceName)'s screen")
+        case CrossDeviceToolNames.deviceSendFile:
+            let deviceName = Self.resolvedDeviceName(
+                for: string("deviceId", "targetDeviceId"),
+                fallbackName: string("deviceName", "targetDeviceName")
+            )
+            action = ("正在把文件发给 \(deviceName)…", "已把文件发给 \(deviceName)")
+            englishAction = ("Sending file to \(deviceName)…", "Sent file to \(deviceName)")
+        case CrossDeviceToolNames.handoffToDevice:
+            let deviceName = Self.resolvedDeviceName(
+                for: string("deviceId", "targetDeviceId"),
+                fallbackName: string("deviceName", "targetDeviceName")
+            )
+            if string("kind")?.lowercased() == DesktopHandoffKind.returnResult.rawValue {
+                action = ("正在把结果带回 \(deviceName)…", "已把结果带回 \(deviceName)")
+                englishAction = ("Returning result to \(deviceName)…", "Returned result to \(deviceName)")
+            } else {
+                action = ("正在接力到 \(deviceName)…", "已接力到 \(deviceName)")
+                englishAction = ("Handing off to \(deviceName)…", "Handed off to \(deviceName)")
+            }
+        case CrossDeviceToolNames.relaySendToDevice:
+            let platformName = string("targetPlatform", "target_platform").map(CrossDeviceCapabilityDisplay.platformName)
+            let deviceName = Self.resolvedDeviceName(
+                for: string("deviceId", "targetDeviceId", "target_device_id"),
+                fallbackName: string("deviceName", "targetDeviceName") ?? platformName
+            )
+            action = ("正在把内容发给 \(deviceName)…", "已把内容发给 \(deviceName)")
+            englishAction = ("Sending content to \(deviceName)…", "Sent content to \(deviceName)")
+        case CrossDeviceToolNames.relayListInbox:
+            action = ("正在查看跨设备收件箱…", "已查看跨设备收件箱")
+            englishAction = ("Checking cross-device inbox…", "Checked cross-device inbox")
+        case CrossDeviceToolNames.relayReceiveItem:
+            action = ("正在接收跨设备内容…", "已接收跨设备内容")
+            englishAction = ("Receiving cross-device content…", "Received cross-device content")
         default:
-            if let parsed = DesktopPluginStore.parseQualifiedToolName(tool.name) {
-                action = ("正在调用插件 \(parsed.pluginID) · \(parsed.toolName)", "已调用插件 \(parsed.pluginID) · \(parsed.toolName)")
+            if DesktopPluginStore.parseQualifiedToolName(tool.name) != nil {
+                action = ("正在使用扩展能力…", "已使用扩展能力")
                 detail = string("summary", "query", "date", "name", "title")
             } else {
-                action = ("正在使用 \(tool.name)", "已使用 \(tool.name)")
+                action = ("正在执行操作…", "已执行操作")
             }
         }
-        let resolvedEnglish = englishAction ?? ("Running \(tool.name)", "Ran \(tool.name)")
+        let resolvedEnglish = englishAction ?? ("Running action…", "Completed action")
         switch tool.status {
         case .running:
             title = action.running
@@ -364,8 +489,7 @@ enum DesktopTranscriptTurnGrouping {
     }
 
     private static func isStandaloneMediaCard(_ message: DesktopMessage) -> Bool {
-        guard let kind = message.crossDeviceCard?.kind else { return false }
-        return kind == .file || kind == .screen
+        message.isCrossDeviceCard || message.remoteSourceLabel != nil
     }
 
     private static func mergeAssistantTurn(
@@ -477,5 +601,291 @@ enum DesktopTranscriptTurnGrouping {
             reactions: mergedReactions,
             botRelay: first.botRelay ?? last.botRelay
         )
+    }
+}
+
+/// Human-readable formatting for approval cards, tool detail popovers, and notifications.
+/// Guarantees no raw English tool names and no raw JSON by default.
+enum DesktopToolHumanDetailFormatter {
+    struct DetailItem: Equatable, Sendable {
+        let label: String
+        let value: String
+    }
+
+    private static let ignoredKeys: Set<String> = [
+        "deviceId", "targetDeviceId", "target_device_id", "callId", "call_id",
+        "orchestrationId", "requestId", "request_id", "conversationId", "conversation_id",
+        "relayId", "relay_id", "attachmentId", "dataBase64", "data_base64", "data_base_64",
+        "ttlSeconds", "ttl_seconds"
+    ]
+
+    private static let knownEnglishToolNames: [String] = [
+        "device_list", "device_call", "device_screen_snapshot", "device_screen_record",
+        "device_send_file", "handoff_to_device", "delegate_to",
+        "relay_send_to_device", "relay_list_inbox", "relay_receive_item",
+        "terminal_exec", "workspace_file_write", "workspace_file_read", "workspace_file_list",
+        "workspace_artifact_delete", "mcp_call_tool", "mcp_describe_tool", "mcp_list",
+        "plugin_install", "plugin_list", "subagent_dispatch", "interrupt_agent",
+        "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar",
+        "memory_tool", "ask_user", "mac_run_task", "mac_open_url", "android_virtual_screen_run"
+    ]
+
+    static func humanTitle(for toolName: String, arguments: String) -> String {
+        let sample = DesktopToolCall(id: "preview", name: toolName, input: arguments, output: "", status: .running)
+        let activity = DesktopToolActivity(sample)
+        var base = activity.title
+        if base.hasPrefix("正在") { base = String(base.dropFirst(2)) }
+        while base.hasSuffix("…") || base.hasSuffix("...") {
+            if base.hasSuffix("…") { base.removeLast() }
+            else { base.removeLast(3) }
+        }
+        let cleaned = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "执行操作" : cleaned
+    }
+
+    static func humanDetailItems(for toolName: String, arguments: String) -> [DetailItem] {
+        let redactedInput = DesktopHistoryRedaction.redact(arguments)
+        guard let data = redactedInput.data(using: .utf8),
+              let args = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            let plain = sanitizeRawText(redactedInput)
+            return plain.isEmpty ? [] : [DetailItem(label: "说明", value: clipped(plain, limit: 160))]
+        }
+        func str(_ keys: String...) -> String? {
+            keys.lazy.compactMap { (args[$0] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+        }
+        var items: [DetailItem] = []
+
+        switch toolName {
+        case CrossDeviceToolNames.deviceCall:
+            let deviceName = DesktopToolActivity.resolvedDeviceName(
+                for: str("deviceId", "targetDeviceId"),
+                fallbackName: str("deviceName", "targetDeviceName")
+            )
+            items.append(DetailItem(label: "目标设备", value: deviceName))
+            let subAction = DesktopToolActivity.humanSubToolAction(for: str("tool")) ?? "执行操作"
+            items.append(DetailItem(label: "操作内容", value: subAction))
+            if let nested = args["arguments"] as? [String: Any] {
+                appendNestedHumanFields(nested, into: &items, limit: 4)
+            }
+            if let stepTitle = str("stepTitle", "orchestrationTitle") {
+                items.append(DetailItem(label: "任务", value: clipped(stepTitle, limit: 120)))
+            }
+
+        case CrossDeviceToolNames.delegateTo:
+            let target = str("target")?.lowercased()
+            items.append(DetailItem(label: "执行位置", value: target == "mac" ? "Mac" : (target == "cloud" ? "Amber 云端" : "远端设备")))
+            if let task = str("task") {
+                items.append(DetailItem(label: "任务内容", value: clipped(task, limit: 200)))
+            }
+
+        case CrossDeviceToolNames.handoffToDevice:
+            let deviceName = DesktopToolActivity.resolvedDeviceName(
+                for: str("deviceId", "targetDeviceId"),
+                fallbackName: str("deviceName", "targetDeviceName")
+            )
+            let isReturn = str("kind")?.lowercased() == DesktopHandoffKind.returnResult.rawValue
+            items.append(DetailItem(label: "目标设备", value: deviceName))
+            items.append(DetailItem(label: "方式", value: isReturn ? "把处理结果带回原对话" : "接力当前对话继续处理"))
+            if let pending = str("pendingTask") {
+                items.append(DetailItem(label: "待继续事项", value: clipped(pending, limit: 160)))
+            }
+
+        case CrossDeviceToolNames.deviceSendFile:
+            let deviceName = DesktopToolActivity.resolvedDeviceName(
+                for: str("deviceId", "targetDeviceId"),
+                fallbackName: str("deviceName", "targetDeviceName")
+            )
+            items.append(DetailItem(label: "接收设备", value: deviceName))
+            if let path = str("path") {
+                items.append(DetailItem(label: "文件", value: (path as NSString).lastPathComponent))
+            } else if str("attachmentId") != nil {
+                items.append(DetailItem(label: "文件", value: "已选附件"))
+            }
+
+        case CrossDeviceToolNames.deviceScreenSnapshot:
+            if let deviceId = str("deviceId", "targetDeviceId") {
+                items.append(DetailItem(label: "目标设备", value: DesktopToolActivity.resolvedDeviceName(for: deviceId)))
+            } else {
+                items.append(DetailItem(label: "目标设备", value: "本机虚拟屏"))
+            }
+
+        case DesktopCrossDevicePhase2ToolNames.deviceScreenRecord:
+            let deviceName = DesktopToolActivity.resolvedDeviceName(for: str("deviceId", "targetDeviceId"))
+            items.append(DetailItem(label: "目标设备", value: deviceName))
+            if let sec = (args["seconds"] as? NSNumber)?.intValue, sec > 0 {
+                items.append(DetailItem(label: "录制时长", value: "\(sec) 秒"))
+            }
+
+        case CrossDeviceToolNames.relaySendToDevice:
+            let platformName = str("targetPlatform", "target_platform").map(CrossDeviceCapabilityDisplay.platformName)
+            let deviceName = DesktopToolActivity.resolvedDeviceName(
+                for: str("deviceId", "targetDeviceId", "target_device_id"),
+                fallbackName: str("deviceName", "targetDeviceName") ?? platformName
+            )
+            items.append(DetailItem(label: "目标设备", value: deviceName))
+            if let filename = str("filename") {
+                items.append(DetailItem(label: "文件", value: filename))
+            } else if let path = str("path") {
+                items.append(DetailItem(label: "文件", value: (path as NSString).lastPathComponent))
+            } else if let text = str("text") {
+                items.append(DetailItem(label: "内容", value: clipped(text, limit: 140)))
+            }
+
+        case "terminal_exec":
+            if let cmd = str("command") {
+                items.append(DetailItem(label: "命令", value: clipped(cmd, limit: 220)))
+            }
+
+        case "workspace_file_write":
+            if let path = str("path") {
+                items.append(DetailItem(label: "文件", value: path))
+            }
+            if let content = args["content"] as? String {
+                items.append(DetailItem(label: "写入大小", value: "\(content.count) 字"))
+            }
+            if args["overwrite"] as? Bool == true {
+                items.append(DetailItem(label: "覆盖方式", value: "覆盖已有文件"))
+            }
+
+        case "workspace_artifact_delete":
+            if let path = str("path") {
+                items.append(DetailItem(label: "删除文件", value: path))
+            }
+
+        default:
+            appendNestedHumanFields(args, into: &items, limit: 5)
+        }
+
+        return items
+    }
+
+    static func humanOutputSummary(for toolName: String, output: String) -> String? {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let redacted = DesktopHistoryRedaction.redact(trimmed)
+        if let data = redacted.data(using: .utf8),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let extracted = extractHumanText(from: obj) {
+                return clipped(extracted, limit: 220)
+            }
+            if let err = obj["error"] as? [String: Any], let msg = (err["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty {
+                return "未完成：\(clipped(msg, limit: 180))"
+            }
+            if let ok = obj["ok"] as? Bool {
+                if !ok { return "操作未能完成" }
+                if obj["handoffId"] != nil { return "已送出对话接力" }
+                if obj["relayId"] != nil || obj["lanTicketId"] != nil { return "文件已发送" }
+                if obj["imageRef"] != nil { return "已获取屏幕画面" }
+                return "已完成"
+            }
+            if let status = (obj["status"] as? String)?.lowercased() {
+                switch status {
+                case "completed", "ok", "done": return "已完成"
+                case "pending", "running": return "已送出，等待对方设备完成"
+                case "failed", "error": return "操作未能完成"
+                default: break
+                }
+            }
+            return "已完成"
+        }
+        if redacted.first == "[" {
+            if let data = redacted.data(using: .utf8),
+               let arr = (try? JSONSerialization.jsonObject(with: data)) as? [Any] {
+                if toolName == CrossDeviceToolNames.deviceList {
+                    return "共发现 \(arr.count) 台设备"
+                }
+                return "已返回 \(arr.count) 项结果"
+            }
+        }
+        let cleaned = sanitizeRawText(redacted)
+        return cleaned.isEmpty ? nil : clipped(cleaned, limit: 220)
+    }
+
+    /// Extracts human-readable text from a remote `device_call` JSON result without dumping raw JSON.
+    static func humanTextFromDeviceCallResult(
+        _ result: CrossDeviceJSONValue?,
+        errorMessage: String?,
+        tool: String,
+        sourceDeviceName: String
+    ) -> String {
+        if let err = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+            let safeErr = sanitizeApprovalText(err, fallbackTitle: "在 \(sourceDeviceName) 上的操作未完成。")
+            return safeErr
+        }
+        if let obj = result?.objectValue {
+            let foundation = obj.mapValues(\.foundationObject)
+            if let text = extractHumanText(from: foundation) {
+                return text
+            }
+        } else if let str = result?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
+            if !(str.hasPrefix("{") || str.hasPrefix("[")) {
+                return str
+            }
+        }
+        let action = DesktopToolActivity.humanSubToolAction(for: tool) ?? "操作"
+        return "已在 \(sourceDeviceName) 完成「\(action)」。"
+    }
+
+    static func sanitizeApprovalText(_ raw: String, fallbackTitle: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return fallbackTitle }
+        if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) {
+            return fallbackTitle
+        }
+        var cleaned = trimmed
+        for toolName in knownEnglishToolNames {
+            if cleaned.contains(toolName) {
+                let replacement = humanTitle(for: toolName, arguments: "{}")
+                cleaned = cleaned.replacingOccurrences(of: toolName, with: replacement)
+            }
+        }
+        return cleaned
+    }
+
+    private static func extractHumanText(from obj: [String: Any]) -> String? {
+        for key in ["detailText", "answer", "reply", "text", "output", "summary", "message"] {
+            if let s = (obj[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !s.isEmpty,
+               !(s.hasPrefix("{") && s.hasSuffix("}")),
+               !(s.hasPrefix("[") && s.hasSuffix("]")) {
+                return s
+            }
+        }
+        if let nested = obj["result"] as? [String: Any] {
+            return extractHumanText(from: nested)
+        }
+        return nil
+    }
+
+    private static func appendNestedHumanFields(_ dict: [String: Any], into items: inout [DetailItem], limit: Int) {
+        let labelMap: [String: String] = [
+            "task": "任务内容", "query": "搜索词", "url": "网址", "path": "文件路径",
+            "command": "命令", "title": "标题", "summary": "摘要", "name": "名称",
+            "text": "内容", "content": "内容", "message": "消息", "date": "日期",
+            "prompt": "指令", "instruction": "说明", "target": "目标", "seconds": "时长（秒）"
+        ]
+        for key in dict.keys.sorted() {
+            if items.count >= limit { break }
+            if ignoredKeys.contains(key) { continue }
+            guard let label = labelMap[key] else { continue }
+            let val = dict[key]
+            if let str = (val as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
+                items.append(DetailItem(label: label, value: clipped(str, limit: 160)))
+            } else if let num = val as? NSNumber {
+                items.append(DetailItem(label: label, value: num.stringValue))
+            }
+        }
+    }
+
+    private static func sanitizeRawText(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") { return "" }
+        return trimmed
+    }
+
+    private static func clipped(_ raw: String, limit: Int) -> String {
+        let collapsed = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return collapsed.count > limit ? String(collapsed.prefix(limit - 1)) + "…" : collapsed
     }
 }

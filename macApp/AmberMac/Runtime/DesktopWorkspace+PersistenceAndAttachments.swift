@@ -99,6 +99,8 @@ extension DesktopWorkspace {
                 self.fileErrors[id] = nil
                 self.fileReadFailures.remove(id)
                 DesktopContinuityContextRecord.remove(for: id, defaults: self.cloudSelf?.defaults ?? .standard)
+                DesktopHandoffSourcePointer.remove(for: id, defaults: self.cloudSelf?.defaults ?? .standard)
+                self.pendingAutoGreetByConversation[id] = nil
                 self.insights.remove(id)
                 self.boost.forget(id)
                 self.intelligentUIHost.removeConversation(id)

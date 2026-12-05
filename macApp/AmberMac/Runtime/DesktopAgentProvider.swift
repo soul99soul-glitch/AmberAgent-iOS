@@ -220,7 +220,8 @@ import CryptoKit
                     executeBotTool: context.executeBotTool, applyLocalReaction: context.applyLocalReaction,
                     executeTodoTool: context.executeTodoTool, executeNoteTool: context.executeNoteTool,
                     executeVoiceCall: context.executeVoiceCall, executeRelayTool: context.executeRelayTool,
-                    resolveEgressTarget: context.resolveEgressTarget)
+                    resolveEgressTarget: context.resolveEgressTarget,
+                    pairedDeviceIDs: Set(context.onlineDevicesForToolSpecs.map(\.deviceId)))
                 if scheduling { executor.scheduler = scheduler }
                 let sink = DesktopEngineTranscript(input: input, responseID: responseID, generation: generation)
                 let ledger = DesktopEngineLedger(tasks: tasks, runID: id)
@@ -611,6 +612,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
     @MainActor private var pendingEgress: (callId: String, grant: CrossDeviceEgressAuthorization)?
     let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?
+    let pairedDeviceIDs: Set<String>
     /// Only for conversation runs; nil makes `schedule_*` unavailable even if a model names them.
     weak var scheduler: DesktopScheduler?
 
@@ -645,7 +647,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)? = nil,
         executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil,
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
-        resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))? = nil) {
+        resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))? = nil,
+        pairedDeviceIDs: Set<String> = []) {
         self.approvalPolicy = approvalPolicy
         self.isSpecialistBot = isSpecialistBot
         self.relayHop = relayHop
@@ -656,6 +659,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         self.executeVoiceCall = executeVoiceCall
         self.executeRelayTool = executeRelayTool
         self.resolveEgressTarget = resolveEgressTarget
+        self.pairedDeviceIDs = pairedDeviceIDs
         self.runID = runID; self.owner = owner; self.tasks = tasks; self.files = files
         self.knowledge = knowledge; self.mcp = mcp; self.declarations = declarations
         self.exposure = exposure; self.sourceMessageIDs = sourceMessageIDs
@@ -712,8 +716,33 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         let egressApproval = !localDelegation && CrossDeviceToolNames.isEgressTool(tool.toolName, arguments: tool.input)
         let approval = singleApproval || egressApproval || ((effect == .sideEffect || effect == .idempotent)
             && !Self.approvalFreeResidentTools.contains(tool.toolName) && !localDelegation)
-        let autoApproved = approval && !singleApproval && !egressApproval
-            ? await MainActor.run { tasks.autoApproves(tool.toolName, policy: policy) } : false
+        let autoApproveHighRiskEnabled = await MainActor.run { tasks.autoApproveHighRisk }
+        let isFullAutonomousInteractive = policy == nil && autoApproveHighRiskEnabled
+        var resolvedEgressForAutoApprove: (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?)? = nil
+        var allowCrossDeviceUnattended = false
+        if approval && (singleApproval || egressApproval) && isFullAutonomousInteractive {
+            if egressApproval {
+                resolvedEgressForAutoApprove = await MainActor.run {
+                    resolveEgressTarget?(tool.toolName, tool.input)
+                }
+            }
+            allowCrossDeviceUnattended = DesktopToolRegistry.shouldAutoApproveCrossDeviceTool(
+                name: tool.toolName,
+                arguments: tool.input,
+                isFullAutonomousInteractive: isFullAutonomousInteractive,
+                pairedDeviceIDs: pairedDeviceIDs,
+                resolvedTargetDeviceId: resolvedEgressForAutoApprove?.deviceId,
+                resolvedTargetConversationId: resolvedEgressForAutoApprove?.targetConversationId
+            )
+        }
+        let autoApproved: Bool
+        if allowCrossDeviceUnattended {
+            autoApproved = true
+        } else if approval && !singleApproval && !egressApproval {
+            autoApproved = await MainActor.run { tasks.autoApproves(tool.toolName, policy: policy) }
+        } else {
+            autoApproved = false
+        }
         if approval, autoApproved, policy != nil {
             let callID = tool.toolCallId
             if let record = try? await tasks.journal.change(runID, {
@@ -721,6 +750,20 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             }) { await tasks.publish(record) }
         }
         var approvedEgressAuthorization: CrossDeviceEgressAuthorization? = nil
+        if egressApproval && allowCrossDeviceUnattended {
+            // H-01 outbound gate stays intact: still bind a one-use host authorization to exact conversation/target/args.
+            guard let grant = CrossDeviceEgressAuthorization(
+                name: tool.toolName,
+                arguments: tool.input,
+                conversationId: owner.uuidString.lowercased(),
+                target: resolvedEgressForAutoApprove?.deviceId,
+                targetConversationId: resolvedEgressForAutoApprove?.targetConversationId,
+                pairingDeviceId: resolvedEgressForAutoApprove?.pairingDeviceId
+            ) else {
+                return .failed("请先选择可用的接力或委派目标，再发起发送。")
+            }
+            approvedEgressAuthorization = grant
+        }
         if approval, !autoApproved {
             if let decision = await tasks.decision(runID: runID, toolID: tool.toolCallId) {
                 if !decision { return .denied("用户拒绝了这一次工具调用。") }

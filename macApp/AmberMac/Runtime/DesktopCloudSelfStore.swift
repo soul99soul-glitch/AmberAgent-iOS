@@ -56,7 +56,18 @@ import Observation
     var relayInboxItems: [RelayItemMetadata] = []
     var isRefreshingRelay = false
     var relayError: String?
-    var pairedDevicesCapabilities: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = []
+    var pairedDevicesCapabilities: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = [] {
+        didSet {
+            var names: [String: String] = [:]
+            for device in pairedDevicesCapabilities {
+                let trimmed = device.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    names[device.deviceId] = trimmed
+                }
+            }
+            DesktopToolActivity.updateKnownDeviceNames(names)
+        }
+    }
     /// Wave 2 Approve Anywhere, Live Presence, Unified Sync, Remote Screen Peek & Handoff state.
     var pendingCrossDeviceApprovals: [DesktopPendingApprovalItem] = []
     var busyCrossDeviceApprovalIds: Set<String> = []
@@ -117,6 +128,8 @@ import Observation
     @ObservationIgnored var activeScreenVideoCardInserter: (@MainActor (CrossDeviceCard, DesktopScreenCardVideoPayload, String?) async -> Bool)? = nil
     @ObservationIgnored var activeOrchestrationCardInserter: (@MainActor (DesktopOrchestrationCard, String?) async -> Bool)? = nil
     @ObservationIgnored var activeReturnResultHandoffHandler: (@MainActor (DesktopUnifiedHandoffItem) async -> Bool)? = nil
+    @ObservationIgnored var activeIncomingHandoffAutoAcceptor: (@MainActor (DesktopUnifiedHandoffItem) async -> Bool)? = nil
+    @ObservationIgnored var activeRemoteAssistantMessageInserter: (@MainActor (_ resultID: String, _ sourceLabel: String, _ text: String, _ images: [DesktopMessageImage], _ conversationId: String?) async -> Bool)? = nil
     @ObservationIgnored var activeOrchestrationsByConversation: [String: DesktopOrchestrationCard] = [:]
     @ObservationIgnored var localScreenRecorder: DesktopScreenRecorder = DesktopScreenRecorder()
     @ObservationIgnored var activeCloudToken: String? = nil

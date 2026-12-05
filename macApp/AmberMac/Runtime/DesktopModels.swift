@@ -325,6 +325,8 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     private static let voiceCallPreviewKey = "amber.voice_call_preview_lines"
     private static let voiceCallTranscriptKind = "transcript"
     private static let voiceCallSummaryKind = "summary_card"
+    private static let remoteSourceLabelKey = "amber.remote_source_label"
+    private static let remoteResultIDKey = "amber.remote_result_id"
 
     mutating func markVoiceDelegation(itemId: String) throws {
         // Provider-generated triggers are single text messages. Keep the marker in the
@@ -608,6 +610,81 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     }
 
     var isOrchestrationCard: Bool { orchestrationCard != nil }
+
+    static func remoteAssistantReply(
+        id: UUID = UUID(),
+        resultID: String,
+        sourceLabel: String,
+        text: String,
+        images: [DesktopMessageImage] = []
+    ) -> DesktopMessage {
+        let trimmedSource = sourceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSource = trimmedSource.isEmpty ? "另一台设备" : trimmedSource
+        var contentParts: [DesktopMessageContentPart] = []
+        if !text.isEmpty {
+            contentParts.append(.text(text))
+        }
+        for image in images {
+            contentParts.append(.image(image))
+        }
+        var message = DesktopMessage(
+            id: id,
+            role: .assistant,
+            text: text,
+            state: .complete,
+            images: images,
+            parts: contentParts
+        )
+        var rawParts: [[String: Any]] = [[
+            "type": "text",
+            "text": text,
+            "metadata": [
+                Self.remoteSourceLabelKey: resolvedSource,
+                Self.remoteResultIDKey: resultID
+            ]
+        ]]
+        for image in images {
+            var part: [String: Any] = ["type": "image", "url": image.url]
+            if let name = image.name, !name.isEmpty { part["name"] = name }
+            if let title = image.title, !title.isEmpty { part["title"] = title }
+            rawParts.append(part)
+        }
+        let root: [String: Any] = [
+            "id": id.uuidString.lowercased(),
+            "role": DesktopMessageRole.assistant.rawValue,
+            "parts": rawParts
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: root) {
+            message.canonicalJSON = String(decoding: data, as: UTF8.self)
+        }
+        return message
+    }
+
+    var remoteSourceLabel: String? {
+        canonicalTextMetadataValue(forKey: Self.remoteSourceLabelKey)
+    }
+
+    var remoteResultID: String? {
+        canonicalTextMetadataValue(forKey: Self.remoteResultIDKey)
+    }
+
+    private func canonicalTextMetadataValue(forKey key: String) -> String? {
+        guard let canonicalJSON,
+              canonicalJSON.contains(key),
+              let data = canonicalJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let parts = root["parts"] as? [[String: Any]] else {
+            return nil
+        }
+        for part in parts where part["type"] as? String == "text" {
+            if let metadata = part["metadata"] as? [String: Any],
+               let value = (metadata[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
 
     private static func containsVoiceCallKey(_ json: String?) -> Bool {
         json?.contains(voiceCallIDKey) == true

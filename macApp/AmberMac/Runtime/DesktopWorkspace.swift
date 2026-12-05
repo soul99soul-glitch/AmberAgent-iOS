@@ -381,6 +381,7 @@ final class DesktopWorkspace {
         var task: Task<Void, Never>?
         var lastCheckpoint: Date
         var personaStatus: DesktopPersonaStatus?
+        var autoGreetContinuityId: String? = nil
     }
 
     @ObservationIgnored let storage: any DesktopConversationStorage
@@ -399,6 +400,9 @@ final class DesktopWorkspace {
         return result
     }
     @ObservationIgnored var queuedRequestTasks: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored var inFlightHandoffAcceptIds: Set<String> = []
+    @ObservationIgnored var inFlightAutoGreetKeys: Set<String> = []
+    @ObservationIgnored var pendingAutoGreetByConversation: [UUID: (continuityId: String, sourceDeviceName: String)] = [:]
     @ObservationIgnored var drafts: [UUID: String] = [:]
     @ObservationIgnored var attachments: [UUID: [DesktopImportedDocument]] = [:]
     @ObservationIgnored var attachmentDraftAnchors: [UUID: [UUID: String]] = [:]
@@ -1167,11 +1171,17 @@ final class DesktopWorkspace {
         var messages = fit.messages
         if !stableSystem.isEmpty { messages.insert(DesktopMessage(role: .system, text: stableSystem), at: 0) }
         contextPrefixFingerprints[conversationID] = DesktopContextBudget.prefixFingerprint(messages)
-        // Recalled memories and one-shot cross-device continuity follow the newest user text as transient user context:
+        // Recalled memories and persistent cross-device continuity follow the newest user text as transient context:
         // the Claude path flattens every system message into the top-level system prompt, so a `.system` recall would
-        // rewrite the turn-invariant prefix and read as a system rule.
-        if !continuityContext.isEmpty, let lastUser = messages.lastIndex(where: { $0.role == .user }) {
-            messages.insert(DesktopMessage(role: .user, text: continuityContext), at: lastUser)
+        // rewrite the turn-invariant prefix and read as a system rule. When no `.user` turn is present yet, still
+        // inject `continuityContext` right after the system prefix so it is never dropped.
+        if !continuityContext.isEmpty {
+            if let lastUser = messages.lastIndex(where: { $0.role == .user }) {
+                messages.insert(DesktopMessage(role: .user, text: continuityContext), at: lastUser)
+            } else {
+                let insertIndex = messages.first?.role == .system ? 1 : 0
+                messages.insert(DesktopMessage(role: .user, text: continuityContext), at: insertIndex)
+            }
         }
         if !memoryContext.isEmpty, let lastUser = messages.lastIndex(where: { $0.role == .user }) {
             messages.insert(DesktopMessage(role: .user, text: memoryContext), at: lastUser)

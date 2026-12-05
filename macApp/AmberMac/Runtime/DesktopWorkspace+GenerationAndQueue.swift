@@ -152,6 +152,10 @@ extension DesktopWorkspace {
                 anchors: currentAnchors
             )
             let taskTitle = Self.shortTaskTitle(from: text, attachments: currentAttachments)
+            // User sent a real message: cancel any queued auto-greet and mark continuity auto-greeted
+            // so the handoff background flows directly into this user turn without a redundant opener.
+            pendingAutoGreetByConversation[id] = nil
+            DesktopContinuityContextRecord.markAutoGreeted(for: id, defaults: cloudSelf?.defaults ?? .standard)
             if !canStartNewTaskImmediately(in: id) {
                 instructionQueue.append(
                     DesktopQueuedInstruction(
@@ -433,14 +437,27 @@ extension DesktopWorkspace {
         triggerUserMessageID: UUID? = nil,
         taskTitle: String? = nil,
         statusInput: String? = nil,
-        voiceCallID: String? = nil
+        voiceCallID: String? = nil,
+        transientUserPrompt: String? = nil,
+        disableTools: Bool = false,
+        autoGreetContinuityId: String? = nil
     ) {
-        guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else {
+            if let greetId = autoGreetContinuityId {
+                inFlightAutoGreetKeys.remove(Self.autoGreetLockKey(conversationID: conversationID, continuityId: greetId))
+            }
+            return
+        }
         let otherOwnedIDs = Set(activeTasks(in: conversationID).flatMap(\.ownedMessageIDs))
         var messages = conversations[index].messages
         let replyID: UUID
         if let preparedResponseID {
-            guard let reply = messages.last, reply.id == preparedResponseID, reply.role == .assistant else { return }
+            guard let reply = messages.last, reply.id == preparedResponseID, reply.role == .assistant else {
+                if let greetId = autoGreetContinuityId {
+                    inFlightAutoGreetKeys.remove(Self.autoGreetLockKey(conversationID: conversationID, continuityId: greetId))
+                }
+                return
+            }
             replyID = preparedResponseID
             messages.removeLast()
         } else {
@@ -459,8 +476,12 @@ extension DesktopWorkspace {
         // Exclude uncommitted in-flight assistant/tool messages owned by other concurrent tasks in this conversation
         // so this task's request history never contains an empty streaming assistant message or dangling tool call.
         var providerHistory = messages.filter { !otherOwnedIDs.contains($0.id) }
-        let continuityContext = pendingContinuityContext(for: conversationID).map {
-            DesktopContinuityPromptBuilder.renderContextBlock(record: $0)
+        if let transientUserPrompt, !transientUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            providerHistory.append(DesktopMessage(role: .user, text: transientUserPrompt))
+        }
+        let hasCompaction = insights.checkpoint(for: conversations[index]) != nil
+        let continuityContext = activeContinuityContext(for: conversationID).map {
+            DesktopContinuityPromptBuilder.renderContextBlock(record: $0, compact: hasCompaction)
         } ?? ""
         do {
             providerHistory = try requestMessages(
@@ -470,6 +491,9 @@ extension DesktopWorkspace {
                 continuityContext: continuityContext
             )
         } catch {
+            if let greetId = autoGreetContinuityId {
+                inFlightAutoGreetKeys.remove(Self.autoGreetLockKey(conversationID: conversationID, continuityId: greetId))
+            }
             if let replyIndex = conversations[index].messages.firstIndex(where: { $0.id == replyID }) {
                 conversations[index].messages[replyIndex].state = .failed
             }
@@ -482,7 +506,9 @@ extension DesktopWorkspace {
             conversationErrors[conversationID] = nil
         }
         let token = UUID()
-        let usesTools = agentTasks.toolsEnabled || agentTasks.subagentsEnabled
+        let effectiveToolsEnabled = !disableTools && agentTasks.toolsEnabled
+        let effectiveSubagentsEnabled = !disableTools && agentTasks.subagentsEnabled
+        let usesTools = effectiveToolsEnabled || effectiveSubagentsEnabled
         generatingTaskIDs.insert(token)
         stoppingTaskIDs.remove(token)
         if !activeTaskOrder.contains(token) { activeTaskOrder.append(token) }
@@ -491,10 +517,10 @@ extension DesktopWorkspace {
         if !generationOrder.contains(conversationID) { generationOrder.append(conversationID) }
         do {
             let isSpecialistBotSession = specialistBots.find(conversationID: conversationID) != nil
-            let executeVoiceCall = isSpecialistBotSession ? nil : voiceCallExecutor(for: conversationID)
+            let executeVoiceCall = (disableTools || isSpecialistBotSession) ? nil : voiceCallExecutor(for: conversationID)
             let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
             let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?
-            if cloudSelf != nil {
+            if !disableTools && cloudSelf != nil {
                 let ownerHex = conversationID.uuidString.lowercased()
                 executeRelayTool = { [weak self] toolName, argsJSON, egressAuthorization in
                     guard let store = self?.cloudSelf else {
@@ -554,8 +580,8 @@ extension DesktopWorkspace {
                 responseID: replyID,
                 context: DesktopRunContext(
                     conversationID: conversationID,
-                    toolsEnabled: agentTasks.toolsEnabled,
-                    subagentsEnabled: agentTasks.subagentsEnabled,
+                    toolsEnabled: effectiveToolsEnabled,
+                    subagentsEnabled: effectiveSubagentsEnabled,
                     toolRounds: settings.agentToolRoundLimit,
                     runMinutes: settings.agentRunMinutes,
                     isSpecialistBot: isSpecialistBotSession,
@@ -629,11 +655,12 @@ extension DesktopWorkspace {
                 ownedMessageIDs: [replyID],
                 usesTools: usesTools,
                 task: nil,
-                lastCheckpoint: Date()
+                lastCheckpoint: Date(),
+                autoGreetContinuityId: autoGreetContinuityId
             )
             if !isSpecialistBotSession {
                 state.personaStatus = makePersonaStatus(configuration: configuration, apiKey: apiKey)
-                if let latest = resolvedUserMessage {
+                if let latest = resolvedUserMessage, autoGreetContinuityId == nil {
                     let history = messages.filter { $0.id != latest.id && !otherOwnedIDs.contains($0.id) }
                     state.personaStatus?.refresh(soul: agentSoul, systemPrompt: settings.systemPrompt, history: history,
                                                 latest: statusInput ?? latest.textForEditing, isAddition: false)
@@ -649,10 +676,10 @@ extension DesktopWorkspace {
             }
             activeTasks[token] = state
             syncConversationGenerationFlags(conversationID)
-            if !continuityContext.isEmpty, providerHistory.contains(where: { $0.role == .user && $0.text == continuityContext }) {
-                markContinuityContextInjected(for: conversationID)
-            }
         } catch {
+            if let greetId = autoGreetContinuityId {
+                inFlightAutoGreetKeys.remove(Self.autoGreetLockKey(conversationID: conversationID, continuityId: greetId))
+            }
             clearTask(token: token, conversationID: conversationID)
             if let replyIndex = conversations[index].messages.firstIndex(where: { $0.id == replyID }) {
                 conversations[index].messages[replyIndex].state = .failed
@@ -751,6 +778,17 @@ extension DesktopWorkspace {
                 instructionQueue[queueIndex].status = .pending
             }
             clearTask(token: completedToken, conversationID: conversationID)
+            if let greetId = active.autoGreetContinuityId {
+                inFlightAutoGreetKeys.remove(Self.autoGreetLockKey(conversationID: conversationID, continuityId: greetId))
+                let producedText = finalAssistant?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                if (terminal == .complete && producedText) || terminal == .cancelled {
+                    DesktopContinuityContextRecord.markAutoGreeted(
+                        continuityId: greetId,
+                        for: conversationID,
+                        defaults: cloudSelf?.defaults ?? .standard
+                    )
+                }
+            }
             handleBotTurnFinished(
                 conversationID: conversationID,
                 token: completedToken,
@@ -798,6 +836,15 @@ extension DesktopWorkspace {
             }
             if terminal == .complete, selectedID == conversationID {
                 schedulePassiveCheckpoint(for: conversationID)
+            }
+            if !hasPendingSupplement, !hasPendingNewTask,
+               !generatingConversationIDs.contains(conversationID),
+               let pendingGreet = pendingAutoGreetByConversation.removeValue(forKey: conversationID) {
+                triggerHandoffAutoGreet(
+                    conversationID: conversationID,
+                    continuityId: pendingGreet.continuityId,
+                    sourceDeviceName: pendingGreet.sourceDeviceName
+                )
             }
         } else if checkpoint, Date().timeIntervalSince(active.lastCheckpoint) >= 1 {
             active.lastCheckpoint = Date()
@@ -1260,13 +1307,56 @@ extension DesktopWorkspace {
         return DesktopContinuityContextRecord.record(for: conversationID, defaults: cloudSelf?.defaults ?? .standard)
     }
 
-    func pendingContinuityContext(for conversationID: UUID) -> DesktopContinuityContextRecord? {
-        guard let record = continuityContext(for: conversationID), !record.injectedIntoModel else { return nil }
-        return record
+    func activeContinuityContext(for conversationID: UUID) -> DesktopContinuityContextRecord? {
+        continuityContext(for: conversationID)
     }
 
-    func markContinuityContextInjected(for conversationID: UUID) {
-        DesktopContinuityContextRecord.markInjected(for: conversationID, defaults: cloudSelf?.defaults ?? .standard)
+    static func autoGreetLockKey(conversationID: UUID, continuityId: String) -> String {
+        "\(conversationID.uuidString.lowercased()):\(continuityId)"
+    }
+
+    static func handoffAutoGreetPrompt(sourceDeviceName: String) -> String {
+        let safeName = sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceName = safeName.isEmpty ? "另一台设备" : safeName
+        return "[internal:handoff_open] 用户刚把这段对话从 \(deviceName) 接力到这里。请结合 <cross-device-continuity> 中的背景，用你平时的人设和语气简短自然地接一句话（2–4 句）：说明你已经知道刚才聊到哪里，并给出清晰的下一步建议或待确认项。不要出现「已接收接力」「已载入上下文」等系统提示语。"
+    }
+
+    /// Triggers one tool-free, persona-aligned opening reply in the target conversation after accepting a handoff.
+    /// Does not persist any synthetic user message; strictly idempotent per `(conversationID, continuityId)`.
+    @discardableResult
+    func triggerHandoffAutoGreet(
+        conversationID: UUID,
+        continuityId: String,
+        sourceDeviceName: String
+    ) -> Bool {
+        let defaults = cloudSelf?.defaults ?? .standard
+        guard let record = DesktopContinuityContextRecord.record(for: conversationID, defaults: defaults),
+              record.continuityId == continuityId,
+              !record.autoGreeted else {
+            return false
+        }
+        let lockKey = Self.autoGreetLockKey(conversationID: conversationID, continuityId: continuityId)
+        guard !inFlightAutoGreetKeys.contains(lockKey) else { return false }
+        guard conversations.contains(where: { $0.id == conversationID }) else { return false }
+
+        if generatingConversationIDs.contains(conversationID) || hasBackgroundWriter(conversationID) {
+            pendingAutoGreetByConversation[conversationID] = (continuityId, sourceDeviceName)
+            return false
+        }
+        guard let request = try? requestConfiguration() else {
+            return false
+        }
+        inFlightAutoGreetKeys.insert(lockKey)
+        startGeneration(
+            conversationID: conversationID,
+            configuration: request.0,
+            apiKey: request.1,
+            taskTitle: "接续自 \(sourceDeviceName)",
+            transientUserPrompt: Self.handoffAutoGreetPrompt(sourceDeviceName: sourceDeviceName),
+            disableTools: true,
+            autoGreetContinuityId: continuityId
+        )
+        return true
     }
 
     func activeTaskStatusForContinuity(conversationID: UUID) -> (status: String, label: String?) {
@@ -1452,177 +1542,93 @@ extension DesktopWorkspace {
         persist(conversations[index])
     }
 
-    /// §0.4 / §4: Accepting an incoming handoff creates a new local conversation annotated with the source device
-    /// and injects the summary + up to 30 recent messages as persisted conversation context (instead of pasting into draft).
+    /// Resolves the target conversation for in-place handoff continuation:
+    /// prefers the currently selected main conversation; if none is selected (or it's a specialist bot / unavailable),
+    /// reuses an existing blank main conversation or silently creates an empty one.
+    private func resolveHandoffTargetConversationID(switchToChatSurface: Bool) -> UUID? {
+        let botIDs = specialistBotConversationIDs
+        if let current = selectedID,
+           !botIDs.contains(current),
+           conversations.contains(where: { $0.id == current }) {
+            if switchToChatSurface {
+                activeSurface = .chat
+                cloudDialoguePresented = false
+            }
+            return current
+        }
+        if let lastMain = lastMainConversationID,
+           !botIDs.contains(lastMain),
+           conversations.contains(where: { $0.id == lastMain }) {
+            select(lastMain)
+            if switchToChatSurface {
+                activeSurface = .chat
+                cloudDialoguePresented = false
+            }
+            return lastMain
+        }
+        if let existingBlank = conversations.first(where: { !botIDs.contains($0.id) && $0.messages.isEmpty }) {
+            select(existingBlank.id)
+            if switchToChatSurface {
+                activeSurface = .chat
+                cloudDialoguePresented = false
+            }
+            return existingBlank.id
+        }
+        createConversation()
+        if switchToChatSurface {
+            activeSurface = .chat
+            cloudDialoguePresented = false
+        }
+        return selectedID
+    }
+
+    /// §1: Unified single entry — continues an incoming explicit handoff inside the current conversation.
+    /// Never creates a new conversation or bulk-copies source messages; writes a compact one-line source marker,
+    /// persists `DesktopContinuityContextRecord` + `DesktopHandoffSourcePointer`, deletes cloud handoff on success,
+    /// and triggers one tool-free persona auto-greet.
     @discardableResult
-    func startConversationFromHandoff(_ handoff: DesktopUnifiedHandoffItem) async -> UUID? {
-        guard handoff.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return nil }
+    func continueFromHandoffInCurrentConversation(
+        _ handoff: DesktopUnifiedHandoffItem,
+        autoGreet: Bool = true,
+        switchToChatSurface: Bool = false
+    ) async -> UUID? {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        guard handoff.expiresAtMs > nowMs else { return nil }
+        guard inFlightHandoffAcceptIds.insert(handoff.id).inserted else { return nil }
+        defer { inFlightHandoffAcceptIds.remove(handoff.id) }
+
+        guard let targetID = resolveHandoffTargetConversationID(switchToChatSurface: switchToChatSurface),
+              let convIndex = conversations.firstIndex(where: { $0.id == targetID }) else {
+            return nil
+        }
+
+        let defaults = cloudSelf?.defaults ?? .standard
+        let continuityId = DesktopContinuityContextRecord.handoffContinuityID(handoff.id)
+        // Idempotent re-entry check: same continuityId already accepted into this conversation.
+        if let existing = DesktopContinuityContextRecord.record(for: targetID, defaults: defaults),
+           existing.continuityId == continuityId {
+            _ = await cloudSelf?.dismissUnifiedIncomingHandoff(id: handoff.id)
+            if autoGreet && !existing.autoGreeted {
+                triggerHandoffAutoGreet(
+                    conversationID: targetID,
+                    continuityId: continuityId,
+                    sourceDeviceName: existing.sourceDeviceName
+                )
+            }
+            return targetID
+        }
+
         let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "另一台设备"
             : handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseTitle = (handoff.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let conversationTitle = baseTitle.isEmpty
-            ? "从 \(sourceName) 接力"
-            : "从 \(sourceName) 接力 · \(String(baseTitle.prefix(40)))"
+        let rawTopic = (handoff.continuity?.topicTitle ?? handoff.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cardTitle = rawTopic.isEmpty ? "来自 \(sourceName)" : rawTopic
 
-        var messages: [DesktopMessage] = []
-        let handoffCard = CrossDeviceCard(
-            kind: .handoff,
-            cardId: "handoff:accepted:\(handoff.id)",
-            sourceDeviceId: handoff.sourceDeviceId,
-            sourceDeviceName: sourceName,
-            title: conversationTitle,
-            status: .done,
-            createdAt: handoff.createdAtMs,
-            payload: CrossDeviceCardPayload(
-                summary: handoff.summary,
-                handoffId: handoff.id,
-                direction: "in",
-                messageCount: handoff.resolvedMessages.count,
-                pendingTask: handoff.pendingTask
-            )
-        )
-        messages.append(DesktopMessage.crossDeviceCardMessage(card: handoffCard))
-
+        // §1.1 step 2: Download attachments to local media storage; single attachment failure never blocks text handoff.
+        var localAttachments: [DesktopContinuityLocalAttachment] = []
+        var cardAttachments: [CrossDeviceCardAttachment] = []
+        var failedAttachmentCount = 0
         for msg in handoff.resolvedMessages.suffix(CrossDeviceHandoffBuilder.maxMessageCount) {
-            guard msg.role == "user" || msg.role == "assistant" else { continue }
-            var attachments: [DesktopMessageAttachment] = []
-            for reference in msg.attachments ?? [] {
-                guard let client = cloudSelf?.activeCloudClient,
-                      let item = try? await client.getRelayItem(id: reference.relayId) else { return nil }
-                let data = item.dataBase64.flatMap { Data(base64Encoded: $0) } ?? item.text.map { Data($0.utf8) }
-                guard let data else { return nil }
-                if item.mimeType.hasPrefix("image/") {
-                    attachments.append(.init(name: reference.name, mimeType: item.mimeType, kind: .image,
-                        dataURL: "data:\(item.mimeType);base64,\(data.base64EncodedString())"))
-                } else {
-                    let path = DesktopCloudSelfStore.persistCrossDeviceMedia(data: data, mimeType: item.mimeType,
-                        preferredName: reference.name)
-                    guard !path.isEmpty else { return nil }
-                    attachments.append(.init(name: reference.name, mimeType: item.mimeType, kind: .file, localPath: path,
-                        byteCount: data.count))
-                }
-            }
-            let body = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !body.isEmpty || !attachments.isEmpty else { continue }
-            guard var imported = try? provider.userMessage(id: UUID(), text: body, attachments: attachments) else {
-                return nil
-            }
-            imported.role = msg.role == "user" ? .user : .assistant
-            messages.append(imported)
-        }
-        guard handoff.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return nil }
-
-        if let pending = handoff.pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
-            messages.append(DesktopMessage(role: .assistant, text: "待继续事项：\(pending)", state: .complete))
-        }
-
-        let conversation = DesktopConversation(title: conversationTitle, messages: messages)
-        conversations.insert(conversation, at: 0)
-        persist(conversation)
-        await persistence?.value
-        guard !unsavedConversationIDs.contains(conversation.id) else { return nil }
-        // §1.3: Persist source pointer so this conversation can one-click `return_result` back to the originator.
-        if !handoff.sourceDeviceId.isEmpty {
-            let sourceConvId = handoff.sourceConversationId ?? handoff.conversationId ?? ""
-            DesktopHandoffSourcePointer.save(
-                DesktopHandoffSourcePointer(
-                    sourceDeviceId: handoff.sourceDeviceId,
-                    sourceDeviceName: sourceName,
-                    sourceConversationId: sourceConvId,
-                    handoffId: handoff.id,
-                    acceptedAtMs: Int64(Date().timeIntervalSince1970 * 1_000),
-                    importedThroughMessageId: messages.last?.id
-                ),
-                for: conversation.id,
-                defaults: cloudSelf?.defaults ?? .standard
-            )
-        }
-        // Plan A Phase 1: Save structured continuity record for collapsible source bar and next-turn prompt injection.
-        let continuityRecord = DesktopContinuityContextRecord(
-            sourceDeviceId: handoff.sourceDeviceId,
-            sourceDeviceName: sourceName,
-            sourcePlatform: handoff.sourcePlatform,
-            mode: handoff.continuity?.mode ?? "explicit_handoff",
-            title: handoff.title,
-            summary: handoff.summary,
-            continuity: handoff.continuity,
-            recentMessages: handoff.resolvedMessages.suffix(10).map { HandoffRecentMessage(role: $0.role, text: $0.text) },
-            acceptedAtMs: Int64(Date().timeIntervalSince1970 * 1_000),
-            injectedIntoModel: false
-        )
-        DesktopContinuityContextRecord.save(continuityRecord, for: conversation.id, defaults: cloudSelf?.defaults ?? .standard)
-        select(conversation.id)
-        activeSurface = .chat
-        cloudDialoguePresented = false
-        return conversation.id
-    }
-
-    /// Plan A Phase 1: Resume a peer device's passive active-session checkpoint into a new local conversation,
-    /// attaching its structured continuity record for the collapsible source bar and next-turn model injection.
-    @discardableResult
-    func startConversationFromCheckpoint(_ checkpoint: DeviceSessionCheckpoint) async -> UUID? {
-        guard checkpoint.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return nil }
-        guard let store = cloudSelf,
-              !store.dismissedCheckpointKeys.contains(DesktopCloudSelfStore.checkpointDismissKey(for: checkpoint)) else { return nil }
-        let key = DesktopCloudSelfStore.checkpointDismissKey(for: checkpoint)
-        guard store.acceptingCheckpointKeys.insert(key).inserted else { return nil }
-        defer { store.acceptingCheckpointKeys.remove(key) }
-        let sourceName = checkpoint.deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "另一台设备"
-            : checkpoint.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseTitle = (checkpoint.continuity?.topicTitle ?? checkpoint.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let conversationTitle = baseTitle.isEmpty
-            ? "接续 \(sourceName)"
-            : "接续 \(sourceName) · \(String(baseTitle.prefix(40)))"
-
-        var messages: [DesktopMessage] = []
-        for msg in checkpoint.recentMessages.suffix(DeviceCheckpointStore.maxRecentMessages) {
-            guard msg.role == "user" || msg.role == "assistant" else { continue }
-            let body = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !body.isEmpty else { continue }
-            messages.append(DesktopMessage(role: msg.role == "user" ? .user : .assistant, text: body, state: .complete))
-        }
-
-        let conversation = DesktopConversation(title: conversationTitle, messages: messages)
-        conversations.insert(conversation, at: 0)
-        persist(conversation)
-        await persistence?.value
-        guard !unsavedConversationIDs.contains(conversation.id) else { return nil }
-
-        let continuityRecord = DesktopContinuityContextRecord(
-            sourceDeviceId: checkpoint.deviceId,
-            sourceDeviceName: sourceName,
-            sourcePlatform: checkpoint.platform,
-            mode: checkpoint.continuity?.mode ?? "passive_checkpoint",
-            title: checkpoint.title ?? checkpoint.continuity?.topicTitle,
-            summary: checkpoint.summary,
-            continuity: checkpoint.continuity,
-            recentMessages: checkpoint.recentMessages,
-            acceptedAtMs: Int64(Date().timeIntervalSince1970 * 1_000),
-            injectedIntoModel: false
-        )
-        DesktopContinuityContextRecord.save(continuityRecord, for: conversation.id, defaults: store.defaults)
-        store.dismissPeerSessionCheckpoint(checkpoint)
-        select(conversation.id)
-        activeSurface = .chat
-        cloudDialoguePresented = false
-        return conversation.id
-    }
-
-    /// §1.3: Handles an incoming `kind == "return_result"` handoff by downloading referenced attachments
-    /// and inserting a `crossDeviceCard(kind="result")` directly into the original `targetConversationId`
-    /// Missing destinations leave the result in the inbox.
-    @discardableResult
-    func applyReturnResultHandoff(_ handoff: DesktopUnifiedHandoffItem) async -> Bool {
-        guard let localDeviceId = cloudSelf?.connection?.deviceId, handoff.targetDeviceId == localDeviceId,
-              let targetHex = handoff.targetConversationId, UUID(uuidString: targetHex) != nil else { return false }
-        let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "另一台设备"
-            : handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        var attachments: [CrossDeviceCardAttachment] = []
-        for msg in handoff.resolvedMessages {
             for reference in msg.attachments ?? [] {
                 var savedPath: String? = nil
                 var sizeBytes: Int64? = nil
@@ -1636,43 +1642,339 @@ extension DesktopWorkspace {
                             mimeType: item.mimeType,
                             preferredName: reference.name
                         )
+                        if !path.isEmpty {
+                            savedPath = path
+                            localAttachments.append(DesktopContinuityLocalAttachment(
+                                name: reference.name,
+                                mimeType: item.mimeType,
+                                localPath: path
+                            ))
+                        }
+                    }
+                }
+                if savedPath == nil {
+                    failedAttachmentCount += 1
+                }
+                cardAttachments.append(CrossDeviceCardAttachment(
+                    name: reference.name,
+                    mimeType: reference.mimeType,
+                    sizeBytes: sizeBytes,
+                    relayId: reference.relayId,
+                    localPath: savedPath
+                ))
+            }
+        }
+        guard handoff.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return nil }
+        guard let currentIndex = conversations.firstIndex(where: { $0.id == targetID }) else { return nil }
+
+        var summaryText = (handoff.continuity?.whatJustHappened.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? handoff.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if failedAttachmentCount > 0 {
+            let note = "（有 \(failedAttachmentCount) 个附件未能下载，文本接力已保留）"
+            summaryText = summaryText.isEmpty ? note : "\(summaryText)\n\(note)"
+        }
+
+        let markerCardId = "handoff:continued:\(handoff.id)"
+        let markerCard = CrossDeviceCard(
+            kind: .handoff,
+            cardId: markerCardId,
+            sourceDeviceId: handoff.sourceDeviceId,
+            sourceDeviceName: sourceName,
+            title: cardTitle,
+            status: .done,
+            createdAt: handoff.createdAtMs,
+            payload: CrossDeviceCardPayload(
+                summary: summaryText.isEmpty ? nil : summaryText,
+                attachments: cardAttachments.isEmpty ? nil : cardAttachments,
+                handoffId: handoff.id,
+                direction: "in",
+                messageCount: handoff.resolvedMessages.count,
+                pendingTask: handoff.pendingTask
+            )
+        )
+        let markerMessageID: UUID
+        if let existingMarkerIndex = conversations[currentIndex].messages.lastIndex(where: { $0.crossDeviceCard?.cardId == markerCardId }) {
+            var updated = conversations[currentIndex].messages[existingMarkerIndex]
+            updated.applyCrossDeviceCard(markerCard)
+            conversations[currentIndex].messages[existingMarkerIndex] = updated
+            markerMessageID = updated.id
+        } else {
+            let markerMessage = DesktopMessage.crossDeviceCardMessage(card: markerCard)
+            conversations[currentIndex].messages.append(markerMessage)
+            markerMessageID = markerMessage.id
+        }
+        conversations[currentIndex].updatedAt = Date()
+        persist(conversations[currentIndex])
+        await persistence?.value
+        guard !unsavedConversationIDs.contains(targetID) else { return nil }
+
+        // Bind origin pointer for one-click `return_result` back to the originating device & conversation.
+        let acceptedAtMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        if !handoff.sourceDeviceId.isEmpty {
+            let sourceConvId = handoff.sourceConversationId ?? handoff.conversationId ?? ""
+            DesktopHandoffSourcePointer.save(
+                DesktopHandoffSourcePointer(
+                    sourceDeviceId: handoff.sourceDeviceId,
+                    sourceDeviceName: sourceName,
+                    sourceConversationId: sourceConvId,
+                    handoffId: handoff.id,
+                    acceptedAtMs: acceptedAtMs,
+                    importedThroughMessageId: markerMessageID
+                ),
+                for: targetID,
+                defaults: defaults
+            )
+        }
+
+        // Persist active continuity record (replaces any prior handoff in this conversation).
+        let continuityRecord = DesktopContinuityContextRecord(
+            continuityId: continuityId,
+            sourceDeviceId: handoff.sourceDeviceId,
+            sourceDeviceName: sourceName,
+            sourcePlatform: handoff.sourcePlatform,
+            mode: handoff.continuity?.mode ?? "explicit_handoff",
+            title: rawTopic.isEmpty ? handoff.title : rawTopic,
+            summary: summaryText,
+            pendingTask: handoff.pendingTask,
+            continuity: handoff.continuity,
+            recentMessages: handoff.resolvedMessages.suffix(10).map { HandoffRecentMessage(role: $0.role, text: $0.text) },
+            localAttachments: localAttachments,
+            acceptedAtMs: acceptedAtMs,
+            autoGreeted: false
+        )
+        DesktopContinuityContextRecord.save(continuityRecord, for: targetID, defaults: defaults)
+
+        // Delete cloud handoff and clear banner/candidates only after local persistence succeeded.
+        if let store = cloudSelf {
+            _ = await store.dismissUnifiedIncomingHandoff(id: handoff.id)
+            store.incomingHandoffs.removeAll { $0.id == handoff.id }
+        }
+        updateCrossDeviceCardStatus(cardId: "handoff:in:\(handoff.id)", status: .done, conversationID: targetID)
+        _ = convIndex
+
+        if autoGreet {
+            triggerHandoffAutoGreet(
+                conversationID: targetID,
+                continuityId: continuityId,
+                sourceDeviceName: sourceName
+            )
+        }
+        return targetID
+    }
+
+    /// §1: Resumes a peer device's passive active-session checkpoint inside the current conversation.
+    @discardableResult
+    func continueFromCheckpointInCurrentConversation(
+        _ checkpoint: DeviceSessionCheckpoint,
+        autoGreet: Bool = true,
+        switchToChatSurface: Bool = true
+    ) async -> UUID? {
+        guard checkpoint.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return nil }
+        guard let store = cloudSelf,
+              !store.dismissedCheckpointKeys.contains(DesktopCloudSelfStore.checkpointDismissKey(for: checkpoint)) else { return nil }
+        let key = DesktopCloudSelfStore.checkpointDismissKey(for: checkpoint)
+        guard store.acceptingCheckpointKeys.insert(key).inserted else { return nil }
+        defer { store.acceptingCheckpointKeys.remove(key) }
+
+        guard let targetID = resolveHandoffTargetConversationID(switchToChatSurface: switchToChatSurface),
+              let currentIndex = conversations.firstIndex(where: { $0.id == targetID }) else {
+            return nil
+        }
+
+        let checkpointConvId = checkpoint.conversationId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let continuityId = DesktopContinuityContextRecord.checkpointContinuityID(
+            deviceId: checkpoint.deviceId,
+            conversationId: checkpointConvId,
+            updatedAtMs: checkpoint.updatedAtMs
+        )
+        if let existing = DesktopContinuityContextRecord.record(for: targetID, defaults: store.defaults),
+           existing.continuityId == continuityId {
+            store.dismissPeerSessionCheckpoint(checkpoint)
+            if autoGreet && !existing.autoGreeted {
+                triggerHandoffAutoGreet(
+                    conversationID: targetID,
+                    continuityId: continuityId,
+                    sourceDeviceName: existing.sourceDeviceName
+                )
+            }
+            return targetID
+        }
+
+        let sourceName = checkpoint.deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "另一台设备"
+            : checkpoint.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTopic = (checkpoint.continuity?.topicTitle ?? checkpoint.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cardTitle = rawTopic.isEmpty ? "来自 \(sourceName)" : rawTopic
+        let summaryText = (checkpoint.continuity?.whatJustHappened.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? checkpoint.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let markerCardId = "checkpoint:continued:\(checkpoint.deviceId):\(checkpoint.updatedAtMs)"
+        let markerCard = CrossDeviceCard(
+            kind: .handoff,
+            cardId: markerCardId,
+            sourceDeviceId: checkpoint.deviceId,
+            sourceDeviceName: sourceName,
+            title: cardTitle,
+            status: .done,
+            createdAt: checkpoint.updatedAtMs,
+            payload: CrossDeviceCardPayload(
+                summary: summaryText.isEmpty ? nil : summaryText,
+                handoffId: continuityId,
+                direction: "in",
+                messageCount: checkpoint.recentMessages.count,
+                pendingTask: checkpoint.continuity?.openLoops.first
+            )
+        )
+        let markerMessageID: UUID
+        if let existingIdx = conversations[currentIndex].messages.lastIndex(where: { $0.crossDeviceCard?.cardId == markerCardId }) {
+            var updated = conversations[currentIndex].messages[existingIdx]
+            updated.applyCrossDeviceCard(markerCard)
+            conversations[currentIndex].messages[existingIdx] = updated
+            markerMessageID = updated.id
+        } else {
+            let markerMessage = DesktopMessage.crossDeviceCardMessage(card: markerCard)
+            conversations[currentIndex].messages.append(markerMessage)
+            markerMessageID = markerMessage.id
+        }
+        conversations[currentIndex].updatedAt = Date()
+        persist(conversations[currentIndex])
+        await persistence?.value
+        guard !unsavedConversationIDs.contains(targetID) else { return nil }
+
+        let acceptedAtMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        if !checkpoint.deviceId.isEmpty && !checkpointConvId.isEmpty {
+            DesktopHandoffSourcePointer.save(
+                DesktopHandoffSourcePointer(
+                    sourceDeviceId: checkpoint.deviceId,
+                    sourceDeviceName: sourceName,
+                    sourceConversationId: checkpointConvId,
+                    handoffId: continuityId,
+                    acceptedAtMs: acceptedAtMs,
+                    importedThroughMessageId: markerMessageID
+                ),
+                for: targetID,
+                defaults: store.defaults
+            )
+        }
+
+        let continuityRecord = DesktopContinuityContextRecord(
+            continuityId: continuityId,
+            sourceDeviceId: checkpoint.deviceId,
+            sourceDeviceName: sourceName,
+            sourcePlatform: checkpoint.platform,
+            mode: checkpoint.continuity?.mode ?? "passive_checkpoint",
+            title: rawTopic.isEmpty ? checkpoint.title : rawTopic,
+            summary: summaryText,
+            pendingTask: checkpoint.continuity?.openLoops.first,
+            continuity: checkpoint.continuity,
+            recentMessages: checkpoint.recentMessages,
+            localAttachments: [],
+            acceptedAtMs: acceptedAtMs,
+            autoGreeted: false
+        )
+        DesktopContinuityContextRecord.save(continuityRecord, for: targetID, defaults: store.defaults)
+        store.dismissPeerSessionCheckpoint(checkpoint)
+
+        if autoGreet {
+            triggerHandoffAutoGreet(
+                conversationID: targetID,
+                continuityId: continuityId,
+                sourceDeviceName: sourceName
+            )
+        }
+        return targetID
+    }
+
+    /// §5.2: Persists a remote human-readable result directly as an attributed normal assistant message
+    /// (e.g. `Amber · Mac` / `Amber · 云端`) in the originating conversation without wrapping in a result card.
+    @discardableResult
+    func persistRemoteAssistantReply(
+        resultID: String,
+        sourceLabel: String,
+        text: String,
+        images: [DesktopMessageImage] = [],
+        conversationIdHex: String?
+    ) async -> Bool {
+        let targetID = conversationIdHex == nil ? selectedID : conversationIdHex.flatMap(UUID.init(uuidString:))
+        guard let targetID else { return false }
+        if !conversations.contains(where: { $0.id == targetID }) {
+            guard let loaded = try? await storage.load(targetID) else { return false }
+            if !conversations.contains(where: { $0.id == targetID }) { conversations.append(loaded) }
+        }
+        guard let index = conversations.firstIndex(where: { $0.id == targetID }) else { return false }
+        if conversations[index].messages.contains(where: { $0.remoteResultID == resultID }) {
+            return true
+        }
+        let message = DesktopMessage.remoteAssistantReply(
+            resultID: resultID,
+            sourceLabel: sourceLabel,
+            text: text,
+            images: images
+        )
+        conversations[index].messages.append(message)
+        conversations[index].updatedAt = Date()
+        persist(conversations[index])
+        await persistence?.value
+        return !unsavedConversationIDs.contains(targetID)
+    }
+
+    /// §5.2 & §5.3: Handles an incoming `kind == "return_result"` handoff by downloading referenced attachments
+    /// and writing the result directly into the original `targetConversationId` as an attributed normal assistant message.
+    @discardableResult
+    func applyReturnResultHandoff(_ handoff: DesktopUnifiedHandoffItem) async -> Bool {
+        guard let localDeviceId = cloudSelf?.connection?.deviceId, handoff.targetDeviceId == localDeviceId,
+              let targetHex = handoff.targetConversationId, UUID(uuidString: targetHex) != nil else { return false }
+        let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "另一台设备"
+            : handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var images: [DesktopMessageImage] = []
+        var fileLines: [String] = []
+        for msg in handoff.resolvedMessages {
+            for reference in msg.attachments ?? [] {
+                var savedPath: String? = nil
+                var resolvedMime = reference.mimeType
+                if let client = cloudSelf?.activeCloudClient,
+                   let item = try? await client.getRelayItem(id: reference.relayId) {
+                    resolvedMime = item.mimeType
+                    let data = item.dataBase64.flatMap { Data(base64Encoded: $0) } ?? item.text.map { Data($0.utf8) }
+                    if let data, !data.isEmpty {
+                        let path = DesktopCloudSelfStore.persistCrossDeviceMedia(
+                            data: data,
+                            mimeType: item.mimeType,
+                            preferredName: reference.name
+                        )
                         if !path.isEmpty { savedPath = path }
                     }
                 }
-                attachments.append(
-                    CrossDeviceCardAttachment(
-                        name: reference.name,
-                        mimeType: reference.mimeType,
-                        sizeBytes: sizeBytes,
-                        relayId: reference.relayId,
-                        localPath: savedPath
-                    )
-                )
+                if resolvedMime.lowercased().hasPrefix("image/"), let savedPath {
+                    images.append(DesktopMessageImage(url: savedPath, name: reference.name, title: reference.name))
+                } else if let savedPath {
+                    fileLines.append("📎 \(reference.name)（\(savedPath)）")
+                } else {
+                    fileLines.append("📎 \(reference.name)")
+                }
             }
         }
 
         let detailLines = handoff.resolvedMessages
             .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        let detail = detailLines.isEmpty ? handoff.summary : detailLines.joined(separator: "\n\n")
-        let title = (handoff.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-            ?? "来自 \(sourceName) 的处理结果"
+        var body = detailLines.isEmpty ? handoff.summary.trimmingCharacters(in: .whitespacesAndNewlines) : detailLines.joined(separator: "\n\n")
+        if !fileLines.isEmpty {
+            let filesSection = fileLines.joined(separator: "\n")
+            body = body.isEmpty ? filesSection : "\(body)\n\n\(filesSection)"
+        }
+        if body.isEmpty {
+            body = images.isEmpty ? "已在 \(sourceName) 完成处理。" : "已在 \(sourceName) 完成处理，附带截图如下。"
+        }
 
-        let card = CrossDeviceCard(
-            kind: .result,
-            cardId: "handoff:return:\(handoff.id)",
-            sourceDeviceId: handoff.sourceDeviceId,
-            sourceDeviceName: sourceName,
-            title: title,
-            status: .done,
-            createdAt: handoff.createdAtMs,
-            payload: CrossDeviceCardPayload(
-                targetLabel: sourceName,
-                summary: handoff.summary.isEmpty ? String(detail.prefix(160)) : handoff.summary,
-                detailText: detail,
-                attachments: attachments.isEmpty ? nil : attachments
-            )
+        return await persistRemoteAssistantReply(
+            resultID: "handoff:return:\(handoff.id)",
+            sourceLabel: sourceName,
+            text: body,
+            images: images,
+            conversationIdHex: targetHex
         )
-        return await persistCrossDeviceCard(card, conversationIdHex: targetHex)
     }
 }

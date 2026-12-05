@@ -67,6 +67,30 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
                 allow: action == DesktopNotificationAction.approve)
             return
         }
+        if info["crossDeviceType"] as? String == "handoff" {
+            openMainWindow?()
+            NSApp.activate(ignoringOtherApps: true)
+            if let workspace {
+                await workspace.waitUntilLoaded()
+                workspace.activeSurface = .chat
+                workspace.cloudDialoguePresented = false
+                if let handoffId = info["handoffId"] as? String,
+                   !handoffId.isEmpty,
+                   info["handoffKind"] as? String != "return_result",
+                   let store = workspace.cloudSelf {
+                    if let existing = store.unifiedIncomingHandoffs.first(where: { $0.id == handoffId }) {
+                        _ = await workspace.continueFromHandoffInCurrentConversation(existing, autoGreet: true, switchToChatSurface: true)
+                    } else if let client = store.activeCloudClient,
+                              let items = try? await client.fetchUnifiedHandoffs(),
+                              let fetched = items.first(where: { $0.id == handoffId }) {
+                        _ = await workspace.continueFromHandoffInCurrentConversation(fetched, autoGreet: true, switchToChatSurface: true)
+                    } else {
+                        await store.refreshIncomingHandoffs()
+                    }
+                }
+            }
+            return
+        }
         guard let id = info["conversationID"] as? String,
               let id = UUID(uuidString: id) else { return }
         let request = response.notification.request

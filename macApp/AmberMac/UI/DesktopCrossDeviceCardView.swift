@@ -15,6 +15,8 @@ final class DesktopCrossDeviceCardActionRouter {
     var onSendFileToAgent: ((CrossDeviceCard) async -> Void)?
     var onResolveApproval: ((CrossDeviceCard, String) async -> Void)?
     var onContinueHandoff: ((CrossDeviceCard) async -> Void)?
+    var canReturnHandoffResult: ((CrossDeviceCard) -> Bool)?
+    var onReturnHandoffResult: ((CrossDeviceCard) -> Void)?
 }
 
 // MARK: - Unified Interactive `crossDeviceCard` View (macOS)
@@ -100,39 +102,64 @@ struct DesktopCrossDeviceCardView: View, Equatable {
         }
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 7) {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [DesktopTheme.accent, DesktopTheme.honeyEdge],
-                            center: .topLeading,
-                            startRadius: 0,
-                            endRadius: 8
-                        )
-                    )
-                    .frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-                Text(card.attributedAuthorName(baseName: assistantDisplayName))
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(DesktopTheme.inkSecondary)
-                    .lineLimit(1)
-            }
+    private var isCompactContinuedHandoffMarker: Bool {
+        card.kind == .handoff && card.payload.direction == "in" && effectiveStatus == .done
+    }
 
-            VStack(alignment: .leading, spacing: 10) {
-                headerRow
-                cardBody
-            }
-            .padding(14)
-            .frame(maxWidth: 560, alignment: .leading)
-            .background(DesktopTheme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(highlighted ? DesktopTheme.accent : DesktopTheme.hairline, lineWidth: highlighted ? 1.5 : 1)
-            )
+    private var compactHandoffHeadline: String {
+        let source = card.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceName = source.isEmpty ? "另一台设备" : source
+        let rawTitle = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let redundantPrefixes = ["来自 \(deviceName)", "从 \(deviceName) 接力", "接续 \(deviceName)"]
+        if rawTitle.isEmpty || redundantPrefixes.contains(rawTitle) {
+            return "来自 \(deviceName)"
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        var topic = rawTitle
+        for prefix in ["从 \(deviceName) 接力 · ", "接续 \(deviceName) · ", "来自 \(deviceName) · "] where topic.hasPrefix(prefix) {
+            topic = String(topic.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return topic.isEmpty ? "来自 \(deviceName)" : "来自 \(deviceName) · \(topic)"
+    }
+
+    var body: some View {
+        Group {
+            if isCompactContinuedHandoffMarker {
+                compactHandoffSourceMarker
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 7) {
+                        Circle()
+                            .fill(
+                                RadialGradient(
+                                    colors: [DesktopTheme.accent, DesktopTheme.honeyEdge],
+                                    center: .topLeading,
+                                    startRadius: 0,
+                                    endRadius: 8
+                                )
+                            )
+                            .frame(width: 7, height: 7)
+                            .accessibilityHidden(true)
+                        Text(card.attributedAuthorName(baseName: assistantDisplayName))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(DesktopTheme.inkSecondary)
+                            .lineLimit(1)
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        headerRow
+                        cardBody
+                    }
+                    .padding(14)
+                    .frame(maxWidth: 560, alignment: .leading)
+                    .background(DesktopTheme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(highlighted ? DesktopTheme.accent : DesktopTheme.hairline, lineWidth: highlighted ? 1.5 : 1)
+                    )
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
         .task(id: "\(card.payload.imageRef ?? "")|\(videoPayload?.posterRef ?? "")|\(videoPayload?.videoRef ?? "")") {
             let previewRef = card.payload.imageRef ?? videoPayload?.posterRef
             if let previewRef, !previewRef.isEmpty {
@@ -199,14 +226,135 @@ struct DesktopCrossDeviceCardView: View, Equatable {
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
-            Text(effectiveStatusDisplayText)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(statusColor)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2.5)
-                .background(statusColor.opacity(0.12), in: Capsule())
-                .fixedSize(horizontal: true, vertical: false)
+            if card.kind != .file {
+                Text(effectiveStatusDisplayText)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(statusColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2.5)
+                    .background(statusColor.opacity(0.12), in: Capsule())
+                    .fixedSize(horizontal: true, vertical: false)
+            }
         }
+    }
+
+    /// §4: One-line collapsible source marker for accepted handoffs/checkpoints inside the timeline.
+    private var compactHandoffSourceMarker: some View {
+        let summary = card.payload.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let pending = card.payload.pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let attachments = card.payload.attachments ?? []
+        let canReturn = DesktopCrossDeviceCardActionRouter.shared.canReturnHandoffResult?(card) == true
+        let hasDetails = !summary.isEmpty || !pending.isEmpty || !attachments.isEmpty || canReturn
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                guard hasDetails else { return }
+                withAnimation(.easeInOut(duration: 0.19)) { isExpanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                    Text(compactHandoffHeadline)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 8)
+                    if hasDetails {
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 34)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded && hasDetails {
+                VStack(alignment: .leading, spacing: 8) {
+                    Divider().overlay(DesktopTheme.hairline)
+                    if !summary.isEmpty {
+                        Text(summary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(DesktopTheme.inkSecondary)
+                            .lineLimit(5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !attachments.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(attachments) { att in
+                                if let preview = resultImages[att.id] {
+                                    Image(nsImage: preview)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                        .frame(maxWidth: 260, maxHeight: 160, alignment: .leading)
+                                }
+                                Button {
+                                    DesktopCrossDeviceCardActionRouter.shared.onOpenFile?(card.fileCard(for: att))
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: att.mimeType.hasPrefix("image/") ? "photo" : "doc.text")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(DesktopTheme.accent)
+                                        Text(att.name)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(DesktopTheme.ink)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 8)
+                                        if let size = att.sizeBytes, size > 0 {
+                                            Text(CrossDeviceCard.formatByteSize(size))
+                                                .font(.system(size: 10.5).monospacedDigit())
+                                                .foregroundStyle(DesktopTheme.inkTertiary)
+                                        }
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(DesktopTheme.card, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .task(id: att.id) {
+                                    guard att.mimeType.hasPrefix("image/"), resultImages[att.id] == nil,
+                                          let url = await DesktopCrossDeviceCardActionRouter.shared.onLoadFile?(card.fileCard(for: att)) else { return }
+                                    resultImages[att.id] = NSImage(contentsOfFile: url.path)
+                                }
+                            }
+                        }
+                    }
+                    if !pending.isEmpty {
+                        HStack(alignment: .top, spacing: 6) {
+                            Text("未闭环事项")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(DesktopTheme.inkTertiary)
+                            Text(pending)
+                                .font(.system(size: 12))
+                                .foregroundStyle(DesktopTheme.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    if canReturn {
+                        let sourceName = card.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Button("把结果带回 \(sourceName.isEmpty ? "原设备" : sourceName)") {
+                            DesktopCrossDeviceCardActionRouter.shared.onReturnHandoffResult?(card)
+                        }
+                        .buttonStyle(.desktopActionPill)
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+            }
+        }
+        .frame(maxWidth: 560, alignment: .leading)
+        .background(DesktopTheme.paperDeep.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(highlighted ? DesktopTheme.accent : DesktopTheme.hairline, lineWidth: highlighted ? 1.25 : 0.75)
+        )
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var kindSymbol: String {
@@ -487,7 +635,7 @@ struct DesktopCrossDeviceCardView: View, Equatable {
 
         case .approval:
             if let summary = card.payload.actionSummary, !summary.isEmpty {
-                Text(summary)
+                Text(DesktopToolHumanDetailFormatter.sanitizeApprovalText(summary, fallbackTitle: "有一项跨设备操作等待你的确认"))
                     .font(.system(size: 12.5))
                     .foregroundStyle(DesktopTheme.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)

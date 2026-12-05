@@ -116,6 +116,37 @@ import Foundation
         cloudSelf?.notifications = notifications
         cloudSelf?.localDialogueCoordinator = dialogueCoordinator
         if let cloudStore = cloudSelf {
+            cloudStore.activeCrossDeviceCardInserter = { [weak self] card, conversationId in
+                await self?.persistCrossDeviceCard(card, conversationIdHex: conversationId) ?? false
+            }
+            cloudStore.activeScreenVideoCardInserter = { [weak self] card, video, conversationId in
+                await self?.persistScreenVideoCard(card, video: video, conversationIdHex: conversationId) ?? false
+            }
+            cloudStore.activeOrchestrationCardInserter = { [weak self] card, conversationId in
+                await self?.persistOrchestrationCard(card, conversationIdHex: conversationId) ?? false
+            }
+            cloudStore.activeReturnResultHandoffHandler = { [weak self] handoff in
+                await self?.applyReturnResultHandoff(handoff) ?? false
+            }
+            cloudStore.activeIncomingHandoffAutoAcceptor = { [weak self] handoff in
+                guard let self else { return false }
+                await self.waitUntilLoaded()
+                return await self.continueFromHandoffInCurrentConversation(handoff, autoGreet: true, switchToChatSurface: false) != nil
+            }
+            cloudStore.activeRemoteAssistantMessageInserter = { [weak self] resultID, sourceLabel, text, images, conversationId in
+                await self?.persistRemoteAssistantReply(
+                    resultID: resultID,
+                    sourceLabel: sourceLabel,
+                    text: text,
+                    images: images,
+                    conversationIdHex: conversationId
+                ) ?? false
+            }
+            cloudStore.activeCrossDeviceCardStatusUpdater = { [weak self] cardId, status in
+                self?.updateCrossDeviceCardStatus(cardId: cardId, status: status)
+            }
+        }
+        if let cloudStore = cloudSelf {
             let bridge = DesktopCloudMacBridge(
                 tasks: tasks,
                 scheduler: scheduler,
