@@ -164,7 +164,7 @@ struct PersonalTasksInboxPanel: View {
 
     @ViewBuilder
     private func inboxBody(_ current: TaskInboxProjection) -> some View {
-        if current.isEmpty {
+        if current.isEmpty && !current.hasCompletedToClear {
             emptyState
         } else {
             let nowMs = Int64((Date().timeIntervalSince1970 * 1_000).rounded())
@@ -222,7 +222,7 @@ struct PersonalTasksInboxPanel: View {
                     }
                 }
 
-                if !current.recentDoneItems.isEmpty {
+                if !current.recentDoneItems.isEmpty || current.hasCompletedToClear {
                     let visibleDone: [TaskInboxEntry] = (isDoneExpanded || current.recentDoneItems.count <= TaskInboxProjection.recentDoneCompactLimit)
                         ? current.recentDoneItems
                         : Array(current.recentDoneItems.prefix(TaskInboxProjection.recentDoneCompactLimit))
@@ -232,11 +232,13 @@ struct PersonalTasksInboxPanel: View {
                         title: IOSAppLocalization.string("最近做过", defaultValue: "最近做过"),
                         count: current.recentDoneItems.count,
                         leadingIcon: nil,
-                        trailingActionTitle: IOSAppLocalization.string("清空已完成", defaultValue: "清空已完成"),
+                        trailingActionTitle: current.hasCompletedToClear
+                            ? IOSAppLocalization.string("清空已完成", defaultValue: "清空已完成")
+                            : nil,
                         onTrailingAction: {
                             withAnimation(.snappy(duration: 0.22)) {
                                 _ = todoStore.clearCompleted(
-                                    completedExternalIdsToDismiss: current.completedExternalIdsInView
+                                    completedExternalIdsToDismiss: current.completedExternalIdsToDismiss
                                 )
                             }
                         }

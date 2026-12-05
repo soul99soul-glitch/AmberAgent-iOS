@@ -292,6 +292,7 @@ struct AmberUnifiedTaskItem: Identifiable, Equatable {
     let ownership: AmberTaskOwnership
     let hubId: String?
     let updatedAt: Date
+    let terminalAt: Date?
     /// The most recent real conclusion the owner holds, nil when it has none yet.
     let resultText: String?
     /// Concrete checkpoint question or prior-stage summary awaiting the user's decision.
@@ -331,6 +332,7 @@ struct AmberUnifiedTaskItem: Identifiable, Equatable {
             ownership: ownership,
             hubId: hubId,
             updatedAt: updatedAt,
+            terminalAt: terminalAt,
             resultText: resultText,
             decisionPrompt: decisionPrompt,
             quickActions: quickActions,
@@ -352,6 +354,7 @@ struct AmberUnifiedTaskItem: Identifiable, Equatable {
         ownership: AmberTaskOwnership,
         hubId: String? = nil,
         updatedAt: Date = Date(),
+        terminalAt: Date? = nil,
         resultText: String? = nil,
         decisionPrompt: String? = nil,
         quickActions: [AmberTaskQuickDecision] = [],
@@ -370,6 +373,7 @@ struct AmberUnifiedTaskItem: Identifiable, Equatable {
         self.ownership = ownership
         self.hubId = hubId
         self.updatedAt = updatedAt
+        self.terminalAt = terminalAt
         self.resultText = resultText
         self.decisionPrompt = decisionPrompt
         self.quickActions = quickActions
@@ -1325,6 +1329,9 @@ enum AmberUnifiedTaskBuilder {
             let matchedHubId = hubStore.resolvedHubId(
                 taskIds: [record.requestId, "cloud:\(record.requestId)"] + (record.workItemId.map { [$0] } ?? [])
             )
+            let terminalAt: Date? = record.isTerminal ? record.effectiveWorkItem.map {
+                $0.updatedAtMs > 0 ? Date(timeIntervalSince1970: Double($0.updatedAtMs) / 1_000) : record.updatedAt
+            } : nil
             all.append(
                 AmberUnifiedTaskItem(
                     id: "cloud:\(record.requestId)",
@@ -1336,6 +1343,7 @@ enum AmberUnifiedTaskBuilder {
                     ownership: .delegated,
                     hubId: matchedHubId,
                     updatedAt: record.updatedAt,
+                    terminalAt: terminalAt,
                     resultText: summary.headline ?? Self.resultPreview(from: rawMarkdown),
                     decisionPrompt: decisionPrompt,
                     quickActions: quickActions,
@@ -1456,6 +1464,16 @@ enum AmberUnifiedTaskBuilder {
                     .compactMap { slot.cloudDialogueFirstSeenAtByEventId[$0.id] }
                     .max()
                     ?? Date(timeIntervalSince1970: TimeInterval(max(0, progress.lastEventSeq)))
+                let terminalAt: Date? = {
+                    switch progress.outcome {
+                    case .completed, .failed, .cancelled:
+                        guard let ms = directEvents.last(where: { $0.outcome == progress.outcome })?.createdAtMs,
+                              ms > 0 else { return updatedAt }
+                        return Date(timeIntervalSince1970: Double(ms) / 1_000)
+                    case .blocked, .unknown, nil:
+                        return nil
+                    }
+                }()
                 let matchedHubId = hubStore.resolvedHubId(
                     taskIds: [workItemId, "\(idPrefix):\(workItemId)"]
                 )
@@ -1470,6 +1488,7 @@ enum AmberUnifiedTaskBuilder {
                         ownership: .delegated,
                         hubId: matchedHubId,
                         updatedAt: updatedAt,
+                        terminalAt: terminalAt,
                         resultText: summary.headline ?? Self.resultPreview(from: rawMarkdown),
                         decisionPrompt: decisionPrompt,
                         quickActions: quickActions,
@@ -1620,6 +1639,7 @@ enum AmberUnifiedTaskBuilder {
                     ownership: .backgroundRun,
                     hubId: subAgentHubId,
                     updatedAt: item.endedAt ?? item.startedAt,
+                    terminalAt: item.status == .failed ? (item.endedAt ?? item.startedAt) : nil,
                     resultText: summary.headline ?? Self.resultPreview(from: outcome ?? backingRecord?.error),
                     decisionPrompt: decisionPrompt,
                     quickActions: quickActions,
@@ -1745,6 +1765,7 @@ enum AmberUnifiedTaskBuilder {
                     ownership: .backgroundRun,
                     hubId: execHubId,
                     updatedAt: record.updatedAt,
+                    terminalAt: record.status == .failed ? record.updatedAt : nil,
                     resultText: summary.headline ?? Self.resultPreview(from: outcome ?? record.error),
                     decisionPrompt: decisionPrompt,
                     quickActions: quickActions,

@@ -570,6 +570,14 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
             .init(id: "m1", isUser: true, text: "提醒我交水电费。提醒我寄快递。提醒我预约洗牙。", timestampLabel: "10:06")
         ])
         XCTAssertEqual(cappedDigest.todos.count, 2)
+
+        let repeatedDirective = VoiceCallPostCallExtractor.extractLocally(from: [
+            .init(id: "repeat", isUser: true, text: "别忘了给王总回电话。提醒我交水电费。提醒我给王总回电话。", timestampLabel: "10:07")
+        ])
+        XCTAssertEqual(repeatedDirective.todos, [
+            .init(title: "给王总回电话", explicit: true),
+            .init(title: "交水电费", explicit: true),
+        ])
     }
 
     func testPostCallDigestDeduplicatesRecentCompletedTodosAndCallsAuxSummarizerOnce() async throws {

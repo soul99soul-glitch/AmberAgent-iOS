@@ -48,7 +48,8 @@ struct TaskInboxProjection: Equatable {
     let recentDoneItems: [TaskInboxEntry]
     let badgeCount: Int
     let needsAttentionCount: Int
-    let completedExternalIdsInView: Set<String>
+    let completedExternalIdsToDismiss: Set<String>
+    let hasCompletedToClear: Bool
 
     var isEmpty: Bool {
         activeItems.isEmpty && suggestedItems.isEmpty && recentDoneItems.isEmpty
@@ -194,6 +195,8 @@ enum PersonalTasksInboxBuilder {
         var suggestedList: [TaskInboxEntry] = []
         var doneList: [TaskInboxEntry] = []
         var completedExternalIds = Set<String>()
+        var hasPersonalCompletedItems = false
+        var hiddenFailureCount = 0
 
         let dismissedSet = todoState.dismissedExternalSet
         let completedSet = todoState.completedExternalSet
@@ -212,6 +215,7 @@ enum PersonalTasksInboxBuilder {
                 fallbackLabel: item.sourceLabel
             )
             if item.isDoneBucket {
+                hasPersonalCompletedItems = true
                 let doneTimestampMs = item.completedAtMs ?? item.updatedAtMs
                 guard item.pinned || doneTimestampMs >= sevenDayCutoffMs else { continue }
                 let rawSummary = item.resultSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -328,13 +332,15 @@ enum PersonalTasksInboxBuilder {
             guard seenExternalIds.insert(extId).inserted else { continue }
             guard !dismissedSet.contains(extId) else { continue }
             guard !isPlaceholderTaskTitle(task.title) else { continue }
-            guard task.phase != .cancelled && task.phase != .scheduled else { continue }
+            guard task.phase != .scheduled else { continue }
 
             let isNaturallyCompleted = task.phase == .completed
             let isUserCompleted = completedSet.contains(extId)
             let isCompleted = isNaturallyCompleted || isUserCompleted
+            let isCancelled = task.phase == .cancelled
             let isPinned = pinnedSet.contains(extId)
             let tsMs = Int64((task.updatedAt.timeIntervalSince1970 * 1_000).rounded())
+            let terminalTimestampMs = task.terminalAt.map { Int64(($0.timeIntervalSince1970 * 1_000).rounded()) } ?? tsMs
 
             let sourceLabel: String = {
                 switch task.source {
@@ -360,9 +366,11 @@ enum PersonalTasksInboxBuilder {
                 }
             }()
 
-            if isCompleted {
-                guard tsMs >= threeDayCutoffMs else { continue }
-                completedExternalIds.insert(extId)
+            if isCompleted || isCancelled {
+                if !isCancelled {
+                    completedExternalIds.insert(extId)
+                }
+                guard terminalTimestampMs >= (isCancelled ? sevenDayCutoffMs : threeDayCutoffMs) else { continue }
                 let cleanResult = sanitizeExternalDisplayText(task.resultText ?? task.subtitle)
                 doneList.append(
                     TaskInboxEntry(
@@ -371,14 +379,14 @@ enum PersonalTasksInboxBuilder {
                         kind: .externalTask,
                         title: task.title.trimmingCharacters(in: .whitespacesAndNewlines),
                         subtitle: cleanResult,
-                        statusBadge: nil,
-                        statusTone: .done,
+                        statusBadge: isCancelled ? task.statusText : nil,
+                        statusTone: isCancelled ? .neutral : .done,
                         sourceLabel: sourceLabel,
                         conversationId: convId,
                         pinned: isPinned,
-                        completed: true,
-                        canToggleComplete: !isNaturallyCompleted,
-                        sortTimestampMs: tsMs,
+                        completed: !isCancelled,
+                        canToggleComplete: !isCancelled && !isNaturallyCompleted,
+                        sortTimestampMs: terminalTimestampMs,
                         todoItem: nil,
                         intentCandidate: nil,
                         unifiedTask: task
@@ -387,8 +395,10 @@ enum PersonalTasksInboxBuilder {
             } else {
                 let isFailed = task.phase == .timedOutOrFailedTerminal
                     || (task.phase == .needsAttention && (task.statusText.contains("失败") || task.statusText.contains("超时") || task.statusText.contains("中断")))
-                if isFailed {
-                    guard tsMs >= sevenDayCutoffMs else { continue }
+                let isTerminalFailure = isFailed && (task.phase.isRecentTerminal || task.terminalAt != nil)
+                if isTerminalFailure && terminalTimestampMs < sevenDayCutoffMs {
+                    hiddenFailureCount += 1
+                    continue
                 }
                 let isBlocked = task.phase == .needsAttention && !isFailed
 
@@ -423,7 +433,7 @@ enum PersonalTasksInboxBuilder {
                         pinned: isPinned,
                         completed: false,
                         canToggleComplete: true,
-                        sortTimestampMs: tsMs,
+                        sortTimestampMs: isTerminalFailure ? terminalTimestampMs : tsMs,
                         todoItem: nil,
                         intentCandidate: nil,
                         unifiedTask: task
@@ -447,9 +457,10 @@ enum PersonalTasksInboxBuilder {
             activeItems: sortedActive,
             suggestedItems: sortedSuggested,
             recentDoneItems: sortedDone,
-            badgeCount: sortedActive.count,
-            needsAttentionCount: attentionCount,
-            completedExternalIdsInView: completedExternalIds
+            badgeCount: sortedActive.count + hiddenFailureCount,
+            needsAttentionCount: attentionCount + hiddenFailureCount,
+            completedExternalIdsToDismiss: completedExternalIds,
+            hasCompletedToClear: hasPersonalCompletedItems || !completedExternalIds.isEmpty
         )
     }
 

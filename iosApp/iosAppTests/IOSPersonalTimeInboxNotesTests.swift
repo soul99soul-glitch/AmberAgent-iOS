@@ -382,7 +382,7 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         XCTAssertEqual(p3.activeItems.count, 0)
 
         // Clear completed cleans recap
-        let cleared = store.clearCompleted(completedExternalIdsToDismiss: p3.completedExternalIdsInView)
+        let cleared = store.clearCompleted(completedExternalIdsToDismiss: p3.completedExternalIdsToDismiss)
         XCTAssertEqual(cleared, 2)
         let p4 = PersonalTasksInboxBuilder.buildProjection(todoState: store.state, unifiedGroups: groups)
         XCTAssertTrue(p4.recentDoneItems.isEmpty)
@@ -940,7 +940,8 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
             statusText: "失败",
             phase: .needsAttention,
             ownership: .delegated,
-            updatedAt: dateAt(35),
+            updatedAt: dateAt(0),
+            terminalAt: dateAt(35),
             source: .cloudTask("failed-11-1")
         )
         let recentFailedCloud = AmberUnifiedTaskItem(
@@ -957,7 +958,7 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
             id: "mac:waiting-10d",
             title: "等待确认的旧审批",
             subtitle: "待确认",
-            statusText: "待确认",
+            statusText: "执行中断",
             phase: .needsAttention,
             ownership: .delegated,
             updatedAt: dateAt(10),
@@ -992,16 +993,30 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
             statusText: "已完成",
             phase: .completed,
             ownership: .delegated,
-            updatedAt: dateAt(4),
+            updatedAt: dateAt(0),
+            terminalAt: dateAt(4),
             resultText: "已完成汇总",
             source: .cloudTask("done-4d")
         )
+        let cancelled = [7, 8].map { days in
+            AmberUnifiedTaskItem(
+                id: "cloud:cancelled-\(days)d",
+                title: "已取消的云端任务 \(days)",
+                subtitle: "已停止",
+                statusText: "已取消",
+                phase: .cancelled,
+                ownership: .delegated,
+                updatedAt: dateAt(0),
+                terminalAt: dateAt(Int64(days)),
+                source: .cloudTask("cancelled-\(days)d")
+            )
+        }
 
         let groups = AmberUnifiedTaskBuilder.Groups(
             needsAttention: [oldFailedCloud, recentFailedCloud, waitingApproval],
             running: [runningLong],
             scheduled: [],
-            recent: [doneTwoDays, doneFourDays]
+            recent: [doneTwoDays, doneFourDays] + cancelled
         )
 
         let projection = PersonalTasksInboxBuilder.buildProjection(
@@ -1025,17 +1040,25 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         XCTAssertTrue(activeIds.contains("cloud:running-10d"))
         XCTAssertTrue(doneIds.contains("cloud:done-2d"))
         XCTAssertFalse(doneIds.contains("cloud:done-4d"))
-        XCTAssertTrue(projection.completedExternalIdsInView.contains("cloud:done-2d"))
-        XCTAssertFalse(projection.completedExternalIdsInView.contains("cloud:done-4d"))
+        XCTAssertTrue(doneIds.contains("cloud:cancelled-7d"))
+        XCTAssertFalse(doneIds.contains("cloud:cancelled-8d"))
+        XCTAssertEqual(projection.completedExternalIdsToDismiss, ["cloud:done-2d", "cloud:done-4d"])
+        let onlyHiddenCompletion = PersonalTasksInboxBuilder.buildProjection(
+            todoState: PersonalTodoState(),
+            unifiedGroups: .init(recent: [doneFourDays]),
+            nowMs: nowMs
+        )
+        XCTAssertTrue(onlyHiddenCompletion.recentDoneItems.isEmpty)
+        XCTAssertTrue(onlyHiddenCompletion.hasCompletedToClear)
 
         // ③ Suggestions capped at 5 and 8d old hidden
         XCTAssertEqual(projection.suggestedItems.count, 5)
         XCTAssertFalse(projection.suggestedItems.contains { $0.rawId == "sug-old-8d" || $0.rawId == "ic-old-8d" })
 
-        // ④ Active items and badgeCount match active visible work
+        // ④ Filtering a terminal failure only changes which cards are visible.
         XCTAssertEqual(projection.activeItems.count, 4) // todo-active + failed-5d + waiting-10d + running-10d
-        XCTAssertEqual(projection.badgeCount, 4)
-        XCTAssertEqual(projection.needsAttentionCount, 2) // failed-5d + waiting-10d
+        XCTAssertEqual(projection.badgeCount, 5)
+        XCTAssertEqual(projection.needsAttentionCount, 3)
     }
 
     func testAgentNotesWallProjectionExpiresStaleCloudCardsAndPreservesPinnedAndLocalNotes() throws {

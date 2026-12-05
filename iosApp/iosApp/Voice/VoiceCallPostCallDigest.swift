@@ -288,12 +288,14 @@ enum VoiceCallPostCallExtractor {
         limit: Int
     ) -> [VoiceCallPostCallTodoCandidate] {
         var result: [VoiceCallPostCallTodoCandidate] = []
-        var seenTitles: [String] = []
         for item in items {
-            guard !item.title.isEmpty, result.count < limit else { continue }
-            if !isDuplicateText(item.title, against: seenTitles) {
+            guard !item.title.isEmpty else { continue }
+            if let index = result.firstIndex(where: { isDuplicateText(item.title, against: [$0.title]) }) {
+                if item.explicit && !result[index].explicit {
+                    result[index] = item
+                }
+            } else if result.count < limit {
                 result.append(item)
-                seenTitles.append(item.title)
             }
         }
         return result
