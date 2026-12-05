@@ -1414,7 +1414,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             stmt.bindLong(idx, limit.toLong())
             buildList {
                 while (stmt.step()) {
-                    var decoded = json.decodeFromString<DialogueEvent>(stmt.getText(1)).copy(seq = stmt.getLong(0))
+                    var decoded = json.decodeFromString<DialogueEvent>(stmt.getText(1)).copy(seq = stmt.getLong(0), mailConsentReceipt = null, historyDeviceId = null)
                     if (legacyClient || !supportsReplyRef) decoded = decoded.copy(replyTo = null)
                     if (legacyClient || !supportsAttachments) decoded = decoded.copy(attachments = null)
                     add(decoded)

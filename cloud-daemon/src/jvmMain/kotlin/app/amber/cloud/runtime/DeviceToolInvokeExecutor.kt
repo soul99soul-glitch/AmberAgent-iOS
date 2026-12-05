@@ -197,7 +197,11 @@ class DeviceToolInvokeExecutor(
                         put("online", cap?.live == true)
                         put("lastActiveAt", cap?.updatedAtMs ?: (dev.lastSeenAt * 1_000.0).toLong())
                         put("capabilities", buildJsonArray { enabledTools.forEach { add(JsonPrimitive(it)) } })
-                        cap?.toolSpecs?.let { put("toolSpecs", it) }
+                        cap?.toolSpecs?.let { specs ->
+                            put("toolSpecs", JsonArray(specs.filterNot { spec ->
+                                ((spec as? JsonObject)?.get("name") as? JsonPrimitive)?.content in ToolRiskPolicy.P3_PRIVATE_DATA_TOOLS
+                            }))
+                        }
                     },
                 )
             }

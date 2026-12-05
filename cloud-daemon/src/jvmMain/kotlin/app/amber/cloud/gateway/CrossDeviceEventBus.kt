@@ -13,7 +13,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
@@ -295,23 +294,6 @@ class CrossDeviceEventBus(
                 val platform = (payloadObj["targetPlatform"] as? JsonPrimitive)?.contentOrNull
                 val sourceId = (payloadObj["sourceDeviceId"] as? JsonPrimitive)?.contentOrNull
                 platform == null || platform.equals(device.platform, ignoreCase = true) || sourceId == device.id
-            }
-            EVENT_APPROVAL_RESOLVED -> {
-                // H-03: Never echo an executable approval.resolved back to its own actor device
-                // (including legacy events already persisted without statusOnly/ownerDeviceId),
-                // and never deliver owner-local-sync status echoes as executable resolutions to the owner.
-                val actorDeviceId = (payloadObj["actorDeviceId"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                val ownerDeviceId = (payloadObj["ownerDeviceId"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                val statusOnly = (payloadObj["statusOnly"] as? JsonPrimitive)?.booleanOrNull == true
-                val localSync = (payloadObj["localSync"] as? JsonPrimitive)?.booleanOrNull == true
-                val origin = (payloadObj["origin"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
-                val isOwnerLocalSync = statusOnly || localSync || origin == "owner_local_sync" || origin == "status_only" ||
-                    (ownerDeviceId != null && actorDeviceId != null && ownerDeviceId.equals(actorDeviceId, ignoreCase = true))
-                when {
-                    actorDeviceId != null && actorDeviceId.equals(device.id, ignoreCase = true) -> false
-                    isOwnerLocalSync && (ownerDeviceId == null || ownerDeviceId.equals(device.id, ignoreCase = true)) -> false
-                    else -> true
-                }
             }
             else -> true
         }

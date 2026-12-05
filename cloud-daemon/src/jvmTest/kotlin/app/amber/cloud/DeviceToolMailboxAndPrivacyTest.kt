@@ -14,6 +14,8 @@ import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
 import app.amber.cloud.channel.SenderRole
 import app.amber.cloud.gateway.AgentCentricApi
 import app.amber.cloud.gateway.CloudGatewayState
+import app.amber.cloud.gateway.CrossDeviceEventBus
+import app.amber.cloud.gateway.EventReplayResult
 import app.amber.cloud.gateway.DeviceCallPollItem
 import app.amber.cloud.gateway.DeviceCallResultRequest
 import app.amber.cloud.gateway.DeviceCallState
@@ -94,6 +96,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 private const val TEST_MAIL_RECIPIENT = "openai https://mail-model.invalid/v1"
@@ -1115,9 +1118,29 @@ class DeviceToolMailboxAndPrivacyTest {
                 val requesterPage = kernel.orchestrationStore.dialogue.page(0, 100, conversationId = conv, viewerDeviceId = requester.id)
                 val otherDevicePage = kernel.orchestrationStore.dialogue.page(0, 100, conversationId = conv, viewerDeviceId = otherDevice.id)
                 val otherConvPage = kernel.orchestrationStore.dialogue.page(0, 100, conversationId = UUID.randomUUID().toString(), viewerDeviceId = requester.id)
-                assertTrue(requesterPage.items.any { it.id == reply.id })
+                assertNull(requesterPage.items.single { it.id == reply.id }.historyDeviceId)
                 assertTrue(otherDevicePage.items.none { it.id == reply.id })
                 assertTrue(otherConvPage.items.none { it.id == reply.id })
+
+                val gateway = kernel.gatewayState
+                val replyEvent = (gateway.eventBus.replayAfter(requester, 0L) as EventReplayResult.Events).events
+                    .map { it.envelope }.single {
+                        it.type == CrossDeviceEventBus.EVENT_DIALOGUE_EVENT &&
+                            it.payload.jsonObject["dialogueEventId"]?.jsonPrimitive?.content == reply.id
+                    }
+                val wireReply = json.decodeFromString<DialogueEvent>(gateway.resolveSseEvent(replyEvent, requester)!!.payload.toString())
+                assertNull(wireReply.historyDeviceId)
+                assertTrue(wireReply.privateAudienceOnly)
+                assertNull(gateway.resolveSseEvent(replyEvent, otherDevice))
+
+                val dialogue = kernel.orchestrationStore.dialogue
+                val duplicate = dialogue.importLedgerEvents("history-mirror", listOf(wireReply))
+                assertEquals(1, duplicate.duplicateCount)
+                assertEquals(macDevice.id, dialogue.findEvent(reply.id)?.historyDeviceId)
+                val imported = reply.copy(id = "imported-history")
+                assertEquals(1, dialogue.importLedgerEvents("history-mirror", listOf(imported)).importedCount)
+                assertNull(dialogue.findEvent(imported.id)!!.historyDeviceId)
+
                 val publicTranscript = kernel.conversationStorage.loadConversation(PRIMARY_CONVERSATION_ID)
                     ?.currentMessages?.joinToString("\n") { it.toText() }.orEmpty()
                 assertFalse(publicTranscript.contains("已查阅本机历史摘录"))
@@ -1185,6 +1208,10 @@ class DeviceToolMailboxAndPrivacyTest {
                         appVersion = "2.6.8",
                         tools = listOf("local_history_search", "device_status"),
                         consent = mapOf("history" to true, "deviceStatus" to true),
+                        toolSpecs = buildJsonArray {
+                            add(buildJsonObject { put("name", "local_history_search") })
+                            add(buildJsonObject { put("name", "device_status") })
+                        },
                     ),
                 ).isSuccess,
             )

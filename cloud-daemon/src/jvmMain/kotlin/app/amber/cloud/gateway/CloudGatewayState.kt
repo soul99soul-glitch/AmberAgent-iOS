@@ -381,10 +381,16 @@ class CloudGatewayState(
         macMergeStore.close()
     }
 
-    internal fun resolveSseEvent(event: CrossDeviceEventEnvelope, device: PairedDevice): CrossDeviceEventEnvelope? {
+    internal fun resolveSseEvent(
+        event: CrossDeviceEventEnvelope,
+        device: PairedDevice,
+        wantsStatusSync: Boolean = false,
+    ): CrossDeviceEventEnvelope? {
         val fields = event.payload as? JsonObject
         fun text(key: String) = (fields?.get(key) as? JsonPrimitive)?.contentOrNull
         val payload = when (event.type) {
+            CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED, CrossDeviceEventBus.EVENT_APPROVAL_STATUS_SYNCED ->
+                return approvalFrameForDevice(event, device, wantsStatusSync)
             CrossDeviceEventBus.EVENT_HANDOFF_CREATED -> {
                 val item = handoffStore.getForTarget(text("id") ?: return null, device) ?: return null
                 compactJson.encodeToJsonElement(HandoffItem.serializer(), item)
@@ -421,6 +427,40 @@ class CloudGatewayState(
             else -> event.payload
         }
         return event.copy(payload = payload)
+    }
+
+    private fun approvalFrameForDevice(
+        event: CrossDeviceEventEnvelope,
+        device: PairedDevice,
+        wantsStatusSync: Boolean,
+    ): CrossDeviceEventEnvelope? {
+        val fields = event.payload as? JsonObject ?: return null
+        fun text(key: String) = (fields[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val actor = text("actorDeviceId")
+        val id = text("id") ?: return null
+        val origin = text("origin")?.lowercase()
+        val status = text("status")
+        val stored = if (origin == null || status == "answered") macMergeStore.getDeviceApproval(id) else null
+        val owner = text("ownerDeviceId") ?: stored?.ownerDeviceId
+        val isOwner = device.id.equals(owner, ignoreCase = true)
+        // Pre-hotfix remote L3 grants had no verifiable proof. Only a recorded ordinary grant can resume on replay.
+        val unverifiedLegacyGrant = origin == null && status == "approved" && (stored == null ||
+            stored.status != status || !stored.actorDeviceId.equals(actor, ignoreCase = true) ||
+            stored.highRisk || stored.requiresLocalApproval)
+        val localReceipt = event.type == CrossDeviceEventBus.EVENT_APPROVAL_STATUS_SYNCED ||
+            text("statusOnly") == "true" || text("localSync") == "true" || origin in setOf("owner_local_sync", "status_only")
+        val independentActor = actor != null && !actor.equals(device.id, ignoreCase = true) && !actor.equals(owner, ignoreCase = true)
+        if (localReceipt || unverifiedLegacyGrant || !independentActor || (owner != null && !isOwner)) {
+            // Mobile inboxes consume resolved as a UI update. Older Macs also execute it.
+            val mobileInbox = !isOwner && !wantsStatusSync && device.platform in setOf("ios", "android", "harmony")
+            val type = if (mobileInbox) CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED else CrossDeviceEventBus.EVENT_APPROVAL_STATUS_SYNCED
+            return event.copy(type = type, payload = JsonObject(fields + ("statusOnly" to JsonPrimitive(true))))
+        }
+        // Only the owning Mac needs the text to resume ask_user.
+        val answer = stored?.takeIf {
+            isOwner && status == "answered" && it.status == status && it.actorDeviceId.equals(actor, ignoreCase = true)
+        }?.answer
+        return if (answer == null) event else event.copy(payload = JsonObject(fields + ("answer" to JsonPrimitive(answer))))
     }
 
     fun publishSyncHint(domain: String, revision: Long) {
@@ -1679,18 +1719,18 @@ class CloudGatewayState(
                 return UnifiedResolveResult(cleanId, httpStatus = 400, error = "tool_approval_requires_approve_or_deny")
             }
             val allow = normalizedDecision == "approve"
-            if (allow && !trustedForegroundSource) {
+            val callId = cleanId.removePrefix(DeviceToolMailbox.SCREEN_RECORD_APPROVAL_PREFIX)
+            val approval = deviceToolMailbox.pendingScreenRecordingApprovals().firstOrNull { it.id == cleanId }
+            if (approval != null && allow && !trustedForegroundSource) {
                 return UnifiedResolveResult(
                     id = cleanId,
                     httpStatus = 403,
-                    error = "录制屏幕（L3）远程批准已暂挂，任务保持等待，请在目标设备本机确认或直接拒绝",
+                    error = "录制屏幕（L3）远程批准已暂挂，本次请求可拒绝或等待过期",
                     riskLevel = "L3",
                     requiresLocalApproval = true,
                     errorCode = "remote_l3_approval_suspended",
                 )
             }
-            val callId = cleanId.removePrefix(DeviceToolMailbox.SCREEN_RECORD_APPROVAL_PREFIX)
-            val approval = deviceToolMailbox.pendingScreenRecordingApprovals().firstOrNull { it.id == cleanId }
             if (approval == null || !deviceToolMailbox.resolveScreenRecordingApproval(callId, allow)) {
                 val known = deviceToolMailbox.getCallState(callId) != null
                 return UnifiedResolveResult(

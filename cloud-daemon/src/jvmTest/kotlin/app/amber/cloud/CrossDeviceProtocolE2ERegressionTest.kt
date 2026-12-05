@@ -962,7 +962,7 @@ class CrossDeviceProtocolE2ERegressionTest {
             val macPickedCall = pollCallsUntilNonEmpty(client, mac).single()
             assertEquals(pendingCall.callId, macPickedCall.callId)
 
-            // Cloud records Mac's pending L2 remote approval, an L3 cloud biometric approval, and an L3 local-only Mac approval
+            // Cloud records Mac's pending L2 remote approval, a suspended remote L3 approval, and an L3 local-only Mac approval
             state.upsertSession(
                 SessionDto(
                     key = "amber:work:wi-mac-deploy",
@@ -1036,19 +1036,18 @@ class CrossDeviceProtocolE2ERegressionTest {
             }
             assertEquals(HttpStatusCode.Forbidden, missingBioResp.status)
 
-            // High-risk L3 approval WITH foreground + biometric proof succeeds
-            val okBioResp = client.post("/v2/approvals/${highRiskApproval.id}/resolve") {
+            // Client-reported foreground and biometric state cannot release a remote L3 approval.
+            val claimedBioResp = client.post("/v2/approvals/${highRiskApproval.id}/resolve") {
                 bearerAuth(iphone.token)
                 header("X-Amber-Trusted-Foreground", "true")
                 header("X-Amber-Biometric-Verified", "true")
                 contentType(ContentType.Application.Json)
                 setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
             }
-            assertEquals(HttpStatusCode.OK, okBioResp.status)
-            assertEquals("approved", json.decodeFromString<ApprovalResolveResponse>(okBioResp.bodyAsText()).status)
+            assertEquals(HttpStatusCode.Forbidden, claimedBioResp.status)
+            assertEquals("remote_l3_approval_suspended", json.parseToJsonElement(claimedBioResp.bodyAsText()).jsonObject["code"]?.jsonPrimitive?.content)
 
-            // D6 frozen rule: Mac local L3 approval requires all 3 conditions (paired native App + foreground + biometric).
-            // Missing biometric or foreground returns 403; providing all 3 returns 200.
+            // A target-local operation still requires the decision on that device.
             val localMissingBio = client.post("/v2/approvals/${localOnlyApproval.id}/resolve") {
                 bearerAuth(iphone.token)
                 header("X-Amber-Trusted-Foreground", "true")
@@ -1069,15 +1068,15 @@ class CrossDeviceProtocolE2ERegressionTest {
             }
             assertEquals(HttpStatusCode.Forbidden, localMissingFg.status)
 
-            val localRemoteApproved = client.post("/v2/approvals/${localOnlyApproval.id}/resolve") {
+            val localRemoteResponse = client.post("/v2/approvals/${localOnlyApproval.id}/resolve") {
                 bearerAuth(iphone.token)
                 header("X-Amber-Trusted-Foreground", "true")
                 header("X-Amber-Biometric-Verified", "true")
                 contentType(ContentType.Application.Json)
                 setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
             }
-            assertEquals(HttpStatusCode.OK, localRemoteApproved.status)
-            assertEquals("approved", json.decodeFromString<ApprovalResolveResponse>(localRemoteApproved.bodyAsText()).status)
+            assertEquals(HttpStatusCode.Forbidden, localRemoteResponse.status)
+            assertEquals("requires_local_approval", json.parseToJsonElement(localRemoteResponse.bodyAsText()).jsonObject["code"]?.jsonPrimitive?.content)
 
             // iPhone approves Mac's L2 operation; Mac resumes and submits result back to conversation
             val approveMacResp = client.post("/v2/approvals/${deployApproval.id}/resolve") {
@@ -1107,9 +1106,9 @@ class CrossDeviceProtocolE2ERegressionTest {
             }
             assertEquals(HttpStatusCode.OK, submitResp.status)
 
-            // Phone inbox now has all approvals resolved, plus the completed Mac call receipt
+            // The two blocked L3 items remain pending alongside the completed L2 call receipt.
             val afterInbox = pollInbox(client, iphone, since = 0L)
-            assertTrue(afterInbox.approvals.isEmpty())
+            assertEquals(setOf(highRiskApproval.id, localOnlyApproval.id), afterInbox.approvals.map { it.id }.toSet())
             assertEquals(listOf(pendingCall.callId), afterInbox.callReceipts.map { it.callId })
             assertEquals("completed", afterInbox.callReceipts.single().status)
             assertEquals(
@@ -2133,10 +2132,10 @@ class CrossDeviceProtocolE2ERegressionTest {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 2 §7.1 S5 (按 D6 拍板改写): Mac 上报待审批 + SSE 回传 + D6 三条件远程 L3 批准
+    // Phase 2 §7.1 S5: Mac 上报待审批、远程 L3 暂挂与本机决定回执
     // -------------------------------------------------------------------------
     @Test
-    fun `phase2 S5 - Mac reports L2 and L3 approvals via cloud SSE with D6 remote L3 biometric foreground rules`() = testApplication {
+    fun `phase2 S5 - Mac reports L2 and L3 approvals via cloud SSE with remote L3 suspended and owner decisions synced`() = testApplication {
         val dir = tempDir("xdev-p2-s5")
         val nowSec = AtomicLong(1_765_100_000L)
         val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec.get().toDouble() })
@@ -2158,7 +2157,7 @@ class CrossDeviceProtocolE2ERegressionTest {
             coroutineScope {
                 val macSse = openSse(client, state, mac)
                 val iosSse = openSse(client, state, iphone)
-                val androidSse = openSse(client, state, android)
+                val androidSse = openSse(client, state, android, topics = "approval.created,approval.resolved")
                 val harmonySse = openSse(client, state, harmony)
                 try {
                     // Mac reports 1 L2 approval and 2 L3 (requiresLocalApproval=true) approvals
@@ -2292,19 +2291,32 @@ class CrossDeviceProtocolE2ERegressionTest {
                         }.status,
                     )
 
-                    // D6: All 3 conditions satisfied (paired native App + foreground + biometric) -> 200!
-                    val l3Ok = client.post("/v2/approvals/mac_run1_l3_approve/resolve") {
+                    // A paired phone reporting all three conditions still leaves the Mac approval waiting.
+                    val l3Remote = client.post("/v2/approvals/mac_run1_l3_approve/resolve") {
                         bearerAuth(iphone.token)
                         header("X-Amber-Trusted-Foreground", "true")
                         header("X-Amber-Biometric-Verified", "true")
                         contentType(ContentType.Application.Json)
                         setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
                     }
-                    assertEquals(HttpStatusCode.OK, l3Ok.status)
-                    assertEquals("approved", json.decodeFromString<ApprovalResolveResponse>(l3Ok.bodyAsText()).status)
-                    val macResL3Ok = macSse.nextEvent(CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED, timeoutMs = 1_000L)
-                    assertEquals("approved", macResL3Ok.payload.jsonObject["status"]?.jsonPrimitive?.content)
-                    assertEquals("mac_run1_l3_approve", macResL3Ok.payload.jsonObject["id"]?.jsonPrimitive?.content)
+                    assertEquals(HttpStatusCode.Forbidden, l3Remote.status)
+                    assertEquals("remote_l3_approval_suspended", json.parseToJsonElement(l3Remote.bodyAsText()).jsonObject["code"]?.jsonPrimitive?.content)
+                    assertTrue(pollInbox(client, iphone, since = 0L).approvals.any { it.id == "mac_run1_l3_approve" })
+
+                    val ownerSync = client.post("/v2/approvals/mac_run1_l3_approve/resolve") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(json.encodeToString(ApprovalResolveRequest(decision = "approve")))
+                    }
+                    assertEquals(HttpStatusCode.OK, ownerSync.status)
+                    val receipt = macSse.nextEvent(CrossDeviceEventBus.EVENT_APPROVAL_STATUS_SYNCED, timeoutMs = 1_000L)
+                    assertEquals("mac_run1_l3_approve", receipt.payload.jsonObject["id"]?.jsonPrimitive?.content)
+                    for (sub in listOf(iosSse, androidSse, harmonySse)) {
+                        sub.nextEvent(CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED) // earlier L2
+                        val mobileReceipt = sub.nextEvent(CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED)
+                        assertEquals(receipt.eventSeq, mobileReceipt.eventSeq)
+                        assertEquals("true", mobileReceipt.payload.jsonObject["statusOnly"]?.jsonPrimitive?.content)
+                    }
 
                     // Remote deny of L3 works without biometric -> 200 & Mac receives denied
                     val l3Deny = client.post("/v2/approvals/mac_run1_l3_deny/resolve") {
@@ -3524,7 +3536,10 @@ class CrossDeviceProtocolE2ERegressionTest {
                     assertEquals("pending", callStart.status)
                     assertEquals(HttpStatusCode.Forbidden, approveRecording(callStart.callId, trusted = false))
                     assertNull(withTimeoutOrNull(120L) { macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED) })
-                    assertEquals(HttpStatusCode.OK, approveRecording(callStart.callId))
+                    assertEquals(HttpStatusCode.Forbidden, approveRecording(callStart.callId))
+                    assertNull(withTimeoutOrNull(120L) { macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED) })
+                    // Seed an accepted mailbox entry to exercise delivery independently of the suspended HTTP grant.
+                    assertTrue(state.deviceToolMailbox.resolveScreenRecordingApproval(callStart.callId, allow = true))
                     val queued = json.decodeFromString<DeviceCallPollItem>(
                         macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED, timeoutMs = 1_500L).payload.toString(),
                     )
@@ -3617,7 +3632,7 @@ class CrossDeviceProtocolE2ERegressionTest {
                     )
                     assertEquals("pending", inflight.status)
                     assertNull(withTimeoutOrNull(120L) { macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED) })
-                    assertEquals(HttpStatusCode.OK, approveRecording(inflight.callId))
+                    assertTrue(state.deviceToolMailbox.resolveScreenRecordingApproval(inflight.callId, allow = true))
                     macSse.nextEvent(CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED, timeoutMs = 1_500L)
 
                     announceCapabilities(client, mac, listOf("screen.record"), mapOf("screen.record" to false), bringOnline = false)

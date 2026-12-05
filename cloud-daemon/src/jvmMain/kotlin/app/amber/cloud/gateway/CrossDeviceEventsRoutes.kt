@@ -91,6 +91,11 @@ internal fun Application.configureCrossDeviceEventsRoutes(
                 ?.filter { it.isNotEmpty() }
                 ?.toSet()
                 .orEmpty()
+            val wantsStatusSync = CrossDeviceEventBus.EVENT_APPROVAL_STATUS_SYNCED in topics
+            // Approval receipt names can differ on the wire for old mobile inboxes.
+            val replayTopics = if (wantsStatusSync || CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED in topics) {
+                topics + CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED + CrossDeviceEventBus.EVENT_APPROVAL_STATUS_SYNCED
+            } else topics
 
             call.response.header(HttpHeaders.CacheControl, "no-cache, no-transform")
             call.response.header(HttpHeaders.Connection, "keep-alive")
@@ -116,7 +121,7 @@ internal fun Application.configureCrossDeviceEventsRoutes(
                             flush()
                             var lastWrite = TimeSource.Monotonic.markNow()
                             while (state.findDeviceById(device.id)?.tokenHash == device.tokenHash) {
-                                when (val replay = eventBus.replayAfter(device, cursor, topics)) {
+                                when (val replay = eventBus.replayAfter(device, cursor, replayTopics)) {
                                     is EventReplayResult.Reset -> {
                                         writeStringUtf8(eventBus.formatStreamResetFrame(replay.reason, replay.latestEventSeq))
                                         flush()
@@ -125,7 +130,8 @@ internal fun Application.configureCrossDeviceEventsRoutes(
                                     }
                                     is EventReplayResult.Events -> {
                                         for (event in replay.events) {
-                                            val frame = state.resolveSseEvent(event.envelope, device) ?: continue
+                                            val frame = state.resolveSseEvent(event.envelope, device, wantsStatusSync) ?: continue
+                                            if (!eventBus.matchesTopics(frame.type, topics)) continue
                                             writeStringUtf8(eventBus.formatSseFrame(frame))
                                             flush()
                                             lastWrite = TimeSource.Monotonic.markNow()
