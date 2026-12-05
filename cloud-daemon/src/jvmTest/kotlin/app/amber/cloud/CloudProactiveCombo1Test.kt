@@ -1193,4 +1193,113 @@ class CloudProactiveCombo1Test {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `P1-C5 three prep signals cap at two and PATCH dailyMaxNotifications validates bounds and silences at zero`(): Unit = runBlocking {
+        val dir = Files.createTempDirectory("proactive-p1c5-combo").toFile()
+        val model = CloudModelClient { _, _ ->
+            UIMessage.assistant(
+                """{"noteworthy":true,"urgency":5,"importance":5,"actionable":true,"recommended_channel":"im_direct","summary":"1. 核对关键评审事项"}"""
+            )
+        }
+        val kernel = CloudAgentKernel(dir, model, masterSecretOverride = "p1c5-combo-secret")
+        try {
+            val ios = pairIosWithPush(kernel)
+            val device = kernel.gatewayState.findDeviceById(ios.deviceId)!!
+            kernel.memoryStore.upsertMemory("核心评审会议需要核对上线指标与风险清单")
+
+            val nowMs = epochMsAt(2026, 12, 5, 14, 0)
+            val start1 = nowMs + 20 * 60_000L
+            val end1 = start1 + 30 * 60_000L
+            val start2 = nowMs + 22 * 60_000L
+            val end2 = start2 + 30 * 60_000L
+            val start3 = nowMs + 24 * 60_000L
+            val end3 = start3 + 30 * 60_000L
+
+            // ① Same day 3 memory-backed prep signals -> first 2 push, 3rd DeferredByBudget
+            val prep1 = ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                signalId = "prep_ev_c5_1",
+                eventSignature = "sig_c5_1",
+                eventTitle = "核心评审会议 A",
+                startMs = start1,
+                endMs = end1,
+                minutesUntilStart = 20,
+                recalledMemories = listOf("核心评审会议需要核对上线指标与风险清单"),
+                timestampEpochMs = nowMs,
+            )
+            val prep2 = ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                signalId = "prep_ev_c5_2",
+                eventSignature = "sig_c5_2",
+                eventTitle = "核心评审会议 B",
+                startMs = start2,
+                endMs = end2,
+                minutesUntilStart = 22,
+                recalledMemories = listOf("核心评审会议需要核对上线指标与风险清单"),
+                timestampEpochMs = nowMs + 1_000L,
+            )
+            val prep3 = ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                signalId = "prep_ev_c5_3",
+                eventSignature = "sig_c5_3",
+                eventTitle = "核心评审会议 C",
+                startMs = start3,
+                endMs = end3,
+                minutesUntilStart = 24,
+                recalledMemories = listOf("核心评审会议需要核对上线指标与风险清单"),
+                timestampEpochMs = nowMs + 2_000L,
+            )
+            assertIs<ProactiveRunResult.PushedAtL3>(kernel.triggerProactiveSignal(prep1, nowOverrideMs = nowMs))
+            assertIs<ProactiveRunResult.PushedAtL3>(kernel.triggerProactiveSignal(prep2, nowOverrideMs = nowMs + 1_000L))
+            val third = assertIs<ProactiveRunResult.SuppressedAtGate>(kernel.triggerProactiveSignal(prep3, nowOverrideMs = nowMs + 2_000L))
+            assertIs<RestraintVerdict.DeferredByBudget>(third.restraintVerdict)
+
+            // ⑤ PATCH /v2/proactive/restraint validates dailyMaxNotifications bounds (-1 and 21 -> 400; 0 -> silences all)
+            testApplication {
+                application { configureCloudGateway(kernel.gatewayState, agentApi = AgentCentricApi(kernel)) }
+
+                val summary0 = json.parseToJsonElement(
+                    client.get("/v2/proactive/summary") { bearerAuth(ios.token) }.bodyAsText()
+                ).jsonObject["restraint"]!!.jsonObject
+                assertEquals(3, summary0["dailyMaxNotifications"]!!.jsonPrimitive.int)
+                assertEquals(2, summary0["notificationsToday"]!!.jsonPrimitive.int)
+
+                for (bad in listOf("""{"dailyMaxNotifications":-1}""", """{"dailyMaxNotifications":21}""", """{"dailyMaxNotifications":"0"}""")) {
+                    assertEquals(
+                        400,
+                        client.patch("/v2/proactive/restraint") {
+                            bearerAuth(ios.token)
+                            contentType(ContentType.Application.Json)
+                            setBody(bad)
+                        }.status.value,
+                        "Expected 400 for $bad",
+                    )
+                }
+
+                val patchZero = client.patch("/v2/proactive/restraint") {
+                    bearerAuth(ios.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"dailyMaxNotifications":0}""")
+                }
+                assertEquals(200, patchZero.status.value)
+                val updatedRestraint = json.parseToJsonElement(patchZero.bodyAsText()).jsonObject["restraint"]!!.jsonObject
+                assertEquals(0, updatedRestraint["dailyMaxNotifications"]!!.jsonPrimitive.int)
+            }
+
+            // With dailyMaxNotifications = 0, a tier-3 signal still pushes silently
+            val tier3Signal = ProactiveTriggerSignal.EdgeNodeSensorSignal(
+                signalId = "edge_c5_silent",
+                nodeId = device.id,
+                eventKind = "agent_session_ended",
+                deduplicationKey = "edge_c5_silent_key",
+                summaryText = "构建完成",
+                timestampEpochMs = nowMs + 5_000L,
+            )
+            val pushedSilent = assertIs<ProactiveRunResult.PushedAtL3>(
+                kernel.triggerProactiveSignal(tier3Signal, nowOverrideMs = nowMs + 5_000L)
+            )
+            assertTrue(pushedSilent.restraintVerdict.silentDelivery, "dailyMaxNotifications=0 时 tier-3 必须静默贴墙")
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
 }

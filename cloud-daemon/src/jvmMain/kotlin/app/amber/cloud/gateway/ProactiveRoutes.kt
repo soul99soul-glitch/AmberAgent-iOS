@@ -699,6 +699,7 @@ internal fun Application.configureProactiveRoutes(
                 val quietHoursStart = string("quietHoursStart", "quiet_hours_start")
                 val quietHoursEnd = string("quietHoursEnd", "quiet_hours_end")
                 val dailyMaxPushes = integer("dailyMaxPushes", "daily_max_pushes")
+                val dailyMaxNotifications = integer("dailyMaxNotifications", "daily_max_notifications")
                 val pulseEnabled = boolean("pulseEnabled", "pulse_enabled")
                 val commitmentExtractionEnabled = boolean("commitmentExtractionEnabled", "commitment_extraction_enabled")
                 val autoReactionsEnabled = boolean("autoReactionsEnabled", "auto_reactions_enabled")
@@ -713,6 +714,7 @@ internal fun Application.configureProactiveRoutes(
                     quietHoursStart = quietHoursStart,
                     quietHoursEnd = quietHoursEnd,
                     dailyMaxPushes = dailyMaxPushes,
+                    dailyMaxNotifications = dailyMaxNotifications,
                     pulseEnabled = pulseEnabled,
                     pulseTime = pulseTime,
                     commitmentExtractionEnabled = commitmentExtractionEnabled,
@@ -728,6 +730,7 @@ internal fun Application.configureProactiveRoutes(
                     mapOf(
                         "device" to device.id,
                         "dailyMaxPushes" to updated.dailyMaxPushes.toString(),
+                        "dailyMaxNotifications" to updated.dailyMaxNotifications.toString(),
                         "heartbeatIntervalMinutes" to updated.heartbeatIntervalMinutes.toString(),
                         "autoReactionsEnabled" to updated.autoReactionsEnabled.toString(),
                     ),

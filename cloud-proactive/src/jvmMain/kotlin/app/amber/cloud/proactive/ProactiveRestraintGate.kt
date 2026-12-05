@@ -45,6 +45,8 @@ data class QuietHoursConfig(
  */
 data class InterruptionBudgetConfig(
     val dailyMaxPushes: Int = 5,
+    val dailyMaxNotifications: Int = 3,
+    val maxPerCategoryPerDay: Int = 2,
     val topicCooldownMs: Long = 2 * 60 * 60 * 1000L,
     val globalCooldownMs: Long = 0L,
     val defaultMinScore: Int = 9,
@@ -180,6 +182,8 @@ data class RestraintStatusSnapshot(
     val dailyMaxPushes: Int,
     val pushesToday: Int,
     val remainingToday: Int,
+    val dailyMaxNotifications: Int = 3,
+    val notificationsToday: Int = 0,
     val bufferedPulseCount: Int,
     val mutedTopicsCount: Int,
     val pulseEnabled: Boolean = true,
@@ -217,8 +221,11 @@ class ProactiveRestraintGate(
         val quietHoursEnd: String = "08:00",
         val zoneId: String = "Asia/Shanghai",
         val dailyMaxPushes: Int = 5,
+        val dailyMaxNotifications: Int = 3,
         val currentDay: String? = null,
         val pushesToday: Int = 0,
+        val notificationsToday: Int = 0,
+        val categoryCountsToday: Map<String, Int> = emptyMap(),
         val lastGlobalPushEpochMs: Long = Long.MIN_VALUE,
         val lastPushByTopic: Map<String, Long> = emptyMap(),
         val consecutiveIgnoresByTopic: Map<String, Int> = emptyMap(),
@@ -261,6 +268,13 @@ class ProactiveRestraintGate(
             require(HH_MM_REGEX.matches(trimmed)) { "时间必须为 HH:mm 格式" }
             return LocalTime.parse(trimmed, TIME_FMT)
         }
+
+        internal fun categoryKeyOf(topicKey: String): String? = when {
+            topicKey.startsWith("prep:event:") -> "prep"
+            topicKey.startsWith("prep:overdue") -> "overdue"
+            topicKey.startsWith("calendar:") -> "conflict"
+            else -> null
+        }
     }
 
     @Volatile
@@ -277,6 +291,8 @@ class ProactiveRestraintGate(
 
     private var currentDay: LocalDate? = null
     private var pushesToday: Int = 0
+    private var notificationsToday: Int = 0
+    private val categoryCountsToday = mutableMapOf<String, Int>()
     private var urgentDay: LocalDate? = null
     private var urgentPushesToday: Int = 0
     private var pulseEnabled: Boolean = true
@@ -315,6 +331,7 @@ class ProactiveRestraintGate(
         quietHoursStart: String? = null,
         quietHoursEnd: String? = null,
         dailyMaxPushes: Int? = null,
+        dailyMaxNotifications: Int? = null,
         pulseEnabled: Boolean? = null,
         pulseTime: String? = null,
         commitmentExtractionEnabled: Boolean? = null,
@@ -328,10 +345,15 @@ class ProactiveRestraintGate(
         val nextStart = quietHoursStart?.let(::parseConfigTime) ?: quietHours.start
         val nextEnd = quietHoursEnd?.let(::parseConfigTime) ?: quietHours.end
         val nextQuiet = quietHours.copy(enabled = quietHoursEnabled ?: quietHours.enabled, start = nextStart, end = nextEnd)
-        val nextBudget = if (dailyMaxPushes != null) {
+        var nextBudget = budgetConfig
+        if (dailyMaxPushes != null) {
             require(dailyMaxPushes in 1..100) { "dailyMaxPushes 必须在 1..100 之间" }
-            budgetConfig.copy(dailyMaxPushes = dailyMaxPushes)
-        } else budgetConfig
+            nextBudget = nextBudget.copy(dailyMaxPushes = dailyMaxPushes)
+        }
+        if (dailyMaxNotifications != null) {
+            require(dailyMaxNotifications in 0..20) { "dailyMaxNotifications 必须在 0..20 之间" }
+            nextBudget = nextBudget.copy(dailyMaxNotifications = dailyMaxNotifications)
+        }
         val nextPulseEnabled = pulseEnabled ?: this.pulseEnabled
         val nextPulseTime = if (pulseTime != null) {
             parseConfigTime(pulseTime)
@@ -383,6 +405,11 @@ class ProactiveRestraintGate(
             currentDay?.isAfter(today) == true -> pushesToday
             else -> 0
         }
+        val effectiveNotificationsToday = when {
+            currentDay == today -> notificationsToday
+            currentDay?.isAfter(today) == true -> notificationsToday
+            else -> 0
+        }
         val effectiveHeartbeatDigs = when {
             heartbeatDay == today -> heartbeatDigsToday
             heartbeatDay?.isAfter(today) == true -> heartbeatDigsToday
@@ -415,6 +442,8 @@ class ProactiveRestraintGate(
             dailyMaxPushes = budgetConfig.dailyMaxPushes,
             pushesToday = effectivePushesToday,
             remainingToday = (budgetConfig.dailyMaxPushes - effectivePushesToday).coerceAtLeast(0),
+            dailyMaxNotifications = budgetConfig.dailyMaxNotifications,
+            notificationsToday = effectiveNotificationsToday,
             bufferedPulseCount = bufferedPulseItems.size,
             mutedTopicsCount = activeMutedTopics.size,
             pulseEnabled = pulseEnabled,
@@ -656,7 +685,7 @@ class ProactiveRestraintGate(
         val verdict = evaluateAndConsumeLocked(
             topicKey = topicKey,
             summary = if (isPrivateSource) "" else summary,
-            score = score,
+            score = if (isPrivateSource) minOf(score, 19) else score,
             noteworthy = noteworthy,
             nowEpochMs = nowEpochMs,
             isScheduledBriefing = false,
@@ -834,6 +863,8 @@ class ProactiveRestraintGate(
             }
             currentDay = today
             pushesToday = 0
+            notificationsToday = 0
+            categoryCountsToday.clear()
             dirty = true
         }
         if (urgentDay != today) {
@@ -929,9 +960,10 @@ class ProactiveRestraintGate(
             )
         }
 
-        // 定时晨间简报（08:30 等非静默时段）直接放行
+        // 定时晨间简报（08:30 等非静默时段）直接放行，计入通知数但不降级
         if (isScheduledBriefing) {
-            if (dirty) persistToDisk()
+            notificationsToday++
+            persistToDisk()
             return RestraintVerdict.AllowedToPush(
                 remainingDailyBudget = (budgetConfig.dailyMaxPushes - pushesToday).coerceAtLeast(0),
                 tier = 1,
@@ -998,6 +1030,17 @@ class ProactiveRestraintGate(
             )
         }
 
+        val categoryKey = categoryKeyOf(topicKey)
+        if (categoryKey != null && (categoryCountsToday[categoryKey] ?: 0) >= budgetConfig.maxPerCategoryPerDay) {
+            val buffered = allowMorningBuffer && summary.isNotBlank()
+            if (buffered) bufferForMorning(summary)
+            persistToDisk()
+            return RestraintVerdict.DeferredByBudget(
+                reason = "今日该类主动提醒已达上限 (${budgetConfig.maxPerCategoryPerDay} 次/天)，已转入 Pulse 简报汇总",
+                bufferedForMorningBriefing = buffered,
+            )
+        }
+
         if (pushesToday >= budgetConfig.dailyMaxPushes) {
             val buffered = allowMorningBuffer && summary.isNotBlank()
             if (buffered) bufferForMorning(summary)
@@ -1036,21 +1079,34 @@ class ProactiveRestraintGate(
         }
 
         // 4. 扣减打扰预算并放行
-        pushesToday++
-        lastGlobalPushEpochMs = nowEpochMs
-        lastPushByTopic[topicKey] = nowEpochMs
-        onNormalPush()
-        persistToDisk()
-
         val tier = when {
             score >= 20 -> 3
             score >= 14 -> 2
             else -> 1
         }
+        val silentDelivery = if (tier >= 3) {
+            if (notificationsToday >= budgetConfig.dailyMaxNotifications) {
+                true
+            } else {
+                notificationsToday++
+                false
+            }
+        } else {
+            true
+        }
+        pushesToday++
+        if (categoryKey != null) {
+            categoryCountsToday[categoryKey] = (categoryCountsToday[categoryKey] ?: 0) + 1
+        }
+        lastGlobalPushEpochMs = nowEpochMs
+        lastPushByTopic[topicKey] = nowEpochMs
+        onNormalPush()
+        persistToDisk()
+
         return RestraintVerdict.AllowedToPush(
             remainingDailyBudget = budgetConfig.dailyMaxPushes - pushesToday,
             tier = tier,
-            silentDelivery = tier <= 2,
+            silentDelivery = silentDelivery,
             urgency = ProactiveUrgency.NORMAL,
         )
     }
@@ -1093,10 +1149,16 @@ class ProactiveRestraintGate(
         )
         budgetConfig = budgetConfig.copy(
             dailyMaxPushes = state.dailyMaxPushes.coerceIn(1, 100),
+            dailyMaxNotifications = state.dailyMaxNotifications.coerceIn(0, 20),
             zoneId = loadedZone,
         )
         currentDay = state.currentDay?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
         pushesToday = state.pushesToday.coerceAtLeast(0)
+        notificationsToday = state.notificationsToday.coerceAtLeast(0)
+        categoryCountsToday.clear()
+        state.categoryCountsToday.forEach { (k, v) ->
+            if (k.isNotBlank() && v > 0) categoryCountsToday[k] = v
+        }
         urgentDay = state.urgentDay?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
         urgentPushesToday = state.urgentPushesToday.coerceAtLeast(0)
         pulseEnabled = state.pulseEnabled
@@ -1196,8 +1258,11 @@ class ProactiveRestraintGate(
         quietHoursEnd = quiet.end.format(TIME_FMT),
         zoneId = quiet.zoneId.id,
         dailyMaxPushes = budget.dailyMaxPushes,
+        dailyMaxNotifications = budget.dailyMaxNotifications,
         currentDay = currentDay?.toString(),
         pushesToday = pushesToday,
+        notificationsToday = notificationsToday,
+        categoryCountsToday = categoryCountsToday.toMap(),
         lastGlobalPushEpochMs = lastGlobalPushEpochMs,
         lastPushByTopic = lastPushByTopic.toMap(),
         consecutiveIgnoresByTopic = consecutiveIgnoresByTopic.toMap(),
