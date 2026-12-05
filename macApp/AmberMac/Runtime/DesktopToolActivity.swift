@@ -10,14 +10,17 @@ struct DesktopToolActivity: Equatable {
     private static let detailLimit = 48
     private static let deviceNameLock = NSLock()
     private nonisolated(unsafe) static var knownDeviceNames: [String: String] = [:]
+    private nonisolated(unsafe) static var solePeerName: String?
 
-    static func updateKnownDeviceNames(_ map: [String: String]) {
+    static func updateKnownDeviceNames(_ map: [String: String], localDeviceID: String? = nil) {
         deviceNameLock.lock()
         knownDeviceNames = map
+        let peers = map.filter { $0.key != localDeviceID }
+        solePeerName = peers.count == 1 ? peers.values.first : nil
         deviceNameLock.unlock()
     }
 
-    static func resolvedDeviceName(for deviceId: String?, fallbackName: String? = nil) -> String {
+    static func resolvedDeviceName(for deviceId: String?, fallbackName: String? = nil, allowSolePeer: Bool = false) -> String {
         if let fallback = fallbackName?.trimmingCharacters(in: .whitespacesAndNewlines), !fallback.isEmpty {
             return fallback
         }
@@ -28,6 +31,8 @@ struct DesktopToolActivity: Equatable {
             if let hit = hit?.trimmingCharacters(in: .whitespacesAndNewlines), !hit.isEmpty {
                 return hit
             }
+        } else if allowSolePeer, let name = deviceNameLock.withLock({ solePeerName }) {
+            return name
         }
         return "另一台设备"
     }
@@ -195,7 +200,8 @@ struct DesktopToolActivity: Equatable {
         case DesktopCrossDevicePhase2ToolNames.sendToDevice:
             let deviceName = Self.resolvedDeviceName(
                 for: string("deviceId", "targetDeviceId"),
-                fallbackName: string("deviceName", "targetDeviceName")
+                fallbackName: string("deviceName", "targetDeviceName"),
+                allowSolePeer: true
             )
             action = ("正在发给 \(deviceName)…", "已发给 \(deviceName)")
             englishAction = ("Sending to \(deviceName)…", "Sent to \(deviceName)")

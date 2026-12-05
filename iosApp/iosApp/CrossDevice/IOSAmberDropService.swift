@@ -319,7 +319,7 @@ enum IOSRelayToolCatalog {
     nonisolated static var sendToDeviceDeclaration: Tool {
         makeTool(
             name: sendToDeviceToolName,
-            description: "向另一台已配对设备（如 iPhone、小米、Mac、鸿蒙等）发送消息、提问或交代事情的唯一入口。消息直接进入对方当前对话流，对方 Amber 会自动处理并回复，回复结果会自动带回本对话。默认只发送你指定的 message（不附带聊天历史）；仅当用户明确要求把当前对话背景一起带过去接着聊时才传 includeContext=true。",
+            description: "向另一台已配对设备（如 iPhone、小米、Mac、鸿蒙等）发送消息、提问或交代事情的唯一入口。消息直接进入对方当前对话流，对方 Amber 会自动处理并回复，回复结果会自动带回本对话。发送成功后简短确认并结束本轮，无需等待对方。默认只发送你指定的 message（不附带聊天历史）；仅当用户明确要求把当前对话背景一起带过去接着聊时才传 includeContext=true。",
             schema: """
             {
               "type": "object",
@@ -891,7 +891,7 @@ enum IOSRelayToolService {
                         let url = URL(fileURLWithPath: ref)
                         guard let data = try? Data(contentsOf: url),
                               !data.isEmpty,
-                              data.count <= MacGatewayClient.relayMaxDecodedBytes else { continue }
+                              data.count <= MacGatewayClient.relayMaxDecodedBytes - CrossDeviceRoundtripAttachment.relayText.utf8.count else { continue }
                         let fileName = url.lastPathComponent.isEmpty ? "attachment" : url.lastPathComponent
                         let mime = Self.mimeTypeForFilename(fileName)
                         let kind = mime.lowercased().hasPrefix("image/") ? "image" : "file"
@@ -901,6 +901,7 @@ enum IOSRelayToolService {
                                 targetDeviceId: resolvedDeviceId,
                                 mimeType: mime,
                                 filename: fileName,
+                                text: CrossDeviceRoundtripAttachment.relayText,
                                 dataBase64: data.base64EncodedString(),
                                 ttlSeconds: 900
                             )

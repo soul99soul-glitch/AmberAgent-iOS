@@ -20,6 +20,7 @@ final class ChatRunUploadPreparation {
     let suppressTools: Bool
     let excludedToolNames: Set<String>
     let crossDeviceRoundtripSystemPrompt: String?
+    let crossDeviceRoundtripContinuity: PendingCrossDeviceContinuityContext?
     let isCurrentRun: () -> Bool
     let onPreparedUpload: (ProviderSetting, TextGenerationParams, [UIMessage]) throws -> Void
     var requirement: IOSGenerativeUiRequirement = .none
@@ -40,6 +41,7 @@ final class ChatRunUploadPreparation {
         suppressTools: Bool = false,
         excludedToolNames: Set<String> = [],
         crossDeviceRoundtripSystemPrompt: String? = nil,
+        crossDeviceRoundtripContinuity: PendingCrossDeviceContinuityContext? = nil,
         isCurrentRun: @escaping () -> Bool,
         onPreparedUpload: @escaping (ProviderSetting, TextGenerationParams, [UIMessage]) throws -> Void
     ) {
@@ -54,6 +56,7 @@ final class ChatRunUploadPreparation {
         self.suppressTools = suppressTools
         self.excludedToolNames = excludedToolNames
         self.crossDeviceRoundtripSystemPrompt = crossDeviceRoundtripSystemPrompt
+        self.crossDeviceRoundtripContinuity = crossDeviceRoundtripContinuity
         self.isCurrentRun = isCurrentRun
         self.onPreparedUpload = onPreparedUpload
     }
@@ -77,14 +80,17 @@ final class ChatRunUploadPreparation {
                 text: roundtripPrompt
             )] + result
         }
-        guard let conversationId,
-              let activeContinuity = IOSCrossDeviceContinuityStore.shared.active(for: conversationId.toHexDashString()) else {
-            return result
+        guard let conversationId else { return result }
+        let continuity = if crossDeviceRoundtripSystemPrompt != nil {
+            crossDeviceRoundtripContinuity
+        } else {
+            IOSCrossDeviceContinuityStore.shared.active(for: conversationId.toHexDashString())
         }
+        guard let continuity else { return result }
         let isCompacted = IOSContextCompactionCoordinator.shared.hasCompletedCompaction(conversationId: conversationId)
         return [PromptTranscript.shared.sectionMessage(
             name: "crossDeviceContinuity",
-            text: activeContinuity.renderSystemContextBlock(compact: isCompacted)
+            text: continuity.renderSystemContextBlock(compact: isCompacted)
         )] + result
     }
 

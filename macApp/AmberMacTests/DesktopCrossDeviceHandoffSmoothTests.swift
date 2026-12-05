@@ -759,7 +759,15 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let conv = DesktopConversation(title: "主对话", messages: [DesktopMessage(role: .user, text: "你好")])
+        let rtId = "rt_0123456789abcdef0123456789abcdef"
+        let incomingUser = DesktopMessage.remoteIncomingUserMessage(
+            roundtripId: rtId, sourceLabel: "小米 15", text: "帮我查一下明天北京天气", images: []
+        )
+        let conv = DesktopConversation(title: "主对话", messages: [
+            DesktopMessage(role: .user, text: "你好"),
+            incomingUser,
+            DesktopMessage(role: .user, text: "这条是之后发送的新消息")
+        ])
         let provider = CapturingTextProvider()
         provider.replyText = "北京明天晴，最高 12°C，微风。"
         let (workspace, settings, _) = makeWorkspace(defaults: defaults, initialConversations: [conv], provider: provider)
@@ -824,7 +832,16 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
         }
         defer { RoundtripStubURLProtocol.setHandler(nil) }
 
-        let rtId = "rt_0123456789abcdef0123456789abcdef"
+        // Reopen with the transcript on disk but the intake transition unfinished.
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        DesktopPendingRoundtripReply.save(.init(
+            roundtripId: rtId, handoffId: "hnd-in-1",
+            conversationId: conv.id.uuidString.lowercased(),
+            anchorMessageId: incomingUser.id.uuidString.lowercased(),
+            sourceDeviceId: "xiaomi-1", sourceDeviceName: "小米 15",
+            sourceConversationId: "android-conv-42", pairingDeviceId: "mac-self",
+            state: .persisting, createdAtMs: nowMs, expiresAtMs: nowMs + 900_000
+        ), defaults: defaults)
         let sseJSON = """
         {
           "type": "handoff.created",
@@ -837,6 +854,7 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
             "sourceDeviceName": "小米 15",
             "sourcePlatform": "android",
             "sourceConversationId": "android-conv-42",
+            "targetDeviceId": "mac-self",
             "summary": "帮我查一下明天北京天气",
             "pendingTask": "帮我查一下明天北京天气",
             "messages": [{"role":"user","text":"帮我查一下明天北京天气"}],
@@ -865,6 +883,9 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
         XCTAssertTrue(call.toolsEnabled, "Roundtrip reply turn MUST preserve local tools")
         XCTAssertTrue(call.subagentsEnabled)
         XCTAssertEqual(call.roundtripId, rtId)
+        XCTAssertEqual(call.messages.last(where: { $0.role == .user })?.id, incomingUser.id)
+        XCTAssertTrue(call.messages.last(where: { $0.role == .user })?.text.hasSuffix(incomingUser.text) == true)
+        XCTAssertFalse(call.messages.contains(where: { $0.text == "这条是之后发送的新消息" }))
         XCTAssertTrue(call.messages.contains(where: {
             $0.role == .system && $0.text.contains("[internal:cross_device_roundtrip]") && $0.text.contains("小米 15")
         }))
@@ -962,6 +983,7 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
             sourceDeviceId: "ios-1",
             sourceDeviceName: "iPhone 18 Pro",
             sourcePlatform: "ios",
+            targetDeviceId: "mac-self",
             createdAtMs: 5_000,
             expiresAtMs: 9_999_999_999_000
         )
@@ -1023,6 +1045,28 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
         store.activeReturnResultHandoffHandler = { [weak workspace] item in
             await workspace?.applyReturnResultHandoff(item) ?? false
         }
+        var relayCards: [String] = []
+        store.activeCrossDeviceCardInserter = { card, _ in
+            relayCards.append(card.cardId)
+            return true
+        }
+        var relay = RelayItemMetadata(
+            id: "relay-roundtrip", kind: "file", sourceDeviceId: "xiaomi-1", sourceDeviceName: "小米 15",
+            sourcePlatform: "android", targetDeviceId: "mac-self", mimeType: "text/plain",
+            filename: "result.txt", byteSize: 8, textPreview: CrossDeviceRoundtripAttachment.relayText,
+            createdAtMs: 5_000, expiresAtMs: 9_999_999_999_000
+        )
+        for isAttachment in [true, false] {
+            if !isAttachment {
+                relay.id = "relay-manual"
+                relay.textPreview = nil
+            }
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(relay)) as? [String: Any])
+            let event = try JSONSerialization.data(withJSONObject: ["type": "relay.created", "payload": payload])
+            await store.handleSSEFrame(.init(id: relay.id, event: "relay.created", data: String(decoding: event, as: UTF8.self)))
+        }
+        XCTAssertEqual(relayCards, ["file:in:relay-manual"])
+        XCTAssertEqual(store.relayInboxItems.map(\.id), ["relay-manual"])
 
         let rtId = "rt_same_return_id"
         let ret1 = DesktopUnifiedHandoffItem(
@@ -1063,8 +1107,9 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
         deletedOrigin.id = "hnd-ret-deleted-conv"
         deletedOrigin.roundtripId = "rt_deleted_origin"
         deletedOrigin.targetConversationId = UUID().uuidString.lowercased()
-        let appliedDeleted = await workspace.applyReturnResultHandoff(deletedOrigin)
-        XCTAssertFalse(appliedDeleted)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(deletedOrigin)) as? [String: Any])
+        let envelope = try JSONSerialization.data(withJSONObject: ["type": "handoff.created", "payload": payload])
+        await store.handleSSEFrame(.init(id: "ev-deleted-origin", event: "handoff.created", data: String(decoding: envelope, as: UTF8.self)))
         XCTAssertEqual(deletedIds, ["hnd-ret-deleted-conv"])
         XCTAssertEqual(workspace.conversations[0].messages.count, 2)
     }

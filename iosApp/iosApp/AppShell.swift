@@ -200,7 +200,7 @@ struct AppShell: View {
         Task {
             let ok: Bool
             if handoff.isUnifiedRoundtripRequest {
-                ok = await chatViewModel.ingestCrossDeviceRoundtripMessage(handoff, triggerReplyImmediately: true)
+                ok = await chatViewModel.ingestCrossDeviceRoundtripMessage(handoff, triggerReplyImmediately: false)
             } else {
                 ok = await chatViewModel.continueFromCrossDeviceHandoffInCurrentConversation(handoff)
             }
@@ -209,6 +209,9 @@ struct AppShell: View {
                 return
             }
             _ = await MacGatewayStore.shared.dismissIncomingHandoff(handoff)
+            if handoff.isUnifiedRoundtripRequest {
+                await MacGatewayStore.shared.resumePendingRoundtripsIfNeeded()
+            }
             MacGatewayStore.shared.composerExecutionTarget = .local
             if navigateToChat {
                 rootRouter.reset()
@@ -253,14 +256,10 @@ struct AppShell: View {
         store.macSlot?.activeIncomingHandoffAutoAcceptor = autoAcceptor
         let roundtripIngestor: @MainActor (IOSHandoffItem, Bool) async -> Bool = { [chatViewModel] handoff, triggerReplyImmediately in
             guard didBootstrapConversations else { return false }
-            let ok = await chatViewModel.ingestCrossDeviceRoundtripMessage(
+            return await chatViewModel.ingestCrossDeviceRoundtripMessage(
                 handoff,
                 triggerReplyImmediately: triggerReplyImmediately
             )
-            if ok {
-                MacGatewayStore.shared.composerExecutionTarget = .local
-            }
-            return ok
         }
         store.activeRoundtripMessageIngestor = roundtripIngestor
         store.macSlot?.activeRoundtripMessageIngestor = roundtripIngestor
@@ -316,6 +315,7 @@ struct AppShell: View {
                 return nil
             }
         }
+        store.macSlot?.activeCrossDeviceConversationExists = store.activeCrossDeviceConversationExists
         for slot in [store, store.mac] {
             for event in slot.cloudDialogueEvents {
                 slot.writeBackUnifiedDelegatedResultIfNeeded(for: event)
@@ -1109,6 +1109,10 @@ struct AppShell: View {
             IOSChatBackgroundGenerationCoordinator.shared.resumeDetachedResponsesIfNeeded()
             IOSChatBackgroundGenerationCoordinator.shared.resumeRecoverableJobsIfNeeded()
             finalizeStaleBackgroundJobsIfNeeded()
+            Task {
+                await MacGatewayStore.shared.resumePendingRoundtripsIfNeeded()
+                await MacGatewayStore.shared.macSlot?.resumePendingRoundtripsIfNeeded()
+            }
             consumePendingShareInboxIfAvailable()
         case .inactive:
             break
@@ -1432,7 +1436,7 @@ struct AppShell: View {
                     : gateway.allIncomingHandoffs.first(where: { $0.id == trimmedId })
                 if let targetHandoff {
                     let ok = targetHandoff.isUnifiedRoundtripRequest
-                        ? await chatViewModel.ingestCrossDeviceRoundtripMessage(targetHandoff, triggerReplyImmediately: true)
+                        ? await chatViewModel.ingestCrossDeviceRoundtripMessage(targetHandoff, triggerReplyImmediately: false)
                         : await chatViewModel.continueFromCrossDeviceHandoffInCurrentConversation(targetHandoff)
                     if ok {
                         _ = await gateway.dismissIncomingHandoff(targetHandoff)

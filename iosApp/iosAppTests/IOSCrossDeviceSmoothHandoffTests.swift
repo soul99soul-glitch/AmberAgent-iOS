@@ -376,6 +376,15 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         }
         XCTAssertEqual(
             ChatToolStepModel.crossDeviceActiveProgressTitle(
+                toolName: CrossDeviceToolNames.sendToDevice,
+                input: #"{"message":"你好"}"#,
+                solePeerName: "小米 15",
+                resolveDeviceName: lookup
+            ),
+            "正在发给 小米 15…"
+        )
+        XCTAssertEqual(
+            ChatToolStepModel.crossDeviceActiveProgressTitle(
                 toolName: CrossDeviceToolNames.deviceCall,
                 input: #"{"deviceId":"mac-1","tool":"mac_run_task"}"#,
                 resolveDeviceName: lookup
@@ -940,7 +949,13 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         bridgeWithCrossDevice.exposeToolNames(names: ["send_to_device", "device_list", "search_web"])
         var capturedToolNames: Set<String> = []
         var capturedSystemText = ""
-        let rtContext = ChatRoundtripReplyContext(roundtripId: "rt_e2e_001", sourceDeviceName: "小米 15")
+        let rtContext = ChatRoundtripReplyContext(
+            roundtripId: "rt_e2e_001", sourceDeviceName: "小米 15",
+            continuity: PendingCrossDeviceContinuityContext(
+                continuityId: "roundtrip:rt_e2e_001", sourceDeviceName: "小米 15",
+                sourcePlatform: "android", summary: "随本次来信附带的背景"
+            )
+        )
         let prep = ChatRunUploadPreparation(
             runId: "rt-run-1",
             conversationId: harness.conversationId,
@@ -951,6 +966,7 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
             suppressTools: false,
             excludedToolNames: ChatRoundtripReplyContext.excludedToolNames,
             crossDeviceRoundtripSystemPrompt: rtContext.systemPrompt,
+            crossDeviceRoundtripContinuity: rtContext.continuity,
             isCurrentRun: { true },
             onPreparedUpload: { _, effectiveParams, uploadMessages in
                 capturedToolNames = Set(effectiveParams.tools.map(\.name))
@@ -962,6 +978,7 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         XCTAssertTrue(capturedToolNames.contains("search_web"), "B-side roundtrip must retain normal local tools")
         XCTAssertTrue(capturedSystemText.contains("[internal:cross_device_roundtrip]"))
         XCTAssertTrue(capturedSystemText.contains("小米 15"))
+        XCTAssertTrue(capturedSystemText.contains("随本次来信附带的背景"))
 
         // 3. Terminal callback extracts final assistant prose and dispatches return_result once.
         let returnedPayloads = Mutex<[(IOSPendingRoundtripReply, IOSPendingRoundtripReply.State)]>([])
@@ -1011,6 +1028,95 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         )
         try await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(returnedPayloads.withLock { $0.count }, 1)
+    }
+
+    func testInterruptedRoundtripIntakeResumesInOriginalConversationAfterSelectionChanges() async throws {
+        let suite = "test.roundtrip.replay.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pending = IOSPendingRoundtripReplyStore(defaults: defaults)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let conversations = IOSConversationStore(baseDirectory: directory)
+        await conversations.bootstrap()
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(), autoGenerateResponses: false)
+        viewModel.conversationStore = conversations
+        viewModel.reloadFromStore()
+        let owner = try XCTUnwrap(viewModel.currentConversationId)
+
+        var handoff = makeTestHandoff(summary: "核对原会话")
+        handoff.roundtripId = "rt_test_interrupted_intake"
+        handoff.autoReturn = true
+        handoff.messages = [.init(role: "user", text: "核对原会话")]
+        handoff.continuity = nil
+        let accepted = await viewModel.ingestCrossDeviceRoundtripMessage(
+            handoff, triggerReplyImmediately: false, roundtripStore: pending
+        )
+        XCTAssertTrue(accepted)
+        let anchor = try XCTUnwrap(pending.record(for: handoff.resolvedRoundtripKey)?.anchorMessageId)
+        pending.transition(roundtripId: handoff.resolvedRoundtripKey) { $0.state = .persisting }
+        let selectedNewConversation = await viewModel.startNewConversation(reuseEmpty: false)
+        XCTAssertTrue(selectedNewConversation)
+        XCTAssertNotEqual(viewModel.currentConversationId, owner)
+
+        handoff.id = "handoff-replayed"
+        let replayed = await viewModel.ingestCrossDeviceRoundtripMessage(
+            handoff, triggerReplyImmediately: false, roundtripStore: pending
+        )
+        XCTAssertTrue(replayed)
+        XCTAssertTrue(viewModel.messages.isEmpty)
+        let saved = try await conversations.loadConversationForOrchestration(owner)
+        XCTAssertEqual(saved?.currentMessages.map { $0.toText() }, ["核对原会话"])
+        XCTAssertEqual(pending.record(for: handoff.resolvedRoundtripKey)?.state, .pendingReply)
+        XCTAssertEqual(pending.record(for: handoff.resolvedRoundtripKey)?.anchorMessageId, anchor)
+    }
+
+    func testFailedRoundtripReturnRetainsTerminalStateOnRetry() async throws {
+        let suite = "test.roundtrip.return-retry.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pending = IOSPendingRoundtripReplyStore(defaults: defaults)
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let record = IOSPendingRoundtripReply(
+            roundtripId: "rt_failed_retry", handoffId: "failed-handoff", conversationId: "local",
+            anchorMessageId: "anchor", sourceDeviceId: "paired-peer", sourceDeviceName: "Mac",
+            sourceConversationId: "origin", pairingDeviceId: "ios-self", state: .pendingReturn,
+            replyText: "已在 iPhone 取消这次回复。", createdAtMs: now, expiresAtMs: now + 900_000,
+            isFailureNotice: true
+        )
+        pending.upsert(record)
+        let attempts = Mutex(0)
+        let client = MacGatewayClient(
+            addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", token: "test",
+            transport: { request, _ in
+                let status = attempts.withLock { count in
+                    count += 1
+                    return count == 1 ? 503 : 201
+                }
+                let response = """
+                {"id":"returned","kind":"return_result","summary":"已取消","sourceDeviceId":"ios-self","sourceDeviceName":"iPhone","sourcePlatform":"ios","createdAtMs":1,"expiresAtMs":9999999999999}
+                """
+                return (Data(response.utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+            }
+        )
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        let first = await store.sendRoundtripReturnResult(
+            for: record, retryDelaysSeconds: [], roundtripStore: pending, clientOverride: client
+        )
+        XCTAssertFalse(first)
+        XCTAssertEqual(pending.record(for: record.roundtripId)?.state, .pendingReturn)
+        let retried = await store.sendRoundtripReturnResult(
+            for: record, retryDelaysSeconds: [], roundtripStore: pending, clientOverride: client
+        )
+        XCTAssertTrue(retried)
+        XCTAssertEqual(pending.record(for: record.roundtripId)?.state, .failed)
+        XCTAssertEqual(pending.record(for: record.roundtripId)?.returnAttempts, 2)
+        let duplicate = await store.sendRoundtripReturnResult(
+            for: record, retryDelaysSeconds: [], roundtripStore: pending, clientOverride: client
+        )
+        XCTAssertFalse(duplicate)
+        XCTAssertEqual(attempts.withLock { $0 }, 2)
     }
 
     func testASideReturnResultDeduplicatesByRoundtripIdAndTriggersZeroGeneration() async throws {

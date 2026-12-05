@@ -149,7 +149,9 @@ extension DesktopWorkspace {
             dialogueRunConversationIDs.remove(conversationID)
             dialogueWorkItemByConversation[conversationID] = nil
             agentTasks.unattendedConversations[conversationID] = nil
-            dispatchPendingHandoffAutoGreetIfIdle(for: conversationID)
+            if !dispatchNextPendingRoundtripIfIdle(for: conversationID) {
+                dispatchPendingHandoffAutoGreetIfIdle(for: conversationID)
+            }
             gatewayReporter?.runFinished(conversationID: conversationID, succeeded: succeeded,
                                          cancelled: coordinator.workItem(workItemId)?.lifecycle == .cancelled)
             drainNextBotDispatch(for: conversationID)

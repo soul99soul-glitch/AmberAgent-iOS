@@ -112,7 +112,7 @@ enum DesktopToolRegistry {
 
     static let sendToDeviceDeclaration = DesktopToolDeclaration(
         name: DesktopCrossDevicePhase2ToolNames.sendToDevice,
-        description: "所有「给另一台已配对设备（iPhone、小米、Mac、鸿蒙等）发消息、提问、交代事情或带背景接着聊」的唯一入口。消息直接进入对方当前对话流，对方 Amber 自动处理并回复，回复自动带回当前对话。",
+        description: "所有「给另一台已配对设备（iPhone、小米、Mac、鸿蒙等）发消息、提问、交代事情或带背景接着聊」的唯一入口。消息直接进入对方当前对话流，对方 Amber 自动处理并回复，回复自动带回当前对话。发送成功后简短确认并结束本轮，无需等待对方。",
         parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string","description":"目标设备 ID（来自 device_list）。若当前仅配对 1 台其他设备可省略自动选择；多台设备时请先查 device_list 填入精确 deviceId。"},"message":{"type":"string","description":"要发给目标设备 Amber 的明确消息、问题或任务指令（必填，直接进入对方对话流并触发对方自动回复，结果自动带回当前对话）。"},"includeContext":{"type":"boolean","description":"默认 false（只发 message，不带历史记录）。仅当用户明确要求把当前对话背景一起带过去接着聊时传 true。"},"attachmentIds":{"type":"array","items":{"type":"string"},"description":"可选：仅当用户明确要求顺带发送当前对话中的图片或文件时，传入对应附件 ID 或本地路径（最多 4 个）。"}},"required":["message"],"additionalProperties":false}"#,
         needsApproval: true
     )

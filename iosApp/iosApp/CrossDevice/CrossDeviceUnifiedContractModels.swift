@@ -606,6 +606,11 @@ enum CrossDeviceInboxCardHistory {
     }
 }
 
+enum CrossDeviceRoundtripAttachment {
+    // Relay metadata can arrive before the handoff that references the file.
+    static let relayText = "随跨端消息送达的附件"
+}
+
 enum CrossDeviceScreenRelay {
     private static let maxScreenshotBytes = 8 * 1_024 * 1_024
 

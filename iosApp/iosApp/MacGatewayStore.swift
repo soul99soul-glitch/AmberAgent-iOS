@@ -1648,7 +1648,7 @@ final class MacGatewayStore {
         do {
             let list = try await client.listRelayItems(since: 0, targetSelf: targetSelf)
             guard !Task.isCancelled, self.client === client else { return }
-            relayInboxItems = list.items
+            relayInboxItems = list.items.filter { $0.textPreview != CrossDeviceRoundtripAttachment.relayText }
             relayError = nil
         } catch {
             guard self.client === client, !forgetIfRevoked(error, for: client) else { return }

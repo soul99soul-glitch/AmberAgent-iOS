@@ -302,12 +302,15 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         let captured = item("opaque-shot", "frame.jpg")
         let shared = item("shared-photo", "screen-vacation.jpg")
         let items = [legacy, captured, shared]
+        var attachment = item("roundtrip-attachment", "attachment.jpg")
+        attachment.textPreview = CrossDeviceRoundtripAttachment.relayText
+        let relayItems = items + [attachment]
         let client = makeStubClient { request in
             switch request.url?.path {
             case "/v2/devices/xiaomi/calls":
                 return (200, Data(#"{"callId":"call-shot","status":"completed","result":{"screenshot":{"relayId":"opaque-shot","mimeType":"image/jpeg"}}}"#.utf8))
             case "/v2/cross-device/inbox":
-                let payload = try JSONEncoder().encode(items)
+                let payload = try JSONEncoder().encode(relayItems)
                 return (200, Data("{\"now\":\(now),\"approvals\":[],\"handoffs\":[],\"callReceipts\":[],\"relayItems\":\(String(decoding: payload, as: UTF8.self))}".utf8))
             default:
                 guard let item = items.first(where: { $0.id == request.url?.lastPathComponent }) else {
@@ -323,7 +326,7 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         store.client = client
         var cards: [String: CrossDeviceCard] = [:]
         store.activeCrossDeviceCardInserter = { card, _ in cards[card.cardId] = card; return true }
-        for (index, item) in [legacy, shared].enumerated() {
+        for (index, item) in [legacy, shared, attachment].enumerated() {
             let event = CrossDeviceEventEnvelope(eventSeq: Int64(index + 1), eventId: item.id, type: "relay.created",
                                                  occurredAtMs: now, conversationId: nil, payloadData: try JSONEncoder().encode(item))
             await store.handleCrossDeviceStreamEvent(event)

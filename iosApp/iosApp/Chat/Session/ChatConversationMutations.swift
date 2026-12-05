@@ -909,7 +909,8 @@ extension ChatViewModel {
         defer { acceptingHandoffIds.remove(inflightKey) }
 
         let dedupeKey = "roundtrip:in:\(key)"
-        if let existing = roundtripStore.record(for: key, nowMs: nowMs) {
+        let existing = roundtripStore.record(for: key, nowMs: nowMs)
+        if let existing, existing.state != .persisting {
             if existing.state == .pendingReply && triggerReplyImmediately {
                 await startOrEnqueueRoundtripReply(for: existing, roundtripStore: roundtripStore)
             } else if existing.state == .pendingReturn {
@@ -919,19 +920,46 @@ extension ChatViewModel {
             }
             return true
         }
-        if currentRun.state.messages.contains(where: { ChatCrossDeviceAttributionMetadata.dedupeKey(for: $0) == dedupeKey }) {
-            return true
+        let convUUID: KotlinUuid
+        if let existing {
+            guard let owner = KotlinUuid.companion.parseOrNull(uuidString: existing.conversationId) else { return false }
+            convUUID = owner
+        } else {
+            if currentConversationId == nil {
+                guard await startNewConversation(reuseEmpty: true) else { return false }
+            }
+            guard let currentConversationId else { return false }
+            convUUID = currentConversationId
         }
-
-        if currentConversationId == nil {
-            guard await startNewConversation(reuseEmpty: true) else { return false }
-        }
-        guard let convUUID = currentConversationId else { return false }
         let convId = convUUID.toHexDashString()
+        let targetState = runRegistry.current(for: convUUID).state
+        if !isCurrentConversation(convUUID), targetState.messages.isEmpty {
+            guard let saved = try? await conversationStore?.loadConversationForOrchestration(convUUID) else { return false }
+            targetState.messages = saved.currentMessages
+        }
         let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank ?? "另一台设备"
+        let existingMessage = targetState.messages.first {
+            ChatCrossDeviceAttributionMetadata.dedupeKey(for: $0) == dedupeKey
+        }
 
         // Best-effort download of attachments referenced by the incoming message (single failure never blocks prose).
         let slot = MacGatewayStore.shared.slot(for: handoff.endpointRole)
+        let messageId = existingMessage?.id
+            ?? existing.flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0.anchorMessageId) }
+            ?? KotlinUuid.companion.random()
+        if existing == nil {
+            // Keep the owner and anchor across a crash between the transcript write and the ready transition.
+            let intake = IOSPendingRoundtripReply(
+                roundtripId: key, handoffId: handoff.id, conversationId: convId,
+                anchorMessageId: messageId.toHexDashString(),
+                sourceDeviceId: handoff.sourceDeviceId, sourceDeviceName: sourceName,
+                sourceConversationId: handoff.resolvedConversationId ?? "",
+                endpointRole: handoff.endpointRole,
+                pairingDeviceId: handoff.pairingDeviceId ?? slot.connection?.deviceId ?? "",
+                state: .persisting, createdAtMs: nowMs, expiresAtMs: handoff.expiresAtMs
+            )
+            guard roundtripStore.insertIfAbsent(intake, nowMs: nowMs) else { return false }
+        }
         let client = slot.client
         var imageParts: [UIMessagePart.Image] = []
         var documentParts: [UIMessagePart.Document] = []
@@ -939,7 +967,7 @@ extension ChatViewModel {
         var cardAttachments: [CrossDeviceCardAttachment] = []
         var attachmentNotes: [String] = []
         let incomingAttachments = handoff.resolvedMessages.flatMap { $0.attachments ?? [] }
-        for reference in incomingAttachments.prefix(6) {
+        for reference in existingMessage == nil ? Array(incomingAttachments.prefix(4)) : [] {
             guard let client,
                   let item = try? await client.getRelayItem(id: reference.relayId),
                   let data = item.dataBase64.flatMap({ Data(base64Encoded: $0) }) ?? item.text.map({ Data($0.utf8) }),
@@ -991,7 +1019,8 @@ extension ChatViewModel {
         guard handoff.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return false }
 
         // Only attach the compact collapsible context bar and continuity context when sender passed `includeContext=true`.
-        if handoff.hasExplicitContextPayload {
+        var replyContinuity = existing?.continuity
+        if handoff.hasExplicitContextPayload && replyContinuity == nil {
             let rawTopic = (handoff.title ?? handoff.continuity?.topicTitle)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .nilIfBlank
@@ -1017,7 +1046,9 @@ extension ChatViewModel {
                     pendingTask: nil
                 )
             )
-            _ = await appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: convId)
+            if existingMessage == nil {
+                guard await appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: convId) else { return false }
+            }
 
             let activeContinuity = PendingCrossDeviceContinuityContext(
                 continuityId: "roundtrip:\(key)",
@@ -1036,6 +1067,7 @@ extension ChatViewModel {
                 autoGreeted: true
             )
             IOSCrossDeviceContinuityStore.shared.save(activeContinuity, for: convId)
+            replyContinuity = activeContinuity
         }
 
         let extractedBody = handoff.extractedIncomingRoundtripMessage
@@ -1044,47 +1076,24 @@ extension ChatViewModel {
             .joined(separator: "\n\n")
         let finalUserText = fullUserText.isEmpty ? "（来自 \(sourceName) 的消息）" : fullUserText
 
-        let incomingMessage = ChatCrossDeviceAttributionMetadata.makeIncomingUserMessage(
+        let incomingMessage = existingMessage ?? ChatCrossDeviceAttributionMetadata.makeIncomingUserMessage(
             dedupeKey: dedupeKey,
             text: finalUserText,
             sourceLabel: sourceName,
             images: imageParts,
-            documents: documentParts
+            documents: documentParts,
+            id: messageId
         )
         let anchorMessageId = ChatMessageProjector.messageId(for: incomingMessage)
-        currentRun.state.messages.append(incomingMessage)
-        if isCurrentConversation(convUUID) {
-            bumpMessageRevision(reason: .userAppend)
-        }
-        guard await persistMessages(state: currentRun.state) else {
-            currentRun.state.messages.removeAll { ChatMessageProjector.messageId(for: $0) == anchorMessageId }
-            if isCurrentConversation(convUUID) {
-                bumpMessageRevision(reason: .userAppend)
-            }
-            return false
-        }
-
-        let pendingRecord = IOSPendingRoundtripReply(
-            roundtripId: key,
-            handoffId: handoff.id,
-            conversationId: convId,
-            anchorMessageId: anchorMessageId,
-            sourceDeviceId: handoff.sourceDeviceId,
-            sourceDeviceName: sourceName,
-            sourceConversationId: handoff.resolvedConversationId ?? "",
-            endpointRole: handoff.endpointRole,
-            pairingDeviceId: handoff.pairingDeviceId ?? slot.connection?.deviceId ?? "",
-            state: .pendingReply,
-            replyText: nil,
-            replyAttachmentPaths: [],
-            returnAttempts: 0,
-            createdAtMs: nowMs,
-            expiresAtMs: handoff.expiresAtMs
-        )
-        roundtripStore.upsert(pendingRecord, nowMs: nowMs)
+        guard await persistMessages(state: targetState, appending: [incomingMessage]),
+              let ready = roundtripStore.transition(roundtripId: key, expectedStates: [.persisting], mutate: {
+                  $0.anchorMessageId = anchorMessageId
+                  $0.state = .pendingReply
+                  $0.continuity = replyContinuity
+              }) else { return false }
 
         if triggerReplyImmediately {
-            await startOrEnqueueRoundtripReply(for: pendingRecord, roundtripStore: roundtripStore)
+            await startOrEnqueueRoundtripReply(for: ready, roundtripStore: roundtripStore)
         }
         return true
     }
@@ -1127,6 +1136,16 @@ extension ChatViewModel {
            let saved = try? await conversationStore?.loadConversationForOrchestration(targetConvUUID) {
             targetRun.state.messages = saved.currentMessages
         }
+        guard let anchor = targetRun.state.messages.first(where: {
+            ChatMessageProjector.messageId(for: $0) == latest.anchorMessageId
+        }) else {
+            failUnstartedRoundtripReply(
+                ChatRoundtripReplyContext(roundtripId: latest.roundtripId, sourceDeviceName: latest.sourceDeviceName),
+                reason: "找不到收到的消息",
+                roundtripStore: roundtripStore
+            )
+            return
+        }
 
         // Single-start lock: transition `pending_reply` -> `replying` before launching LLM.
         guard let replying = roundtripStore.transition(
@@ -1138,10 +1157,7 @@ extension ChatViewModel {
             return
         }
 
-        let anchorText = targetRun.state.messages
-            .first(where: { ChatMessageProjector.messageId(for: $0) == replying.anchorMessageId })?
-            .toText()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let anchorText = anchor.toText().trimmingCharacters(in: .whitespacesAndNewlines)
         let digest = chatInputDigest(for: "roundtrip:\(replying.roundtripId)")
         generateResponse(
             inputDigest: digest,
@@ -1156,7 +1172,8 @@ extension ChatViewModel {
             handoffAutoGreetContinuityId: nil,
             roundtripReplyContext: ChatRoundtripReplyContext(
                 roundtripId: replying.roundtripId,
-                sourceDeviceName: replying.sourceDeviceName
+                sourceDeviceName: replying.sourceDeviceName,
+                continuity: replying.continuity
             )
         )
     }
@@ -1166,6 +1183,24 @@ extension ChatViewModel {
         roundtripStore: IOSPendingRoundtripReplyStore = .shared
     ) async {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        for interrupted in roundtripStore.allRecords(nowMs: nowMs)
+        where interrupted.state == .replying && interrupted.expiresAtMs > nowMs {
+            let owner = KotlinUuid.companion.parseOrNull(uuidString: interrupted.conversationId)
+            let hasActiveSlot = owner.flatMap { runRegistry.run(for: $0) }?.orderedSlots.contains {
+                !$0.isTerminal && $0.roundtripReplyContext?.roundtripId == interrupted.roundtripId
+            } == true
+            let hasBackgroundJob = owner.map {
+                IOSChatBackgroundGenerationCoordinator.shared.hasActiveJob(conversationId: $0)
+                    || IOSChatBackgroundGenerationCoordinator.shared.isWaitingForForegroundResume(conversationId: $0)
+            } == true
+            if !hasActiveSlot && !hasBackgroundJob {
+                failUnstartedRoundtripReply(
+                    ChatRoundtripReplyContext(roundtripId: interrupted.roundtripId, sourceDeviceName: interrupted.sourceDeviceName),
+                    reason: "应用关闭时回复中断",
+                    roundtripStore: roundtripStore
+                )
+            }
+        }
         for pending in roundtripStore.pendingReplies(nowMs: nowMs) {
             guard !Task.isCancelled else { return }
             await startOrEnqueueRoundtripReply(for: pending, roundtripStore: roundtripStore)
@@ -1176,6 +1211,7 @@ extension ChatViewModel {
         for conversationId: KotlinUuid,
         roundtripStore: IOSPendingRoundtripReplyStore = .shared
     ) {
+        guard UIApplication.shared.applicationState == .active else { return }
         let convKey = conversationId.toHexDashString().lowercased()
         guard var queue = pendingRoundtripReplyIdsByConversation[convKey], !queue.isEmpty else { return }
         let targetRun = runRegistry.current(for: conversationId)
@@ -1211,6 +1247,7 @@ extension ChatViewModel {
             expectedStates: [.pendingReply, .replying],
             mutate: { item in
                 item.replyText = failText
+                item.isFailureNotice = true
                 item.state = .pendingReturn
             }
         ) else { return }
@@ -1241,6 +1278,7 @@ extension ChatViewModel {
                 mutate: { item in
                     item.replyText = cancelText
                     item.replyAttachmentPaths = []
+                    item.isFailureNotice = true
                     item.state = .pendingReturn
                 }
             ) {
@@ -1322,7 +1360,9 @@ extension ChatViewModel {
             }?
             .toText()
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let shortReason = errorText.flatMap { String($0.prefix(80)).nilIfBlank } ?? "暂时无法生成回复"
+        let shortReason = errorText.flatMap {
+            String(IOSCredentialRedactor.redactCredentials($0).prefix(80)).nilIfBlank
+        } ?? "暂时无法生成回复"
         let failText = "\(deviceName) 暂时没能完成回复（\(shortReason)），你可以稍后再试。"
         if let updated = roundtripStore.transition(
             roundtripId: roundtrip.roundtripId,
@@ -1330,6 +1370,7 @@ extension ChatViewModel {
             mutate: { item in
                 item.replyText = failText
                 item.replyAttachmentPaths = []
+                item.isFailureNotice = true
                 item.state = .pendingReturn
             }
         ) {
@@ -1356,7 +1397,6 @@ extension ChatViewModel {
         Task { @MainActor in
             _ = await MacGatewayStore.shared.sendRoundtripReturnResult(
                 for: record,
-                markStateOnSuccess: markStateOnSuccess,
                 roundtripStore: roundtripStore
             )
         }

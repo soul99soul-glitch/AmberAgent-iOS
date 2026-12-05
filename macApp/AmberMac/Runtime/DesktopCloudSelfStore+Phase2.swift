@@ -278,7 +278,8 @@ extension DesktopCloudSelfStore {
             unifiedIncomingHandoffs.removeAll { $0.id == deleted.id }
 
         case "relay.created":
-            guard let item = try? decoder.decode(RelayItemMetadata.self, from: payloadData) else { return }
+            guard let item = try? decoder.decode(RelayItemMetadata.self, from: payloadData),
+                  item.textPreview != CrossDeviceRoundtripAttachment.relayText else { return }
             relayInboxItems = CrossDeviceInboxDeduplicator.mergeByKey(
                 incoming: [item],
                 existing: relayInboxItems,

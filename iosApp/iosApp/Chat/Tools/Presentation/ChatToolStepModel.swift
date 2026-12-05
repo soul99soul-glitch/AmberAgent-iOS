@@ -623,6 +623,7 @@ struct ChatToolStepModel: Identifiable {
     static func crossDeviceActiveProgressTitle(
         toolName: String,
         input: String,
+        solePeerName: String? = nil,
         resolveDeviceName: (String) -> String? = { _ in nil }
     ) -> String? {
         let args = subAgentArgs(from: input) ?? [:]
@@ -664,7 +665,8 @@ struct ChatToolStepModel: Identifiable {
         case IOSRelayToolCatalog.deviceListToolName:
             return Self.localized("正在查看在线设备…")
         case IOSRelayToolCatalog.sendToDeviceToolName:
-            return "正在发给 \(resolvedDevice)…"
+            let target = explicitDeviceId == nil ? (solePeerName ?? resolvedDevice) : resolvedDevice
+            return "正在发给 \(target)…"
         case IOSRelayToolCatalog.deviceCallToolName:
             let subTool = (optString("tool") ?? "").lowercased()
             switch subTool {

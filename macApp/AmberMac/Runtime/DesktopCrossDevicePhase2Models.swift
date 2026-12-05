@@ -288,6 +288,7 @@ struct DesktopPhase2HandoffCreateRequest: Codable, Equatable, Sendable {
 // MARK: - §4.2 Unified Cross-Device Roundtrip Persistence (`DesktopPendingRoundtripReply`)
 
 enum DesktopRoundtripReplyState: String, Codable, Equatable, Sendable {
+    case persisting
     case pendingReply = "pending_reply"
     case replying
     case pendingReturn = "pending_return"
@@ -318,6 +319,7 @@ struct DesktopPendingRoundtripReply: Codable, Equatable, Sendable {
     var updatedAtMs: Int64? = nil
     /// Distinguishes failure/cancellation notices (which settle into `.failed` once sent) from normal replies (`.returned`).
     var isFailureNotice: Bool = false
+    var continuity: DesktopContinuityContextRecord? = nil
 
     private static let storageKey = "desktop.crossDevice.pendingRoundtripReplies.v1"
     static let terminalRetentionMs: Int64 = 24 * 60 * 60 * 1_000
@@ -370,6 +372,7 @@ struct DesktopPendingRoundtripReply: Codable, Equatable, Sendable {
         var all = loadAll(from: defaults, nowMs: nowMs)
         guard var current = all[key] else { return nil }
         mutate(&current)
+        if current.state == .pendingReturn { current.continuity = nil }
         current.updatedAtMs = nowMs
         all[key] = current
         persist(all, to: defaults, nowMs: nowMs)

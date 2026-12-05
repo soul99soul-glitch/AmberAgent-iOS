@@ -65,7 +65,7 @@ import Observation
                     names[device.deviceId] = trimmed
                 }
             }
-            DesktopToolActivity.updateKnownDeviceNames(names)
+            DesktopToolActivity.updateKnownDeviceNames(names, localDeviceID: connection?.deviceId)
         }
     }
     /// Wave 2 Approve Anywhere, Live Presence, Unified Sync, Remote Screen Peek & Handoff state.

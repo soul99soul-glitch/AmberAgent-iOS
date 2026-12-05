@@ -203,7 +203,8 @@ final class ChatKernelRunHost {
         transientInternalUserPrompt: String? = nil,
         suppressTools: Bool = false,
         excludedToolNames: Set<String> = [],
-        crossDeviceRoundtripSystemPrompt: String? = nil
+        crossDeviceRoundtripSystemPrompt: String? = nil,
+        crossDeviceRoundtripContinuity: PendingCrossDeviceContinuityContext? = nil
     ) {
         if isRunning {
             cancel()
@@ -259,6 +260,7 @@ final class ChatKernelRunHost {
             suppressTools: suppressTools,
             excludedToolNames: excludedToolNames,
             crossDeviceRoundtripSystemPrompt: crossDeviceRoundtripSystemPrompt,
+            crossDeviceRoundtripContinuity: crossDeviceRoundtripContinuity,
             isCurrentRun: { [weak self] in self?.currentRunId == runId },
             onPreparedUpload: { [weak self] provider, effectiveParams, messages in
                 try self?.refreshBackgroundHandoff(
@@ -819,7 +821,9 @@ final class ChatKernelRunHost {
         honorKeepAliveLease: Bool = false
     ) -> Bool {
         if honorKeepAliveLease && bindings.hasLiveVoiceConsumer() { return false }
+        // This host owns the roundtrip terminal callback. The detached worker has no return address.
         guard !externallyManagedBackgroundExecution,
+              uploadPreparation?.crossDeviceRoundtripSystemPrompt == nil,
               let runId = currentRunId,
               cancelCause == nil,
               !didFinalizeTerminal,
@@ -923,6 +927,7 @@ final class ChatKernelRunHost {
     @discardableResult
     private func detachDurableResponse(runId: String) -> Bool {
         guard currentRunId == runId,
+              uploadPreparation?.crossDeviceRoundtripSystemPrompt == nil,
               cancelCause == nil,
               !didFinalizeTerminal,
               durableResponseSession?.canDetach(handoff: backgroundHandoff) == true,

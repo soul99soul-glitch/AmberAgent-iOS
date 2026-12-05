@@ -10,7 +10,7 @@ import Foundation
         do {
             let response = try await client.listRelayItems(since: 0, targetSelf: targetSelf)
             guard self.client === client else { return }
-            relayInboxItems = response.items
+            relayInboxItems = response.items.filter { $0.textPreview != CrossDeviceRoundtripAttachment.relayText }
             relayError = nil
         } catch {
             guard self.client === client, !forgetIfRevoked(error) else { return }
@@ -441,7 +441,8 @@ import Foundation
                     let expanded = (ref as NSString).expandingTildeInPath
                     if FileManager.default.fileExists(atPath: expanded) {
                         let url = URL(fileURLWithPath: expanded)
-                        if let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= RelayStore.maxItemBytes {
+                        if let data = try? Data(contentsOf: url), !data.isEmpty,
+                           Int64(data.count + CrossDeviceRoundtripAttachment.relayText.utf8.count) <= RelayStore.maxItemBytes {
                             let filename = url.lastPathComponent
                             let mimeType = Self.mimeTypeForFilename(filename)
                             let kind = mimeType.lowercased().hasPrefix("image/") ? "image" : "file"
@@ -451,6 +452,7 @@ import Foundation
                                     targetDeviceId: targetDevice.deviceId,
                                     mimeType: mimeType,
                                     filename: filename,
+                                    text: CrossDeviceRoundtripAttachment.relayText,
                                     dataBase64: data.base64EncodedString(),
                                     ttlSeconds: RelayStore.defaultTTLSeconds
                                 )

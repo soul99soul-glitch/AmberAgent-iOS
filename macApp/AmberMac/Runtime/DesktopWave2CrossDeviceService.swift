@@ -1105,8 +1105,9 @@ extension DesktopCloudSelfStore {
                 isRetained: { $0.expiresAtMs > response.now },
                 orderBy: { $0.createdAtMs > $1.createdAtMs }
             )
+            let quickTransfers = response.relayItems.filter { $0.textPreview != CrossDeviceRoundtripAttachment.relayText }
             relayInboxItems = CrossDeviceInboxDeduplicator.mergeByKey(
-                incoming: response.relayItems,
+                incoming: quickTransfers,
                 existing: relayInboxItems,
                 key: \.id,
                 isRetained: { $0.expiresAtMs > response.now },
@@ -1177,7 +1178,7 @@ extension DesktopCloudSelfStore {
                         cardsSaved = false
                     }
                 }
-                for item in response.relayItems where item.kind == "file" || item.kind == "image" {
+                for item in quickTransfers where item.kind == "file" || item.kind == "image" {
                     let cardId = "file:in:\(item.id)"
                     let latestHistory = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: response.now)
                     guard cardHistory[cardId] == nil, latestHistory[cardId] == nil,

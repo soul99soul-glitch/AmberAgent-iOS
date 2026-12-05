@@ -521,7 +521,8 @@ extension MacGatewayStore {
             incomingHandoffs.removeAll { $0.id == deleted.id }
 
         case "relay.created":
-            guard let item = try? decoder.decode(IOSRelayItemMetadata.self, from: envelope.payloadData) else { return }
+            guard let item = try? decoder.decode(IOSRelayItemMetadata.self, from: envelope.payloadData),
+                  item.textPreview != CrossDeviceRoundtripAttachment.relayText else { return }
             relayInboxItems = CrossDeviceInboxDeduplicator.mergeByID(
                 incoming: [item],
                 existing: relayInboxItems,
@@ -752,7 +753,7 @@ extension MacGatewayStore {
         var bodyParts: [String] = []
         let primaryText = detailLines.isEmpty ? summaryText : detailLines.joined(separator: "\n\n")
         if !primaryText.isEmpty {
-            bodyParts.append(Self.isStructuredCrossDeviceResult(primaryText)
+            bodyParts.append(item.roundtripId == nil && Self.isStructuredCrossDeviceResult(primaryText)
                 ? ChatToolDetailSheet.humanizedOutputSummary(toolName: CrossDeviceToolNames.handoffToDevice, rawOutput: primaryText, failureReason: nil)
                 : primaryText)
         }

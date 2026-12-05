@@ -26,6 +26,7 @@ struct ChatLocalTaskFollowup: Identifiable, Equatable, Sendable {
 struct ChatRoundtripReplyContext: Equatable, Sendable {
     let roundtripId: String
     let sourceDeviceName: String
+    var continuity: PendingCrossDeviceContinuityContext? = nil
 
     static let excludedToolNames: Set<String> = [
         CrossDeviceToolNames.sendToDevice,
@@ -708,7 +709,8 @@ extension ChatViewModel {
             transientInternalUserPrompt: slot.transientInternalUserPrompt,
             suppressTools: slot.suppressTools,
             excludedToolNames: slot.roundtripReplyContext != nil ? ChatRoundtripReplyContext.excludedToolNames : [],
-            crossDeviceRoundtripSystemPrompt: slot.roundtripReplyContext?.systemPrompt
+            crossDeviceRoundtripSystemPrompt: slot.roundtripReplyContext?.systemPrompt,
+            crossDeviceRoundtripContinuity: slot.roundtripReplyContext?.continuity
         )
         if let actualRunId = host.currentRunId, !actualRunId.isEmpty {
             ChatBotCollaborationRunner.shared.rebindQueuedTurn(from: slot.runId, to: actualRunId)

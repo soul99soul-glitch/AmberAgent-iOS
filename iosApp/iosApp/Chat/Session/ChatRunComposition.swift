@@ -443,9 +443,15 @@ extension ChatViewModel {
                 isForegroundRouterRun: { !state.isOrchestratedChild },
                 recordTaskToolActivity: { [weak self, weak taskSlot] name, input in
                     guard let self, let taskSlot, !taskSlot.isTerminal else { return }
+                    let solePeerName: String? = if name == CrossDeviceToolNames.sendToDevice {
+                        MacGatewayStore.shared.solePairedPeerName
+                    } else {
+                        nil
+                    }
                     let title = ChatToolStepModel.crossDeviceActiveProgressTitle(
                         toolName: name,
                         input: input,
+                        solePeerName: solePeerName,
                         resolveDeviceName: { id in
                             MacGatewayStore.shared.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
                         }

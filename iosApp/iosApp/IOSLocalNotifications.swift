@@ -875,12 +875,11 @@ final class AmberAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency U
         guard userInfo["type"] as? String == "handoff" else { return .noData }
         let gateway = MacGatewayStore.shared
         gateway.restorePairingIfNeeded()
-        let previous = gateway.incomingHandoffs
         // §4.3: Background APNs wake persists incoming roundtrip messages (`pending_reply`) and ACKs cloud
         // without launching LLM generation under strict iOS background suspension budgets.
         let isForeground = application.applicationState == .active
-        await gateway.refreshIncomingHandoffs(allowAutoReply: isForeground)
-        return gateway.incomingHandoffs == previous ? .noData : .newData
+        let updated = await gateway.refreshIncomingHandoffs(allowAutoReply: isForeground)
+        return updated ? .newData : .noData
     }
 
     func handleWillPresent(
