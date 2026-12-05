@@ -1169,4 +1169,99 @@ final class ChatStreamingScrollPerfTests: ChatNativeTimelineReplayTestCase {
 
         viewModel.generationActiveOverrideForTesting = nil
     }
+
+    /// Task B 验收用例：2,468 条消息切换会话时，首帧同步 display-facts 准备量仅覆盖首屏+尾部，
+    /// 轻量 ID 索引保留历史定位与引用跳转能力，且翻页加载更早消息时按页补齐显示数据。
+    func testConversationSwitchedPreparesOnlyInitialWindowAndPreservesAnchorIndex() async throws {
+        let harness = try await makeFullChatViewHarness(turns: 10, artifactTurns: 2)
+        defer { harness.cleanup() }
+
+        let conversations = harness.conversations
+        let viewModel = harness.viewModel
+
+        let targetID = KotlinUuid.companion.random()
+        let ensuredConv = await conversations.ensureConversation(id: targetID, title: "2468-条大对话")
+        let targetConv = try XCTUnwrap(ensuredConv)
+        let longHistory = makeProductionLongHistory(turns: 1234, artifactTurns: 60) // 2,468 messages
+        _ = await conversations.save(messages: longHistory, to: targetConv.id)
+        let earlyTargetIndex = 200
+        let earlyTargetID = ChatMessageProjector.messageId(for: longHistory[earlyTargetIndex])
+
+        ChatRenderProbe.reset()
+        ChatRenderProbe.enabled = true
+        let wall0 = CACurrentMediaTime()
+        let cpu0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        await conversations.selectConversation(id: targetConv.id)
+        let selectCpuMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu0) / 1_000_000.0
+        let selectWallMs = (CACurrentMediaTime() - wall0) * 1000.0
+        XCTAssertTrue(pumpUntil(timeout: 5.0) { viewModel.messages.count == 2468 })
+        pump(seconds: 0.25)
+        let firstFrameCpuMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu0) / 1_000_000.0
+        let firstFrameWallMs = (CACurrentMediaTime() - wall0) * 1000.0
+        let switchCounts = ChatRenderProbe.counts
+        ChatRenderProbe.enabled = false
+
+        let displayVisits = switchCounts["display-facts:visit"]?.values.reduce(0, +) ?? 0
+        let targetIDs = Set(longHistory.map(ChatMessageProjector.messageId(for:)))
+        let targetRowsMounted = (switchCounts["row"] ?? [:]).filter { targetIDs.contains($0.key) }.count
+        let loadEarlierCount = switchCounts["scroll:load-earlier"]?.values.reduce(0, +) ?? 0
+        print("[PERF-B-SWITCH-PROBES] \(allProbesSummary(counts: switchCounts, totalUpdates: 1))")
+        print(String(
+            format: "[PERF-B-SWITCH-2468] messages=%d displayVisits=%d targetRowsMounted=%d loadEarlier=%d selectCpu=%.2fms selectWall=%.2fms firstFrameCpu=%.2fms firstFrameWall=%.2fms",
+            viewModel.messages.count, displayVisits, targetRowsMounted, loadEarlierCount,
+            selectCpuMs, selectWallMs, firstFrameCpuMs, firstFrameWallMs
+        ))
+
+        XCTAssertEqual(viewModel.messages.count, 2468)
+        // Cold start / conversation switch must only prepare and mount initial page + active tail, never all 2,468 rows.
+        XCTAssertLessThanOrEqual(
+            displayVisits,
+            NativeChatTimelineView.historyPageSize + 4,
+            "conversationSwitched must prepare only the first-screen + tail window"
+        )
+        XCTAssertLessThanOrEqual(
+            targetRowsMounted,
+            NativeChatTimelineView.historyPageSize,
+            "conversationSwitched must mount only the initial history window, not all 2,468 rows"
+        )
+
+        // Also benchmark pure prepareDisplayTextsForWindowReset on 2,468 messages directly.
+        let benchCache = NativeTimelineProjectionCache()
+        ChatRenderProbe.reset()
+        ChatRenderProbe.enabled = true
+        let prepCpu0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        benchCache.prepareDisplayTextsForWindowReset(messages: viewModel.messages)
+        let prepCpuMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - prepCpu0) / 1_000_000.0
+        let prepVisits = ChatRenderProbe.counts["display-facts:visit"]?.values.reduce(0, +) ?? 0
+        ChatRenderProbe.enabled = false
+        print(String(format: "[PERF-B-PREP-ONLY-2468] prepVisits=%d prepCpu=%.2fms", prepVisits, prepCpuMs))
+        XCTAssertEqual(prepVisits, NativeChatTimelineView.historyPageSize)
+
+        // Lightweight ID index must still locate unloaded historical messages (index 200) without full display prep.
+        ChatRenderProbe.reset()
+        ChatRenderProbe.enabled = true
+        let resolvedIndex = viewModel.timelineUpdates.projectionCache.messageIndex(
+            for: earlyTargetID,
+            in: viewModel.messages
+        )
+        let indexLookupVisits = ChatRenderProbe.counts["display-facts:visit"]?.values.reduce(0, +) ?? 0
+        ChatRenderProbe.enabled = false
+        XCTAssertEqual(resolvedIndex, earlyTargetIndex, "Lightweight ID index must locate historical message by ID")
+        XCTAssertEqual(indexLookupVisits, 0, "Lightweight ID lookup must not trigger display-facts preparation")
+
+        // Paging path prepares only the newly revealed history page.
+        ChatRenderProbe.reset()
+        ChatRenderProbe.enabled = true
+        let pageEnd = max(0, viewModel.messages.count - NativeChatTimelineView.historyPageSize)
+        let pageStart = max(0, pageEnd - NativeChatTimelineView.historyPageSize)
+        viewModel.timelineUpdates.projectionCache.prepareDisplayTexts(
+            messages: viewModel.messages,
+            from: pageStart,
+            through: pageEnd
+        )
+        let pageVisits = ChatRenderProbe.counts["display-facts:visit"]?.values.reduce(0, +) ?? 0
+        ChatRenderProbe.enabled = false
+        print("[PERF-B-PAGE] range=\(pageStart)..<\(pageEnd) pageVisits=\(pageVisits)")
+        XCTAssertEqual(pageVisits, pageEnd - pageStart, "History paging must prepare only the newly revealed slice")
+    }
 }

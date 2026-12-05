@@ -929,7 +929,7 @@ enum NativeTimelineProjector {
         splitMessageIndex: Int,
         commonUnchangedPrefixCount: Int,
         messages: [UIMessage],
-        orderedFacts: [NativeTimelineMessageFacts],
+        orderedFacts: [NativeTimelineMessageFacts?],
         factsByObjectID: [ObjectIdentifier: NativeTimelineMessageFacts],
         event: ChatEvent,
         isGenerationActive: Bool,
@@ -949,13 +949,20 @@ enum NativeTimelineProjector {
         expandedPhoneToolGroupIDs: Set<String>
     ) -> NativeTimelineProjection {
         let shouldIncludePendingAssistant = includePendingAssistant ?? false
-        let lastMessageID = orderedFacts.last?.messageId
+        func resolvedFacts(at index: Int) -> NativeTimelineMessageFacts {
+            if let existing = orderedFacts[index] {
+                return existing
+            }
+            let message = messages[index]
+            return factsByObjectID[ObjectIdentifier(message)] ?? NativeTimelineMessageFacts(message: message, index: index)
+        }
+        let lastMessageID = messages.isEmpty ? nil : resolvedFacts(at: messages.count - 1).messageId
         let eventForRows: ChatEvent = event == .assistantStreamDelta && !liveTaskTailIDs.isEmpty &&
             lastMessageID.map({ !liveTaskTailIDs.contains($0) }) == true ? .toolResultAppended : event
 
         var lastVisibleIndex: Int?
-        for index in orderedFacts.indices.reversed() {
-            if orderedFacts[index].isVisibleInTimeline {
+        for index in stride(from: messages.count - 1, through: 0, by: -1) {
+            if resolvedFacts(at: index).isVisibleInTimeline {
                 lastVisibleIndex = index
                 break
             }
@@ -978,7 +985,7 @@ enum NativeTimelineProjector {
         var hasVisibleAssistantInTurn = false
 
         for index in splitMessageIndex ..< messages.count {
-            let messageFacts = orderedFacts[index]
+            let messageFacts = resolvedFacts(at: index)
             guard messageFacts.isVisibleInTimeline else { continue }
             visibleMessageCount += 1
 
@@ -1053,7 +1060,7 @@ enum NativeTimelineProjector {
                 in: messages,
                 isAssistantContinuation: chatEntry.isAssistantContinuation,
                 variantInfoProvider: variantInfoProvider,
-                factsAt: { orderedFacts[$0] }
+                factsAt: resolvedFacts
             )
             let projected = nativeMessageEntry(
                 for: chatEntry,
