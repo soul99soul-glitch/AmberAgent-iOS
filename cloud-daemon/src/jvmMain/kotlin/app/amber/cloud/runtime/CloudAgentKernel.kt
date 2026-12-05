@@ -574,8 +574,13 @@ class CloudAgentKernel(
             onReply = { conversationId, text -> routerIngress.recordReply(conversationId, text) },
             onEventsHandled = { events, replies -> nativeDialogue.handled(events, replies) },
             onEventsHandledWithPrivacy = { events, replies, decision ->
-                nativeDialogue.handled(events, replies, containsPrivateDeviceData = decision.containsPrivateDeviceData,
-                    mailConsentReceipt = decision.mailConsentReceipt)
+                nativeDialogue.handled(
+                    events,
+                    replies,
+                    containsPrivateDeviceData = decision.containsPrivateDeviceData,
+                    mailConsentReceipt = decision.mailConsentReceipt,
+                    historyDeviceId = decision.historyDeviceId,
+                )
             },
             agentCoordinator = AgentRouterCoordinator(orchestrationKernel, agentRegistry, agentRouting) { text, conversationId, agentId ->
                 if (conversationStorage.loadConversation(Uuid.parse(conversationId))?.memoryMode == ConversationMemoryMode.ENABLED) {

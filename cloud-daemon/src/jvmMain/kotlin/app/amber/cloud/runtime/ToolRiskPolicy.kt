@@ -38,6 +38,12 @@ object ToolRiskPolicy {
         "local_mail_delta",
     )
 
+    val P3_PRIVATE_HISTORY_TOOLS = setOf(
+        "local_history_search",
+    )
+
+    val P3_PRIVATE_DATA_TOOLS = P3_PERSONAL_MAIL_TOOLS + P3_PRIVATE_HISTORY_TOOLS
+
     val P3_VIRTUAL_SCREEN_TOOLS = setOf(
         "android_virtual_screen_screenshot",
         "android_virtual_screen_run",

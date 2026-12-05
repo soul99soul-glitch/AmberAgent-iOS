@@ -404,7 +404,7 @@ class CloudGatewayState(
             CrossDeviceEventBus.EVENT_DIALOGUE_EVENT -> {
                 val id = text("dialogueEventId") ?: text("id") ?: return null
                 val item = dialogueEventById?.invoke(id)?.takeIf { it.isVisibleTo(device.id) } ?: return null
-                compactJson.encodeToJsonElement(DialogueEvent.serializer(), item.copy(mailConsentReceipt = null))
+                compactJson.encodeToJsonElement(DialogueEvent.serializer(), item.copy(mailConsentReceipt = null, historyDeviceId = null))
             }
             CrossDeviceEventBus.EVENT_LAN_TICKET_ISSUED -> event.payload.takeIf {
                 val expiresAt = (fields?.get("expiresAtMs") as? JsonPrimitive)?.longOrNull ?: return null

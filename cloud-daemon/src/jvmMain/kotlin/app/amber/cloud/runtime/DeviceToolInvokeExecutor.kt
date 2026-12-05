@@ -37,11 +37,16 @@ private const val CONNECTED_DEVICES_OPEN_TAG = "<connected-devices>"
 
 /**
  * Per-turn privacy state shared across tool calls within a single Router turn.
- * Once a personal mail tool is accessed, automatic memory writes, conversation tagging,
- * commitment extraction, and cross-channel/IM fanout are blocked for that turn.
+ * Once a personal mail or local history tool is accessed, automatic memory writes, conversation
+ * tagging, commitment extraction, and cross-channel/IM fanout are blocked for that turn.
  */
 class TurnPrivacyState(privateSource: Boolean = false, val mailDestination: String? = null) {
     val usedPrivateMailSource = AtomicBoolean(privateSource)
+    val usedPrivateHistorySource = AtomicBoolean(false)
+    @Volatile var historyDeviceId: String? = null
+        private set
+    val usedPrivateDeviceData: Boolean
+        get() = usedPrivateMailSource.get() || usedPrivateHistorySource.get()
     private val mailReadCount = AtomicInteger(0)
     @Volatile var mailSource: Pair<String, String>? = null
         private set
@@ -55,6 +60,11 @@ class TurnPrivacyState(privateSource: Boolean = false, val mailDestination: Stri
 
     fun markPrivateMailAccessed() {
         usedPrivateMailSource.set(true)
+    }
+
+    fun markPrivateHistoryAccessed(deviceId: String? = null) {
+        usedPrivateHistorySource.set(true)
+        if (deviceId != null) historyDeviceId = deviceId
     }
 
     fun tryConsumeMailReadSlot(maxPerTurn: Int = DeviceToolInvokeExecutor.MAX_MAIL_READS_PER_TURN): Boolean {
@@ -177,7 +187,7 @@ class DeviceToolInvokeExecutor(
             for (dev in paired) {
                 val cap = capsById[dev.id]
                 val enabledTools = cap?.tools
-                    ?.filter { it !in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS && DeviceToolMailbox.isToolConsentSatisfied(it, cap.consent) }
+                    ?.filter { it !in ToolRiskPolicy.P3_PRIVATE_DATA_TOOLS && DeviceToolMailbox.isToolConsentSatisfied(it, cap.consent) }
                     .orEmpty()
                 add(
                     buildJsonObject {
@@ -214,6 +224,10 @@ class DeviceToolInvokeExecutor(
         if (toolName in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS) {
             gatewayState.recordAudit("device-call", mapOf("tool" to toolName, "device" to deviceId, "status" to "forbidden_mail_tool"))
             return errorResponse("device_tool_forbidden", "私人邮件能力不支持通过 device_call 或云端 Worker 调用", deviceId = deviceId)
+        }
+        if (toolName in ToolRiskPolicy.P3_PRIVATE_HISTORY_TOOLS) {
+            gatewayState.recordAudit("device-call", mapOf("tool" to toolName, "device" to deviceId, "status" to "forbidden_private_history_tool"))
+            return errorResponse("device_tool_forbidden", "本机历史检索仅支持主人原生私聊会话通过私密通道调用，不支持 device_call 或云端 Worker 调用", deviceId = deviceId)
         }
         if (toolName !in ToolRiskPolicy.P3_CLIENT_CALLABLE_TOOLS) {
             gatewayState.recordAudit("device-call", mapOf("tool" to toolName, "device" to deviceId, "status" to "device_unsupported"))
@@ -412,9 +426,14 @@ class DeviceToolInvokeExecutor(
         }
 
         val isMailTool = toolName in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS
+        val isHistoryTool = toolName in ToolRiskPolicy.P3_PRIVATE_HISTORY_TOOLS
         if (isMailTool && !turnAuth.nativePrivateOwnerTurn) {
             gatewayState.recordAudit("device-call", mapOf("tool" to toolName, "status" to "forbidden_non_native"))
             return errorResponse("device_tool_forbidden", "私人邮件查询仅限已认证主人的原生私聊会话")
+        }
+        if (isHistoryTool && !turnAuth.nativePrivateOwnerTurn) {
+            gatewayState.recordAudit("device-call", mapOf("tool" to toolName, "status" to "forbidden_non_native"))
+            return errorResponse("device_tool_forbidden", "本机历史检索仅限已认证主人的原生私聊会话")
         }
 
         val deviceArg = rawArgs["targetDeviceId"] ?: rawArgs["device"]
@@ -447,6 +466,10 @@ class DeviceToolInvokeExecutor(
                     return errorResponse("mail_read_limit_exceeded", "单轮对话最多读取 $MAX_MAIL_READS_PER_TURN 封邮件摘录")
                 }
             }
+        } else if (isHistoryTool) {
+            // H-06: Mark private history access BEFORE dispatching so results stay audience-scoped and
+            // excluded from auto memory extraction/tagging/IM fanout, without adding mail account/credential checks.
+            turnAuth.turnPrivacyState.markPrivateHistoryAccessed()
         }
 
         val pairedDevices = runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList())
@@ -454,7 +477,11 @@ class DeviceToolInvokeExecutor(
         if (pinned != null && requestedDevice != "auto" && requestedDevice != pinned.first) {
             return errorResponse("device_denied", "本轮邮件查询已绑定其他设备")
         }
-        val target = pinned?.first ?: requestedDevice
+        val historyDevice = turnAuth.turnPrivacyState.historyDeviceId.takeIf { isHistoryTool }
+        if (historyDevice != null && requestedDevice != "auto" && requestedDevice != historyDevice) {
+            return errorResponse("device_denied", "本轮历史查询已绑定其他设备")
+        }
+        val target = historyDevice ?: pinned?.first ?: requestedDevice
         val fallbackDevices = if (targetPlatform == null) pairedDevices
             else pairedDevices.filter { it.platform.trim().equals(targetPlatform, ignoreCase = true) }
         return when (val selection = mailbox.selectTargetDevice(target, toolName, pairedDevices, pinned?.second, targetPlatform = targetPlatform)) {
@@ -490,6 +517,7 @@ class DeviceToolInvokeExecutor(
                         !turnAuth.turnPrivacyState.pinMailSource(selection.deviceId, selection.accountBinding))) {
                     return errorResponse("device_denied", "本轮邮件查询的账号绑定已变化")
                 }
+                if (isHistoryTool) turnAuth.turnPrivacyState.markPrivateHistoryAccessed(selection.deviceId)
                 val defaultTimeout = if (toolName in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS) {
                     val requestedSec = validatedArgs["timeoutSeconds"]?.jsonPrimitive?.longOrNull
                     requestedSec?.let { it * 1_000L } ?: DeviceToolMailbox.DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS
@@ -597,7 +625,7 @@ class DeviceToolInvokeExecutor(
             put("source", "live")
             put("capturedAtMs", effectiveCapturedAt)
             put("truncated", truncated)
-            put("privateData", toolName in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS)
+            put("privateData", toolName in ToolRiskPolicy.P3_PRIVATE_DATA_TOOLS)
             put("untrusted_device_data", fenced)
         }
     }

@@ -259,11 +259,11 @@ class CloudToolRegistry(
 
         if (toolName == "memory_write") {
             val turnAuth = kotlinx.coroutines.currentCoroutineContext()[app.amber.cloud.orchestration.RouterTurnAuthContext]
-            if (turnAuth?.turnPrivacyState?.usedPrivateMailSource?.get() == true) {
+            if (turnAuth?.turnPrivacyState?.usedPrivateDeviceData == true) {
                 return buildJsonObject {
                     put("ok", false)
                     put("error", "private_source_memory_write_forbidden")
-                    put("message", "包含私人邮件来源的轮次禁止自动写入长期记忆")
+                    put("message", "包含私人设备数据来源的轮次禁止自动写入长期记忆")
                 }
             }
         }

@@ -171,6 +171,7 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
             replyTo = resolvedReplyTo,
             privateAudienceOnly = privateQuote,
             mailConsentReceipt = quoteTarget?.mailConsentReceipt.takeIf { privateQuote },
+            historyDeviceId = quoteTarget?.historyDeviceId.takeIf { privateQuote },
         )
         val (accepted, replayed) = events.accept(input, fp, prepare = { pending ->
             pending.copy(attachments = resolveAttachments(device, attachments))
@@ -343,6 +344,7 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         replies: List<String>,
         containsPrivateDeviceData: Boolean = false,
         mailConsentReceipt: String? = null,
+        historyDeviceId: String? = null,
     ) {
         triggers.mapNotNull {it.sourceMessageId?.removePrefix("native:")}.forEach {id->
             events.pending("message").firstOrNull {it.id==id}?.let {
@@ -360,7 +362,14 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
                             persistReply("reply:${it.id}:$n", text)
                         }
                     }
-                    events.routerResult(it, visible, privateAudienceOnly = privateReply, mailConsentReceipt = mailConsentReceipt);enqueued.remove(id)
+                    events.routerResult(
+                        it,
+                        visible,
+                        privateAudienceOnly = privateReply,
+                        mailConsentReceipt = mailConsentReceipt,
+                        historyDeviceId = historyDeviceId,
+                    )
+                    enqueued.remove(id)
                     val state = feedback[id]
                     if (visible.isNotEmpty() && state != null) {
                         state.draftJob?.cancel()
