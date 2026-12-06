@@ -288,13 +288,13 @@ class CrossDeviceContractP0Test {
             client.put("/v2/devices/self/capabilities") {
                 bearerAuth(harmony.token)
                 contentType(ContentType.Application.Json)
-                setBody("""{"protocol":"device-tool/1","tools":["device_status"],"consent":{"deviceStatus":true}}""")
+                setBody("""{"protocol":"device-tool/1","tools":["device_clipboard_read"],"consent":{"clipboard":true}}""")
             }
             client.get("/v2/devices/self/calls?wait=0") { bearerAuth(harmony.token) }
             val fanOut = client.post("/v2/devices/${harmony.deviceId}/calls") {
                 bearerAuth(ios.token)
                 contentType(ContentType.Application.Json)
-                setBody("""{"tool":"device_status","arguments":{}}""")
+                setBody("""{"tool":"device_clipboard_read","arguments":{}}""")
             }
             assertEquals("rate_limited", json.decodeFromString<ClientDeviceCallResponse>(fanOut.bodyAsText()).error?.code)
 

@@ -215,11 +215,23 @@ class DeviceToolMailbox(
         val completion: CompletableDeferred<DeviceInvokeOutcome> = CompletableDeferred(),
     )
 
+    private enum class RateLimitBucket(val maxCallsPerMinute: Int) {
+        DEFAULT(MAX_CALLS_PER_MINUTE),
+        INTERACTIVE_VIRTUAL_SCREEN(INTERACTIVE_VIRTUAL_SCREEN_MAX_CALLS_PER_MINUTE),
+    }
+
     private val capabilitiesByDevice = LinkedHashMap<String, StoredCapabilities>()
     private val livenessByDevice = LinkedHashMap<String, DeviceLiveness>()
     private val callsById = LinkedHashMap<String, CallRecord>()
-    private val rateWindowByDevice = LinkedHashMap<String, ArrayDeque<Long>>()
-    private val clientRateWindowByRequester = LinkedHashMap<String, ArrayDeque<Long>>()
+    private val rateWindowByDevice = LinkedHashMap<Pair<String, RateLimitBucket>, ArrayDeque<Long>>()
+    private val clientRateWindowByRequester = LinkedHashMap<Pair<String, RateLimitBucket>, ArrayDeque<Long>>()
+
+    private fun rateLimitBucketForTool(tool: String): RateLimitBucket =
+        if (tool.trim() in INTERACTIVE_VIRTUAL_SCREEN_RATE_LIMIT_TOOLS) {
+            RateLimitBucket.INTERACTIVE_VIRTUAL_SCREEN
+        } else {
+            RateLimitBucket.DEFAULT
+        }
 
     fun updateCapabilities(device: PairedDevice, request: DeviceCapabilitiesRequest): Result<DeviceCapabilitiesSnapshot> =
         prepareCapabilities(device, request).map(::commitCapabilities)
@@ -345,8 +357,10 @@ class DeviceToolMailbox(
             callsById.values.filter {
                 !it.state.isTerminal && (it.deviceId == deviceId || it.requester?.id == deviceId)
             }.forEach { cancelCall(it.callId) }
-            rateWindowByDevice.remove(deviceId)
-            clientRateWindowByRequester.remove(deviceId)
+            RateLimitBucket.entries.forEach { bucket ->
+                rateWindowByDevice.remove(deviceId to bucket)
+                clientRateWindowByRequester.remove(deviceId to bucket)
+            }
         }
         removedLiveness?.waiter?.complete(Unit)
         removedLiveness?.liveWaiters?.forEach { it.complete(Unit) }
@@ -1021,13 +1035,19 @@ class DeviceToolMailbox(
                 return@synchronized DeviceInvokeOutcome.Error("rate_limited", "设备后台读并发已达上限（为前台保留 1 个执行位）", deviceId = deviceId)
             }
 
-            // Rate limit: max 6 calls per minute per device.
-            val window = rateWindowByDevice.getOrPut(deviceId) { ArrayDeque() }
+            // Rate limit per device & tool bucket (default 6/min; interactive virtual screen & wake/status 30/min).
+            val rateBucket = rateLimitBucketForTool(tool)
+            val maxCallsPerMinute = rateBucket.maxCallsPerMinute
+            val window = rateWindowByDevice.getOrPut(deviceId to rateBucket) { ArrayDeque() }
             while (window.isNotEmpty() && now - window.first() >= RATE_LIMIT_WINDOW_MS) {
                 window.removeFirst()
             }
-            if (window.size >= MAX_CALLS_PER_MINUTE) {
-                return@synchronized DeviceInvokeOutcome.Error("rate_limited", "设备调用频率超限（每分钟最多 $MAX_CALLS_PER_MINUTE 次）", deviceId = deviceId)
+            if (window.size >= maxCallsPerMinute) {
+                return@synchronized DeviceInvokeOutcome.Error(
+                    "rate_limited",
+                    "设备调用频率超限（每分钟最多 $maxCallsPerMinute 次）",
+                    deviceId = deviceId,
+                )
             }
             if (!makeRoomForCallLocked()) {
                 return@synchronized DeviceInvokeOutcome.Error("rate_limited", "设备调用队列已满", deviceId = deviceId)
@@ -1208,19 +1228,24 @@ class DeviceToolMailbox(
                 return@synchronized clientCallFailed("", "rate_limited", "目标设备当前并发调用已达上限（≤$MAX_CONCURRENT_PER_DEVICE）")
             }
 
-            val window = rateWindowByDevice.getOrPut(targetDeviceId) { ArrayDeque() }
+            val rateBucket = rateLimitBucketForTool(normalizedTool)
+            val maxCallsPerMinute = rateBucket.maxCallsPerMinute
+            val window = rateWindowByDevice.getOrPut(targetDeviceId to rateBucket) { ArrayDeque() }
             while (window.isNotEmpty() && now - window.first() >= RATE_LIMIT_WINDOW_MS) {
                 window.removeFirst()
             }
-            if (window.size >= MAX_CALLS_PER_MINUTE) {
-                return@synchronized clientCallFailed("", "rate_limited", "目标设备调用频率超限（每分钟最多 $MAX_CALLS_PER_MINUTE 次）")
+            if (window.size >= maxCallsPerMinute) {
+                return@synchronized clientCallFailed("", "rate_limited", "目标设备调用频率超限（每分钟最多 $maxCallsPerMinute 次）")
             }
-            val requesterWindow = clientRateWindowByRequester.getOrPut(requester.id) { ArrayDeque() }
+            val requesterWindow = clientRateWindowByRequester.getOrPut(requester.id to rateBucket) { ArrayDeque() }
             while (requesterWindow.isNotEmpty() && now - requesterWindow.first() >= RATE_LIMIT_WINDOW_MS) {
                 requesterWindow.removeFirst()
             }
-            if (requesterWindow.size >= MAX_CALLS_PER_MINUTE || !makeRoomForCallLocked()) {
-                return@synchronized clientCallFailed("", "rate_limited", "跨设备调用过于频繁，请稍后再试")
+            if (requesterWindow.size >= maxCallsPerMinute) {
+                return@synchronized clientCallFailed("", "rate_limited", "跨设备调用过于频繁（每分钟最多 $maxCallsPerMinute 次），请稍后再试")
+            }
+            if (!makeRoomForCallLocked()) {
+                return@synchronized clientCallFailed("", "rate_limited", "设备调用队列已满")
             }
             window.addLast(now)
             requesterWindow.addLast(now)
@@ -1537,6 +1562,14 @@ class DeviceToolMailbox(
         const val WAKEUP_WAIT_TIMEOUT_MS = 10_000L
         const val STANDBY_WAKEUP_TIMEOUT_MESSAGE = "目标设备当前待机，已尝试推送唤醒但未在 10 秒内重连"
         const val MAX_CALLS_PER_MINUTE = 6
+        const val INTERACTIVE_VIRTUAL_SCREEN_MAX_CALLS_PER_MINUTE = 30
+        val INTERACTIVE_VIRTUAL_SCREEN_RATE_LIMIT_TOOLS = setOf(
+            "android_virtual_screen_run",
+            LEGACY_SCREEN_SNAPSHOT_TOOL,
+            "android_virtual_screen_close",
+            DEVICE_WAKE_TOOL,
+            "device_status",
+        )
         const val RATE_LIMIT_WINDOW_MS = 60_000L
         const val MAX_CONCURRENT_PER_DEVICE = 2
         const val MAX_BACKGROUND_CONCURRENT_PER_DEVICE = 1

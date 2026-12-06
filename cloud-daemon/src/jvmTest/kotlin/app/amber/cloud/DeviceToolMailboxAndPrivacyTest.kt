@@ -405,6 +405,155 @@ class DeviceToolMailboxAndPrivacyTest {
     }
 
     @Test
+    fun `interactive virtual screen and wake tools allow 30 calls per minute in an isolated bucket without crowding default 6 per minute tools`() = runBlocking {
+        val nowMs = AtomicLong(20_000L)
+        val mailbox = DeviceToolMailbox(clockMs = { nowMs.get() })
+        val dir = Files.createTempDirectory("p3-virtual-screen-rate-limit").toFile()
+        val state = CloudGatewayState(dir)
+        try {
+            assertEquals(6, DeviceToolMailbox.MAX_CALLS_PER_MINUTE)
+            assertEquals(30, DeviceToolMailbox.INTERACTIVE_VIRTUAL_SCREEN_MAX_CALLS_PER_MINUTE)
+            assertTrue(
+                setOf(
+                    "android_virtual_screen_run",
+                    "android_virtual_screen_screenshot",
+                    "android_virtual_screen_close",
+                    "device_wake",
+                    "device_status",
+                ).all { it in DeviceToolMailbox.INTERACTIVE_VIRTUAL_SCREEN_RATE_LIMIT_TOOLS },
+            )
+
+            val androidPairA = state.pairDevice(state.issuePairingTicket(), "android", "OPPO Find X9 Ultra") as CloudGatewayState.PairResult.Success
+            val androidPairB = state.pairDevice(state.issuePairingTicket(), "android", "Xiaomi 16") as CloudGatewayState.PairResult.Success
+            val iosPair = state.pairDevice(state.issuePairingTicket(), "ios", "iPhone 18 Pro") as CloudGatewayState.PairResult.Success
+            val androidA = state.findDeviceById(androidPairA.deviceId)!!
+            val androidB = state.findDeviceById(androidPairB.deviceId)!!
+            val ios = state.findDeviceById(iosPair.deviceId)!!
+            val paired = listOf(androidA, androidB, ios)
+
+            val androidCaps = DeviceCapabilitiesRequest(
+                protocol = "device-tool/1",
+                platform = "android",
+                tools = listOf(
+                    "android_virtual_screen_run",
+                    "android_virtual_screen_screenshot",
+                    "device_wake",
+                    "device_status",
+                    "device_clipboard_read",
+                ),
+                consent = mapOf(
+                    "virtualScreen" to true,
+                    "remoteWake" to true,
+                    "deviceStatus" to true,
+                    "clipboard" to true,
+                ),
+            )
+            mailbox.updateCapabilities(androidA, androidCaps).getOrThrow()
+            mailbox.updateCapabilities(androidB, androidCaps).getOrThrow()
+            assertEquals(emptyList(), mailbox.pollCalls(androidA, 0))
+            assertEquals(emptyList(), mailbox.pollCalls(androidB, 0))
+
+            suspend fun invokeAndComplete(device: app.amber.cloud.gateway.PairedDevice, tool: String) {
+                val job = async { mailbox.invoke(device.id, tool, JsonObject(emptyMap()), timeoutMs = 5_000L) }
+                var items = mailbox.pollCalls(device, 0)
+                while (items.isEmpty()) {
+                    delay(5)
+                    items = mailbox.pollCalls(device, 0)
+                }
+                mailbox.submitResult(device, items.single().callId, DeviceCallResultRequest(status = "ok"))
+                assertIs<DeviceInvokeOutcome.Completed>(job.await())
+            }
+
+            // 1. Server-side invoke(): 30 consecutive interactive calls (wake + virtual screen run/screenshot + status) succeed
+            val interactiveSequence = listOf(
+                "device_wake",
+                "android_virtual_screen_run",
+                "android_virtual_screen_screenshot",
+                "device_status",
+            )
+            repeat(DeviceToolMailbox.INTERACTIVE_VIRTUAL_SCREEN_MAX_CALLS_PER_MINUTE) { idx ->
+                invokeAndComplete(androidA, interactiveSequence[idx % interactiveSequence.size])
+            }
+            val interactive31st = mailbox.invoke(androidA.id, "android_virtual_screen_run", JsonObject(emptyMap()), timeoutMs = 5_000L)
+            assertIs<DeviceInvokeOutcome.Error>(interactive31st)
+            assertEquals("rate_limited", interactive31st.code)
+            assertTrue(interactive31st.message.contains("每分钟最多 30 次"), "Unexpected message: ${interactive31st.message}")
+
+            // 2. Default/sensitive tool on the same device is NOT crowded out by the 30 interactive calls, and strictly caps at 6/min
+            repeat(DeviceToolMailbox.MAX_CALLS_PER_MINUTE) {
+                invokeAndComplete(androidA, "device_clipboard_read")
+            }
+            val clipboard7th = mailbox.invoke(androidA.id, "device_clipboard_read", JsonObject(emptyMap()), timeoutMs = 5_000L)
+            assertIs<DeviceInvokeOutcome.Error>(clipboard7th)
+            assertEquals("rate_limited", clipboard7th.code)
+            assertTrue(clipboard7th.message.contains("每分钟最多 6 次"), "Unexpected message: ${clipboard7th.message}")
+
+            // 3. Advance past the 60s window and verify invokeFromClient() enforces the same 30/min vs 6/min isolated buckets
+            nowMs.addAndGet(DeviceToolMailbox.RATE_LIMIT_WINDOW_MS)
+            assertEquals(emptyList(), mailbox.pollCalls(androidA, 0))
+            assertEquals(emptyList(), mailbox.pollCalls(androidB, 0))
+
+            suspend fun clientInvokeAndComplete(target: app.amber.cloud.gateway.PairedDevice, tool: String) {
+                val resp = mailbox.invokeFromClient(
+                    requester = ios,
+                    targetDeviceId = target.id,
+                    tool = tool,
+                    arguments = JsonObject(emptyMap()),
+                    waitSeconds = 0,
+                    pairedDevices = paired,
+                )
+                assertEquals("pending", resp.status, "Expected pending for $tool, got $resp")
+                val items = mailbox.pollCalls(target, 0)
+                assertEquals(1, items.size)
+                mailbox.submitResult(target, items.single().callId, DeviceCallResultRequest(status = "ok"))
+            }
+
+            // Target-side & requester-side both allow 30 interactive calls (15 to A + 15 to B -> requester hits 30/min on 31st)
+            repeat(15) { idx ->
+                clientInvokeAndComplete(androidA, interactiveSequence[idx % interactiveSequence.size])
+            }
+            repeat(15) { idx ->
+                clientInvokeAndComplete(androidB, interactiveSequence[idx % interactiveSequence.size])
+            }
+            val requester31st = mailbox.invokeFromClient(
+                requester = ios,
+                targetDeviceId = androidB.id,
+                tool = "android_virtual_screen_screenshot",
+                arguments = JsonObject(emptyMap()),
+                waitSeconds = 0,
+                pairedDevices = paired,
+            )
+            assertEquals("failed", requester31st.status)
+            assertEquals("rate_limited", requester31st.error?.code)
+            assertTrue(
+                requester31st.error?.message?.contains("每分钟最多 30 次") == true,
+                "Unexpected requester rate-limit message: ${requester31st.error?.message}",
+            )
+
+            // Default/sensitive clipboard_read from the same requester to the same target still has its full 6/min quota
+            repeat(DeviceToolMailbox.MAX_CALLS_PER_MINUTE) {
+                clientInvokeAndComplete(androidA, "device_clipboard_read")
+            }
+            val clientClipboard7th = mailbox.invokeFromClient(
+                requester = ios,
+                targetDeviceId = androidA.id,
+                tool = "device_clipboard_read",
+                arguments = JsonObject(emptyMap()),
+                waitSeconds = 0,
+                pairedDevices = paired,
+            )
+            assertEquals("failed", clientClipboard7th.status)
+            assertEquals("rate_limited", clientClipboard7th.error?.code)
+            assertTrue(
+                clientClipboard7th.error?.message?.contains("每分钟最多 6 次") == true,
+                "Unexpected target rate-limit message: ${clientClipboard7th.error?.message}",
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `device execution requires a server scoped turn even for an owner principal`() = runBlocking {
         val dir = Files.createTempDirectory("p3-unscoped").toFile()
         val kernel = CloudAgentKernel(dir, CloudModelClient { _, _ -> UIMessage.assistant("ok") }, masterSecretOverride = "synthetic")

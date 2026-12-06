@@ -1456,8 +1456,8 @@ class CrossDeviceProtocolE2ERegressionTest {
             val harmony = pairViaHttp(client, state, "harmony", "Huawei Pura")
 
             announceCapabilities(client, mac, listOf("mac_open_url"), mapOf("mac_open_url" to true))
-            announceCapabilities(client, android, listOf("device_status"), mapOf("deviceStatus" to true))
-            announceCapabilities(client, harmony, listOf("device_status"), mapOf("deviceStatus" to true))
+            announceCapabilities(client, android, listOf("device_clipboard_read"), mapOf("clipboard" to true))
+            announceCapabilities(client, harmony, listOf("device_clipboard_read"), mapOf("clipboard" to true))
 
             suspend fun invokeAndComplete(initiator: SimDevice, target: SimDevice, tool: String): ClientDeviceCallResponse {
                 val res = json.decodeFromString<ClientDeviceCallResponse>(
@@ -1484,14 +1484,14 @@ class CrossDeviceProtocolE2ERegressionTest {
                 return res
             }
 
-            // iPhone spreads 6 calls evenly across 3 different targets (2 each) — none of the targets hit per-target 6/min
+            // iPhone spreads 6 default-bucket calls evenly across 3 different targets (2 each) — none of the targets hit per-target 6/min
             val targets = listOf(
                 mac to "mac_open_url",
                 mac to "mac_open_url",
-                android to "device_status",
-                android to "device_status",
-                harmony to "device_status",
-                harmony to "device_status",
+                android to "device_clipboard_read",
+                android to "device_clipboard_read",
+                harmony to "device_clipboard_read",
+                harmony to "device_clipboard_read",
             )
             for ((idx, pair) in targets.withIndex()) {
                 val out = invokeAndComplete(iphone, pair.first, pair.second)
@@ -1503,21 +1503,21 @@ class CrossDeviceProtocolE2ERegressionTest {
                 client.post("/v2/devices/${harmony.deviceId}/calls") {
                     bearerAuth(iphone.token)
                     contentType(ContentType.Application.Json)
-                    setBody("""{"tool":"device_status","arguments":{},"waitSeconds":0}""")
+                    setBody("""{"tool":"device_clipboard_read","arguments":{},"waitSeconds":0}""")
                 }.bodyAsText(),
             )
             assertEquals("failed", seventh.status)
             assertEquals("rate_limited", seventh.error?.code)
 
             // A different initiator (Android) calling Harmony is NOT blocked by iPhone's rate window
-            val otherInitiator = invokeAndComplete(android, harmony, "device_status")
+            val otherInitiator = invokeAndComplete(android, harmony, "device_clipboard_read")
             assertEquals("pending", otherInitiator.status)
 
             // After 60 seconds, iPhone's sliding window clears and calls succeed again
             nowSec.addAndGet(60)
             // Keep Harmony live after clock jump
             assertEquals(HttpStatusCode.OK, client.get("/v2/devices/self/calls?wait=0") { bearerAuth(harmony.token) }.status)
-            val afterWindow = invokeAndComplete(iphone, harmony, "device_status")
+            val afterWindow = invokeAndComplete(iphone, harmony, "device_clipboard_read")
             assertEquals("pending", afterWindow.status)
         } finally {
             dir.deleteRecursively()
