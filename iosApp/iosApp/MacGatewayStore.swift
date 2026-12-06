@@ -199,13 +199,54 @@ final class MacGatewayStore {
         }
     }
 
-    /// Debug builds are signed with `aps-environment = development` (project.yml), Release with production.
-    static var apnsEnvironment: String {
+    nonisolated static let defaultAPNsEnvironment: String = {
         #if DEBUG
         "sandbox"
         #else
         "production"
         #endif
+    }()
+
+    /// Resolves the APNs environment (`"sandbox"` or `"production"`) from a raw
+    /// `embedded.mobileprovision` CMS/PKCS#7 payload, falling back when absent or unreadable.
+    nonisolated static func resolveAPNsEnvironment(
+        mobileProvisionData: Data?,
+        fallback: String = defaultAPNsEnvironment
+    ) -> String {
+        guard let data = mobileProvisionData, !data.isEmpty else { return fallback }
+        let startMarker = Data("<plist".utf8)
+        let endMarker = Data("</plist>".utf8)
+        guard let startRange = data.range(of: startMarker),
+              let endRange = data.range(of: endMarker, options: [], in: startRange.lowerBound..<data.endIndex) else {
+            return fallback
+        }
+        let plistData = Data(data[startRange.lowerBound..<endRange.upperBound])
+        guard let plist = try? PropertyListSerialization.propertyList(
+            from: plistData,
+            options: [],
+            format: nil
+        ) as? [String: Any],
+              let entitlements = plist["Entitlements"] as? [String: Any],
+              let rawEnv = entitlements["aps-environment"] as? String else {
+            return fallback
+        }
+        switch rawEnv.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "development":
+            return "sandbox"
+        case "production":
+            return "production"
+        default:
+            return fallback
+        }
+    }
+
+    /// Reads the effective `aps-environment` from `embedded.mobileprovision` when present
+    /// (e.g. local Release builds signed with Apple Development carry `development` -> `"sandbox"`),
+    /// falling back to `#if DEBUG ? "sandbox" : "production"` when no profile is embedded.
+    static var apnsEnvironment: String {
+        let data = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
+            .flatMap { try? Data(contentsOf: $0) }
+        return resolveAPNsEnvironment(mobileProvisionData: data)
     }
 
     private(set) var connection: MacGatewayConnection? {

@@ -1590,4 +1590,76 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertEqual(roundtripStore.record(for: "rt_bg_tools")?.state, .pendingReply, "Timeout/cancellation must keep record as pending_reply, never failed")
         XCTAssertEqual(returnedRecords.count, 1, "Timeout/cancellation must never send partial or failure return_result")
     }
+
+    // MARK: - APNs Environment Resolution from embedded.mobileprovision
+
+    private func makeFakeMobileProvisionData(apsEnvironment: String?) -> Data {
+        let entitlementEntry = apsEnvironment.map {
+            "<key>aps-environment</key><string>\($0)</string>"
+        } ?? ""
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Name</key>
+            <string>iOS Team Provisioning Profile</string>
+            <key>Entitlements</key>
+            <dict>
+                \(entitlementEntry)
+            </dict>
+        </dict>
+        </plist>
+        """
+        // Wrap with non-UTF-8 CMS/PKCS#7 binary header & trailer bytes to mirror real embedded.mobileprovision files.
+        var payload = Data([0x30, 0x82, 0xFF, 0xFE, 0x06, 0x09])
+        payload.append(Data(xml.utf8))
+        payload.append(Data([0xA0, 0x82, 0xFF, 0x00, 0x01]))
+        return payload
+    }
+
+    func testAPNsEnvironmentDevelopmentProfileMapsToSandboxEvenWithProductionFallback() {
+        let profile = makeFakeMobileProvisionData(apsEnvironment: "development")
+        XCTAssertEqual(
+            MacGatewayStore.resolveAPNsEnvironment(mobileProvisionData: profile, fallback: "production"),
+            "sandbox"
+        )
+    }
+
+    func testAPNsEnvironmentProductionProfileMapsToProductionEvenWithSandboxFallback() {
+        let profile = makeFakeMobileProvisionData(apsEnvironment: "production")
+        XCTAssertEqual(
+            MacGatewayStore.resolveAPNsEnvironment(mobileProvisionData: profile, fallback: "sandbox"),
+            "production"
+        )
+    }
+
+    func testAPNsEnvironmentMissingOrMalformedProfileFallsBackToDefault() {
+        // 1) No embedded.mobileprovision (e.g., App Store / TestFlight / Simulator)
+        XCTAssertEqual(
+            MacGatewayStore.resolveAPNsEnvironment(mobileProvisionData: nil, fallback: "production"),
+            "production"
+        )
+        XCTAssertEqual(
+            MacGatewayStore.resolveAPNsEnvironment(mobileProvisionData: nil, fallback: "sandbox"),
+            "sandbox"
+        )
+        // 2) Profile without aps-environment entitlement
+        let missingEntitlement = makeFakeMobileProvisionData(apsEnvironment: nil)
+        XCTAssertEqual(
+            MacGatewayStore.resolveAPNsEnvironment(mobileProvisionData: missingEntitlement, fallback: "production"),
+            "production"
+        )
+        // 3) Malformed binary garbage
+        let malformed = Data([0x30, 0x82, 0xFF, 0xFE, 0x00])
+        XCTAssertEqual(
+            MacGatewayStore.resolveAPNsEnvironment(mobileProvisionData: malformed, fallback: "sandbox"),
+            "sandbox"
+        )
+        // 4) Default fallback matches compile-time build configuration
+        XCTAssertEqual(
+            MacGatewayStore.resolveAPNsEnvironment(mobileProvisionData: nil),
+            MacGatewayStore.defaultAPNsEnvironment
+        )
+    }
 }
