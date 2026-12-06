@@ -382,6 +382,7 @@ final class MacGatewayStore {
     @ObservationIgnored var activeIncomingHandoffAutoAcceptor: (@MainActor (IOSHandoffItem) async -> Bool)? = nil
     @ObservationIgnored var activeRoundtripMessageIngestor: (@MainActor (IOSHandoffItem, Bool) async -> Bool)? = nil
     @ObservationIgnored var activePendingRoundtripResumer: (@MainActor () async -> Void)? = nil
+    @ObservationIgnored var activeBackgroundRoundtripFastReplier: (@MainActor () async -> Bool)? = nil
     @ObservationIgnored var activeRoundtripContextProvider: (@MainActor (_ conversationId: String?, _ message: String) async -> (recentMessages: [CrossDeviceHandoffMessage], continuity: IOSHandoffContinuityPacket?, title: String?)?)? = nil
     @ObservationIgnored var activeCrossDeviceCardStatusUpdater: (@MainActor (String, CrossDeviceCard.Status, String?) async -> Void)? = nil
     @ObservationIgnored var activeConversationHandoffProvider: (@MainActor () -> IOSHandoffCreateRequest?)? = nil

@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import XCTest
 @preconcurrency import Shared
 @testable import iosApp
@@ -1055,5 +1056,538 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertFalse(notFoundMsg.isEmpty)
         XCTAssertFalse(notFoundMsg.contains("404"))
         XCTAssertFalse(notFoundMsg.contains("not_found"))
+    }
+
+    // MARK: - APNs Standby Wakeup Contract (§1 Three-State, §2 device_call_wakeup, §3 handoff 22s Fast Reply)
+
+    func testThreeStateDevicePresenceDecodingSortingAndDisplay() throws {
+        let json = """
+        [
+          {
+            "deviceId": "offline-new",
+            "deviceName": "旧 iPad",
+            "platform": "ios",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": [],
+            "consent": {},
+            "live": false,
+            "updatedAtMs": 5000
+          },
+          {
+            "deviceId": "standby-old",
+            "deviceName": "iPhone 17",
+            "platform": "ios",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": ["device_status"],
+            "consent": {"deviceStatus": true},
+            "live": false,
+            "pushReachable": true,
+            "updatedAtMs": 2000
+          },
+          {
+            "deviceId": "online-old",
+            "deviceName": "MacBook Pro",
+            "platform": "macos",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": ["screen.snapshot"],
+            "consent": {},
+            "live": true,
+            "pushReachable": false,
+            "updatedAtMs": 1000
+          },
+          {
+            "deviceId": "standby-new",
+            "deviceName": "iPhone 18 Pro",
+            "platform": "ios",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": ["device_status"],
+            "consent": {"deviceStatus": true},
+            "live": false,
+            "pushReachable": true,
+            "updatedAtMs": 4000
+          },
+          {
+            "deviceId": "online-new",
+            "deviceName": "Mac Studio",
+            "platform": "macos",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": ["screen.snapshot"],
+            "consent": {},
+            "live": true,
+            "pushReachable": true,
+            "updatedAtMs": 3000
+          },
+          {
+            "deviceId": "offline-old",
+            "deviceName": "备用 Android",
+            "platform": "android",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": [],
+            "consent": {},
+            "live": false,
+            "pushReachable": false,
+            "updatedAtMs": 1500
+          }
+        ]
+        """
+        let snapshots = try JSONDecoder().decode([IOSPairedDeviceCapabilitiesSnapshot].self, from: Data(json.utf8))
+        XCTAssertEqual(snapshots.first(where: { $0.deviceId == "offline-new" })?.pushReachable, false)
+        XCTAssertEqual(snapshots.first(where: { $0.deviceId == "standby-new" })?.pushReachable, true)
+
+        let suite = "test.xdev.standby.ios.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        store.pairedDevicesCapabilities = snapshots
+
+        let entries = store.pairedDeviceListEntries
+        XCTAssertEqual(
+            entries.map(\.deviceId),
+            ["online-new", "online-old", "standby-new", "standby-old", "offline-new", "offline-old"]
+        )
+        XCTAssertEqual(entries[0].presenceState, .online)
+        XCTAssertEqual(entries[0].statusDisplayText, "在线")
+        XCTAssertEqual(entries[2].presenceState, .standby)
+        XCTAssertEqual(entries[2].statusDisplayText, "待机 · 推送可达")
+        XCTAssertEqual(entries[4].presenceState, .offline)
+        XCTAssertEqual(entries[4].statusDisplayText, "离线")
+    }
+
+    func testDeviceCallWakeupPollExecutesInBackgroundWithoutStartingPersistentLoop() async throws {
+        final class StubTransport: IOSDeviceToolTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            var pollWaits: [Int] = []
+            var submittedResults: [(callId: String, payload: IOSDeviceCallResultPayload)] = []
+            var responses: [[IOSDeviceCallItem]]
+
+            init(responses: [[IOSDeviceCallItem]]) {
+                self.responses = responses
+            }
+
+            func putDeviceCapabilities(_ payload: IOSDeviceCapabilitiesPayload) async throws {}
+
+            func pollDeviceCalls(waitSeconds: Int) async throws -> [IOSDeviceCallItem] {
+                lock.withLock {
+                    pollWaits.append(waitSeconds)
+                    return responses.isEmpty ? [] : responses.removeFirst()
+                }
+            }
+
+            func submitDeviceCallResult(callId: String, payload: IOSDeviceCallResultPayload) async throws -> Int {
+                lock.withLock {
+                    submittedResults.append((callId, payload))
+                }
+                return 200
+            }
+
+            func createRelayItem(_ request: IOSRelayItemCreateRequest) async throws -> IOSRelayItemMetadata {
+                IOSRelayItemMetadata(
+                    id: "relay-1", kind: request.kind, sourceDeviceId: "ios-self",
+                    sourceDeviceName: "iPhone", sourcePlatform: "ios",
+                    targetDeviceId: request.targetDeviceId, mimeType: request.mimeType,
+                    filename: request.filename, byteSize: 0, textPreview: nil,
+                    createdAtMs: 0, expiresAtMs: 0
+                )
+            }
+        }
+
+        let suite = "test.xdev.wakeup.poll.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let consent = IOSDeviceToolConsentStore(defaults: defaults)
+        consent.deviceStatus = true
+        let executor = IOSDeviceToolExecutor(
+            consentStore: consent,
+            statusProvider: { ["batteryLevel": 0.88, "charging": false] }
+        )
+        let callItem = IOSDeviceCallItem(
+            callId: "call-bg-1",
+            tool: "device_status",
+            args: [:],
+            deadlineAt: Int64(Date().timeIntervalSince1970 * 1_000) + 15_000
+        )
+        // First poll empty, second short poll delivers the queued device_status call.
+        let transport = StubTransport(responses: [[], [callItem]])
+        let loop = IOSDeviceToolLoop(executor: executor, isAppActive: false)
+        loop.attach(transport: transport)
+        XCTAssertFalse(loop.isRunning, "Background attach must not start a persistent poll loop")
+
+        let handled = await loop.performWakeupPollAndExecute(waitSeconds: 6, maxPolls: 2, budgetSeconds: 20.0)
+        XCTAssertTrue(handled)
+        XCTAssertEqual(transport.pollWaits, [6, 6])
+        XCTAssertEqual(transport.submittedResults.count, 1)
+        XCTAssertEqual(transport.submittedResults.first?.callId, "call-bg-1")
+        XCTAssertEqual(transport.submittedResults.first?.payload.status, "ok")
+        XCTAssertEqual(loop.handledCallsCount, 1)
+        XCTAssertFalse(loop.isRunning, "Wakeup poll must not leave a persistent loop running in background")
+    }
+
+    func testRemoteNotificationDeviceCallWakeupForegroundBackgroundAndExpiration() async {
+        let delegate = AmberAppDelegate()
+
+        // 1) Foreground: immediate poll (wait=0, maxPolls=1), no background task.
+        var fgBeginCount = 0
+        var fgPollArgs: (Int, Int)?
+        let fgResult = await delegate.handleRemoteNotification(
+            userInfo: ["type": "device_call_wakeup", "tool": "device_status"],
+            isForeground: true,
+            restorePairing: {},
+            performDeviceCallWakeup: { wait, maxPolls, _ in
+                fgPollArgs = (wait, maxPolls)
+                return true
+            },
+            beginBackgroundTask: { _, _ in
+                fgBeginCount += 1
+                return UIBackgroundTaskIdentifier(rawValue: 101)
+            },
+            endBackgroundTask: { _ in }
+        )
+        XCTAssertEqual(fgResult, .newData)
+        XCTAssertEqual(fgBeginCount, 0)
+        XCTAssertEqual(fgPollArgs?.0, 0)
+        XCTAssertEqual(fgPollArgs?.1, 1)
+
+        // 2) Background: acquires amber.device_call.wakeup task (wait=6, maxPolls=2) and ends it once.
+        var bgTaskName: String?
+        var bgEndedIds: [UIBackgroundTaskIdentifier] = []
+        var bgPollArgs: (Int, Int, TimeInterval)?
+        let bgResult = await delegate.handleRemoteNotification(
+            userInfo: ["type": "device_call_wakeup", "tool": "device_status"],
+            isForeground: false,
+            restorePairing: {},
+            performDeviceCallWakeup: { wait, maxPolls, budget in
+                bgPollArgs = (wait, maxPolls, budget)
+                return true
+            },
+            beginBackgroundTask: { name, _ in
+                bgTaskName = name
+                return UIBackgroundTaskIdentifier(rawValue: 202)
+            },
+            endBackgroundTask: { id in
+                bgEndedIds.append(id)
+            },
+            deviceCallBudget: .seconds(20)
+        )
+        XCTAssertEqual(bgResult, .newData)
+        XCTAssertEqual(bgTaskName, "amber.device_call.wakeup")
+        XCTAssertEqual(bgPollArgs?.0, 6)
+        XCTAssertEqual(bgPollArgs?.1, 2)
+        XCTAssertEqual(bgPollArgs?.2 ?? 0, 20.0, accuracy: 0.1)
+        XCTAssertEqual(bgEndedIds, [UIBackgroundTaskIdentifier(rawValue: 202)])
+
+        // 3) Background expiration handler cancels work immediately and ends background task exactly once.
+        var expiredEndedIds: [UIBackgroundTaskIdentifier] = []
+        var observedCancel = false
+        let expiredResult = await delegate.handleRemoteNotification(
+            userInfo: ["type": "device_call_wakeup", "tool": "device_status"],
+            isForeground: false,
+            restorePairing: {},
+            performDeviceCallWakeup: { _, _, _ in
+                do {
+                    try await Task.sleep(for: .seconds(5))
+                    return true
+                } catch {
+                    observedCancel = true
+                    return false
+                }
+            },
+            beginBackgroundTask: { _, expirationHandler in
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(40))
+                    expirationHandler()
+                }
+                return UIBackgroundTaskIdentifier(rawValue: 303)
+            },
+            endBackgroundTask: { id in
+                expiredEndedIds.append(id)
+            },
+            deviceCallBudget: .seconds(20)
+        )
+        XCTAssertEqual(expiredResult, .noData)
+        XCTAssertTrue(observedCancel)
+        XCTAssertEqual(expiredEndedIds, [UIBackgroundTaskIdentifier(rawValue: 303)])
+    }
+
+    func testRemoteNotificationHandoffOrderingAndBackgroundFastReplyLifecycle() async throws {
+        // 1) Verify Persist-Before-Ack strictly precedes amber.handoff.bg_reply in background,
+        //    while foreground runs normal allowAutoReply=true without background task.
+        let delegate = AmberAppDelegate()
+        var events: [String] = []
+        var bgEndedIds: [UIBackgroundTaskIdentifier] = []
+        let bgRes = await delegate.handleRemoteNotification(
+            userInfo: ["type": "handoff", "roundtripId": "rt_order_1"],
+            isForeground: false,
+            restorePairing: { events.append("restore") },
+            refreshIncomingHandoffs: { allowAutoReply in
+                events.append("refresh:\(allowAutoReply)")
+                return true
+            },
+            hasPendingRoundtripReplies: {
+                events.append("check_pending")
+                return true
+            },
+            attemptBackgroundFastRoundtripReplies: {
+                events.append("fast_reply")
+                return true
+            },
+            beginBackgroundTask: { name, _ in
+                events.append("begin:\(name)")
+                return UIBackgroundTaskIdentifier(rawValue: 404)
+            },
+            endBackgroundTask: { id in
+                bgEndedIds.append(id)
+                events.append("end")
+            },
+            handoffReplyBudget: .seconds(22)
+        )
+        XCTAssertEqual(bgRes, .newData)
+        XCTAssertEqual(events, ["restore", "refresh:false", "check_pending", "begin:amber.handoff.bg_reply", "fast_reply", "end"])
+        XCTAssertEqual(bgEndedIds, [UIBackgroundTaskIdentifier(rawValue: 404)])
+
+        var fgAllowAutoReply: Bool?
+        var fgFastReplyCalled = false
+        _ = await delegate.handleRemoteNotification(
+            userInfo: ["type": "handoff"],
+            isForeground: true,
+            restorePairing: {},
+            refreshIncomingHandoffs: { allow in
+                fgAllowAutoReply = allow
+                return true
+            },
+            attemptBackgroundFastRoundtripReplies: {
+                fgFastReplyCalled = true
+                return true
+            }
+        )
+        XCTAssertEqual(fgAllowAutoReply, true)
+        XCTAssertFalse(fgFastReplyCalled)
+
+        // 2) End-to-end ChatViewModel background fast reply:
+        //    (a) success commits local assistant message (no duplicates), advances pending_return -> returned, sends tools=[]
+        //    (b) needs-tools sentinel leaves pending_reply untouched (never failed, no return_result, no draft message)
+        //    (c) cancellation/timeout cleanly rolls back with pending_reply intact (never failed, no return_result, no draft)
+        final class FakeFastReplyProvider: IOSAgentTextProvider, @unchecked Sendable {
+            private let lock = NSLock()
+            var capturedToolCounts: [Int] = []
+            var capturedBuiltInToolCounts: [Int] = []
+            var handler: @Sendable ([UIMessage], TextGenerationParams) async throws -> String
+
+            init(handler: @escaping @Sendable ([UIMessage], TextGenerationParams) async throws -> String) {
+                self.handler = handler
+            }
+
+            func generateText(
+                providerSetting: ProviderSetting,
+                messages: [UIMessage],
+                params: TextGenerationParams
+            ) async throws -> MessageChunk {
+                let currentHandler = lock.withLock { () -> @Sendable ([UIMessage], TextGenerationParams) async throws -> String in
+                    capturedToolCounts.append(params.tools.count)
+                    capturedBuiltInToolCounts.append(params.model.tools.count)
+                    return handler
+                }
+
+                let replyText = try await currentHandler(messages, params)
+                let now = Kotlinx_datetimeLocalDateTime(
+                    year: 2026, month: 12, day: 6, hour: 12, minute: 0, second: 0, nanosecond: 0
+                )
+                let msg = UIMessage(
+                    id: KotlinUuid.companion.random(),
+                    role: MessageRole.assistant,
+                    parts: [UIMessagePart.Text(text: replyText, metadata: nil)],
+                    annotations: [],
+                    createdAt: now,
+                    finishedAt: now,
+                    modelId: params.model.id,
+                    usage: nil,
+                    translation: nil
+                )
+                return MessageChunk(
+                    id: "chunk-\(UUID().uuidString)",
+                    model: params.model.modelId,
+                    choices: [UIMessageChoice(index: 0, delta: nil, message: msg, finishReason: "stop")],
+                    usage: nil
+                )
+            }
+        }
+
+        let suite = "test.xdev.bgfast.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let roundtripStore = IOSPendingRoundtripReplyStore(defaults: defaults)
+
+        var credentials: [String: String] = [:]
+        let sharedSettings = IOSSharedSettingsStore(
+            userDefaults: UserDefaults(suiteName: "settings.\(suite)")!,
+            loadCredential: { credentials[$0] },
+            storeCredential: { key, val in credentials[key] = val; return true },
+            deleteCredential: { key in credentials.removeValue(forKey: key); return true }
+        )
+        let model = Model(
+            modelId: "fast-test-model",
+            displayName: "Fast Test",
+            id: KotlinUuid.companion.random(),
+            type: ModelType.chat,
+            customHeaders: [],
+            customBodies: [],
+            inputModalities: [],
+            outputModalities: [],
+            abilities: [],
+            tools: Set<BuiltInTools>([BuiltInTools.Search.shared]),
+            contextWindowTokens: nil,
+            providerOverwrite: nil
+        )
+        let providerSetting = ProviderSetting.OpenAI(
+            id: KotlinUuid.companion.random(),
+            enabled: true,
+            name: "TestOpenAI",
+            models: [model],
+            balanceOption: BalanceOption(enabled: false, apiPath: "", resultPath: ""),
+            builtIn: false,
+            descriptionText: nil,
+            shortDescriptionText: nil,
+            apiKey: "sk-test-key",
+            baseUrl: "https://example.test",
+            chatCompletionsPath: "/chat/completions",
+            useResponseApi: false,
+            authMode: OpenAIAuthMode.apiKey,
+            brand: OpenAIBrand.generic
+        )
+        sharedSettings.addProvider(providerSetting)
+        sharedSettings.selectChatModelAsDefault(model.id.toHexDashString())
+
+        let convDir = FileManager.default.temporaryDirectory.appendingPathComponent("bgfast-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: convDir) }
+        let conversationStore = IOSConversationStore(baseDirectory: convDir)
+        await conversationStore.bootstrap()
+
+        let fakeProvider = FakeFastReplyProvider { _, _ in "今晚可以吃番茄鸡蛋面，简单又暖胃。" }
+        let viewModel = ChatViewModel(
+            settingsStore: SettingsStore(),
+            sharedSettings: sharedSettings,
+            autoGenerateResponses: true,
+            auxiliaryTextProvider: fakeProvider
+        )
+        viewModel.conversationStore = conversationStore
+        viewModel.reloadFromStore()
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        func makeHandoff(roundtripId: String, text: String) -> IOSHandoffItem {
+            IOSHandoffItem(
+                id: "hnd-\(roundtripId)",
+                kind: "continue",
+                roundtripId: roundtripId,
+                autoReturn: true,
+                sourceConversationId: "mac-conv-1",
+                host: "local",
+                title: "跨端消息",
+                summary: text,
+                messages: [CrossDeviceHandoffMessage(role: "user", text: text)],
+                pendingTask: text,
+                sourceDeviceId: "mac-1",
+                sourceDeviceName: "Mac Studio",
+                sourcePlatform: "macos",
+                targetDeviceId: "ios-self",
+                createdAtMs: nowMs,
+                expiresAtMs: nowMs + 900_000
+            )
+        }
+
+        // (a) Success path
+        let ingestedOK = await viewModel.ingestCrossDeviceRoundtripMessage(
+            makeHandoff(roundtripId: "rt_bg_ok", text: "晚上吃什么好？"),
+            triggerReplyImmediately: false,
+            roundtripStore: roundtripStore
+        )
+        XCTAssertTrue(ingestedOK)
+        XCTAssertEqual(roundtripStore.record(for: "rt_bg_ok")?.state, .pendingReply)
+        XCTAssertEqual(viewModel.messages.count, 1)
+
+        var returnedRecords: [IOSPendingRoundtripReply] = []
+        let okReplied = await viewModel.attemptBackgroundFastRoundtripReplies(
+            roundtripStore: roundtripStore,
+            providerOverride: fakeProvider,
+            returnResultSender: { rec, store in
+                returnedRecords.append(rec)
+                store.transition(roundtripId: rec.roundtripId, expectedStates: [.pendingReturn]) { $0.state = .returned }
+                return true
+            }
+        )
+        XCTAssertTrue(okReplied)
+        XCTAssertEqual(fakeProvider.capturedToolCounts, [0], "Background fast reply must pass tools = []")
+        XCTAssertEqual(fakeProvider.capturedBuiltInToolCounts, [0], "Background fast reply must disable built-in search tools")
+        XCTAssertEqual(viewModel.messages.count, 2)
+        XCTAssertEqual(viewModel.messages.last?.role, MessageRole.assistant)
+        XCTAssertEqual(viewModel.messages.last?.toText(), "今晚可以吃番茄鸡蛋面，简单又暖胃。")
+        XCTAssertEqual(returnedRecords.count, 1)
+        XCTAssertEqual(returnedRecords.first?.replyText, "今晚可以吃番茄鸡蛋面，简单又暖胃。")
+        XCTAssertEqual(roundtripStore.record(for: "rt_bg_ok")?.state, .returned)
+
+        // Calling again must not duplicate bubbles or re-send.
+        let repeatReplied = await viewModel.attemptBackgroundFastRoundtripReplies(
+            roundtripStore: roundtripStore,
+            providerOverride: fakeProvider,
+            returnResultSender: { rec, _ in returnedRecords.append(rec); return true }
+        )
+        XCTAssertFalse(repeatReplied)
+        XCTAssertEqual(viewModel.messages.count, 2)
+        XCTAssertEqual(returnedRecords.count, 1)
+
+        // (b) Needs-tools sentinel path -> stays pending_reply, no message appended, no return_result sent.
+        let ingestedNeedsTools = await viewModel.ingestCrossDeviceRoundtripMessage(
+            makeHandoff(roundtripId: "rt_bg_tools", text: "帮我查一下明天 iPhone 日历"),
+            triggerReplyImmediately: false,
+            roundtripStore: roundtripStore
+        )
+        XCTAssertTrue(ingestedNeedsTools)
+        let messageCountBeforeTools = viewModel.messages.count
+        fakeProvider.handler = { _, _ in ChatViewModel.backgroundFastReplyNeedsToolsSentinel }
+
+        let toolsReplied = await viewModel.attemptBackgroundFastRoundtripReplies(
+            roundtripStore: roundtripStore,
+            providerOverride: fakeProvider,
+            returnResultSender: { rec, _ in returnedRecords.append(rec); return true }
+        )
+        XCTAssertFalse(toolsReplied)
+        XCTAssertEqual(viewModel.messages.count, messageCountBeforeTools, "Needs-tools bailout must not write any draft message")
+        XCTAssertEqual(roundtripStore.record(for: "rt_bg_tools")?.state, .pendingReply, "Needs-tools must keep record in pending_reply")
+        XCTAssertNil(roundtripStore.record(for: "rt_bg_tools")?.replyText)
+        XCTAssertEqual(returnedRecords.count, 1, "Must not send any return_result when deferring to foreground")
+
+        // (c) Timeout / cancellation path -> cleanly cancels, no draft message, stays pending_reply (never failed).
+        fakeProvider.handler = { _, _ in
+            try await Task.sleep(for: .seconds(10))
+            return "不会返回的超时内容"
+        }
+        let timedOutResult = await delegate.handleRemoteNotification(
+            userInfo: ["type": "handoff", "roundtripId": "rt_bg_tools"],
+            isForeground: false,
+            restorePairing: {},
+            refreshIncomingHandoffs: { _ in false },
+            hasPendingRoundtripReplies: { !roundtripStore.pendingReplies().isEmpty },
+            attemptBackgroundFastRoundtripReplies: {
+                await viewModel.attemptBackgroundFastRoundtripReplies(
+                    roundtripStore: roundtripStore,
+                    providerOverride: fakeProvider,
+                    returnResultSender: { rec, _ in returnedRecords.append(rec); return true }
+                )
+            },
+            beginBackgroundTask: { _, _ in UIBackgroundTaskIdentifier(rawValue: 505) },
+            endBackgroundTask: { _ in },
+            handoffReplyBudget: .milliseconds(350)
+        )
+        XCTAssertEqual(timedOutResult, UIBackgroundFetchResult.noData)
+        XCTAssertEqual(viewModel.messages.count, messageCountBeforeTools, "Timeout/cancellation must leave zero uncommitted drafts")
+        XCTAssertEqual(roundtripStore.record(for: "rt_bg_tools")?.state, .pendingReply, "Timeout/cancellation must keep record as pending_reply, never failed")
+        XCTAssertEqual(returnedRecords.count, 1, "Timeout/cancellation must never send partial or failure return_result")
     }
 }

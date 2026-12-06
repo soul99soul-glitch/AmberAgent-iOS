@@ -88,6 +88,8 @@ final class ChatViewModel {
     @ObservationIgnored var acceptingHandoffIds = Set<String>()
     @ObservationIgnored var pendingHandoffAutoGreetByConversation: [String: PendingHandoffAutoGreet] = [:]
     @ObservationIgnored var pendingRoundtripReplyIdsByConversation: [String: [String]] = [:]
+    @ObservationIgnored var backgroundFastReplyCancelHandlers: [String: @Sendable () -> Void] = [:]
+    @ObservationIgnored var backgroundFastReplyCommittingIds: Set<String> = []
     @ObservationIgnored var onConversationMayBeIdleForReturnResult: ((KotlinUuid) -> Void)?
 
 #if DEBUG

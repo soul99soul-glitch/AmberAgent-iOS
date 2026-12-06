@@ -872,14 +872,139 @@ final class AmberAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency U
         _ application: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any]
     ) async -> UIBackgroundFetchResult {
-        guard userInfo["type"] as? String == "handoff" else { return .noData }
-        let gateway = MacGatewayStore.shared
-        gateway.restorePairingIfNeeded()
-        // §4.3: Background APNs wake persists incoming roundtrip messages (`pending_reply`) and ACKs cloud
-        // without launching LLM generation under strict iOS background suspension budgets.
-        let isForeground = application.applicationState == .active
-        let updated = await gateway.refreshIncomingHandoffs(allowAutoReply: isForeground)
-        return updated ? .newData : .noData
+        await handleRemoteNotification(
+            userInfo: userInfo,
+            isForeground: application.applicationState == .active
+        )
+    }
+
+    func handleRemoteNotification(
+        userInfo: [AnyHashable: Any],
+        isForeground: Bool,
+        restorePairing: @escaping @MainActor () -> Void = {
+            MacGatewayStore.shared.restorePairingIfNeeded()
+        },
+        refreshIncomingHandoffs: @escaping @MainActor (_ allowAutoReply: Bool) async -> Bool = { allowAutoReply in
+            await MacGatewayStore.shared.refreshIncomingHandoffs(allowAutoReply: allowAutoReply)
+        },
+        performDeviceCallWakeup: @escaping @MainActor (_ waitSeconds: Int, _ maxPolls: Int, _ budgetSeconds: TimeInterval) async -> Bool = { waitSeconds, maxPolls, budgetSeconds in
+            await MacGatewayStore.shared.deviceToolLoop.performWakeupPollAndExecute(
+                waitSeconds: waitSeconds,
+                maxPolls: maxPolls,
+                budgetSeconds: budgetSeconds
+            )
+        },
+        hasPendingRoundtripReplies: @escaping @MainActor () -> Bool = {
+            !IOSPendingRoundtripReplyStore.shared.pendingReplies().isEmpty
+        },
+        attemptBackgroundFastRoundtripReplies: @escaping @MainActor () async -> Bool = {
+            await MacGatewayStore.shared.activeBackgroundRoundtripFastReplier?() ?? false
+        },
+        beginBackgroundTask: @MainActor (_ name: String, _ expirationHandler: @escaping @MainActor () -> Void) -> UIBackgroundTaskIdentifier = { name, expirationHandler in
+            UIApplication.shared.beginBackgroundTask(withName: name) {
+                Task { @MainActor in expirationHandler() }
+            }
+        },
+        endBackgroundTask: @escaping @MainActor (UIBackgroundTaskIdentifier) -> Void = { identifier in
+            if identifier != .invalid {
+                UIApplication.shared.endBackgroundTask(identifier)
+            }
+        },
+        deviceCallBudget: Duration = .seconds(20),
+        handoffReplyBudget: Duration = .seconds(22)
+    ) async -> UIBackgroundFetchResult {
+        guard let pushType = userInfo["type"] as? String else { return .noData }
+        switch pushType {
+        case "device_call_wakeup":
+            restorePairing()
+            if isForeground {
+                let handled = await performDeviceCallWakeup(0, 1, 8.0)
+                return handled ? .newData : .noData
+            }
+            let budgetSeconds = Self.timeInterval(from: deviceCallBudget)
+            let handled = await runBoundedBackgroundTask(
+                name: "amber.device_call.wakeup",
+                budget: deviceCallBudget,
+                beginBackgroundTask: beginBackgroundTask,
+                endBackgroundTask: endBackgroundTask
+            ) {
+                await performDeviceCallWakeup(6, 2, budgetSeconds)
+            }
+            return handled ? .newData : .noData
+
+        case "handoff":
+            restorePairing()
+            if isForeground {
+                let updated = await refreshIncomingHandoffs(true)
+                return updated ? .newData : .noData
+            }
+            // §3.1: Persist-Before-Ack first so incoming send_to_device is safely stored as `pending_reply` and ACKed.
+            let startedAt = ContinuousClock.now
+            let updated = await refreshIncomingHandoffs(false)
+            guard hasPendingRoundtripReplies() else {
+                return updated ? .newData : .noData
+            }
+            let elapsed = ContinuousClock.now - startedAt
+            let remainingBudget = handoffReplyBudget - elapsed
+            guard remainingBudget > .milliseconds(250) else {
+                return updated ? .newData : .noData
+            }
+            let fastReplied = await runBoundedBackgroundTask(
+                name: "amber.handoff.bg_reply",
+                budget: remainingBudget,
+                beginBackgroundTask: beginBackgroundTask,
+                endBackgroundTask: endBackgroundTask
+            ) {
+                await attemptBackgroundFastRoundtripReplies()
+            }
+            return (updated || fastReplied) ? .newData : .noData
+
+        default:
+            return .noData
+        }
+    }
+
+    private func runBoundedBackgroundTask(
+        name: String,
+        budget: Duration,
+        beginBackgroundTask: @MainActor (_ name: String, _ expirationHandler: @escaping @MainActor () -> Void) -> UIBackgroundTaskIdentifier,
+        endBackgroundTask: @escaping @MainActor (UIBackgroundTaskIdentifier) -> Void,
+        operation: @escaping @MainActor () async -> Bool
+    ) async -> Bool {
+        var taskIdentifier: UIBackgroundTaskIdentifier = .invalid
+        var didEndBackgroundTask = false
+        let endOnce: @MainActor () -> Void = {
+            guard !didEndBackgroundTask else { return }
+            didEndBackgroundTask = true
+            if taskIdentifier != .invalid {
+                let id = taskIdentifier
+                taskIdentifier = .invalid
+                endBackgroundTask(id)
+            }
+        }
+        let work = Task { @MainActor in
+            guard !Task.isCancelled else { return false }
+            return await operation()
+        }
+        taskIdentifier = beginBackgroundTask(name) {
+            work.cancel()
+            endOnce()
+        }
+        let deadline = Task { @MainActor in
+            try? await Task.sleep(for: budget)
+            guard !Task.isCancelled else { return }
+            work.cancel()
+        }
+        defer {
+            deadline.cancel()
+            endOnce()
+        }
+        return await work.value
+    }
+
+    private static func timeInterval(from duration: Duration) -> TimeInterval {
+        let (seconds, attoseconds) = duration.components
+        return max(0.05, TimeInterval(seconds) + TimeInterval(attoseconds) / 1_000_000_000_000_000_000.0)
     }
 
     func handleWillPresent(

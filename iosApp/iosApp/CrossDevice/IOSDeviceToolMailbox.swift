@@ -897,6 +897,88 @@ final class IOSDeviceToolLoop {
         }
     }
 
+    /// §2.3 APNs `device_call_wakeup` one-shot bounded poll + execute + result submit.
+    /// Runs safely while the app is in background without starting a persistent loop or SSE.
+    @discardableResult
+    func performWakeupPollAndExecute(
+        transportOverride: (any IOSDeviceToolTransport)? = nil,
+        waitSeconds: Int = 6,
+        maxPolls: Int = 2,
+        budgetSeconds: TimeInterval = 20.0
+    ) async -> Bool {
+        guard let activeTransport = transportOverride ?? transport,
+              executor.consentStore.anyEnabled else { return false }
+        let clampedMaxPolls = max(1, maxPolls)
+        let clampedWait = min(max(0, waitSeconds), 25)
+        let deadline = Date().addingTimeInterval(max(0.5, budgetSeconds))
+        var handledAny = false
+
+        for pollIndex in 0..<clampedMaxPolls {
+            guard !Task.isCancelled else { break }
+            let remaining = deadline.timeIntervalSinceNow
+            let effectiveWait: Int
+            if clampedWait == 0 {
+                guard remaining > 0.05 else { break }
+                effectiveWait = 0
+            } else {
+                guard remaining >= 1.5 else { break }
+                effectiveWait = min(clampedWait, max(1, Int(floor(remaining - 0.5))))
+            }
+
+            let items: [IOSDeviceCallItem]
+            do {
+                items = try await activeTransport.pollDeviceCalls(waitSeconds: effectiveWait)
+            } catch MacGatewayError.unauthorized {
+                if transportOverride == nil {
+                    detach()
+                    onRevoked?(activeTransport)
+                    state = .revoked
+                }
+                return handledAny
+            } catch {
+                if pollIndex + 1 < clampedMaxPolls, !Task.isCancelled, deadline.timeIntervalSinceNow >= 1.5 {
+                    continue
+                }
+                return handledAny
+            }
+
+            guard !Task.isCancelled else { break }
+            guard !items.isEmpty else { continue }
+
+            for item in items {
+                guard !Task.isCancelled else { return handledAny }
+                guard !seenCallIds.contains(item.callId) else { continue }
+                seenCallIds.append(item.callId)
+                if seenCallIds.count > 256 { seenCallIds.removeFirst() }
+                let result = await executor.execute(item, relayTransport: activeTransport)
+                guard !Task.isCancelled else { return handledAny }
+                handledCallsCount += 1
+                do {
+                    let status = try await activeTransport.submitDeviceCallResult(callId: item.callId, payload: result)
+                    if status >= 500 { throw MacGatewayError.server("HTTP \(status)") }
+                    handledAny = true
+                } catch MacGatewayError.unauthorized {
+                    if transportOverride == nil {
+                        detach()
+                        onRevoked?(activeTransport)
+                        state = .revoked
+                    }
+                    return handledAny
+                } catch {
+                    guard !Task.isCancelled,
+                          deadline.timeIntervalSinceNow > 0.2,
+                          item.deadlineAt <= 0 || Int64(Date().timeIntervalSince1970 * 1_000) < item.deadlineAt else { continue }
+                    if let status = try? await activeTransport.submitDeviceCallResult(callId: item.callId, payload: result),
+                       status < 500 {
+                        handledAny = true
+                    }
+                }
+            }
+            break
+        }
+        return handledAny
+    }
+
     func reconcileLifecycle() {
         guard transport != nil, isAppActive, executor.consentStore.anyEnabled || needsConsentAnnouncement else {
             if isRunning { stop() }

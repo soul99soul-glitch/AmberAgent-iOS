@@ -466,9 +466,59 @@ actor DesktopCloudClient {
         var tools: [String]
         var consent: [String: Bool]
         var live: Bool
+        var pushReachable: Bool = false
         var updatedAtMs: Int64
         var toolSpecs: [DesktopDeviceToolSpec]? = nil
         var lanAccel: DesktopLanAccelDescriptor? = nil
+
+        init(
+            deviceId: String,
+            deviceName: String,
+            platform: String,
+            protocol: String,
+            appVersion: String,
+            tools: [String],
+            consent: [String: Bool],
+            live: Bool,
+            pushReachable: Bool = false,
+            updatedAtMs: Int64,
+            toolSpecs: [DesktopDeviceToolSpec]? = nil,
+            lanAccel: DesktopLanAccelDescriptor? = nil
+        ) {
+            self.deviceId = deviceId
+            self.deviceName = deviceName
+            self.platform = platform
+            self.protocol = `protocol`
+            self.appVersion = appVersion
+            self.tools = tools
+            self.consent = consent
+            self.live = live
+            self.pushReachable = pushReachable
+            self.updatedAtMs = updatedAtMs
+            self.toolSpecs = toolSpecs
+            self.lanAccel = lanAccel
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case deviceId, deviceName, platform, `protocol`, appVersion, tools, consent, live, pushReachable, updatedAtMs, toolSpecs, lanAccel
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            deviceId = try c.decode(String.self, forKey: .deviceId)
+            deviceName = try c.decode(String.self, forKey: .deviceName)
+            platform = try c.decode(String.self, forKey: .platform)
+            `protocol` = try c.decode(String.self, forKey: .protocol)
+            appVersion = try c.decode(String.self, forKey: .appVersion)
+            tools = try c.decode([String].self, forKey: .tools)
+            consent = try c.decode([String: Bool].self, forKey: .consent)
+            live = try c.decode(Bool.self, forKey: .live)
+            pushReachable = try c.decodeIfPresent(Bool.self, forKey: .pushReachable) ?? false
+            updatedAtMs = try c.decode(Int64.self, forKey: .updatedAtMs)
+            toolSpecs = try c.decodeIfPresent([DesktopDeviceToolSpec].self, forKey: .toolSpecs)
+            lanAccel = try c.decodeIfPresent(DesktopLanAccelDescriptor.self, forKey: .lanAccel)
+        }
+
         var id: String { deviceId }
     }
 

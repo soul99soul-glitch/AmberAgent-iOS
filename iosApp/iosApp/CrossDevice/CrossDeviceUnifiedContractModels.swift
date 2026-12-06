@@ -1005,15 +1005,83 @@ struct CrossDeviceLanTicketResponse: Codable, Equatable, Sendable {
 }
 
 struct CrossDeviceListEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
+    enum PresenceState: Int, Sendable, Equatable, Hashable {
+        case online = 0
+        case standby = 1
+        case offline = 2
+
+        var statusText: String {
+            switch self {
+            case .online: "在线"
+            case .standby: "待机 · 推送可达"
+            case .offline: "离线"
+            }
+        }
+    }
+
     var deviceId: String
     var name: String
     var platform: String
     var online: Bool
+    var pushReachable: Bool = false
     var lastActiveAt: Int64
     var capabilities: [String]
     var toolSpecs: [CrossDeviceToolSpec]? = nil
 
+    init(
+        deviceId: String,
+        name: String,
+        platform: String,
+        online: Bool,
+        pushReachable: Bool = false,
+        lastActiveAt: Int64,
+        capabilities: [String],
+        toolSpecs: [CrossDeviceToolSpec]? = nil
+    ) {
+        self.deviceId = deviceId
+        self.name = name
+        self.platform = platform
+        self.online = online
+        self.pushReachable = pushReachable
+        self.lastActiveAt = lastActiveAt
+        self.capabilities = capabilities
+        self.toolSpecs = toolSpecs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case deviceId, name, platform, online, pushReachable, lastActiveAt, capabilities, toolSpecs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceId = try c.decode(String.self, forKey: .deviceId)
+        name = try c.decode(String.self, forKey: .name)
+        platform = try c.decode(String.self, forKey: .platform)
+        online = try c.decode(Bool.self, forKey: .online)
+        pushReachable = try c.decodeIfPresent(Bool.self, forKey: .pushReachable) ?? false
+        lastActiveAt = try c.decode(Int64.self, forKey: .lastActiveAt)
+        capabilities = try c.decode([String].self, forKey: .capabilities)
+        toolSpecs = try c.decodeIfPresent([CrossDeviceToolSpec].self, forKey: .toolSpecs)
+    }
+
     var id: String { deviceId }
+
+    var presenceState: PresenceState {
+        if online { return .online }
+        if pushReachable { return .standby }
+        return .offline
+    }
+
+    var statusDisplayText: String {
+        presenceState.statusText
+    }
+
+    static func sortByPresenceAndActivity(_ lhs: CrossDeviceListEntry, _ rhs: CrossDeviceListEntry) -> Bool {
+        if lhs.presenceState.rawValue != rhs.presenceState.rawValue {
+            return lhs.presenceState.rawValue < rhs.presenceState.rawValue
+        }
+        return lhs.lastActiveAt > rhs.lastActiveAt
+    }
 
     var supportsScreenSnapshot: Bool {
         CrossDeviceCapabilityDisplay.supportsScreenSnapshot(capabilities)

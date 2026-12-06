@@ -1178,10 +1178,339 @@ extension ChatViewModel {
         )
     }
 
+    private struct BackgroundFastReplyRequestBox: @unchecked Sendable {
+        let providerSetting: ProviderSetting
+        let params: TextGenerationParams
+        let messages: [UIMessage]
+    }
+
+    private struct BackgroundFastReplyChunkBox: @unchecked Sendable {
+        let value: MessageChunk?
+    }
+
+    /// Sentinel emitted by the background fast-reply prompt when a cross-device request requires tools/device access.
+    nonisolated static let backgroundFastReplyNeedsToolsSentinel = "[[NEEDS_FOREGROUND_TOOLS]]"
+
+    /// §3 Background APNs `handoff` fast-path: attempts a single-turn, no-tool (`tools = []`) direct text reply
+    /// for unexpired `pending_reply` roundtrip records within the caller's background budget (<= 22s).
+    /// Any tool requirement, error, timeout, or cancellation cleanly leaves the record as `pending_reply`
+    /// without mutating the conversation transcript, marking `failed`, or sending a partial `return_result`.
+    @discardableResult
+    func attemptBackgroundFastRoundtripReplies(
+        roundtripStore: IOSPendingRoundtripReplyStore = .shared,
+        providerOverride: (any IOSAgentTextProvider)? = nil,
+        returnResultSender: (@MainActor (IOSPendingRoundtripReply, IOSPendingRoundtripReplyStore) async -> Bool)? = nil
+    ) async -> Bool {
+        guard !Task.isCancelled,
+              autoGenerateResponses,
+              conversationStore?.isImportingConversationDocuments != true else {
+            return false
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        let pending = roundtripStore.pendingReplies(nowMs: nowMs)
+        guard !pending.isEmpty else { return false }
+        var repliedAny = false
+        for record in pending {
+            guard !Task.isCancelled else { break }
+            if await attemptBackgroundFastRoundtripReply(
+                for: record,
+                roundtripStore: roundtripStore,
+                providerOverride: providerOverride,
+                returnResultSender: returnResultSender
+            ) {
+                repliedAny = true
+            }
+        }
+        return repliedAny
+    }
+
+    private func hasAssistantReplyAfterAnchor(in messages: [UIMessage], anchorId: String) -> Bool {
+        guard let anchorIndex = messages.firstIndex(where: { ChatMessageProjector.messageId(for: $0) == anchorId }) else {
+            return false
+        }
+        guard anchorIndex + 1 < messages.count else { return false }
+        return messages[(anchorIndex + 1)...].contains { msg in
+            msg.role == .assistant
+                && !Self.isLocalGenerationError(msg)
+                && !ChatCrossDeviceCardMetadata.isCrossDeviceCard(msg)
+        }
+    }
+
+    private static func backgroundFastReplySystemPrompt(sourceDeviceName: String) -> String {
+        let cleanDevice = sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let device = cleanDevice.isEmpty ? "另一台设备" : cleanDevice
+        return """
+        [internal:cross_device_roundtrip_bg_fast] 本条用户消息由用户从「\(device)」跨端发来，当前 iPhone 正处于后台快速直出模式（本轮已禁用所有工具，无法联网搜索、读取/修改手机日历、提醒事项、相册、剪贴板、文件、电量、待办、记忆写入或操控 App）。
+        - 如果仅凭已有上下文和通用知识即可直接给出完整、自然的文本答复，请直接回答；你的回复会由系统自动带回「\(device)」的原对话。
+        - 如果该请求需要调用工具、查询实时信息、访问手机本地数据或执行设备操作，请只输出精确标记 `\(backgroundFastReplyNeedsToolsSentinel)`（不要附带其他文字），系统会在用户打开 App 时自动用完整工具能力完成。
+        """
+    }
+
+    @discardableResult
+    private func attemptBackgroundFastRoundtripReply(
+        for record: IOSPendingRoundtripReply,
+        roundtripStore: IOSPendingRoundtripReplyStore,
+        providerOverride: (any IOSAgentTextProvider)?,
+        returnResultSender: (@MainActor (IOSPendingRoundtripReply, IOSPendingRoundtripReplyStore) async -> Bool)?
+    ) async -> Bool {
+        let key = record.roundtripId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !Task.isCancelled else { return false }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        guard let latest = roundtripStore.record(for: key, nowMs: nowMs),
+              latest.state == .pendingReply,
+              latest.expiresAtMs > nowMs else {
+            return false
+        }
+        guard backgroundFastReplyCancelHandlers[key] == nil,
+              !backgroundFastReplyCommittingIds.contains(key) else {
+            return false
+        }
+        guard let targetConvUUID = KotlinUuid.companion.parseOrNull(uuidString: latest.conversationId) else {
+            return false
+        }
+        let targetRun = runRegistry.current(for: targetConvUUID)
+        guard !targetRun.hasActiveOrQueuedTask,
+              !IOSChatBackgroundGenerationCoordinator.shared.hasActiveJob(conversationId: targetConvUUID) else {
+            return false
+        }
+        if targetRun.state.messages.isEmpty,
+           targetConvUUID != currentConversationId,
+           let saved = try? await conversationStore?.loadConversationForOrchestration(targetConvUUID) {
+            targetRun.state.messages = saved.currentMessages
+        }
+        guard !Task.isCancelled,
+              let anchorIndex = targetRun.state.messages.firstIndex(where: {
+                  ChatMessageProjector.messageId(for: $0) == latest.anchorMessageId
+              }) else {
+            return false
+        }
+        guard !hasAssistantReplyAfterAnchor(in: targetRun.state.messages, anchorId: latest.anchorMessageId) else {
+            return false
+        }
+        let anchor = targetRun.state.messages[anchorIndex]
+        // Requests carrying document files or images unsupported natively by the chat model require foreground tools/vision.
+        if anchor.parts.contains(where: { $0 is UIMessagePart.Document }) {
+            return false
+        }
+        if anchor.parts.contains(where: { $0 is UIMessagePart.Image }),
+           currentModel.map(Self.modelSupportsImageInput) != true {
+            return false
+        }
+        guard let resolvedProvider = makeProviderSetting() else {
+            return false
+        }
+
+        // Build strictly tool-free params (`tools = []` and empty built-in model tools).
+        let baseParams = makeTextGenerationParams(
+            includePhoneControlTools: false,
+            state: targetRun.state,
+            excludedToolNames: ChatRoundtripReplyContext.excludedToolNames
+        )
+        let noToolModel = Model(
+            modelId: baseParams.model.modelId,
+            displayName: baseParams.model.displayName,
+            id: baseParams.model.id,
+            type: baseParams.model.type,
+            customHeaders: baseParams.model.customHeaders,
+            customBodies: baseParams.model.customBodies,
+            inputModalities: baseParams.model.inputModalities,
+            outputModalities: baseParams.model.outputModalities,
+            abilities: baseParams.model.abilities,
+            tools: Set<BuiltInTools>(),
+            contextWindowTokens: baseParams.model.contextWindowTokens,
+            providerOverwrite: baseParams.model.providerOverwrite
+        )
+        let noToolParams = TextGenerationParams(
+            model: noToolModel,
+            temperature: baseParams.temperature,
+            topP: baseParams.topP,
+            maxTokens: baseParams.maxTokens,
+            tools: [],
+            reasoningLevel: baseParams.reasoningLevel,
+            customHeaders: baseParams.customHeaders,
+            customBody: baseParams.customBody
+        )
+
+        let conversationPrefix = Array(targetRun.state.messages.prefix(anchorIndex + 1))
+        let activeEpisode = ChatEpisodeContextSupport.activeEpisodeMessages(
+            from: conversationPrefix,
+            conversationId: targetConvUUID.toHexDashString()
+        )
+        var uploadMessages = messagesByInjectingRuntimeContext(
+            activeEpisode,
+            mcpEnabledOverride: false,
+            state: targetRun.state,
+            recordRuleHits: false
+        )
+        uploadMessages = [PromptTranscript.shared.sectionMessage(
+            name: "crossDeviceRoundtripBgFast",
+            text: Self.backgroundFastReplySystemPrompt(sourceDeviceName: latest.sourceDeviceName)
+        )] + uploadMessages
+        if let continuity = latest.continuity {
+            uploadMessages = [PromptTranscript.shared.sectionMessage(
+                name: "crossDeviceContinuity",
+                text: continuity.renderSystemContextBlock(compact: false)
+            )] + uploadMessages
+        }
+
+        let step = IOSAgentProviderStep(provider: providerOverride ?? auxiliaryTextProvider)
+        let citationTracker = IOSMemoryCitationTracker(enforceCitationAllowlist: true)
+        let requestBox = BackgroundFastReplyRequestBox(
+            providerSetting: resolvedProvider,
+            params: noToolParams,
+            messages: uploadMessages
+        )
+        let generationTask = Task<BackgroundFastReplyChunkBox, Error> {
+            try Task.checkCancellation()
+            let prepared = try await step.prepareStepRequest(
+                providerSetting: requestBox.providerSetting,
+                params: requestBox.params
+            )
+            try Task.checkCancellation()
+            let result = try await step.streamStep(
+                request: prepared,
+                messages: requestBox.messages,
+                citationTracker: citationTracker,
+                onAssistantStage: nil,
+                onAssistantText: nil,
+                onAssistantReasoning: nil,
+                onAssistantMessageSnapshot: nil
+            )
+            return BackgroundFastReplyChunkBox(value: result)
+        }
+        backgroundFastReplyCancelHandlers[key] = { generationTask.cancel() }
+        defer {
+            generationTask.cancel()
+            backgroundFastReplyCancelHandlers.removeValue(forKey: key)
+        }
+
+        let chunk: MessageChunk?
+        do {
+            let boxed = try await withTaskCancellationHandler {
+                try await generationTask.value
+            } onCancel: {
+                generationTask.cancel()
+            }
+            chunk = boxed.value
+        } catch {
+            // Timeout, expiration, network error, or foreground preemption: leave cleanly in `pending_reply`.
+            return false
+        }
+
+        guard !Task.isCancelled,
+              let assistantMessage = chunk?.choices.first?.message,
+              assistantMessage.getTools().isEmpty else {
+            return false
+        }
+
+        let rawJoined = assistantMessage.parts.compactMap { part -> String? in
+            guard let textPart = part as? UIMessagePart.Text else { return nil }
+            let stripper = IOSMemoryCitationStripper()
+            let stripped = stripper.feed(textPart.text) + stripper.finish()
+            let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !rawJoined.isEmpty,
+              !rawJoined.contains(Self.backgroundFastReplyNeedsToolsSentinel) else {
+            return false
+        }
+        let cleanedReplyForReturn = stripAssistantBubbleSplitMarkers(text: rawJoined)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedReplyForReturn.isEmpty else {
+            return false
+        }
+
+        // Re-verify no foreground run or duplicate reply raced in before committing.
+        let commitNowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        guard !Task.isCancelled,
+              !targetRun.hasActiveOrQueuedTask,
+              !IOSChatBackgroundGenerationCoordinator.shared.hasActiveJob(conversationId: targetConvUUID),
+              !hasAssistantReplyAfterAnchor(in: targetRun.state.messages, anchorId: latest.anchorMessageId),
+              let currentRecord = roundtripStore.record(for: key, nowMs: commitNowMs),
+              currentRecord.state == .pendingReply,
+              currentRecord.expiresAtMs > commitNowMs else {
+            return false
+        }
+
+        backgroundFastReplyCommittingIds.insert(key)
+        defer { backgroundFastReplyCommittingIds.remove(key) }
+
+        guard roundtripStore.transition(
+            roundtripId: key,
+            expectedStates: [.pendingReply],
+            nowMs: commitNowMs,
+            mutate: { $0.state = .replying }
+        ) != nil else {
+            return false
+        }
+
+        let now = chatNowLocalDateTime()
+        let finalAssistantMessage = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Text(text: rawJoined, metadata: nil)],
+            annotations: [],
+            createdAt: now,
+            finishedAt: now,
+            modelId: noToolParams.model.id,
+            usage: assistantMessage.usage,
+            translation: nil
+        )
+        let persisted = await persistMessages(state: targetRun.state, appending: [finalAssistantMessage])
+        guard persisted else {
+            // Clean rollback to `pending_reply` if persistence failed.
+            roundtripStore.transition(roundtripId: key, expectedStates: [.replying]) { item in
+                item.state = .pendingReply
+            }
+            return false
+        }
+
+        guard let pendingReturn = roundtripStore.transition(
+            roundtripId: key,
+            expectedStates: [.replying],
+            mutate: { item in
+                item.replyText = cleanedReplyForReturn
+                item.replyAttachmentPaths = []
+                item.isFailureNotice = nil
+                item.state = .pendingReturn
+            }
+        ) else {
+            return false
+        }
+
+        if let returnResultSender {
+            _ = await returnResultSender(pendingReturn, roundtripStore)
+        } else {
+            #if DEBUG
+            if let testSender = roundtripReturnSenderForTesting {
+                if await testSender(pendingReturn, .returned) {
+                    roundtripStore.transition(roundtripId: pendingReturn.roundtripId, expectedStates: [.pendingReturn]) {
+                        $0.state = .returned
+                    }
+                }
+                return true
+            }
+            #endif
+            _ = await MacGatewayStore.shared.sendRoundtripReturnResult(
+                for: pendingReturn,
+                retryDelaysSeconds: [1],
+                roundtripStore: roundtripStore
+            )
+        }
+        return true
+    }
+
     /// Resumes any background-persisted `pending_reply` roundtrip records upon returning to foreground.
     func resumePendingCrossDeviceRoundtripReplies(
         roundtripStore: IOSPendingRoundtripReplyStore = .shared
     ) async {
+        if !backgroundFastReplyCancelHandlers.isEmpty {
+            for (_, cancel) in backgroundFastReplyCancelHandlers {
+                cancel()
+            }
+            backgroundFastReplyCancelHandlers.removeAll()
+        }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         for interrupted in roundtripStore.allRecords(nowMs: nowMs)
         where interrupted.state == .replying && interrupted.expiresAtMs > nowMs {
@@ -1193,7 +1522,8 @@ extension ChatViewModel {
                 IOSChatBackgroundGenerationCoordinator.shared.hasActiveJob(conversationId: $0)
                     || IOSChatBackgroundGenerationCoordinator.shared.isWaitingForForegroundResume(conversationId: $0)
             } == true
-            if !hasActiveSlot && !hasBackgroundJob {
+            let isCommittingFastReply = backgroundFastReplyCommittingIds.contains(interrupted.roundtripId)
+            if !hasActiveSlot && !hasBackgroundJob && !isCommittingFastReply {
                 failUnstartedRoundtripReply(
                     ChatRoundtripReplyContext(roundtripId: interrupted.roundtripId, sourceDeviceName: interrupted.sourceDeviceName),
                     reason: "应用关闭时回复中断",

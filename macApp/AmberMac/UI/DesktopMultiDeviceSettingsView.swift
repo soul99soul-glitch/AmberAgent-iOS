@@ -532,6 +532,22 @@ struct DesktopMultiDeviceSettingsView: View {
         }
     }
 
+    private func presenceDotColor(for presence: CrossDeviceListEntry.PresenceState) -> Color {
+        switch presence {
+        case .online: DesktopTheme.success
+        case .standby: DesktopTheme.accent
+        case .offline: DesktopTheme.inkTertiary.opacity(0.45)
+        }
+    }
+
+    private func presenceTextColor(for presence: CrossDeviceListEntry.PresenceState) -> Color {
+        switch presence {
+        case .online: DesktopTheme.success
+        case .standby: DesktopTheme.accent
+        case .offline: DesktopTheme.inkTertiary
+        }
+    }
+
     @ViewBuilder
     private func onlineDevicesCard(store: DesktopCloudSelfStore, platformFilter: Set<String>?) -> some View {
         let devices = store.pairedDeviceListEntries.filter { entry in
@@ -550,6 +566,7 @@ struct DesktopMultiDeviceSettingsView: View {
                 ForEach(Array(devices.enumerated()), id: \.element.id) { index, device in
                     if index > 0 { Divider() }
                     let isExpanded = expandedDeviceIds.contains(device.id)
+                    let presence = device.presenceState
                     VStack(alignment: .leading, spacing: 8) {
                         Button {
                             withAnimation(.easeInOut(duration: 0.18)) {
@@ -569,11 +586,11 @@ struct DesktopMultiDeviceSettingsView: View {
                                         .foregroundStyle(DesktopTheme.ink)
                                     HStack(spacing: 6) {
                                         Circle()
-                                            .fill(device.online ? DesktopTheme.success : DesktopTheme.inkTertiary.opacity(0.45))
+                                            .fill(presenceDotColor(for: presence))
                                             .frame(width: 6, height: 6)
-                                        Text(device.online ? "在线" : "离线")
+                                        Text(device.statusDisplayText)
                                             .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundStyle(device.online ? DesktopTheme.success : DesktopTheme.inkTertiary)
+                                            .foregroundStyle(presenceTextColor(for: presence))
                                         Text("·").foregroundStyle(DesktopTheme.inkTertiary)
                                         Text(CrossDeviceCapabilityDisplay.relativeActiveText(epochMs: device.lastActiveAt))
                                             .font(.system(size: 11.5))
@@ -591,6 +608,9 @@ struct DesktopMultiDeviceSettingsView: View {
 
                         if isExpanded {
                             VStack(alignment: .leading, spacing: 8) {
+                                Text("状态：\(device.statusDisplayText)")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(presence == .offline ? DesktopTheme.inkTertiary : presenceTextColor(for: presence))
                                 let labels = CrossDeviceCapabilityDisplay.deduplicatedHumanLabels(for: device.capabilities)
                                 if !labels.isEmpty {
                                     Text("支持能力：\(labels.joined(separator: "、"))")

@@ -226,13 +226,14 @@ import Foundation
                         name: item.deviceName,
                         platform: item.platform,
                         online: item.live,
+                        pushReachable: item.pushReachable,
                         lastActiveAt: item.updatedAtMs,
                         capabilities: item.tools,
                         toolSpecs: item.toolSpecs,
                         lanAccel: item.lanAccel
                     )
                 }.sorted { lhs, rhs in
-                    if lhs.online != rhs.online { return lhs.online && !rhs.online }
+                    if lhs.presenceRank != rhs.presenceRank { return lhs.presenceRank < rhs.presenceRank }
                     return lhs.lastActiveAt > rhs.lastActiveAt
                 }
                 guard let data = try? encoder.encode(entries), let text = String(data: data, encoding: .utf8) else {

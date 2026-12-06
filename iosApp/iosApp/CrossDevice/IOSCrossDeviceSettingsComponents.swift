@@ -239,9 +239,26 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
         }
     }
 
+    private func presenceDotColor(for presence: CrossDeviceListEntry.PresenceState) -> Color {
+        switch presence {
+        case .online: MacDelegationSemanticInk.success
+        case .standby: MacDelegationSemanticInk.warning
+        case .offline: AmberTheme.muted.opacity(0.45)
+        }
+    }
+
+    private func presenceTextColor(for presence: CrossDeviceListEntry.PresenceState) -> Color {
+        switch presence {
+        case .online: MacDelegationSemanticInk.success
+        case .standby: MacDelegationSemanticInk.warning
+        case .offline: AmberTheme.muted
+        }
+    }
+
     @ViewBuilder
     private func deviceRow(_ device: CrossDeviceListEntry) -> some View {
         let isExpanded = expandedDeviceIds.contains(device.id)
+        let presence = device.presenceState
         VStack(alignment: .leading, spacing: 10) {
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -261,11 +278,11 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
                             .lineLimit(1)
                         HStack(spacing: 6) {
                             Circle()
-                                .fill(device.online ? MacDelegationSemanticInk.success : AmberTheme.muted.opacity(0.45))
+                                .fill(presenceDotColor(for: presence))
                                 .frame(width: 6, height: 6)
-                            Text(verbatim: device.online ? "在线" : "离线")
+                            Text(verbatim: device.statusDisplayText)
                                 .font(.caption.weight(.medium))
-                                .foregroundStyle(device.online ? MacDelegationSemanticInk.success : AmberTheme.muted)
+                                .foregroundStyle(presenceTextColor(for: presence))
                             Text(verbatim: "·")
                                 .font(.caption)
                                 .foregroundStyle(AmberTheme.muted)
@@ -286,6 +303,9 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 10) {
+                    Text(verbatim: "状态：\(device.statusDisplayText)")
+                        .font(.caption)
+                        .foregroundStyle(presence == .offline ? AmberTheme.muted : presenceTextColor(for: presence))
                     let capabilityLabels = CrossDeviceCapabilityDisplay.deduplicatedHumanLabels(for: device.capabilities)
                     if !capabilityLabels.isEmpty {
                         Text(verbatim: "支持能力：\(capabilityLabels.joined(separator: "、"))")

@@ -628,6 +628,113 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertFalse(notFoundMsg.contains("404"))
         XCTAssertFalse(notFoundMsg.contains("not_found"))
     }
+
+    // MARK: - §1 Online Device Three-State Presence (`在线` / `待机 · 推送可达` / `离线`)
+
+    func testThreeStateDevicePresenceDecodingSortingAndDisplay() throws {
+        let json = """
+        [
+          {
+            "deviceId": "offline-new",
+            "deviceName": "旧安卓",
+            "platform": "android",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": [],
+            "consent": {},
+            "live": false,
+            "updatedAtMs": 5000
+          },
+          {
+            "deviceId": "standby-old",
+            "deviceName": "iPhone 17",
+            "platform": "ios",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": ["device_status"],
+            "consent": {"deviceStatus": true},
+            "live": false,
+            "pushReachable": true,
+            "updatedAtMs": 2000
+          },
+          {
+            "deviceId": "online-old",
+            "deviceName": "MacBook Air",
+            "platform": "macos",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": ["screen.snapshot"],
+            "consent": {},
+            "live": true,
+            "pushReachable": false,
+            "updatedAtMs": 1000
+          },
+          {
+            "deviceId": "standby-new",
+            "deviceName": "iPhone 18 Pro",
+            "platform": "ios",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": ["device_status"],
+            "consent": {"deviceStatus": true},
+            "live": false,
+            "pushReachable": true,
+            "updatedAtMs": 4000
+          },
+          {
+            "deviceId": "online-new",
+            "deviceName": "Mac Studio",
+            "platform": "macos",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": ["screen.snapshot"],
+            "consent": {},
+            "live": true,
+            "pushReachable": true,
+            "updatedAtMs": 3000
+          },
+          {
+            "deviceId": "offline-old",
+            "deviceName": "离线平板",
+            "platform": "harmony",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": [],
+            "consent": {},
+            "live": false,
+            "pushReachable": false,
+            "updatedAtMs": 1500
+          }
+        ]
+        """
+        let snapshots = try JSONDecoder().decode([DesktopCloudClient.PairedDeviceCapabilitiesSnapshot].self, from: Data(json.utf8))
+        XCTAssertEqual(snapshots.first(where: { $0.deviceId == "offline-new" })?.pushReachable, false)
+        XCTAssertEqual(snapshots.first(where: { $0.deviceId == "standby-new" })?.pushReachable, true)
+
+        let suite = "test.xdev.standby.mac.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = DesktopCloudSelfStore(
+            settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            autoStartDeviceToolLoop: false
+        )
+        store.pairedDevicesCapabilities = snapshots
+
+        let entries = store.pairedDeviceListEntries
+        XCTAssertEqual(
+            entries.map(\.deviceId),
+            ["online-new", "online-old", "standby-new", "standby-old", "offline-new", "offline-old"]
+        )
+        XCTAssertEqual(entries[0].presenceState, .online)
+        XCTAssertEqual(entries[0].statusDisplayText, "在线")
+        XCTAssertEqual(entries[2].presenceState, .standby)
+        XCTAssertEqual(entries[2].statusDisplayText, "待机 · 推送可达")
+        XCTAssertEqual(entries[4].presenceState, .offline)
+        XCTAssertEqual(entries[4].statusDisplayText, "离线")
+    }
 }
 
 private final class DeviceRenameStubURLProtocol: URLProtocol {

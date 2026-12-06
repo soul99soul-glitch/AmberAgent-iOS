@@ -1019,8 +1019,15 @@ struct DesktopDeviceListEntryWithSpecs: Codable, Equatable, Sendable {
     var name: String
     var platform: String
     var online: Bool
+    var pushReachable: Bool = false
     var lastActiveAt: Int64
     var capabilities: [String]
     var toolSpecs: [DesktopDeviceToolSpec]? = nil
     var lanAccel: DesktopLanAccelDescriptor? = nil
+
+    var presenceRank: Int {
+        if online { return 0 }
+        if pushReachable { return 1 }
+        return 2
+    }
 }

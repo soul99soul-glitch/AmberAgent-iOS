@@ -907,14 +907,12 @@ extension DesktopCloudSelfStore {
                 name: item.deviceName,
                 platform: item.platform,
                 online: item.live,
+                pushReachable: item.pushReachable,
                 lastActiveAt: item.updatedAtMs,
                 capabilities: item.tools
             )
         }
-        .sorted { lhs, rhs in
-            if lhs.online != rhs.online { return lhs.online && !rhs.online }
-            return lhs.lastActiveAt > rhs.lastActiveAt
-        }
+        .sorted(by: CrossDeviceListEntry.sortByPresenceAndActivity)
     }
 
     /// §1 Recent cross-device activities (up to 5 items).

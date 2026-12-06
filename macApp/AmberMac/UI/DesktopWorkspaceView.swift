@@ -584,7 +584,7 @@ struct DesktopWorkspaceView: View {
                         } else if !otherDevices.isEmpty {
                             Menu("接力当前对话到…", systemImage: "arrow.triangle.branch") {
                                 ForEach(otherDevices) { device in
-                                    Button("\(device.name)\(device.online ? " · 在线" : "")") {
+                                    Button("\(device.name)\(device.presenceState == .offline ? "" : " · \(device.statusDisplayText)")") {
                                         handoffCurrentConversation(to: device.deviceId, store: store)
                                     }
                                 }

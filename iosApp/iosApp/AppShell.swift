@@ -269,6 +269,12 @@ struct AppShell: View {
         }
         store.activePendingRoundtripResumer = roundtripResumer
         store.macSlot?.activePendingRoundtripResumer = roundtripResumer
+        let roundtripBackgroundFastReplier: @MainActor () async -> Bool = { [chatViewModel] in
+            guard didBootstrapConversations else { return false }
+            return await chatViewModel.attemptBackgroundFastRoundtripReplies()
+        }
+        store.activeBackgroundRoundtripFastReplier = roundtripBackgroundFastReplier
+        store.macSlot?.activeBackgroundRoundtripFastReplier = roundtripBackgroundFastReplier
         store.activeRoundtripContextProvider = { [chatViewModel, conversationStore] sourceId, message in
             let sourceConversation = if let sourceId { KotlinUuid.companion.parseOrNull(uuidString: sourceId) }
                 else { chatViewModel.currentConversationId }
