@@ -89,10 +89,17 @@ internal fun Application.configureDeviceToolRoutes(
     routing {
         get("/v2/devices/capabilities") {
             call.authenticateDevice() ?: return@get
-            val pairedIds = runCatching { state.loadDevicesStrict().map { it.id }.toSet() }
+            val pairedById = runCatching { state.loadDevicesStrict().associateBy { it.id } }
                 .getOrElse { return@get call.respondError(500, "device_store_unavailable") }
-            val snapshots = mailbox.listCapabilities().filter { it.deviceId in pairedIds }.map {
-                it.copy(accountBinding = null, mailModelDestination = null, lastReadAtMs = null, lastErrorCategory = null)
+            val snapshots = mailbox.listCapabilities().mapNotNull { snap ->
+                val paired = pairedById[snap.deviceId] ?: return@mapNotNull null
+                snap.copy(
+                    accountBinding = null,
+                    mailModelDestination = null,
+                    lastReadAtMs = null,
+                    lastErrorCategory = null,
+                    pushReachable = state.isDevicePushReachable(paired),
+                )
             }
             call.respondText(
                 json.encodeToString(snapshots),
@@ -117,17 +124,7 @@ internal fun Application.configureDeviceToolRoutes(
                 is CloudGatewayState.CapabilitiesApplyOutcome.Accepted -> {
                     val snapshot = outcome.snapshot
                     onCapabilitiesAccepted(snapshot)
-                    val sanitized = snapshot.copy(
-                        accountBinding = null,
-                        mailModelDestination = null,
-                        lastReadAtMs = null,
-                        lastErrorCategory = null,
-                    )
-                    state.eventBus.publish(
-                        type = CrossDeviceEventBus.EVENT_DEVICE_PRESENCE,
-                        payload = json.encodeToJsonElement(DeviceCapabilitiesSnapshot.serializer(), sanitized),
-                        targetDeviceId = null,
-                    )
+                    state.publishDevicePresence(snapshot)
                     state.recordAudit(
                         "device-capabilities-put",
                         mapOf(
@@ -170,17 +167,7 @@ internal fun Application.configureDeviceToolRoutes(
             when (val outcome = state.renameDevice(actor, targetDeviceId, request.name, mailbox)) {
                 is CloudGatewayState.RenameDeviceOutcome.Renamed -> {
                     outcome.snapshot?.let { snapshot ->
-                        val sanitized = snapshot.copy(
-                            accountBinding = null,
-                            mailModelDestination = null,
-                            lastReadAtMs = null,
-                            lastErrorCategory = null,
-                        )
-                        state.eventBus.publish(
-                            type = CrossDeviceEventBus.EVENT_DEVICE_PRESENCE,
-                            payload = json.encodeToJsonElement(DeviceCapabilitiesSnapshot.serializer(), sanitized),
-                            targetDeviceId = null,
-                        )
+                        state.publishDevicePresence(snapshot)
                     }
                     call.respondText(
                         json.encodeToString(

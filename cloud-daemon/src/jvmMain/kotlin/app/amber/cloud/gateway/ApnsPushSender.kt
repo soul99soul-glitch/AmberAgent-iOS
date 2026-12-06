@@ -82,7 +82,8 @@ class ApnsPushSender(
         val nowSec = nowMs / 1000L
         val interruptionLevel = resolveInterruptionLevel(payload)
         val isPassive = interruptionLevel == "passive"
-        val isBackground = payload.category == HANDOFF_WAKEUP_CATEGORY
+        val isBackground = payload.category == HANDOFF_WAKEUP_CATEGORY ||
+            payload.category == DEVICE_CALL_WAKEUP_CATEGORY
         val collapseId = resolveCollapseId(payload)
         val bodyJson = buildApnsPayloadJson(payload, interruptionLevel)
 
@@ -247,6 +248,14 @@ class ApnsPushSender(
                 payload.roundtripId?.takeIf { it.isNotBlank() }?.let { put("roundtripId", it) }
             })
         }
+        if (payload.category == DEVICE_CALL_WAKEUP_CATEGORY) {
+            return compactJson.encodeToString(JsonObject.serializer(), buildJsonObject {
+                putJsonObject("aps") { put("content-available", 1) }
+                put("type", "device_call_wakeup")
+                payload.toolName?.takeIf { it.isNotBlank() }?.let { put("tool", it) }
+                payload.toolCallId?.takeIf { it.isNotBlank() }?.let { put("callId", it) }
+            })
+        }
         val isPassive = interruptionLevel == "passive"
         val blockLockscreenAction = payload.highRisk && payload.type == "approval"
         val root = buildJsonObject {
@@ -296,6 +305,7 @@ class ApnsPushSender(
         const val PRODUCTION_BASE_URL = "https://api.push.apple.com"
         const val PROACTIVE_CATEGORY = "amber.proactive.card"
         const val HANDOFF_WAKEUP_CATEGORY = "amber.handoff.wakeup"
+        const val DEVICE_CALL_WAKEUP_CATEGORY = "amber.device.call.wakeup"
         const val PROACTIVE_THREAD_ID = "amber.proactive"
         const val TOKEN_CACHE_TTL_MS = 50 * 60_000L
         const val REQUEST_TIMEOUT_MS = 8_000L

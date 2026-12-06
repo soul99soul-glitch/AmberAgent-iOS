@@ -244,6 +244,7 @@ data class PushMessagePayload(
     val conversationId: String? = null,
     val isTest: Boolean = false,
     val roundtripId: String? = null,
+    val toolName: String? = null,
 )
 
 fun interface PushSender {
@@ -278,6 +279,7 @@ class CloudGatewayState(
     private var _pushSender: PushSender = pushSender ?: PushSender { Result.failure(IllegalStateException("push_not_configured")) }
 
     private val pushSlots = Semaphore(4)
+    private val deviceCallWakeupCooldownByDevice = ConcurrentHashMap<String, Long>()
 
     var pushSender: PushSender
         get() = _pushSender
@@ -377,6 +379,10 @@ class CloudGatewayState(
             sendToPairedDevices("approval-push-failed", urgent = true) { device ->
                 buildUnifiedApprovalPushPayload(device, approval)
             }
+        }
+        deviceToolMailbox.pushReachableCheck = ::isDevicePushReachable
+        deviceToolMailbox.onWakeStandbyDevice = { deviceId, tool ->
+            sendDeviceCallWakeupPush(deviceId = deviceId, tool = tool)
         }
     }
 
@@ -698,6 +704,7 @@ class CloudGatewayState(
         saveDevicesStrict(current.filterNot { it.id == deviceId })
         eventBus.signalChange()
         deviceToolMailbox.removeDevice(deviceId)
+        deviceCallWakeupCooldownByDevice.remove(deviceId)
         deviceContextStore.delete(deviceId)
         macMergeStore.removeDevice(deviceId)
         deviceEventBus.removeDevice(deviceId)
@@ -765,7 +772,9 @@ class CloudGatewayState(
                 ),
             )
         }
-        val snapshot = mailbox.commitCapabilities(prepared)
+        val snapshot = mailbox.commitCapabilities(prepared).copy(
+            pushReachable = isDevicePushReachable(effectiveDevice),
+        )
         return CapabilitiesApplyOutcome.Accepted(device = effectiveDevice, snapshot = snapshot)
     }
 
@@ -822,7 +831,9 @@ class CloudGatewayState(
                 ),
             )
         }
-        val updatedSnapshot = mailbox.updateDeviceName(existing.id, renamed.name)
+        val updatedSnapshot = mailbox.updateDeviceName(existing.id, renamed.name)?.copy(
+            pushReachable = isDevicePushReachable(renamed),
+        )
         return RenameDeviceOutcome.Renamed(device = renamed, snapshot = updatedSnapshot)
     }
 
@@ -957,6 +968,103 @@ class CloudGatewayState(
             return null
         }
         return provider to token
+    }
+
+    internal fun isDevicePushReachable(device: PairedDevice): Boolean {
+        if (!pushConfigured) return false
+        val (provider, _) = device.pushRegistration() ?: return false
+        val currentSender = pushSender
+        if (currentSender is CompositePushSender && !currentSender.isProviderConfigured(provider)) {
+            return false
+        }
+        return true
+    }
+
+    internal fun publishDevicePresence(snapshot: DeviceCapabilitiesSnapshot) {
+        val sanitized = snapshot.copy(
+            accountBinding = null,
+            mailModelDestination = null,
+            lastReadAtMs = null,
+            lastErrorCategory = null,
+        )
+        eventBus.publish(
+            type = CrossDeviceEventBus.EVENT_DEVICE_PRESENCE,
+            payload = eventJson.encodeToJsonElement(DeviceCapabilitiesSnapshot.serializer(), sanitized),
+            targetDeviceId = null,
+        )
+    }
+
+    private fun publishDevicePresenceForDevice(device: PairedDevice) {
+        val snapshot = deviceToolMailbox.capabilitiesOf(device.id) ?: return
+        publishDevicePresence(snapshot.copy(pushReachable = isDevicePushReachable(device)))
+    }
+
+    internal fun isDeviceApnsWakeable(device: PairedDevice): Boolean {
+        if (!pushConfigured) return false
+        if (device.apnsToken() == null) return false
+        val currentSender = pushSender
+        if (currentSender is CompositePushSender && !currentSender.isProviderConfigured(CompositePushSender.PROVIDER_APNS)) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Sends a silent APNs background wakeup push for a standby iOS device before a background-safe
+     * remote tool call. Returns `true` only when a wakeup push was actually sent; throttled to at
+     * most once per [DEVICE_CALL_WAKEUP_COOLDOWN_MS] per device.
+     */
+    suspend fun sendDeviceCallWakeupPush(
+        deviceId: String,
+        tool: String,
+        callId: String? = null,
+    ): Boolean {
+        if (!pushConfigured) return false
+        if (DeviceToolMailbox.isWakeupForbiddenTool(tool)) return false
+        if (deviceToolMailbox.isLive(deviceId)) return false
+        val device = findDeviceById(deviceId) ?: return false
+        if (!isDeviceApnsWakeable(device)) return false
+        val token = device.apnsToken() ?: return false
+        val nowMs = (clockEpochSeconds() * 1_000.0).toLong()
+        var throttled = false
+        deviceCallWakeupCooldownByDevice.compute(deviceId) { _, lastSentMs ->
+            if (lastSentMs != null && nowMs >= lastSentMs && (nowMs - lastSentMs) < DEVICE_CALL_WAKEUP_COOLDOWN_MS) {
+                throttled = true
+                lastSentMs
+            } else {
+                nowMs
+            }
+        }
+        if (throttled) return false
+        val payload = PushMessagePayload(
+            deviceId = device.id,
+            platform = device.platform,
+            pushToken = token,
+            title = "",
+            body = "",
+            toolCallId = callId,
+            category = ApnsPushSender.DEVICE_CALL_WAKEUP_CATEGORY,
+            highRisk = false,
+            silent = true,
+            interruptionLevel = "passive",
+            type = "device_call_wakeup",
+            gatewayId = identity.id,
+            pushProvider = CompositePushSender.PROVIDER_APNS,
+            tag = "device-call-wakeup:${device.id}",
+            toolName = tool,
+        )
+        val result = withTimeoutOrNull(ApnsPushSender.REQUEST_TIMEOUT_MS) {
+            pushSlots.withPermit {
+                if (deviceToolMailbox.isLive(device.id)) return@withPermit Result.failure(IllegalStateException("already_live"))
+                sendPush(payload)
+            }
+        } ?: Result.failure(IllegalStateException("device_call_wakeup_timeout"))
+        if (result.isFailure) {
+            recordAudit("device-call-wakeup-push-failed", mapOf("device" to device.id, "tool" to tool))
+            return false
+        }
+        recordAudit("device-call-wakeup-push-sent", mapOf("device" to device.id, "tool" to tool))
+        return true
     }
 
     internal fun selectPushTargetDevices(
@@ -1276,24 +1384,40 @@ class CloudGatewayState(
         return try {
             val devices = loadDevicesStrict()
             if (devices.none { it.id == device.id }) return 401 to "unauthorized"
+            val affected = mutableListOf<PairedDevice>()
             val list = devices.map { existing ->
                 when {
-                    existing.id == device.id -> existing.copy(
-                        pushToken = token,
-                        pushEnvironment = environment,
-                        pushProvider = normalizedProvider,
-                        pushAppId = cleanAppId,
-                    )
-                    existing.pushToken == token -> existing.copy(
-                        pushToken = null,
-                        pushEnvironment = null,
-                        pushProvider = null,
-                        pushAppId = null,
-                    )
+                    existing.id == device.id -> {
+                        val updated = existing.copy(
+                            pushToken = token,
+                            pushEnvironment = environment,
+                            pushProvider = normalizedProvider,
+                            pushAppId = cleanAppId,
+                        )
+                        if (isDevicePushReachable(existing) != isDevicePushReachable(updated)) {
+                            affected += updated
+                        }
+                        updated
+                    }
+                    existing.pushToken == token -> {
+                        val cleared = existing.copy(
+                            pushToken = null,
+                            pushEnvironment = null,
+                            pushProvider = null,
+                            pushAppId = null,
+                        )
+                        if (isDevicePushReachable(existing) != isDevicePushReachable(cleared)) {
+                            affected += cleared
+                        }
+                        cleared
+                    }
                     else -> existing
                 }
             }
             saveDevicesStrict(list)
+            for (changedDevice in affected) {
+                publishDevicePresenceForDevice(changedDevice)
+            }
             200 to null
         } catch (e: Exception) {
             500 to "无法保存推送 token: ${e.message}"
@@ -1304,18 +1428,24 @@ class CloudGatewayState(
     fun clearPushToken(deviceId: String, expectedToken: String? = null, reason: String = "invalid_token"): Boolean {
         val current = runCatching { loadDevicesStrict() }.getOrNull() ?: return false
         var changed = false
+        var affectedDevice: PairedDevice? = null
         val updated = current.map { existing ->
             if (existing.id == deviceId && existing.pushToken != null &&
                 (expectedToken == null || existing.pushToken == expectedToken)
             ) {
                 changed = true
-                existing.copy(pushToken = null, pushEnvironment = null, pushProvider = null, pushAppId = null)
+                val cleared = existing.copy(pushToken = null, pushEnvironment = null, pushProvider = null, pushAppId = null)
+                if (isDevicePushReachable(existing) != isDevicePushReachable(cleared)) {
+                    affectedDevice = cleared
+                }
+                cleared
             } else {
                 existing
             }
         }
         if (!changed) return false
         saveDevicesStrict(updated)
+        affectedDevice?.let(::publishDevicePresenceForDevice)
         recordAudit("push-token-cleared", mapOf("device" to deviceId, "reason" to reason))
         return true
     }
@@ -2756,6 +2886,7 @@ class CloudGatewayState(
 
     companion object {
         const val MAX_DEVICE_NAME_LENGTH = 64
+        const val DEVICE_CALL_WAKEUP_COOLDOWN_MS = 15_000L
         val VALID_PLATFORMS = setOf("ios", "android", "harmony", "macos", "linux")
         val NATIVE_PLATFORMS = setOf("ios", "android", "harmony", "macos")
         val VALID_SCHEDULE_RULES = setOf("once", "hourly", "daily", "weekdays", "weekly", "interval")

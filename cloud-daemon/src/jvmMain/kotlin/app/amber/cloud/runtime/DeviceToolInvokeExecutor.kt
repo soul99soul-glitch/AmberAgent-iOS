@@ -195,6 +195,7 @@ class DeviceToolInvokeExecutor(
                         put("name", dev.name)
                         put("platform", dev.platform)
                         put("online", cap?.live == true)
+                        put("pushReachable", gatewayState.isDevicePushReachable(dev))
                         put("lastActiveAt", cap?.updatedAtMs ?: (dev.lastSeenAt * 1_000.0).toLong())
                         put("capabilities", buildJsonArray { enabledTools.forEach { add(JsonPrimitive(it)) } })
                         cap?.toolSpecs?.let { specs ->
@@ -257,7 +258,13 @@ class DeviceToolInvokeExecutor(
         }
 
         val caps = mailbox.capabilitiesOf(deviceId)
-        if (caps == null || !caps.live) {
+            ?: return errorResponse("device_offline", "目标设备当前不在线", deviceId = deviceId)
+        val canWakeStandby = !caps.live &&
+            !DeviceToolMailbox.isWakeupForbiddenTool(toolName) &&
+            toolName in caps.tools &&
+            DeviceToolMailbox.isToolConsentSatisfied(toolName, caps.consent) &&
+            gatewayState.isDeviceApnsWakeable(targetDevice)
+        if (!caps.live && !canWakeStandby) {
             return errorResponse("device_offline", "目标设备当前不在线", deviceId = deviceId)
         }
         if (toolName !in caps.tools) {
@@ -301,14 +308,12 @@ class DeviceToolInvokeExecutor(
         } else {
             arguments
         }
-        val defaultTimeout = if (
+        val defaultTimeout = when {
             toolName in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS ||
-            toolName in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
-            toolName == DeviceToolMailbox.MAC_RUN_TASK
-        ) {
-            DeviceToolMailbox.DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS
-        } else {
-            DeviceToolMailbox.DEFAULT_TIMEOUT_MS
+                toolName in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
+                toolName == DeviceToolMailbox.MAC_RUN_TASK -> DeviceToolMailbox.DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS
+            canWakeStandby -> DeviceToolMailbox.MAX_TIMEOUT_MS
+            else -> DeviceToolMailbox.DEFAULT_TIMEOUT_MS
         }
         val outcome = mailbox.invoke(
             deviceId = deviceId,
@@ -504,6 +509,31 @@ class DeviceToolInvokeExecutor(
             }
 
             is DeviceToolMailbox.DeviceSelectionResult.Offline -> {
+                val targetPaired = pairedDevices.firstOrNull { it.id == selection.deviceId }
+                val canWakeStandby = !isMailTool &&
+                    !DeviceToolMailbox.isWakeupForbiddenTool(toolName) &&
+                    targetPaired != null &&
+                    gatewayState.isDeviceApnsWakeable(targetPaired)
+                if (canWakeStandby) {
+                    if (isHistoryTool) turnAuth.turnPrivacyState.markPrivateHistoryAccessed(selection.deviceId)
+                    val effectiveTimeout = requestedTimeoutMs ?: DeviceToolMailbox.MAX_TIMEOUT_MS
+                    when (val outcome = mailbox.invoke(
+                        deviceId = selection.deviceId,
+                        tool = toolName,
+                        args = validatedArgs,
+                        timeoutMs = effectiveTimeout,
+                        background = false,
+                    )) {
+                        is DeviceInvokeOutcome.Completed -> return handleInvokeOutcome(toolName, selection.deviceId, outcome)
+                        is DeviceInvokeOutcome.Error -> {
+                            if (outcome.code == "device_offline") {
+                                val fallback = tryOfflineFallback(toolName, validatedArgs, fallbackDevices, selection.deviceId)
+                                if (fallback != null) return fallback
+                            }
+                            return handleInvokeOutcome(toolName, selection.deviceId, outcome)
+                        }
+                    }
+                }
                 // Target device is not live: never queue; degrade for eligible non-mail tools or return device_offline.
                 if (!isMailTool) {
                     val fallback = tryOfflineFallback(toolName, validatedArgs, fallbackDevices, selection.deviceId)

@@ -59,6 +59,7 @@ data class DeviceCapabilitiesSnapshot(
     val lanAccel: LanAccelConfig? = null,
     val toolSpecs: JsonArray? = null,
     val live: Boolean,
+    val pushReachable: Boolean = false,
     val updatedAtMs: Long,
 )
 
@@ -173,6 +174,7 @@ class DeviceToolMailbox(
         var lastPollReturnMs: Long = 0L,
         var lastActiveAtMs: Long = 0L,
         var waiter: CompletableDeferred<Unit>? = null,
+        val liveWaiters: MutableList<CompletableDeferred<Unit>> = mutableListOf(),
     )
 
     @Volatile
@@ -181,6 +183,12 @@ class DeviceToolMailbox(
     @Volatile
     var onCallSettled: ((requesterDeviceId: String, response: ClientDeviceCallResponse, conversationId: String?) -> Unit)? = null
     internal var onScreenRecordingApproval: (suspend (PendingApprovalItem) -> Unit)? = null
+
+    @Volatile
+    var pushReachableCheck: ((PairedDevice) -> Boolean)? = null
+
+    @Volatile
+    var onWakeStandbyDevice: (suspend (deviceId: String, tool: String) -> Boolean)? = null
 
     private data class CallRecord(
         val callId: String,
@@ -328,15 +336,20 @@ class DeviceToolMailbox(
         toSnapshotLocked(updated, clockMs())
     }
 
-    fun removeDevice(deviceId: String) = synchronized(lock) {
-        capabilitiesByDevice.remove(deviceId)
-        livenessByDevice.remove(deviceId)?.waiter?.complete(Unit)
-        callsById.values.filter {
-            !it.state.isTerminal && (it.deviceId == deviceId || it.requester?.id == deviceId)
-        }.forEach { cancelCall(it.callId) }
-        rateWindowByDevice.remove(deviceId)
-        clientRateWindowByRequester.remove(deviceId)
-        Unit
+    fun removeDevice(deviceId: String) {
+        val removedLiveness: DeviceLiveness?
+        synchronized(lock) {
+            capabilitiesByDevice.remove(deviceId)
+            removedLiveness = livenessByDevice.remove(deviceId)
+            callsById.values.filter {
+                !it.state.isTerminal && (it.deviceId == deviceId || it.requester?.id == deviceId)
+            }.forEach { cancelCall(it.callId) }
+            rateWindowByDevice.remove(deviceId)
+            clientRateWindowByRequester.remove(deviceId)
+        }
+        removedLiveness?.waiter?.complete(Unit)
+        removedLiveness?.liveWaiters?.forEach { it.complete(Unit) }
+        removedLiveness?.liveWaiters?.clear()
     }
 
     fun capabilitiesOf(deviceId: String): DeviceCapabilitiesSnapshot? = synchronized(lock) {
@@ -344,11 +357,16 @@ class DeviceToolMailbox(
         capabilitiesByDevice[deviceId]?.let { toSnapshotLocked(it, now) }
     }
 
-    fun registerSseConnection(deviceId: String) = synchronized(lock) {
-        val now = clockMs()
-        val liveness = livenessByDevice.getOrPut(deviceId) { DeviceLiveness() }
-        liveness.activeSseConnections += 1
-        liveness.lastActiveAtMs = maxOf(liveness.lastActiveAtMs, now)
+    fun registerSseConnection(deviceId: String) {
+        val waitersToNotify: List<CompletableDeferred<Unit>>
+        synchronized(lock) {
+            val now = clockMs()
+            val liveness = livenessByDevice.getOrPut(deviceId) { DeviceLiveness() }
+            liveness.activeSseConnections += 1
+            liveness.lastActiveAtMs = maxOf(liveness.lastActiveAtMs, now)
+            waitersToNotify = drainLiveWaitersLocked(liveness)
+        }
+        waitersToNotify.forEach { it.complete(Unit) }
     }
 
     fun unregisterSseConnection(deviceId: String) = synchronized(lock) {
@@ -360,6 +378,30 @@ class DeviceToolMailbox(
 
     fun isLive(deviceId: String): Boolean = synchronized(lock) {
         isLiveLocked(deviceId, clockMs())
+    }
+
+    internal suspend fun waitForDeviceLive(deviceId: String, timeoutMs: Long): Boolean {
+        if (timeoutMs <= 0L) return isLive(deviceId)
+        val deferred = synchronized(lock) {
+            if (isLiveLocked(deviceId, clockMs())) return true
+            val liveness = livenessByDevice.getOrPut(deviceId) { DeviceLiveness() }
+            CompletableDeferred<Unit>().also { liveness.liveWaiters.add(it) }
+        }
+        try {
+            withTimeoutOrNull(timeoutMs) { deferred.await() }
+        } finally {
+            synchronized(lock) {
+                livenessByDevice[deviceId]?.liveWaiters?.remove(deferred)
+            }
+        }
+        return isLive(deviceId)
+    }
+
+    private fun drainLiveWaitersLocked(liveness: DeviceLiveness): List<CompletableDeferred<Unit>> {
+        if (liveness.liveWaiters.isEmpty()) return emptyList()
+        val copy = liveness.liveWaiters.toList()
+        liveness.liveWaiters.clear()
+        return copy
     }
 
     internal fun hasSseConnection(deviceId: String): Boolean = synchronized(lock) {
@@ -401,12 +443,14 @@ class DeviceToolMailbox(
     suspend fun pollCalls(device: PairedDevice, waitSeconds: Int): List<DeviceCallPollItem> {
         require(waitSeconds in 0..MAX_LONG_POLL_SECONDS) { "invalid_wait" }
         var waiter: CompletableDeferred<Unit>? = null
+        var liveWaitersToNotify: List<CompletableDeferred<Unit>> = emptyList()
         val immediate = synchronized(lock) {
             val now = clockMs()
             expireStaleCallsLocked(now)
             val liveness = livenessByDevice.getOrPut(device.id) { DeviceLiveness() }
             liveness.activePollers += 1
             liveness.lastActiveAtMs = now
+            liveWaitersToNotify = drainLiveWaitersLocked(liveness)
             val drained = drainQueuedForDeviceLocked(device.id, now)
             if (drained.isEmpty() && waitSeconds > 0) {
                 val existing = liveness.waiter
@@ -418,6 +462,7 @@ class DeviceToolMailbox(
             }
             drained
         }
+        liveWaitersToNotify.forEach { it.complete(Unit) }
         try {
             if (immediate.isNotEmpty() || waitSeconds == 0) {
                 return immediate
@@ -831,17 +876,22 @@ class DeviceToolMailbox(
             }
         }
 
-        val liveCapable = capable.filter { isLiveLocked(it.deviceId, now) }
-        if (liveCapable.isEmpty()) {
-            val recent = capable.maxByOrNull { livenessByDevice[it.deviceId]?.lastActiveAtMs ?: it.updatedAtMs }!!
-            return@synchronized DeviceSelectionResult.Offline(recent.deviceId, recent.platform)
-        }
-
         val preferredPlatform = normalizedTargetPlatform ?: when (tool) {
             "local_calendar_list", "local_reminders_list" -> "ios"
             "local_history_search", "local_memory_search", "local_mail_search", "local_mail_read", "local_mail_delta" -> "macos"
             "android_virtual_screen_screenshot", "android_virtual_screen_run" -> "android"
             else -> ""
+        }
+        val liveCapable = capable.filter { isLiveLocked(it.deviceId, now) }
+        if (liveCapable.isEmpty()) {
+            val canWake = !isWakeupForbiddenTool(tool)
+            val recent = capable.sortedWith(
+                compareByDescending<StoredCapabilities> { caps ->
+                    canWake && pairedById[caps.deviceId]?.let { pushReachableCheck?.invoke(it) == true } == true
+                }.thenByDescending { it.platform == preferredPlatform }
+                    .thenByDescending { livenessByDevice[it.deviceId]?.lastActiveAtMs ?: it.updatedAtMs }
+            ).first()
+            return@synchronized DeviceSelectionResult.Offline(recent.deviceId, recent.platform)
         }
         val chosen = liveCapable.sortedWith(
             compareByDescending<StoredCapabilities> { it.platform == preferredPlatform }
@@ -856,9 +906,41 @@ class DeviceToolMailbox(
         data class Error(val code: String, val message: String, val deviceId: String? = null) : DeviceSelectionResult
     }
 
+    private enum class WakeAttemptResult {
+        NOT_ATTEMPTED,
+        WOKE_UP,
+        TIMED_OUT,
+    }
+
+    private suspend fun attemptWakeStandbyDevice(
+        deviceId: String,
+        tool: String,
+        deadlineAtMs: Long,
+    ): WakeAttemptResult {
+        if (isWakeupForbiddenTool(tool)) return WakeAttemptResult.NOT_ATTEMPTED
+        val wake = onWakeStandbyDevice ?: return WakeAttemptResult.NOT_ATTEMPTED
+        val sent = try {
+            wake(deviceId, tool)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            false
+        }
+        if (!sent) return if (isLive(deviceId)) WakeAttemptResult.WOKE_UP else WakeAttemptResult.NOT_ATTEMPTED
+        if (isLive(deviceId)) return WakeAttemptResult.WOKE_UP
+        val remainingMs = (deadlineAtMs - clockMs()).coerceAtMost(WAKEUP_WAIT_TIMEOUT_MS)
+        if (remainingMs <= 0L) return WakeAttemptResult.TIMED_OUT
+        return if (waitForDeviceLive(deviceId, remainingMs)) {
+            WakeAttemptResult.WOKE_UP
+        } else {
+            WakeAttemptResult.TIMED_OUT
+        }
+    }
+
     /**
      * Enqueues a call to a `live` device and suspends until result, timeout, or coroutine cancellation.
-     * Never queues onto an `offline` device.
+     * For standby push-reachable devices on background-safe tools, attempts one silent APNs wakeup
+     * and waits up to [WAKEUP_WAIT_TIMEOUT_MS] (clamped by remaining deadline) before failing with `device_offline`.
      */
     suspend fun invoke(
         deviceId: String,
@@ -891,40 +973,53 @@ class DeviceToolMailbox(
                 ?: return DeviceInvokeOutcome.Error("invalid_args", "录屏时长必须为 1–30 秒", deviceId)
         } else null
 
-        val created: CallRecord = synchronized(lock) {
+        val startedAtMs = clockMs()
+        val overallDeadlineAtMs = startedAtMs + clampedTimeoutMs
+
+        fun tryCreateInvokeCall(allowWakeup: Boolean, offlineMessage: String): Any = synchronized(lock) {
             val now = clockMs()
             expireStaleCallsLocked(now)
             pruneOldTerminalCallsLocked(now)
 
             val caps = capabilitiesByDevice[deviceId]
-                ?: return DeviceInvokeOutcome.Error(
+                ?: return@synchronized DeviceInvokeOutcome.Error(
                     code = if (isLiveLocked(deviceId, now)) "device_unsupported" else "device_offline",
                     message = "目标设备未上报能力或当前离线",
                     deviceId = deviceId,
                 )
             if (tool !in caps.tools) {
-                return DeviceInvokeOutcome.Error("device_unsupported", "目标设备不支持 $tool", deviceId = deviceId)
+                return@synchronized DeviceInvokeOutcome.Error("device_unsupported", "目标设备不支持 $tool", deviceId = deviceId)
             }
             if (!isToolConsentSatisfied(tool, caps.consent)) {
-                return DeviceInvokeOutcome.Error("device_denied", "目标设备未开启 ${consentKey ?: tool} 授权开关", deviceId = deviceId)
+                return@synchronized DeviceInvokeOutcome.Error("device_denied", "目标设备未开启 ${consentKey ?: tool} 授权开关", deviceId = deviceId)
             }
             if (isMailTool && (caps.accountBinding == null || (requiredAccountBinding != null && caps.accountBinding != requiredAccountBinding))) {
-                return DeviceInvokeOutcome.Error("device_denied", "目标设备邮件账号绑定不一致", deviceId = deviceId)
+                return@synchronized DeviceInvokeOutcome.Error("device_denied", "目标设备邮件账号绑定不一致", deviceId = deviceId)
             }
             if (isMailTool && (requiredMailDestination == null || caps.mailModelDestination != requiredMailDestination)) {
-                return DeviceInvokeOutcome.Error("mail_destination_unconfirmed", "请在已配对 Mac 确认当前主模型的邮件接收地址", deviceId = deviceId)
+                return@synchronized DeviceInvokeOutcome.Error("mail_destination_unconfirmed", "请在已配对 Mac 确认当前主模型的邮件接收地址", deviceId = deviceId)
             }
             if (!isLiveLocked(deviceId, now)) {
-                return DeviceInvokeOutcome.Error("device_offline", "目标设备当前离线", deviceId = deviceId)
+                if (allowWakeup && !isWakeupForbiddenTool(tool) && onWakeStandbyDevice != null) {
+                    return@synchronized WakeAttemptResult.NOT_ATTEMPTED
+                }
+                return@synchronized DeviceInvokeOutcome.Error("device_offline", offlineMessage, deviceId = deviceId)
+            }
+            if (now >= overallDeadlineAtMs) {
+                return@synchronized DeviceInvokeOutcome.Error(
+                    code = "device_timeout",
+                    message = "设备调用在 ${clampedTimeoutMs}ms 内未返回结果",
+                    deviceId = deviceId,
+                )
             }
 
             // Concurrency limit: max 2 in-flight per device; max 1 background to preserve 1 foreground slot.
             val inflight = callsById.values.filter { it.deviceId == deviceId && !it.state.isTerminal }
             if (inflight.size >= MAX_CONCURRENT_PER_DEVICE) {
-                return DeviceInvokeOutcome.Error("rate_limited", "设备并发调用已达上限（≤$MAX_CONCURRENT_PER_DEVICE）", deviceId = deviceId)
+                return@synchronized DeviceInvokeOutcome.Error("rate_limited", "设备并发调用已达上限（≤$MAX_CONCURRENT_PER_DEVICE）", deviceId = deviceId)
             }
             if (background && inflight.count { it.background } >= MAX_BACKGROUND_CONCURRENT_PER_DEVICE) {
-                return DeviceInvokeOutcome.Error("rate_limited", "设备后台读并发已达上限（为前台保留 1 个执行位）", deviceId = deviceId)
+                return@synchronized DeviceInvokeOutcome.Error("rate_limited", "设备后台读并发已达上限（为前台保留 1 个执行位）", deviceId = deviceId)
             }
 
             // Rate limit: max 6 calls per minute per device.
@@ -933,10 +1028,10 @@ class DeviceToolMailbox(
                 window.removeFirst()
             }
             if (window.size >= MAX_CALLS_PER_MINUTE) {
-                return DeviceInvokeOutcome.Error("rate_limited", "设备调用频率超限（每分钟最多 $MAX_CALLS_PER_MINUTE 次）", deviceId = deviceId)
+                return@synchronized DeviceInvokeOutcome.Error("rate_limited", "设备调用频率超限（每分钟最多 $MAX_CALLS_PER_MINUTE 次）", deviceId = deviceId)
             }
             if (!makeRoomForCallLocked()) {
-                return DeviceInvokeOutcome.Error("rate_limited", "设备调用队列已满", deviceId = deviceId)
+                return@synchronized DeviceInvokeOutcome.Error("rate_limited", "设备调用队列已满", deviceId = deviceId)
             }
             window.addLast(now)
 
@@ -953,7 +1048,7 @@ class DeviceToolMailbox(
                 accountBinding = caps.accountBinding.takeIf { isMailTool },
                 background = background,
                 createdAtMs = now,
-                deadlineAtMs = now + clampedTimeoutMs,
+                deadlineAtMs = overallDeadlineAtMs,
                 requester = requester,
                 conversationId = conversationId,
                 macTaskWorkerId = macTaskWorkerId,
@@ -963,13 +1058,30 @@ class DeviceToolMailbox(
             record
         }
 
+        val created: CallRecord = when (val first = tryCreateInvokeCall(allowWakeup = true, offlineMessage = "目标设备当前离线")) {
+            is CallRecord -> first
+            is DeviceInvokeOutcome.Error -> return first
+            else -> when (attemptWakeStandbyDevice(deviceId, tool, overallDeadlineAtMs)) {
+                WakeAttemptResult.NOT_ATTEMPTED ->
+                    return DeviceInvokeOutcome.Error("device_offline", "目标设备当前离线", deviceId = deviceId)
+                WakeAttemptResult.TIMED_OUT ->
+                    return DeviceInvokeOutcome.Error("device_offline", STANDBY_WAKEUP_TIMEOUT_MESSAGE, deviceId = deviceId)
+                WakeAttemptResult.WOKE_UP -> when (val retry = tryCreateInvokeCall(allowWakeup = false, offlineMessage = STANDBY_WAKEUP_TIMEOUT_MESSAGE)) {
+                    is CallRecord -> retry
+                    is DeviceInvokeOutcome.Error -> return retry
+                    else -> return DeviceInvokeOutcome.Error("device_offline", STANDBY_WAKEUP_TIMEOUT_MESSAGE, deviceId = deviceId)
+                }
+            }
+        }
+
         return try {
             publishNewCall(created)
+            val remainingTimeoutMs = (created.deadlineAtMs - clockMs()).coerceAtLeast(1L)
             val acceptance = created.macAcceptance
             if (acceptance != null) {
-                return awaitMacTask(created, acceptance, clampedTimeoutMs)
+                return awaitMacTask(created, acceptance, remainingTimeoutMs)
             }
-            val result = withTimeoutOrNull(clampedTimeoutMs) {
+            val result = withTimeoutOrNull(remainingTimeoutMs) {
                 created.completion.await()
             }
             if (result != null) {
@@ -1057,30 +1169,44 @@ class DeviceToolMailbox(
             CLIENT_CALL_EXECUTION_TIMEOUT_MS
         }
 
-        val created: CallRecord = synchronized(lock) {
+        val startedAtMs = clockMs()
+        val clientWaitDeadlineAtMs = if (waitSeconds > 0) startedAtMs + waitSeconds * 1_000L else null
+        val wakeupDeadlineAtMs = clientWaitDeadlineAtMs ?: (startedAtMs + executionTimeoutMs)
+
+        fun tryCreateClientCall(allowWakeup: Boolean, offlineMessage: String): Any = synchronized(lock) {
             val now = clockMs()
             expireStaleCallsLocked(now)
             pruneOldTerminalCallsLocked(now)
 
             if (pairedDevices.none { it.id == requester.id } || pairedDevices.none { it.id == targetDeviceId }) {
-                return clientCallFailed("", "device_not_found", "目标设备未配对或不存在")
-            }
-            if (!isLiveLocked(targetDeviceId, now)) {
-                return clientCallFailed("", "device_offline", "目标设备当前不在线")
+                return@synchronized clientCallFailed("", "device_not_found", "目标设备未配对或不存在")
             }
             val caps = capabilitiesByDevice[targetDeviceId]
+            if (!isLiveLocked(targetDeviceId, now)) {
+                if (allowWakeup &&
+                    caps != null &&
+                    normalizedTool in caps.tools &&
+                    isToolConsentSatisfied(normalizedTool, caps.consent) &&
+                    !isMailTool &&
+                    !isWakeupForbiddenTool(normalizedTool) &&
+                    onWakeStandbyDevice != null
+                ) {
+                    return@synchronized WakeAttemptResult.NOT_ATTEMPTED
+                }
+                return@synchronized clientCallFailed("", "device_offline", offlineMessage)
+            }
             if (caps == null || normalizedTool !in caps.tools) {
-                return clientCallFailed("", "device_unsupported", "目标设备未开放该能力：$normalizedTool")
+                return@synchronized clientCallFailed("", "device_unsupported", "目标设备未开放该能力：$normalizedTool")
             }
             if (!isToolConsentSatisfied(normalizedTool, caps.consent)) {
-                return clientCallFailed("", "device_denied", "目标设备未开启 ${consentKey ?: normalizedTool} 授权开关")
+                return@synchronized clientCallFailed("", "device_denied", "目标设备未开启 ${consentKey ?: normalizedTool} 授权开关")
             }
             if (isMailTool) {
-                return clientCallFailed("", "device_denied", "私人邮件能力暂不支持从其他设备直接调用")
+                return@synchronized clientCallFailed("", "device_denied", "私人邮件能力暂不支持从其他设备直接调用")
             }
             val inflight = callsById.values.filter { it.deviceId == targetDeviceId && !it.state.isTerminal }
             if (inflight.size >= MAX_CONCURRENT_PER_DEVICE) {
-                return clientCallFailed("", "rate_limited", "目标设备当前并发调用已达上限（≤$MAX_CONCURRENT_PER_DEVICE）")
+                return@synchronized clientCallFailed("", "rate_limited", "目标设备当前并发调用已达上限（≤$MAX_CONCURRENT_PER_DEVICE）")
             }
 
             val window = rateWindowByDevice.getOrPut(targetDeviceId) { ArrayDeque() }
@@ -1088,14 +1214,14 @@ class DeviceToolMailbox(
                 window.removeFirst()
             }
             if (window.size >= MAX_CALLS_PER_MINUTE) {
-                return clientCallFailed("", "rate_limited", "目标设备调用频率超限（每分钟最多 $MAX_CALLS_PER_MINUTE 次）")
+                return@synchronized clientCallFailed("", "rate_limited", "目标设备调用频率超限（每分钟最多 $MAX_CALLS_PER_MINUTE 次）")
             }
             val requesterWindow = clientRateWindowByRequester.getOrPut(requester.id) { ArrayDeque() }
             while (requesterWindow.isNotEmpty() && now - requesterWindow.first() >= RATE_LIMIT_WINDOW_MS) {
                 requesterWindow.removeFirst()
             }
             if (requesterWindow.size >= MAX_CALLS_PER_MINUTE || !makeRoomForCallLocked()) {
-                return clientCallFailed("", "rate_limited", "跨设备调用过于频繁，请稍后再试")
+                return@synchronized clientCallFailed("", "rate_limited", "跨设备调用过于频繁，请稍后再试")
             }
             window.addLast(now)
             requesterWindow.addLast(now)
@@ -1123,11 +1249,30 @@ class DeviceToolMailbox(
             record
         }
 
+        val created: CallRecord = when (val first = tryCreateClientCall(allowWakeup = true, offlineMessage = "目标设备当前不在线")) {
+            is CallRecord -> first
+            is ClientDeviceCallResponse -> return first
+            else -> when (attemptWakeStandbyDevice(targetDeviceId, normalizedTool, wakeupDeadlineAtMs)) {
+                WakeAttemptResult.NOT_ATTEMPTED ->
+                    return clientCallFailed("", "device_offline", "目标设备当前不在线")
+                WakeAttemptResult.TIMED_OUT ->
+                    return clientCallFailed("", "device_offline", STANDBY_WAKEUP_TIMEOUT_MESSAGE)
+                WakeAttemptResult.WOKE_UP -> when (val retry = tryCreateClientCall(allowWakeup = false, offlineMessage = STANDBY_WAKEUP_TIMEOUT_MESSAGE)) {
+                    is CallRecord -> retry
+                    is ClientDeviceCallResponse -> return retry
+                    else -> return clientCallFailed("", "device_offline", STANDBY_WAKEUP_TIMEOUT_MESSAGE)
+                }
+            }
+        }
+
         publishNewCall(created)
 
-        if (waitSeconds > 0) {
-            withTimeoutOrNull(waitSeconds * 1_000L) {
-                created.completion.await()
+        if (clientWaitDeadlineAtMs != null) {
+            val remainingWaitMs = clientWaitDeadlineAtMs - clockMs()
+            if (remainingWaitMs > 0L) {
+                withTimeoutOrNull(remainingWaitMs) {
+                    created.completion.await()
+                }
             }
         }
 
@@ -1237,17 +1382,33 @@ class DeviceToolMailbox(
      * Renders compact tail roster for `<connected-devices>...</connected-devices>`,
      * injected only on the last user turn so the L0 system prompt prefix stays cache-hot.
      */
-    fun renderConnectedDevicesTail(pairedDevices: List<PairedDevice>): String? = synchronized(lock) {
+    fun renderConnectedDevicesTail(
+        pairedDevices: List<PairedDevice>,
+        isPushReachable: (PairedDevice) -> Boolean = { pushReachableCheck?.invoke(it) == true },
+    ): String? = synchronized(lock) {
         val now = clockMs()
         val pairedById = pairedDevices.associateBy { it.id }
         val lines = capabilitiesByDevice.values
             .filter { it.deviceId in pairedById }
             .sortedWith(
-                compareByDescending<StoredCapabilities> { isLiveLocked(it.deviceId, now) }
-                    .thenBy { it.deviceName }
+                compareBy<StoredCapabilities> { caps ->
+                    val live = isLiveLocked(caps.deviceId, now)
+                    val standby = !live && isPushReachable(pairedById.getValue(caps.deviceId))
+                    when {
+                        live -> 0
+                        standby -> 1
+                        else -> 2
+                    }
+                }.thenBy { it.deviceName }
             )
             .map { caps ->
-                val stateLabel = if (isLiveLocked(caps.deviceId, now)) "live" else "offline"
+                val live = isLiveLocked(caps.deviceId, now)
+                val standby = !live && isPushReachable(pairedById.getValue(caps.deviceId))
+                val stateLabel = when {
+                    live -> "live"
+                    standby -> "standby(push)"
+                    else -> "offline"
+                }
                 val enabledCapabilities = buildList {
                     if (caps.mailModelDestination != null && "local_mail_search" in caps.tools && caps.consent["mailRead"] == true) add("mail")
                     if (caps.mailModelDestination != null && "local_mail_delta" in caps.tools && caps.consent["mailWatch"] == true) add("mailWatch")
@@ -1370,6 +1531,8 @@ class DeviceToolMailbox(
         const val MAX_VIRTUAL_SCREEN_TIMEOUT_MS = 60_000L
         const val MAX_LONG_POLL_SECONDS = 25
         const val LIVE_GRACE_MS = 30_000L
+        const val WAKEUP_WAIT_TIMEOUT_MS = 10_000L
+        const val STANDBY_WAKEUP_TIMEOUT_MESSAGE = "目标设备当前待机，已尝试推送唤醒但未在 10 秒内重连"
         const val MAX_CALLS_PER_MINUTE = 6
         const val RATE_LIMIT_WINDOW_MS = 60_000L
         const val MAX_CONCURRENT_PER_DEVICE = 2
@@ -1406,6 +1569,16 @@ class DeviceToolMailbox(
             } ?: 10
             if (seconds !in 1..30) return null
             return JsonObject(mapOf("seconds" to JsonPrimitive(seconds), "targetDeviceId" to JsonPrimitive(requesterId)))
+        }
+
+        fun isWakeupForbiddenTool(tool: String): Boolean {
+            val normalized = tool.trim().lowercase()
+            return normalized == "screen_record" ||
+                normalized.startsWith("screen.") ||
+                normalized.startsWith("ui.") ||
+                normalized.startsWith("virtual_display.") ||
+                normalized in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
+                normalized in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS
         }
 
         fun consentKeyForTool(tool: String): String? = when (tool) {
