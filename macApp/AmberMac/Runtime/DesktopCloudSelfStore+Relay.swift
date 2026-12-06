@@ -18,16 +18,103 @@ import Foundation
         }
     }
 
+    struct DeviceRenameResult: Equatable {
+        var ok: Bool
+        var deviceId: String
+        var name: String?
+        var errorMessage: String?
+    }
+
     func refreshPairedDevicesCapabilities() async {
         guard let client else { return }
         do {
             let list = try await client.fetchDeviceCapabilities()
             guard self.client === client else { return }
-            pairedDevicesCapabilities = list
+            if pairedDevicesCapabilities != list {
+                pairedDevicesCapabilities = list
+            }
         } catch {
             guard self.client === client else { return }
             _ = forgetIfRevoked(error)
         }
+    }
+
+    @discardableResult
+    func renameDevice(deviceId: String, name: String) async -> DeviceRenameResult {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= DesktopCloudClient.maxDeviceNameLength else {
+            return DeviceRenameResult(
+                ok: false,
+                deviceId: deviceId,
+                name: nil,
+                errorMessage: "设备名称需为 1 到 64 个字符"
+            )
+        }
+        guard let client else {
+            return DeviceRenameResult(
+                ok: false,
+                deviceId: deviceId,
+                name: nil,
+                errorMessage: "请先连接 Amber 云端后再重命名设备"
+            )
+        }
+        do {
+            let response = try await client.renameDevice(deviceId: deviceId, name: trimmed)
+            guard self.client === client else {
+                return DeviceRenameResult(
+                    ok: false,
+                    deviceId: deviceId,
+                    name: nil,
+                    errorMessage: "云端连接已切换，请重试"
+                )
+            }
+            let sanitized = response.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveName = sanitized.isEmpty ? trimmed : sanitized
+            if let idx = pairedDevicesCapabilities.firstIndex(where: { $0.deviceId == deviceId }) {
+                var updated = pairedDevicesCapabilities
+                updated[idx].deviceName = effectiveName
+                if updated != pairedDevicesCapabilities {
+                    pairedDevicesCapabilities = updated
+                }
+            }
+            await refreshPairedDevicesCapabilities()
+            return DeviceRenameResult(ok: true, deviceId: deviceId, name: effectiveName, errorMessage: nil)
+        } catch {
+            guard self.client === client else {
+                return DeviceRenameResult(
+                    ok: false,
+                    deviceId: deviceId,
+                    name: nil,
+                    errorMessage: "云端连接已切换，请重试"
+                )
+            }
+            let revoked = forgetIfRevoked(error)
+            let message = Self.userFacingRenameDeviceErrorMessage(for: error, revoked: revoked)
+            return DeviceRenameResult(ok: false, deviceId: deviceId, name: nil, errorMessage: message)
+        }
+    }
+
+    static func userFacingRenameDeviceErrorMessage(for error: Error, revoked: Bool = false) -> String {
+        if revoked {
+            return "当前设备登录状态已失效，请重新配对后再试"
+        }
+        if let cloudError = error as? DesktopCloudError {
+            switch cloudError {
+            case .unauthorized:
+                return "当前设备登录状态已失效，请重新配对后再试"
+            case .notFound:
+                return "未找到该设备或当前云端暂不支持重命名"
+            case .unreachable:
+                return "暂时无法连接 Amber 云端，请检查网络后重试"
+            case .certificateMismatch, .importKeyChanged:
+                return "云端连接验证异常，请重新配对后再试"
+            case .remoteHighRiskApprovalSuspended:
+                return "暂无权限修改该设备名称"
+            case .conflict, .envelopeExpired, .server, .invalidResponse:
+                return "重命名设备失败，请稍后重试"
+            }
+        }
+        return "重命名设备失败，请稍后重试"
     }
 
     func sendClipboardToRelay(targetPlatform: String? = nil, targetDeviceId: String? = nil) async {

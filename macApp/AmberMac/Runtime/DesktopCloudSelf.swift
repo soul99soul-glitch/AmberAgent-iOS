@@ -472,8 +472,44 @@ actor DesktopCloudClient {
         var id: String { deviceId }
     }
 
+    struct DeviceRenameRequest: Codable, Equatable, Sendable {
+        var name: String
+    }
+
+    struct DeviceRenameResponse: Codable, Equatable, Sendable {
+        var ok: Bool
+        var deviceId: String
+        var name: String
+    }
+
+    static let maxDeviceNameLength = 64
+
     func fetchDeviceCapabilities() async throws -> [PairedDeviceCapabilitiesSnapshot] {
         try decode(await send("GET", "/v2/devices/capabilities"))
+    }
+
+    func renameDevice(deviceId: String, name: String) async throws -> DeviceRenameResponse {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= Self.maxDeviceNameLength else {
+            throw DesktopCloudError.server("设备名称需为 1 到 64 个字符")
+        }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encodedId = deviceId.addingPercentEncoding(withAllowedCharacters: allowed) ?? deviceId
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let body = try encoder.encode(DeviceRenameRequest(name: trimmed))
+        let (status, data) = try await sendRaw("PATCH", "/v2/devices/\(encodedId)", rawBody: body)
+        if (200..<300).contains(status) {
+            let decoded: DeviceRenameResponse = try decode(data)
+            guard decoded.ok else {
+                throw DesktopCloudError.server("重命名设备失败，请稍后重试")
+            }
+            return decoded
+        }
+        if let mapped = Self.responseError(status: status, data: data) {
+            throw mapped
+        }
+        throw DesktopCloudError.invalidResponse
     }
 
     // MARK: - Phase 2 Cross-Device Endpoints

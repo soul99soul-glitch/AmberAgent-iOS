@@ -1661,15 +1661,105 @@ final class MacGatewayStore {
         }
     }
 
+    struct DeviceRenameResult: Equatable {
+        var ok: Bool
+        var deviceId: String
+        var name: String?
+        var errorMessage: String?
+    }
+
     func refreshPairedDevicesCapabilities() async {
         guard let client else { return }
         do {
             let list = try await client.fetchDeviceCapabilities()
             guard self.client === client else { return }
-            pairedDevicesCapabilities = list
+            if pairedDevicesCapabilities != list {
+                pairedDevicesCapabilities = list
+            }
         } catch {
             _ = forgetIfRevoked(error, for: client)
         }
+    }
+
+    @discardableResult
+    func renameDevice(deviceId: String, name: String) async -> DeviceRenameResult {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= MacGatewayClient.maxDeviceNameLength else {
+            return DeviceRenameResult(
+                ok: false,
+                deviceId: deviceId,
+                name: nil,
+                errorMessage: localized("设备名称需为 1 到 64 个字符")
+            )
+        }
+        guard let client else {
+            return DeviceRenameResult(
+                ok: false,
+                deviceId: deviceId,
+                name: nil,
+                errorMessage: localized("请先连接 Amber 云端后再重命名设备")
+            )
+        }
+        do {
+            let response = try await client.renameDevice(deviceId: deviceId, name: trimmed)
+            guard self.client === client else {
+                return DeviceRenameResult(
+                    ok: false,
+                    deviceId: deviceId,
+                    name: nil,
+                    errorMessage: localized("云端连接已切换，请重试")
+                )
+            }
+            let sanitized = response.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveName = sanitized.isEmpty ? trimmed : sanitized
+            if let idx = pairedDevicesCapabilities.firstIndex(where: { $0.deviceId == deviceId }) {
+                var updated = pairedDevicesCapabilities
+                updated[idx].deviceName = effectiveName
+                if updated != pairedDevicesCapabilities {
+                    pairedDevicesCapabilities = updated
+                }
+            }
+            if status?.device.id == deviceId {
+                status?.device.name = effectiveName
+            }
+            await refreshPairedDevicesCapabilities()
+            return DeviceRenameResult(ok: true, deviceId: deviceId, name: effectiveName, errorMessage: nil)
+        } catch {
+            guard self.client === client else {
+                return DeviceRenameResult(
+                    ok: false,
+                    deviceId: deviceId,
+                    name: nil,
+                    errorMessage: localized("云端连接已切换，请重试")
+                )
+            }
+            let revoked = forgetIfRevoked(error, for: client)
+            let message = Self.userFacingRenameDeviceErrorMessage(for: error, revoked: revoked)
+            return DeviceRenameResult(ok: false, deviceId: deviceId, name: nil, errorMessage: message)
+        }
+    }
+
+    static func userFacingRenameDeviceErrorMessage(for error: Error, revoked: Bool = false) -> String {
+        if revoked {
+            return macGatewayL("当前设备登录状态已失效，请重新配对后再试")
+        }
+        if let gatewayError = error as? MacGatewayError {
+            switch gatewayError {
+            case .unauthorized:
+                return macGatewayL("当前设备登录状态已失效，请重新配对后再试")
+            case .notFound:
+                return macGatewayL("未找到该设备或当前云端暂不支持重命名")
+            case .unreachable:
+                return macGatewayL("暂时无法连接 Amber 云端，请检查网络后重试")
+            case .certificateMismatch:
+                return macGatewayL("云端连接验证异常，请重新配对后再试")
+            case .forbidden, .localApprovalRequired:
+                return macGatewayL("暂无权限修改该设备名称")
+            case .conflict, .server, .invalidResponse, .dialogueAttachmentsUnsupported:
+                return macGatewayL("重命名设备失败，请稍后重试")
+            }
+        }
+        return macGatewayL("重命名设备失败，请稍后重试")
     }
 
     func sendClipboardToRelay(targetPlatform: String? = nil, targetDeviceId: String? = nil) async {

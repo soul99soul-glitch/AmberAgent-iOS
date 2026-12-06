@@ -76,6 +76,16 @@ struct IOSPairedDeviceCapabilitiesSnapshot: Codable, Equatable, Sendable, Identi
     var id: String { deviceId }
 }
 
+struct IOSDeviceRenameRequest: Codable, Equatable, Sendable {
+    var name: String
+}
+
+struct IOSDeviceRenameResponse: Codable, Equatable, Sendable {
+    var ok: Bool
+    var deviceId: String
+    var name: String
+}
+
 struct MacGatewayDialogueAttachmentInput: Codable, Equatable, Sendable {
     var relayId: String? = nil
     var mimeType: String
@@ -97,10 +107,43 @@ struct MacGatewayDialogueAttachmentMeta: Codable, Equatable, Sendable {
 extension MacGatewayClient {
     static let relayInlineAttachmentThresholdBytes = 128 * 1024
     static let relayMaxDecodedBytes = 8 * 1024 * 1024
+    static let maxDeviceNameLength = 64
 
     func fetchDeviceCapabilities() async throws -> [IOSPairedDeviceCapabilitiesSnapshot] {
         let data = try await sendData("GET", "/v2/devices/capabilities")
         return try JSONDecoder().decode([IOSPairedDeviceCapabilitiesSnapshot].self, from: data)
+    }
+
+    func renameDevice(deviceId: String, name: String) async throws -> IOSDeviceRenameResponse {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= Self.maxDeviceNameLength else {
+            throw MacGatewayError.server(macGatewayL("设备名称需为 1 到 64 个字符"))
+        }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encodedId = deviceId.addingPercentEncoding(withAllowedCharacters: allowed) ?? deviceId
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let body = try encoder.encode(IOSDeviceRenameRequest(name: trimmed))
+        let response = try await requestData("PATCH", "/v2/devices/\(encodedId)", bodyData: body)
+        switch response.status {
+        case 200..<300:
+            let decoded: IOSDeviceRenameResponse
+            do {
+                decoded = try JSONDecoder().decode(IOSDeviceRenameResponse.self, from: response.data)
+            } catch {
+                throw MacGatewayError.invalidResponse
+            }
+            guard decoded.ok else {
+                throw MacGatewayError.server(macGatewayL("重命名设备失败，请稍后重试"))
+            }
+            return decoded
+        case 401:
+            throw MacGatewayError.unauthorized
+        case 404:
+            throw MacGatewayError.notFound
+        default:
+            throw Self.mappedHTTPError(from: response)
+        }
     }
 
     func createRelayItem(_ request: IOSRelayItemCreateRequest) async throws -> IOSRelayItemMetadata {

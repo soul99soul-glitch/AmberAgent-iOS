@@ -460,4 +460,221 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
             XCTAssertTrue(out.contains("unsupported_tool"), "Legacy tool \(legacy) must return unsupported_tool")
         }
     }
+
+    // MARK: - Device Manual Rename (`PATCH /v2/devices/{deviceId}`)
+
+    func testRenameDeviceSendsPatchUpdatesLocalStateAndTriggersRefresh() async throws {
+        final class Recorder: @unchecked Sendable {
+            var requests: [(method: String, path: String, auth: String?, body: [String: Any]?)] = []
+            var failCapabilitiesRefresh = false
+            var latestDeviceName = "M261DB"
+        }
+        let recorder = Recorder()
+
+        let suite = "test.xdev.rename.mac.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = DesktopCloudSelfStore(
+            settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            autoStartDeviceToolLoop: false
+        )
+        store.pairedDevicesCapabilities = [
+            DesktopCloudClient.PairedDeviceCapabilitiesSnapshot(
+                deviceId: "android-xiaomi-1",
+                deviceName: "M261DB",
+                platform: "android",
+                protocol: "device-tool/1",
+                appVersion: "2.9.0",
+                tools: ["screen.snapshot"],
+                consent: [:],
+                live: true,
+                updatedAtMs: 1_765_000_000_000
+            )
+        ]
+
+        DeviceRenameStubURLProtocol.setHandler { request, bodyData in
+            let method = request.httpMethod ?? ""
+            let path = request.url?.path ?? ""
+            let auth = request.value(forHTTPHeaderField: "Authorization")
+            let bodyObj = bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            recorder.requests.append((method, path, auth, bodyObj))
+
+            if method == "PATCH", path == "/v2/devices/android-xiaomi-1" {
+                let requestedName = (bodyObj?["name"] as? String) ?? ""
+                recorder.latestDeviceName = requestedName
+                let resp = #"{"ok":true,"deviceId":"android-xiaomi-1","name":"\#(requestedName)"}"#
+                return (200, Data(resp.utf8))
+            }
+            if method == "GET", path == "/v2/devices/capabilities" {
+                if recorder.failCapabilitiesRefresh {
+                    return (500, Data(#"{"error":"transient"}"#.utf8))
+                }
+                let list = """
+                [
+                  {
+                    "deviceId": "android-xiaomi-1",
+                    "deviceName": "\(recorder.latestDeviceName)",
+                    "platform": "android",
+                    "protocol": "device-tool/1",
+                    "appVersion": "2.9.0",
+                    "tools": ["screen.snapshot"],
+                    "consent": {},
+                    "live": true,
+                    "updatedAtMs": 1765000002000
+                  }
+                ]
+                """
+                return (200, Data(list.utf8))
+            }
+            return (404, Data())
+        }
+        defer { DeviceRenameStubURLProtocol.setHandler(nil) }
+
+        store.client = DesktopCloudClient(
+            addrs: ["127.0.0.1"],
+            port: 47_821,
+            fingerprint: "test-fp",
+            token: "test-token",
+            protocolClasses: [DeviceRenameStubURLProtocol.self]
+        )
+
+        let result = await store.renameDevice(deviceId: "android-xiaomi-1", name: "  Xiaomi 18 \n")
+        XCTAssertTrue(result.ok)
+        XCTAssertEqual(result.name, "Xiaomi 18")
+        XCTAssertNil(result.errorMessage)
+        XCTAssertEqual(store.pairedDevicesCapabilities.first?.deviceName, "Xiaomi 18")
+        XCTAssertEqual(store.pairedDeviceListEntries.first?.name, "Xiaomi 18")
+
+        XCTAssertEqual(recorder.requests.count, 2)
+        XCTAssertEqual(recorder.requests[0].method, "PATCH")
+        XCTAssertEqual(recorder.requests[0].path, "/v2/devices/android-xiaomi-1")
+        XCTAssertEqual(recorder.requests[0].auth, "Bearer test-token")
+        XCTAssertEqual(recorder.requests[0].body?["name"] as? String, "Xiaomi 18")
+        XCTAssertEqual(recorder.requests[1].method, "GET")
+        XCTAssertEqual(recorder.requests[1].path, "/v2/devices/capabilities")
+
+        // Even if the follow-up capabilities refresh fails transiently, the optimistic local rename remains intact.
+        recorder.failCapabilitiesRefresh = true
+        let second = await store.renameDevice(deviceId: "android-xiaomi-1", name: "小米 18 备用机")
+        XCTAssertTrue(second.ok)
+        XCTAssertEqual(store.pairedDevicesCapabilities.first?.deviceName, "小米 18 备用机")
+    }
+
+    func testRenameDeviceValidationAndFriendlyChineseErrors() async {
+        final class Counter: @unchecked Sendable {
+            var requestCount = 0
+            var nextStatus = 500
+            var nextBody = #"{"error":"internal_raw_code","detail":"stack"}"#
+        }
+        let counter = Counter()
+
+        let suite = "test.xdev.rename.err.mac.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = DesktopCloudSelfStore(
+            settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            autoStartDeviceToolLoop: false
+        )
+
+        // 1) Unpaired client
+        let unpaired = await store.renameDevice(deviceId: "dev-1", name: "OPPO Find X9 Ultra")
+        XCTAssertFalse(unpaired.ok)
+        XCTAssertEqual(unpaired.errorMessage, "请先连接 Amber 云端后再重命名设备")
+
+        DeviceRenameStubURLProtocol.setHandler { _, _ in
+            counter.requestCount += 1
+            return (counter.nextStatus, Data(counter.nextBody.utf8))
+        }
+        defer { DeviceRenameStubURLProtocol.setHandler(nil) }
+
+        store.client = DesktopCloudClient(
+            addrs: ["127.0.0.1"],
+            port: 47_821,
+            fingerprint: "test-fp",
+            token: "test-token",
+            protocolClasses: [DeviceRenameStubURLProtocol.self]
+        )
+
+        // 2) Blank / over-64 rejected locally without network round-trip
+        let blank = await store.renameDevice(deviceId: "dev-1", name: "   \t ")
+        XCTAssertFalse(blank.ok)
+        XCTAssertEqual(blank.errorMessage, "设备名称需为 1 到 64 个字符")
+        let tooLong = await store.renameDevice(deviceId: "dev-1", name: String(repeating: "B", count: 65))
+        XCTAssertFalse(tooLong.ok)
+        XCTAssertEqual(tooLong.errorMessage, "设备名称需为 1 到 64 个字符")
+        XCTAssertEqual(counter.requestCount, 0)
+
+        // 3) 500 raw JSON error -> concise Chinese message without HTTP status or JSON
+        let serverErr = await store.renameDevice(deviceId: "dev-1", name: "OPPO Find X9 Ultra")
+        XCTAssertFalse(serverErr.ok)
+        let serverMsg = serverErr.errorMessage ?? ""
+        XCTAssertFalse(serverMsg.isEmpty)
+        XCTAssertFalse(serverMsg.contains("500"))
+        XCTAssertFalse(serverMsg.contains("HTTP"))
+        XCTAssertFalse(serverMsg.contains("{"))
+        XCTAssertFalse(serverMsg.contains("internal_raw_code"))
+
+        // 4) 404 -> concise Chinese message without HTTP status or JSON
+        counter.nextStatus = 404
+        counter.nextBody = #"{"error":"not_found"}"#
+        let notFoundErr = await store.renameDevice(deviceId: "dev-1", name: "OPPO Find X9 Ultra")
+        XCTAssertFalse(notFoundErr.ok)
+        let notFoundMsg = notFoundErr.errorMessage ?? ""
+        XCTAssertFalse(notFoundMsg.isEmpty)
+        XCTAssertFalse(notFoundMsg.contains("404"))
+        XCTAssertFalse(notFoundMsg.contains("not_found"))
+    }
+}
+
+private final class DeviceRenameStubURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handler: (@Sendable (URLRequest, Data?) -> (Int, Data))?
+
+    static func setHandler(_ next: (@Sendable (URLRequest, Data?) -> (Int, Data))?) {
+        lock.lock()
+        handler = next
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let currentHandler: ((URLRequest, Data?) -> (Int, Data))?
+        Self.lock.lock()
+        currentHandler = Self.handler
+        Self.lock.unlock()
+
+        let bodyData = request.httpBody ?? Self.readBodyStream(request.httpBodyStream)
+        let (status, data) = currentHandler?(request, bodyData) ?? (404, Data())
+        let response = HTTPURLResponse(
+            url: request.url ?? URL(string: "https://127.0.0.1:47821")!,
+            statusCode: status,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+
+    private static func readBodyStream(_ stream: InputStream?) -> Data? {
+        guard let stream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let read = stream.read(&buffer, maxLength: buffer.count)
+            if read <= 0 { break }
+            data.append(buffer, count: read)
+        }
+        return data.isEmpty ? nil : data
+    }
 }

@@ -35,6 +35,7 @@ struct DesktopMultiDeviceSettingsView: View {
     @State private var cloudPairingSheetPresented = false
     @State private var confirmsUnpairCloud = false
     @State private var localPermissionNotice: String?
+    @State private var renameTargetDevice: CrossDeviceListEntry?
 
     init(cloudStore: DesktopCloudSelfStore?, gateway: DesktopGateway?, initialTab: Tab = .cloud) {
         self.cloudStore = cloudStore
@@ -93,6 +94,13 @@ struct DesktopMultiDeviceSettingsView: View {
         .sheet(isPresented: $cloudPairingSheetPresented) {
             if let cloudStore {
                 DesktopCloudSingleScanPairingSheet(store: cloudStore)
+            }
+        }
+        .sheet(item: $renameTargetDevice) { target in
+            if let cloudStore {
+                DesktopCrossDeviceRenameSheet(device: target) { newName in
+                    await cloudStore.renameDevice(deviceId: target.deviceId, name: newName)
+                }
             }
         }
         .confirmationDialog("断开与 Amber 云端的连接？", isPresented: $confirmsUnpairCloud, titleVisibility: .visible) {
@@ -591,8 +599,9 @@ struct DesktopMultiDeviceSettingsView: View {
                                 }
                                 let showScreen = device.online && device.supportsScreenSnapshot && store.cloudFeatureAvailability.screenPeekSupported
                                 let showFile = device.online && store.cloudFeatureAvailability.relaySupported
+                                let showRename = store.connection != nil
                                 let showHandoff = store.cloudFeatureAvailability.handoffSupported
-                                if showScreen || showFile || showHandoff {
+                                if showScreen || showFile || showRename || showHandoff {
                                     HStack(spacing: 8) {
                                         if showScreen {
                                             Button("看屏幕") {
@@ -604,6 +613,12 @@ struct DesktopMultiDeviceSettingsView: View {
                                         if showFile {
                                             Button("发文件") {
                                                 pickAndSendFile(to: device, store: store)
+                                            }
+                                            .buttonStyle(.desktopActionPill)
+                                        }
+                                        if showRename {
+                                            Button("重命名") {
+                                                renameTargetDevice = device
                                             }
                                             .buttonStyle(.desktopActionPill)
                                         }
@@ -628,6 +643,15 @@ struct DesktopMultiDeviceSettingsView: View {
                                 }
                             }
                             .padding(.leading, 36)
+                        }
+                    }
+                    .contextMenu {
+                        if store.connection != nil {
+                            Button {
+                                renameTargetDevice = device
+                            } label: {
+                                Label("重命名", systemImage: "pencil")
+                            }
                         }
                     }
                 }
@@ -848,5 +872,113 @@ struct DesktopMultiDeviceSettingsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(DesktopTheme.card, in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DesktopTheme.hairline))
+    }
+}
+
+@MainActor
+private struct DesktopCrossDeviceRenameSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let device: CrossDeviceListEntry
+    let onSave: (String) async -> DesktopCloudSelfStore.DeviceRenameResult
+
+    @State private var draft: String
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+    @FocusState private var isFieldFocused: Bool
+
+    init(
+        device: CrossDeviceListEntry,
+        onSave: @escaping (String) async -> DesktopCloudSelfStore.DeviceRenameResult
+    ) {
+        self.device = device
+        self.onSave = onSave
+        let initial = String(device.name.prefix(DesktopCloudClient.maxDeviceNameLength))
+        self._draft = State(initialValue: initial)
+    }
+
+    private var trimmedDraft: String {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canSave: Bool {
+        !isSaving && !trimmedDraft.isEmpty && trimmedDraft.count <= DesktopCloudClient.maxDeviceNameLength
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("重命名设备")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(DesktopTheme.ink)
+
+            TextField("输入设备名称", text: $draft)
+                .textFieldStyle(.roundedBorder)
+                .focused($isFieldFocused)
+                .disabled(isSaving)
+                .onSubmit { submit() }
+                .onChange(of: draft) { _, next in
+                    if next.count > DesktopCloudClient.maxDeviceNameLength {
+                        draft = String(next.prefix(DesktopCloudClient.maxDeviceNameLength))
+                    }
+                    if errorMessage != nil {
+                        errorMessage = nil
+                    }
+                }
+
+            HStack(alignment: .top, spacing: 8) {
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(DesktopTheme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                Text("\(draft.count)/\(DesktopCloudClient.maxDeviceNameLength)")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+            }
+
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button("取消") { dismiss() }
+                    .buttonStyle(.desktopActionPill)
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(isSaving)
+                if isSaving {
+                    ProgressView()
+                        .controlSize(.small)
+                        .padding(.horizontal, 10)
+                } else {
+                    Button("保存") { submit() }
+                        .buttonStyle(.desktopProminent)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!canSave)
+                }
+            }
+            .padding(.top, 4)
+        }
+        .padding(18)
+        .frame(width: 360)
+        .background(DesktopTheme.paper)
+        .interactiveDismissDisabled(isSaving)
+        .onAppear {
+            isFieldFocused = true
+        }
+    }
+
+    private func submit() {
+        guard canSave else { return }
+        let nameToSave = trimmedDraft
+        isSaving = true
+        errorMessage = nil
+        Task { @MainActor in
+            let result = await onSave(nameToSave)
+            isSaving = false
+            if result.ok {
+                dismiss()
+            } else {
+                errorMessage = result.errorMessage ?? "重命名设备失败，请稍后重试"
+            }
+        }
     }
 }
