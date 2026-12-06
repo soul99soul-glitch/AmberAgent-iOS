@@ -1488,4 +1488,65 @@ final class CrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(cardStatusUpdates.count, 1, "A replay must not invent a card outcome")
         XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty)
     }
+
+    func testPendingCallWritebackFilteringDeviceWakeLabelAndFailedErrorReason() {
+        // 1. Only explicit async writeback tools or orchestrated calls register pending writeback cards.
+        XCTAssertFalse(MacGatewayStore.shouldRegisterPendingCallWriteback(tool: "device_wake", orchestration: nil))
+        XCTAssertFalse(MacGatewayStore.shouldRegisterPendingCallWriteback(tool: "android_virtual_screen_run", orchestration: nil))
+        XCTAssertFalse(MacGatewayStore.shouldRegisterPendingCallWriteback(tool: "device_status", orchestration: nil))
+        XCTAssertTrue(MacGatewayStore.shouldRegisterPendingCallWriteback(tool: "mac_run_task", orchestration: nil))
+        XCTAssertTrue(MacGatewayStore.shouldRegisterPendingCallWriteback(tool: "screen.record", orchestration: nil))
+        let orchCard = CrossDeviceCard(
+            kind: .orchestration,
+            cardId: "orch:1",
+            sourceDeviceId: "mac-1",
+            sourceDeviceName: "Mac",
+            title: "编排任务",
+            status: .running,
+            createdAt: 100,
+            payload: CrossDeviceCardPayload(taskId: "task-1")
+        )
+        let orch = CrossDevicePendingCall.Orchestration(card: orchCard, stepId: "step-1", isFinalStep: true, finalSummary: nil)
+        XCTAssertTrue(MacGatewayStore.shouldRegisterPendingCallWriteback(tool: "device_wake", orchestration: orch))
+
+        // 2. Human label for `device_wake`
+        XCTAssertEqual(CrossDeviceCapabilityDisplay.humanLabel(for: "device_wake"), "远程唤醒")
+
+        // 3. Failed receipt preserves real error message instead of generic fallback
+        let pending = CrossDevicePendingCall(
+            conversationId: "conv-1",
+            deviceId: "oppo-1",
+            deviceName: "OPPO Find X9 Ultra",
+            tool: "device_wake"
+        )
+        let failedReceiptWithError = CrossDeviceInboxCallReceipt(
+            callId: "call-1",
+            targetDeviceId: "oppo-1",
+            targetDeviceName: "OPPO Find X9 Ultra",
+            tool: "device_wake",
+            status: "failed",
+            summary: nil,
+            error: CrossDeviceCallError(code: "rate_limited", message: "已达到每分钟 6 次调用上限"),
+            result: nil,
+            createdAtMs: 1_000
+        )
+        let cardFromError = pending.card(for: failedReceiptWithError, now: 2_000)
+        XCTAssertEqual(cardFromError.title, "远程唤醒")
+        XCTAssertEqual(cardFromError.status, CrossDeviceCard.Status.failed)
+        XCTAssertEqual(cardFromError.payload.summary, "已达到每分钟 6 次调用上限")
+
+        let failedReceiptWithSummary = CrossDeviceInboxCallReceipt(
+            callId: "call-2",
+            targetDeviceId: "oppo-1",
+            targetDeviceName: "OPPO Find X9 Ultra",
+            tool: "device_wake",
+            status: "failed",
+            summary: "目标设备未授予锁屏唤醒权限",
+            error: nil,
+            result: nil,
+            createdAtMs: 1_000
+        )
+        let cardFromSummary = pending.card(for: failedReceiptWithSummary, now: 2_000)
+        XCTAssertEqual(cardFromSummary.payload.summary, "目标设备未授予锁屏唤醒权限")
+    }
 }

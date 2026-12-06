@@ -249,6 +249,38 @@ enum NativeTimelineMessageAnchorPolicy {
     ) -> Bool {
         nativeDriverActive || fallbackActive
     }
+
+    /// Resolves any validated message/tool/image anchor to the direct entry-level
+    /// `"message-<headMessageID>"` ID governed by `ChatTimelineChunkView`'s `.scrollTargetLayout()`.
+    /// On iOS 18+, `ScrollPosition.scrollTo(id:)` only scrolls to direct scroll-target children,
+    /// so nested tool/image IDs and collapsed group members must map to their visible entry head.
+    static func scrollTargetEntryID(
+        for request: ChatMessageAnchor,
+        entries: [NativeTimelineEntry]
+    ) -> String {
+        guard let entry = entries.first(where: { $0.messageId == request.messageID }) else {
+            return ChatTimelinePlanner.messageEntryIDPrefix + request.messageID
+        }
+        if case let .member(groupID) = entry.automationScreenshotGroup {
+            if let head = entries.first(where: { $0.automationScreenshotGroup?.headSummary?.id == groupID }) {
+                return head.id
+            }
+            return ChatTimelinePlanner.messageEntryIDPrefix + groupID
+        }
+        if case let .member(groupID, isCollapsed, _) = entry.assistantTurn, isCollapsed {
+            if let head = entries.first(where: { $0.assistantTurn?.progress?.id == groupID }) {
+                return head.id
+            }
+            return ChatTimelinePlanner.messageEntryIDPrefix + groupID
+        }
+        if case let .member(groupID, isExpanded) = entry.phoneToolGroup, !isExpanded {
+            if let head = entries.first(where: { $0.phoneToolGroup?.groupID == groupID }) {
+                return head.id
+            }
+            return ChatTimelinePlanner.messageEntryIDPrefix + groupID
+        }
+        return entry.id
+    }
 }
 
 private struct ChatUserMessageInsertionModifier: ViewModifier {

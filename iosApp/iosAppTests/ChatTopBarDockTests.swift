@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+@preconcurrency import Shared
 import XCTest
 @testable import iosApp
 
@@ -180,5 +181,199 @@ final class ChatTopBarDockTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(fitting.height, 44, "Hit target height must remain >= 44pt for \(state)")
             XCTAssertEqual(fitting.width, fitting.height, accuracy: 0.5, "Trailing dock button must remain a circle (square bounds), not an oval, for \(state)")
         }
+    }
+
+    func testLatestTurnOffscreenArtifactExcludesAutomationScreenshotsAndKeepsGeneratedImages() {
+        let userMsg = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: MessageRole.user,
+            parts: [UIMessagePart.Text(text: "多截几张看看微博", metadata: nil)],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: chatNowLocalDateTime(),
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        let shotTool = UIMessagePart.Tool(
+            toolCallId: "shot-1",
+            toolName: "device_screen_snapshot",
+            input: "{}",
+            output: [UIMessagePart.Image(url: "https://example.com/screen.png", metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil,
+            metadata: nil
+        )
+        let shotMsg = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: MessageRole.assistant,
+            parts: [shotTool],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: chatNowLocalDateTime(),
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        let shotMsgID = ChatMessageProjector.messageId(for: shotMsg)
+        let shotIndex = ConversationArtifactIndex(
+            images: [
+                ConversationArtifactIndex.Image(
+                    id: "img-shot-1",
+                    url: "https://example.com/screen.png",
+                    prompt: nil,
+                    source: .init(messageID: shotMsgID, turn: 1, toolCallID: "shot-1")
+                )
+            ],
+            files: [],
+            webPages: []
+        )
+        XCTAssertNil(
+            ChatView.latestTurnOffscreenArtifact(messages: [userMsg, shotMsg], index: shotIndex),
+            "Automation/remote-screen process screenshots must not trigger the top-bar offscreen artifact dock"
+        )
+
+        let genTool = UIMessagePart.Tool(
+            toolCallId: "gen-1",
+            toolName: "generate_image",
+            input: #"{"prompt":"sunset"}"#,
+            output: [UIMessagePart.Image(url: "https://example.com/sunset.png", metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil,
+            metadata: nil
+        )
+        let genMsg = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: MessageRole.assistant,
+            parts: [genTool],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: chatNowLocalDateTime(),
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        let genMsgID = ChatMessageProjector.messageId(for: genMsg)
+        let genIndex = ConversationArtifactIndex(
+            images: [
+                ConversationArtifactIndex.Image(
+                    id: "img-gen-1",
+                    url: "https://example.com/sunset.png",
+                    prompt: "sunset",
+                    source: .init(messageID: genMsgID, turn: 1, toolCallID: "gen-1")
+                )
+            ],
+            files: [],
+            webPages: []
+        )
+        let artifact = ChatView.latestTurnOffscreenArtifact(messages: [userMsg, shotMsg, genMsg], index: genIndex)
+        XCTAssertEqual(artifact?.id, "artifact:img-gen-1")
+        XCTAssertEqual(artifact?.source.toolCallID, "gen-1")
+    }
+
+    func testScrollTargetEntryIDResolvesToolImageAndCollapsedMembersToDirectMessageEntry() {
+        let headMsg = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Text(text: "头消息", metadata: nil)],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: chatNowLocalDateTime(),
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        let memberMsg = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: MessageRole.assistant,
+            parts: [
+                UIMessagePart.Tool(toolCallId: "call-img", toolName: "generate_image", input: "{}", output: [], approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil),
+                UIMessagePart.Tool(toolCallId: "call-file", toolName: "workspace_file_write", input: "{}", output: [], approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+            ],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: chatNowLocalDateTime(),
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        let headID = ChatMessageProjector.messageId(for: headMsg)
+        let memberID = ChatMessageProjector.messageId(for: memberMsg)
+
+        let headEntry = NativeTimelineEntry(
+            id: ChatTimelinePlanner.messageEntryIDPrefix + headID,
+            kind: .message,
+            messageId: headID,
+            message: headMsg,
+            role: .assistant,
+            index: 0,
+            isLastMessage: false,
+            isStreaming: false,
+            hasEverStreamed: false,
+            canAnimateInsertion: false,
+            renderer: nil,
+            renderToken: "head",
+            variantInfo: nil,
+            renderState: nil,
+            automationScreenshotGroup: .head(
+                ChatAutomationScreenshotBatchSummary(
+                    id: headID,
+                    headMessageID: headID,
+                    items: [],
+                    isExpanded: false,
+                    signature: 1
+                )
+            )
+        )
+        let collapsedMemberEntry = NativeTimelineEntry(
+            id: ChatTimelinePlanner.messageEntryIDPrefix + memberID,
+            kind: .message,
+            messageId: memberID,
+            message: memberMsg,
+            role: .assistant,
+            index: 1,
+            isLastMessage: true,
+            isStreaming: false,
+            hasEverStreamed: false,
+            canAnimateInsertion: false,
+            renderer: nil,
+            renderToken: "member",
+            variantInfo: nil,
+            renderState: nil,
+            automationScreenshotGroup: .member(groupID: headID)
+        )
+        let normalEntry = NativeTimelineEntry(
+            id: ChatTimelinePlanner.messageEntryIDPrefix + memberID,
+            kind: .message,
+            messageId: memberID,
+            message: memberMsg,
+            role: .assistant,
+            index: 1,
+            isLastMessage: true,
+            isStreaming: false,
+            hasEverStreamed: false,
+            canAnimateInsertion: false,
+            renderer: nil,
+            renderToken: "normal",
+            variantInfo: nil,
+            renderState: nil
+        )
+
+        // Direct image/file tool anchors resolve to entry-level `"message-<id>"` (not nested tool/image IDs)
+        let imageAnchor = ChatMessageAnchor(conversationID: "c1", messageID: memberID, toolCallID: "call-img")
+        let fileAnchor = ChatMessageAnchor(conversationID: "c1", messageID: memberID, toolCallID: "call-file")
+        XCTAssertEqual(
+            NativeTimelineMessageAnchorPolicy.scrollTargetEntryID(for: imageAnchor, entries: [headEntry, normalEntry]),
+            ChatTimelinePlanner.messageEntryIDPrefix + memberID
+        )
+        XCTAssertEqual(
+            NativeTimelineMessageAnchorPolicy.scrollTargetEntryID(for: fileAnchor, entries: [headEntry, normalEntry]),
+            ChatTimelinePlanner.messageEntryIDPrefix + memberID
+        )
+        // Collapsed group member resolves to its visible head entry `"message-<headID>"`
+        XCTAssertEqual(
+            NativeTimelineMessageAnchorPolicy.scrollTargetEntryID(for: imageAnchor, entries: [headEntry, collapsedMemberEntry]),
+            ChatTimelinePlanner.messageEntryIDPrefix + headID
+        )
     }
 }

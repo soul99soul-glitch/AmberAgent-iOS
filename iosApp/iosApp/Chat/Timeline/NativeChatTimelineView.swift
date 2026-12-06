@@ -42,6 +42,7 @@ struct NativeChatTimelineView: View {
     var onUnifiedDelegationOpenApproval: ((MacGatewayApprovalCardItem) -> Void)? = nil
     var presentsInlineApprovals = true
     var topContentClearance: CGFloat = 0
+    var timelineScrollActivity: ChatTimelineScrollActivityState? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
@@ -409,8 +410,10 @@ struct NativeChatTimelineView: View {
                     switch phase {
                     case .tracking, .interacting, .decelerating:
                         scrollMotionBox.isScrolling = true
+                        timelineScrollActivity?.setScrolling(true)
                     case .idle:
                         scrollMotionBox.isScrolling = false
+                        timelineScrollActivity?.setScrolling(false)
                     case .animating:
                         break
                     @unknown default:
@@ -583,6 +586,7 @@ struct NativeChatTimelineView: View {
                 highlightedMessageAnchor = nil
                 isNativeScrollSurfaceVisible = false
                 scrollMotionBox.reset()
+                timelineScrollActivity?.setScrolling(false)
                 timelineGrowth.reset()
                 timelineUpdates?.detach(owner: timelineStreamOwner)
                 chunkCallbacks.boundary = { _, _, _ in }
@@ -1017,6 +1021,7 @@ struct NativeChatTimelineView: View {
         }
         awaitingMessageAnchorLayout = false
         scheduledMessageAnchor = request
+        let scrollTargetID = resolvedScrollTargetEntryID(for: request)
         Task { @MainActor in
             await Task.yield()
             let currentMessages = messagesProvider()
@@ -1024,24 +1029,32 @@ struct NativeChatTimelineView: View {
                 scheduledMessageAnchor = nil
                 return
             }
+            let liveScrollTargetID = resolvedScrollTargetEntryID(for: request)
             if reduceMotion {
-                scrollPosition.scrollTo(id: targetID, anchor: .center)
+                scrollPosition.scrollTo(id: liveScrollTargetID, anchor: .center)
                 await Task.yield()
-                completeMessageAnchorScroll(request: request, targetID: targetID)
+                completeMessageAnchorScroll(request: request, targetID: targetID, scrollTargetID: liveScrollTargetID)
             } else {
                 withAnimation(.easeOut(duration: 0.24), completionCriteria: .logicallyComplete) {
-                    scrollPosition.scrollTo(id: targetID, anchor: .center)
+                    scrollPosition.scrollTo(id: liveScrollTargetID, anchor: .center)
                 } completion: {
-                    completeMessageAnchorScroll(request: request, targetID: targetID)
+                    completeMessageAnchorScroll(request: request, targetID: targetID, scrollTargetID: liveScrollTargetID)
                 }
             }
         }
+        _ = scrollTargetID
         return true
+    }
+
+    private func resolvedScrollTargetEntryID(for request: ChatMessageAnchor) -> String {
+        let entries = projectionCache.latestProjectionEntries()
+        return NativeTimelineMessageAnchorPolicy.scrollTargetEntryID(for: request, entries: entries)
     }
 
     private func completeMessageAnchorScroll(
         request: ChatMessageAnchor,
-        targetID: String
+        targetID: String,
+        scrollTargetID: String
     ) {
         let currentMessages = messagesProvider()
         guard scheduledMessageAnchor == request,
@@ -1050,6 +1063,12 @@ struct NativeChatTimelineView: View {
             scheduledMessageAnchor = nil
             return
         }
+        let visibleMessageID: String = {
+            if scrollTargetID.hasPrefix(ChatTimelinePlanner.messageEntryIDPrefix) {
+                return String(scrollTargetID.dropFirst(ChatTimelinePlanner.messageEntryIDPrefix.count))
+            }
+            return request.messageID
+        }()
         if let toolCallID = request.toolCallID {
             imageAccessibilityFocusToolCallID = nil
             if resolved.imageToolCallIDs.contains(toolCallID) {
@@ -1064,13 +1083,18 @@ struct NativeChatTimelineView: View {
                 }
             }
             showIslandToolHighlight(
-                messageID: request.messageID,
+                messageID: visibleMessageID,
                 toolCallID: toolCallID,
                 requestToken: request.requestToken
             )
         }
-        if request.toolCallID == nil, request.requestToken != nil {
-            highlightedMessageAnchor = request
+        if (request.toolCallID == nil || visibleMessageID != request.messageID), request.requestToken != nil {
+            highlightedMessageAnchor = ChatMessageAnchor(
+                conversationID: request.conversationID,
+                messageID: visibleMessageID,
+                toolCallID: nil,
+                requestToken: request.requestToken
+            )
         }
         ChatImageGenerationResumeConsumption.markViewedIfCompleted(
             anchor: request,

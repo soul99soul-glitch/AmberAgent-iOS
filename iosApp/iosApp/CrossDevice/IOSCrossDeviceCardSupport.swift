@@ -450,9 +450,9 @@ struct IOSCrossDeviceCardView: View {
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: kindSymbol)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(AmberTheme.accent)
+                .foregroundStyle(headerIconColor)
                 .frame(width: 26, height: 26)
-                .background(AmberTheme.accentTint, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(headerIconBackground, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .accessibilityHidden(true)
             Text(verbatim: card.title)
                 .font(.subheadline.weight(.semibold))
@@ -466,10 +466,24 @@ struct IOSCrossDeviceCardView: View {
         }
     }
 
+    private var headerIconColor: Color {
+        if card.kind == .result || effectiveStatus == .failed {
+            return statusColor
+        }
+        return AmberTheme.accent
+    }
+
+    private var headerIconBackground: Color {
+        if card.kind == .result || effectiveStatus == .failed {
+            return statusColor.opacity(colorScheme == .dark ? 0.18 : 0.12)
+        }
+        return AmberTheme.accentTint
+    }
+
     private var kindSymbol: String {
         switch card.kind {
         case .screen: return card.payload.videoRef?.isEmpty == false ? "video" : "display"
-        case .result: return "checkmark.circle"
+        case .result: return effectiveStatus == .failed ? "exclamationmark.circle" : "checkmark.circle"
         case .file: return "doc.fill"
         case .approval: return "checkmark.shield"
         case .handoff: return "arrow.triangle.branch"

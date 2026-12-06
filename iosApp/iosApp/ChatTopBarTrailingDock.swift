@@ -206,7 +206,7 @@ struct ChatTopBarTrailingDock: View {
     private var dockButton: some View {
         if case let .approval(_, _, _, .some(notice)) = state {
             dockButtonContent
-                .highPriorityGesture(dismissGesture)
+                .simultaneousGesture(dismissGesture)
                 .accessibilityAction(named: Text("收起按钮")) {
                     if let dismissID = state.dismissID { onDismiss(dismissID) }
                 }
@@ -217,7 +217,7 @@ struct ChatTopBarTrailingDock: View {
                 }
         } else {
             dockButtonContent
-                .highPriorityGesture(dismissGesture)
+                .simultaneousGesture(dismissGesture)
                 .accessibilityAction(named: Text("收起按钮")) {
                     if let dismissID = state.dismissID { onDismiss(dismissID) }
                 }
@@ -455,7 +455,23 @@ private struct ChatTopBarDockGlass: ViewModifier {
         if #available(iOS 26.0, *) {
             content
                 .frame(width: diameter, height: diameter)
+                .background {
+                    if tint == nil {
+                        Circle()
+                            .fill(.ultraThinMaterial)
+                            .overlay {
+                                Circle().fill(AmberTheme.surface.opacity(0.36))
+                            }
+                    }
+                }
                 .glassEffect(.clear.interactive(), in: Circle())
+                .overlay {
+                    if tint == nil {
+                        Circle()
+                            .strokeBorder(AmberTheme.border.opacity(0.32), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                }
         } else {
             content
                 .frame(width: diameter, height: diameter)
@@ -463,9 +479,11 @@ private struct ChatTopBarDockGlass: ViewModifier {
                 .overlay {
                     if let tint {
                         Circle().fill(tint.opacity(0.12))
+                    } else {
+                        Circle().fill(AmberTheme.surface.opacity(0.36))
                     }
                 }
-                .overlay(Circle().stroke((tint ?? AmberTheme.border).opacity(0.28), lineWidth: 0.5))
+                .overlay(Circle().stroke((tint ?? AmberTheme.border).opacity(0.32), lineWidth: 0.5))
                 .shadow(color: .black.opacity(0.06), radius: 12, y: 4)
         }
     }

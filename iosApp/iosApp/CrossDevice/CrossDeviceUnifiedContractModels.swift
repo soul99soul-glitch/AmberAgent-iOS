@@ -543,9 +543,21 @@ struct CrossDevicePendingCall: Codable {
         let accepted = tool == "mac_run_task" && receipt.result?.objectValue?["accepted"] == .bool(true)
         let status: CrossDeviceCard.Status = accepted ? .running : (receipt.status == "completed" ? .done : .failed)
         let result = receipt.result?.objectValue
-        let summary = ["summary", "output", "text", "message"]
-            .lazy.compactMap { result?[$0]?.stringValue }.first
-            ?? (accepted ? "Mac 已接手任务" : (status == .done ? "设备已完成调用" : "设备未能完成调用"))
+        let resultSummary = ["summary", "output", "text", "message"]
+            .lazy
+            .compactMap { result?[$0]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        let receiptSummary = receipt.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyReceiptSummary = (receiptSummary?.isEmpty == false) ? receiptSummary : nil
+        let failureMessage = [receipt.resolvedErrorMessage, nonEmptyReceiptSummary]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        let summary: String
+        if status == .failed {
+            summary = failureMessage ?? resultSummary ?? "设备未能完成调用"
+        } else {
+            summary = resultSummary ?? nonEmptyReceiptSummary ?? (accepted ? "Mac 已接手任务" : "设备已完成调用")
+        }
         return CrossDeviceCard(kind: .result, cardId: "device-call:\(receipt.callId)",
             sourceDeviceId: deviceId, sourceDeviceName: deviceName, title: CrossDeviceCapabilityDisplay.humanLabel(for: tool),
             status: status, createdAt: now,
@@ -1144,6 +1156,8 @@ enum CrossDeviceCapabilityDisplay {
             return "控制虚拟屏"
         case "device_status":
             return "设备状态"
+        case "device_wake":
+            return "远程唤醒"
         case "device_clipboard_read", "device_clipboard_write":
             return "剪贴板"
         case "device_media_latest", "device_media_search", "device_media_read":

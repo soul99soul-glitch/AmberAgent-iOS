@@ -978,6 +978,10 @@ final class NativeTimelineProjectionCache {
         return groupIDs
     }
 
+    func latestProjectionEntries() -> [NativeTimelineEntry] {
+        cachedProjection?.entries ?? []
+    }
+
     func reset(forRevision revision: Int? = nil, preservingPreparedFacts: Bool = false) {
         cachedProjection = nil
         cachedChunks = nil

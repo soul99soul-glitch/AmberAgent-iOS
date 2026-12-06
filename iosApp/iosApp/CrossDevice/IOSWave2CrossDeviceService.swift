@@ -1281,6 +1281,17 @@ extension MacGatewayStore {
         return Array(combined.sorted { $0.timestampMs > $1.timestampMs }.prefix(5))
     }
 
+    /// Only explicit async writeback tasks (`orchestration`, `mac_run_task`, `screen.record`)
+    /// should register a `CrossDevicePendingCall` for later chat writeback. Ordinary internal
+    /// agent `device_call` invocations (such as `device_wake` or virtual-screen actions) return
+    /// directly to the agent tool loop and must never leak standalone receipt cards into chat.
+    static func shouldRegisterPendingCallWriteback(
+        tool: String,
+        orchestration: CrossDevicePendingCall.Orchestration?
+    ) -> Bool {
+        orchestration != nil || tool == "mac_run_task" || tool == "screen.record"
+    }
+
     /// §2.1 Invoke a tool on another online paired device via Cloud. Handles HTTP 404 gracefully.
     func invokeRemoteDeviceCall(
         deviceId: String,
@@ -1307,7 +1318,11 @@ extension MacGatewayStore {
             cloudFeatureAvailability.deviceCallsSupported = true
             CrossDeviceScreenRelay.recordCallResult(response.result, tool: tool, defaults: defaults, deviceId: connection?.deviceId)
             let deviceName = pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName
-            if let conversationId, !response.callId.isEmpty, response.status == "pending", let connection {
+            if let conversationId,
+               !response.callId.isEmpty,
+               response.status == "pending",
+               let connection,
+               Self.shouldRegisterPendingCallWriteback(tool: tool, orchestration: orchestration) {
                 var calls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
                 calls[response.callId] = CrossDevicePendingCall(conversationId: conversationId,
                     deviceId: deviceId, deviceName: deviceName ?? "其他设备", tool: tool, orchestration: orchestration)
