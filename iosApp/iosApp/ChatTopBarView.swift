@@ -71,6 +71,7 @@ struct ChatTopBarView: View {
     var botSlotCount: Int = 1
     var activeBotSlotIndex: Int = 0
     var onSwipeBot: ((Int) -> Void)? = nil
+    var personaAvatarState: AmberPersonaAvatarRuntimeState? = nil
     var onAvatarTap: (() -> Void)? = nil
     var onAvatarFrameChange: ((CGRect) -> Void)? = nil
 
@@ -394,6 +395,7 @@ struct ChatTopBarView: View {
             activeSpecialistBot: activeSpecialistBot,
             botSlotCount: botSlotCount,
             activeBotSlotIndex: activeBotSlotIndex,
+            personaAvatarState: personaAvatarState,
             onAvatarTap: onAvatarTap,
             onAvatarFrameChange: onAvatarFrameChange
         )

@@ -1,5 +1,6 @@
 import SwiftUI
 import Shared
+import SwiftStreamingMarkdown
 
 enum ChatLayout {
     static let assistantPartSpacing: CGFloat = 9
@@ -198,53 +199,160 @@ enum ChatLiveEntranceRegistry {
         }
         return true
     }
+
+    #if DEBUG
+    static func resetForTesting() {
+        revealed.removeAll()
+        order.removeAll()
+    }
+    #endif
 }
 
-/// 流式过程中新出现的元素（等待指示、思考卡、工具胶囊、首段及分段正文气泡）轻微上移 + 渐入。
-/// 只用 opacity/offset 这类渲染期效果，不改变布局高度，不干扰滚动测量与底部跟随。
-/// 历史内容（`isLive == false`）和已播过的 key 直接以终态出现，复用与上滑绝不误触闪烁。
+enum ChatLiveEntranceStateMachine {
+    enum Phase: Equatable {
+        case pending
+        case hidden
+        case animating
+        case settled
+    }
+
+    static func isVisuallyHidden(
+        phase: Phase,
+        isLive: Bool,
+        alreadyRevealed: Bool
+    ) -> Bool {
+        switch phase {
+        case .hidden:
+            // Claimed and awaiting the committed-frame vsync launch:
+            // never snap to settled if `isLive` flips to `false` mid-launch.
+            return true
+        case .pending:
+            return isLive && !alreadyRevealed
+        case .animating, .settled:
+            return false
+        }
+    }
+}
+
+/// 流式过程中新出现的元素（助手气泡、分段标题、工具胶囊、云端主对话入场）统一克制高级入场：
+/// 柔和淡入 + 轻微上浮 + 极轻阻尼缩放（只用 opacity/offset/scaleEffect，不改变布局高度）。
+/// 等待显示帧后起播，起播后不因 `isLive` 翻 `false` 硬截断；历史与已播 key 直接终态呈现。
 private struct ChatLiveEntranceModifier: ViewModifier {
     let key: String
     let isLive: Bool
+    let ready: Bool
     let onStart: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase: Phase
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var phase: ChatLiveEntranceStateMachine.Phase
+    @State private var frameToken: MarkdownEntranceFrameScheduler.Token?
+    @State private var didInvokeOnStart = false
 
-    private enum Phase { case pending, hidden, shown }
-
-    init(key: String, isLive: Bool, onStart: (() -> Void)?) {
+    init(key: String, isLive: Bool, ready: Bool, onStart: (() -> Void)?) {
         self.key = key
         self.isLive = isLive
+        self.ready = ready
         self.onStart = onStart
-        _phase = State(initialValue: isLive ? .pending : .shown)
+        _phase = State(initialValue: isLive ? .pending : .settled)
     }
 
     func body(content: Content) -> some View {
-        let hidden = phase == .hidden ||
-            (phase == .pending && isLive && !ChatLiveEntranceRegistry.hasRevealed(key))
+        let alreadyRevealed = phase == .pending && isLive && ChatLiveEntranceRegistry.hasRevealed(key)
+        let isHidden = ChatLiveEntranceStateMachine.isVisuallyHidden(
+            phase: phase,
+            isLive: isLive,
+            alreadyRevealed: alreadyRevealed
+        )
+        let metrics = MarkdownEntranceMotion.metrics(isHidden: isHidden, reduceMotion: reduceMotion)
+
         content
-            .opacity(hidden ? 0 : 1)
-            .offset(y: hidden && !reduceMotion ? 6 : 0)
+            .opacity(metrics.opacity)
+            .scaleEffect(metrics.scale, anchor: .topLeading)
+            .offset(y: metrics.offsetY)
             .onAppear {
-                guard phase == .pending else { return }
-                guard isLive, ChatLiveEntranceRegistry.claim(key) else {
-                    phase = .shown
-                    return
-                }
-                phase = .hidden
-                // Animate after the host's mount transaction has installed the hidden starting state.
-                DispatchQueue.main.async {
-                    withAnimation(.easeOut(duration: reduceMotion ? 0.16 : 0.26)) { phase = .shown }
-                    onStart?()
+                triggerIfReady()
+            }
+            .onChange(of: ready) { _, isNowReady in
+                if isNowReady {
+                    triggerIfReady()
                 }
             }
+            .onChange(of: isLive) { _, live in
+                if !live && phase == .pending {
+                    phase = .settled
+                }
+            }
+            .onDisappear {
+                frameToken?.cancel()
+                frameToken = nil
+                if phase == .hidden {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        phase = .settled
+                    }
+                    invokeOnStartOnce()
+                }
+            }
+            .onChange(of: scenePhase) { _, next in
+                if next == .background {
+                    frameToken?.cancel()
+                    frameToken = nil
+                    if phase == .pending || phase == .hidden || phase == .animating {
+                        let wasWaitingToStart = phase == .hidden
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            phase = .settled
+                        }
+                        if wasWaitingToStart {
+                            invokeOnStartOnce()
+                        }
+                    }
+                }
+            }
+    }
+
+    private func triggerIfReady() {
+        guard phase == .pending else { return }
+        guard isLive, scenePhase != .background else {
+            phase = .settled
+            return
+        }
+        guard ready else { return }
+        guard ChatLiveEntranceRegistry.claim(key) else {
+            phase = .settled
+            return
+        }
+        phase = .hidden
+        frameToken?.cancel()
+        let reduce = reduceMotion
+        frameToken = MarkdownEntranceFrameScheduler.shared.scheduleNextFrame {
+            frameToken = nil
+            guard phase == .hidden else { return }
+            withAnimation(MarkdownEntranceMotion.animation(reduceMotion: reduce)) {
+                phase = .animating
+            }
+            invokeOnStartOnce()
+        }
+    }
+
+    private func invokeOnStartOnce() {
+        guard !didInvokeOnStart else { return }
+        didInvokeOnStart = true
+        onStart?()
     }
 }
 
 extension View {
-    func chatLiveEntrance(key: String, isLive: Bool, onStart: (() -> Void)? = nil) -> some View {
-        modifier(ChatLiveEntranceModifier(key: key, isLive: isLive, onStart: onStart))
+    func chatLiveEntrance(
+        key: String,
+        isLive: Bool,
+        ready: Bool = true,
+        onStart: (() -> Void)? = nil
+    ) -> some View {
+        modifier(ChatLiveEntranceModifier(key: key, isLive: isLive, ready: ready, onStart: onStart))
     }
 
     func chatUserSendEntrance(key: String?) -> some View {
@@ -345,8 +453,10 @@ struct ChatUserSendEntranceModifier: ViewModifier {
     let key: String?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var trackedKey: String?
     @State private var animatedProgress: CGFloat?
+    @State private var frameToken: MarkdownEntranceFrameScheduler.Token?
 
     static func metrics(
         progress: CGFloat,
@@ -380,10 +490,36 @@ struct ChatUserSendEntranceModifier: ViewModifier {
             .onChange(of: key) { _, newKey in
                 activateIfNeeded(for: newKey)
             }
+            .onDisappear {
+                frameToken?.cancel()
+                frameToken = nil
+                if animatedProgress != 1 {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        animatedProgress = 1
+                    }
+                }
+            }
+            .onChange(of: scenePhase) { _, next in
+                if next == .background {
+                    frameToken?.cancel()
+                    frameToken = nil
+                    if animatedProgress != 1 {
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            animatedProgress = 1
+                        }
+                    }
+                }
+            }
     }
 
     private func activateIfNeeded(for targetKey: String?) {
         guard trackedKey != targetKey || animatedProgress == nil else { return }
+        frameToken?.cancel()
+        frameToken = nil
         trackedKey = targetKey
         guard let claim = ChatUserSendEntranceGate.claimOrResume(targetKey) else {
             var transaction = Transaction()
@@ -398,11 +534,18 @@ struct ChatUserSendEntranceModifier: ViewModifier {
         withTransaction(initialTransaction) {
             animatedProgress = claim.startProgress
         }
-        let animation: Animation = reduceMotion
-            ? .easeOut(duration: 0.16 * claim.remainingFraction)
-            : .spring(response: 0.30 * claim.remainingFraction, dampingFraction: 0.84)
-        withAnimation(animation) {
-            animatedProgress = 1
+        let reduce = reduceMotion
+        let remainingFraction = claim.remainingFraction
+        // Give the hidden or resumed state a display opportunity before the spring.
+        frameToken = MarkdownEntranceFrameScheduler.shared.scheduleNextFrame {
+            frameToken = nil
+            guard trackedKey == targetKey else { return }
+            let animation: Animation = reduce
+                ? .easeOut(duration: 0.16 * remainingFraction)
+                : .spring(response: 0.30 * remainingFraction, dampingFraction: 0.86)
+            withAnimation(animation) {
+                animatedProgress = 1
+            }
         }
     }
 }

@@ -225,6 +225,47 @@ extension ChatView {
         .conversationTitle(conversationTitleForIsland)
     }
 
+    /// Four-state live persona avatar routing for the top bar (idle / working / handoff / searching)
+    /// while preserving legacy 4-row mood semantics (`idle` / `running` / `needsInput` / `blocked`).
+    var personaAvatarState: AmberPersonaAvatarRuntimeState {
+        let focusedTask = viewModel.focusedActiveTask
+        let activeStep = liveSummaryState.activeToolStep
+        let activeToolName = focusedTask?.activeToolName ?? activeStep?.tool?.toolName
+        let activeToolTitle = focusedTask?.activeToolTitle ?? activeStep?.title
+        let activePresentation = activeTimelinePresentation
+        let isWebBrowsing = displayedWebMountSession.map {
+            $0.controlOwner == .agent || $0.status == IOSWebMountRuntimeStatus.loading.rawValue
+        } ?? false
+        let isGeneratingOrBusy = viewModel.isGenerationActive
+            || viewModel.isLoading
+            || viewModel.completionFeedback.hasActiveOrDrainingRun
+            || !viewModel.activeTaskRunIdsForCurrentConversation.isEmpty
+            || activePresentation?.isActive == true
+            || isWebBrowsing
+
+        let mood: AmberAgentPersonaMood
+        if activePresentation?.kind == .awaitingUser {
+            mood = .needsInput
+        } else if activePresentation?.tint == .red {
+            mood = .blocked
+        } else if isGeneratingOrBusy {
+            mood = .running
+        } else {
+            mood = .idle
+        }
+
+        let slot = AmberPersonaMotionSlot.resolve(
+            mood: mood,
+            activeToolName: isGeneratingOrBusy ? activeToolName : nil,
+            activeToolTitle: isGeneratingOrBusy ? activeToolTitle : nil,
+            projectedToolSlot: isGeneratingOrBusy && (activeToolName == nil || activeToolName == "memory_tool")
+                ? activeStep?.personaMotionSlot : nil,
+            isCrossDeviceHandoff: isPresentingRemoteScreenPeek,
+            isWebBrowsing: isWebBrowsing
+        )
+        return AmberPersonaAvatarRuntimeState(mood: mood, motionSlot: slot)
+    }
+
     var timelineActivityState: ChatActivityIslandState {
         activeTimelinePresentation ?? .conversationTitle(conversationTitleForIsland)
     }

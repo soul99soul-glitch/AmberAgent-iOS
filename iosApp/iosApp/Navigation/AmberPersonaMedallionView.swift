@@ -278,6 +278,8 @@ struct AmberAgentPersonaMedallionView: View {
     var storeOverride: AmberPersonaStore? = nil
     var showStagedPreview: Bool = false
     var reduceMotionOverride: Bool? = nil
+    var motionSlotOverride: AmberPersonaMotionSlot? = nil
+    var immediateIdlePreviewToken: Int = 0
 
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
@@ -285,8 +287,7 @@ struct AmberAgentPersonaMedallionView: View {
     private var store: AmberPersonaStore { storeOverride ?? AmberPersonaStore.shared }
 
     private var effectiveReduceMotion: Bool {
-        if let reduceMotionOverride { return reduceMotionOverride }
-        return systemReduceMotion || isUnderlyingSheetPresented
+        (reduceMotionOverride ?? systemReduceMotion) || isUnderlyingSheetPresented
     }
 
     private var activePreset: AmberPersonaPreset {
@@ -364,25 +365,38 @@ struct AmberAgentPersonaMedallionView: View {
     private var content: some View {
         switch activePreset {
         case .customPortrait:
-            let frames = activeAnimationFrames
-            if frames.count > 1 {
-                if effectiveReduceMotion {
-                    portraitImageCircle(frames[0])
-                } else {
-                    TimelineView(.periodic(from: .now, by: frameInterval)) { context in
-                        let index = Self.activeFrameIndex(
-                            at: context.date,
-                            frameCount: frames.count,
-                            frameIntervalMs: store.animationFrameIntervalMs,
-                            reduceMotion: false
-                        )
-                        portraitImageCircle(frames[index])
-                    }
-                }
-            } else if let uiImage = activeStaticImage {
-                portraitImageCircle(uiImage)
+            if !(showStagedPreview && store.hasPendingPreview),
+               store.hasActiveCustomMotionAvatar,
+               let resolvedMotion = store.resolvedMotionSlot(for: mood, requestedSlot: motionSlotOverride) {
+                AmberPersonaMotionAvatarView(
+                    url: resolvedMotion.url,
+                    firstFrame: resolvedMotion.thumbnail,
+                    resolvedSlot: resolvedMotion.slot,
+                    diameter: diameter,
+                    isPaused: effectiveReduceMotion,
+                    immediateIdlePreviewToken: immediateIdlePreviewToken
+                )
             } else {
-                builtInCanvas
+                let frames = activeAnimationFrames
+                if frames.count > 1 {
+                    if effectiveReduceMotion {
+                        portraitImageCircle(frames[0])
+                    } else {
+                        TimelineView(.periodic(from: .now, by: frameInterval)) { context in
+                            let index = Self.activeFrameIndex(
+                                at: context.date,
+                                frameCount: frames.count,
+                                frameIntervalMs: store.animationFrameIntervalMs,
+                                reduceMotion: false
+                            )
+                            portraitImageCircle(frames[index])
+                        }
+                    }
+                } else if let uiImage = activeStaticImage {
+                    portraitImageCircle(uiImage)
+                } else {
+                    builtInCanvas
+                }
             }
         case .amberCrystal, .amberFox:
             builtInCanvas

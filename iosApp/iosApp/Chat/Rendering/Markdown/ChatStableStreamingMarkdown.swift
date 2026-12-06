@@ -5,6 +5,9 @@ import SwiftStreamingMarkdown
 
 extension EnvironmentValues {
     @Entry var chatBubbleOwnsInitialTextFade = false
+    /// Stable key of the outer segmented assistant card when the card itself performs
+    /// the unified initial entrance for its first committed block batch.
+    @Entry var chatSegmentedCardEntranceKey: String? = nil
 }
 
 /// Tracks whether a segmented-delivery assistant message has finished parsing its
@@ -17,6 +20,9 @@ extension EnvironmentValues {
 final class ChatSegmentedBubbleReadiness {
     static let shared = ChatSegmentedBubbleReadiness()
     private(set) var readyMessageIDs: Set<String> = []
+    private var activeSegmentedPacingOwners: [String: Set<ObjectIdentifier>] = [:]
+    private var readyCardKeys: Set<String> = []
+    @ObservationIgnored private var readyCardOrder: [String] = []
     #if DEBUG
     static var prewarmGateForTesting: (@Sendable () async -> Void)?
     #endif
@@ -31,13 +37,48 @@ final class ChatSegmentedBubbleReadiness {
         readyMessageIDs.insert(messageID)
     }
 
+    func isSegmentedPacingActive(messageID: String?) -> Bool {
+        guard let messageID, !messageID.isEmpty else { return false }
+        return activeSegmentedPacingOwners[messageID] != nil
+    }
+
+    func setSegmentedPacingActive(_ active: Bool, messageID: String?, owner: ObjectIdentifier) {
+        guard let messageID, !messageID.isEmpty else { return }
+        var owners = activeSegmentedPacingOwners[messageID] ?? []
+        if active {
+            guard owners.insert(owner).inserted else { return }
+        } else {
+            guard owners.remove(owner) != nil else { return }
+        }
+        activeSegmentedPacingOwners[messageID] = owners.isEmpty ? nil : owners
+    }
+
+    func isCardReady(_ key: String) -> Bool {
+        readyCardKeys.contains(key)
+    }
+
+    func markCardReady(_ key: String) {
+        guard !readyCardKeys.contains(key) else { return }
+        var next = readyCardKeys
+        next.insert(key)
+        readyCardOrder.append(key)
+        if readyCardOrder.count > 512 {
+            next.remove(readyCardOrder.removeFirst())
+        }
+        readyCardKeys = next
+    }
+
     func reset(messageID: String?) {
         guard let messageID, !messageID.isEmpty else { return }
         readyMessageIDs.remove(messageID)
+        activeSegmentedPacingOwners.removeValue(forKey: messageID)
     }
 
     func resetAllForTesting() {
         readyMessageIDs.removeAll()
+        activeSegmentedPacingOwners.removeAll()
+        readyCardKeys.removeAll()
+        readyCardOrder.removeAll()
     }
 }
 
@@ -48,6 +89,7 @@ struct ChatStableStreamingMarkdownView: View {
 
     @Environment(\.chatStreamingTailCoordinator) private var tailCoordinator
     @Environment(\.chatBubbleOwnsInitialTextFade) private var bubbleOwnsInitialTextFade
+    @Environment(\.chatSegmentedCardEntranceKey) private var segmentedCardEntranceKey
     @Environment(\.markdownSegmentedBlockEntrance) private var segmentedBlockEntrance
     @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
     @Environment(\.chatStreamingGraphMessageID) private var streamingGraphMessageID
@@ -67,11 +109,25 @@ struct ChatStableStreamingMarkdownView: View {
             cacheIdentity: cacheIdentity,
             preservesRenderedTable: preservesRenderedTable
         )
+        let segmentedEntranceNamespace = segmentedBlockEntrance
+            ? (cacheIdentity ?? streamingGraphMessageID ?? layoutInvalidationID)
+            : nil
+        // A cached renderable can mount before its parse task registers the
+        // initial batch. Give the outer card exclusive ownership until it is laid out.
+        let animatesSegmentedBlocks = segmentedBlockEntrance
+            && (segmentedCardEntranceKey.map { ChatSegmentedBubbleReadiness.shared.isCardReady($0) } ?? true)
+        let holdsPlaceholderForMarkdownSyntax = resolution.renderable == nil
+            && bubbleOwnsInitialTextFade
+            && !segmentedBlockEntrance
+            && !preservesRenderedTable
+            && !ChatStableStreamingMarkdownController.isPlainTextSafeForPlaceholder(text)
         // 占位按空行拆段：空行不再按整行文本高度渲染，段间距由 BlockView 的
         // blockSpacing 提供，使冷行首帧高度贴近异步解析后的真实高度，
         // 消除历史行首次实例化时"占位偏高→解析后整章收缩"的可见位移。
+        // 实时新气泡首帧若含 Markdown 语法（**、##、列表等），则暂不落未格式化纯文本占位，
+        // 避免外层淡入半途被解析结果替换造成二次闪跳。
         let renderable = resolution.renderable
-            ?? ((segmentedBlockEntrance || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            ?? ((segmentedBlockEntrance || holdsPlaceholderForMarkdownSyntax || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 ? SwiftStreamingMarkdown.RenderableDocument.empty
                 : SwiftStreamingMarkdown.RenderableDocument(
                     plainText: text,
@@ -87,6 +143,8 @@ struct ChatStableStreamingMarkdownView: View {
             usesLayerBackedTableAnimation: config.shouldAnimateText,
             usesTextKit1ForAttachmentFreeText: true
         )
+            .environment(\.markdownSegmentedBlockEntrance, animatesSegmentedBlocks)
+            .environment(\.markdownSegmentedBlockEntranceNamespace, segmentedEntranceNamespace)
             .environment(\.markdownStreamingTailSink, tailCoordinator != nil ? controller.tailSink : nil)
             .modifier(ChatStreamingRevealProgressModifier(progress: .init(
                 hasPendingReveal: !controller.hasRendered(text))))
@@ -95,14 +153,18 @@ struct ChatStableStreamingMarkdownView: View {
                 animate: config.shouldAnimateText,
                 configHash: visualHash,
                 cacheIdentity: cacheIdentity,
-                hasTailCoordinator: tailCoordinator != nil
+                hasTailCoordinator: tailCoordinator != nil,
+                segmentedEntranceNamespace: segmentedEntranceNamespace,
+                segmentedCardEntranceKey: segmentedBlockEntrance ? segmentedCardEntranceKey : nil
             )) {
                 controller.scheduleParse(
                     text: text,
                     config: config,
                     cacheIdentity: cacheIdentity,
                     tailCoordinator: tailCoordinator,
-                    readinessMessageID: segmentedBlockEntrance ? (streamingGraphMessageID ?? layoutInvalidationID) : nil
+                    readinessMessageID: segmentedBlockEntrance ? (streamingGraphMessageID ?? layoutInvalidationID) : nil,
+                    segmentedEntranceNamespace: segmentedEntranceNamespace,
+                    segmentedCardEntranceKey: segmentedBlockEntrance ? segmentedCardEntranceKey : nil
                 )
             }
     }
@@ -114,6 +176,8 @@ private struct ChatStableStreamingMarkdownParseKey: Equatable {
     let configHash: Int
     let cacheIdentity: String?
     let hasTailCoordinator: Bool
+    let segmentedEntranceNamespace: String?
+    let segmentedCardEntranceKey: String?
 }
 
 @MainActor
@@ -176,6 +240,8 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
     let tailSink = SwiftStreamingMarkdown.MarkdownStreamingTailSink()
     private weak var tailCoordinator: ChatStreamingTailCoordinator?
     private var readinessMessageID: String?
+    private var segmentedEntranceNamespace: String?
+    private var segmentedCardEntranceKey: String?
     private var renderedText: String?
     private var renderableDocument: SwiftStreamingMarkdown.RenderableDocument?
     private var renderedSignature: RenderSignature?
@@ -278,11 +344,15 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
         config: SwiftStreamingMarkdown.MarkdownRenderConfig,
         cacheIdentity: String? = nil,
         tailCoordinator: ChatStreamingTailCoordinator? = nil,
-        readinessMessageID: String? = nil
+        readinessMessageID: String? = nil,
+        segmentedEntranceNamespace: String? = nil,
+        segmentedCardEntranceKey: String? = nil
     ) {
         ChatRenderProbe.record("md-schedule")
         self.tailCoordinator = tailCoordinator
         self.readinessMessageID = readinessMessageID
+        self.segmentedEntranceNamespace = segmentedEntranceNamespace
+        self.segmentedCardEntranceKey = segmentedCardEntranceKey
         if let readinessMessageID,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let cached = resolution(
@@ -291,7 +361,7 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
             cacheIdentity: cacheIdentity
            ).renderable,
            cached != SwiftStreamingMarkdown.RenderableDocument.empty {
-            ChatSegmentedBubbleReadiness.shared.markReady(messageID: readinessMessageID)
+            publishSegmentedReadiness(renderable: cached)
         }
         if let tailCoordinator {
             tailCoordinator.bindSink(tailSink)
@@ -486,7 +556,7 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
             && renderable != SwiftStreamingMarkdown.RenderableDocument.empty
         guard renderedText != text || renderedSignature != signature || renderableDocument != renderable else {
             if hasNonEmptyRenderable {
-                ChatSegmentedBubbleReadiness.shared.markReady(messageID: readinessMessageID)
+                publishSegmentedReadiness(renderable: renderable)
             }
             syncStreamingTail(text: text, renderable: renderable, config: config)
             return
@@ -511,10 +581,119 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
             }
             syncStreamingTail(text: text, renderable: renderable, config: config)
             if hasNonEmptyRenderable {
-                ChatSegmentedBubbleReadiness.shared.markReady(messageID: readinessMessageID)
+                publishSegmentedReadiness(renderable: renderable)
             }
             revision &+= 1
         }
+    }
+
+    private func preclaimInitialCardBlocksIfNeeded(renderable: SwiftStreamingMarkdown.RenderableDocument) {
+        guard let namespace = segmentedEntranceNamespace,
+              let cardKey = segmentedCardEntranceKey,
+              SwiftStreamingMarkdown.MarkdownSegmentedBlockEntranceRegistry.claim("initial-card:\(cardKey)") else {
+            return
+        }
+        for blockID in renderable.topLevelBlockIDs {
+            SwiftStreamingMarkdown.MarkdownSegmentedBlockEntranceRegistry.claim("\(namespace)::\(blockID)")
+        }
+    }
+
+    private func publishSegmentedReadiness(renderable: SwiftStreamingMarkdown.RenderableDocument) {
+        preclaimInitialCardBlocksIfNeeded(renderable: renderable)
+        if let segmentedCardEntranceKey {
+            // The surrounding row can be held at height zero until this layout
+            // is available. An inner geometry callback alone is too late there.
+            ChatSegmentedBubbleReadiness.shared.markCardReady(segmentedCardEntranceKey)
+        }
+        ChatSegmentedBubbleReadiness.shared.markReady(messageID: readinessMessageID)
+    }
+
+    /// Returns `true` only when `text` contains no Markdown syntax triggers that would
+    /// visually transform (e.g. headings, emphasis, lists, code, quotes, links, tables)
+    /// when replaced by the asynchronously parsed `RenderableDocument`.
+    static func isPlainTextSafeForPlaceholder(_ text: String) -> Bool {
+        let nsText = text as NSString
+        let length = nsText.length
+        guard length > 0 else { return true }
+        var atLineStart = true
+        var leadingSpaces = 0
+        var idx = 0
+        while idx < length {
+            let unit = nsText.character(at: idx)
+            if unit == 0x0A || unit == 0x0D {
+                atLineStart = true
+                leadingSpaces = 0
+                idx += 1
+                continue
+            }
+            switch unit {
+            case 0x23, 0x3E: // # headings, > quotes
+                if atLineStart { return false }
+            case 0x24, // $
+                 0x2A, // *
+                 0x3C, // <
+                 0x5B, // [
+                 0x5C, // \
+                 0x5D, // ]
+                 0x5F, // _
+                 0x60, // `
+                 0x7C, // |
+                 0x7E: // ~
+                return false
+            default:
+                break
+            }
+            if atLineStart {
+                if unit == 0x20 {
+                    leadingSpaces += 1
+                    if leadingSpaces >= 4 { return false }
+                    idx += 1
+                    continue
+                }
+                if unit == 0x09 { return false }
+                atLineStart = false
+                // Setext heading and thematic-break marker lines.
+                if (unit == 0x2D || unit == 0x3D) {
+                    var end = idx + 1
+                    while end < length, nsText.character(at: end) == unit {
+                        end += 1
+                    }
+                    while end < length, nsText.character(at: end) == 0x20 || nsText.character(at: end) == 0x09 {
+                        end += 1
+                    }
+                    if end == length || nsText.character(at: end) == 0x0A || nsText.character(at: end) == 0x0D {
+                        return false
+                    }
+                }
+                // Bullet list markers `- ` / `+ `
+                if (unit == 0x2D || unit == 0x2B),
+                   idx + 1 < length,
+                   nsText.character(at: idx + 1) == 0x20 || nsText.character(at: idx + 1) == 0x09 {
+                    return false
+                }
+                // Ordered list markers `1. ` / `1) `
+                if unit >= 0x30 && unit <= 0x39 {
+                    var digitEnd = idx + 1
+                    while digitEnd < length, digitEnd - idx < 9 {
+                        let c = nsText.character(at: digitEnd)
+                        if c >= 0x30 && c <= 0x39 {
+                            digitEnd += 1
+                        } else {
+                            break
+                        }
+                    }
+                    if digitEnd + 1 < length {
+                        let delim = nsText.character(at: digitEnd)
+                        let after = nsText.character(at: digitEnd + 1)
+                        if (delim == 0x2E || delim == 0x29) && (after == 0x20 || after == 0x09) {
+                            return false
+                        }
+                    }
+                }
+            }
+            idx += 1
+        }
+        return true
     }
 
     // Display reuse allows an older prefix or speculative result. Skipping parsing
@@ -877,6 +1056,10 @@ enum ChatStreamingMarkdownThrottleTestSupport {
 enum ChatStableStreamingMarkdownControllerTestSupport {
     static func visualConfigHash(for config: SwiftStreamingMarkdown.MarkdownRenderConfig) -> Int {
         ChatStableStreamingMarkdownController.visualConfigHashForTesting(config: config)
+    }
+
+    static func isPlainTextSafeForPlaceholder(_ text: String) -> Bool {
+        ChatStableStreamingMarkdownController.isPlainTextSafeForPlaceholder(text)
     }
 
     static func renderedTextAfterNonAnimatedThenAnimatedParse() async -> String? {

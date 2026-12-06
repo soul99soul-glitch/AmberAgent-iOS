@@ -16,6 +16,7 @@ struct ChatToolStepModel: Identifiable {
     /// Carried for subagent steps so the detail sheet can read the live prompt + streaming output.
     let tool: UIMessagePart.Tool?
     let phonePresentation: ChatPhoneToolPresentation?
+    let personaMotionSlot: AmberPersonaMotionSlot?
 
     var koboyoMark: ChatKoboyoMark { visualKind.koboyoMark }
     var statusTitle: String { phonePresentation?.statusTitle ?? state.accessibilityTitle }
@@ -42,7 +43,8 @@ struct ChatToolStepModel: Identifiable {
         isSubAgent: Bool = false,
         subAgentPresentation: ChatSubAgentCapsulePresentation? = nil,
         tool: UIMessagePart.Tool? = nil,
-        phonePresentation: ChatPhoneToolPresentation? = nil
+        phonePresentation: ChatPhoneToolPresentation? = nil,
+        personaMotionSlot: AmberPersonaMotionSlot? = nil
     ) {
         self.id = id
         self.visualKind = visualKind
@@ -54,6 +56,7 @@ struct ChatToolStepModel: Identifiable {
         self.subAgentPresentation = subAgentPresentation
         self.tool = tool
         self.phonePresentation = phonePresentation
+        self.personaMotionSlot = personaMotionSlot
     }
 
     init(tool: UIMessagePart.Tool) {
@@ -165,7 +168,8 @@ struct ChatToolStepModel: Identifiable {
                 visualKind: .memory,
                 title: Self.localized("更新核心记忆"),
                 detail: failureReason,
-                state: Self.state(executed: executed, failureReason: failureReason)
+                state: Self.state(executed: executed, failureReason: failureReason),
+                personaMotionSlot: AmberPersonaMotionSlot.classifyTool(name: tool.toolName, input: tool.input)
             )
             return
         }

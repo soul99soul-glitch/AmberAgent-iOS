@@ -222,6 +222,8 @@ struct AgentEmbodimentHomeSheet: View {
     /// 形象编辑态：与外层同面板、同滚动容器，不再 present 第二层 sheet。
     @State private var isEditingAvatar = false
     @State private var avatarPreviewMood: AmberAgentPersonaMood = .idle
+    @State private var avatarPreviewMotionSlot: AmberPersonaMotionSlot? = nil
+    @State private var avatarIdlePreviewBurstToken: Int = 0
     @State private var isEditingSoul = false
 
     @Namespace private var tabNamespace
@@ -254,6 +256,9 @@ struct AgentEmbodimentHomeSheet: View {
     /// 方向盒子复用现有滑入滑出机制，进入为前进、返回为后退。
     private func transitionAvatarMode(to editing: Bool) {
         guard editing != isEditingAvatar else { return }
+        if !editing {
+            avatarPreviewMotionSlot = nil
+        }
         directionBox.movingForward = editing
         withAnimation(avatarModeAnimation) {
             isEditingAvatar = editing
@@ -279,6 +284,8 @@ struct AgentEmbodimentHomeSheet: View {
                             AmberPersonaStudioContent(
                                 sharedSettings: sharedSettings,
                                 previewMood: $avatarPreviewMood,
+                                previewMotionSlot: $avatarPreviewMotionSlot,
+                                idlePreviewBurstToken: $avatarIdlePreviewBurstToken,
                                 showsAvatar: false,
                                 showsInlineReset: true
                             )
@@ -385,7 +392,9 @@ struct AgentEmbodimentHomeSheet: View {
                             mood: sharedAvatarMood,
                             diameter: isEditingAvatar ? 96 : 112,
                             storeOverride: AmberPersonaStore.shared,
-                            showStagedPreview: isEditingAvatar
+                            showStagedPreview: isEditingAvatar,
+                            motionSlotOverride: isEditingAvatar ? avatarPreviewMotionSlot : nil,
+                            immediateIdlePreviewToken: avatarIdlePreviewBurstToken
                         )
                             .overlay {
                                 Circle().strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.22 : 0.95), lineWidth: 3)

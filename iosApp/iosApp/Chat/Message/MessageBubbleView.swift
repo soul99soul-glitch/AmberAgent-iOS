@@ -620,11 +620,16 @@ private struct MessageBubbleStatefulContent: View {
     }
 
     private func isAwaitingSegmentedFirstBlock(messageHexID: String) -> Bool {
+        let isLiveStream = isGenerating && isLastMessage
         guard !isUser,
-              isGenerating && isLastMessage,
               liveMarkdownRenderingEnabled,
               IOSChatRenderPreferences.shared.isSegmentedReplyDelivery,
               !hasNonTextVisibleAssistantParts else {
+            return false
+        }
+        let isActiveSegmentedTurn = isLiveStream
+            || (isLastMessage && ChatSegmentedBubbleReadiness.shared.isSegmentedPacingActive(messageID: messageHexID) && hasVisibleAssistantContent)
+        guard isActiveSegmentedTurn else {
             return false
         }
         return !ChatSegmentedBubbleReadiness.shared.isReady(messageID: messageHexID)
@@ -745,8 +750,9 @@ private struct MessageBubbleStatefulContent: View {
                 }
                 .chatUserSendEntrance(key: mailboxSender == nil ? "local-user:\(messageHexID)" : nil)
             } else {
-                let animateSegmentedHeader = IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
-                    && isLiveStream && !reduceMotion
+                let isSegmented = IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
+                let animateSegmentedHeader = isSegmented
+                    && (isLiveStream || (isLastMessage && ChatSegmentedBubbleReadiness.shared.isSegmentedPacingActive(messageID: messageHexID)))
                 let headerPresentation = MessageBubbleView.assistantHeaderPresentation(
                     isAssistantContinuation: isAssistantContinuation,
                     hasMultipleVariants: variantInfo?.hasMultipleVariants == true,
@@ -762,7 +768,10 @@ private struct MessageBubbleStatefulContent: View {
                                 variantBadge
                             }
                         }
-                        .modifier(ChatSegmentedHeaderEntranceModifier(enabled: animateSegmentedHeader))
+                        .modifier(ChatSegmentedHeaderEntranceModifier(
+                            key: "\(messageHexID):segmented-header",
+                            enabled: animateSegmentedHeader
+                        ))
                     }
                     if !awaitingSegmentedFirstBlock, headerPresentation.showsVariantSwitcher {
                         variantSwitcher
@@ -1126,7 +1135,9 @@ private struct MessageBubbleStatefulContent: View {
                     stripIncompleteStreamingTail: isActivelyStreaming
                 )
                 let usesMultiBubbleLayout = bubbles.count > 1
-                let animatesBubbleEntrance = isActivelyStreaming && liveMarkdownRenderingEnabled && !isSegmented
+                let animatesLiveBubbleEntrance = isActivelyStreaming && liveMarkdownRenderingEnabled && !isSegmented
+                let animatesSegmentedCardEntrance = isActivelyStreaming && liveMarkdownRenderingEnabled && isSegmented
+                let readiness = ChatSegmentedBubbleReadiness.shared
                 VStack(alignment: .leading, spacing: ChatLayout.assistantPartSpacing) {
                     if isActivelyStreaming && bubbles.isEmpty {
                         // Measure the empty tail before its first line grows, without painting a bubble.
@@ -1137,6 +1148,14 @@ private struct MessageBubbleStatefulContent: View {
                     }
                     ForEach(Array(bubbles.enumerated()), id: \.offset) { bubbleIndex, bubbleText in
                         let isTailBubble = bubbleIndex == bubbles.count - 1
+                        let entranceKey = isSegmented
+                            ? "\(message.id):text:\(partIndex):segmented-card:\(bubbleIndex)"
+                            : "\(message.id):text:\(partIndex):bubble:\(bubbleIndex)"
+                        let entranceLive = isSegmented ? animatesSegmentedCardEntrance : animatesLiveBubbleEntrance
+                        // The inner Markdown can still be empty after a preceding bubble is ready.
+                        // Observe each card's content, before ChatAssistantText adds its padding.
+                        let waitsForContent = entranceLive && !ChatLiveEntranceRegistry.hasRevealed(entranceKey)
+                            && !readiness.isCardReady(entranceKey)
                         ChatAssistantText {
                             ChatAssistantMarkdownView(
                                 markdown: bubbleText,
@@ -1156,12 +1175,23 @@ private struct MessageBubbleStatefulContent: View {
                                 sourceMessageID: messageHexID,
                                 sourceTextPartIndex: partIndex
                             )
+                            .onGeometryChange(for: Bool.self) { proxy in
+                                waitsForContent && proxy.size.height > 0.5
+                            } action: { hasContent in
+                                guard hasContent else { return }
+                                readiness.markCardReady(entranceKey)
+                                if isSegmented {
+                                    readiness.markReady(messageID: messageHexID)
+                                }
+                            }
                         }
                         .chatLiveEntrance(
-                            key: "\(message.id):text:\(partIndex):bubble:\(bubbleIndex)",
-                            isLive: animatesBubbleEntrance
+                            key: entranceKey,
+                            isLive: entranceLive,
+                            ready: !waitsForContent
                         )
-                        .environment(\.chatBubbleOwnsInitialTextFade, animatesBubbleEntrance)
+                        .environment(\.chatBubbleOwnsInitialTextFade, animatesLiveBubbleEntrance)
+                        .environment(\.chatSegmentedCardEntranceKey, animatesSegmentedCardEntrance ? entranceKey : nil)
                         .transformEnvironment(\.chatStreamingTailCoordinator) { coordinator in
                             if usesMultiBubbleLayout {
                                 coordinator = nil
@@ -1719,20 +1749,11 @@ private enum WorkspaceSaveAlert: Identifiable {
 }
 
 private struct ChatSegmentedHeaderEntranceModifier: ViewModifier {
+    let key: String
     let enabled: Bool
-    @State private var appeared = false
 
     func body(content: Content) -> some View {
-        let settled = !enabled || appeared
-        content
-            .opacity(settled ? 1 : 0)
-            .offset(y: settled ? 0 : 6)
-            .onAppear {
-                guard enabled, !appeared else { return }
-                withAnimation(.easeOut(duration: 0.18)) {
-                    appeared = true
-                }
-            }
+        content.chatLiveEntrance(key: key, isLive: enabled)
     }
 }
 

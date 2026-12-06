@@ -456,4 +456,64 @@ final class MarkdownTextTests: XCTestCase {
     XCTAssertEqual(second.string, "第二段")
   }
 
+  func testSegmentedBlockEntranceRegistryAntiReplayStateMachineAndMotionMetrics() async throws {
+    MarkdownSegmentedBlockEntranceRegistry.resetForTesting()
+    defer { MarkdownSegmentedBlockEntranceRegistry.resetForTesting() }
+
+    // 1. Registry claims once and prevents replay on subsequent checks/claims.
+    XCTAssertFalse(MarkdownSegmentedBlockEntranceRegistry.hasEntered("msg-1::0"))
+    XCTAssertTrue(MarkdownSegmentedBlockEntranceRegistry.claim("msg-1::0"))
+    XCTAssertTrue(MarkdownSegmentedBlockEntranceRegistry.hasEntered("msg-1::0"))
+    XCTAssertFalse(MarkdownSegmentedBlockEntranceRegistry.claim("msg-1::0"))
+
+    // 2. State machine never truncates once claimed (`.hidden`) or `.animating` even when `isEnabled` flips false.
+    XCTAssertTrue(SegmentedBlockEntranceStateMachine.isVisuallyHidden(
+      phase: .pending, isEnabled: true, alreadyEntered: false
+    ))
+    XCTAssertFalse(SegmentedBlockEntranceStateMachine.isVisuallyHidden(
+      phase: .pending, isEnabled: true, alreadyEntered: true
+    ))
+    XCTAssertFalse(SegmentedBlockEntranceStateMachine.isVisuallyHidden(
+      phase: .pending, isEnabled: false, alreadyEntered: false
+    ))
+    XCTAssertTrue(SegmentedBlockEntranceStateMachine.isVisuallyHidden(
+      phase: .hidden, isEnabled: false, alreadyEntered: true
+    ))
+    XCTAssertFalse(SegmentedBlockEntranceStateMachine.isVisuallyHidden(
+      phase: .animating, isEnabled: false, alreadyEntered: true
+    ))
+
+    // 3. Restrained-premium metrics and Reduce Motion degradation.
+    let hiddenNormal = MarkdownEntranceMotion.metrics(isHidden: true, reduceMotion: false)
+    XCTAssertEqual(hiddenNormal.opacity, 0, accuracy: 0.001)
+    XCTAssertEqual(hiddenNormal.scale, MarkdownEntranceMotion.scale, accuracy: 0.001)
+    XCTAssertEqual(hiddenNormal.offsetY, MarkdownEntranceMotion.offsetY, accuracy: 0.001)
+
+    let hiddenReduced = MarkdownEntranceMotion.metrics(isHidden: true, reduceMotion: true)
+    XCTAssertEqual(hiddenReduced.opacity, 0, accuracy: 0.001)
+    XCTAssertEqual(hiddenReduced.scale, 1.0, accuracy: 0.001)
+    XCTAssertEqual(hiddenReduced.offsetY, 0, accuracy: 0.001)
+
+    // 4. Deterministic next-frame scheduler fires after commit and honors cancellation.
+    var fired = false
+    var cancelledFired = false
+    var heldByCallback: NSObject? = NSObject()
+    weak var callbackOwner = heldByCallback
+    let cancelledToken = MarkdownEntranceFrameScheduler.shared.scheduleNextFrame { [heldByCallback] in
+      cancelledFired = heldByCallback != nil
+    }
+    heldByCallback = nil
+    XCTAssertNotNil(callbackOwner)
+    cancelledToken.cancel()
+    XCTAssertNil(callbackOwner, "Cancellation must release queued callbacks even if the display stops")
+    MarkdownEntranceFrameScheduler.shared.scheduleNextFrame {
+      fired = true
+    }
+    for _ in 0..<20 where !fired {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertTrue(fired)
+    XCTAssertFalse(cancelledFired)
+  }
+
 }

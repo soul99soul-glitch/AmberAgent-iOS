@@ -309,6 +309,7 @@ struct ChatActivityIslandView: View {
     var activeSpecialistBot: SpecialistBot? = nil
     var botSlotCount: Int = 1
     var activeBotSlotIndex: Int = 0
+    var personaAvatarState: AmberPersonaAvatarRuntimeState? = nil
     var onAvatarTap: (() -> Void)? = nil
     var onAvatarFrameChange: ((CGRect) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -319,6 +320,7 @@ struct ChatActivityIslandView: View {
          conversationKey: String? = nil, announcement: ConversationActivityNotice? = nil,
          backgroundRunningCount: Int = 0, capsuleScale: CGFloat = 1,
          activeSpecialistBot: SpecialistBot? = nil, botSlotCount: Int = 1, activeBotSlotIndex: Int = 0,
+         personaAvatarState: AmberPersonaAvatarRuntimeState? = nil,
          onAvatarTap: (() -> Void)? = nil, onAvatarFrameChange: ((CGRect) -> Void)? = nil) {
         self.presentation = presentation
         self.maxWidth = maxWidth
@@ -329,6 +331,7 @@ struct ChatActivityIslandView: View {
         self.activeSpecialistBot = activeSpecialistBot
         self.botSlotCount = botSlotCount
         self.activeBotSlotIndex = activeBotSlotIndex
+        self.personaAvatarState = personaAvatarState
         self.onAvatarTap = onAvatarTap
         self.onAvatarFrameChange = onAvatarFrameChange
     }
@@ -361,7 +364,23 @@ struct ChatActivityIslandView: View {
         if presentation.isTerminalHold || state.tint == .red {
             return .blocked
         }
+        if let personaAvatarState {
+            return personaAvatarState.mood
+        }
         return (state.isActive || backgroundRunningCount > 0) ? .running : .idle
+    }
+
+    private var personaMotionSlot: AmberPersonaMotionSlot {
+        if state.kind == .awaitingUser || presentation.isTerminalHold || state.tint == .red {
+            return .idle
+        }
+        if let personaAvatarState {
+            return personaAvatarState.motionSlot
+        }
+        return AmberPersonaMotionSlot.resolve(
+            from: presentation,
+            backgroundRunningCount: backgroundRunningCount
+        )
     }
 
     var body: some View {
@@ -453,7 +472,11 @@ struct ChatActivityIslandView: View {
                 isRunning: state.isActive || backgroundRunningCount > 0
             )
         } else {
-            AmberAgentPersonaMedallionView(mood: personaMood, diameter: ChatTopBarLayout.avatarDiameter)
+            AmberAgentPersonaMedallionView(
+                mood: personaMood,
+                diameter: ChatTopBarLayout.avatarDiameter,
+                motionSlotOverride: personaMotionSlot
+            )
         }
     }
 

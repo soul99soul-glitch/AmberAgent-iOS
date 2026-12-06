@@ -635,6 +635,7 @@ struct ChatView: View {
             || isPresentingCloudGatewaySettings
             || duetSelectedToolTarget != nil
             || selectedVoiceCallSheet != nil
+            || isPresentingRemoteScreenPeek
             || activeMacApprovalCard != nil
     }
 
@@ -1378,6 +1379,7 @@ struct ChatView: View {
             onSwipeBot: { delta in
                 Task { await swipeSpecialistBotSlot(delta: delta) }
             },
+            personaAvatarState: personaAvatarState,
             onAvatarTap: {
                 if let bot = activeSpecialistBot {
                     editingSpecialistBot = bot

@@ -650,6 +650,161 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         XCTAssertTrue(paragraphText(in: host.view).contains("第四段在用户上滑阅读历史期间继续生成"))
     }
 
+    func testLiveEntranceStateMachineNeverTruncatesAndPlaceholderSafetyGuardsMarkdownSyntax() {
+        // 1. Once claimed (`.hidden`) or `.animating`, flipping `isLive` to `false` never truncates.
+        XCTAssertTrue(ChatLiveEntranceStateMachine.isVisuallyHidden(phase: .pending, isLive: true, alreadyRevealed: false))
+        XCTAssertFalse(ChatLiveEntranceStateMachine.isVisuallyHidden(phase: .pending, isLive: true, alreadyRevealed: true))
+        XCTAssertFalse(ChatLiveEntranceStateMachine.isVisuallyHidden(phase: .pending, isLive: false, alreadyRevealed: false))
+        XCTAssertTrue(ChatLiveEntranceStateMachine.isVisuallyHidden(phase: .hidden, isLive: false, alreadyRevealed: true))
+        XCTAssertFalse(ChatLiveEntranceStateMachine.isVisuallyHidden(phase: .animating, isLive: false, alreadyRevealed: true))
+
+        // 2. Plain prose allows immediate placeholder; Markdown syntax holds placeholder to prevent mid-fade jump.
+        XCTAssertTrue(ChatStableStreamingMarkdownControllerTestSupport.isPlainTextSafeForPlaceholder("你好，这是一个普通的回复句子。"))
+        XCTAssertTrue(ChatStableStreamingMarkdownControllerTestSupport.isPlainTextSafeForPlaceholder("C# 里，2 > 1。"))
+        XCTAssertFalse(ChatStableStreamingMarkdownControllerTestSupport.isPlainTextSafeForPlaceholder("## 方案总结"))
+        XCTAssertFalse(ChatStableStreamingMarkdownControllerTestSupport.isPlainTextSafeForPlaceholder("**加粗重点**开头的回复"))
+        XCTAssertFalse(ChatStableStreamingMarkdownControllerTestSupport.isPlainTextSafeForPlaceholder("- 列表第一项"))
+        XCTAssertFalse(ChatStableStreamingMarkdownControllerTestSupport.isPlainTextSafeForPlaceholder("1. 有序列表"))
+        XCTAssertFalse(ChatStableStreamingMarkdownControllerTestSupport.isPlainTextSafeForPlaceholder("> 引用内容"))
+        XCTAssertFalse(ChatStableStreamingMarkdownControllerTestSupport.isPlainTextSafeForPlaceholder("标题\n---"))
+        XCTAssertFalse(ChatStableStreamingMarkdownControllerTestSupport.isPlainTextSafeForPlaceholder("使用 `swift test` 验证"))
+    }
+
+    func testShortSingleParagraphSegmentedReplySynchronizesHeaderCardAndSettlesWithoutReplay() async throws {
+        let defaults = UserDefaults.standard
+        let key = IOSDisplayPreferenceKeys.replyDeliveryMode
+        let previous = defaults.object(forKey: key)
+        defaults.set(IOSChatReplyDeliveryMode.segmentedBlocks.rawValue, forKey: key)
+        IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+        ChatSegmentedBubbleReadiness.shared.resetAllForTesting()
+        ChatSegmentedBubbleReadiness.prewarmGateForTesting = nil
+        ChatLiveEntranceRegistry.resetForTesting()
+        defer {
+            ChatSegmentedBubbleReadiness.prewarmGateForTesting = nil
+            ChatSegmentedBubbleReadiness.shared.resetAllForTesting()
+            ChatLiveEntranceRegistry.resetForTesting()
+            if let previous {
+                defaults.set(previous, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+            IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+        }
+
+        final class BubbleState: ObservableObject {
+            @Published var message: UIMessage
+            @Published var isGenerating: Bool
+
+            init(message: UIMessage, isGenerating: Bool) {
+                self.message = message
+                self.isGenerating = isGenerating
+            }
+        }
+
+        struct BubbleHarness: View {
+            @ObservedObject var state: BubbleState
+            let growth = ChatTimelineGrowth()
+            var body: some View {
+                MessageBubbleView(
+                    message: state.message,
+                    isGenerating: state.isGenerating,
+                    isChatGenerationActive: state.isGenerating,
+                    isLastMessage: true,
+                    hasEverStreamed: true
+                )
+                .frame(width: 345, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .environment(\.chatTimelineGrowth, growth)
+                .environment(\.scenePhase, .active)
+                .id(state.message.id.toHexDashString())
+            }
+        }
+
+        let id = KotlinUuid.companion.random()
+        let messageHexID = id.toHexDashString()
+        let streamingMsg = UIMessage(
+            id: id,
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Text(text: "好的，已帮你整理完毕。", metadata: nil)],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        let state = BubbleState(message: streamingMsg, isGenerating: true)
+        let host = UIHostingController(rootView: BubbleHarness(state: state))
+        host.safeAreaRegions = []
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        // 1. While streaming a single short paragraph without `\n\n`, bubble waits cleanly at height 0.
+        try await pump(host: host, milliseconds: 80)
+        XCTAssertFalse(ChatSegmentedBubbleReadiness.shared.isReady(messageID: messageHexID))
+        XCTAssertEqual(host.sizeThatFits(in: CGSize(width: 345, height: 800)).height, 0, accuracy: 0.5)
+
+        // 2. Stream completes immediately: header + card both claim their unified entrance synchronously once parsed.
+        state.message = UIMessage(
+            id: id,
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Text(text: "好的，已帮你整理完毕。", metadata: nil)],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: chatNowLocalDateTime(),
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        state.isGenerating = false
+        try await waitUntil(host: host) {
+            ChatSegmentedBubbleReadiness.shared.isReady(messageID: messageHexID)
+                && self.paragraphText(in: host.view).contains("好的，已帮你整理完毕。")
+        }
+        try await pump(host: host, milliseconds: 80)
+
+        let headerKey = "\(messageHexID):segmented-header"
+        let cardKey = "\(id):text:0:segmented-card:0"
+        XCTAssertTrue(ChatLiveEntranceRegistry.hasRevealed(headerKey), "短单段分段回复结束瞬间标题也必须走统一入场，不能硬弹")
+        XCTAssertTrue(ChatLiveEntranceRegistry.hasRevealed(cardKey), "短单段分段回复卡片必须同步入场")
+        XCTAssertGreaterThan(host.sizeThatFits(in: CGSize(width: 345, height: 800)).height, 24)
+        // Re-claiming must return false so scroll reuse never replays.
+        XCTAssertFalse(ChatLiveEntranceRegistry.claim(headerKey))
+        XCTAssertFalse(ChatLiveEntranceRegistry.claim(cardKey))
+
+        // A later explicit bubble must wait for its own layout even when the
+        // first bubble and the message header have already appeared.
+        let splitID = KotlinUuid.companion.random()
+        func splitMessage(_ text: String) -> UIMessage {
+            UIMessage(
+                id: splitID, role: MessageRole.assistant,
+                parts: [UIMessagePart.Text(text: text, metadata: nil)],
+                annotations: [], createdAt: chatNowLocalDateTime(), finishedAt: nil,
+                modelId: nil, usage: nil, translation: nil
+            )
+        }
+        state.message = splitMessage("第一张气泡。\n\n")
+        state.isGenerating = true
+        let firstKey = "\(splitID):text:0:segmented-card:0"
+        let secondKey = "\(splitID):text:0:segmented-card:1"
+        try await waitUntil(host: host) { ChatLiveEntranceRegistry.hasRevealed(firstKey) }
+        let secondParseGate = SegmentedGateBox()
+        defer { Task { await secondParseGate.open() } }
+        ChatSegmentedBubbleReadiness.prewarmGateForTesting = { await secondParseGate.wait() }
+        state.message = splitMessage("第一张气泡。\n\n<amber-split/>\n\n## 第二张气泡\n\n这里是第二张的正文。\n\n未闭合的尾段")
+        try await pump(host: host, milliseconds: 100)
+        XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(secondKey))
+        await secondParseGate.open()
+        try await waitUntil(host: host) { ChatLiveEntranceRegistry.hasRevealed(secondKey) }
+    }
+
     private func paragraphText(in view: UIView) -> String {
         if let textView = view as? UITextView {
             return textView.text ?? ""
@@ -671,13 +826,18 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         }
     }
 
-    private func waitUntil(host: UIViewController, condition: () -> Bool) async throws {
+    private func waitUntil(
+        host: UIViewController,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        condition: () -> Bool
+    ) async throws {
         for _ in 0..<250 {
             host.view.layoutIfNeeded()
             if condition() { return }
             try await Task.sleep(for: .milliseconds(16))
         }
-        XCTFail("流式渲染未在 4 秒内到达预期状态")
+        XCTFail("流式渲染未在 4 秒内到达预期状态", file: file, line: line)
     }
 }
 

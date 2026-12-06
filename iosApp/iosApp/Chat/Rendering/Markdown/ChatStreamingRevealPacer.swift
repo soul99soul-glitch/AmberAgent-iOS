@@ -562,6 +562,9 @@ struct ChatStreamingRevealPacer<Content: View>: View {
                 if latchedCompletionRunID == nil {
                     latchedCompletionRunID = completionFeedback?.runID(forMessageID: messageID) ?? completionRunID ?? completionFeedback?.untrackedCurrentRunID()
                 }
+                if isSegmentedMode && (isStreaming || isActivelyPacing) {
+                    setSegmentedPacingActive(true)
+                }
                 guard isPacing, revealedUTF16Count == 0 else { return }
                 guard initiallyRevealedUTF16Count == nil else { return }
                 if isSegmentedMode {
@@ -585,6 +588,9 @@ struct ChatStreamingRevealPacer<Content: View>: View {
                 revealedUTF16Count = startOffset
                 displayedHeight = contentHeight
                 isActivelyPacing = true
+            }
+            .onDisappear {
+                setSegmentedPacingActive(false)
             }
             .onChange(of: completionRunID) { _, newValue in
                 if let newValue, isStreaming || latchedCompletionRunID == nil {
@@ -650,10 +656,15 @@ struct ChatStreamingRevealPacer<Content: View>: View {
 
     /// 小步推进直到追平全文。全程同一节奏：流式结束后不提速、不一次性刷出。
     private func drain() async {
+        guard !Task.isCancelled else { return }
         if IOSChatRenderPreferences.shared.isSegmentedReplyDelivery {
             pacerBox.lastTickUptime = nil
             pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
-            guard isStreaming || isActivelyPacing else { return }
+            guard isStreaming || isActivelyPacing else {
+                setSegmentedPacingActive(false)
+                return
+            }
+            setSegmentedPacingActive(true)
             let committed = liveRenderingEnabled
                 ? pacerBox.committedSegmentedUTF16Count(for: text, isStreaming: isStreaming)
                 : min(pacerBox.currentUTF16Count, text.utf16.count)
@@ -663,13 +674,18 @@ struct ChatStreamingRevealPacer<Content: View>: View {
             if isStreaming {
                 if !isActivelyPacing { isActivelyPacing = true }
             } else if isActivelyPacing {
-                try? await Task.sleep(nanoseconds: UInt64(ChatStreamingRevealTiming.heightSettleSeconds * 1_000_000_000))
+                let settleSeconds = reduceMotion
+                    ? ChatStreamingRevealTiming.segmentedTailSettleReduceMotionSeconds
+                    : ChatStreamingRevealTiming.segmentedTailSettleSeconds
+                try? await Task.sleep(nanoseconds: UInt64(settleSeconds * 1_000_000_000))
                 if !Task.isCancelled && !isStreaming {
                     isActivelyPacing = false
+                    setSegmentedPacingActive(false)
                 }
             }
             return
         }
+        setSegmentedPacingActive(false)
         guard !reduceMotion else {
             pacerBox.lastTickUptime = nil
             pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
@@ -784,6 +800,14 @@ struct ChatStreamingRevealPacer<Content: View>: View {
             try? await Task.sleep(nanoseconds: ChatStreamingRevealTiming.tickNanos)
         }
         await settleTailGrowthIfNeeded(totalUTF16: totalUTF16)
+    }
+
+    private func setSegmentedPacingActive(_ active: Bool) {
+        ChatSegmentedBubbleReadiness.shared.setSegmentedPacingActive(
+            active,
+            messageID: messageID,
+            owner: ObjectIdentifier(pacerBox)
+        )
     }
 
     private func settleTailGrowthIfNeeded(totalUTF16: Int) async {
@@ -1009,6 +1033,10 @@ enum ChatStreamingRevealTiming {
     static let maxCatchUpTicksPerWake = 4
     /// 高度增长的过渡时长：短到不拖沓，长到足以盖住单帧一整行的台阶。
     static let heightSettleSeconds: Double = 0.14
+    /// 分段模式下尾段 flush 后保留分段入场通道的收敛时长，确保短回复与最后一块
+    /// 有充足窗口完成异步 Markdown 解析并起播完整淡入。
+    static let segmentedTailSettleSeconds: Double = 0.36
+    static let segmentedTailSettleReduceMotionSeconds: Double = 0.18
     /// 中途重进入时只补齐尾部这么多个字，避免把已有正文整段重打。
     static let reentryTailBudget = 40
     /// 每拍推进上限。固定值：流式期与收尾期一致，不做收尾提速。
@@ -1155,6 +1183,7 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
 
     struct HostEnvironmentKey: Equatable {
         let reduceMotion: Bool
+        let scenePhase: ScenePhase
         let locale: Locale
         let artifactMessageID: String?
         let layoutInvalidationID: String?
@@ -1168,6 +1197,7 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
         init(_ env: EnvironmentValues) {
             let prefs = IOSChatRenderPreferences.shared
             reduceMotion = env.accessibilityReduceMotion
+            scenePhase = env.scenePhase
             locale = env.locale
             artifactMessageID = env.chatArtifactMessageID
             layoutInvalidationID = env.markdownLayoutInvalidationID

@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import QuartzCore
 import SwiftUI
 
 private struct CodeBlockHeaderAccessoryProviderKey: EnvironmentKey {
@@ -21,17 +22,31 @@ public extension EnvironmentValues {
 struct BlockView: View {
 
   @Environment(\.markdownConfig) var config: MarkdownRenderConfig
+  @Environment(\.markdownSegmentedBlockEntrance) private var segmentedBlockEntrance
+  @Environment(\.markdownSegmentedBlockEntranceNamespace) private var segmentedBlockEntranceNamespace
 
   let renderables: [MarkdownRenderable]
+  let animatesSegmentedEntrance: Bool
 
-  init(renderables: [MarkdownRenderable]) {
+  init(renderables: [MarkdownRenderable], animatesSegmentedEntrance: Bool = false) {
     self.renderables = renderables
+    self.animatesSegmentedEntrance = animatesSegmentedEntrance
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: config.blockSpacing) {
       ForEach(renderables) { renderable in
-        SingleBlockView(renderable: renderable)
+        if animatesSegmentedEntrance {
+          SingleBlockView(renderable: renderable)
+            .modifier(
+              SegmentedBlockEntranceModifier(
+                isEnabled: segmentedBlockEntrance,
+                entranceKey: segmentedBlockEntranceNamespace.map { "\($0)::\(renderable.id)" }
+              )
+            )
+        } else {
+          SingleBlockView(renderable: renderable)
+        }
       }
     }
   }
@@ -42,7 +57,6 @@ struct SingleBlockView: View {
   @Environment(\.markdownConfig) var config: MarkdownRenderConfig
   @Environment(\.markdownUsesTextKit1ForAttachmentFreeText) var usesTextKit1ForAttachmentFreeText
   @Environment(\.swiftStreamingMarkdownCodeBlockHeaderAccessory) private var codeBlockHeaderAccessory
-  @Environment(\.markdownSegmentedBlockEntrance) private var segmentedBlockEntrance
   @State private var hasMountedText = false
 
   let renderable: MarkdownRenderable
@@ -139,7 +153,6 @@ struct SingleBlockView: View {
         BlockQuoteView(item: item)
       }
     }
-    .modifier(SegmentedBlockEntranceModifier(isEnabled: segmentedBlockEntrance))
   }
 
   private func shouldUseTextKit1(for contents: NSAttributedString) -> Bool {
@@ -157,32 +170,273 @@ struct SingleBlockView: View {
   }
 }
 
+/// Vendored addition (AmberAgent): restrained, high-craft entrance motion parameters
+/// shared across segmented blocks, assistant headers, and live-streaming bubbles.
+public enum MarkdownEntranceMotion {
+  public static let offsetY: CGFloat = 8
+  public static let scale: CGFloat = 0.985
+  public static let springResponse: Double = 0.32
+  public static let springDampingFraction: Double = 0.88
+  public static let reduceMotionDuration: Double = 0.16
+
+  public static func animation(reduceMotion: Bool) -> Animation {
+    reduceMotion
+      ? .easeOut(duration: reduceMotionDuration)
+      : .spring(response: springResponse, dampingFraction: springDampingFraction)
+  }
+
+  public static func metrics(
+    isHidden: Bool,
+    reduceMotion: Bool
+  ) -> (opacity: Double, scale: CGFloat, offsetY: CGFloat) {
+    guard isHidden else {
+      return (opacity: 1, scale: 1, offsetY: 0)
+    }
+    guard !reduceMotion else {
+      return (opacity: 0, scale: 1, offsetY: 0)
+    }
+    return (opacity: 0, scale: scale, offsetY: offsetY)
+  }
+}
+
+/// Batches entrances after a display opportunity for the hidden initial state.
+@MainActor
+public final class MarkdownEntranceFrameScheduler {
+  public static let shared = MarkdownEntranceFrameScheduler()
+
+  @MainActor
+  public final class Token {
+    fileprivate weak var scheduler: MarkdownEntranceFrameScheduler?
+    fileprivate var cancelled = false
+
+    public func cancel() {
+      guard !cancelled else { return }
+      cancelled = true
+      scheduler?.remove(self)
+    }
+  }
+
+  private struct PendingEntry {
+    let token: Token
+    let earliestFrame: UInt64
+    let deadline: DispatchTime
+    let action: @MainActor () -> Void
+  }
+
+  private var pending: [PendingEntry] = []
+  private var displayFrame: UInt64 = 0
+  #if os(iOS) || os(tvOS)
+  private var displayLink: CADisplayLink?
+  #endif
+  private var fallbackWorkItem: DispatchWorkItem?
+
+  private init() {}
+
+  @discardableResult
+  public func scheduleNextFrame(_ action: @escaping @MainActor () -> Void) -> Token {
+    let token = Token()
+    token.scheduler = self
+    // A tick may arrive in the same run-loop turn as the mount.
+    pending.append(PendingEntry(
+      token: token,
+      earliestFrame: displayFrame &+ 2,
+      deadline: .now() + .milliseconds(40),
+      action: action
+    ))
+    armIfNeeded()
+    return token
+  }
+
+  private func armIfNeeded() {
+    guard let first = pending.first else { return }
+    #if os(iOS) || os(tvOS)
+    if displayLink == nil {
+      let link = CADisplayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+      link.add(to: .main, forMode: .common)
+      displayLink = link
+    }
+    #endif
+    if fallbackWorkItem == nil {
+      let work = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        fallbackWorkItem = nil
+        flush()
+      }
+      fallbackWorkItem = work
+      DispatchQueue.main.asyncAfter(deadline: first.deadline, execute: work)
+    }
+  }
+
+  #if os(iOS) || os(tvOS)
+  @objc private func handleDisplayLink(_ link: CADisplayLink) {
+    guard link === displayLink else { return }
+    displayFrame &+= 1
+    flush()
+  }
+  #endif
+
+  private func remove(_ token: Token) {
+    pending.removeAll { $0.token === token }
+    if pending.isEmpty { tearDownDrivers() }
+  }
+
+  private func flush() {
+    let now = DispatchTime.now()
+    var ready: [PendingEntry] = []
+    pending.removeAll { entry in
+      guard displayFrame >= entry.earliestFrame || now >= entry.deadline else { return false }
+      ready.append(entry)
+      return true
+    }
+
+    if pending.isEmpty {
+      tearDownDrivers()
+    } else {
+      armIfNeeded()
+    }
+
+    for entry in ready where !entry.token.cancelled {
+      entry.action()
+    }
+  }
+
+  private func tearDownDrivers() {
+    #if os(iOS) || os(tvOS)
+    displayLink?.invalidate()
+    displayLink = nil
+    #endif
+    fallbackWorkItem?.cancel()
+    fallbackWorkItem = nil
+  }
+}
+
+/// Vendored addition (AmberAgent): bounded anti-replay registry for segmented top-level
+/// Markdown blocks so history rows, scroll reuse, completion switches, and reflows
+/// never blink or replay their one-shot entrance.
+@MainActor
+public enum MarkdownSegmentedBlockEntranceRegistry {
+  private static var entered: Set<String> = []
+  private static var order: [String] = []
+  private static let capacity = 1024
+
+  public static func hasEntered(_ key: String) -> Bool {
+    entered.contains(key)
+  }
+
+  @discardableResult
+  public static func claim(_ key: String) -> Bool {
+    guard entered.insert(key).inserted else { return false }
+    order.append(key)
+    if order.count > capacity {
+      entered.remove(order.removeFirst())
+    }
+    return true
+  }
+
+  public static func resetForTesting() {
+    entered.removeAll()
+    order.removeAll()
+  }
+}
+
+enum SegmentedBlockEntranceStateMachine {
+  enum Phase: Equatable {
+    case pending
+    case hidden
+    case animating
+    case settled
+  }
+
+  static func isVisuallyHidden(
+    phase: Phase,
+    isEnabled: Bool,
+    alreadyEntered: Bool
+  ) -> Bool {
+    switch phase {
+    case .hidden:
+      // Once claimed and awaiting next-frame launch, stay hidden until the scheduled
+      // animation starts even if `isEnabled` flips to `false`.
+      return true
+    case .pending:
+      return isEnabled && !alreadyEntered
+    case .animating, .settled:
+      return false
+    }
+  }
+}
+
 private struct SegmentedBlockEntranceModifier: ViewModifier {
   let isEnabled: Bool
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var hasEntered: Bool
+  let entranceKey: String?
 
-  init(isEnabled: Bool) {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var phase: SegmentedBlockEntranceStateMachine.Phase
+  @State private var frameToken: MarkdownEntranceFrameScheduler.Token?
+
+  init(isEnabled: Bool, entranceKey: String?) {
     self.isEnabled = isEnabled
-    self._hasEntered = State(initialValue: !isEnabled)
+    self.entranceKey = entranceKey
+    self._phase = State(initialValue: isEnabled ? .pending : .settled)
   }
 
   func body(content: Content) -> some View {
-    let settled = hasEntered || !isEnabled
+    let alreadyEntered = entranceKey.map { MarkdownSegmentedBlockEntranceRegistry.hasEntered($0) } ?? false
+    let isHidden = SegmentedBlockEntranceStateMachine.isVisuallyHidden(
+      phase: phase,
+      isEnabled: isEnabled,
+      alreadyEntered: alreadyEntered
+    )
+    let metrics = MarkdownEntranceMotion.metrics(isHidden: isHidden, reduceMotion: reduceMotion)
+
     content
-      .opacity(settled ? 1 : 0)
-      .offset(y: (settled || reduceMotion) ? 0 : 6)
+      .opacity(metrics.opacity)
+      .scaleEffect(metrics.scale, anchor: .topLeading)
+      .offset(y: metrics.offsetY)
       .onAppear {
-        guard !hasEntered else { return }
-        if reduceMotion {
-          withAnimation(.easeOut(duration: 0.14)) {
-            hasEntered = true
-          }
-        } else {
-          withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-            hasEntered = true
+        guard phase == .pending else { return }
+        guard isEnabled, scenePhase != .background else {
+          phase = .settled
+          return
+        }
+        if let entranceKey, !MarkdownSegmentedBlockEntranceRegistry.claim(entranceKey) {
+          phase = .settled
+          return
+        }
+        phase = .hidden
+        frameToken?.cancel()
+        let reduce = reduceMotion
+        frameToken = MarkdownEntranceFrameScheduler.shared.scheduleNextFrame {
+          frameToken = nil
+          guard phase == .hidden else { return }
+          withAnimation(MarkdownEntranceMotion.animation(reduceMotion: reduce)) {
+            phase = .animating
           }
         }
       }
+      .onDisappear {
+        frameToken?.cancel()
+        frameToken = nil
+        if phase == .hidden {
+          var transaction = Transaction()
+          transaction.disablesAnimations = true
+          withTransaction(transaction) {
+            phase = .settled
+          }
+        }
+      }
+      .onChange(of: scenePhase, perform: { next in
+        if next == .background {
+          frameToken?.cancel()
+          frameToken = nil
+          if phase == .pending || phase == .hidden || phase == .animating {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+              phase = .settled
+            }
+          }
+        }
+      })
   }
 }

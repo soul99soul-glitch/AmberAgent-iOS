@@ -48,7 +48,10 @@ public struct DocumentView: View {
   }
 
   public var body: some View {
-    BlockView(renderables: renderableDocument.renderables)
+    BlockView(
+      renderables: renderableDocument.renderables,
+      animatesSegmentedEntrance: true
+    )
     .environment(\.markdownConfig, config)
     .environment(\.markdownAnimateInitialText, animateInitialText)
     .environment(\.markdownUsesLayerBackedTableAnimation, usesLayerBackedTableAnimation)
@@ -86,6 +89,11 @@ extension EnvironmentValues {
   /// Vendored addition (AmberAgent): enables one-shot upward slide + fade-in
   /// entrance on newly committed top-level blocks in segmented delivery mode.
   @Entry public var markdownSegmentedBlockEntrance: Bool = false
+  /// Vendored addition (AmberAgent): stable per-document namespace combined with
+  /// each top-level block's `renderable.id` so segmented block entrances never
+  /// replay across cell reuse, completion switches, or document reflows.
+  /// Defaults to `nil`, keeping legacy package behavior unchanged.
+  @Entry public var markdownSegmentedBlockEntranceNamespace: String? = nil
 }
 
 /// Identity-stable bridge between a streaming host and the mounted trailing

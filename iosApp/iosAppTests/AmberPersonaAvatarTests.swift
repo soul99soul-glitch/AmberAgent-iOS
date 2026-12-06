@@ -37,12 +37,16 @@ final class AmberPersonaAvatarTests: XCTestCase {
     }
 
     func testTopBarAvatarEntrywiringAndHitRegion() throws {
+        let sourceRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("iosApp", isDirectory: true)
         let chatViewSource = try String(
-            contentsOfFile: "/Users/arquiel/.synara/worktrees/1a9b45202c92/iosApp/iosApp/ChatView.swift",
+            contentsOf: sourceRoot.appendingPathComponent("ChatView.swift"),
             encoding: .utf8
         )
         let topBarSource = try String(
-            contentsOfFile: "/Users/arquiel/.synara/worktrees/1a9b45202c92/iosApp/iosApp/ChatTopBarView.swift",
+            contentsOf: sourceRoot.appendingPathComponent("ChatTopBarView.swift"),
             encoding: .utf8
         )
         XCTAssertTrue(chatViewSource.contains("isPresentingPersonaStudio"))

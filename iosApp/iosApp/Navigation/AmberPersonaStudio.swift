@@ -1,4 +1,5 @@
 import PhotosUI
+import ImageIO
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -169,6 +170,11 @@ final class AmberPersonaStore {
         didSet { defaults.set(isMultiFrameAnimationActive, forKey: Keys.multiFrameActive) }
     }
     private(set) var animationFrameIntervalMs: Int = 550
+    /// Local-only Muse-style per-state animated/static avatar slots (stored in Application Support, never synced to `/v2/soul`).
+    private(set) var motionSlots: [AmberPersonaMotionSlot: AmberPersonaMotionSlotRecord] = [:]
+    private var prefersMotionSlots: Bool {
+        didSet { defaults.set(prefersMotionSlots, forKey: Keys.prefersMotionSlots) }
+    }
     private(set) var pendingPreviewKind: AmberPersonaPendingPreviewKind?
     private(set) var pendingPreviewImage: UIImage?
     private(set) var pendingPreviewAnimationFrames: [UIImage] = []
@@ -183,10 +189,12 @@ final class AmberPersonaStore {
     @ObservationIgnored var spriteSheetGeneratorOverrideForTesting: ((_ prompt: String, _ sourceImageDataURL: String?) async throws -> UIImage)?
     @ObservationIgnored private var activeGenerationTask: Task<Void, Never>?
     @ObservationIgnored private var referenceImageCache: [String: UIImage] = [:]
+    @ObservationIgnored private var motionThumbnailCache: [AmberPersonaMotionSlot: UIImage] = [:]
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let fileManager: FileManager
     @ObservationIgnored private let baseDirectory: URL
+    @ObservationIgnored private let motionDirectory: URL
 
     private enum Keys {
         static let preset = "app.amber.ios.persona.preset"
@@ -194,18 +202,30 @@ final class AmberPersonaStore {
         static let autoBindRef = "app.amber.ios.persona.autoBindRef"
         static let references = "app.amber.ios.persona.references"
         static let multiFrameActive = "app.amber.ios.persona.multiFrameActive"
+        static let prefersMotionSlots = "app.amber.ios.persona.prefersMotionSlots"
     }
 
     init(
         userDefaults: UserDefaults = .standard,
         fileManager: FileManager = .default,
-        baseDirectory: URL? = nil
+        baseDirectory: URL? = nil,
+        motionDirectory: URL? = nil
     ) {
         self.defaults = userDefaults
         self.fileManager = fileManager
         let resolvedDir = baseDirectory ?? fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("amber-persona", isDirectory: true)
         self.baseDirectory = resolvedDir
+        if let motionDirectory {
+            self.motionDirectory = motionDirectory
+        } else if let baseDirectory {
+            // Isolated test storage directory: keep motion slots inside the test container.
+            self.motionDirectory = baseDirectory.appendingPathComponent("motion-slots", isDirectory: true)
+        } else {
+            let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? resolvedDir
+            self.motionDirectory = appSupport.appendingPathComponent("amber-persona-motion", isDirectory: true)
+        }
         self.preset = AmberPersonaPreset(rawValue: userDefaults.string(forKey: Keys.preset) ?? "") ?? .amberFox
         self.personaStylePrompt = userDefaults.string(forKey: Keys.stylePrompt)
             ?? "温暖治愈的个人 AI 伙伴 Amber，琥珀色眼眸与暖米色围巾，柔和纸感插画风格，干净头像特写"
@@ -215,6 +235,7 @@ final class AmberPersonaStore {
             self.autoBindReferenceInImageGen = userDefaults.bool(forKey: Keys.autoBindRef)
         }
         self.isMultiFrameAnimationActive = userDefaults.bool(forKey: Keys.multiFrameActive)
+        self.prefersMotionSlots = userDefaults.object(forKey: Keys.prefersMotionSlots) as? Bool ?? true
         if let data = userDefaults.data(forKey: Keys.references),
            let decoded = try? JSONDecoder().decode([AmberPersonaReferenceItem].self, from: data) {
             self.referenceItems = decoded
@@ -243,8 +264,134 @@ final class AmberPersonaStore {
         preset == .customPortrait && isMultiFrameAnimationActive && !customAnimationClips.isEmpty
     }
 
+    var hasCustomMotionSlots: Bool {
+        !motionSlots.isEmpty
+    }
+
+    var hasActiveCustomMotionAvatar: Bool {
+        preset == .customPortrait && prefersMotionSlots && hasCustomMotionSlots
+    }
+
+    var configuredMotionSlotCount: Int {
+        motionSlots.count
+    }
+
     var canResetToDefault: Bool {
-        preset != .amberFox || customAvatarImage != nil || !customAnimationClips.isEmpty || hasPendingPreview
+        preset != .amberFox || customAvatarImage != nil || !customAnimationClips.isEmpty || !motionSlots.isEmpty || hasPendingPreview
+    }
+
+    /// Saves a user-selected GIF / animated WebP / APNG / static image into a local-only state slot.
+    /// Persists raw bytes inside Application Support without uploading to `/v2/soul` or pre-decoding all frames.
+    @discardableResult
+    func saveMotionSlot(
+        _ slot: AmberPersonaMotionSlot,
+        data: Data,
+        originalFileName: String? = nil
+    ) -> Bool {
+        guard !data.isEmpty,
+              let source = AmberAnimatedImageDecoder.imageSource(data: data),
+              let metadata = AmberAnimatedImageDecoder.inspectMetadata(source: source) else {
+            lastGenerationError = "无法解析所选动图或图片，请选择 GIF / WebP / APNG / PNG / JPEG 文件。"
+            return false
+        }
+        guard CGImageSourceGetStatus(source) == .statusComplete,
+              let thumb = AmberAnimatedImageDecoder.decodeThumbnail(from: source, at: 0, maxPixelSize: 240) else {
+            lastGenerationError = "无法解码所选动图首帧，请更换文件后重试。"
+            return false
+        }
+
+        let ext = AmberAnimatedImageDecoder.preferredFileExtension(for: source)
+        let targetFileName = "slot_\(slot.rawValue)_\(UUID().uuidString).\(ext)"
+        let targetURL = motionDirectory.appendingPathComponent(targetFileName)
+        let oldRecord = motionSlots[slot]
+        var updatedSlots = motionSlots
+        updatedSlots[slot] = AmberPersonaMotionSlotRecord(
+            slot: slot,
+            fileName: targetFileName,
+            originalFileName: originalFileName,
+            frameCount: metadata.frameCount,
+            totalDurationMs: metadata.totalDurationMs,
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+
+        do {
+            try fileManager.createDirectory(at: motionDirectory, withIntermediateDirectories: true)
+            try data.write(to: targetURL, options: .atomic)
+            try persistMotionSlotsManifest(updatedSlots)
+        } catch {
+            try? fileManager.removeItem(at: targetURL)
+            lastGenerationError = "保存状态头像失败：\(error.localizedDescription)"
+            return false
+        }
+        motionSlots = updatedSlots
+        motionThumbnailCache[slot] = thumb
+        if let oldRecord {
+            try? fileManager.removeItem(at: motionDirectory.appendingPathComponent(oldRecord.fileName))
+        }
+        lastGenerationError = nil
+        activateMotionAvatar()
+        return true
+    }
+
+    func activateMotionAvatar() {
+        guard hasCustomMotionSlots else { return }
+        if !prefersMotionSlots {
+            prefersMotionSlots = true
+        }
+        if preset != .customPortrait {
+            preset = .customPortrait
+        }
+    }
+
+    func clearMotionSlot(_ slot: AmberPersonaMotionSlot) {
+        guard let record = motionSlots[slot] else { return }
+        var updatedSlots = motionSlots
+        updatedSlots.removeValue(forKey: slot)
+        do {
+            try persistMotionSlotsManifest(updatedSlots)
+        } catch {
+            lastGenerationError = "清除状态头像失败：\(error.localizedDescription)"
+            return
+        }
+        motionSlots = updatedSlots
+        motionThumbnailCache.removeValue(forKey: slot)
+        try? fileManager.removeItem(at: motionDirectory.appendingPathComponent(record.fileName))
+        lastGenerationError = nil
+    }
+
+    private func clearAllMotionSlots() -> Bool {
+        do {
+            if fileManager.fileExists(atPath: motionDirectory.path) {
+                try fileManager.removeItem(at: motionDirectory)
+            }
+        } catch {
+            lastGenerationError = "清除状态头像失败：\(error.localizedDescription)"
+            return false
+        }
+        motionSlots.removeAll()
+        motionThumbnailCache.removeAll()
+        return true
+    }
+
+    /// Resolves the active local custom motion asset for a mood / semantic slot following the fallback chain:
+    /// `handoff → working → idle`, `searching → working → idle`, `working → idle`, `needsInput/blocked → idle → working`.
+    func resolvedMotionSlot(
+        for mood: AmberAgentPersonaMood,
+        requestedSlot: AmberPersonaMotionSlot? = nil
+    ) -> (slot: AmberPersonaMotionSlot, url: URL, thumbnail: UIImage)? {
+        guard !motionSlots.isEmpty else { return nil }
+        let chain = AmberPersonaMotionSlot.fallbackChain(for: mood, requestedSlot: requestedSlot)
+        for candidate in chain {
+            if let record = motionSlots[candidate],
+               let thumbnail = motionThumbnailCache[candidate] {
+                return (candidate, motionDirectory.appendingPathComponent(record.fileName), thumbnail)
+            }
+        }
+        return nil
+    }
+
+    func motionSlotThumbnail(for slot: AmberPersonaMotionSlot) -> UIImage? {
+        motionThumbnailCache[slot]
     }
 
     /// Frames for one state of the active (or staged) personality.
@@ -281,6 +428,10 @@ final class AmberPersonaStore {
 
     func clearError() {
         lastGenerationError = nil
+    }
+
+    func reportMotionImportFailure() {
+        lastGenerationError = "无法读取所选头像，请重新选择文件或相册图片。"
     }
 
     /// Stages an uploaded static image in preview state so the user can inspect and confirm before replacing the active avatar.
@@ -390,6 +541,7 @@ final class AmberPersonaStore {
 
     /// Resets the persona back to the default preset (`amberFox`) and clears custom static/animated portrait state.
     func resetToDefault(preset defaultPreset: AmberPersonaPreset = .amberFox) {
+        guard clearAllMotionSlots() else { return }
         cancelAvatarGeneration()
         discardPendingPreview()
         lastGenerationError = nil
@@ -412,6 +564,7 @@ final class AmberPersonaStore {
         customAnimationClips = [:]
         isMultiFrameAnimationActive = false
         customAvatarImage = downscaled
+        prefersMotionSlots = false
         preset = .customPortrait
     }
 
@@ -471,6 +624,7 @@ final class AmberPersonaStore {
         customAnimationClips = savedImages
         animationFrameIntervalMs = manifest.frameIntervalMs
         isMultiFrameAnimationActive = true
+        prefersMotionSlots = false
         preset = .customPortrait
     }
 
@@ -848,6 +1002,38 @@ final class AmberPersonaStore {
         } else {
             isMultiFrameAnimationActive = false
         }
+        reloadMotionSlotsFromDisk()
+    }
+
+    private func reloadMotionSlotsFromDisk() {
+        let manifestURL = motionDirectory.appendingPathComponent("motion_slots_manifest.json")
+        guard let data = try? Data(contentsOf: manifestURL),
+              let manifest = try? JSONDecoder().decode(AmberPersonaMotionManifest.self, from: data) else {
+            return
+        }
+        var loaded: [AmberPersonaMotionSlot: AmberPersonaMotionSlotRecord] = [:]
+        for slot in AmberPersonaMotionSlot.allCases {
+            guard let record = manifest.slots[slot.rawValue],
+                  record.slot == slot,
+                  record.fileName.hasPrefix("slot_\(slot.rawValue)"),
+                  !record.fileName.contains("/") else { continue }
+            let fileURL = motionDirectory.appendingPathComponent(record.fileName)
+            guard let thumb = AmberAnimatedImageDecoder.decodeFirstFrameThumbnail(from: fileURL, maxPixelSize: 240) else {
+                continue
+            }
+            loaded[slot] = record
+            motionThumbnailCache[slot] = thumb
+        }
+        motionSlots = loaded
+    }
+
+    private func persistMotionSlotsManifest(_ slots: [AmberPersonaMotionSlot: AmberPersonaMotionSlotRecord]) throws {
+        let manifestURL = motionDirectory.appendingPathComponent("motion_slots_manifest.json")
+        let manifest = AmberPersonaMotionManifest(
+            slots: Dictionary(uniqueKeysWithValues: slots.map { ($0.key.rawValue, $0.value) }),
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        try JSONEncoder().encode(manifest).write(to: manifestURL, options: .atomic)
     }
 
     private func removeSavedAnimationFiles() {
@@ -949,6 +1135,10 @@ final class AmberPersonaStore {
 struct AmberPersonaStudioContent: View {
     let sharedSettings: IOSSharedSettingsStore
     @Binding var previewMood: AmberAgentPersonaMood
+    /// 嵌入态/独立态共享的 4 状态动态头像实时预览槽位（点击某槽位时驱动顶部唯一头像预览）。
+    @Binding var previewMotionSlot: AmberPersonaMotionSlot?
+    /// 点击待机小动作槽位时自增，立即完整播一遍后恢复 6–12 秒 Muse 静置节律。
+    @Binding var idlePreviewBurstToken: Int
     /// 独立 sheet 自带头像；嵌入外层面板时不重复绘制头像。
     var showsAvatar: Bool = true
     /// 嵌入态把「恢复默认」放进工具区，不与面板标题争视觉层级。
@@ -957,6 +1147,7 @@ struct AmberPersonaStudioContent: View {
 
     @State private var avatarPickerItem: PhotosPickerItem?
     @State private var isImportingAvatarFile = false
+    @State private var importingMotionSlot: AmberPersonaMotionSlot?
     @State private var referencePickerItems: [PhotosPickerItem] = []
     @State private var showingPromptEditor = false
     @State private var cachedImageGenRoute: AmberPersonaImageGenerationRoute?
@@ -964,12 +1155,16 @@ struct AmberPersonaStudioContent: View {
     init(
         sharedSettings: IOSSharedSettingsStore,
         previewMood: Binding<AmberAgentPersonaMood>,
+        previewMotionSlot: Binding<AmberPersonaMotionSlot?> = .constant(nil),
+        idlePreviewBurstToken: Binding<Int> = .constant(0),
         showsAvatar: Bool = true,
         showsInlineReset: Bool = false,
         store: AmberPersonaStore = AmberPersonaStore.shared
     ) {
         self.sharedSettings = sharedSettings
         self._previewMood = previewMood
+        self._previewMotionSlot = previewMotionSlot
+        self._idlePreviewBurstToken = idlePreviewBurstToken
         self.showsAvatar = showsAvatar
         self.showsInlineReset = showsInlineReset
         self._store = Bindable(wrappedValue: store)
@@ -1042,7 +1237,9 @@ struct AmberPersonaStudioContent: View {
         case .amberCrystal:
             return "当前：琥珀星晶"
         case .customPortrait:
-            if store.hasActiveMultiFrameAnimation {
+            if store.hasActiveCustomMotionAvatar {
+                return "当前：自定义分状态动态头像（已配置 \(store.configuredMotionSlotCount)/4）"
+            } else if store.hasActiveMultiFrameAnimation {
                 return store.animatedClipCount > 1
                     ? "当前：自定义四段动作动画循环"
                     : "当前：自定义 \(store.totalFrameCount) 帧动画循环"
@@ -1057,6 +1254,7 @@ struct AmberPersonaStudioContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             heroAndPresetCard
+            motionSlotsSection
             referenceImagesSection
         }
         .onAppear {
@@ -1079,6 +1277,8 @@ struct AmberPersonaStudioContent: View {
                 allowedContentTypes: [.image],
                 allowsMultipleSelection: false
             ) { result in
+                let targetSlot = importingMotionSlot
+                importingMotionSlot = nil
                 switch result {
                 case .success(let urls):
                     guard let url = urls.first else { return }
@@ -1086,14 +1286,26 @@ struct AmberPersonaStudioContent: View {
                     defer {
                         if accessed { url.stopAccessingSecurityScopedResource() }
                     }
-                    if let data = try? Data(contentsOf: url) {
+                    let data = try? Data(contentsOf: url, options: .mappedIfSafe)
+                    if let targetSlot {
+                        if let data {
+                            if store.saveMotionSlot(targetSlot, data: data, originalFileName: url.lastPathComponent) {
+                                selectMotionSlotForPreview(targetSlot)
+                            }
+                        } else {
+                            store.reportMotionImportFailure()
+                        }
+                    } else if let data {
                         stageImportedImageData(data)
                     } else {
                         _ = store.stageUploadedAvatarDataForPreview(Data())
                     }
-                case .failure(let error):
-                    store.clearError()
-                    _ = error
+                case .failure:
+                    if targetSlot != nil {
+                        store.reportMotionImportFailure()
+                    } else {
+                        store.clearError()
+                    }
                 }
             }
         .onChange(of: referencePickerItems) { _, items in
@@ -1118,7 +1330,9 @@ struct AmberPersonaStudioContent: View {
                         mood: store.pendingPreviewKind == .multiFrameAnimation ? previewMood : .idle,
                         diameter: 112,
                         storeOverride: store,
-                        showStagedPreview: true
+                        showStagedPreview: true,
+                        motionSlotOverride: store.hasPendingPreview ? nil : previewMotionSlot,
+                        immediateIdlePreviewToken: idlePreviewBurstToken
                     )
                     .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 4)
                 }
@@ -1179,6 +1393,7 @@ struct AmberPersonaStudioContent: View {
                 .accessibilityIdentifier("chat.persona.uploadButton")
 
                 Button {
+                    importingMotionSlot = nil
                     isImportingAvatarFile = true
                 } label: {
                     Label("文件导入", systemImage: "folder")
@@ -1446,6 +1661,81 @@ struct AmberPersonaStudioContent: View {
         .accessibilityIdentifier("chat.persona.previewConfirmationCard")
     }
 
+    private func selectMotionSlotForPreview(_ slot: AmberPersonaMotionSlot) {
+        previewMotionSlot = slot
+        if slot == .idle {
+            idlePreviewBurstToken &+= 1
+        }
+    }
+
+    private var motionSlotsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("分状态动态头像")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AmberTheme.foreground)
+                    Text("支持 GIF / WebP / APNG / 静图，仅存本机；点状态可实时预览")
+                        .font(.caption2)
+                        .foregroundStyle(AmberTheme.muted)
+                }
+                Spacer(minLength: 8)
+                Text("\(store.configuredMotionSlotCount)/4")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(AmberTheme.muted)
+            }
+
+            VStack(spacing: 8) {
+                ForEach(AmberPersonaMotionSlot.allCases) { slot in
+                    let record = store.motionSlots[slot]
+                    let isSelected = previewMotionSlot == slot && store.hasActiveCustomMotionAvatar
+                    AmberMotionSlotRowView(
+                        slot: slot,
+                        record: record,
+                        thumbnail: store.motionSlotThumbnail(for: slot),
+                        isPreviewing: isSelected,
+                        onPreview: {
+                            guard record != nil else { return }
+                            selectMotionSlotForPreview(slot)
+                        },
+                        onPickPhotoData: { data in
+                            guard let data else {
+                                store.reportMotionImportFailure()
+                                return
+                            }
+                            if store.saveMotionSlot(slot, data: data) {
+                                selectMotionSlotForPreview(slot)
+                            }
+                        },
+                        onImportFile: {
+                            importingMotionSlot = slot
+                            isImportingAvatarFile = true
+                        },
+                        onClear: {
+                            store.clearMotionSlot(slot)
+                            if previewMotionSlot == slot, !store.hasCustomMotionSlots {
+                                previewMotionSlot = nil
+                            }
+                        }
+                    )
+                }
+            }
+            if store.hasCustomMotionSlots, !store.hasActiveCustomMotionAvatar {
+                Button("使用动态头像") { store.activateMotionAvatar() }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(AmberTheme.accent)
+            }
+        }
+        .padding(16)
+        .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(AmberTheme.borderSoft, lineWidth: 0.7)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat.persona.motionSlotsSection")
+    }
+
     private var referenceImagesSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center) {
@@ -1548,6 +1838,8 @@ struct AmberPersonaStudioSheet: View {
     var store: AmberPersonaStore = AmberPersonaStore.shared
     @Environment(\.dismiss) private var dismiss
     @State private var previewMood: AmberAgentPersonaMood = .idle
+    @State private var previewMotionSlot: AmberPersonaMotionSlot? = nil
+    @State private var idlePreviewBurstToken: Int = 0
 
     var body: some View {
         NavigationStack {
@@ -1555,6 +1847,8 @@ struct AmberPersonaStudioSheet: View {
                 AmberPersonaStudioContent(
                     sharedSettings: sharedSettings,
                     previewMood: $previewMood,
+                    previewMotionSlot: $previewMotionSlot,
+                    idlePreviewBurstToken: $idlePreviewBurstToken,
                     store: store
                 )
                 .padding(.horizontal, 18)
@@ -1584,6 +1878,150 @@ struct AmberPersonaStudioSheet: View {
                     .accessibilityIdentifier("chat.persona.doneButton")
                 }
             }
+        }
+    }
+}
+
+private struct AmberMotionSlotRowView: View {
+    let slot: AmberPersonaMotionSlot
+    let record: AmberPersonaMotionSlotRecord?
+    let thumbnail: UIImage?
+    let isPreviewing: Bool
+    let onPreview: () -> Void
+    let onPickPhotoData: (Data?) -> Void
+    let onImportFile: () -> Void
+    let onClear: () -> Void
+
+    @State private var pickerItem: PhotosPickerItem?
+
+    private var statusBadgeText: String {
+        guard let record else { return "未设置" }
+        if record.frameCount > 1 {
+            let seconds = Double(record.totalDurationMs) / 1000.0
+            return String(format: "%d 帧 · %.1fs", record.frameCount, seconds)
+        }
+        return "静态图"
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onPreview) {
+                HStack(spacing: 10) {
+                    Group {
+                        if let thumbnail {
+                            Image(uiImage: thumbnail)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 42, height: 42)
+                                .clipShape(Circle())
+                        } else {
+                            Circle()
+                                .fill(AmberTheme.surface2)
+                                .frame(width: 42, height: 42)
+                                .overlay {
+                                    Image(systemName: slot.systemImage)
+                                        .font(.system(size: 16, weight: .medium))
+                                        .foregroundStyle(AmberTheme.muted)
+                                }
+                        }
+                    }
+                    .overlay {
+                        Circle()
+                            .strokeBorder(
+                                isPreviewing ? AmberTheme.accent : AmberTheme.borderSoft,
+                                lineWidth: isPreviewing ? 1.6 : 0.7
+                            )
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(slot.displayTitle)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(AmberTheme.foreground)
+                                .lineLimit(1)
+                            Text(statusBadgeText)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(record != nil ? AmberTheme.accent : AmberTheme.muted)
+                                .lineLimit(1)
+                        }
+                        Text(slot.subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(AmberTheme.muted)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(record == nil)
+            .accessibilityIdentifier("chat.persona.motionSlot.\(slot.rawValue)")
+
+            HStack(spacing: 6) {
+                PhotosPicker(selection: $pickerItem, matching: .images, preferredItemEncoding: .current) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(AmberTheme.foreground2)
+                        .frame(width: 30, height: 30)
+                        .background(AmberTheme.background, in: Circle())
+                        .overlay {
+                            Circle().strokeBorder(AmberTheme.borderSoft, lineWidth: 0.7)
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("从相册导入\(slot.displayTitle)")
+                .accessibilityIdentifier("chat.persona.motionSlot.\(slot.rawValue).photos")
+
+                Button(action: onImportFile) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(AmberTheme.foreground2)
+                        .frame(width: 30, height: 30)
+                        .background(AmberTheme.background, in: Circle())
+                        .overlay {
+                            Circle().strokeBorder(AmberTheme.borderSoft, lineWidth: 0.7)
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("从文件导入\(slot.displayTitle)")
+                .accessibilityIdentifier("chat.persona.motionSlot.\(slot.rawValue).file")
+
+                if record != nil {
+                    Button(action: onClear) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(AmberTheme.muted)
+                            .frame(width: 28, height: 28)
+                            .background(AmberTheme.background, in: Circle())
+                            .overlay {
+                                Circle().strokeBorder(AmberTheme.borderSoft, lineWidth: 0.7)
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除\(slot.displayTitle)")
+                    .accessibilityIdentifier("chat.persona.motionSlot.\(slot.rawValue).clear")
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            (isPreviewing ? AmberTheme.accent.opacity(0.08) : AmberTheme.background.opacity(0.65)),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(
+                    isPreviewing ? AmberTheme.accent.opacity(0.45) : AmberTheme.borderSoft,
+                    lineWidth: isPreviewing ? 1.0 : 0.7
+                )
+        }
+        .task(id: pickerItem) {
+            guard let item = pickerItem else { return }
+            let data = try? await item.loadTransferable(type: Data.self)
+            guard !Task.isCancelled else { return }
+            onPickPhotoData(data)
+            pickerItem = nil
         }
     }
 }

@@ -25,6 +25,13 @@ public struct RenderableDocument: Equatable, Sendable {
     return renderables.isEmpty
   }
 
+  /// Vendored addition (AmberAgent): stable identifiers of top-level blocks in
+  /// document order, used by segmented-delivery hosts to coordinate initial card
+  /// entrance without double-animating the first committed block batch.
+  public var topLevelBlockIDs: [String] {
+    renderables.map(\.id)
+  }
+
   /// Convert a parsed `Document` into a `RenderableDocument` using the supplied config.
   /// - Parameters:
   ///   - document: The parsed markdown tree.

@@ -750,7 +750,8 @@ final class ChatLiveSummaryState {
             lhs?.detail == rhs?.detail &&
             lhs?.state == rhs?.state &&
             lhs?.systemImage == rhs?.systemImage &&
-            lhs?.visualKind == rhs?.visualKind
+            lhs?.visualKind == rhs?.visualKind &&
+            lhs?.personaMotionSlot == rhs?.personaMotionSlot
     }
 }
 
