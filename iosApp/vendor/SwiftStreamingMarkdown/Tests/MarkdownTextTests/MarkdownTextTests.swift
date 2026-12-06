@@ -514,6 +514,24 @@ final class MarkdownTextTests: XCTestCase {
     }
     XCTAssertTrue(fired)
     XCTAssertFalse(cancelledFired)
+
+    // 5. Foreground 40ms fallback requires at least 1 display tick so opacity 0->1 never coalesces.
+    XCTAssertFalse(MarkdownEntranceFrameScheduler.shouldFlushEntry(
+      displayFrame: 10, startFrame: 10, earliestFrame: 12,
+      deadlineReached: true, requiresDisplayTickBeforeFallback: true
+    ))
+    XCTAssertTrue(MarkdownEntranceFrameScheduler.shouldFlushEntry(
+      displayFrame: 11, startFrame: 10, earliestFrame: 12,
+      deadlineReached: true, requiresDisplayTickBeforeFallback: true
+    ))
+    XCTAssertTrue(MarkdownEntranceFrameScheduler.shouldFlushEntry(
+      displayFrame: 10, startFrame: 10, earliestFrame: 12,
+      deadlineReached: true, requiresDisplayTickBeforeFallback: false
+    ))
+    XCTAssertTrue(MarkdownEntranceFrameScheduler.shouldFlushEntry(
+      displayFrame: 12, startFrame: 10, earliestFrame: 12,
+      deadlineReached: false, requiresDisplayTickBeforeFallback: true
+    ))
   }
 
 }

@@ -256,10 +256,15 @@ struct NativeTimelineEntry: Identifiable, Equatable {
     var isAwaitingSegmentedFirstBlock: Bool {
         guard role == MessageRole.assistant,
               !isGlobalStatusOnly,
-              isGenerating && isLastMessage,
+              isLastMessage,
               liveMarkdownRenderingEnabled,
               IOSChatRenderPreferences.shared.isSegmentedReplyDelivery,
               let message else {
+            return false
+        }
+        let isActiveSegmentedTurn = isGenerating
+            || (ChatSegmentedBubbleReadiness.shared.isSegmentedPacingActive(messageID: messageId) && hasVisibleBodyText)
+        guard isActiveSegmentedTurn else {
             return false
         }
         let hasNonTextVisiblePart = message.parts.contains { part in

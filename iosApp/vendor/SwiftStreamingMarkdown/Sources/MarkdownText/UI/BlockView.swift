@@ -218,7 +218,9 @@ public final class MarkdownEntranceFrameScheduler {
 
   private struct PendingEntry {
     let token: Token
+    let startFrame: UInt64
     let earliestFrame: UInt64
+    let requiresDisplayTickBeforeFallback: Bool
     let deadline: DispatchTime
     let action: @MainActor () -> Void
   }
@@ -232,14 +234,37 @@ public final class MarkdownEntranceFrameScheduler {
 
   private init() {}
 
+  public static func shouldFlushEntry(
+    displayFrame: UInt64,
+    startFrame: UInt64,
+    earliestFrame: UInt64,
+    deadlineReached: Bool,
+    requiresDisplayTickBeforeFallback: Bool
+  ) -> Bool {
+    if displayFrame >= earliestFrame {
+      return true
+    }
+    guard deadlineReached else { return false }
+    if requiresDisplayTickBeforeFallback {
+      return displayFrame >= startFrame &+ 1
+    }
+    return true
+  }
+
   @discardableResult
-  public func scheduleNextFrame(_ action: @escaping @MainActor () -> Void) -> Token {
+  public func scheduleNextFrame(
+    requireDisplayTickBeforeFallback: Bool = false,
+    _ action: @escaping @MainActor () -> Void
+  ) -> Token {
     let token = Token()
     token.scheduler = self
+    let start = displayFrame
     // A tick may arrive in the same run-loop turn as the mount.
     pending.append(PendingEntry(
       token: token,
-      earliestFrame: displayFrame &+ 2,
+      startFrame: start,
+      earliestFrame: start &+ 2,
+      requiresDisplayTickBeforeFallback: requireDisplayTickBeforeFallback,
       deadline: .now() + .milliseconds(40),
       action: action
     ))
@@ -248,7 +273,7 @@ public final class MarkdownEntranceFrameScheduler {
   }
 
   private func armIfNeeded() {
-    guard let first = pending.first else { return }
+    guard !pending.isEmpty else { return }
     #if os(iOS) || os(tvOS)
     if displayLink == nil {
       let link = CADisplayLink(target: self, selector: #selector(handleDisplayLink(_:)))
@@ -257,13 +282,28 @@ public final class MarkdownEntranceFrameScheduler {
     }
     #endif
     if fallbackWorkItem == nil {
-      let work = DispatchWorkItem { [weak self] in
-        guard let self else { return }
-        fallbackWorkItem = nil
-        flush()
+      let now = DispatchTime.now()
+      let nextFallbackDeadline: DispatchTime? = pending.compactMap { entry in
+        #if os(iOS) || os(tvOS)
+        // Once the 40ms deadline passes under heavy load with zero display ticks yet,
+        // wait for CADisplayLink's first tick instead of spinning a 0ms timer loop.
+        if entry.requiresDisplayTickBeforeFallback,
+           now >= entry.deadline,
+           displayFrame < entry.startFrame &+ 1 {
+          return nil
+        }
+        #endif
+        return entry.deadline
+      }.min()
+      if let nextFallbackDeadline {
+        let work = DispatchWorkItem { [weak self] in
+          guard let self else { return }
+          fallbackWorkItem = nil
+          flush()
+        }
+        fallbackWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: nextFallbackDeadline, execute: work)
       }
-      fallbackWorkItem = work
-      DispatchQueue.main.asyncAfter(deadline: first.deadline, execute: work)
     }
   }
 
@@ -284,7 +324,18 @@ public final class MarkdownEntranceFrameScheduler {
     let now = DispatchTime.now()
     var ready: [PendingEntry] = []
     pending.removeAll { entry in
-      guard displayFrame >= entry.earliestFrame || now >= entry.deadline else { return false }
+      #if os(iOS) || os(tvOS)
+      let requiresTick = entry.requiresDisplayTickBeforeFallback
+      #else
+      let requiresTick = false
+      #endif
+      guard Self.shouldFlushEntry(
+        displayFrame: displayFrame,
+        startFrame: entry.startFrame,
+        earliestFrame: entry.earliestFrame,
+        deadlineReached: now >= entry.deadline,
+        requiresDisplayTickBeforeFallback: requiresTick
+      ) else { return false }
       ready.append(entry)
       return true
     }
@@ -406,7 +457,9 @@ private struct SegmentedBlockEntranceModifier: ViewModifier {
         phase = .hidden
         frameToken?.cancel()
         let reduce = reduceMotion
-        frameToken = MarkdownEntranceFrameScheduler.shared.scheduleNextFrame {
+        frameToken = MarkdownEntranceFrameScheduler.shared.scheduleNextFrame(
+          requireDisplayTickBeforeFallback: scenePhase == .active
+        ) {
           frameToken = nil
           guard phase == .hidden else { return }
           withAnimation(MarkdownEntranceMotion.animation(reduceMotion: reduce)) {

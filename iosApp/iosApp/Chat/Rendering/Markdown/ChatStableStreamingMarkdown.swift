@@ -155,7 +155,7 @@ struct ChatStableStreamingMarkdownView: View {
                 cacheIdentity: cacheIdentity,
                 hasTailCoordinator: tailCoordinator != nil,
                 segmentedEntranceNamespace: segmentedEntranceNamespace,
-                segmentedCardEntranceKey: segmentedBlockEntrance ? segmentedCardEntranceKey : nil
+                segmentedCardEntranceKey: segmentedCardEntranceKey
             )) {
                 controller.scheduleParse(
                     text: text,
@@ -164,7 +164,7 @@ struct ChatStableStreamingMarkdownView: View {
                     tailCoordinator: tailCoordinator,
                     readinessMessageID: segmentedBlockEntrance ? (streamingGraphMessageID ?? layoutInvalidationID) : nil,
                     segmentedEntranceNamespace: segmentedEntranceNamespace,
-                    segmentedCardEntranceKey: segmentedBlockEntrance ? segmentedCardEntranceKey : nil
+                    segmentedCardEntranceKey: segmentedCardEntranceKey
                 )
             }
     }
@@ -353,7 +353,7 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
         self.readinessMessageID = readinessMessageID
         self.segmentedEntranceNamespace = segmentedEntranceNamespace
         self.segmentedCardEntranceKey = segmentedCardEntranceKey
-        if let readinessMessageID,
+        if (readinessMessageID != nil || segmentedCardEntranceKey != nil),
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let cached = resolution(
             for: text,
@@ -499,6 +499,10 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
         let signature = Self.renderSignature(for: config)
         if renderedSignature == signature, renderedText == text {
             if let renderableDocument {
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   renderableDocument != SwiftStreamingMarkdown.RenderableDocument.empty {
+                    publishSegmentedReadiness(renderable: renderableDocument)
+                }
                 syncStreamingTail(text: text, renderable: renderableDocument, config: config)
             }
             return

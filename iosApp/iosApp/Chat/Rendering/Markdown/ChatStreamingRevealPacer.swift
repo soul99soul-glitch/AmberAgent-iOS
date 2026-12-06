@@ -496,7 +496,12 @@ struct ChatStreamingRevealPacer<Content: View>: View {
         let observesTimelineTableGrowth = timelineGrowth != nil && initiallyRevealedUTF16Count == nil && bypassPacingForTable
         let observesGeometry = (activePacing && !bypassPacingForTable) || observesTimelineTableGrowth
 
-        return content(displayedText, isActivelyRevealing)
+        let frameHeight: CGFloat? = (timelineGrowth == nil
+            && heightTransitionActive
+            && (initiallyRevealedUTF16Count == nil || contentHeight > 0 || revealedUTF16Count < text.utf16.count))
+            ? displayedHeight : nil
+
+        let measured = content(displayedText, isActivelyRevealing)
             .fixedSize(horizontal: false, vertical: true)
             .onGeometryChange(for: CGFloat.self) { proxy in
                 observesGeometry ? proxy.size.height : 0
@@ -532,12 +537,18 @@ struct ChatStreamingRevealPacer<Content: View>: View {
                     syncDisplayedHeight(heightTransitionActive: heightTransitionActive)
                 }
             }
-            .frame(
-                height: timelineGrowth == nil && heightTransitionActive && (initiallyRevealedUTF16Count == nil || contentHeight > 0 || revealedUTF16Count < text.utf16.count)
-                    ? displayedHeight : nil,
-                alignment: .top
-            )
-            .clipped()
+
+        return Group {
+            if timelineGrowth != nil {
+                measured
+            } else {
+                measured
+                    .frame(height: frameHeight, alignment: .top)
+                    // Only clip to bounds while actively clamping height; keep structural
+                    // identity intact so `content`'s `@StateObject` never resets on settle.
+                    .clipShape(Rectangle().inset(by: frameHeight != nil ? 0 : -24))
+            }
+        }
             .environment(\.chatPacesStreamingTextBlocks, bypassPacingForTable)
             .environment(\.chatIsActivelyPacingReveal, isActivelyRevealing)
             .environment(\.markdownSegmentedBlockEntrance, activeSegmented)

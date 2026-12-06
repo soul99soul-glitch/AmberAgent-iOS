@@ -631,6 +631,12 @@ struct UnifiedDelegatedTimelineRowView: View {
             }
             onQuote(draft)
         })
+        .chatLiveEntrance(
+            key: "scoped-cloud-entry:\(event.timelineOrigin.canonicalKey)",
+            isLive: event.kind != .userMessage && store.cloudDialogueEntranceEventIds.contains(event.id)
+        ) {
+            store.cloudDialogueEntranceEventIds.remove(event.id)
+        }
     }
 
     var body: some View {
@@ -749,7 +755,6 @@ private struct UnifiedDelegatedTimelineTurnView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.chatCompletionFeedback) private var completionFeedback
     @State private var pendingConfirmation: PendingConfirmation? = nil
-    @State private var resultRevealed = false
     @State private var completionAnimation = ChatReplyCompletionAnimation()
 
     private var trimmedResultText: String? {
@@ -792,9 +797,6 @@ private struct UnifiedDelegatedTimelineTurnView: View {
                 ChatAgentName(sourceSuffix: run.endpointRole.assistantSourceSuffix)
 
                 if let resultText = trimmedResultText {
-                    let effectiveOpacity = (shouldAnimateResultEntrance && !reduceMotion && !resultRevealed)
-                        ? 0.0
-                        : completionAnimation.opacity
                     let bubbles = splitExplicitAssistantBubbles(text: resultText)
                     Group {
                         if bubbles.count > 1 {
@@ -819,19 +821,13 @@ private struct UnifiedDelegatedTimelineTurnView: View {
                             }
                         }
                     }
-                    .opacity(effectiveOpacity)
+                    .chatLiveEntrance(
+                        key: "unified-remote-result:\(run.id)",
+                        isLive: shouldAnimateResultEntrance
+                    )
+                    .opacity(completionAnimation.opacity)
                     .onAppear {
-                        guard shouldAnimateResultEntrance else {
-                            resultRevealed = true
-                            return
-                        }
-                        if reduceMotion {
-                            resultRevealed = true
-                        } else if !resultRevealed {
-                            withAnimation(.easeOut(duration: 0.22)) {
-                                resultRevealed = true
-                            }
-                        }
+                        guard shouldAnimateResultEntrance else { return }
                         completionFeedback?.didDrain(
                             runID: run.workItemId ?? run.requestId ?? run.id,
                             messageID: run.id,

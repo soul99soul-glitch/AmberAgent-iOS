@@ -655,6 +655,8 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         XCTAssertTrue(ChatLiveEntranceStateMachine.isVisuallyHidden(phase: .pending, isLive: true, alreadyRevealed: false))
         XCTAssertFalse(ChatLiveEntranceStateMachine.isVisuallyHidden(phase: .pending, isLive: true, alreadyRevealed: true))
         XCTAssertFalse(ChatLiveEntranceStateMachine.isVisuallyHidden(phase: .pending, isLive: false, alreadyRevealed: false))
+        XCTAssertTrue(ChatLiveEntranceStateMachine.isVisuallyHidden(phase: .pending, isLive: false, alreadyRevealed: false, armedLive: true))
+        XCTAssertFalse(ChatLiveEntranceStateMachine.isVisuallyHidden(phase: .pending, isLive: false, alreadyRevealed: true, armedLive: true))
         XCTAssertTrue(ChatLiveEntranceStateMachine.isVisuallyHidden(phase: .hidden, isLive: false, alreadyRevealed: true))
         XCTAssertFalse(ChatLiveEntranceStateMachine.isVisuallyHidden(phase: .animating, isLive: false, alreadyRevealed: true))
 
@@ -803,6 +805,91 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(secondKey))
         await secondParseGate.open()
         try await waitUntil(host: host) { ChatLiveEntranceRegistry.hasRevealed(secondKey) }
+    }
+
+    func testLiveStreamingShortMarkdownOpeningBubbleMarksCardReadyAndClaimsEntranceOnQuickFinish() async throws {
+        let defaults = UserDefaults.standard
+        let key = IOSDisplayPreferenceKeys.replyDeliveryMode
+        let previous = defaults.object(forKey: key)
+        defaults.set(IOSChatReplyDeliveryMode.liveStreaming.rawValue, forKey: key)
+        IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+        ChatSegmentedBubbleReadiness.shared.resetAllForTesting()
+        ChatLiveEntranceRegistry.resetForTesting()
+        defer {
+            ChatSegmentedBubbleReadiness.shared.resetAllForTesting()
+            ChatLiveEntranceRegistry.resetForTesting()
+            if let previous {
+                defaults.set(previous, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+            IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+        }
+
+        final class BubbleState: ObservableObject {
+            @Published var message: UIMessage
+            @Published var isGenerating: Bool
+            init(message: UIMessage, isGenerating: Bool) {
+                self.message = message
+                self.isGenerating = isGenerating
+            }
+        }
+
+        struct BubbleHarness: View {
+            @ObservedObject var state: BubbleState
+            let growth = ChatTimelineGrowth()
+            var body: some View {
+                MessageBubbleView(
+                    message: state.message,
+                    isGenerating: state.isGenerating,
+                    isChatGenerationActive: state.isGenerating,
+                    isLastMessage: true,
+                    hasEverStreamed: true
+                )
+                .frame(width: 345, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .environment(\.chatTimelineGrowth, growth)
+                .environment(\.scenePhase, .active)
+                .id(state.message.id.toHexDashString())
+            }
+        }
+
+        let id = KotlinUuid.companion.random()
+        let msg = UIMessage(
+            id: id,
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Text(text: "**已完成**，请查看。", metadata: nil)],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        let state = BubbleState(message: msg, isGenerating: true)
+        let host = UIHostingController(rootView: BubbleHarness(state: state))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        host.view.layoutIfNeeded()
+        // End generation quickly before layout finishes to verify latched armedLive + direct markCardReady.
+        state.isGenerating = false
+        let entranceKey = "\(id):text:0:bubble:0"
+        try await waitUntil(host: host) {
+            ChatSegmentedBubbleReadiness.shared.isCardReady(entranceKey)
+                && ChatLiveEntranceRegistry.hasRevealed(entranceKey)
+        }
+        try await waitUntil(host: host) {
+            self.paragraphText(in: host.view).contains("已完成")
+        }
+        XCTAssertTrue(self.paragraphText(in: host.view).contains("已完成"))
     }
 
     private func paragraphText(in view: UIView) -> String {

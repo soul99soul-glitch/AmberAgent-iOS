@@ -219,7 +219,8 @@ enum ChatLiveEntranceStateMachine {
     static func isVisuallyHidden(
         phase: Phase,
         isLive: Bool,
-        alreadyRevealed: Bool
+        alreadyRevealed: Bool,
+        armedLive: Bool = false
     ) -> Bool {
         switch phase {
         case .hidden:
@@ -227,7 +228,7 @@ enum ChatLiveEntranceStateMachine {
             // never snap to settled if `isLive` flips to `false` mid-launch.
             return true
         case .pending:
-            return isLive && !alreadyRevealed
+            return (isLive || armedLive) && !alreadyRevealed
         case .animating, .settled:
             return false
         }
@@ -238,6 +239,8 @@ enum ChatLiveEntranceStateMachine {
 /// 柔和淡入 + 轻微上浮 + 极轻阻尼缩放（只用 opacity/offset/scaleEffect，不改变布局高度）。
 /// 等待显示帧后起播，起播后不因 `isLive` 翻 `false` 硬截断；历史与已播 key 直接终态呈现。
 private struct ChatLiveEntranceModifier: ViewModifier {
+    private static let pendingReadinessTimeoutNanoseconds: UInt64 = 450_000_000
+
     let key: String
     let isLive: Bool
     let ready: Bool
@@ -246,7 +249,9 @@ private struct ChatLiveEntranceModifier: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var phase: ChatLiveEntranceStateMachine.Phase
+    @State private var armedLive: Bool
     @State private var frameToken: MarkdownEntranceFrameScheduler.Token?
+    @State private var safetyTimeoutTask: Task<Void, Never>?
     @State private var didInvokeOnStart = false
 
     init(key: String, isLive: Bool, ready: Bool, onStart: (() -> Void)?) {
@@ -255,14 +260,17 @@ private struct ChatLiveEntranceModifier: ViewModifier {
         self.ready = ready
         self.onStart = onStart
         _phase = State(initialValue: isLive ? .pending : .settled)
+        _armedLive = State(initialValue: isLive)
     }
 
     func body(content: Content) -> some View {
-        let alreadyRevealed = phase == .pending && isLive && ChatLiveEntranceRegistry.hasRevealed(key)
+        let effectiveLive = isLive || armedLive
+        let alreadyRevealed = phase == .pending && effectiveLive && ChatLiveEntranceRegistry.hasRevealed(key)
         let isHidden = ChatLiveEntranceStateMachine.isVisuallyHidden(
             phase: phase,
             isLive: isLive,
-            alreadyRevealed: alreadyRevealed
+            alreadyRevealed: alreadyRevealed,
+            armedLive: armedLive
         )
         let metrics = MarkdownEntranceMotion.metrics(isHidden: isHidden, reduceMotion: reduceMotion)
 
@@ -271,19 +279,41 @@ private struct ChatLiveEntranceModifier: ViewModifier {
             .scaleEffect(metrics.scale, anchor: .topLeading)
             .offset(y: metrics.offsetY)
             .onAppear {
+                if isLive && !armedLive && phase == .pending {
+                    armedLive = true
+                }
                 triggerIfReady()
+                if phase == .pending && armedLive && !isLive && !ready {
+                    armPendingReadinessSafetyTimeoutIfNeeded()
+                }
             }
             .onChange(of: ready) { _, isNowReady in
                 if isNowReady {
+                    cancelSafetyTimeout()
                     triggerIfReady()
                 }
             }
             .onChange(of: isLive) { _, live in
-                if !live && phase == .pending {
-                    phase = .settled
+                if live {
+                    if phase == .pending {
+                        armedLive = true
+                        cancelSafetyTimeout()
+                        triggerIfReady()
+                    }
+                } else if phase == .pending {
+                    if ready {
+                        triggerIfReady()
+                    } else if armedLive {
+                        // Keep armed so `onChange(of: ready)` still plays the one-shot
+                        // entrance once parsing/layout lands, guarded by a 450ms ceiling.
+                        armPendingReadinessSafetyTimeoutIfNeeded()
+                    } else {
+                        phase = .settled
+                    }
                 }
             }
             .onDisappear {
+                cancelSafetyTimeout()
                 frameToken?.cancel()
                 frameToken = nil
                 if phase == .hidden {
@@ -297,6 +327,7 @@ private struct ChatLiveEntranceModifier: ViewModifier {
             }
             .onChange(of: scenePhase) { _, next in
                 if next == .background {
+                    cancelSafetyTimeout()
                     frameToken?.cancel()
                     frameToken = nil
                     if phase == .pending || phase == .hidden || phase == .animating {
@@ -316,11 +347,13 @@ private struct ChatLiveEntranceModifier: ViewModifier {
 
     private func triggerIfReady() {
         guard phase == .pending else { return }
-        guard isLive, scenePhase != .background else {
+        guard isLive || armedLive, scenePhase != .background else {
+            cancelSafetyTimeout()
             phase = .settled
             return
         }
         guard ready else { return }
+        cancelSafetyTimeout()
         guard ChatLiveEntranceRegistry.claim(key) else {
             phase = .settled
             return
@@ -328,7 +361,9 @@ private struct ChatLiveEntranceModifier: ViewModifier {
         phase = .hidden
         frameToken?.cancel()
         let reduce = reduceMotion
-        frameToken = MarkdownEntranceFrameScheduler.shared.scheduleNextFrame {
+        frameToken = MarkdownEntranceFrameScheduler.shared.scheduleNextFrame(
+            requireDisplayTickBeforeFallback: scenePhase == .active
+        ) {
             frameToken = nil
             guard phase == .hidden else { return }
             withAnimation(MarkdownEntranceMotion.animation(reduceMotion: reduce)) {
@@ -336,6 +371,30 @@ private struct ChatLiveEntranceModifier: ViewModifier {
             }
             invokeOnStartOnce()
         }
+    }
+
+    private func armPendingReadinessSafetyTimeoutIfNeeded() {
+        guard safetyTimeoutTask == nil, phase == .pending, !ready, scenePhase != .background else { return }
+        let reduce = reduceMotion
+        safetyTimeoutTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: Self.pendingReadinessTimeoutNanoseconds)
+            guard !Task.isCancelled else { return }
+            safetyTimeoutTask = nil
+            guard phase == .pending else { return }
+            if ChatLiveEntranceRegistry.claim(key) {
+                withAnimation(MarkdownEntranceMotion.animation(reduceMotion: reduce)) {
+                    phase = .animating
+                }
+                invokeOnStartOnce()
+            } else {
+                phase = .settled
+            }
+        }
+    }
+
+    private func cancelSafetyTimeout() {
+        safetyTimeoutTask?.cancel()
+        safetyTimeoutTask = nil
     }
 
     private func invokeOnStartOnce() {
@@ -537,7 +596,9 @@ struct ChatUserSendEntranceModifier: ViewModifier {
         let reduce = reduceMotion
         let remainingFraction = claim.remainingFraction
         // Give the hidden or resumed state a display opportunity before the spring.
-        frameToken = MarkdownEntranceFrameScheduler.shared.scheduleNextFrame {
+        frameToken = MarkdownEntranceFrameScheduler.shared.scheduleNextFrame(
+            requireDisplayTickBeforeFallback: scenePhase == .active
+        ) {
             frameToken = nil
             guard trackedKey == targetKey else { return }
             let animation: Animation = reduce

@@ -796,7 +796,9 @@ private struct MessageBubbleStatefulContent: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: awaitingSegmentedFirstBlock ? 0 : nil, alignment: .top)
                 .opacity(awaitingSegmentedFirstBlock ? 0 : 1)
-                .clipped()
+                // Only clip to bounds while collapsed at height 0 awaiting the first segmented block;
+                // never clip the 8pt upward entrance slide once visible (and keep view identity stable).
+                .clipShape(Rectangle().inset(by: awaitingSegmentedFirstBlock ? 0 : -24))
                 .allowsHitTesting(!awaitingSegmentedFirstBlock)
                 .accessibilityHidden(awaitingSegmentedFirstBlock)
                 .contextMenu { messageActions }
@@ -1199,7 +1201,7 @@ private struct MessageBubbleStatefulContent: View {
                             ready: !waitsForContent
                         )
                         .environment(\.chatBubbleOwnsInitialTextFade, animatesLiveBubbleEntrance)
-                        .environment(\.chatSegmentedCardEntranceKey, animatesSegmentedCardEntrance ? entranceKey : nil)
+                        .environment(\.chatSegmentedCardEntranceKey, entranceLive ? entranceKey : nil)
                         .transformEnvironment(\.chatStreamingTailCoordinator) { coordinator in
                             if usesMultiBubbleLayout {
                                 coordinator = nil
