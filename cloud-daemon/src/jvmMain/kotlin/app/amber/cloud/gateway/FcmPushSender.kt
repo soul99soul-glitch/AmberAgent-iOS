@@ -271,6 +271,8 @@ class FcmPushSender(
                     payload.conversationId?.takeIf { it.isNotBlank() }?.let { put("conversation_id", it) }
                     payload.workItemId?.takeIf { it.isNotBlank() }?.let { put("work_item_id", it) }
                     payload.signalId?.takeIf { it.isNotBlank() }?.let { put("signal_id", it) }
+                    payload.toolName?.takeIf { it.isNotBlank() }?.let { put("tool", it) }
+                    payload.toolCallId?.takeIf { it.isNotBlank() }?.let { put("call_id", it) }
                     put("high_risk", payload.highRisk.toString())
                 }
             }

@@ -121,7 +121,7 @@ class DeviceToolInvokeExecutor(
 
     fun toolDefinition(): CloudToolDefinition = CloudToolDefinition(
         name = "device_tool_invoke",
-        description = "调用主人已配对且授权的跨端设备工具（支持状态查询、剪贴板、媒体桥接、Android 虚拟屏、日历、提醒、历史、记忆与受限邮件读取）。可指定 targetDeviceId/device 或 targetPlatform，默认自动匹配首个在线且授权的设备。",
+        description = "调用主人已配对且授权的跨端设备工具（支持状态查询、远端唤醒解锁、剪贴板、媒体桥接、Android 虚拟屏、日历、提醒、历史、记忆与受限邮件读取）。当 device_status 返回 keyguardLocked=true 且 canRemoteWake=true 时，可先调用 device_wake（参数 bringToForeground，默认 true）点亮屏幕并解散无密码锁屏，再继续调用剪贴板/相册/虚拟屏工具。可指定 targetDeviceId/device 或 targetPlatform，默认自动匹配首个在线且授权的设备。",
         highRisk = false,
         effect = ToolEffect.NETWORK_READ,
         ownerOnly = true,
@@ -130,9 +130,9 @@ class DeviceToolInvokeExecutor(
               "device":{"type":"string","description":"目标设备 ID 或 auto"},
               "targetDeviceId":{"type":"string","description":"可选：指定目标设备 ID（与 device 等价）"},
               "targetPlatform":{"type":"string","enum":["ios","macos","android","harmony"],"description":"可选：限定目标平台"},
-              "tool":{"type":"string","enum":["local_mail_search","local_mail_read","local_calendar_list","local_reminders_list","local_history_search","local_memory_search","device_status","device_clipboard_read","device_clipboard_write","device_media_search","device_media_latest","device_media_read","android_virtual_screen_screenshot","android_virtual_screen_run"]},
-              "args":{"type":"object","description":"对应设备工具的结构化参数"},
-              "timeoutMs":{"type":"integer","description":"可选：覆盖超时时间（毫秒），虚拟屏任务最高 60000"}
+              "tool":{"type":"string","enum":["local_mail_search","local_mail_read","local_calendar_list","local_reminders_list","local_history_search","local_memory_search","device_status","device_wake","device_clipboard_read","device_clipboard_write","device_media_search","device_media_latest","device_media_read","android_virtual_screen_screenshot","android_virtual_screen_run"]},
+              "args":{"type":"object","description":"对应设备工具的结构化参数（device_wake 支持可选布尔参数 bringToForeground，默认 true）"},
+              "timeoutMs":{"type":"integer","description":"可选：覆盖超时时间（毫秒），device_wake 默认 30000，虚拟屏任务最高 60000"}
             }""",
             "tool",
         ),
@@ -263,7 +263,7 @@ class DeviceToolInvokeExecutor(
             !DeviceToolMailbox.isWakeupForbiddenTool(toolName) &&
             toolName in caps.tools &&
             DeviceToolMailbox.isToolConsentSatisfied(toolName, caps.consent) &&
-            gatewayState.isDeviceApnsWakeable(targetDevice)
+            gatewayState.isDeviceStandbyWakeable(targetDevice)
         if (!caps.live && !canWakeStandby) {
             return errorResponse("device_offline", "目标设备当前不在线", deviceId = deviceId)
         }
@@ -312,6 +312,7 @@ class DeviceToolInvokeExecutor(
             toolName in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS ||
                 toolName in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
                 toolName == DeviceToolMailbox.MAC_RUN_TASK -> DeviceToolMailbox.DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS
+            toolName == DeviceToolMailbox.DEVICE_WAKE_TOOL -> DeviceToolMailbox.DEFAULT_WAKE_TIMEOUT_MS
             canWakeStandby -> DeviceToolMailbox.MAX_TIMEOUT_MS
             else -> DeviceToolMailbox.DEFAULT_TIMEOUT_MS
         }
@@ -513,10 +514,15 @@ class DeviceToolInvokeExecutor(
                 val canWakeStandby = !isMailTool &&
                     !DeviceToolMailbox.isWakeupForbiddenTool(toolName) &&
                     targetPaired != null &&
-                    gatewayState.isDeviceApnsWakeable(targetPaired)
+                    gatewayState.isDeviceStandbyWakeable(targetPaired)
                 if (canWakeStandby) {
                     if (isHistoryTool) turnAuth.turnPrivacyState.markPrivateHistoryAccessed(selection.deviceId)
-                    val effectiveTimeout = requestedTimeoutMs ?: DeviceToolMailbox.MAX_TIMEOUT_MS
+                    val defaultStandbyTimeout = if (toolName == DeviceToolMailbox.DEVICE_WAKE_TOOL) {
+                        DeviceToolMailbox.DEFAULT_WAKE_TIMEOUT_MS
+                    } else {
+                        DeviceToolMailbox.MAX_TIMEOUT_MS
+                    }
+                    val effectiveTimeout = requestedTimeoutMs ?: defaultStandbyTimeout
                     when (val outcome = mailbox.invoke(
                         deviceId = selection.deviceId,
                         tool = toolName,
@@ -552,11 +558,13 @@ class DeviceToolInvokeExecutor(
                     return errorResponse("device_denied", "本轮邮件查询的账号绑定已变化")
                 }
                 if (isHistoryTool) turnAuth.turnPrivacyState.markPrivateHistoryAccessed(selection.deviceId)
-                val defaultTimeout = if (toolName in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS) {
-                    val requestedSec = validatedArgs["timeoutSeconds"]?.jsonPrimitive?.longOrNull
-                    requestedSec?.let { it * 1_000L } ?: DeviceToolMailbox.DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS
-                } else {
-                    DeviceToolMailbox.DEFAULT_TIMEOUT_MS
+                val defaultTimeout = when {
+                    toolName in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS -> {
+                        val requestedSec = validatedArgs["timeoutSeconds"]?.jsonPrimitive?.longOrNull
+                        requestedSec?.let { it * 1_000L } ?: DeviceToolMailbox.DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS
+                    }
+                    toolName == DeviceToolMailbox.DEVICE_WAKE_TOOL -> DeviceToolMailbox.DEFAULT_WAKE_TIMEOUT_MS
+                    else -> DeviceToolMailbox.DEFAULT_TIMEOUT_MS
                 }
                 val effectiveTimeout = requestedTimeoutMs ?: defaultTimeout
                 val outcome = mailbox.invoke(
@@ -889,6 +897,16 @@ class DeviceToolInvokeExecutor(
             "device_status" -> {
                 if (args.isNotEmpty()) return null
                 JsonObject(emptyMap())
+            }
+
+            "device_wake" -> {
+                if ((args.keys - setOf("bringToForeground")).isNotEmpty()) return null
+                val bringToForeground = when (val raw = args["bringToForeground"]) {
+                    null, JsonNull -> true
+                    is JsonPrimitive -> raw.takeUnless { it.isString }?.booleanOrNull ?: return null
+                    else -> return null
+                }
+                buildJsonObject { put("bringToForeground", bringToForeground) }
             }
 
             "device_clipboard_read" -> {

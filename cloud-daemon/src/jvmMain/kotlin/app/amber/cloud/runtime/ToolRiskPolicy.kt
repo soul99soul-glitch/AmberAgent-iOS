@@ -62,6 +62,7 @@ object ToolRiskPolicy {
 
     val P3_WAVE1_CROSS_DEVICE_TOOLS = setOf(
         "device_status",
+        "device_wake",
         "device_clipboard_read",
         "device_clipboard_write",
         "device_media_search",

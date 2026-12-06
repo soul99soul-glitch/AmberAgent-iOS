@@ -1009,10 +1009,23 @@ class CloudGatewayState(
         return true
     }
 
+    internal fun isDeviceStandbyWakeable(device: PairedDevice): Boolean {
+        if (!pushConfigured) return false
+        val (provider, _) = device.pushRegistration() ?: return false
+        if (provider != CompositePushSender.PROVIDER_APNS && provider != CompositePushSender.PROVIDER_FCM) {
+            return false
+        }
+        val currentSender = pushSender
+        if (currentSender is CompositePushSender && !currentSender.isProviderConfigured(provider)) {
+            return false
+        }
+        return true
+    }
+
     /**
-     * Sends a silent APNs background wakeup push for a standby iOS device before a background-safe
-     * remote tool call. Returns `true` only when a wakeup push was actually sent; throttled to at
-     * most once per [DEVICE_CALL_WAKEUP_COOLDOWN_MS] per device.
+     * Sends a silent background wakeup push (APNs for iOS, high-priority FCM data push for Android)
+     * for a standby device before a background-safe remote tool call. Returns `true` only when a
+     * wakeup push was actually sent; throttled to at most once per [DEVICE_CALL_WAKEUP_COOLDOWN_MS] per device.
      */
     suspend fun sendDeviceCallWakeupPush(
         deviceId: String,
@@ -1023,8 +1036,8 @@ class CloudGatewayState(
         if (DeviceToolMailbox.isWakeupForbiddenTool(tool)) return false
         if (deviceToolMailbox.isLive(deviceId)) return false
         val device = findDeviceById(deviceId) ?: return false
-        if (!isDeviceApnsWakeable(device)) return false
-        val token = device.apnsToken() ?: return false
+        if (!isDeviceStandbyWakeable(device)) return false
+        val (provider, token) = device.pushRegistration() ?: return false
         val nowMs = (clockEpochSeconds() * 1_000.0).toLong()
         var throttled = false
         deviceCallWakeupCooldownByDevice.compute(deviceId) { _, lastSentMs ->
@@ -1049,7 +1062,7 @@ class CloudGatewayState(
             interruptionLevel = "passive",
             type = "device_call_wakeup",
             gatewayId = identity.id,
-            pushProvider = CompositePushSender.PROVIDER_APNS,
+            pushProvider = provider,
             tag = "device-call-wakeup:${device.id}",
             toolName = tool,
         )

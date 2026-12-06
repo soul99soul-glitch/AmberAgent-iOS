@@ -244,6 +244,7 @@ class DeviceToolMailbox(
                     (normalizedPlatform == "macos" || it !in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS) &&
                     (normalizedPlatform == "macos" || it !in ToolRiskPolicy.P3_MAC_DELEGATED_TOOLS) &&
                     (normalizedPlatform == "android" || it !in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS) &&
+                    (normalizedPlatform == "android" || it != DEVICE_WAKE_TOOL) &&
                     (it != SCREEN_RECORD_TOOL || normalizedPlatform in setOf("android", "macos"))
             }
             .toSet()
@@ -879,7 +880,7 @@ class DeviceToolMailbox(
         val preferredPlatform = normalizedTargetPlatform ?: when (tool) {
             "local_calendar_list", "local_reminders_list" -> "ios"
             "local_history_search", "local_memory_search", "local_mail_search", "local_mail_read", "local_mail_delta" -> "macos"
-            "android_virtual_screen_screenshot", "android_virtual_screen_run" -> "android"
+            "android_virtual_screen_screenshot", "android_virtual_screen_run", DEVICE_WAKE_TOOL -> "android"
             else -> ""
         }
         val liveCapable = capable.filter { isLiveLocked(it.deviceId, now) }
@@ -954,14 +955,12 @@ class DeviceToolMailbox(
         conversationId: String? = null,
         macTaskWorkerId: String? = null,
     ): DeviceInvokeOutcome {
-        val maxAllowedTimeout = if (
+        val maxAllowedTimeout = when {
             tool in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS ||
-            tool in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
-            tool == "mac_run_task"
-        ) {
-            MAX_VIRTUAL_SCREEN_TIMEOUT_MS
-        } else {
-            MAX_TIMEOUT_MS
+                tool in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
+                tool == "mac_run_task" -> MAX_VIRTUAL_SCREEN_TIMEOUT_MS
+            tool == DEVICE_WAKE_TOOL -> MAX_WAKE_TIMEOUT_MS
+            else -> MAX_TIMEOUT_MS
         }
         val clampedTimeoutMs = timeoutMs.coerceIn(MIN_TIMEOUT_MS, maxAllowedTimeout)
         val consentKey = consentKeyForTool(tool)
@@ -1417,6 +1416,7 @@ class DeviceToolMailbox(
                     if ("local_history_search" in caps.tools && caps.consent["history"] == true) add("history")
                     if ("local_memory_search" in caps.tools && caps.consent["memory"] == true) add("memory")
                     if ("device_status" in caps.tools && caps.consent["deviceStatus"] == true) add("deviceStatus")
+                    if (DEVICE_WAKE_TOOL in caps.tools && caps.consent["remoteWake"] == true) add("remoteWake")
                     if (("device_clipboard_read" in caps.tools || "device_clipboard_write" in caps.tools) && caps.consent["clipboard"] == true) add("clipboard")
                     if (("device_media_search" in caps.tools || "device_media_latest" in caps.tools || "device_media_read" in caps.tools) && caps.consent["mediaBridge"] == true) add("mediaBridge")
                     if (("android_virtual_screen_screenshot" in caps.tools || "android_virtual_screen_run" in caps.tools) && caps.consent["virtualScreen"] == true) add("virtualScreen")
@@ -1515,6 +1515,7 @@ class DeviceToolMailbox(
             app.amber.cloud.orchestration.OrchestrationHash.sha256Hex(listOf(deviceId, binding.lowercase(), destination, consent).joinToString("\u0000"))
 
         const val PROTOCOL_VERSION = "device-tool/1"
+        const val DEVICE_WAKE_TOOL = "device_wake"
         const val SCREEN_SNAPSHOT_TOOL = "screen.snapshot"
         const val SCREEN_RECORD_TOOL = "screen.record"
         internal const val MAC_RUN_TASK = "mac_run_task"
@@ -1524,10 +1525,12 @@ class DeviceToolMailbox(
         const val LEGACY_SCREEN_SNAPSHOT_TOOL = "android_virtual_screen_screenshot"
         const val MAX_TOOL_SPECS_BYTES = 16 * 1024
         const val DEFAULT_TIMEOUT_MS = 8_000L
+        const val DEFAULT_WAKE_TIMEOUT_MS = 30_000L
         const val DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS = 45_000L
         const val CLIENT_CALL_EXECUTION_TIMEOUT_MS = 30_000L
         const val MIN_TIMEOUT_MS = 200L
         const val MAX_TIMEOUT_MS = 15_000L
+        const val MAX_WAKE_TIMEOUT_MS = 30_000L
         const val MAX_VIRTUAL_SCREEN_TIMEOUT_MS = 60_000L
         const val MAX_LONG_POLL_SECONDS = 25
         const val LIVE_GRACE_MS = 30_000L
@@ -1551,6 +1554,7 @@ class DeviceToolMailbox(
             "mailRead",
             "mailWatch",
             "deviceStatus",
+            "remoteWake",
             "clipboard",
             "mediaBridge",
             "virtualScreen",
@@ -1589,6 +1593,7 @@ class DeviceToolMailbox(
             "local_history_search" -> "history"
             "local_memory_search" -> "memory"
             "device_status" -> "deviceStatus"
+            DEVICE_WAKE_TOOL -> "remoteWake"
             "device_clipboard_read", "device_clipboard_write" -> "clipboard"
             "device_media_search", "device_media_latest", "device_media_read" -> "mediaBridge"
             LEGACY_SCREEN_SNAPSHOT_TOOL, "android_virtual_screen_run" -> "virtualScreen"
