@@ -948,13 +948,18 @@ extension MacGatewayStore {
                !event.topicId.isEmpty, sub.receipt?.topicId == event.topicId { return true }
             return false
         }
+        let assistantInserter = activeCrossDeviceAssistantMessageInserter
+        let cardInserter = inserterOverride ?? activeCrossDeviceCardInserter ?? MacGatewayStore.shared.activeCrossDeviceCardInserter
         guard let matchingSubmission, let conversationId = matchingSubmission.conversationId, !conversationId.isEmpty,
-              let inserter = inserterOverride ?? activeCrossDeviceCardInserter ?? MacGatewayStore.shared.activeCrossDeviceCardInserter else {
+              (inserterOverride != nil || assistantInserter != nil || cardInserter != nil) else {
             return false
         }
         let dedupeKey = "\(endpointRole.rawValue):\(matchingSubmission.requestId)"
         guard writtenBackDelegationKeys.insert(dedupeKey).inserted else { return false }
-        let detail = event.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = event.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = Self.isStructuredCrossDeviceResult(body)
+            ? ChatToolDetailSheet.humanizedOutputSummary(toolName: CrossDeviceToolNames.delegateTo, rawOutput: body, failureReason: nil)
+            : IOSCredentialRedactor.redactCredentials(body)
         let targetLabel = (endpointRole == .mac) ? "Mac" : "云端"
         let titleSource = matchingSubmission.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = titleSource.isEmpty ? "\(targetLabel)执行结果" : String(titleSource.prefix(48))
@@ -986,7 +991,57 @@ extension MacGatewayStore {
         )
         let currentClient = client
         Task { @MainActor in
-            let saved = await inserter(card, conversationId)
+            let saved: Bool
+            if let inserterOverride {
+                saved = await inserterOverride(card, conversationId)
+            } else if let assistantInserter {
+                var textParts: [String] = []
+                if !detail.isEmpty {
+                    textParts.append(detail)
+                } else if rawAttachments.isEmpty {
+                    textParts.append(status == .failed ? "\(targetLabel)未能完成这项任务。" : "\(targetLabel)已完成这项任务。")
+                }
+                var imageDataURLs: [String] = []
+                var files: [CrossDeviceCardAttachment] = []
+                for att in attachments {
+                    guard let relayId = att.relayId, !relayId.isEmpty, let currentClient,
+                          let full = try? await currentClient.getRelayItem(id: relayId),
+                          let data = full.dataBase64.flatMap({ Data(base64Encoded: $0) }) ?? full.text.map({ Data($0.utf8) }),
+                          !data.isEmpty else {
+                        guard client === currentClient else { return }
+                        writtenBackDelegationKeys.remove(dedupeKey)
+                        retryDelegatedResults[dedupeKey] = event
+                        return
+                    }
+                    let mime = full.mimeType.isEmpty ? att.mimeType : full.mimeType
+                    if mime.lowercased().hasPrefix("image/") {
+                        imageDataURLs.append("data:\(mime);base64,\(data.base64EncodedString())")
+                    } else {
+                        let path = Self.persistCrossDeviceMedia(data: data, mimeType: mime, preferredName: att.name)
+                        guard !path.isEmpty else {
+                            guard client === currentClient else { return }
+                            writtenBackDelegationKeys.remove(dedupeKey)
+                            retryDelegatedResults[dedupeKey] = event
+                            return
+                        }
+                        files.append(.init(name: att.name, mimeType: mime, sizeBytes: Int64(data.count), relayId: relayId, localPath: path))
+                        textParts.append("[附带文件：\(att.name)（\(path)）]")
+                    }
+                }
+                guard client === currentClient else { return }
+                saved = await assistantInserter(
+                    "result:\(dedupeKey)",
+                    IOSCredentialRedactor.redactCredentials(textParts.joined(separator: "\n\n")),
+                    targetLabel,
+                    imageDataURLs,
+                    files,
+                    conversationId
+                )
+            } else if let cardInserter {
+                saved = await cardInserter(card, conversationId)
+            } else {
+                saved = false
+            }
             guard client === currentClient else { return }
             if saved {
                 retryDelegatedResults.removeValue(forKey: dedupeKey)

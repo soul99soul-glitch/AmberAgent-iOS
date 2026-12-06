@@ -621,10 +621,14 @@ private struct DesktopMessageRow: View, Equatable {
 
     private var roleTitle: String {
         switch message.role {
-        case .user: settings.userDisplayName
-        case .assistant: assistantDisplayName
-        case .system: "系统"
-        case .tool: "工具"
+        case .user: return settings.userDisplayName
+        case .assistant:
+            if let source = message.remoteSourceLabel, !source.isEmpty {
+                return "\(assistantDisplayName) · \(source)"
+            }
+            return assistantDisplayName
+        case .system: return "系统"
+        case .tool: return "工具"
         }
     }
 
@@ -772,6 +776,17 @@ private struct DesktopMessageRow: View, Equatable {
                     expanded: Binding(get: { reasoningExpansion[message.id] }, set: { reasoningExpansion[message.id] = $0 }))
             }
             if message.role == .user {
+                if let source = message.remoteSourceLabel, !source.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.down.left.circle")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text("来自 \(source)")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    .padding(.trailing, 4)
+                    .accessibilityIdentifier("incoming-remote-source-\(message.id.uuidString)")
+                }
                 if !orderedBlocks.isEmpty {
                     HStack(alignment: .bottom, spacing: 8) {
                         Spacer(minLength: 40)

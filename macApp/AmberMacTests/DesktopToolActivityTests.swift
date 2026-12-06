@@ -21,9 +21,10 @@ final class DesktopToolActivityTests: XCTestCase {
         XCTAssertEqual(activity("workspace_file_list", "{}").summary, "已查看工作区文件")
     }
 
-    func testUnknownToolsAndBadInputFallBackToName() {
+    func testUnknownToolsAndBadInputHideRawEnglishToolName() {
         let unknown = activity("custom_tool", "not json", .denied)
-        XCTAssertEqual(unknown.title, "已拒绝：使用 custom_tool")
+        XCTAssertEqual(unknown.title, "已拒绝：执行操作…")
+        XCTAssertFalse(unknown.title.contains("custom_tool"))
         XCTAssertNil(unknown.detail)
     }
 

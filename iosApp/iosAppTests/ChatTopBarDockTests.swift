@@ -1,3 +1,5 @@
+import SwiftUI
+import UIKit
 import XCTest
 @testable import iosApp
 
@@ -132,5 +134,51 @@ final class ChatTopBarDockTests: XCTestCase {
         XCTAssertNotNil(ChatTopBarDynamicSignalController.recoverableFailureReason(from: "401 Unauthorized: invalid API key"))
         XCTAssertNotNil(ChatTopBarDynamicSignalController.recoverableFailureReason(from: "Network request timed out"))
         XCTAssertNil(ChatTopBarDynamicSignalController.recoverableFailureReason(from: "JSON schema validation failed"))
+    }
+
+    func testTrailingDockMaintainsSquareCircularGeometryAndMinHitTargetAcrossStates() {
+        let continuity = ChatTopBarContinuityCandidate(
+            id: "handoff:h-geom",
+            sourceDeviceId: "mac-1",
+            sourceDeviceName: "MacBook Pro",
+            sourcePlatform: "macos",
+            title: "几何验证",
+            whatJustHappened: "正在运行",
+            artifactCount: 0,
+            memoryCount: 0,
+            toolCount: 0,
+            isRemoteRunning: true,
+            supportsRemoteScreen: false,
+            source: .checkpoint(
+                IOSDeviceSessionCheckpoint(
+                    deviceId: "mac-1",
+                    deviceName: "MacBook Pro",
+                    platform: "macos",
+                    summary: "正在运行",
+                    updatedAtMs: 1_000,
+                    expiresAtMs: 9_999_999_999_999
+                )
+            )
+        )
+        let states: [ChatTopBarDockState] = [
+            .approval(id: "appr-geom", label: "待确认", isCrossDevice: true, notice: nil),
+            .crossDeviceContinuity(continuity),
+            .dewdrop(.clipboard(changeCount: 7, isURL: false)),
+            .dewdrop(.screenshot(id: "shot-geom"))
+        ]
+        for state in states {
+            let dock = ChatTopBarTrailingDock(
+                state: state,
+                onTap: {},
+                onDismiss: { _ in },
+                onNewConversation: {}
+            )
+            let host = UIHostingController(rootView: dock)
+            host.view.frame = CGRect(x: 0, y: 0, width: 120, height: 120)
+            let fitting = host.sizeThatFits(in: CGSize(width: 120, height: 120))
+            XCTAssertGreaterThanOrEqual(fitting.width, 44, "Hit target width must remain >= 44pt for \(state)")
+            XCTAssertGreaterThanOrEqual(fitting.height, 44, "Hit target height must remain >= 44pt for \(state)")
+            XCTAssertEqual(fitting.width, fitting.height, accuracy: 0.5, "Trailing dock button must remain a circle (square bounds), not an oval, for \(state)")
+        }
     }
 }

@@ -45,23 +45,18 @@ struct McpToolApprovalCard: View {
                 themePackPreview(preview)
             } else {
                 VStack(alignment: .leading, spacing: 4) {
-                    // SSH profile / key 是本地能力：用中文能力名，不展示裸工具名+local 前缀。
-                    let isLocalSSHTool = IOSSSHProfileToolCatalog.contains(request.toolName)
-                        || IOSSSHKeyToolCatalog.contains(request.toolName)
-                    let heading = request.isAppleCapability || isLocalSSHTool
-                        ? request.displayToolName
-                        : "\(request.serverName) / \(request.toolName)"
-                    Text(heading)
+                    Text(request.displayToolName)
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(AmberTheme.foreground2)
                         .lineLimit(1)
-                    Text(request.argumentsPreview)
-                        .font(request.isAppleCapability || isLocalSSHTool
-                            ? .footnote
-                            : .system(size: 11, weight: .regular, design: .monospaced))
-                        .foregroundStyle(AmberTheme.muted)
-                        .lineLimit(IOSAppleAgentToolCatalog.workoutToolNames.contains(request.toolName) ? 10 : 4)
-                        .fixedSize(horizontal: false, vertical: true)
+                    let previewText = Self.humanizedPreviewText(for: request)
+                    if !previewText.isEmpty {
+                        Text(previewText)
+                            .font(.footnote)
+                            .foregroundStyle(AmberTheme.muted)
+                            .lineLimit(IOSAppleAgentToolCatalog.workoutToolNames.contains(request.toolName) ? 10 : 5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .toolApprovalPreviewBox()
             }
@@ -84,25 +79,44 @@ struct McpToolApprovalCard: View {
                 && request.mcpImportPreview == nil
                 && request.skillImportPreview == nil
                 && request.themePackPreview == nil {
+                let sourceChipTitle = request.isCrossDeviceTool
+                    ? "跨设备协作"
+                    : (request.serverName == "local" ? "本机能力" : request.serverName)
+                let sourceChipIcon = request.isCrossDeviceTool
+                    ? "laptopcomputer.and.iphone"
+                    : (request.isAppleCapability ? "iphone" : "server.rack")
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 6) {
-                        WebMountApprovalChip(systemImage: request.isAppleCapability ? "iphone" : "server.rack", title: request.serverName)
+                        WebMountApprovalChip(systemImage: sourceChipIcon, title: sourceChipTitle)
                         WebMountApprovalChip(
-                            systemImage: request.isAppleCapability ? request.systemImage : "wrench.and.screwdriver",
+                            systemImage: request.isAppleCapability || request.isCrossDeviceTool ? request.systemImage : "wrench.and.screwdriver",
                             title: request.displayToolName
                         )
                         Spacer(minLength: 0)
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        WebMountApprovalChip(systemImage: request.isAppleCapability ? "iphone" : "server.rack", title: request.serverName)
+                        WebMountApprovalChip(systemImage: sourceChipIcon, title: sourceChipTitle)
                         WebMountApprovalChip(
-                            systemImage: request.isAppleCapability ? request.systemImage : "wrench.and.screwdriver",
+                            systemImage: request.isAppleCapability || request.isCrossDeviceTool ? request.systemImage : "wrench.and.screwdriver",
                             title: request.displayToolName
                         )
                     }
                 }
             }
         }
+    }
+
+    static func humanizedPreviewText(for request: McpToolApprovalRequest) -> String {
+        let raw = request.argumentsPreview.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "" }
+        if (raw.hasPrefix("{") && raw.hasSuffix("}")) || (raw.hasPrefix("[") && raw.hasSuffix("]")) {
+            let lines = ChatToolDetailSheet.humanizedParameterLines(toolName: request.toolName, rawInput: raw)
+            if !lines.isEmpty {
+                return lines.map { "\($0.label)：\($0.value)" }.joined(separator: "\n")
+            }
+            return "确认后将按当前请求继续执行。"
+        }
+        return IOSCredentialRedactor.redactCredentials(raw)
     }
 
     private func approvalAccessibilityLabel(allow: Bool) -> String {

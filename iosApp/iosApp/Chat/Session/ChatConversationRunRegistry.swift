@@ -127,6 +127,7 @@ final class ChatConversationRunRegistry {
     private var runs: [String: ChatConversationRun] = [:]
     var maxConcurrentLocalRuns: Int = 2
     private(set) var pendingTaskQueue: [(conversationKey: String, slotId: String)] = []
+    var onConversationFeedbackIdle: ((KotlinUuid?) -> Void)?
 
     var allRuns: [ChatConversationRun] { Array(runs.values) }
 
@@ -155,6 +156,9 @@ final class ChatConversationRunRegistry {
         let key = conversationId?.toHexDashString() ?? ""
         if let run = runs[key] { return run }
         let run = ChatConversationRun(conversationId: conversationId)
+        run.state.completionFeedback.onDidBecomeIdle = { [weak self] in
+            self?.onConversationFeedbackIdle?(conversationId)
+        }
         runs[key] = run
         return run
     }

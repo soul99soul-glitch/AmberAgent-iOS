@@ -1070,13 +1070,6 @@ struct ChatView: View {
             failureMessageID = nil
             handleBackgroundContentLanded()
             updateLatestTurnArtifactForDynamicDock()
-            if !viewModel.currentRun.state.isOrchestratedChild {
-                MacGatewayStore.shared.schedulePassiveSessionCheckpoint(
-                    conversationId: currentConversationIdString,
-                    title: conversationStore.currentConversation?.title,
-                    messages: viewModel.messages
-                )
-            }
         case .generationCancelled:
             handleBackgroundContentLanded()
         case .conversationLoaded, .conversationSwitched, .branchChanged, .userMessageAppended:

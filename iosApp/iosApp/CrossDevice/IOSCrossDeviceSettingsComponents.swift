@@ -188,6 +188,7 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
     @State private var fileTargetDevice: CrossDeviceListEntry?
     @State private var isPickingFile = false
     @State private var isSendingFile = false
+    @State private var renameTargetDevice: CrossDeviceListEntry?
 
     private var devices: [CrossDeviceListEntry] {
         let all = store.pairedDeviceListEntries
@@ -229,11 +230,35 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
                 sendPickedFile(url, to: target)
             }
         }
+        .sheet(item: $renameTargetDevice) { target in
+            IOSCrossDeviceRenameSheet(device: target) { newName in
+                await store.renameDevice(deviceId: target.deviceId, name: newName)
+            }
+            .presentationDetents([.height(220)])
+            .presentationDragIndicator(.visible)
+        }
+    }
+
+    private func presenceDotColor(for presence: CrossDeviceListEntry.PresenceState) -> Color {
+        switch presence {
+        case .online: MacDelegationSemanticInk.success
+        case .standby: MacDelegationSemanticInk.warning
+        case .offline: AmberTheme.muted.opacity(0.45)
+        }
+    }
+
+    private func presenceTextColor(for presence: CrossDeviceListEntry.PresenceState) -> Color {
+        switch presence {
+        case .online: MacDelegationSemanticInk.success
+        case .standby: MacDelegationSemanticInk.warning
+        case .offline: AmberTheme.muted
+        }
     }
 
     @ViewBuilder
     private func deviceRow(_ device: CrossDeviceListEntry) -> some View {
         let isExpanded = expandedDeviceIds.contains(device.id)
+        let presence = device.presenceState
         VStack(alignment: .leading, spacing: 10) {
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -253,11 +278,11 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
                             .lineLimit(1)
                         HStack(spacing: 6) {
                             Circle()
-                                .fill(device.online ? MacDelegationSemanticInk.success : AmberTheme.muted.opacity(0.45))
+                                .fill(presenceDotColor(for: presence))
                                 .frame(width: 6, height: 6)
-                            Text(verbatim: device.online ? "在线" : "离线")
+                            Text(verbatim: device.statusDisplayText)
                                 .font(.caption.weight(.medium))
-                                .foregroundStyle(device.online ? MacDelegationSemanticInk.success : AmberTheme.muted)
+                                .foregroundStyle(presenceTextColor(for: presence))
                             Text(verbatim: "·")
                                 .font(.caption)
                                 .foregroundStyle(AmberTheme.muted)
@@ -278,6 +303,9 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 10) {
+                    Text(verbatim: "状态：\(device.statusDisplayText)")
+                        .font(.caption)
+                        .foregroundStyle(presence == .offline ? AmberTheme.muted : presenceTextColor(for: presence))
                     let capabilityLabels = CrossDeviceCapabilityDisplay.deduplicatedHumanLabels(for: device.capabilities)
                     if !capabilityLabels.isEmpty {
                         Text(verbatim: "支持能力：\(capabilityLabels.joined(separator: "、"))")
@@ -290,15 +318,28 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
                         && device.supportsScreenSnapshot
                         && store.cloudFeatureAvailability.screenPeekSupported
                     let showFile = device.online && store.cloudFeatureAvailability.relaySupported
+                    let showRename = store.hasCloudConnection
                     let showHandoff = store.cloudFeatureAvailability.handoffSupported
 
-                    if showScreen || showFile || showHandoff {
+                    if showScreen || showFile || showRename || showHandoff {
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: 8) {
-                                deviceActionButtons(device: device, showScreen: showScreen, showFile: showFile, showHandoff: showHandoff)
+                                deviceActionButtons(
+                                    device: device,
+                                    showScreen: showScreen,
+                                    showFile: showFile,
+                                    showRename: showRename,
+                                    showHandoff: showHandoff
+                                )
                             }
                             VStack(alignment: .leading, spacing: 8) {
-                                deviceActionButtons(device: device, showScreen: showScreen, showFile: showFile, showHandoff: showHandoff)
+                                deviceActionButtons(
+                                    device: device,
+                                    showScreen: showScreen,
+                                    showFile: showFile,
+                                    showRename: showRename,
+                                    showHandoff: showHandoff
+                                )
                             }
                         }
                     }
@@ -308,6 +349,15 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
+        .contextMenu {
+            if store.hasCloudConnection {
+                Button {
+                    renameTargetDevice = device
+                } label: {
+                    Label("重命名设备", systemImage: "pencil")
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -315,6 +365,7 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
         device: CrossDeviceListEntry,
         showScreen: Bool,
         showFile: Bool,
+        showRename: Bool,
         showHandoff: Bool
     ) -> some View {
         if showScreen {
@@ -344,6 +395,20 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
             .buttonStyle(.plain)
             .fixedSize(horizontal: true, vertical: false)
             .disabled(isSendingFile)
+        }
+        if showRename {
+            Button {
+                renameTargetDevice = device
+            } label: {
+                Text(verbatim: "重命名")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AmberTheme.foreground)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 30)
+                    .background(AmberTheme.surface2, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
         }
         if showHandoff {
             Button { onHandoff(device) } label: {
@@ -415,6 +480,118 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
                 store.notice = MacGatewayStore.Notice(text: lanError.localizedDescription, isError: true)
             } catch {
                 store.notice = MacGatewayStore.Notice(text: "发送文件失败，请重试", isError: true)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct IOSCrossDeviceRenameSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let device: CrossDeviceListEntry
+    let onSave: (String) async -> MacGatewayStore.DeviceRenameResult
+
+    @State private var draft: String
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+    @FocusState private var isFieldFocused: Bool
+
+    init(
+        device: CrossDeviceListEntry,
+        onSave: @escaping (String) async -> MacGatewayStore.DeviceRenameResult
+    ) {
+        self.device = device
+        self.onSave = onSave
+        let initial = String(device.name.prefix(MacGatewayClient.maxDeviceNameLength))
+        self._draft = State(initialValue: initial)
+    }
+
+    private var trimmedDraft: String {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canSave: Bool {
+        !isSaving && !trimmedDraft.isEmpty && trimmedDraft.count <= MacGatewayClient.maxDeviceNameLength
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 10) {
+                TextField("输入设备名称", text: $draft)
+                    .autocorrectionDisabled(true)
+                    .submitLabel(.done)
+                    .focused($isFieldFocused)
+                    .disabled(isSaving)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(AmberTheme.borderSoft)
+                    )
+                    .onSubmit { submit() }
+                    .onChange(of: draft) { _, next in
+                        if next.count > MacGatewayClient.maxDeviceNameLength {
+                            draft = String(next.prefix(MacGatewayClient.maxDeviceNameLength))
+                        }
+                        if errorMessage != nil {
+                            errorMessage = nil
+                        }
+                    }
+
+                HStack(alignment: .top, spacing: 8) {
+                    if let errorMessage {
+                        Text(verbatim: errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(MacDelegationSemanticInk.danger)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    Text(verbatim: "\(draft.count)/\(MacGatewayClient.maxDeviceNameLength)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(AmberTheme.muted)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .background(AmberTheme.background.ignoresSafeArea())
+            .navigationTitle("重命名设备")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                        .disabled(isSaving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if isSaving {
+                        ProgressView()
+                    } else {
+                        Button("保存") { submit() }
+                            .disabled(!canSave)
+                    }
+                }
+            }
+            .onAppear {
+                isFieldFocused = true
+            }
+        }
+        .interactiveDismissDisabled(isSaving)
+    }
+
+    private func submit() {
+        guard canSave else { return }
+        let nameToSave = trimmedDraft
+        isSaving = true
+        errorMessage = nil
+        Task { @MainActor in
+            let result = await onSave(nameToSave)
+            isSaving = false
+            if result.ok {
+                dismiss()
+            } else {
+                errorMessage = result.errorMessage ?? "重命名设备失败，请稍后重试"
             }
         }
     }

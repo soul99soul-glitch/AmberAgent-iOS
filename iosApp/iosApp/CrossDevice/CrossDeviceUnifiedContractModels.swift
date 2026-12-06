@@ -259,6 +259,9 @@ struct IOSHandoffContinuityPacket: Codable, Equatable, Hashable, Sendable {
 
 struct CrossDeviceHandoffCreateRequest: Codable, Equatable, Sendable {
     var kind: String? = nil
+    var roundtripId: String? = nil
+    var autoReturn: Bool = false
+    var host: String? = nil
     var targetDeviceId: String? = nil
     var targetConversationId: String? = nil
     var sourceDeviceName: String
@@ -379,6 +382,9 @@ enum CrossDeviceHandoffBuilder {
     /// Builds a contract-compliant handoff request (≤800 char summary, ≤30 messages newest-to-oldest, ≤256 KiB JSON).
     static func buildRequest(
         kind: String? = nil,
+        roundtripId: String? = nil,
+        autoReturn: Bool = false,
+        host: String? = nil,
         targetDeviceId: String? = nil,
         targetConversationId: String? = nil,
         sourceDeviceName: String,
@@ -391,6 +397,14 @@ enum CrossDeviceHandoffBuilder {
     ) -> CrossDeviceHandoffCreateRequest {
         let trimmedKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let resolvedKind = (trimmedKind == "continue" || trimmedKind == "return_result") ? trimmedKind : nil
+        let sanitizedRoundtripId: String? = {
+            guard let raw = roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+            let filtered = String(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+            return filtered.isEmpty ? nil : String(filtered.prefix(128))
+        }()
+        // §3.1 / §4.1 hard rule: `return_result` never triggers autoReturn.
+        let resolvedAutoReturn = (resolvedKind == "return_result") ? false : autoReturn
+        let resolvedHost = (host?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
         let trimmedTarget = targetDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTarget = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
         let trimmedTargetConv = targetConversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -411,7 +425,7 @@ enum CrossDeviceHandoffBuilder {
             return String(IOSCredentialRedactor.redactCredentials(fallback).prefix(maxSummaryCharacters))
         }()
         let trimmedPending = pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedPending = (trimmedPending?.isEmpty == false) ? String(trimmedPending!.prefix(600)) : nil
+        let resolvedPending = (trimmedPending?.isEmpty == false) ? String(trimmedPending!.prefix(1_000)) : nil
 
         // Keep ONLY user/assistant messages (drop system/tool/unknown roles per §2.3), capped to the 30 most recent.
         var normalizedMessages: [CrossDeviceHandoffMessage] = messages.compactMap { message in
@@ -445,6 +459,9 @@ enum CrossDeviceHandoffBuilder {
             }
             return CrossDeviceHandoffCreateRequest(
                 kind: resolvedKind,
+                roundtripId: sanitizedRoundtripId,
+                autoReturn: resolvedAutoReturn,
+                host: resolvedHost,
                 targetDeviceId: resolvedTarget,
                 targetConversationId: resolvedTargetConv,
                 sourceDeviceName: resolvedSourceName,
@@ -549,6 +566,20 @@ enum CrossDeviceInboxCardHistory {
         defaults.set(history, forKey: "crossDevice.inboxCards.\(deviceId)")
     }
 
+    static func hasAcceptedHandoff(_ id: String, defaults: UserDefaults, deviceId: String?) -> Bool {
+        guard let deviceId else { return false }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        return load(defaults: defaults, deviceId: deviceId, now: now)["handoff:continued:\(id)"] != nil
+    }
+
+    static func recordAcceptedHandoff(_ id: String, expiresAtMs: Int64, defaults: UserDefaults, deviceId: String?) {
+        guard let deviceId else { return }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        var history = load(defaults: defaults, deviceId: deviceId, now: now)
+        history["handoff:continued:\(id)"] = expiresAtMs
+        save(history, defaults: defaults, deviceId: deviceId)
+    }
+
     /// A relay used to transport screen media is not an incoming Amber Drop card.
     @discardableResult
     static func recordScreenRelay(_ relayId: String, defaults: UserDefaults, deviceId: String?, expiresAt: Int64? = nil, includesPreview: Bool = false) -> Bool {
@@ -573,6 +604,11 @@ enum CrossDeviceInboxCardHistory {
         history["file:in:\(relayId)"] = expiresAt
         save(history, defaults: defaults, deviceId: deviceId)
     }
+}
+
+enum CrossDeviceRoundtripAttachment {
+    // Relay metadata can arrive before the handoff that references the file.
+    static let relayText = "随跨端消息送达的附件"
 }
 
 enum CrossDeviceScreenRelay {
@@ -741,29 +777,32 @@ struct CrossDeviceInboxResponse<
 
 enum CrossDeviceToolNames {
     static let deviceList = "device_list"
+    static let sendToDevice = "send_to_device"
     static let deviceCall = "device_call"
     static let deviceScreenSnapshot = "device_screen_snapshot"
     static let deviceScreenRecord = "device_screen_record"
     static let deviceSendFile = "device_send_file"
-    static let handoffToDevice = "handoff_to_device"
     static let delegateTo = "delegate_to"
 
-    // Legacy aliases preserved per §3
+    // Legacy names retained ONLY for read-only historical message rendering & compatibility;
+    // never registered in LLM tool declarations (§2.2).
+    static let handoffToDevice = "handoff_to_device"
     static let relaySendToDevice = "relay_send_to_device"
     static let relayListInbox = "relay_list_inbox"
     static let relayReceiveItem = "relay_receive_item"
 
     static let unifiedToolNames: Set<String> = [
         deviceList,
+        sendToDevice,
         deviceCall,
         deviceScreenSnapshot,
         deviceScreenRecord,
         deviceSendFile,
-        handoffToDevice,
         delegateTo
     ]
 
     static let legacyAliasToolNames: Set<String> = [
+        handoffToDevice,
         relaySendToDevice,
         relayListInbox,
         relayReceiveItem
@@ -817,7 +856,7 @@ enum CrossDeviceToolNames {
     }
 
     static func isEgressTool(_ name: String, arguments: String) -> Bool {
-        if name == handoffToDevice || name == delegateTo { return true }
+        if name == sendToDevice || name == handoffToDevice || name == delegateTo { return true }
         guard name == deviceCall,
               let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] else { return false }
         return (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == "mac_run_task"
@@ -829,6 +868,18 @@ enum CrossDeviceToolNames {
         targetDeviceName: String? = nil
     ) -> String {
         let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] ?? [:]
+        if name == sendToDevice {
+            let explicitDevice = (args["deviceId"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let targetLabel = (targetDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (explicitDevice?.isEmpty == false ? explicitDevice : nil)
+                ?? "已配对设备"
+            let includeContext = (args["includeContext"] as? Bool) ?? false
+            if includeContext {
+                return "将消息及当前对话背景发送给 \(targetLabel)，对方会自动处理并把回复带回当前对话，请确认目标与发送内容。"
+            }
+            return "将消息发送给 \(targetLabel)，对方会自动处理并把回复带回当前对话，请确认目标与发送内容。"
+        }
         if name == handoffToDevice {
             let kind = (args["kind"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -954,15 +1005,83 @@ struct CrossDeviceLanTicketResponse: Codable, Equatable, Sendable {
 }
 
 struct CrossDeviceListEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
+    enum PresenceState: Int, Sendable, Equatable, Hashable {
+        case online = 0
+        case standby = 1
+        case offline = 2
+
+        var statusText: String {
+            switch self {
+            case .online: "在线"
+            case .standby: "待机 · 推送可达"
+            case .offline: "离线"
+            }
+        }
+    }
+
     var deviceId: String
     var name: String
     var platform: String
     var online: Bool
+    var pushReachable: Bool = false
     var lastActiveAt: Int64
     var capabilities: [String]
     var toolSpecs: [CrossDeviceToolSpec]? = nil
 
+    init(
+        deviceId: String,
+        name: String,
+        platform: String,
+        online: Bool,
+        pushReachable: Bool = false,
+        lastActiveAt: Int64,
+        capabilities: [String],
+        toolSpecs: [CrossDeviceToolSpec]? = nil
+    ) {
+        self.deviceId = deviceId
+        self.name = name
+        self.platform = platform
+        self.online = online
+        self.pushReachable = pushReachable
+        self.lastActiveAt = lastActiveAt
+        self.capabilities = capabilities
+        self.toolSpecs = toolSpecs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case deviceId, name, platform, online, pushReachable, lastActiveAt, capabilities, toolSpecs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceId = try c.decode(String.self, forKey: .deviceId)
+        name = try c.decode(String.self, forKey: .name)
+        platform = try c.decode(String.self, forKey: .platform)
+        online = try c.decode(Bool.self, forKey: .online)
+        pushReachable = try c.decodeIfPresent(Bool.self, forKey: .pushReachable) ?? false
+        lastActiveAt = try c.decode(Int64.self, forKey: .lastActiveAt)
+        capabilities = try c.decode([String].self, forKey: .capabilities)
+        toolSpecs = try c.decodeIfPresent([CrossDeviceToolSpec].self, forKey: .toolSpecs)
+    }
+
     var id: String { deviceId }
+
+    var presenceState: PresenceState {
+        if online { return .online }
+        if pushReachable { return .standby }
+        return .offline
+    }
+
+    var statusDisplayText: String {
+        presenceState.statusText
+    }
+
+    static func sortByPresenceAndActivity(_ lhs: CrossDeviceListEntry, _ rhs: CrossDeviceListEntry) -> Bool {
+        if lhs.presenceState.rawValue != rhs.presenceState.rawValue {
+            return lhs.presenceState.rawValue < rhs.presenceState.rawValue
+        }
+        return lhs.lastActiveAt > rhs.lastActiveAt
+    }
 
     var supportsScreenSnapshot: Bool {
         CrossDeviceCapabilityDisplay.supportsScreenSnapshot(capabilities)

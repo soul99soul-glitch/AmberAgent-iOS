@@ -56,7 +56,18 @@ import Observation
     var relayInboxItems: [RelayItemMetadata] = []
     var isRefreshingRelay = false
     var relayError: String?
-    var pairedDevicesCapabilities: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = []
+    var pairedDevicesCapabilities: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = [] {
+        didSet {
+            var names: [String: String] = [:]
+            for device in pairedDevicesCapabilities {
+                let trimmed = device.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    names[device.deviceId] = trimmed
+                }
+            }
+            DesktopToolActivity.updateKnownDeviceNames(names, localDeviceID: connection?.deviceId)
+        }
+    }
     /// Wave 2 Approve Anywhere, Live Presence, Unified Sync, Remote Screen Peek & Handoff state.
     var pendingCrossDeviceApprovals: [DesktopPendingApprovalItem] = []
     var busyCrossDeviceApprovalIds: Set<String> = []
@@ -78,6 +89,8 @@ import Observation
     @ObservationIgnored var checkpointUploadTask: Task<Void, Never>?
     @ObservationIgnored var lastUploadedCheckpoint: (request: DeviceSessionCheckpointPutRequest, expiresAtMs: Int64)?
     @ObservationIgnored var activeConversationContinuityProvider: (@MainActor (_ conversationId: String?, _ pendingTask: String?) -> HandoffContinuityPacket?)? = nil
+    @ObservationIgnored var activeConversationRecentContextProvider: (@MainActor (_ conversationId: String?, _ limit: Int) async -> [CrossDeviceHandoffMessage])? = nil
+    @ObservationIgnored var activeRoundtripResumeHandler: (@MainActor () async -> Void)? = nil
     var remoteScreenPeekImageData: Data? = nil
     var remoteScreenPeekDeviceID: String? = nil
     var activeRemoteScreenCardID: String? = nil
@@ -117,6 +130,12 @@ import Observation
     @ObservationIgnored var activeScreenVideoCardInserter: (@MainActor (CrossDeviceCard, DesktopScreenCardVideoPayload, String?) async -> Bool)? = nil
     @ObservationIgnored var activeOrchestrationCardInserter: (@MainActor (DesktopOrchestrationCard, String?) async -> Bool)? = nil
     @ObservationIgnored var activeReturnResultHandoffHandler: (@MainActor (DesktopUnifiedHandoffItem) async -> Bool)? = nil
+    @ObservationIgnored var activeReturnResultConversationBusy: (@MainActor (String) -> Bool)? = nil
+    @ObservationIgnored var pendingReturnResultHandoffsByConversation: [String: [DesktopUnifiedHandoffItem]] = [:]
+    @ObservationIgnored var flushingReturnResultConversations: Set<String> = []
+    @ObservationIgnored var returnHandoffsInFlight: Set<String> = []
+    @ObservationIgnored var activeIncomingHandoffAutoAcceptor: (@MainActor (DesktopUnifiedHandoffItem) async -> Bool)? = nil
+    @ObservationIgnored var activeRemoteAssistantMessageInserter: (@MainActor (_ resultID: String, _ sourceLabel: String, _ text: String, _ images: [DesktopMessageImage], _ conversationId: String?) async -> Bool)? = nil
     @ObservationIgnored var activeOrchestrationsByConversation: [String: DesktopOrchestrationCard] = [:]
     @ObservationIgnored var localScreenRecorder: DesktopScreenRecorder = DesktopScreenRecorder()
     @ObservationIgnored var activeCloudToken: String? = nil
@@ -1047,6 +1066,9 @@ import Observation
         busyCrossDeviceApprovalIds = []
         incomingHandoffs = []
         unifiedIncomingHandoffs = []
+        pendingReturnResultHandoffsByConversation.removeAll()
+        flushingReturnResultConversations.removeAll()
+        returnHandoffsInFlight.removeAll()
         peerSessionCheckpoints = []
         dismissedCheckpointKeys = []
         deviceEventSeq = 0

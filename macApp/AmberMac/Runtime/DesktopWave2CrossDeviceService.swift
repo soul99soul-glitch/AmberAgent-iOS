@@ -278,6 +278,8 @@ extension DesktopCloudClient {
 struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
     var id: String
     var kind: String? = nil
+    var roundtripId: String? = nil
+    var autoReturn: Bool = false
     var conversationId: String? = nil
     var sourceConversationId: String? = nil
     var targetConversationId: String? = nil
@@ -299,8 +301,30 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
         kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == DesktopHandoffKind.returnResult.rawValue
     }
 
+    var isUnifiedRoundtrip: Bool {
+        !isReturnResult && autoReturn
+    }
+
+    var roundtripKey: String {
+        let trimmed = roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? id : trimmed
+    }
+
+    /// §3.2: Single priority order for extracting the incoming roundtrip message body:
+    /// `messages.last(where: { role == "user" }).text` -> `pendingTask` -> `summary`.
+    var incomingRoundtripMessageText: String {
+        if let lastUser = resolvedMessages.last(where: { $0.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "user" }) {
+            let trimmed = lastUser.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let pending = pendingTask?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+            return pending
+        }
+        return summary.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private enum CodingKeys: String, CodingKey {
-        case id, kind, conversationId, sourceConversationId, targetConversationId, host, title, summary
+        case id, kind, roundtripId, autoReturn, conversationId, sourceConversationId, targetConversationId, host, title, summary
         case recentMessages, messages, pendingTask, sourceDeviceId, sourceDeviceName
         case sourcePlatform, targetDeviceId, createdAtMs, expiresAtMs, continuity
     }
@@ -308,6 +332,8 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
     init(
         id: String,
         kind: String? = nil,
+        roundtripId: String? = nil,
+        autoReturn: Bool = false,
         conversationId: String? = nil,
         sourceConversationId: String? = nil,
         targetConversationId: String? = nil,
@@ -327,6 +353,9 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
     ) {
         self.id = id
         self.kind = kind
+        let trimmedRoundtrip = roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.roundtripId = (trimmedRoundtrip?.isEmpty == false) ? trimmedRoundtrip : nil
+        self.autoReturn = autoReturn
         self.conversationId = conversationId
         self.sourceConversationId = sourceConversationId
         self.targetConversationId = targetConversationId
@@ -349,6 +378,8 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
         self.init(
             id: legacy.id,
             kind: DesktopHandoffKind.continue.rawValue,
+            roundtripId: nil,
+            autoReturn: false,
             conversationId: legacy.conversationId,
             sourceConversationId: legacy.conversationId,
             targetConversationId: nil,
@@ -372,6 +403,9 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        let rawRoundtrip = try c.decodeIfPresent(String.self, forKey: .roundtripId)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        roundtripId = (rawRoundtrip?.isEmpty == false) ? rawRoundtrip : nil
+        autoReturn = try c.decodeIfPresent(Bool.self, forKey: .autoReturn) ?? false
         conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId)
         sourceConversationId = try c.decodeIfPresent(String.self, forKey: .sourceConversationId)
         targetConversationId = try c.decodeIfPresent(String.self, forKey: .targetConversationId)
@@ -388,6 +422,24 @@ struct DesktopUnifiedHandoffItem: Codable, Equatable, Sendable, Identifiable {
         createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? Int64(Date().timeIntervalSince1970 * 1_000)
         expiresAtMs = try c.decodeIfPresent(Int64.self, forKey: .expiresAtMs) ?? (createdAtMs + 15 * 60 * 1_000)
         continuity = try c.decodeIfPresent(HandoffContinuityPacket.self, forKey: .continuity)
+    }
+
+    var legacyDisplayItem: HandoffItem {
+        HandoffItem(
+            id: id,
+            conversationId: sourceConversationId ?? conversationId ?? "",
+            host: host,
+            title: title,
+            summary: summary,
+            recentMessages: resolvedMessages.map { HandoffRecentMessage(role: $0.role, text: $0.text) },
+            sourceDeviceId: sourceDeviceId,
+            sourceDeviceName: sourceDeviceName,
+            sourcePlatform: sourcePlatform,
+            targetDeviceId: targetDeviceId,
+            createdAtMs: createdAtMs,
+            expiresAtMs: expiresAtMs,
+            continuity: continuity
+        )
     }
 
     var resolvedMessages: [CrossDeviceHandoffMessage] {
@@ -624,16 +676,188 @@ extension DesktopCloudSelfStore {
     }
 
     func refreshIncomingHandoffs() async {
-        guard let client = activeCloudClient else { return }
+        guard let client = activeCloudClient, !Task.isCancelled else { return }
         handoffRefreshGeneration += 1
         let generation = handoffRefreshGeneration
         do {
-            let list = try await client.fetchLatestHandoffs(since: 0)
-            guard activeCloudClient === client, handoffRefreshGeneration == generation else { return }
-            incomingHandoffs = list.items
+            let items = try await client.fetchUnifiedHandoffs()
+            guard activeCloudClient === client, handoffRefreshGeneration == generation, !Task.isCancelled else { return }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+            let current = items.filter { $0.expiresAtMs > nowMs }.sorted { $0.createdAtMs < $1.createdAtMs }
+            unifiedIncomingHandoffs = current.filter { !$0.isReturnResult }
+            incomingHandoffs = unifiedIncomingHandoffs.map(\.legacyDisplayItem)
+            for item in current {
+                guard activeCloudClient === client, !Task.isCancelled else { return }
+                if item.isReturnResult {
+                    _ = await receiveReturnResultHandoff(item)
+                } else {
+                    _ = await autoAcceptIncomingHandoff(item)
+                }
+            }
         } catch {
             _ = handleWave2Error(error, for: client)
         }
+    }
+
+    private static func normalizedReturnResultConversationKey(_ conversationId: String) -> String {
+        conversationId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    func hasPendingReturnResultHandoffs(for conversationId: String) -> Bool {
+        let key = Self.normalizedReturnResultConversationKey(conversationId)
+        guard !key.isEmpty else { return false }
+        return !(pendingReturnResultHandoffsByConversation[key]?.isEmpty ?? true)
+    }
+
+    private func enqueuePendingReturnResultHandoff(_ item: DesktopUnifiedHandoffItem, conversationKey: String) {
+        let roundtripKey = item.roundtripKey
+        var queue = pendingReturnResultHandoffsByConversation[conversationKey] ?? []
+        if queue.contains(where: { $0.roundtripKey == roundtripKey }) {
+            return
+        }
+        queue.append(item)
+        pendingReturnResultHandoffsByConversation[conversationKey] = queue
+    }
+
+    private func containsPendingReturnResultHandoff(roundtripKey: String, conversationKey: String) -> Bool {
+        pendingReturnResultHandoffsByConversation[conversationKey]?.contains(where: { $0.roundtripKey == roundtripKey }) == true
+    }
+
+    private func removePendingReturnResultHandoff(roundtripKey: String, conversationKey: String) {
+        guard var queue = pendingReturnResultHandoffsByConversation[conversationKey] else { return }
+        queue.removeAll { $0.roundtripKey == roundtripKey }
+        if queue.isEmpty {
+            pendingReturnResultHandoffsByConversation.removeValue(forKey: conversationKey)
+        } else {
+            pendingReturnResultHandoffsByConversation[conversationKey] = queue
+        }
+    }
+
+    func removePendingReturnResultHandoff(id handoffId: String) {
+        for key in Array(pendingReturnResultHandoffsByConversation.keys) {
+            guard var queue = pendingReturnResultHandoffsByConversation[key] else { continue }
+            let before = queue.count
+            queue.removeAll { $0.id == handoffId }
+            guard queue.count != before else { continue }
+            if queue.isEmpty {
+                pendingReturnResultHandoffsByConversation.removeValue(forKey: key)
+            } else {
+                pendingReturnResultHandoffsByConversation[key] = queue
+            }
+        }
+    }
+
+    /// Timing Gate for incoming `kind == "return_result"` handoffs:
+    /// Defers persistence and cloud ACK (`DELETE /v2/handoff/{id}`) in an in-memory per-conversation
+    /// FIFO queue (deduplicated by `roundtripId ?? handoffId`) while the target conversation is busy.
+    @discardableResult
+    func receiveReturnResultHandoff(
+        _ item: DesktopUnifiedHandoffItem,
+        notifyIfInactive: Bool = false
+    ) async -> Bool {
+        guard item.isReturnResult else { return false }
+        let cardId = "handoff:return:\(item.roundtripKey)"
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        if let deviceId = connection?.deviceId {
+            let history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: deviceId, now: nowMs)
+            if history[cardId] != nil {
+                _ = await dismissUnifiedIncomingHandoff(id: item.id)
+                return true
+            }
+        }
+
+        let targetMatchesLocal = connection?.deviceId == nil || item.targetDeviceId == connection?.deviceId
+        if targetMatchesLocal,
+           let rawTargetConvId = item.targetConversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTargetConvId.isEmpty {
+            let convKey = Self.normalizedReturnResultConversationKey(rawTargetConvId)
+            if activeReturnResultConversationBusy?(rawTargetConvId) == true {
+                enqueuePendingReturnResultHandoff(item, conversationKey: convKey)
+                return false
+            }
+            if let existing = pendingReturnResultHandoffsByConversation[convKey], !existing.isEmpty {
+                enqueuePendingReturnResultHandoff(item, conversationKey: convKey)
+                await flushPendingReturnResultHandoffs(for: rawTargetConvId, notifyIfInactive: notifyIfInactive)
+                return !containsPendingReturnResultHandoff(roundtripKey: item.roundtripKey, conversationKey: convKey)
+            }
+        }
+
+        return await applyAndAckReturnResultHandoff(item, notifyIfInactive: notifyIfInactive)
+    }
+
+    /// Flushes deferred `return_result` handoffs for `conversationId` in strict FIFO order once the
+    /// target conversation is idle.
+    func flushPendingReturnResultHandoffs(
+        for conversationId: String,
+        notifyIfInactive: Bool = true
+    ) async {
+        let trimmed = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = Self.normalizedReturnResultConversationKey(trimmed)
+        guard !key.isEmpty else { return }
+        guard flushingReturnResultConversations.insert(key).inserted else { return }
+        defer { flushingReturnResultConversations.remove(key) }
+
+        while let queue = pendingReturnResultHandoffsByConversation[key], !queue.isEmpty {
+            guard !Task.isCancelled else { return }
+            if activeReturnResultConversationBusy?(trimmed) == true { return }
+            let next = queue[0]
+            let applied = await applyAndAckReturnResultHandoff(next, notifyIfInactive: notifyIfInactive)
+            guard !Task.isCancelled else { return }
+            if applied {
+                removePendingReturnResultHandoff(roundtripKey: next.roundtripKey, conversationKey: key)
+            } else {
+                return
+            }
+        }
+    }
+
+    private func applyAndAckReturnResultHandoff(
+        _ item: DesktopUnifiedHandoffItem,
+        notifyIfInactive: Bool
+    ) async -> Bool {
+        let cardId = "handoff:return:\(item.roundtripKey)"
+        guard returnHandoffsInFlight.insert(cardId).inserted else { return false }
+        defer { returnHandoffsInFlight.remove(cardId) }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        if let deviceId = connection?.deviceId {
+            let history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: deviceId, now: nowMs)
+            if history[cardId] != nil {
+                _ = await dismissUnifiedIncomingHandoff(id: item.id)
+                return true
+            }
+        }
+
+        let initialClient = activeCloudClient
+        guard let handler = activeReturnResultHandoffHandler,
+              await handler(item),
+              !Task.isCancelled,
+              activeCloudClient === initialClient else { return false }
+
+        if let deviceId = connection?.deviceId {
+            var updatedHistory = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: deviceId, now: nowMs)
+            updatedHistory[cardId] = max(item.expiresAtMs, nowMs + 86_400_000)
+            CrossDeviceInboxCardHistory.save(updatedHistory, defaults: defaults, deviceId: deviceId)
+        }
+        _ = await dismissUnifiedIncomingHandoff(id: item.id)
+        if notifyIfInactive && NSApp?.isActive != true {
+            _ = await notifications?.notifyCrossDeviceHandoff(
+                handoffId: item.id,
+                sourceDeviceName: item.sourceDeviceName,
+                isReturnResult: true
+            )
+        }
+        return true
+    }
+
+    @discardableResult
+    func autoAcceptIncomingHandoff(_ item: DesktopUnifiedHandoffItem) async -> Bool {
+        if !item.isUnifiedRoundtrip,
+           CrossDeviceInboxCardHistory.hasAcceptedHandoff(item.id, defaults: defaults, deviceId: connection?.deviceId) {
+            return await dismissUnifiedIncomingHandoff(id: item.id)
+        }
+        guard let accept = activeIncomingHandoffAutoAcceptor else { return false }
+        return await accept(item)
     }
 
     @discardableResult
@@ -683,14 +907,12 @@ extension DesktopCloudSelfStore {
                 name: item.deviceName,
                 platform: item.platform,
                 online: item.live,
+                pushReachable: item.pushReachable,
                 lastActiveAt: item.updatedAtMs,
                 capabilities: item.tools
             )
         }
-        .sorted { lhs, rhs in
-            if lhs.online != rhs.online { return lhs.online && !rhs.online }
-            return lhs.lastActiveAt > rhs.lastActiveAt
-        }
+        .sorted(by: CrossDeviceListEntry.sortByPresenceAndActivity)
     }
 
     /// §1 Recent cross-device activities (up to 5 items).
@@ -1029,8 +1251,9 @@ extension DesktopCloudSelfStore {
                 isRetained: { $0.expiresAtMs > response.now },
                 orderBy: { $0.createdAtMs > $1.createdAtMs }
             )
+            let quickTransfers = response.relayItems.filter { $0.textPreview != CrossDeviceRoundtripAttachment.relayText }
             relayInboxItems = CrossDeviceInboxDeduplicator.mergeByKey(
-                incoming: response.relayItems,
+                incoming: quickTransfers,
                 existing: relayInboxItems,
                 key: \.id,
                 isRetained: { $0.expiresAtMs > response.now },
@@ -1058,7 +1281,10 @@ extension DesktopCloudSelfStore {
                         createdAt: item.createdAtMs,
                         payload: CrossDeviceCardPayload(
                             requestId: item.id,
-                            actionSummary: item.question ?? item.detail,
+                            actionSummary: DesktopToolHumanDetailFormatter.sanitizeApprovalText(
+                                item.question ?? item.detail,
+                                fallbackTitle: DesktopToolHumanDetailFormatter.humanTitle(for: item.toolName, arguments: "{}")
+                            ),
                             riskLevel: item.riskLevel,
                             expiresAt: item.expiresAtMs,
                             requiresLocalApproval: item.requiresLocalApproval
@@ -1071,45 +1297,26 @@ extension DesktopCloudSelfStore {
                         cardsSaved = false
                     }
                 }
-                for item in response.handoffs where resetVisibleHandoffs {
+                let orderedHandoffs = response.handoffs.sorted { $0.createdAtMs < $1.createdAtMs }
+                for item in orderedHandoffs where resetVisibleHandoffs {
                     if item.isReturnResult {
-                        let cardId = "handoff:return:\(item.id)"
-                        guard cardHistory[cardId] == nil else { continue }
-                        if let handler = activeReturnResultHandoffHandler, await handler(item) {
-                            guard activeCloudClient === client, !Task.isCancelled else { return false }
-                            cardHistory[cardId] = item.expiresAtMs
-                            _ = await dismissUnifiedIncomingHandoff(id: item.id)
-                        } else {
+                        if !(await receiveReturnResultHandoff(item)) {
                             cardsSaved = false
                         }
                         continue
                     }
-                    let cardId = "handoff:in:\(item.id)"
-                    guard cardHistory[cardId] == nil else { continue }
-                    let card = CrossDeviceCard(
-                        kind: .handoff,
-                        cardId: cardId,
-                        sourceDeviceId: item.sourceDeviceId,
-                        sourceDeviceName: item.sourceDeviceName,
-                        title: item.title?.isEmpty == false ? item.title! : "来自 \(item.sourceDeviceName) 的对话",
-                        status: .pending,
-                        createdAt: item.createdAtMs,
-                        payload: CrossDeviceCardPayload(
-                            summary: item.summary,
-                            handoffId: item.id,
-                            direction: "in",
-                            messageCount: item.resolvedMessages.count,
-                            pendingTask: item.pendingTask
-                        )
-                    )
-                    if await inserter(card, nil) {
+                    let cardId = item.isUnifiedRoundtrip ? "roundtrip:in:\(item.roundtripKey)" : "handoff:in:\(item.id)"
+                    if !item.isUnifiedRoundtrip, cardHistory[cardId] != nil { continue }
+                    if await autoAcceptIncomingHandoff(item) {
                         guard activeCloudClient === client, !Task.isCancelled else { return false }
                         cardHistory[cardId] = item.expiresAtMs
-                    } else {
+                        incomingHandoffs.removeAll { $0.id == item.id }
+                        unifiedIncomingHandoffs.removeAll { $0.id == item.id }
+                    } else if activeIncomingHandoffAutoAcceptor != nil {
                         cardsSaved = false
                     }
                 }
-                for item in response.relayItems where item.kind == "file" || item.kind == "image" {
+                for item in quickTransfers where item.kind == "file" || item.kind == "image" {
                     let cardId = "file:in:\(item.id)"
                     let latestHistory = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: response.now)
                     guard cardHistory[cardId] == nil, latestHistory[cardId] == nil,
@@ -1176,26 +1383,26 @@ extension DesktopCloudSelfStore {
 
     func startForegroundCrossDeviceInboxPolling() {
         // §2.2: When SSE is connected, stop redundant 10s inbox polling.
-        if sseState == .connected {
+        if sseState == .connected && deviceEventsSupported {
             stopForegroundCrossDeviceInboxPolling()
             return
         }
         guard crossDeviceInboxPollingTask == nil else { return }
         crossDeviceInboxPollingTask = Task { @MainActor [weak self] in
             while let self, !Task.isCancelled {
-                if self.sseState == .connected { break }
-                await self.pollDelegatedResults()
-                if self.activeCloudClient != nil {
+                if self.sseState != .connected {
+                    await self.pollDelegatedResults()
                     if self.cloudFeatureAvailability.crossDeviceInboxSupported {
                         _ = await self.pollCrossDeviceInboxOnce()
                     } else {
                         await self.refreshPendingCrossDeviceApprovals()
-                        await self.refreshIncomingHandoffs()
                     }
+                }
+                if !self.deviceEventsSupported || !self.cloudFeatureAvailability.crossDeviceInboxSupported {
+                    await self.refreshIncomingHandoffs()
                 }
                 try? await Task.sleep(for: .seconds(10))
             }
-            if let self { self.crossDeviceInboxPollingTask = nil }
         }
     }
 
@@ -1222,6 +1429,9 @@ extension DesktopCloudSelfStore {
                 } catch DesktopCloudError.notFound {
                     guard let self, self.activeCloudClient === client, !Task.isCancelled else { break }
                     self.deviceEventsSupported = false
+                    if NSApp?.isActive == true {
+                        self.startForegroundCrossDeviceInboxPolling()
+                    }
                     break
                 } catch {
                     guard let self, self.activeCloudClient === client, !Task.isCancelled else { break }
@@ -1349,6 +1559,20 @@ extension DesktopCloudSelfStore {
         }
     }
 
+    nonisolated static func crossDeviceFileReference(name: String, path: String) -> String {
+        let file = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let mediaRoot = base.appendingPathComponent("AmberMacCrossDeviceMedia", isDirectory: true).resolvingSymlinksInPath()
+        let label = IOSCredentialRedactor.redactCredentials(name)
+            .components(separatedBy: .newlines).joined(separator: " ")
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "[", with: "\\[")
+            .replacingOccurrences(of: "]", with: "\\]")
+        guard file.path.hasPrefix(mediaRoot.path + "/") else { return "📎 \(label)" }
+        return "📎 [\(label)](<\(file.absoluteString)>)"
+    }
+
     nonisolated static func persistCrossDeviceMedia(data: Data, mimeType: String, preferredName: String) -> String {
         let sanitized = preferredName
             .split(whereSeparator: { $0 == "/" || $0 == "\\" })
@@ -1419,12 +1643,15 @@ struct DesktopCrossDeviceApprovalsBanner: View {
                     .foregroundStyle(DesktopTheme.ink)
                 Spacer()
                 if let platform = item.sourcePlatform {
-                    Text(platform.uppercased())
+                    Text(CrossDeviceCapabilityDisplay.platformName(platform))
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(DesktopTheme.inkTertiary)
                 }
             }
-            Text(item.question ?? item.detail)
+            Text(DesktopToolHumanDetailFormatter.sanitizeApprovalText(
+                item.question ?? item.detail,
+                fallbackTitle: DesktopToolHumanDetailFormatter.humanTitle(for: item.toolName, arguments: "{}")
+            ))
                 .font(.system(size: 11.5))
                 .foregroundStyle(DesktopTheme.inkSecondary)
                 .lineLimit(2)

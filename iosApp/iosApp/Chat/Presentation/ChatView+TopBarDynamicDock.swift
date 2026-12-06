@@ -149,7 +149,10 @@ extension ChatView {
         Task { @MainActor in
             switch candidate.source {
             case .handoff(let handoff):
-                if await viewModel.continueFromCrossDeviceHandoffInCurrentConversation(handoff) {
+                let ok = handoff.isUnifiedRoundtripRequest
+                    ? await viewModel.ingestCrossDeviceRoundtripMessage(handoff, triggerReplyImmediately: true)
+                    : await viewModel.continueFromCrossDeviceHandoffInCurrentConversation(handoff)
+                if ok {
                     _ = await store.dismissIncomingHandoff(handoff)
                     topBarDynamicSignals.dismiss(id: candidate.id)
                     scrollToBottomSource = .button

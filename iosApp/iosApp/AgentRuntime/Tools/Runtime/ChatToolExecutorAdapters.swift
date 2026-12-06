@@ -372,30 +372,53 @@ extension ChatToolRuntime {
                 guard let self else { return .failed("Chat runtime is unavailable.") }
                 let toolName = call.toolName
                 let arguments = call.input
+                let isOrchestratedChild: Bool
+                if let cid = conversationId, let svc = self.orchestrationToolService {
+                    isOrchestratedChild = await svc.isOrchestratedChild(conversationId: cid)
+                } else {
+                    isOrchestratedChild = false
+                }
                 var grant: CrossDeviceEgressAuthorization?
                 if CrossDeviceToolNames.isEgressTool(toolName, arguments: arguments) {
                     guard let owner = conversationId?.toHexDashString(),
                           let request = self.egressApprovalRequest(for: call, conversationId: owner) else {
-                        return .failed("请先选择可用的接力或委派目标，再发起发送。")
+                        if toolName == CrossDeviceToolNames.sendToDevice {
+                            return .filled(IOSRelayToolService.unresolvedSendTargetErrorJSON(arguments: arguments))
+                        }
+                        return .failed("请先选择可用的目标端，再发起发送。")
                     }
-                    let coordinator = IOSChatBackgroundGenerationCoordinator.shared
-                    let ledger = coordinator.toolLedger
-                    guard await ledger.recordToolCallFinished(runId: runId, toolCallId: call.toolCallId, outcome: "paused_for_approval"),
-                          (try? await coordinator.runStore.transition(runId: runId, expected: .running, to: .awaitingPermission,
-                            inputSnapshotRef: "tool_call:\(call.toolCallId)")) == true else {
-                        return .durabilityFailure("无法保存跨设备发送的待确认状态。")
+                    if self.shouldAutoApproveCrossDeviceTool(
+                        toolName: toolName,
+                        arguments: arguments,
+                        conversationId: owner,
+                        isOrchestratedChild: isOrchestratedChild
+                    ), let autoGrant = request.egressAuthorization {
+                        grant = autoGrant
+                    } else {
+                        let coordinator = IOSChatBackgroundGenerationCoordinator.shared
+                        let ledger = coordinator.toolLedger
+                        guard await ledger.recordToolCallFinished(runId: runId, toolCallId: call.toolCallId, outcome: "paused_for_approval"),
+                              (try? await coordinator.runStore.transition(runId: runId, expected: .running, to: .awaitingPermission,
+                                inputSnapshotRef: "tool_call:\(call.toolCallId)")) == true else {
+                            return .durabilityFailure("无法保存跨设备发送的待确认状态。")
+                        }
+                        let allow = await coordinator.egressApprovals.wait(for: request, conversationId: owner)
+                        guard !Task.isCancelled else { return .denied("任务已取消。") }
+                        guard (try? await coordinator.runStore.transition(runId: runId, expected: .awaitingPermission, to: .running)) == true,
+                              await ledger.recordToolCallStarted(runId: runId, toolCallId: call.toolCallId, toolName: toolName,
+                                argsDigest: chatInputDigest(for: arguments), effectClass: .sideEffect) else {
+                            return .durabilityFailure("无法恢复这次跨设备发送。")
+                        }
+                        guard allow, !Task.isCancelled else { return .denied("此次跨设备发送未获准。") }
+                        grant = request.egressAuthorization
                     }
-                    let allow = await coordinator.egressApprovals.wait(for: request, conversationId: owner)
-                    guard !Task.isCancelled else { return .denied("任务已取消。") }
-                    guard (try? await coordinator.runStore.transition(runId: runId, expected: .awaitingPermission, to: .running)) == true,
-                          await ledger.recordToolCallStarted(runId: runId, toolCallId: call.toolCallId, toolName: toolName,
-                            argsDigest: chatInputDigest(for: arguments), effectClass: .sideEffect) else {
-                        return .durabilityFailure("无法恢复这次跨设备发送。")
-                    }
-                    guard allow, !Task.isCancelled else { return .denied("此次跨设备发送未获准。") }
-                    grant = request.egressAuthorization
-                } else if !self.effectiveHighRiskAutoApproveEnabled,
-                          CrossDeviceToolNames.requiresSingleApproval(toolName, arguments: arguments) {
+                } else if CrossDeviceToolNames.requiresSingleApproval(toolName, arguments: arguments),
+                          !self.shouldAutoApproveCrossDeviceTool(
+                              toolName: toolName,
+                              arguments: arguments,
+                              conversationId: conversationId?.toHexDashString(),
+                              isOrchestratedChild: isOrchestratedChild
+                          ) {
                     return .denied("请回到 App 前台确认这一次跨设备操作。")
                 }
                 let executionCall = grant == nil ? self.toolCall(name: toolName, input: arguments) : call

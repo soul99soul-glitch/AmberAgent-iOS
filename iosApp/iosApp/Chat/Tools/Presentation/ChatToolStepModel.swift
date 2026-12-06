@@ -470,6 +470,7 @@ struct ChatToolStepModel: Identifiable {
         PersonalTodoToolCatalog.listToolName: "查看待办列表",
         LeaveNoteToolCatalog.toolName: "留一条便签",
         IOSRelayToolCatalog.deviceListToolName: "查看已配对设备",
+        IOSRelayToolCatalog.sendToDeviceToolName: "发消息给其他设备",
         IOSRelayToolCatalog.deviceCallToolName: "调用其他设备能力",
         IOSRelayToolCatalog.deviceScreenSnapshotToolName: "查看其他设备屏幕",
         IOSRelayToolCatalog.deviceScreenRecordToolName: "录制其他设备屏幕",
@@ -591,26 +592,18 @@ struct ChatToolStepModel: Identifiable {
             return Self.localized("正在查看待办列表")
         case LeaveNoteToolCatalog.toolName:
             return Self.localized("正在写便签")
-        case IOSRelayToolCatalog.deviceListToolName:
-            return Self.localized("正在查看已配对设备")
-        case IOSRelayToolCatalog.deviceCallToolName:
-            return Self.localized("正在调用其他设备")
-        case IOSRelayToolCatalog.deviceScreenSnapshotToolName:
-            return Self.localized("正在查看设备屏幕")
-        case IOSRelayToolCatalog.deviceScreenRecordToolName:
-            return Self.localized("正在录制设备屏幕")
-        case IOSRelayToolCatalog.deviceSendFileToolName:
-            return Self.localized("正在发送文件")
-        case IOSRelayToolCatalog.handoffToDeviceToolName:
-            return Self.localized("正在接力对话")
-        case IOSRelayToolCatalog.delegateToToolName:
-            return Self.localized("正在交给其他终端处理")
-        case IOSRelayToolCatalog.sendToolName:
-            return Self.localized("正在发送到其他设备")
-        case IOSRelayToolCatalog.listToolName:
-            return Self.localized("正在查看跨端接力收件箱")
-        case IOSRelayToolCatalog.receiveToolName:
-            return Self.localized("正在接收跨端接力内容")
+        case IOSRelayToolCatalog.deviceListToolName,
+             IOSRelayToolCatalog.sendToDeviceToolName,
+             IOSRelayToolCatalog.deviceCallToolName,
+             IOSRelayToolCatalog.deviceScreenSnapshotToolName,
+             IOSRelayToolCatalog.deviceScreenRecordToolName,
+             IOSRelayToolCatalog.deviceSendFileToolName,
+             IOSRelayToolCatalog.handoffToDeviceToolName,
+             IOSRelayToolCatalog.delegateToToolName,
+             IOSRelayToolCatalog.sendToolName,
+             IOSRelayToolCatalog.listToolName,
+             IOSRelayToolCatalog.receiveToolName:
+            return crossDeviceActiveProgressTitle(toolName: toolName, input: input)
         case "search_web":
             raw = searchQuery(from: input)
             verb = "正在查找"
@@ -628,6 +621,104 @@ struct ChatToolStepModel: Identifiable {
         let compact = redacted.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
         guard !compact.isEmpty else { return nil }
         return "\(verb)「\(String(compact.prefix(22)))」"
+    }
+
+    /// Spec §5.1 unified single-line natural progress phrases for cross-device tools.
+    static func crossDeviceActiveProgressTitle(
+        toolName: String,
+        input: String,
+        solePeerName: String? = nil,
+        resolveDeviceName: (String) -> String? = { _ in nil }
+    ) -> String? {
+        let args = subAgentArgs(from: input) ?? [:]
+        func optString(_ keys: String...) -> String? {
+            for key in keys {
+                if let raw = args[key] as? String {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { return trimmed }
+                }
+            }
+            return nil
+        }
+        func platformLabel(_ raw: String?) -> String? {
+            switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "mac", "macos", "osx", "darwin": return "Mac"
+            case "ios", "iphone": return "iPhone"
+            case "ipad": return "iPad"
+            case "android": return "Android 设备"
+            case "harmony", "harmonyos", "ohos": return "鸿蒙设备"
+            case "cloud": return "云端"
+            default: return nil
+            }
+        }
+        let explicitDeviceId = optString("deviceId", "targetDeviceId", "target_device_id")
+        let resolvedDevice: String = {
+            if let explicitDeviceId, let name = resolveDeviceName(explicitDeviceId)?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                return name
+            }
+            if let explicitName = optString("deviceName", "targetDeviceName") {
+                return explicitName
+            }
+            if let plat = platformLabel(optString("targetPlatform", "target_platform", "platform")) {
+                return plat
+            }
+            return "另一台设备"
+        }()
+
+        switch toolName {
+        case IOSRelayToolCatalog.deviceListToolName:
+            return Self.localized("正在查看在线设备…")
+        case IOSRelayToolCatalog.sendToDeviceToolName:
+            let target = explicitDeviceId == nil ? (solePeerName ?? resolvedDevice) : resolvedDevice
+            return "正在发给 \(target)…"
+        case IOSRelayToolCatalog.deviceCallToolName:
+            let subTool = (optString("tool") ?? "").lowercased()
+            switch subTool {
+            case "screen.snapshot", "android_virtual_screen_screenshot", "virtual_screen.screenshot", "screen_screenshot":
+                return "正在看 \(resolvedDevice) 的屏幕…"
+            case "screen.record":
+                return "正在录制 \(resolvedDevice) 的屏幕…"
+            case "mac_run_task":
+                let dev = explicitDeviceId == nil ? "Mac" : resolvedDevice
+                return "在 \(dev) 上处理任务…"
+            case "mac_open_url", "open_url":
+                return "在 \(resolvedDevice) 上打开链接…"
+            case "android_virtual_screen_run":
+                return "在 \(resolvedDevice) 上操控应用…"
+            case let s where s.contains("file") || s.contains("open_path") || s.contains("workspace"):
+                return "在 \(resolvedDevice) 上处理文件…"
+            default:
+                return "正在 \(resolvedDevice) 上执行操作…"
+            }
+        case IOSRelayToolCatalog.delegateToToolName:
+            switch (optString("target") ?? "").lowercased() {
+            case "mac": return Self.localized("交给 Mac 处理中…")
+            case "cloud": return Self.localized("交给云端处理中…")
+            default: return Self.localized("交给另一台设备处理中…")
+            }
+        case IOSRelayToolCatalog.deviceScreenSnapshotToolName:
+            if explicitDeviceId != nil {
+                return "正在看 \(resolvedDevice) 的屏幕…"
+            }
+            return Self.localized("正在查看虚拟屏…")
+        case IOSRelayToolCatalog.deviceScreenRecordToolName:
+            return "正在录制 \(resolvedDevice) 的屏幕…"
+        case IOSRelayToolCatalog.deviceSendFileToolName:
+            return "正在把文件发给 \(resolvedDevice)…"
+        case IOSRelayToolCatalog.handoffToDeviceToolName:
+            if (optString("kind") ?? "").lowercased() == "return_result" {
+                return "正在把结果带回 \(resolvedDevice)…"
+            }
+            return "正在接力到 \(resolvedDevice)…"
+        case IOSRelayToolCatalog.sendToolName:
+            return "正在把内容发给 \(resolvedDevice)…"
+        case IOSRelayToolCatalog.listToolName:
+            return Self.localized("正在查看跨端收件箱…")
+        case IOSRelayToolCatalog.receiveToolName:
+            return Self.localized("正在接收跨端内容…")
+        default:
+            return nil
+        }
     }
 
     static func runningActivityTitle(_ baseTitle: String) -> String {

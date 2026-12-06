@@ -114,24 +114,26 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
             createdAtMs: 5_000,
             expiresAtMs: 9_999_999_999_000
         )
-        let startedConvID = await workspace.startConversationFromHandoff(incoming)
-        let newConvID = try XCTUnwrap(startedConvID)
-        let pointer = try XCTUnwrap(workspace.handoffSourcePointer(for: newConvID))
+        let startedConvID = await workspace.continueFromHandoffInCurrentConversation(incoming, autoGreet: false)
+        let activeConvID = try XCTUnwrap(startedConvID)
+        XCTAssertEqual(activeConvID, origConv.id, "Explicit handoff must continue inside the current conversation")
+        let pointer = try XCTUnwrap(workspace.handoffSourcePointer(for: activeConvID))
         XCTAssertEqual(pointer.sourceDeviceId, "ios-1")
         XCTAssertEqual(pointer.sourceDeviceName, "iPhone 18 Pro")
         XCTAssertEqual(pointer.sourceConversationId, origConv.id.uuidString.lowercased())
 
-        let imported = try XCTUnwrap(workspace.conversations.first { $0.id == newConvID }).messages
+        let imported = try XCTUnwrap(workspace.conversations.first { $0.id == activeConvID }).messages
+        XCTAssertEqual(imported.last?.crossDeviceCard?.cardId, "handoff:continued:hoff-cont-1")
         XCTAssertTrue(pointer.resultMessages(in: imported).isEmpty)
         let afterImport = imported + [DesktopMessage(role: .user, text: "继续处理", state: .complete),
                                      DesktopMessage(role: .assistant, text: "已整理", state: .complete)]
         XCTAssertEqual(pointer.resultMessages(in: afterImport).map(\.text), ["已整理"])
 
-        // Incoming return_result writes CrossDeviceCard(kind: .result) into origConv
+        // Incoming return_result writes an attributed normal assistant message directly into origConv
         let returned = DesktopUnifiedHandoffItem(
             id: "hoff-ret-1",
             kind: "return_result",
-            sourceConversationId: newConvID.uuidString.lowercased(),
+            sourceConversationId: activeConvID.uuidString.lowercased(),
             targetConversationId: origConv.id.uuidString.lowercased(),
             title: "合同分析结果",
             summary: "发现 3 处违约条款需修改",
@@ -149,13 +151,14 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         orphan.targetConversationId = UUID().uuidString
         let appliedOrphan = await workspace.applyReturnResultHandoff(orphan)
         XCTAssertFalse(appliedOrphan)
-        XCTAssertEqual(workspace.selectedID, newConvID)
+        XCTAssertEqual(workspace.selectedID, activeConvID)
         let updatedOrig = try XCTUnwrap(workspace.conversations.first(where: { $0.id == origConv.id }))
-        let card = try XCTUnwrap(updatedOrig.messages.last?.crossDeviceCard)
-        XCTAssertEqual(card.kind, .result)
-        XCTAssertEqual(card.cardId, "handoff:return:hoff-ret-1")
-        XCTAssertEqual(card.payload.summary, "发现 3 处违约条款需修改")
-        XCTAssertTrue(updatedOrig.messages.last?.text.contains("详细条款修改建议已整理完毕") == true)
+        let returnedMsg = try XCTUnwrap(updatedOrig.messages.last)
+        XCTAssertNil(returnedMsg.crossDeviceCard, "Human-readable return_result writes a normal assistant message")
+        XCTAssertEqual(returnedMsg.role, .assistant)
+        XCTAssertEqual(returnedMsg.remoteSourceLabel, "Mac Studio")
+        XCTAssertEqual(returnedMsg.remoteResultID, "handoff:return:hoff-ret-1")
+        XCTAssertTrue(returnedMsg.text.contains("详细条款修改建议已整理完毕"))
     }
 
     // MARK: - 2. §2 B SSE Parser, Backoff, Event Dispatch & Zero-Body Local Notifications
@@ -180,6 +183,51 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(DesktopSSEParser.backoffSeconds(attempt: 4, jitterUnit: 0), 15.0, accuracy: 0.001)
         XCTAssertEqual(DesktopSSEParser.backoffSeconds(attempt: 10, jitterUnit: 1.0), 18.0, accuracy: 0.001)
         XCTAssertEqual(DesktopSSEParser.backoffSeconds(attempt: 10, jitterUnit: -1.0), 12.0, accuracy: 0.001)
+    }
+
+    func testHandoffSSEHintFetchesUnifiedReturnResultWithAttachments() async throws {
+        let suite = "mac.handoff.sse.hint.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = DesktopCloudSelfStore(
+            settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            autoStartDeviceToolLoop: false
+        )
+        let owner = UUID().uuidString
+        let item = DesktopUnifiedHandoffItem(
+            id: "return-1", kind: "return_result", targetConversationId: owner,
+            summary: "已经完成", messages: [.init(role: "assistant", text: "这是完成结果", attachments: [
+                .init(relayId: "relay-1", mimeType: "application/pdf", name: "报告.pdf")
+            ])], sourceDeviceId: "phone", sourceDeviceName: "iPhone", sourcePlatform: "ios",
+            createdAtMs: 1_000, expiresAtMs: 9_999_999_999_000
+        )
+        let response = try JSONSerialization.data(withJSONObject: [
+            "items": [try JSONSerialization.jsonObject(with: JSONEncoder().encode(item))]
+        ])
+        ApprovalStubURLProtocol.setHandler { request in
+            if request.url?.path == "/v2/handoff/latest" { return (200, response) }
+            return (404, Data())
+        }
+        defer { ApprovalStubURLProtocol.setHandler(nil) }
+        store.client = DesktopCloudClient(
+            addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", token: "test-token",
+            protocolClasses: [ApprovalStubURLProtocol.self]
+        )
+        var results: [DesktopUnifiedHandoffItem] = []
+        store.activeReturnResultHandoffHandler = {
+            results.append($0)
+            return false
+        }
+        store.activeIncomingHandoffAutoAcceptor = { _ in
+            XCTFail("Return result must not enter the current conversation")
+            return false
+        }
+        let hint = #"{"type":"handoff.created","payload":{"id":"return-1","sourceDeviceId":"phone","targetPlatform":"macos"}}"#
+        await store.handleSSEFrame(.init(id: "1", event: "handoff.created", data: hint))
+        XCTAssertEqual(results.map(\.targetConversationId), [owner])
+        XCTAssertEqual(results.first?.resolvedMessages.first?.attachments?.first?.relayId, "relay-1")
     }
 
     func testSSEFrameDispatchAndZeroBodyNotifications() async throws {

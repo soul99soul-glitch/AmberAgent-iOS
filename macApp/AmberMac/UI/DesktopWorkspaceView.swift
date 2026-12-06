@@ -110,24 +110,6 @@ struct DesktopWorkspaceView: View {
                 } else {
                     VStack(spacing: 0) {
                         dynamicAvatarBadge
-                        if let source = workspace.selectedID {
-                            let pointer = workspace.handoffSourcePointer(for: source)
-                            if let record = workspace.continuityContext(for: source) {
-                                DesktopContinuitySourceBar(
-                                    record: record,
-                                    returnPointer: (workspace.cloudSelf?.connection != nil && workspace.cloudSelf?.cloudFeatureAvailability.handoffSupported == true) ? pointer : nil,
-                                    onReturnResult: {
-                                        guard let pointer, let store = workspace.cloudSelf else { return }
-                                        returnHandoffResult(source: source, pointer: pointer, store: store)
-                                    }
-                                )
-                            } else if let pointer,
-                                      let store = workspace.cloudSelf,
-                                      store.connection != nil,
-                                      store.cloudFeatureAvailability.handoffSupported {
-                                handoffReturnResultBar(source: source, pointer: pointer, store: store)
-                            }
-                        }
                         if workspace.isLoading {
                             ProgressView("正在读取会话…").frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else if workspace.isLoadingSelectedConversation {
@@ -604,7 +586,7 @@ struct DesktopWorkspaceView: View {
                         } else if !otherDevices.isEmpty {
                             Menu("接力当前对话到…", systemImage: "arrow.triangle.branch") {
                                 ForEach(otherDevices) { device in
-                                    Button("\(device.name)\(device.online ? " · 在线" : "")") {
+                                    Button("\(device.name)\(device.presenceState == .offline ? "" : " · \(device.statusDisplayText)")") {
                                         handoffCurrentConversation(to: device.deviceId, store: store)
                                     }
                                 }
@@ -655,20 +637,20 @@ struct DesktopWorkspaceView: View {
                 DesktopIncomingHandoffBanner(store: store, onAccept: { handoff in
                     Task {
                         guard !workspace.isLoading else { return }
-                        let origin = workspace.selectedID
                         let unified = store.unifiedIncomingHandoffs.first(where: { $0.id == handoff.id })
                             ?? DesktopUnifiedHandoffItem(legacy: handoff)
-                        guard await workspace.startConversationFromHandoff(unified) != nil else {
-                            store.notice = .init(text: "暂时无法载入接力内容，请重试", isError: true)
+                        let accepted: UUID? = unified.isUnifiedRoundtrip
+                            ? await workspace.ingestCrossDeviceRoundtripMessage(unified, switchToChatSurface: true)
+                            : await workspace.continueFromHandoffInCurrentConversation(unified, autoGreet: true, switchToChatSurface: true)
+                        guard accepted != nil else {
+                            store.notice = .init(text: "暂时无法载入消息内容，请重试", isError: true)
                             return
                         }
-                        _ = await store.dismissIncomingHandoff(handoff)
-                        workspace.updateCrossDeviceCardStatus(cardId: "handoff:in:\(handoff.id)", status: .done, conversationID: origin)
                     }
                 }, onAcceptCheckpoint: { checkpoint in
                     Task {
                         guard !workspace.isLoading else { return }
-                        guard await workspace.startConversationFromCheckpoint(checkpoint) != nil else {
+                        guard await workspace.continueFromCheckpointInCurrentConversation(checkpoint, autoGreet: true, switchToChatSurface: true) != nil else {
                             store.notice = .init(text: "暂时无法接续该设备进度，请重试", isError: true)
                             return
                         }
@@ -692,6 +674,36 @@ struct DesktopWorkspaceView: View {
         }
         store.activeReturnResultHandoffHandler = { [weak workspace] handoff in
             await workspace?.applyReturnResultHandoff(handoff) ?? false
+        }
+        store.activeReturnResultConversationBusy = { [weak workspace] conversationId in
+            workspace?.isConversationBusyForReturnResult(conversationIdHex: conversationId) ?? false
+        }
+        store.activeIncomingHandoffAutoAcceptor = { [weak workspace] handoff in
+            guard let workspace else { return false }
+            await workspace.waitUntilLoaded()
+            if handoff.isUnifiedRoundtrip {
+                return await workspace.ingestCrossDeviceRoundtripMessage(handoff, switchToChatSurface: false) != nil
+            }
+            return await workspace.continueFromHandoffInCurrentConversation(handoff, autoGreet: true, switchToChatSurface: false) != nil
+        }
+        store.activeConversationRecentContextProvider = { [weak workspace] sourceId, limit in
+            guard let workspace else { return [] }
+            await workspace.waitUntilLoaded()
+            return await workspace.recentCrossDeviceContextMessages(for: sourceId, limit: limit)
+        }
+        store.activeRoundtripResumeHandler = { [weak workspace] in
+            guard let workspace else { return }
+            await workspace.waitUntilLoaded()
+            await workspace.resumePendingCrossDeviceRoundtrips()
+        }
+        store.activeRemoteAssistantMessageInserter = { [weak workspace] resultID, sourceLabel, text, images, conversationId in
+            await workspace?.persistRemoteAssistantReply(
+                resultID: resultID,
+                sourceLabel: sourceLabel,
+                text: text,
+                images: images,
+                conversationIdHex: conversationId
+            ) ?? false
         }
         store.activeCrossDeviceCardStatusUpdater = { [weak workspace] cardId, status in
             workspace?.updateCrossDeviceCardStatus(cardId: cardId, status: status)
@@ -843,16 +855,32 @@ struct DesktopWorkspaceView: View {
         router.onContinueHandoff = { [weak workspace, weak store] card in
             guard let workspace, let store, let client = store.activeCloudClient,
                   let handoffId = card.payload.handoffId else { return }
-            let origin = workspace.selectedID
             guard let items = try? await client.fetchUnifiedHandoffs(),
                   store.activeCloudClient === client,
                   let item = items.first(where: { $0.id == handoffId }),
-                  await workspace.startConversationFromHandoff(item) != nil else {
+                  await workspace.continueFromHandoffInCurrentConversation(item, autoGreet: true, switchToChatSurface: true) != nil else {
                 store.notice = .init(text: "暂时无法载入接力内容，请重试", isError: true)
                 return
             }
-            _ = await store.dismissUnifiedIncomingHandoff(id: handoffId)
-            workspace.updateCrossDeviceCardStatus(cardId: card.cardId, status: .done, conversationID: origin)
+        }
+        router.canReturnHandoffResult = { [weak workspace, weak store] card in
+            guard let workspace, let store,
+                  store.connection != nil,
+                  store.cloudFeatureAvailability.handoffSupported,
+                  let source = workspace.selectedID,
+                  let pointer = workspace.handoffSourcePointer(for: source),
+                  !pointer.sourceDeviceId.isEmpty,
+                  !pointer.sourceConversationId.isEmpty else { return false }
+            if let cardHandoffId = card.payload.handoffId, !cardHandoffId.isEmpty {
+                return pointer.handoffId == cardHandoffId
+            }
+            return true
+        }
+        router.onReturnHandoffResult = { [weak workspace, weak store] _ in
+            guard let workspace, let store,
+                  let source = workspace.selectedID,
+                  let pointer = workspace.handoffSourcePointer(for: source) else { return }
+            returnHandoffResult(source: source, pointer: pointer, store: store)
         }
         if NSApp.isActive { store.startForegroundCrossDeviceInboxPolling() }
     }
@@ -950,33 +978,6 @@ struct DesktopWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func handoffReturnResultBar(source: UUID, pointer: DesktopHandoffSourcePointer, store: DesktopCloudSelfStore) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "arrow.triangle.branch")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(DesktopTheme.accent)
-            Text("来自 \(pointer.sourceDeviceName)")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(DesktopTheme.inkSecondary)
-            Spacer()
-            Button("把结果带回 \(pointer.sourceDeviceName)") {
-                returnHandoffResult(source: source, pointer: pointer, store: store)
-            }
-            .buttonStyle(.desktopTintedPill)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(DesktopTheme.card.opacity(0.92), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(DesktopTheme.hairline, lineWidth: 1)
-        )
-        .frame(maxWidth: DesktopTheme.contentWidth)
-        .padding(.horizontal, 24)
-        .padding(.top, 8)
-    }
-
-    @ViewBuilder
     private var dynamicAvatarBadge: some View {
         let store = DesktopAvatarStore.shared
         if !store.assets.isEmpty {
@@ -1014,7 +1015,6 @@ struct DesktopWorkspaceView: View {
             }
         }
     }
-
     private var windowTitle: String {
         switch workspace.activeSurface {
         case .chat:
@@ -1539,117 +1539,5 @@ struct DesktopWorkspaceView: View {
         .frame(maxWidth: DesktopTheme.contentWidth)
         .padding(.horizontal, 24)
         .padding(.bottom, 8)
-    }
-}
-
-/// Plan A Phase 1: Compact collapsible source bar shown at the top of a conversation resumed
-/// from another device's explicit handoff or passive active-session checkpoint.
-private struct DesktopContinuitySourceBar: View {
-    let record: DesktopContinuityContextRecord
-    let returnPointer: DesktopHandoffSourcePointer?
-    let onReturnResult: () -> Void
-
-    @State private var isExpanded = false
-
-    private var summaryLine: String {
-        let what = record.continuity?.whatJustHappened.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !what.isEmpty { return what }
-        let sum = record.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        return sum.isEmpty ? (record.title ?? "已载入跨端上下文") : sum
-    }
-
-    private var badgeSummary: String {
-        var parts: [String] = []
-        if let count = record.continuity?.workingMemories.count, count > 0 { parts.append("记忆 \(count)") }
-        if let count = record.continuity?.artifactRefs.count, count > 0 { parts.append("产物 \(count)") }
-        if let count = record.continuity?.toolSummaries.count, count > 0 { parts.append("工具 \(count)") }
-        if let count = record.continuity?.openLoops.count, count > 0 { parts.append("待办 \(count)") }
-        return parts.joined(separator: " · ")
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) { isExpanded.toggle() }
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(DesktopTheme.accent)
-                        Text("接续自 \(record.sourceDeviceName)")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(DesktopTheme.ink)
-                        if !badgeSummary.isEmpty {
-                            Text(badgeSummary)
-                                .font(.system(size: 11))
-                                .foregroundStyle(DesktopTheme.inkTertiary)
-                                .lineLimit(1)
-                        } else {
-                            Text(summaryLine)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(DesktopTheme.inkSecondary)
-                                .lineLimit(1)
-                        }
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                Spacer(minLength: 8)
-
-                if let returnPointer {
-                    Button("把结果带回 \(returnPointer.sourceDeviceName)", action: onReturnResult)
-                        .buttonStyle(.desktopTintedPill)
-                }
-            }
-
-            if isExpanded {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(summaryLine)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(DesktopTheme.inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let tools = record.continuity?.toolSummaries, !tools.isEmpty {
-                        Text("近期工具：\(tools.prefix(3).map { "\($0.toolName)[\($0.status)]" }.joined(separator: "、"))")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                            .lineLimit(2)
-                    }
-                    if let artifacts = record.continuity?.artifactRefs, !artifacts.isEmpty {
-                        Text("附带产物：\(artifacts.prefix(3).map(\.title).joined(separator: "、"))")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                            .lineLimit(2)
-                    }
-                    if let memories = record.continuity?.workingMemories, !memories.isEmpty {
-                        Text("关联记忆：\(memories.prefix(3).joined(separator: "；"))")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                            .lineLimit(2)
-                    }
-                    if let loops = record.continuity?.openLoops, !loops.isEmpty {
-                        Text("未闭环事项：\(loops.prefix(3).joined(separator: "；"))")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                            .lineLimit(2)
-                    }
-                }
-                .padding(.top, 2)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(DesktopTheme.card.opacity(0.92), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(DesktopTheme.hairline, lineWidth: 1)
-        )
-        .frame(maxWidth: DesktopTheme.contentWidth)
-        .padding(.horizontal, 24)
-        .padding(.top, 8)
     }
 }

@@ -14,36 +14,81 @@ extension ChatViewModel {
         anchorUserMessageId: String? = nil,
         allowsConcurrentBackgroundJob: Bool = false,
         personaMessage: String? = nil,
-        voiceCallId: String? = nil
+        voiceCallId: String? = nil,
+        transientInternalUserPrompt: String? = nil,
+        suppressTools: Bool = false,
+        handoffAutoGreetContinuityId: String? = nil,
+        roundtripReplyContext: ChatRoundtripReplyContext? = nil
     ) {
         // generateResponse 本身完全同步（kernelRunHost.start 内部再起 Task），
         // 用 begin/defer-end 包住整个函数体即测到主线程被占用的时长。
         var kickoffInterval = ChatPerfTrace.begin("GenerationKickoff")
         defer { ChatPerfTrace.end(&kickoffInterval) }
+        let targetConversationId = conversationId ?? currentConversationId
+        let autoGreetKey: (conversationId: String, continuityId: String)? = {
+            guard let continuityId = handoffAutoGreetContinuityId,
+                  let convId = targetConversationId?.toHexDashString() else { return nil }
+            return (convId, continuityId)
+        }()
+        func releaseUnstartedAutoGreetLock() {
+            if let autoGreetKey {
+                IOSCrossDeviceContinuityStore.shared.completeAutoGreet(
+                    continuityId: autoGreetKey.continuityId,
+                    for: autoGreetKey.conversationId,
+                    markGreeted: false
+                )
+            }
+        }
         guard conversationStore?.isImportingConversationDocuments != true else {
+            releaseUnstartedAutoGreetLock()
+            if let roundtripReplyContext {
+                // Keep pending_reply so foreground/post-import resume retries cleanly.
+                IOSPendingRoundtripReplyStore.shared.transition(
+                    roundtripId: roundtripReplyContext.roundtripId,
+                    expectedStates: [.replying]
+                ) { $0.state = .pendingReply }
+            }
             configurationError = "正在恢复会话，请等待完成后再生成。"
             return
         }
-        let targetConversationId = conversationId ?? currentConversationId
 #if DEBUG
         if generationActiveOverrideForTesting?(targetConversationId) == true {
+            releaseUnstartedAutoGreetLock()
             return
         }
 #endif
         if !allowsConcurrentBackgroundJob, let targetConversationId,
            IOSChatBackgroundGenerationCoordinator.shared.hasActiveJob(conversationId: targetConversationId) {
+            releaseUnstartedAutoGreetLock()
+            if let roundtripReplyContext {
+                IOSPendingRoundtripReplyStore.shared.transition(
+                    roundtripId: roundtripReplyContext.roundtripId,
+                    expectedStates: [.replying]
+                ) { $0.state = .pendingReply }
+            }
             return
         }
         let targetRun = runRegistry.current(for: targetConversationId)
         targetRun.state.isLoading = true
 
         let providerSetting = makeProviderSetting()
-        let allowPhoneControl = phoneControlUserInitiated && !targetRun.state.isOrchestratedChild
-        let params = makeTextGenerationParams(includePhoneControlTools: allowPhoneControl)
+        let allowPhoneControl = !suppressTools && phoneControlUserInitiated && !targetRun.state.isOrchestratedChild
+        let excludedTools: Set<String> = roundtripReplyContext != nil ? ChatRoundtripReplyContext.excludedToolNames : []
+        let baseParams = makeTextGenerationParams(
+            includePhoneControlTools: allowPhoneControl,
+            state: targetRun.state,
+            excludedToolNames: excludedTools
+        )
+        let params = suppressTools ? baseParams.replacingTools([]) : baseParams
 
         guard let resolvedProvider = providerSetting else {
+            releaseUnstartedAutoGreetLock()
             targetRun.state.isLoading = targetRun.hasActiveOrQueuedTask
-            configurationError = configurationIssue?.message ?? ChatConfigurationIssue.missingProvider.message
+            let issueMessage = configurationIssue?.message ?? ChatConfigurationIssue.missingProvider.message
+            configurationError = issueMessage
+            if let roundtripReplyContext {
+                failUnstartedRoundtripReply(roundtripReplyContext, reason: issueMessage)
+            }
             return
         }
 
@@ -51,7 +96,7 @@ extension ChatViewModel {
         // 复用现有 ChatConversationRunState / ChatKernelRunHost，按任务锚点隔离消息与追问。
         targetRun.state.generationConfiguration = (resolvedProvider, params, lastAssembledDynamicToolSnapshot)
         let resolvedAnchorId: String?
-        if targetRun.state.pendingAssistantRegeneration != nil {
+        if targetRun.state.pendingAssistantRegeneration != nil || transientInternalUserPrompt != nil {
             resolvedAnchorId = anchorUserMessageId
         } else {
             resolvedAnchorId = anchorUserMessageId ?? targetRun.state.messages
@@ -62,6 +107,7 @@ extension ChatViewModel {
             in: targetRun,
             anchorUserMessageId: resolvedAnchorId
         )
+        let slotBridge = suppressTools ? IosToolExposureBridge(tools: []) : lastAssembledToolExposureBridge
         let slot = ChatAsyncTaskSlot(
             conversationId: targetConversationId,
             inputDigest: inputDigest,
@@ -69,9 +115,13 @@ extension ChatViewModel {
             phoneControlUserInitiated: allowPhoneControl,
             providerSetting: resolvedProvider,
             params: params,
-            toolExposureBridge: lastAssembledToolExposureBridge,
+            toolExposureBridge: slotBridge,
             recipeCatalogSnapshot: lastAssembledDynamicToolSnapshot,
-            baselineMessages: baselineMessages
+            baselineMessages: baselineMessages,
+            transientInternalUserPrompt: transientInternalUserPrompt,
+            suppressTools: suppressTools,
+            handoffAutoGreetKey: autoGreetKey,
+            roundtripReplyContext: roundtripReplyContext
         )
         slot.voiceCallId = voiceCallId
         if !targetRun.state.isOrchestratedChild, let personaMessage, !personaMessage.isEmpty {
@@ -110,11 +160,14 @@ extension ChatViewModel {
         // makeTextGenerationParams() before this runs — messages are only
         // injected inside a started run, after the bridge exists.
         var uploadableWithGuidance = uploadableMessages
+        var isHandoffOpenTurn = false
         if !state.isOrchestratedChild {
             if let latestUserIndex = uploadableMessages.lastIndex(where: { $0.role == MessageRole.user }) {
                 let latestUserMessage = uploadableMessages[latestUserIndex]
                 let rawUserText = latestUserMessage.toText().trimmingCharacters(in: .whitespacesAndNewlines)
+                isHandoffOpenTurn = rawUserText.hasPrefix("[internal:handoff_open]")
                 if !rawUserText.isEmpty, !rawUserText.hasPrefix("[mailbox "),
+                   !isHandoffOpenTurn,
                    !BotCollaborationCoordinator.isRelayMessage(latestUserMessage) {
                     let currentTurnToolNames = Set(
                         uploadableMessages[(latestUserIndex + 1)...]
@@ -131,12 +184,11 @@ extension ChatViewModel {
             }
         let isSpecialistBot = SpecialistBotStore.shared.isSpecialistBotConversation(state.conversationId?.toHexDashString())
         let splitPromptBlock = isSpecialistBot ? "" : "\n\n\(ASSISTANT_BUBBLE_SPLIT_PROMPT)"
+        let delegationSuffix = isHandoffOpenTurn ? "" : "\n\n\(Self.managerDelegationContractPrompt)"
         uploadableWithGuidance = [PromptTranscript.shared.sectionMessage(
             name: "conversationalProgress",
             text: """
-            无需调用工具的闲聊、寒暄或可直接回答的问题，在同一轮直接自然作答，不要拆成“先应一声、再答一遍”的两段。凡是需要调用工具或多步处理的请求（如修改角色设定、查日程、搜索、读写数据、执行操作等），要调用工具时在同轮调用，绝不能在首轮静默只发 tool_calls：首轮发出 tool_calls 的同时，必须先输出简短自然的一句口语回应（严格控制在 1 句以内），按你当前的形象人设（Soul）性格与称呼（默认则以亲切利落的朋友口吻）顺手把事应下来；严禁复读用户原话，严禁“收到您的请求”“正在为您处理”“好的，我将为您……”等客服腔或汇报体。凡是需要调工具或展开说明的请求，必须在同一响应里立刻附带 tool_calls 或紧接输出完整内容，严禁只回一句“先去查/先拉起来/先说清楚再试”就结束本轮。后续第 2 轮起的连续工具调用轮次：同一阶段内的常规工具调用直接静默发出 tool_calls（界面已有单行状态实时显示工具进度），不要每次调用工具或几字一句都冒泡；只有出现阶段变化、关键实际发现、方向调整、遇到阻塞或需要用户拍板决定等有意义节点时，才把同一阶段的说明聚合成完整意思输出一条中途正文。工具执行完毕给出最终答复时，在新一轮直接自然交付结果与正文，不要重复开场寒暄或再来一遍客套汇报；若刚通过 agent_soul_update 切换了角色设定，立即以新身份和口吻说话。若纯文本问题确实需要分步深入展开，可在首轮简短给出核心判断并在末尾附上 <amber-continue>阶段1|阶段2|阶段3</amber-continue>（写出 3 个与具体话题相关、各 6～14 字的思考方向，例如“梳理二人的交往|比较彼此的经历|分析他们的情谊”；不要声称尚未发生的搜索或工具操作，无工具时随后结束本轮，有工具时仍须同轮调用）。编排复杂后台子线程时，如目标模型支持，可为 spawn_agent 指定 reasoning_level: "high"。只陈述真实进展，不要声称尚未完成的操作已完成。仅在用户明确要求记住、修改或忘掉时使用 memory_tool 写入用户事实；日常对话流露的信息由后台按原话证据规则提炼。需要历史上下文时可主动使用 wiki_read/wiki_search 并沿相对链接读取；wiki_edit/wiki_revert 只修改带版本来源的 Agent 笔记，不能替代用户确认置顶或核心记忆。\(splitPromptBlock)
-
-            \(Self.managerDelegationContractPrompt)
+            无需调用工具的闲聊、寒暄或可直接回答的问题，在同一轮直接自然作答，不要拆成“先应一声、再答一遍”的两段。凡是需要调用工具或多步处理的请求（如修改角色设定、查日程、搜索、读写数据、执行操作等），要调用工具时在同轮调用，绝不能在首轮静默只发 tool_calls：首轮发出 tool_calls 的同时，必须先输出简短自然的一句口语回应（严格控制在 1 句以内），按你当前的形象人设（Soul）性格与称呼（默认则以亲切利落的朋友口吻）顺手把事应下来；严禁复读用户原话，严禁“收到您的请求”“正在为您处理”“好的，我将为您……”等客服腔或汇报体。凡是需要调工具或展开说明的请求，必须在同一响应里立刻附带 tool_calls 或紧接输出完整内容，严禁只回一句“先去查/先拉起来/先说清楚再试”就结束本轮。后续第 2 轮起的连续工具调用轮次：同一阶段内的常规工具调用直接静默发出 tool_calls（界面已有单行状态实时显示工具进度），不要每次调用工具或几字一句都冒泡；只有出现阶段变化、关键实际发现、方向调整、遇到阻塞或需要用户拍板决定等有意义节点时，才把同一阶段的说明聚合成完整意思输出一条中途正文。工具执行完毕给出最终答复时，在新一轮直接自然交付结果与正文，不要重复开场寒暄或再来一遍客套汇报；若刚通过 agent_soul_update 切换了角色设定，立即以新身份和口吻说话。若纯文本问题确实需要分步深入展开，可在首轮简短给出核心判断并在末尾附上 <amber-continue>阶段1|阶段2|阶段3</amber-continue>（写出 3 个与具体话题相关、各 6～14 字的思考方向，例如“梳理二人的交往|比较彼此的经历|分析他们的情谊”；不要声称尚未发生的搜索或工具操作，无工具时随后结束本轮，有工具时仍须同轮调用）。编排复杂后台子线程时，如目标模型支持，可为 spawn_agent 指定 reasoning_level: "high"。只陈述真实进展，不要声称尚未完成的操作已完成。仅在用户明确要求记住、修改或忘掉时使用 memory_tool 写入用户事实；日常对话流露的信息由后台按原话证据规则提炼。需要历史上下文时可主动使用 wiki_read/wiki_search 并沿相对链接读取；wiki_edit/wiki_revert 只修改带版本来源的 Agent 笔记，不能替代用户确认置顶或核心记忆。\(splitPromptBlock)\(delegationSuffix)
             """
         )] + uploadableWithGuidance
         }
@@ -146,7 +198,8 @@ extension ChatViewModel {
         uploadableWithGuidance = [PromptTranscript.shared.sectionMessage(
             name: "shortcutAuthoring", text: IOSShortcutAuthoringToolCatalog.runtimeGuidance
         )] + uploadableWithGuidance
-        if let guidance = state.toolExposureBridge?.discoveryGuidance(),
+        if !isHandoffOpenTurn,
+           let guidance = state.toolExposureBridge?.discoveryGuidance(),
            !guidance.isEmpty {
             uploadableWithGuidance = [UIMessage.companion.system(prompt: guidance)] + uploadableWithGuidance
         }
@@ -371,7 +424,8 @@ extension ChatViewModel {
 
     func makeTextGenerationParams(
         includePhoneControlTools: Bool = false,
-        state: ChatConversationRunState? = nil
+        state: ChatConversationRunState? = nil,
+        excludedToolNames: Set<String> = []
     ) -> TextGenerationParams {
         let state = state ?? currentRun.state
         let isSpecialistBot = SpecialistBotStore.shared.isSpecialistBotConversation(
@@ -622,6 +676,9 @@ extension ChatViewModel {
             toolDeclarations.append(contentsOf: dynamicCatalog.recipeDeclarations())
             recipeSearchInfo = dynamicCatalog.searchInfoByName
         }
+        if !excludedToolNames.isEmpty {
+            toolDeclarations.removeAll { excludedToolNames.contains($0.name) }
+        }
         // P0-a tool discovery: wrap the full static declarations in the shared
         // KMP exposure bridge and surface only the first-round visible subset
         // (iOS resident tools + tool_search; everything deferred — wm_*, iSH,
@@ -645,19 +702,19 @@ extension ChatViewModel {
                 PersonalTodoToolCatalog.listToolName,
                 LeaveNoteToolCatalog.toolName,
                 IOSRelayToolCatalog.deviceListToolName,
+                IOSRelayToolCatalog.sendToDeviceToolName,
                 IOSRelayToolCatalog.deviceCallToolName,
                 IOSRelayToolCatalog.deviceScreenSnapshotToolName,
                 IOSRelayToolCatalog.deviceScreenRecordToolName,
                 IOSRelayToolCatalog.deviceSendFileToolName,
-                IOSRelayToolCatalog.handoffToDeviceToolName,
                 IOSRelayToolCatalog.delegateToToolName,
-                IOSRelayToolCatalog.sendToolName,
-                IOSRelayToolCatalog.listToolName,
-                IOSRelayToolCatalog.receiveToolName,
             ]
             if !isSpecialistBot {
                 residentTools.append(BotCollaborationToolCatalog.createToolName)
                 residentTools.append(VoiceCallTool.name)
+            }
+            if !excludedToolNames.isEmpty {
+                residentTools.removeAll { excludedToolNames.contains($0) }
             }
             exposureBridge.exposeToolNames(names: residentTools)
         }

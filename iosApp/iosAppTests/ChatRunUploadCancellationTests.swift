@@ -9,7 +9,10 @@ final class ChatRunUploadCancellationTests: IOSChatKernelRunHostTestCase {
         let conversationID = harness.conversationId.toHexDashString()
         let store = IOSCrossDeviceContinuityStore.shared
         let context = PendingCrossDeviceContinuityContext(
-            sourceDeviceName: "Test Mac", sourcePlatform: "macos", summary: "Continue reviewing the draft"
+            continuityId: "handoff:cancel-test-1",
+            sourceDeviceName: "Test Mac",
+            sourcePlatform: "macos",
+            summary: "Continue reviewing the draft"
         )
         store.save(context, for: conversationID)
         defer { store.remove(for: conversationID) }
@@ -33,7 +36,7 @@ final class ChatRunUploadCancellationTests: IOSChatKernelRunHostTestCase {
             )
             XCTFail("Expected cancellation")
         } catch is CancellationError {}
-        XCTAssertEqual(store.pending(for: conversationID), context)
+        XCTAssertEqual(store.active(for: conversationID), context)
     }
 
     @MainActor

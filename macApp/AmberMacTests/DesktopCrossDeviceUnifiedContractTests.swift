@@ -7,35 +7,59 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
 
     // MARK: - 1. §3 Unified Tool Declarations & Approval Gates
 
-    func testUnifiedToolDeclarationsAndApprovalPolicy() {
+    func testUnifiedToolDeclarationsAndApprovalPolicy() throws {
         let all = DesktopToolRegistry.declarations
         let byName = Dictionary(uniqueKeysWithValues: all.map { ($0.name, $0) })
 
         let expected = [
             "device_list",
-            "device_call",
-            "device_screen_snapshot",
+            "send_to_device",
             "device_send_file",
-            "handoff_to_device",
+            "device_screen_snapshot",
+            "device_screen_record",
+            "device_call",
             "delegate_to",
-            "relay_send_to_device",
-            "relay_list_inbox",
-            "relay_receive_item"
         ]
         for name in expected {
             XCTAssertNotNil(byName[name], "Missing macOS tool declaration: \(name)")
         }
 
+        let removed = [
+            "relay_send_to_device",
+            "relay_list_inbox",
+            "relay_receive_item",
+            "handoff_to_device",
+        ]
+        for name in removed {
+            XCTAssertNil(byName[name], "Removed legacy tool must NOT be declared to LLM: \(name)")
+        }
+
         XCTAssertEqual(byName["device_list"]?.needsApproval, false)
-        XCTAssertEqual(byName["handoff_to_device"]?.needsApproval, true)
+        XCTAssertEqual(byName["send_to_device"]?.needsApproval, true)
         XCTAssertEqual(byName["delegate_to"]?.needsApproval, true)
         XCTAssertEqual(byName["device_screen_snapshot"]?.needsApproval, true)
         XCTAssertEqual(byName["device_send_file"]?.needsApproval, true)
 
-        // Skill scope must allow all unified cross-device tools
-        let scope = DesktopSkillToolScope()
+        // delegate_to narrowed strictly to cloud only
+        let delegateSchema = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(XCTUnwrap(byName["delegate_to"]?.parametersJSON).utf8)) as? [String: Any]
+        )
+        let delegateProps = try XCTUnwrap(delegateSchema["properties"] as? [String: Any])
+        let targetSpec = try XCTUnwrap(delegateProps["target"] as? [String: Any])
+        XCTAssertEqual(targetSpec["enum"] as? [String], ["cloud"])
+
+        // device_call & device_send_file explicitly draw boundary against send_to_device
+        XCTAssertTrue(byName["device_call"]?.description.contains("send_to_device") == true)
+        XCTAssertTrue(byName["device_send_file"]?.description.contains("send_to_device") == true)
+
+        // Skill scope permits all converged cross-device tools and drops removed ones when constrained
+        var constrainedScope = DesktopSkillToolScope()
+        constrainedScope.apply(["workspace_file_read"])
         for name in expected {
-            XCTAssertTrue(scope.permits(name), "Skill scope should permit \(name)")
+            XCTAssertTrue(constrainedScope.permits(name), "Skill scope should permit \(name)")
+        }
+        for name in removed {
+            XCTAssertFalse(constrainedScope.permits(name), "Skill scope should not unconditionally permit removed \(name)")
         }
     }
 
@@ -125,7 +149,7 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertEqual(updatedConv.messages.last?.crossDeviceCard, resultCard)
         XCTAssertTrue(updatedConv.messages.last?.text.contains("延迟 28ms") == true)
 
-        // 2) Accept incoming handoff -> opens a NEW local conversation with source title & injected messages (not draft!)
+        // 2) Accept incoming handoff -> continues in CURRENT local conversation with one-line marker + persistent continuity (not new conversation or draft!)
         let handoff = DesktopUnifiedHandoffItem(
             id: "hoff-ios-1",
             sourceConversationId: "ios-conv-1",
@@ -144,22 +168,27 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         )
         var expired = handoff
         expired.expiresAtMs = 1
-        let expiredID = await workspace.startConversationFromHandoff(expired)
+        let expiredID = await workspace.continueFromHandoffInCurrentConversation(expired, autoGreet: false)
         XCTAssertNil(expiredID)
         XCTAssertEqual(workspace.selectedID, mainID)
 
-        let acceptedID = await workspace.startConversationFromHandoff(handoff)
-        let newConvID = try XCTUnwrap(acceptedID)
-        XCTAssertNotEqual(newConvID, mainID)
-        XCTAssertEqual(workspace.selectedID, newConvID)
-        XCTAssertTrue(workspace.draft.isEmpty, "Handoff must create a real context conversation rather than pasting into draft")
+        let acceptedID = await workspace.continueFromHandoffInCurrentConversation(handoff, autoGreet: false)
+        let targetConvID = try XCTUnwrap(acceptedID)
+        XCTAssertEqual(targetConvID, mainID)
+        XCTAssertEqual(workspace.selectedID, mainID)
+        XCTAssertTrue(workspace.draft.isEmpty)
 
-        let handedOff = try XCTUnwrap(workspace.conversations.first(where: { $0.id == newConvID }))
-        XCTAssertTrue(handedOff.title.hasPrefix("从 iPhone 18 Pro 接力"))
-        XCTAssertEqual(handedOff.messages.first?.crossDeviceCard?.kind, .handoff)
-        XCTAssertTrue(handedOff.messages.contains(where: { $0.role == .user && $0.text == "先把四个端对齐" }))
-        XCTAssertTrue(handedOff.messages.contains(where: { $0.role == .assistant && $0.text == "好的，已按合同拆出 P0 清单" }))
-        XCTAssertTrue(handedOff.messages.contains(where: { $0.text.contains("跑完单测并提交") }))
+        let handedOff = try XCTUnwrap(workspace.conversations.first(where: { $0.id == mainID }))
+        let marker = try XCTUnwrap(handedOff.messages.last?.crossDeviceCard)
+        XCTAssertEqual(marker.kind, .handoff)
+        XCTAssertEqual(marker.cardId, "handoff:continued:hoff-ios-1")
+        XCTAssertEqual(marker.status, .done)
+        XCTAssertEqual(marker.payload.direction, "in")
+        XCTAssertFalse(handedOff.messages.contains(where: { $0.role == .user && $0.text == "先把四个端对齐" }))
+        let record = try XCTUnwrap(workspace.activeContinuityContext(for: mainID))
+        XCTAssertEqual(record.continuityId, "handoff:hoff-ios-1")
+        XCTAssertEqual(record.pendingTask, "跑完单测并提交")
+        XCTAssertEqual(record.recentMessages.count, 2)
     }
 
     func testCrossDevicePrivacyGatesCoverAliasesAndRemoteScreenArguments() {
@@ -340,19 +369,23 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         var delegateCalls = 0
         let convId = UUID().uuidString.lowercased()
 
-        let handoffOut = await store.executeRelayAgentTool(
-            name: CrossDeviceToolNames.handoffToDevice,
-            argumentsJSON: #"{"deviceId":"ios-1","pendingTask":"继续处理"}"#,
-            conversationId: convId,
-            handoffProvider: { _, _ -> CrossDeviceHandoffCreateRequest? in
-                historyReads += 1
-                return nil
-            }
+        store.pairedDevicesCapabilities = [
+            .init(deviceId: "ios-1", deviceName: "iPhone 18 Pro", platform: "ios", protocol: "v2", appVersion: "2.9.0", tools: [], consent: [:], live: true, updatedAtMs: 1_000)
+        ]
+        store.activeConversationRecentContextProvider = { _, _ in
+            historyReads += 1
+            return []
+        }
+
+        let sendOut = await store.executeRelayAgentTool(
+            name: DesktopCrossDevicePhase2ToolNames.sendToDevice,
+            argumentsJSON: #"{"deviceId":"ios-1","message":"帮我查一下日程","includeContext":true}"#,
+            conversationId: convId
         )
-        let handoffObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(handoffOut.utf8)) as? [String: Any])
-        XCTAssertEqual(handoffObj["ok"] as? Bool, false)
-        XCTAssertEqual(handoffObj["status"] as? String, "pending_confirmation")
-        XCTAssertEqual(handoffObj["error"] as? String, "egress_authorization_required")
+        let sendObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(sendOut.utf8)) as? [String: Any])
+        XCTAssertEqual(sendObj["ok"] as? Bool, false)
+        XCTAssertEqual(sendObj["status"] as? String, "pending_confirmation")
+        XCTAssertEqual(sendObj["error"] as? String, "egress_authorization_required")
 
         let delegateOut = await store.executeRelayAgentTool(
             name: CrossDeviceToolNames.delegateTo,
@@ -375,14 +408,15 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
             argumentsJSON: #"{"deviceId":"other-mac","tool":"mac_run_task","arguments":{"task":"整理笔记"}}"#,
             conversationId: convId)
         XCTAssertTrue(directTask.contains("egress_authorization_required"))
-        var localRuns = 0
-        _ = await store.executeRelayAgentTool(name: CrossDeviceToolNames.delegateTo,
+
+        // delegate_to now strictly rejects target="mac"
+        let macDelegateOut = await store.executeRelayAgentTool(name: CrossDeviceToolNames.delegateTo,
             argumentsJSON: #"{"target":"mac","task":"在本机整理"}"#, conversationId: convId,
             delegateExecutor: { _, _, _ in
-                localRuns += 1
+                XCTFail("delegate_to must reject target=mac")
                 return .success((status: .done, summary: "ok", detailText: "ok", attachments: []))
             })
-        XCTAssertEqual(localRuns, 1)
+        XCTAssertTrue(macDelegateOut.contains("invalid_args"))
 
         // Authorized delegate_to succeeds once for matching conversation and target
         let approvedOut = await store.executeRelayAgentTool(
@@ -405,8 +439,8 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertEqual(delegateCalls, 1)
     }
 
-    func testH01MacReturnResultRejectsForgedTargetAndRequiresStoredOrigin() async throws {
-        let suite = "test.h01.mac.return.\(UUID().uuidString)"
+    func testRemovedLegacyCrossDeviceToolsRejectedByExecutor() async throws {
+        let suite = "test.h01.mac.removed.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
@@ -415,55 +449,339 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
             searchSettings: DesktopSearchSettings(defaults: defaults),
             defaults: defaults
         )
-        let convUUID = UUID()
-        let convId = convUUID.uuidString.lowercased()
-        var historyReads = 0
+        let convId = UUID().uuidString.lowercased()
+        for legacy in [
+            CrossDeviceToolNames.handoffToDevice,
+            CrossDeviceToolNames.relaySendToDevice,
+            CrossDeviceToolNames.relayListInbox,
+            CrossDeviceToolNames.relayReceiveItem,
+        ] {
+            let out = await store.executeRelayAgentTool(name: legacy, argumentsJSON: "{}", conversationId: convId)
+            XCTAssertTrue(out.contains("unsupported_tool"), "Legacy tool \(legacy) must return unsupported_tool")
+        }
+    }
 
-        // Without a stored origin pointer, return_result is rejected even if model passes deviceId
-        let noOriginOut = await store.executeRelayAgentTool(
-            name: CrossDeviceToolNames.handoffToDevice,
-            argumentsJSON: #"{"kind":"return_result","deviceId":"attacker-device","targetConversationId":"attacker-conv"}"#,
-            conversationId: convId,
-            handoffProvider: { _, _ -> CrossDeviceHandoffCreateRequest? in
-                historyReads += 1
-                return nil
-            },
-            egressAuthorization: CrossDeviceEgressAuthorization(
-                name: CrossDeviceToolNames.handoffToDevice, arguments: #"{"kind":"return_result","deviceId":"attacker-device","targetConversationId":"attacker-conv"}"#, conversationId: convId,
-                target: "attacker-device",
-                targetConversationId: "attacker-conv"
-            )
-        )
-        XCTAssertTrue(noOriginOut.contains("missing_origin"))
-        XCTAssertEqual(historyReads, 0)
+    // MARK: - Device Manual Rename (`PATCH /v2/devices/{deviceId}`)
 
-        // With stored origin pointer, authorization for wrong target is rejected before history read
-        DesktopHandoffSourcePointer.save(
-            DesktopHandoffSourcePointer(
-                sourceDeviceId: "ios-origin",
-                sourceDeviceName: "iPhone",
-                sourceConversationId: "ios-conv-7",
-                handoffId: "h-1",
-                acceptedAtMs: 1_000
-            ),
-            for: convUUID,
-            defaults: defaults
+    func testRenameDeviceSendsPatchUpdatesLocalStateAndTriggersRefresh() async throws {
+        final class Recorder: @unchecked Sendable {
+            var requests: [(method: String, path: String, auth: String?, body: [String: Any]?)] = []
+            var failCapabilitiesRefresh = false
+            var latestDeviceName = "M261DB"
+        }
+        let recorder = Recorder()
+
+        let suite = "test.xdev.rename.mac.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = DesktopCloudSelfStore(
+            settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            autoStartDeviceToolLoop: false
         )
-        let wrongAuthOut = await store.executeRelayAgentTool(
-            name: CrossDeviceToolNames.handoffToDevice,
-            argumentsJSON: #"{"kind":"return_result","deviceId":"attacker-device","targetConversationId":"attacker-conv"}"#,
-            conversationId: convId,
-            handoffProvider: { _, _ -> CrossDeviceHandoffCreateRequest? in
-                historyReads += 1
-                return nil
-            },
-            egressAuthorization: CrossDeviceEgressAuthorization(
-                name: CrossDeviceToolNames.handoffToDevice, arguments: #"{"kind":"return_result","deviceId":"attacker-device","targetConversationId":"attacker-conv"}"#, conversationId: convId,
-                target: "attacker-device",
-                targetConversationId: "attacker-conv"
+        store.pairedDevicesCapabilities = [
+            DesktopCloudClient.PairedDeviceCapabilitiesSnapshot(
+                deviceId: "android-xiaomi-1",
+                deviceName: "M261DB",
+                platform: "android",
+                protocol: "device-tool/1",
+                appVersion: "2.9.0",
+                tools: ["screen.snapshot"],
+                consent: [:],
+                live: true,
+                updatedAtMs: 1_765_000_000_000
             )
+        ]
+
+        DeviceRenameStubURLProtocol.setHandler { request, bodyData in
+            let method = request.httpMethod ?? ""
+            let path = request.url?.path ?? ""
+            let auth = request.value(forHTTPHeaderField: "Authorization")
+            let bodyObj = bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            recorder.requests.append((method, path, auth, bodyObj))
+
+            if method == "PATCH", path == "/v2/devices/android-xiaomi-1" {
+                let requestedName = (bodyObj?["name"] as? String) ?? ""
+                recorder.latestDeviceName = requestedName
+                let resp = #"{"ok":true,"deviceId":"android-xiaomi-1","name":"\#(requestedName)"}"#
+                return (200, Data(resp.utf8))
+            }
+            if method == "GET", path == "/v2/devices/capabilities" {
+                if recorder.failCapabilitiesRefresh {
+                    return (500, Data(#"{"error":"transient"}"#.utf8))
+                }
+                let list = """
+                [
+                  {
+                    "deviceId": "android-xiaomi-1",
+                    "deviceName": "\(recorder.latestDeviceName)",
+                    "platform": "android",
+                    "protocol": "device-tool/1",
+                    "appVersion": "2.9.0",
+                    "tools": ["screen.snapshot"],
+                    "consent": {},
+                    "live": true,
+                    "updatedAtMs": 1765000002000
+                  }
+                ]
+                """
+                return (200, Data(list.utf8))
+            }
+            return (404, Data())
+        }
+        defer { DeviceRenameStubURLProtocol.setHandler(nil) }
+
+        store.client = DesktopCloudClient(
+            addrs: ["127.0.0.1"],
+            port: 47_821,
+            fingerprint: "test-fp",
+            token: "test-token",
+            protocolClasses: [DeviceRenameStubURLProtocol.self]
         )
-        XCTAssertTrue(wrongAuthOut.contains("egress_authorization_required"))
-        XCTAssertEqual(historyReads, 0)
+
+        let result = await store.renameDevice(deviceId: "android-xiaomi-1", name: "  Xiaomi 18 \n")
+        XCTAssertTrue(result.ok)
+        XCTAssertEqual(result.name, "Xiaomi 18")
+        XCTAssertNil(result.errorMessage)
+        XCTAssertEqual(store.pairedDevicesCapabilities.first?.deviceName, "Xiaomi 18")
+        XCTAssertEqual(store.pairedDeviceListEntries.first?.name, "Xiaomi 18")
+
+        XCTAssertEqual(recorder.requests.count, 2)
+        XCTAssertEqual(recorder.requests[0].method, "PATCH")
+        XCTAssertEqual(recorder.requests[0].path, "/v2/devices/android-xiaomi-1")
+        XCTAssertEqual(recorder.requests[0].auth, "Bearer test-token")
+        XCTAssertEqual(recorder.requests[0].body?["name"] as? String, "Xiaomi 18")
+        XCTAssertEqual(recorder.requests[1].method, "GET")
+        XCTAssertEqual(recorder.requests[1].path, "/v2/devices/capabilities")
+
+        // Even if the follow-up capabilities refresh fails transiently, the optimistic local rename remains intact.
+        recorder.failCapabilitiesRefresh = true
+        let second = await store.renameDevice(deviceId: "android-xiaomi-1", name: "小米 18 备用机")
+        XCTAssertTrue(second.ok)
+        XCTAssertEqual(store.pairedDevicesCapabilities.first?.deviceName, "小米 18 备用机")
+    }
+
+    func testRenameDeviceValidationAndFriendlyChineseErrors() async {
+        final class Counter: @unchecked Sendable {
+            var requestCount = 0
+            var nextStatus = 500
+            var nextBody = #"{"error":"internal_raw_code","detail":"stack"}"#
+        }
+        let counter = Counter()
+
+        let suite = "test.xdev.rename.err.mac.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = DesktopCloudSelfStore(
+            settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            autoStartDeviceToolLoop: false
+        )
+
+        // 1) Unpaired client
+        let unpaired = await store.renameDevice(deviceId: "dev-1", name: "OPPO Find X9 Ultra")
+        XCTAssertFalse(unpaired.ok)
+        XCTAssertEqual(unpaired.errorMessage, "请先连接 Amber 云端后再重命名设备")
+
+        DeviceRenameStubURLProtocol.setHandler { _, _ in
+            counter.requestCount += 1
+            return (counter.nextStatus, Data(counter.nextBody.utf8))
+        }
+        defer { DeviceRenameStubURLProtocol.setHandler(nil) }
+
+        store.client = DesktopCloudClient(
+            addrs: ["127.0.0.1"],
+            port: 47_821,
+            fingerprint: "test-fp",
+            token: "test-token",
+            protocolClasses: [DeviceRenameStubURLProtocol.self]
+        )
+
+        // 2) Blank / over-64 rejected locally without network round-trip
+        let blank = await store.renameDevice(deviceId: "dev-1", name: "   \t ")
+        XCTAssertFalse(blank.ok)
+        XCTAssertEqual(blank.errorMessage, "设备名称需为 1 到 64 个字符")
+        let tooLong = await store.renameDevice(deviceId: "dev-1", name: String(repeating: "B", count: 65))
+        XCTAssertFalse(tooLong.ok)
+        XCTAssertEqual(tooLong.errorMessage, "设备名称需为 1 到 64 个字符")
+        XCTAssertEqual(counter.requestCount, 0)
+
+        // 3) 500 raw JSON error -> concise Chinese message without HTTP status or JSON
+        let serverErr = await store.renameDevice(deviceId: "dev-1", name: "OPPO Find X9 Ultra")
+        XCTAssertFalse(serverErr.ok)
+        let serverMsg = serverErr.errorMessage ?? ""
+        XCTAssertFalse(serverMsg.isEmpty)
+        XCTAssertFalse(serverMsg.contains("500"))
+        XCTAssertFalse(serverMsg.contains("HTTP"))
+        XCTAssertFalse(serverMsg.contains("{"))
+        XCTAssertFalse(serverMsg.contains("internal_raw_code"))
+
+        // 4) 404 -> concise Chinese message without HTTP status or JSON
+        counter.nextStatus = 404
+        counter.nextBody = #"{"error":"not_found"}"#
+        let notFoundErr = await store.renameDevice(deviceId: "dev-1", name: "OPPO Find X9 Ultra")
+        XCTAssertFalse(notFoundErr.ok)
+        let notFoundMsg = notFoundErr.errorMessage ?? ""
+        XCTAssertFalse(notFoundMsg.isEmpty)
+        XCTAssertFalse(notFoundMsg.contains("404"))
+        XCTAssertFalse(notFoundMsg.contains("not_found"))
+    }
+
+    // MARK: - §1 Online Device Three-State Presence (`在线` / `待机 · 推送可达` / `离线`)
+
+    func testThreeStateDevicePresenceDecodingSortingAndDisplay() throws {
+        let json = """
+        [
+          {
+            "deviceId": "offline-new",
+            "deviceName": "旧安卓",
+            "platform": "android",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": [],
+            "consent": {},
+            "live": false,
+            "updatedAtMs": 5000
+          },
+          {
+            "deviceId": "standby-old",
+            "deviceName": "iPhone 17",
+            "platform": "ios",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": ["device_status"],
+            "consent": {"deviceStatus": true},
+            "live": false,
+            "pushReachable": true,
+            "updatedAtMs": 2000
+          },
+          {
+            "deviceId": "online-old",
+            "deviceName": "MacBook Air",
+            "platform": "macos",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": ["screen.snapshot"],
+            "consent": {},
+            "live": true,
+            "pushReachable": false,
+            "updatedAtMs": 1000
+          },
+          {
+            "deviceId": "standby-new",
+            "deviceName": "iPhone 18 Pro",
+            "platform": "ios",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": ["device_status"],
+            "consent": {"deviceStatus": true},
+            "live": false,
+            "pushReachable": true,
+            "updatedAtMs": 4000
+          },
+          {
+            "deviceId": "online-new",
+            "deviceName": "Mac Studio",
+            "platform": "macos",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": ["screen.snapshot"],
+            "consent": {},
+            "live": true,
+            "pushReachable": true,
+            "updatedAtMs": 3000
+          },
+          {
+            "deviceId": "offline-old",
+            "deviceName": "离线平板",
+            "platform": "harmony",
+            "protocol": "device-tool/1",
+            "appVersion": "2.9.0",
+            "tools": [],
+            "consent": {},
+            "live": false,
+            "pushReachable": false,
+            "updatedAtMs": 1500
+          }
+        ]
+        """
+        let snapshots = try JSONDecoder().decode([DesktopCloudClient.PairedDeviceCapabilitiesSnapshot].self, from: Data(json.utf8))
+        XCTAssertEqual(snapshots.first(where: { $0.deviceId == "offline-new" })?.pushReachable, false)
+        XCTAssertEqual(snapshots.first(where: { $0.deviceId == "standby-new" })?.pushReachable, true)
+
+        let suite = "test.xdev.standby.mac.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = DesktopCloudSelfStore(
+            settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            autoStartDeviceToolLoop: false
+        )
+        store.pairedDevicesCapabilities = snapshots
+
+        let entries = store.pairedDeviceListEntries
+        XCTAssertEqual(
+            entries.map(\.deviceId),
+            ["online-new", "online-old", "standby-new", "standby-old", "offline-new", "offline-old"]
+        )
+        XCTAssertEqual(entries[0].presenceState, .online)
+        XCTAssertEqual(entries[0].statusDisplayText, "在线")
+        XCTAssertEqual(entries[2].presenceState, .standby)
+        XCTAssertEqual(entries[2].statusDisplayText, "待机 · 推送可达")
+        XCTAssertEqual(entries[4].presenceState, .offline)
+        XCTAssertEqual(entries[4].statusDisplayText, "离线")
+    }
+}
+
+private final class DeviceRenameStubURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handler: (@Sendable (URLRequest, Data?) -> (Int, Data))?
+
+    static func setHandler(_ next: (@Sendable (URLRequest, Data?) -> (Int, Data))?) {
+        lock.lock()
+        handler = next
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let currentHandler: ((URLRequest, Data?) -> (Int, Data))?
+        Self.lock.lock()
+        currentHandler = Self.handler
+        Self.lock.unlock()
+
+        let bodyData = request.httpBody ?? Self.readBodyStream(request.httpBodyStream)
+        let (status, data) = currentHandler?(request, bodyData) ?? (404, Data())
+        let response = HTTPURLResponse(
+            url: request.url ?? URL(string: "https://127.0.0.1:47821")!,
+            statusCode: status,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+
+    private static func readBodyStream(_ stream: InputStream?) -> Data? {
+        guard let stream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let read = stream.read(&buffer, maxLength: buffer.count)
+            if read <= 0 { break }
+            data.append(buffer, count: read)
+        }
+        return data.isEmpty ? nil : data
     }
 }

@@ -150,32 +150,49 @@ struct DesktopToolApprovalCard: View {
                     .padding(.top, 8)
                     .disabled(decided)
                 } else {
+                    let humanTitle = DesktopToolHumanDetailFormatter.humanTitle(for: approval.name, arguments: approval.arguments)
+                    let humanReason = DesktopToolHumanDetailFormatter.sanitizeApprovalText(
+                        approval.reason,
+                        fallbackTitle: "请核对以下操作内容后允许或拒绝。"
+                    )
+                    let detailItems = DesktopToolHumanDetailFormatter.humanDetailItems(for: approval.name, arguments: approval.arguments)
                     HStack(spacing: 8) {
                         DesktopPulse()
                         Text("等待你批准").font(.system(size: 14, weight: .semibold)).foregroundStyle(DesktopTheme.ink)
-                        Text(approval.name).font(.system(size: 12, design: .monospaced)).foregroundStyle(DesktopTheme.inkTertiary)
+                        Text(humanTitle).font(.system(size: 12.5, weight: .medium)).foregroundStyle(DesktopTheme.inkSecondary)
                             .lineLimit(1)
                         Spacer(minLength: 8)
-                        Button("查看完整调用") { detailsPresented = true }
+                        Button("查看详情") { detailsPresented = true }
                             .buttonStyle(.desktopActionPill)
                             .popover(isPresented: $detailsPresented) { details(approval) }
                     }
                     .padding(.bottom, 6)
-                    Text(approval.reason).font(.system(size: 14)).foregroundStyle(DesktopTheme.inkSecondary)
+                    Text(humanReason).font(.system(size: 13.5)).foregroundStyle(DesktopTheme.inkSecondary)
                         .lineSpacing(4).lineLimit(3)
                         .padding(.leading, 14)
-                        .padding(.bottom, 12)
-                    ScrollView {
-                        Text(approval.arguments).font(.system(size: 12, design: .monospaced)).foregroundStyle(DesktopTheme.ink)
-                            .lineSpacing(2).textSelection(.enabled)
-                            .padding(.horizontal, 12).padding(.vertical, 10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(maxHeight: 112)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .background(DesktopTheme.paper, in: RoundedRectangle(cornerRadius: 8))
+                        .padding(.bottom, detailItems.isEmpty ? 4 : 10)
+                    if !detailItems.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(detailItems.enumerated()), id: \.offset) { _, item in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text(item.label)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(DesktopTheme.inkTertiary)
+                                        .frame(minWidth: 56, alignment: .leading)
+                                    Text(item.value)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(DesktopTheme.ink)
+                                        .lineLimit(3)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 10)
+                        .background(DesktopTheme.paper, in: RoundedRectangle(cornerRadius: 8))
                         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.hairline))
                         .padding(.leading, 14)
+                    }
                     HStack(spacing: 8) {
                         // Turn on auto-approval straight from the prompt, then approve this call. Not for calls that always ask.
                         if !DesktopToolRegistry.alwaysAsks(approval.name) { Menu {
@@ -249,23 +266,44 @@ struct DesktopToolApprovalCard: View {
     }
 
     private func details(_ approval: DesktopToolApproval) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let humanTitle = DesktopToolHumanDetailFormatter.humanTitle(for: approval.name, arguments: approval.arguments)
+        let humanReason = DesktopToolHumanDetailFormatter.sanitizeApprovalText(
+            approval.reason,
+            fallbackTitle: "请核对以下操作内容后允许或拒绝。"
+        )
+        let detailItems = DesktopToolHumanDetailFormatter.humanDetailItems(for: approval.name, arguments: approval.arguments)
+        return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(approval.name).font(DesktopTheme.serif(size: 17, weight: .semibold)).lineLimit(1)
+                Text(humanTitle).font(DesktopTheme.serif(size: 17, weight: .semibold)).lineLimit(1)
                 Spacer()
                 Button("完成") { detailsPresented = false }
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(approval.reason).font(.system(size: 14)).foregroundStyle(DesktopTheme.inkSecondary).lineSpacing(4)
-                    Text(approval.arguments).font(.system(size: 12, design: .monospaced))
-                        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(humanReason).font(.system(size: 13.5)).foregroundStyle(DesktopTheme.inkSecondary).lineSpacing(4)
+                    if !detailItems.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(Array(detailItems.enumerated()), id: \.offset) { _, item in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.label)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(DesktopTheme.inkTertiary)
+                                    Text(item.value)
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(DesktopTheme.ink)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 8))
+                    }
                 }
                 .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(20).frame(width: 540, height: 340)
+        .padding(20).frame(width: 480, height: 300)
     }
 }
 

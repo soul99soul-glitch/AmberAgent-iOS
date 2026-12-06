@@ -54,23 +54,73 @@ final class ChatDynamicToolLifecycle {
     ) async -> ChatToolRuntimeResult {
         let toolName = pending.toolCall.toolName
 
-        // H-01: Local chat model suggestions for `handoff_to_device` / `delegate_to`
-        // must always require explicit host confirmation stating target & scope before
-        // reading local history, uploading attachments, or emitting delegation text.
+        let isOrchestratedChild: Bool
+        if let cid = pending.conversationId, let svc = runtime.orchestrationToolService {
+            isOrchestratedChild = await svc.isOrchestratedChild(conversationId: cid)
+        } else {
+            isOrchestratedChild = false
+        }
+
+        // H-01: Local chat model suggestions for `handoff_to_device` / `delegate_to` / `device_call(mac_run_task)`
+        // always require host-issued scoped egress authorization before reading local history or emitting data.
+        // In Full Autonomous mode inside a normal user turn targeting a paired device, the host issues and consumes
+        // that authorization automatically without prompting; Cautious, Standard, SubAgent, and unpaired targets still prompt.
         if CrossDeviceToolNames.isEgressTool(toolName, arguments: pending.toolCall.input) {
-            guard let request = runtime.egressApprovalRequest(for: pending.toolCall, conversationId: pending.conversationId?.toHexDashString()) else {
+            let convHex = pending.conversationId?.toHexDashString()
+            guard let request = runtime.egressApprovalRequest(for: pending.toolCall, conversationId: convHex) else {
+                let fallbackOutput = toolName == CrossDeviceToolNames.sendToDevice
+                    ? IOSRelayToolService.unresolvedSendTargetErrorJSON(arguments: pending.toolCall.input)
+                    : IOSWorkspaceStore.json(["ok": false, "message": "请先选择可用的目标端，再发起发送。"])
                 return .completed(runtime.messagesByFinishingToolCall(pending.toolCall,
-                    outputText: IOSWorkspaceStore.json(["ok": false, "message": "请先选择可用的接力或委派目标，再发起发送。"]),
+                    outputText: fallbackOutput,
                     in: pending.baseMessages))
+            }
+            if runtime.shouldAutoApproveCrossDeviceTool(
+                toolName: toolName,
+                arguments: pending.toolCall.input,
+                conversationId: convHex,
+                isOrchestratedChild: isOrchestratedChild
+            ), let grant = request.egressAuthorization {
+                let output = await runtime.dispatchAdvancedToolCall(
+                    pending.toolCall,
+                    providerSetting: pending.providerSetting,
+                    params: pending.params,
+                    runId: pending.runId,
+                    conversationId: pending.conversationId,
+                    baseMessages: pending.baseMessages,
+                    nestedTools: nestedTools,
+                    toolExposureBridge: toolExposureBridge,
+                    phoneControlOverride: pending.phoneControl,
+                    egressAuthorization: grant
+                )
+                if let image = CrossDeviceToolNames.imageOutputURL(toolName, output: output) {
+                    return .completed(runtime.messagesByFinishingToolCall(
+                        pending.toolCall,
+                        outputParts: [UIMessagePart.Text(text: output, metadata: nil), UIMessagePart.Image(url: image, metadata: nil)],
+                        in: pending.baseMessages
+                    ))
+                }
+                return .completed(runtime.messagesByFinishingToolCall(
+                    pending.toolCall,
+                    outputText: output,
+                    in: pending.baseMessages,
+                    conversationId: pending.conversationId
+                ))
             }
             return .waitingForApproval(.mcp(request))
         }
 
-        if !runtime.effectiveHighRiskAutoApproveEnabled,
-           CrossDeviceToolNames.requiresSingleApproval(toolName, arguments: pending.toolCall.input),
-           let request = ChatToolApprovalRequestBuilder.extensionMutation(
-               for: pending.toolCall, reason: "请确认这一次跨设备看屏、录屏或发送文件的操作。"
+        if CrossDeviceToolNames.requiresSingleApproval(toolName, arguments: pending.toolCall.input),
+           !runtime.shouldAutoApproveCrossDeviceTool(
+               toolName: toolName,
+               arguments: pending.toolCall.input,
+               conversationId: pending.conversationId?.toHexDashString(),
+               isOrchestratedChild: isOrchestratedChild
            ) {
+            let request = runtime.crossDeviceSingleApprovalRequest(
+                for: pending.toolCall,
+                conversationId: pending.conversationId?.toHexDashString()
+            )
             return .waitingForApproval(.mcp(request))
         }
 

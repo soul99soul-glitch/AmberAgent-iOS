@@ -466,14 +466,100 @@ actor DesktopCloudClient {
         var tools: [String]
         var consent: [String: Bool]
         var live: Bool
+        var pushReachable: Bool = false
         var updatedAtMs: Int64
         var toolSpecs: [DesktopDeviceToolSpec]? = nil
         var lanAccel: DesktopLanAccelDescriptor? = nil
+
+        init(
+            deviceId: String,
+            deviceName: String,
+            platform: String,
+            protocol: String,
+            appVersion: String,
+            tools: [String],
+            consent: [String: Bool],
+            live: Bool,
+            pushReachable: Bool = false,
+            updatedAtMs: Int64,
+            toolSpecs: [DesktopDeviceToolSpec]? = nil,
+            lanAccel: DesktopLanAccelDescriptor? = nil
+        ) {
+            self.deviceId = deviceId
+            self.deviceName = deviceName
+            self.platform = platform
+            self.protocol = `protocol`
+            self.appVersion = appVersion
+            self.tools = tools
+            self.consent = consent
+            self.live = live
+            self.pushReachable = pushReachable
+            self.updatedAtMs = updatedAtMs
+            self.toolSpecs = toolSpecs
+            self.lanAccel = lanAccel
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case deviceId, deviceName, platform, `protocol`, appVersion, tools, consent, live, pushReachable, updatedAtMs, toolSpecs, lanAccel
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            deviceId = try c.decode(String.self, forKey: .deviceId)
+            deviceName = try c.decode(String.self, forKey: .deviceName)
+            platform = try c.decode(String.self, forKey: .platform)
+            `protocol` = try c.decode(String.self, forKey: .protocol)
+            appVersion = try c.decode(String.self, forKey: .appVersion)
+            tools = try c.decode([String].self, forKey: .tools)
+            consent = try c.decode([String: Bool].self, forKey: .consent)
+            live = try c.decode(Bool.self, forKey: .live)
+            pushReachable = try c.decodeIfPresent(Bool.self, forKey: .pushReachable) ?? false
+            updatedAtMs = try c.decode(Int64.self, forKey: .updatedAtMs)
+            toolSpecs = try c.decodeIfPresent([DesktopDeviceToolSpec].self, forKey: .toolSpecs)
+            lanAccel = try c.decodeIfPresent(DesktopLanAccelDescriptor.self, forKey: .lanAccel)
+        }
+
         var id: String { deviceId }
     }
 
+    struct DeviceRenameRequest: Codable, Equatable, Sendable {
+        var name: String
+    }
+
+    struct DeviceRenameResponse: Codable, Equatable, Sendable {
+        var ok: Bool
+        var deviceId: String
+        var name: String
+    }
+
+    static let maxDeviceNameLength = 64
+
     func fetchDeviceCapabilities() async throws -> [PairedDeviceCapabilitiesSnapshot] {
         try decode(await send("GET", "/v2/devices/capabilities"))
+    }
+
+    func renameDevice(deviceId: String, name: String) async throws -> DeviceRenameResponse {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= Self.maxDeviceNameLength else {
+            throw DesktopCloudError.server("设备名称需为 1 到 64 个字符")
+        }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encodedId = deviceId.addingPercentEncoding(withAllowedCharacters: allowed) ?? deviceId
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let body = try encoder.encode(DeviceRenameRequest(name: trimmed))
+        let (status, data) = try await sendRaw("PATCH", "/v2/devices/\(encodedId)", rawBody: body)
+        if (200..<300).contains(status) {
+            let decoded: DeviceRenameResponse = try decode(data)
+            guard decoded.ok else {
+                throw DesktopCloudError.server("重命名设备失败，请稍后重试")
+            }
+            return decoded
+        }
+        if let mapped = Self.responseError(status: status, data: data) {
+            throw mapped
+        }
+        throw DesktopCloudError.invalidResponse
     }
 
     // MARK: - Phase 2 Cross-Device Endpoints

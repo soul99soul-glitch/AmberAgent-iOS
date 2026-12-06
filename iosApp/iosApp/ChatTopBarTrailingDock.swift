@@ -248,17 +248,12 @@ struct ChatTopBarTrailingDock: View {
 
     @ViewBuilder
     private var dockButtonContent: some View {
+        let diameter = ChatTopBarLayout.toolbarButtonDiameter
         if case .dewdrop(.clipboard) = state {
-            PasteButton(payloadType: String.self) { strings in
-                onPasteClipboard(strings)
-            }
-            .labelStyle(.iconOnly)
-            .buttonBorderShape(.circle)
-            .tint(symbolTint)
-            .frame(width: ChatTopBarLayout.toolbarButtonDiameter,
-                   height: ChatTopBarLayout.toolbarButtonDiameter)
+            clipboardButton
+            .frame(width: diameter, height: diameter)
             .clipShape(Circle())
-            .modifier(ChatTopBarDockGlass(tint: dockTint))
+            .modifier(ChatTopBarDockGlass(tint: dockTint, diameter: diameter))
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Circle())
             .accessibilityLabel(accessibilityLabel)
@@ -271,13 +266,13 @@ struct ChatTopBarTrailingDock: View {
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(symbolTint)
                     .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
-                    .frame(width: ChatTopBarLayout.toolbarButtonDiameter,
-                           height: ChatTopBarLayout.toolbarButtonDiameter)
-                    .modifier(ChatTopBarDockGlass(tint: dockTint))
+                    .frame(width: diameter, height: diameter)
+                    .modifier(ChatTopBarDockGlass(tint: dockTint, diameter: diameter))
                     .overlay {
                         if isApprovalPulseActive {
                             Circle()
                                 .stroke(AmberTheme.accent.opacity(0.52), lineWidth: 1.5)
+                                .frame(width: diameter, height: diameter)
                                 .phaseAnimator([false, true]) { content, phase in
                                     content
                                         .scaleEffect(phase ? 1.12 : 0.92)
@@ -292,6 +287,7 @@ struct ChatTopBarTrailingDock: View {
                                 .stroke(AmberTheme.accent, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
                                 .rotationEffect(.degrees(-90))
                                 .padding(1.5)
+                                .frame(width: diameter, height: diameter)
                                 .allowsHitTesting(false)
                         }
                     }
@@ -302,6 +298,23 @@ struct ChatTopBarTrailingDock: View {
             .accessibilityLabel(accessibilityLabel)
             .accessibilityHint(accessibilityHint)
             .accessibilityIdentifier("topbar-dock")
+        }
+    }
+
+    @ViewBuilder
+    private var clipboardButton: some View {
+        let button = PasteButton(payloadType: String.self) { strings in
+            onPasteClipboard(strings)
+        }
+        .labelStyle(.iconOnly)
+        .buttonBorderShape(.circle)
+        if #available(iOS 26.0, *) {
+            button
+                .buttonStyle(.plain)
+                .tint(.clear)
+                .foregroundStyle(symbolTint)
+        } else {
+            button.tint(symbolTint)
         }
     }
 
@@ -435,21 +448,17 @@ struct ChatTopBarTrailingDock: View {
 
 private struct ChatTopBarDockGlass: ViewModifier {
     var tint: Color? = nil
+    var diameter: CGFloat = ChatTopBarLayout.toolbarButtonDiameter
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-                .background(.ultraThinMaterial, in: Circle())
-                .background((tint ?? AmberTheme.glass).opacity(tint == nil ? 0.16 : 0.14), in: Circle())
-                .glassEffect(.regular.interactive(), in: Circle())
-                .overlay {
-                    Circle()
-                        .strokeBorder((tint ?? AmberTheme.border).opacity(0.32), lineWidth: 0.5)
-                        .allowsHitTesting(false)
-                }
+                .frame(width: diameter, height: diameter)
+                .glassEffect(.clear.interactive(), in: Circle())
         } else {
             content
+                .frame(width: diameter, height: diameter)
                 .background(Circle().fill(.ultraThinMaterial))
                 .overlay {
                     if let tint {

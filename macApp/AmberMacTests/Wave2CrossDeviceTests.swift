@@ -237,11 +237,12 @@ final class Wave2CrossDeviceTests: XCTestCase {
             expiresAtMs: nowMs + 1_800_000
         )
 
-        let startedID = await workspace.startConversationFromCheckpoint(checkpoint)
+        let startedID = await workspace.continueFromCheckpointInCurrentConversation(checkpoint, autoGreet: false)
         let convID = try XCTUnwrap(startedID)
         let record = try XCTUnwrap(workspace.continuityContext(for: convID))
         XCTAssertEqual(record.sourceDeviceName, "iPhone 18")
-        XCTAssertFalse(record.injectedIntoModel)
+        XCTAssertEqual(record.continuityId, "checkpoint:ios-1:ios-conv-1:\(nowMs)")
+        XCTAssertFalse(record.autoGreeted)
 
         let config = try XCTUnwrap(settings.selectedProvider)
         let nextTurnHistory = [
@@ -259,11 +260,12 @@ final class Wave2CrossDeviceTests: XCTestCase {
         XCTAssertTrue(injectedText.contains("memoryRev=18, soulRev=4"))
         XCTAssertLessThanOrEqual(injectedText.count, DesktopContinuityPromptBuilder.maxBlockChars)
 
-        // Marking consumed prevents duplicate injection on subsequent turns
-        workspace.markContinuityContextInjected(for: convID)
-        XCTAssertNil(workspace.pendingContinuityContext(for: convID))
-        let preparedAgain = try workspace.requestMessages(nextTurnHistory, conversationID: convID, configuration: config)
-        XCTAssertFalse(preparedAgain.contains { $0.text.contains("<cross-device-continuity>") })
+        // Continuity stays active across every subsequent turn; compact mode caps at 800 chars.
+        XCTAssertNotNil(workspace.activeContinuityContext(for: convID))
+        let compactBlock = DesktopContinuityPromptBuilder.renderContextBlock(record: record, compact: true)
+        XCTAssertLessThanOrEqual(compactBlock.count, DesktopContinuityPromptBuilder.compactBlockChars)
+        XCTAssertTrue(compactBlock.contains("iPhone 18"))
+        XCTAssertTrue(compactBlock.contains("</cross-device-continuity>"))
     }
 
     func testPlanADeviceEventsCursorAndPeerCheckpointVisibility() async throws {

@@ -15,7 +15,7 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
             guard let store = self?.workspace?.cloudSelf else { return }
             guard NSApp.isActive else { return }
             store.updateSSEDeviceState(active: true)
-            if store.sseState != .connected {
+            if store.sseState != .connected || !store.deviceEventsSupported {
                 store.startForegroundCrossDeviceInboxPolling()
             }
             _ = await store.reportLiveDevicePresence(foregroundState: "active")
@@ -65,6 +65,38 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
                   let toolID = info["toolID"] as? String else { return }
             await workspace.agentTasks.decideFromNotification(runID: runID, toolID: toolID,
                 allow: action == DesktopNotificationAction.approve)
+            return
+        }
+        if info["crossDeviceType"] as? String == "handoff" {
+            openMainWindow?()
+            NSApp.activate(ignoringOtherApps: true)
+            if let workspace {
+                await workspace.waitUntilLoaded()
+                workspace.activeSurface = .chat
+                workspace.cloudDialoguePresented = false
+                if let handoffId = info["handoffId"] as? String,
+                   !handoffId.isEmpty,
+                   info["handoffKind"] as? String != "return_result",
+                   let store = workspace.cloudSelf {
+                    if let existing = store.unifiedIncomingHandoffs.first(where: { $0.id == handoffId }) {
+                        if existing.isUnifiedRoundtrip {
+                            _ = await workspace.ingestCrossDeviceRoundtripMessage(existing, switchToChatSurface: true)
+                        } else {
+                            _ = await workspace.continueFromHandoffInCurrentConversation(existing, autoGreet: true, switchToChatSurface: true)
+                        }
+                    } else if let client = store.activeCloudClient,
+                              let items = try? await client.fetchUnifiedHandoffs(),
+                              let fetched = items.first(where: { $0.id == handoffId }) {
+                        if fetched.isUnifiedRoundtrip {
+                            _ = await workspace.ingestCrossDeviceRoundtripMessage(fetched, switchToChatSurface: true)
+                        } else {
+                            _ = await workspace.continueFromHandoffInCurrentConversation(fetched, autoGreet: true, switchToChatSurface: true)
+                        }
+                    } else {
+                        await store.refreshIncomingHandoffs()
+                    }
+                }
+            }
             return
         }
         guard let id = info["conversationID"] as? String,

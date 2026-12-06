@@ -142,6 +142,8 @@ import CryptoKit
             }
             return !context.isSpecialistBot || declaration.name != "agent_soul_update"
         }
+        // §4.1: Hard-strip cross-device messaging tools during incoming roundtrip turns while preserving local tools.
+        declarations = DesktopToolRegistry.filteredDeclarationsForRoundtrip(declarations, roundtripId: context.roundtripId)
         // D-lite: augment `device_call` description with every online device's toolSpecs.
         if !context.onlineDevicesForToolSpecs.isEmpty,
            let idx = declarations.firstIndex(where: { $0.name == CrossDeviceToolNames.deviceCall }) {
@@ -154,6 +156,7 @@ import CryptoKit
         let exposure = IosToolExposureBridge(tools: tools)
         if context.executeVoiceCall != nil { exposure.exposeToolNames(names: [VoiceCallTool.name]) }
         if context.toolsEnabled {
+            let isRoundtripTurn = context.roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             var residentTools = ["agent_soul_get", DesktopMessageReactionTool.toolName,
                                  DesktopCurrentTime.toolName,
                                  DesktopPersonalTodoTools.addToolName,
@@ -167,11 +170,10 @@ import CryptoKit
                                  CrossDeviceToolNames.deviceScreenSnapshot,
                                  DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
                                  CrossDeviceToolNames.deviceSendFile,
-                                 CrossDeviceToolNames.handoffToDevice,
-                                 CrossDeviceToolNames.delegateTo,
-                                 CrossDeviceToolNames.relaySendToDevice,
-                                 CrossDeviceToolNames.relayListInbox,
-                                 CrossDeviceToolNames.relayReceiveItem]
+                                 CrossDeviceToolNames.delegateTo]
+            if !isRoundtripTurn {
+                residentTools.append(DesktopCrossDevicePhase2ToolNames.sendToDevice)
+            }
             if !context.isSpecialistBot {
                 residentTools.append("ask_user")
                 residentTools.append("agent_soul_update")
@@ -220,7 +222,9 @@ import CryptoKit
                     executeBotTool: context.executeBotTool, applyLocalReaction: context.applyLocalReaction,
                     executeTodoTool: context.executeTodoTool, executeNoteTool: context.executeNoteTool,
                     executeVoiceCall: context.executeVoiceCall, executeRelayTool: context.executeRelayTool,
-                    resolveEgressTarget: context.resolveEgressTarget)
+                    resolveEgressTarget: context.resolveEgressTarget,
+                    currentPairedDeviceIDs: context.currentPairedDeviceIDs,
+                    roundtripId: context.roundtripId)
                 if scheduling { executor.scheduler = scheduler }
                 let sink = DesktopEngineTranscript(input: input, responseID: responseID, generation: generation)
                 let ledger = DesktopEngineLedger(tasks: tasks, runID: id)
@@ -611,6 +615,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
     @MainActor private var pendingEgress: (callId: String, grant: CrossDeviceEgressAuthorization)?
     let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?
+    let currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)?
+    let roundtripId: String?
     /// Only for conversation runs; nil makes `schedule_*` unavailable even if a model names them.
     weak var scheduler: DesktopScheduler?
 
@@ -625,9 +631,6 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         VoiceCallTool.name,
         CrossDeviceToolNames.deviceList,
         CrossDeviceToolNames.deviceCall,
-        "relay_send_to_device",
-        "relay_list_inbox",
-        "relay_receive_item",
         DesktopBotCollaborationConstants.botCreateToolName,
         DesktopBotCollaborationConstants.botListToolName,
         DesktopBotCollaborationConstants.botSendMessageToolName
@@ -645,7 +648,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)? = nil,
         executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil,
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
-        resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))? = nil) {
+        resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))? = nil,
+        currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)? = nil,
+        roundtripId: String? = nil) {
         self.approvalPolicy = approvalPolicy
         self.isSpecialistBot = isSpecialistBot
         self.relayHop = relayHop
@@ -656,6 +661,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         self.executeVoiceCall = executeVoiceCall
         self.executeRelayTool = executeRelayTool
         self.resolveEgressTarget = resolveEgressTarget
+        self.currentPairedDeviceIDs = currentPairedDeviceIDs
+        self.roundtripId = roundtripId
         self.runID = runID; self.owner = owner; self.tasks = tasks; self.files = files
         self.knowledge = knowledge; self.mcp = mcp; self.declarations = declarations
         self.exposure = exposure; self.sourceMessageIDs = sourceMessageIDs
@@ -671,6 +678,10 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
 
     func execute(tool: UIMessagePart.Tool, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
         guard !Task.isCancelled else { return .denied("任务已取消，工具未执行。") }
+        if roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+           DesktopCrossDevicePhase2ToolNames.roundtripBlockedToolNames.contains(tool.toolName) {
+            return .denied("本轮为跨端来信自动回复，结果会由系统自动带回原对话，无需再次跨端发送。")
+        }
         guard scopeLock.withLock({ skillScope.permits(tool.toolName) }) else {
             return .denied("此工具不在本次已加载技能的allowed-tools范围内，尚未执行。")
         }
@@ -707,13 +718,36 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
         )
         let singleApproval = DesktopCrossDevicePhase2ToolNames.requiresSingleApproval(tool.toolName, arguments: tool.input)
-        let localDelegation = tool.toolName == CrossDeviceToolNames.delegateTo
-            && DesktopCloudSelfStore.delegateTarget(tool.input) == "mac"
-        let egressApproval = !localDelegation && CrossDeviceToolNames.isEgressTool(tool.toolName, arguments: tool.input)
+        let egressApproval = DesktopCrossDevicePhase2ToolNames.isEgressTool(tool.toolName, arguments: tool.input)
         let approval = singleApproval || egressApproval || ((effect == .sideEffect || effect == .idempotent)
-            && !Self.approvalFreeResidentTools.contains(tool.toolName) && !localDelegation)
-        let autoApproved = approval && !singleApproval && !egressApproval
-            ? await MainActor.run { tasks.autoApproves(tool.toolName, policy: policy) } : false
+            && !Self.approvalFreeResidentTools.contains(tool.toolName))
+        let autoApproveHighRiskEnabled = await MainActor.run { tasks.autoApproveHighRisk }
+        let isFullAutonomousInteractive = policy == nil && autoApproveHighRiskEnabled
+        var resolvedEgressForAutoApprove: (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?)? = nil
+        var allowCrossDeviceUnattended = false
+        if approval && (singleApproval || egressApproval) && isFullAutonomousInteractive {
+            if egressApproval {
+                resolvedEgressForAutoApprove = await MainActor.run {
+                    resolveEgressTarget?(tool.toolName, tool.input)
+                }
+            }
+            allowCrossDeviceUnattended = DesktopToolRegistry.shouldAutoApproveCrossDeviceTool(
+                name: tool.toolName,
+                arguments: tool.input,
+                isFullAutonomousInteractive: isFullAutonomousInteractive,
+                pairedDeviceIDs: await MainActor.run { currentPairedDeviceIDs?() ?? [] },
+                resolvedTargetDeviceId: resolvedEgressForAutoApprove?.deviceId,
+                resolvedTargetConversationId: resolvedEgressForAutoApprove?.targetConversationId
+            )
+        }
+        let autoApproved: Bool
+        if allowCrossDeviceUnattended {
+            autoApproved = true
+        } else if approval && !singleApproval && !egressApproval {
+            autoApproved = await MainActor.run { tasks.autoApproves(tool.toolName, policy: policy) }
+        } else {
+            autoApproved = false
+        }
         if approval, autoApproved, policy != nil {
             let callID = tool.toolCallId
             if let record = try? await tasks.journal.change(runID, {
@@ -721,6 +755,24 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             }) { await tasks.publish(record) }
         }
         var approvedEgressAuthorization: CrossDeviceEgressAuthorization? = nil
+        if egressApproval && allowCrossDeviceUnattended {
+            // H-01 outbound gate stays intact: still bind a one-use host authorization to exact conversation/target/args.
+            guard let grant = CrossDeviceEgressAuthorization(
+                name: tool.toolName,
+                arguments: tool.input,
+                conversationId: owner.uuidString.lowercased(),
+                target: resolvedEgressForAutoApprove?.deviceId,
+                targetConversationId: resolvedEgressForAutoApprove?.targetConversationId,
+                pairingDeviceId: resolvedEgressForAutoApprove?.pairingDeviceId
+            ) else {
+                if tool.toolName == DesktopCrossDevicePhase2ToolNames.sendToDevice, let executeRelayTool {
+                    // Target unresolved (multiple devices or unknown deviceId): return friendly paired-device list with zero egress.
+                    return .filled(await executeRelayTool(tool.toolName, tool.input, nil))
+                }
+                return .failed("请先选择可用的目标设备，再发起发送。")
+            }
+            approvedEgressAuthorization = grant
+        }
         if approval, !autoApproved {
             if let decision = await tasks.decision(runID: runID, toolID: tool.toolCallId) {
                 if !decision { return .denied("用户拒绝了这一次工具调用。") }
@@ -741,9 +793,15 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     guard let grant = CrossDeviceEgressAuthorization(
                         name: tool.toolName, arguments: tool.input, conversationId: owner.uuidString.lowercased(),
                         target: resolved?.deviceId, targetConversationId: resolved?.targetConversationId, pairingDeviceId: resolved?.pairingDeviceId
-                    ) else { return .failed("请先选择可用的接力或委派目标，再发起发送。") }
+                    ) else {
+                        if tool.toolName == DesktopCrossDevicePhase2ToolNames.sendToDevice, let executeRelayTool {
+                            // Target unresolved (multiple devices or unknown deviceId): return friendly paired-device list with zero egress.
+                            return .filled(await executeRelayTool(tool.toolName, tool.input, nil))
+                        }
+                        return .failed("请先选择可用的目标设备，再发起发送。")
+                    }
                     await MainActor.run { pendingEgress = (tool.toolCallId, grant) }
-                    approvalReason = CrossDeviceToolNames.egressApprovalReason(
+                    approvalReason = DesktopCrossDevicePhase2ToolNames.egressApprovalReason(
                         for: tool.toolName,
                         arguments: tool.input,
                         targetDeviceName: resolved?.displayName

@@ -22,6 +22,25 @@ struct ChatLocalTaskFollowup: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Metadata carried on a B-side task slot triggered by an incoming unified cross-device roundtrip message.
+struct ChatRoundtripReplyContext: Equatable, Sendable {
+    let roundtripId: String
+    let sourceDeviceName: String
+    var continuity: PendingCrossDeviceContinuityContext? = nil
+
+    static let excludedToolNames: Set<String> = [
+        CrossDeviceToolNames.sendToDevice,
+        CrossDeviceToolNames.handoffToDevice,
+        CrossDeviceToolNames.relaySendToDevice
+    ]
+
+    var systemPrompt: String {
+        let cleanDevice = sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let device = cleanDevice.isEmpty ? "另一台设备" : cleanDevice
+        return "[internal:cross_device_roundtrip] 本条用户消息由用户从「\(device)」跨端发来。请正常思考、按需使用本机工具并给出最终答复；你的最终回复会由系统自动带回「\(device)」的原对话，本轮无需也不应手动发回。"
+    }
+}
+
 /// Per-task isolation slot within a conversation (`ChatConversationRun`).
 /// Each task owns its own `ChatKernelRunHost`, baseline transcript, generated message IDs,
 /// anchor position in `state.messages`; follow-ups live in the conversation queue.
@@ -73,6 +92,10 @@ final class ChatAsyncTaskSlot {
     let params: TextGenerationParams
     let toolExposureBridge: IosToolExposureBridge?
     let recipeCatalogSnapshot: IOSDynamicToolCatalogSnapshot?
+    let transientInternalUserPrompt: String?
+    let suppressTools: Bool
+    let handoffAutoGreetKey: (conversationId: String, continuityId: String)?
+    let roundtripReplyContext: ChatRoundtripReplyContext?
 
     /// Conversation messages up to `anchorUserMessageId`, excluding in-flight outputs of other concurrent tasks.
     var baselineMessages: [UIMessage]
@@ -205,7 +228,11 @@ final class ChatAsyncTaskSlot {
         params: TextGenerationParams,
         toolExposureBridge: IosToolExposureBridge?,
         recipeCatalogSnapshot: IOSDynamicToolCatalogSnapshot?,
-        baselineMessages: [UIMessage]
+        baselineMessages: [UIMessage],
+        transientInternalUserPrompt: String? = nil,
+        suppressTools: Bool = false,
+        handoffAutoGreetKey: (conversationId: String, continuityId: String)? = nil,
+        roundtripReplyContext: ChatRoundtripReplyContext? = nil
     ) {
         self.slotId = slotId
         self.runId = slotId
@@ -220,6 +247,10 @@ final class ChatAsyncTaskSlot {
         self.baselineMessages = baselineMessages
         self.baselineMessageIds = Set(baselineMessages.map { ChatMessageProjector.messageId(for: $0) })
         self.currentTranscript = baselineMessages
+        self.transientInternalUserPrompt = transientInternalUserPrompt
+        self.suppressTools = suppressTools
+        self.handoffAutoGreetKey = handoffAutoGreetKey
+        self.roundtripReplyContext = roundtripReplyContext
     }
 }
 
@@ -674,7 +705,12 @@ extension ChatViewModel {
             uploadMessages: slot.baselineMessages,
             toolExposureBridge: slot.toolExposureBridge,
             recipeCatalogSnapshot: slot.recipeCatalogSnapshot,
-            phoneControlUserInitiated: slot.phoneControlUserInitiated
+            phoneControlUserInitiated: slot.phoneControlUserInitiated,
+            transientInternalUserPrompt: slot.transientInternalUserPrompt,
+            suppressTools: slot.suppressTools,
+            excludedToolNames: slot.roundtripReplyContext != nil ? ChatRoundtripReplyContext.excludedToolNames : [],
+            crossDeviceRoundtripSystemPrompt: slot.roundtripReplyContext?.systemPrompt,
+            crossDeviceRoundtripContinuity: slot.roundtripReplyContext?.continuity
         )
         if let actualRunId = host.currentRunId, !actualRunId.isEmpty {
             ChatBotCollaborationRunner.shared.rebindQueuedTurn(from: slot.runId, to: actualRunId)
@@ -741,6 +777,7 @@ extension ChatViewModel {
         scheduleTerminalHostRelease(for: slot, in: run)
         refreshLiveTaskMessageIds(in: run)
         runActivityRevision &+= 1
+        notifyConversationMayBeIdleForReturnResult(run.state.conversationId)
         dequeueNextPendingTasksIfPossible()
     }
 
@@ -823,6 +860,7 @@ extension ChatViewModel {
         }
         for run in runRegistry.allRuns {
             _ = reconcileOrphanSteerQueueIfIdle(state: run.state)
+            notifyConversationMayBeIdleForReturnResult(run.state.conversationId)
         }
         return interruptedRunIds
     }

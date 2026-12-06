@@ -15,12 +15,16 @@ enum DesktopNotificationAction {
 
     static func approvalIdentifier(runID: UUID) -> String { "amber.approval." + runID.uuidString.lowercased() }
 
-    /// Body text for an approval prompt: tool name plus a whitespace-collapsed argument excerpt (≤ 120 characters).
+    /// Body text for an approval prompt in plain human language (no raw tool name or raw JSON).
     static func approvalBody(_ approval: DesktopToolApproval) -> String {
-        let collapsed = approval.arguments.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        let excerpt = collapsed.count > 120 ? String(collapsed.prefix(119)) + "…" : collapsed
+        let title = DesktopToolHumanDetailFormatter.humanTitle(for: approval.name, arguments: approval.arguments)
         let risk = DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3 ? "（高风险，请打开 Amber 核对后批准）" : ""
-        return "工具：\(approval.name)\(risk)" + (excerpt.isEmpty || excerpt == "{}" ? "" : "\n参数：\(excerpt)")
+        let details = DesktopToolHumanDetailFormatter.humanDetailItems(for: approval.name, arguments: approval.arguments)
+            .prefix(2)
+            .map { "\($0.label)：\($0.value)" }
+            .joined(separator: " · ")
+        let excerpt = details.count > 120 ? String(details.prefix(119)) + "…" : details
+        return "\(title)\(risk)" + (excerpt.isEmpty ? "" : "\n\(excerpt)")
     }
 }
 
@@ -237,12 +241,29 @@ extension DesktopScheduleRunRecord {
     }
 
     @discardableResult
-    func notifyCrossDeviceHandoff(handoffId: String, sourceDeviceName: String, isReturnResult: Bool) async -> Bool {
+    func notifyCrossDeviceHandoff(
+        handoffId: String,
+        sourceDeviceName: String,
+        isReturnResult: Bool,
+        autoReturn: Bool = false
+    ) async -> Bool {
         let safeName = sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "另一台设备" : sourceDeviceName
+        let title: String
+        let body: String
+        if isReturnResult {
+            title = "来自 \(safeName) 的回复"
+            body = "已带回原对话，点击查看"
+        } else if autoReturn {
+            title = "来自 \(safeName) 的消息"
+            body = "点击查看并自动回复"
+        } else {
+            title = "来自 \(safeName) 的对话接力"
+            body = "点击继续对话"
+        }
         return await deliver(
             identifier: "amber.xdev.handoff." + handoffId,
-            title: "来自 \(safeName) 的对话接力",
-            body: isReturnResult ? "对方已返回处理结果，点击查看" : "点击继续对话",
+            title: title,
+            body: body,
             userInfo: [
                 "crossDeviceType": "handoff",
                 "handoffId": handoffId,

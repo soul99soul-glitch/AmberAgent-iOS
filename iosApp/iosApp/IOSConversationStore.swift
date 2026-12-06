@@ -1182,6 +1182,10 @@ final class IOSConversationStore {
         let deletedConversationKeys = ([id] + descendants).map { $0.toHexDashString() }
         recapGenerator.invalidate(conversationIDs: deletedConversationKeys)
         interactionStore.removeConversations(Set(deletedConversationKeys))
+        for deletedKey in deletedConversationKeys {
+            IOSCrossDeviceContinuityStore.shared.remove(for: deletedKey)
+            IOSHandoffOriginStore.remove(for: deletedKey)
+        }
         await clearIntelligentUIDrafts(for: Set(deletedConversationKeys))
         do {
             for deletedID in [id] + descendants {

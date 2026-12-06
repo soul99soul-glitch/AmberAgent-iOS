@@ -92,7 +92,11 @@ extension DesktopCloudSelfStore {
                 await self.refreshPeerSessionCheckpoints()
                 if self.cloudFeatureAvailability.crossDeviceInboxSupported {
                     _ = await self.pollCrossDeviceInboxOnce()
+                } else {
+                    await self.refreshPendingCrossDeviceApprovals()
+                    await self.refreshIncomingHandoffs()
                 }
+                await self.activeRoundtripResumeHandler?()
             }
         }
     }
@@ -105,9 +109,16 @@ extension DesktopCloudSelfStore {
             phase2FeatureAvailability.sseSupported = true
             sseFallbackTimerTask?.cancel()
             sseFallbackTimerTask = nil
-            stopForegroundCrossDeviceInboxPolling()
+            if deviceEventsSupported {
+                stopForegroundCrossDeviceInboxPolling()
+            } else if NSApp?.isActive == true {
+                startForegroundCrossDeviceInboxPolling()
+            }
             deviceToolLoop?.setSSEConnected(true)
             macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.5)
+            Task { @MainActor [weak self] in
+                await self?.activeRoundtripResumeHandler?()
+            }
         case .unsupported404:
             phase2FeatureAvailability.sseSupported = false
             sseFallbackTimerTask?.cancel()
@@ -178,7 +189,10 @@ extension DesktopCloudSelfStore {
                     createdAt: item.createdAtMs,
                     payload: CrossDeviceCardPayload(
                         requestId: item.id,
-                        actionSummary: item.question ?? item.detail,
+                        actionSummary: DesktopToolHumanDetailFormatter.sanitizeApprovalText(
+                            item.question ?? item.detail,
+                            fallbackTitle: DesktopToolHumanDetailFormatter.humanTitle(for: item.toolName, arguments: "{}")
+                        ),
                         riskLevel: item.riskLevel,
                         expiresAt: item.expiresAtMs,
                         requiresLocalApproval: item.requiresLocalApproval
@@ -212,69 +226,39 @@ extension DesktopCloudSelfStore {
             }
 
         case "handoff.created":
-            guard let item = try? decoder.decode(DesktopUnifiedHandoffItem.self, from: payloadData) else { return }
+            // Cloud SSE can carry only an ID. Fetch the full, target-filtered record.
+            guard (payloadAny as? [String: Any])?["expiresAtMs"] is NSNumber,
+                  let item = try? decoder.decode(DesktopUnifiedHandoffItem.self, from: payloadData) else {
+                await refreshIncomingHandoffs()
+                return
+            }
             if item.isReturnResult {
-                if let handler = activeReturnResultHandoffHandler, await handler(item) {
-                    _ = await dismissUnifiedIncomingHandoff(id: item.id)
-                }
-                if NSApp?.isActive != true {
-                    _ = await notifications?.notifyCrossDeviceHandoff(
-                        handoffId: item.id,
-                        sourceDeviceName: item.sourceDeviceName,
-                        isReturnResult: true
-                    )
-                }
+                _ = await receiveReturnResultHandoff(item, notifyIfInactive: true)
                 return
             }
             handoffRefreshGeneration += 1
-            unifiedIncomingHandoffs = CrossDeviceInboxDeduplicator.mergeByID(
-                incoming: [item],
-                existing: unifiedIncomingHandoffs,
-                orderBy: { $0.createdAtMs > $1.createdAtMs }
-            )
-            let legacy = HandoffItem(
-                id: item.id,
-                conversationId: item.sourceConversationId ?? item.conversationId ?? "",
-                host: item.host,
-                title: item.title,
-                summary: item.summary,
-                recentMessages: item.resolvedMessages.map { HandoffRecentMessage(role: $0.role, text: $0.text) },
-                sourceDeviceId: item.sourceDeviceId,
-                sourceDeviceName: item.sourceDeviceName,
-                sourcePlatform: item.sourcePlatform,
-                targetDeviceId: item.targetDeviceId,
-                createdAtMs: item.createdAtMs,
-                expiresAtMs: item.expiresAtMs,
-                continuity: item.continuity
-            )
-            incomingHandoffs = CrossDeviceInboxDeduplicator.mergeByKey(
-                incoming: [legacy],
-                existing: incomingHandoffs,
-                key: \.id,
-                orderBy: { $0.createdAtMs > $1.createdAtMs }
-            )
-            let card = CrossDeviceCard(
-                kind: .handoff,
-                cardId: "handoff:in:\(item.id)",
-                sourceDeviceId: item.sourceDeviceId,
-                sourceDeviceName: item.sourceDeviceName,
-                title: item.title?.isEmpty == false ? item.title! : "来自 \(item.sourceDeviceName) 的对话",
-                status: .pending,
-                createdAt: item.createdAtMs,
-                payload: CrossDeviceCardPayload(
-                    summary: item.summary,
-                    handoffId: item.id,
-                    direction: "in",
-                    messageCount: item.resolvedMessages.count,
-                    pendingTask: item.pendingTask
+            if await autoAcceptIncomingHandoff(item) {
+                incomingHandoffs.removeAll { $0.id == item.id }
+                unifiedIncomingHandoffs.removeAll { $0.id == item.id }
+            } else {
+                unifiedIncomingHandoffs = CrossDeviceInboxDeduplicator.mergeByID(
+                    incoming: [item],
+                    existing: unifiedIncomingHandoffs,
+                    orderBy: { $0.createdAtMs > $1.createdAtMs }
                 )
-            )
-            _ = await activeCrossDeviceCardInserter?(card, nil)
+                incomingHandoffs = CrossDeviceInboxDeduplicator.mergeByKey(
+                    incoming: [item.legacyDisplayItem],
+                    existing: incomingHandoffs,
+                    key: \.id,
+                    orderBy: { $0.createdAtMs > $1.createdAtMs }
+                )
+            }
             if NSApp?.isActive != true {
                 _ = await notifications?.notifyCrossDeviceHandoff(
                     handoffId: item.id,
                     sourceDeviceName: item.sourceDeviceName,
-                    isReturnResult: false
+                    isReturnResult: false,
+                    autoReturn: item.autoReturn
                 )
             }
 
@@ -283,9 +267,11 @@ extension DesktopCloudSelfStore {
             handoffRefreshGeneration += 1
             incomingHandoffs.removeAll { $0.id == deleted.id }
             unifiedIncomingHandoffs.removeAll { $0.id == deleted.id }
+            removePendingReturnResultHandoff(id: deleted.id)
 
         case "relay.created":
-            guard let item = try? decoder.decode(RelayItemMetadata.self, from: payloadData) else { return }
+            guard let item = try? decoder.decode(RelayItemMetadata.self, from: payloadData),
+                  item.textPreview != CrossDeviceRoundtripAttachment.relayText else { return }
             relayInboxItems = CrossDeviceInboxDeduplicator.mergeByKey(
                 incoming: [item],
                 existing: relayInboxItems,
@@ -441,6 +427,44 @@ extension DesktopCloudSelfStore {
                 result: result, conversationId: owner.conversationId, now: now
             )
         }
+        if let inserter = activeRemoteAssistantMessageInserter {
+            let sourceName = owner.deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "另一台设备"
+                : owner.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            var body = DesktopToolHumanDetailFormatter.humanTextFromDeviceCallResult(
+                receipt.result,
+                errorMessage: receipt.resolvedErrorMessage,
+                tool: owner.tool,
+                sourceDeviceName: sourceName
+            )
+            var images: [DesktopMessageImage] = []
+            var fileLines: [String] = []
+            if let attachments = CrossDeviceCardAttachment.deviceCallAttachments(from: receipt.result?.objectValue) {
+                for att in attachments {
+                    var resolvedPath = att.localPath
+                    if (resolvedPath?.isEmpty ?? true), let relayId = att.relayId, !relayId.isEmpty,
+                       let client = activeCloudClient,
+                       let item = try? await client.getRelayItem(id: relayId) {
+                        let data = item.dataBase64.flatMap { Data(base64Encoded: $0) } ?? item.text.map { Data($0.utf8) }
+                        if let data, !data.isEmpty {
+                            let path = Self.persistCrossDeviceMedia(data: data, mimeType: item.mimeType, preferredName: att.name)
+                            if !path.isEmpty { resolvedPath = path }
+                        }
+                    }
+                    if att.mimeType.lowercased().hasPrefix("image/"), let path = resolvedPath, !path.isEmpty {
+                        images.append(DesktopMessageImage(url: path, name: att.name, title: att.name))
+                    } else if let path = resolvedPath, !path.isEmpty {
+                        fileLines.append(Self.crossDeviceFileReference(name: att.name, path: path))
+                    } else {
+                        fileLines.append("📎 \(att.name)")
+                    }
+                }
+            }
+            if !fileLines.isEmpty {
+                body = body.isEmpty ? fileLines.joined(separator: "\n") : "\(body)\n\n\(fileLines.joined(separator: "\n"))"
+            }
+            return await inserter("device_call:\(receipt.callId)", sourceName, body, images, owner.conversationId)
+        }
         return await activeCrossDeviceCardInserter?(owner.card(for: receipt, now: now), owner.conversationId) == true
     }
 
@@ -463,19 +487,26 @@ extension DesktopCloudSelfStore {
     // MARK: - §1 Phase 2 Handoff Creation (`kind`, `targetConversationId`)
 
     @discardableResult
-    func createPhase2ConversationHandoff(_ request: DesktopPhase2HandoffCreateRequest) async -> DesktopUnifiedHandoffItem? {
+    func createPhase2ConversationHandoff(
+        _ request: DesktopPhase2HandoffCreateRequest,
+        silentNotice: Bool = false
+    ) async -> DesktopUnifiedHandoffItem? {
         guard let client = activeCloudClient else {
-            notice = .init(text: "请先连接 Amber 云端后再发起接力", isError: true)
+            if !silentNotice {
+                notice = .init(text: "请先连接 Amber 云端后再发送", isError: true)
+            }
             return nil
         }
         do {
             let created = try await client.createPhase2Handoff(request)
             guard activeCloudClient === client else { return nil }
             cloudFeatureAvailability.handoffSupported = true
-            let msg = request.kind == DesktopHandoffKind.returnResult.rawValue
-                ? "已将处理结果带回原设备"
-                : "已发起对话接力，15 分钟内可在目标设备继续"
-            notice = .init(text: msg, isError: false)
+            if !silentNotice && !request.autoReturn && request.roundtripId == nil {
+                let msg = request.kind == DesktopHandoffKind.returnResult.rawValue
+                    ? "已将处理结果带回原设备"
+                    : "已发起对话接力，15 分钟内可在目标设备继续"
+                notice = .init(text: msg, isError: false)
+            }
             return created
         } catch DesktopCloudError.notFound {
             guard activeCloudClient === client else { return nil }
@@ -483,8 +514,8 @@ extension DesktopCloudSelfStore {
             return nil
         } catch {
             guard activeCloudClient === client else { return nil }
-            if !handleWave2Error(error, for: client) {
-                notice = .init(text: "暂时无法发起对话接力，请重试", isError: true)
+            if !handleWave2Error(error, for: client), !silentNotice {
+                notice = .init(text: "暂时无法发送到目标设备，请重试", isError: true)
             }
             return nil
         }

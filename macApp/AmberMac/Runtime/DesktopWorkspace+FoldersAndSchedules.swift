@@ -521,12 +521,14 @@ extension DesktopWorkspace {
         agentTasks.unattendedConversations[conversationID] = task.name
         gatewayReporter?.runStarted(runID: record.id, conversationID: conversationID, taskName: task.name)
         defer {
+            agentTasks.unattendedConversations[conversationID] = nil
             if scheduledRunConversationIDs.remove(conversationID) != nil {
                 scheduledGenerations[conversationID] = nil
+                scheduleReturnResultFlushIfIdle(for: conversationID)
+                _ = dispatchNextPendingRoundtripIfIdle(for: conversationID)
                 drainNextBotDispatch(for: conversationID)
             }
             scheduledRunTaskConversations[task.id] = nil
-            agentTasks.unattendedConversations[conversationID] = nil
             gatewayReporter?.runFinished(conversationID: conversationID, succeeded: record.status == .completed,
                 quiet: record.status == .completed && record.noteworthy == false)
         }
@@ -635,6 +637,11 @@ extension DesktopWorkspace {
         // The conversation is done: hand it back to the user before the (slow) summary call. The board keeps showing
         // the run until it returns.
         scheduledRunConversationIDs.remove(conversationID); scheduledGenerations[conversationID] = nil
+        agentTasks.unattendedConversations[conversationID] = nil
+        scheduleReturnResultFlushIfIdle(for: conversationID)
+        if !dispatchNextPendingRoundtripIfIdle(for: conversationID) {
+            dispatchPendingHandoffAutoGreetIfIdle(for: conversationID)
+        }
         // A watchtower run that found nothing new stays quiet on the board and in Notification Center: that is the
         // whole point of a page watcher, and it overrides the title model's judgement because it is factual.
         if record.status == .completed,

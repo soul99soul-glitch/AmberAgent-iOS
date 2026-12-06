@@ -199,7 +199,12 @@ final class ChatKernelRunHost {
         recipeCatalogSnapshot: IOSDynamicToolCatalogSnapshot? = nil,
         phoneControlUserInitiated: Bool = false,
         runId: String = UUID().uuidString,
-        externallyManagedBackgroundExecution: Bool = false
+        externallyManagedBackgroundExecution: Bool = false,
+        transientInternalUserPrompt: String? = nil,
+        suppressTools: Bool = false,
+        excludedToolNames: Set<String> = [],
+        crossDeviceRoundtripSystemPrompt: String? = nil,
+        crossDeviceRoundtripContinuity: PendingCrossDeviceContinuityContext? = nil
     ) {
         if isRunning {
             cancel()
@@ -251,6 +256,11 @@ final class ChatKernelRunHost {
             mcpEnabled: { [weak self] in self?.mcpEnabledForRun ?? false },
             bindings: bindings,
             fastFirstRound: bindings.isForegroundRouterRun(),
+            transientInternalUserPrompt: transientInternalUserPrompt,
+            suppressTools: suppressTools,
+            excludedToolNames: excludedToolNames,
+            crossDeviceRoundtripSystemPrompt: crossDeviceRoundtripSystemPrompt,
+            crossDeviceRoundtripContinuity: crossDeviceRoundtripContinuity,
             isCurrentRun: { [weak self] in self?.currentRunId == runId },
             onPreparedUpload: { [weak self] provider, effectiveParams, messages in
                 try self?.refreshBackgroundHandoff(
@@ -811,7 +821,9 @@ final class ChatKernelRunHost {
         honorKeepAliveLease: Bool = false
     ) -> Bool {
         if honorKeepAliveLease && bindings.hasLiveVoiceConsumer() { return false }
+        // This host owns the roundtrip terminal callback. The detached worker has no return address.
         guard !externallyManagedBackgroundExecution,
+              uploadPreparation?.crossDeviceRoundtripSystemPrompt == nil,
               let runId = currentRunId,
               cancelCause == nil,
               !didFinalizeTerminal,
@@ -915,6 +927,7 @@ final class ChatKernelRunHost {
     @discardableResult
     private func detachDurableResponse(runId: String) -> Bool {
         guard currentRunId == runId,
+              uploadPreparation?.crossDeviceRoundtripSystemPrompt == nil,
               cancelCause == nil,
               !didFinalizeTerminal,
               durableResponseSession?.canDetach(handoff: backgroundHandoff) == true,
@@ -1489,7 +1502,6 @@ final class ChatKernelRunHost {
             backgroundCoordinator.discardDurableResponse(runId: runId)
         }
         if terminalEvent == .generationCompleted {
-            uploadPreparation?.completeContinuity()
             backgroundExecution.updateProgress(
                 runId,
                 completed: reportsPhoneWorkProgress ? 0 : 4,

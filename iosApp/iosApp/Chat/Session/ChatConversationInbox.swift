@@ -306,6 +306,7 @@ extension ChatViewModel {
         if let run = runRegistry.run(for: conversationId) ?? (isCurrentConversation(conversationId) ? currentRun : nil) {
             settleBackgroundSteerQueue(in: run, runId: runId, succeeded: resolvedStatus == .completed)
         }
+        notifyConversationMayBeIdleForReturnResult(conversationId)
         await orchestrationToolService.notifyRunTerminal(
             conversationId: conversationId,
             runId: runId,

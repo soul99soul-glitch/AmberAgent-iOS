@@ -283,7 +283,8 @@ extension MacGatewayStore {
             await syncCloudMemoryIfNeeded(trigger: .foreground, observedRev: nil)
             _ = await syncCloudTodos()
             await refreshPendingCrossDeviceApprovals()
-            await refreshIncomingHandoffs()
+            await refreshIncomingHandoffs(allowAutoReply: true)
+            await resumePendingRoundtripsIfNeeded()
             await pollCloudDialogueCatchUp()
         }
     }

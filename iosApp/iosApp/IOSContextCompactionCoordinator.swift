@@ -117,6 +117,13 @@ final class IOSContextCompactionCoordinator {
         estimateTokens(messages)
     }
 
+    func hasCompletedCompaction(conversationId: KotlinUuid?) -> Bool {
+        guard let conversationId else { return false }
+        return store.load(conversationId: String(describing: conversationId)).contains {
+            $0.status == "completed" && !$0.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
     func timelineBoundaries(conversationId: KotlinUuid?, messages: [UIMessage]) -> [ChatContextCompactBoundary] {
         guard let conversationId else { return [] }
         let ids = Set(messages.map(Self.messageId))
