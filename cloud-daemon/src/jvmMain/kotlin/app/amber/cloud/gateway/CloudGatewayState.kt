@@ -607,7 +607,7 @@ class CloudGatewayState(
             return@withTicketLock PairResult.Forbidden("配对码无效或已过期，请重新运行 amber-cli pair")
         }
 
-        val displayName = (deviceName?.takeIf { it.isNotBlank() } ?: normalizedPlatform).take(64)
+        val displayName = sanitizeDeviceName(deviceName) ?: normalizedPlatform
         val tokenBytes = ByteArray(32).also { secureRandom.nextBytes(it) }
         val token = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes)
         val device = PairedDevice(
@@ -715,6 +715,57 @@ class CloudGatewayState(
         if (scheduleChanged) persistSchedules()
         recordAudit("unpair", mapOf("device" to target.id, "name" to target.name))
         return true
+    }
+
+    sealed interface CapabilitiesApplyOutcome {
+        data class Accepted(val device: PairedDevice, val snapshot: DeviceCapabilitiesSnapshot) : CapabilitiesApplyOutcome
+        data class Invalid(val error: String) : CapabilitiesApplyOutcome
+        data object Unauthorized : CapabilitiesApplyOutcome
+        data object StoreUnavailable : CapabilitiesApplyOutcome
+    }
+
+    /**
+     * Validates a device capabilities payload, atomically persists an updated display name
+     * into `devices.json` when a non-blank sanitized `deviceName` differs from the stored
+     * name, and commits the capabilities snapshot to [mailbox].
+     */
+    @Synchronized
+    internal fun applyDeviceCapabilities(
+        device: PairedDevice,
+        request: DeviceCapabilitiesRequest,
+        mailbox: DeviceToolMailbox = deviceToolMailbox,
+    ): CapabilitiesApplyOutcome {
+        val devices = try {
+            loadDevicesStrict()
+        } catch (_: Exception) {
+            return CapabilitiesApplyOutcome.StoreUnavailable
+        }
+        val existing = devices.firstOrNull { it.id == device.id && it.tokenHash == device.tokenHash }
+            ?: return CapabilitiesApplyOutcome.Unauthorized
+        val sanitizedName = sanitizeDeviceName(request.deviceName)
+        val nameChanged = sanitizedName != null && sanitizedName != existing.name
+        val effectiveDevice = if (nameChanged) existing.copy(name = sanitizedName) else existing
+        val prepared = mailbox.prepareCapabilities(effectiveDevice, request).getOrElse { err ->
+            return CapabilitiesApplyOutcome.Invalid(err.message ?: "invalid_capabilities_payload")
+        }
+        if (nameChanged) {
+            try {
+                saveDevicesStrict(devices.map { if (it.id == existing.id) effectiveDevice else it })
+            } catch (_: Exception) {
+                return CapabilitiesApplyOutcome.StoreUnavailable
+            }
+            recordAudit(
+                "device-name-updated",
+                mapOf(
+                    "device" to existing.id,
+                    "platform" to existing.platform,
+                    "previousName" to existing.name,
+                    "name" to effectiveDevice.name,
+                ),
+            )
+        }
+        val snapshot = mailbox.commitCapabilities(prepared)
+        return CapabilitiesApplyOutcome.Accepted(device = effectiveDevice, snapshot = snapshot)
     }
 
     @Synchronized
@@ -2646,9 +2697,37 @@ class CloudGatewayState(
     }
 
     companion object {
+        const val MAX_DEVICE_NAME_LENGTH = 64
         val VALID_PLATFORMS = setOf("ios", "android", "harmony", "macos", "linux")
         val NATIVE_PLATFORMS = setOf("ios", "android", "harmony", "macos")
         val VALID_SCHEDULE_RULES = setOf("once", "hourly", "daily", "weekdays", "weekly", "interval")
+
+        internal fun sanitizeDeviceName(raw: String?): String? {
+            if (raw == null) return null
+            val stripped = buildString(raw.length) {
+                var i = 0
+                while (i < raw.length) {
+                    val cp = raw.codePointAt(i)
+                    i += Character.charCount(cp)
+                    when {
+                        cp == '\r'.code || cp == '\n'.code || cp == '\t'.code || cp == 0x2028 || cp == 0x2029 -> append(' ')
+                        Character.isISOControl(cp) -> Unit
+                        else -> appendCodePoint(cp)
+                    }
+                }
+            }
+            val collapsed = stripped.trim().replace(Regex(" {2,}"), " ")
+            if (collapsed.isEmpty()) return null
+            val redacted = redactContinuityText(collapsed).trim()
+            if (redacted.isEmpty()) return null
+            return if (redacted.length <= MAX_DEVICE_NAME_LENGTH) {
+                redacted
+            } else if (Character.isHighSurrogate(redacted[MAX_DEVICE_NAME_LENGTH - 1])) {
+                redacted.substring(0, MAX_DEVICE_NAME_LENGTH - 1)
+            } else {
+                redacted.substring(0, MAX_DEVICE_NAME_LENGTH)
+            }
+        }
 
         fun nowEpochSeconds(): Double = System.currentTimeMillis() / 1000.0
 

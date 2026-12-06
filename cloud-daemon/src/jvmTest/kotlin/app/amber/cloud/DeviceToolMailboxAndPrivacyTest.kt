@@ -1247,4 +1247,248 @@ class DeviceToolMailboxAndPrivacyTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `PUT self capabilities refreshes paired device name across persistence, mailbox, status, device_list and handoff`() = testApplication {
+        val dir = Files.createTempDirectory("cap-device-name-refresh").toFile()
+        val fakeClockSec = AtomicLong(1_700_000_000L)
+        val kernel = CloudAgentKernel(dir, CloudModelClient { _, _ -> UIMessage.assistant("ok") }, masterSecretOverride = "secret-device-name")
+        val state = kernel.gatewayState
+        val oppo = state.pairDevice(state.issuePairingTicket(), "android", "PMA110") as CloudGatewayState.PairResult.Success
+        val xiaomi = state.pairDevice(state.issuePairingTicket(), "android", "M261DB") as CloudGatewayState.PairResult.Success
+        application { configureCloudGateway(state) }
+
+        try {
+            // 1. Invalid capabilities payload must NOT mutate stored device name
+            val badResp = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"wrong/1",
+                        "platform":"android",
+                        "deviceName":"OPPO Find X9 Ultra"
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.BadRequest, badResp.status)
+            assertEquals("PMA110", state.findDeviceById(oppo.deviceId)?.name)
+
+            // 2. Omitted deviceName keeps existing paired name
+            val noNameResp = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.8",
+                        "platform":"android",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, noNameResp.status)
+            assertEquals("PMA110", json.parseToJsonElement(noNameResp.bodyAsText()).jsonObject["deviceName"]?.jsonPrimitive?.content)
+            assertEquals("PMA110", state.findDeviceById(oppo.deviceId)?.name)
+            assertEquals("PMA110", state.deviceToolMailbox.capabilitiesOf(oppo.deviceId)?.deviceName)
+
+            // 3. Whitespace / control-only deviceName keeps existing paired name
+            val blankNameResp = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.8",
+                        "platform":"android",
+                        "deviceName":"   \r\n\t\u0000  ",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, blankNameResp.status)
+            assertEquals("PMA110", json.parseToJsonElement(blankNameResp.bodyAsText()).jsonObject["deviceName"]?.jsonPrimitive?.content)
+            assertEquals("PMA110", state.findDeviceById(oppo.deviceId)?.name)
+
+            // 4. Valid deviceName refreshes persisted store, mailbox, /v2/devices/capabilities, /v1/status, device_list, and handoff
+            val renameOppo = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.9",
+                        "platform":"android",
+                        "deviceName":"  OPPO\r\nFind\tX9\u0007 Ultra  ",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, renameOppo.status)
+            assertEquals(
+                "OPPO Find X9 Ultra",
+                json.parseToJsonElement(renameOppo.bodyAsText()).jsonObject["deviceName"]?.jsonPrimitive?.content,
+            )
+
+            val renameXiaomi = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(xiaomi.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.9",
+                        "platform":"android",
+                        "deviceName":"Xiaomi 18",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, renameXiaomi.status)
+            assertEquals(
+                "Xiaomi 18",
+                json.parseToJsonElement(renameXiaomi.bodyAsText()).jsonObject["deviceName"]?.jsonPrimitive?.content,
+            )
+
+            // Persisted in devices.json (including fresh CloudGatewayState reload from disk)
+            assertEquals("OPPO Find X9 Ultra", state.findDeviceById(oppo.deviceId)?.name)
+            assertEquals("Xiaomi 18", state.findDeviceById(xiaomi.deviceId)?.name)
+            val reloaded = CloudGatewayState(dir, clockEpochSeconds = { fakeClockSec.get().toDouble() })
+            try {
+                assertEquals("OPPO Find X9 Ultra", reloaded.findDeviceById(oppo.deviceId)?.name)
+                assertEquals("Xiaomi 18", reloaded.findDeviceById(xiaomi.deviceId)?.name)
+            } finally {
+                reloaded.close()
+            }
+
+            // Reflected in DeviceToolMailbox & GET /v2/devices/capabilities
+            assertEquals("OPPO Find X9 Ultra", state.deviceToolMailbox.capabilitiesOf(oppo.deviceId)?.deviceName)
+            assertEquals("Xiaomi 18", state.deviceToolMailbox.capabilitiesOf(xiaomi.deviceId)?.deviceName)
+            val capsResp = client.get("/v2/devices/capabilities") { bearerAuth(oppo.token) }
+            assertEquals(HttpStatusCode.OK, capsResp.status)
+            val capsById = json.parseToJsonElement(capsResp.bodyAsText()).jsonArray.associate { el ->
+                val obj = el.jsonObject
+                obj["deviceId"]!!.jsonPrimitive.content to obj["deviceName"]!!.jsonPrimitive.content
+            }
+            assertEquals("OPPO Find X9 Ultra", capsById[oppo.deviceId])
+            assertEquals("Xiaomi 18", capsById[xiaomi.deviceId])
+
+            // Reflected in GET /v1/status
+            val statusResp = client.get("/v1/status") { bearerAuth(oppo.token) }
+            assertEquals(HttpStatusCode.OK, statusResp.status)
+            val statusObj = json.parseToJsonElement(statusResp.bodyAsText()).jsonObject
+            assertEquals(
+                "OPPO Find X9 Ultra",
+                statusObj["device"]!!.jsonObject["name"]!!.jsonPrimitive.content,
+            )
+
+            // Reflected in device_list tool output
+            val executor = DeviceToolInvokeExecutor(state, kernel.memoryStore)
+            val listJson = withContext(
+                RouterTurnAuthContext(
+                    conversationId = PRIMARY_CONVERSATION_ID.toString(),
+                    ownerAuthorized = true,
+                    isHubIsolated = false,
+                ),
+            ) {
+                executor.executeDeviceList()
+            }.jsonArray
+            val listById = listJson.associate { el ->
+                val obj = el.jsonObject
+                obj["deviceId"]!!.jsonPrimitive.content to obj["name"]!!.jsonPrimitive.content
+            }
+            assertEquals("OPPO Find X9 Ultra", listById[oppo.deviceId])
+            assertEquals("Xiaomi 18", listById[xiaomi.deviceId])
+
+            // Reflected in handoff sourceDeviceName
+            val handoffResp = client.post("/v2/handoff") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"host":"cloud","title":"测试接力","summary":"hello","targetPlatform":"android"}""")
+            }
+            assertEquals(HttpStatusCode.Created, handoffResp.status)
+            assertEquals(
+                "OPPO Find X9 Ultra",
+                json.parseToJsonElement(handoffResp.bodyAsText()).jsonObject["sourceDeviceName"]?.jsonPrimitive?.content,
+            )
+
+            // 5. Subsequent capabilities update without deviceName preserves refreshed name
+            val followUpNoName = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.9",
+                        "platform":"android",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, followUpNoName.status)
+            assertEquals(
+                "OPPO Find X9 Ultra",
+                json.parseToJsonElement(followUpNoName.bodyAsText()).jsonObject["deviceName"]?.jsonPrimitive?.content,
+            )
+            assertEquals("OPPO Find X9 Ultra", state.findDeviceById(oppo.deviceId)?.name)
+
+            // Idempotent same-name update does not emit duplicate device-name-updated audit
+            val auditBefore = state.readAuditEntries().count { it["action"]?.jsonPrimitive?.content == "device-name-updated" }
+            assertEquals(2, auditBefore)
+            val repeatSameName = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.9",
+                        "platform":"android",
+                        "deviceName":"OPPO Find X9 Ultra",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, repeatSameName.status)
+            val auditAfter = state.readAuditEntries().count { it["action"]?.jsonPrimitive?.content == "device-name-updated" }
+            assertEquals(2, auditAfter)
+
+            // 6. Redaction and 64-char truncation
+            val longAndSensitive = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(xiaomi.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.9",
+                        "platform":"android",
+                        "deviceName":"My Phone sk-1234567890abcdef123456 ${"X".repeat(80)}",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, longAndSensitive.status)
+            val sanitizedName = json.parseToJsonElement(longAndSensitive.bodyAsText()).jsonObject["deviceName"]!!.jsonPrimitive.content
+            assertTrue(sanitizedName.length <= CloudGatewayState.MAX_DEVICE_NAME_LENGTH)
+            assertFalse(sanitizedName.contains("sk-1234567890abcdef123456"))
+            assertTrue(sanitizedName.contains("«已脱敏»"))
+            assertEquals(sanitizedName, state.findDeviceById(xiaomi.deviceId)?.name)
+
+            // 7. pairDevice uses the same sanitization rule
+            val pairedSanitized = state.pairDevice(
+                state.issuePairingTicket(),
+                "android",
+                "  OnePlus\n15\u0007  ",
+            ) as CloudGatewayState.PairResult.Success
+            assertEquals("OnePlus 15", state.findDeviceById(pairedSanitized.deviceId)?.name)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
 }

@@ -32,6 +32,7 @@ data class DeviceCapabilitiesRequest(
     val protocol: String = "",
     val appVersion: String = "",
     val platform: String = "",
+    val deviceName: String? = null,
     val tools: List<String> = emptyList(),
     val consent: Map<String, Boolean> = emptyMap(),
     val accountBinding: String? = null,
@@ -149,7 +150,7 @@ class DeviceToolMailbox(
     private val lock = Any()
     private val secureRandom = SecureRandom()
 
-    private data class StoredCapabilities(
+    internal data class StoredCapabilities(
         val deviceId: String,
         val deviceName: String,
         val platform: String,
@@ -212,7 +213,13 @@ class DeviceToolMailbox(
     private val rateWindowByDevice = LinkedHashMap<String, ArrayDeque<Long>>()
     private val clientRateWindowByRequester = LinkedHashMap<String, ArrayDeque<Long>>()
 
-    fun updateCapabilities(device: PairedDevice, request: DeviceCapabilitiesRequest): Result<DeviceCapabilitiesSnapshot> {
+    fun updateCapabilities(device: PairedDevice, request: DeviceCapabilitiesRequest): Result<DeviceCapabilitiesSnapshot> =
+        prepareCapabilities(device, request).map(::commitCapabilities)
+
+    internal fun prepareCapabilities(
+        device: PairedDevice,
+        request: DeviceCapabilitiesRequest,
+    ): Result<StoredCapabilities> {
         val protocol = request.protocol.trim()
         if (protocol != PROTOCOL_VERSION) {
             return Result.failure(IllegalArgumentException("invalid_protocol"))
@@ -273,38 +280,42 @@ class DeviceToolMailbox(
             return Result.failure(IllegalArgumentException("tool_specs_too_large"))
         }
 
+        val resolvedName = CloudGatewayState.sanitizeDeviceName(request.deviceName) ?: device.name
         val now = clockMs()
-        val stored = StoredCapabilities(
-            deviceId = device.id,
-            deviceName = device.name,
-            platform = normalizedPlatform,
-            protocol = protocol,
-            appVersion = request.appVersion.trim().take(48),
-            tools = filteredTools,
-            consent = normalizedConsent,
-            accountBinding = safeBinding,
-            mailModelDestination = request.mailModelDestination?.takeIf { it.length in 1..2048 && it.none(Char::isISOControl) },
-            lastReadAtMs = request.lastReadAtMs?.takeIf { it >= 0L },
-            lastErrorCategory = safeErrorCategory,
-            lanAccel = normalizedLanAccel,
-            toolSpecs = rawToolSpecs,
-            updatedAtMs = now,
+        return Result.success(
+            StoredCapabilities(
+                deviceId = device.id,
+                deviceName = resolvedName,
+                platform = normalizedPlatform,
+                protocol = protocol,
+                appVersion = request.appVersion.trim().take(48),
+                tools = filteredTools,
+                consent = normalizedConsent,
+                accountBinding = safeBinding,
+                mailModelDestination = request.mailModelDestination?.takeIf { it.length in 1..2048 && it.none(Char::isISOControl) },
+                lastReadAtMs = request.lastReadAtMs?.takeIf { it >= 0L },
+                lastErrorCategory = safeErrorCategory,
+                lanAccel = normalizedLanAccel,
+                toolSpecs = rawToolSpecs,
+                updatedAtMs = now,
+            ),
         )
-        val snapshot = synchronized(lock) {
-            capabilitiesByDevice[device.id] = stored
-            callsById.values.filter { it.deviceId == device.id && !it.state.isTerminal }.forEach { call ->
+    }
+
+    internal fun commitCapabilities(stored: StoredCapabilities): DeviceCapabilitiesSnapshot =
+        synchronized(lock) {
+            capabilitiesByDevice[stored.deviceId] = stored
+            callsById.values.filter { it.deviceId == stored.deviceId && !it.state.isTerminal }.forEach { call ->
                 if (call.tool !in stored.tools || !isToolConsentSatisfied(call.tool, stored.consent) ||
                     (call.accountBinding != null && (call.accountBinding != stored.accountBinding ||
                         call.mailModelDestination != stored.mailModelDestination))) {
                     cancelCall(call.callId)
                 }
             }
-            val liveness = livenessByDevice.getOrPut(device.id) { DeviceLiveness() }
-            liveness.lastActiveAtMs = maxOf(liveness.lastActiveAtMs, now)
-            toSnapshotLocked(stored, now)
+            val liveness = livenessByDevice.getOrPut(stored.deviceId) { DeviceLiveness() }
+            liveness.lastActiveAtMs = maxOf(liveness.lastActiveAtMs, stored.updatedAtMs)
+            toSnapshotLocked(stored, stored.updatedAtMs)
         }
-        return Result.success(snapshot)
-    }
 
     fun removeDevice(deviceId: String) = synchronized(lock) {
         capabilitiesByDevice.remove(deviceId)

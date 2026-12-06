@@ -105,9 +105,9 @@ internal fun Application.configureDeviceToolRoutes(
             val request = runCatching { json.decodeFromString<DeviceCapabilitiesRequest>(raw) }.getOrElse {
                 return@put call.respondError(400, "invalid_capabilities_payload")
             }
-            val result = mailbox.updateCapabilities(device, request)
-            result.fold(
-                onSuccess = { snapshot ->
+            when (val outcome = state.applyDeviceCapabilities(device, request, mailbox)) {
+                is CloudGatewayState.CapabilitiesApplyOutcome.Accepted -> {
+                    val snapshot = outcome.snapshot
                     onCapabilitiesAccepted(snapshot)
                     val sanitized = snapshot.copy(
                         accountBinding = null,
@@ -133,11 +133,17 @@ internal fun Application.configureDeviceToolRoutes(
                         ContentType.Application.Json,
                         HttpStatusCode.OK,
                     )
-                },
-                onFailure = { err ->
-                    call.respondError(400, err.message ?: "invalid_capabilities_payload")
-                },
-            )
+                }
+                is CloudGatewayState.CapabilitiesApplyOutcome.Invalid -> {
+                    call.respondError(400, outcome.error)
+                }
+                CloudGatewayState.CapabilitiesApplyOutcome.Unauthorized -> {
+                    call.respondError(401, "unauthorized")
+                }
+                CloudGatewayState.CapabilitiesApplyOutcome.StoreUnavailable -> {
+                    call.respondError(500, "device_store_unavailable")
+                }
+            }
         }
 
         get("/v2/devices/self/calls") {
