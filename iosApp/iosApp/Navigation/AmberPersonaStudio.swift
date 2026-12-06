@@ -326,7 +326,9 @@ final class AmberPersonaStore {
         motionSlots = updatedSlots
         motionThumbnailCache[slot] = thumb
         if let oldRecord {
-            try? fileManager.removeItem(at: motionDirectory.appendingPathComponent(oldRecord.fileName))
+            let oldURL = motionDirectory.appendingPathComponent(oldRecord.fileName)
+            try? fileManager.removeItem(at: oldURL)
+            Task { await AmberPersonaMotionFrameCache.shared.invalidate(url: oldURL) }
         }
         lastGenerationError = nil
         activateMotionAvatar()
@@ -355,7 +357,9 @@ final class AmberPersonaStore {
         }
         motionSlots = updatedSlots
         motionThumbnailCache.removeValue(forKey: slot)
-        try? fileManager.removeItem(at: motionDirectory.appendingPathComponent(record.fileName))
+        let removedURL = motionDirectory.appendingPathComponent(record.fileName)
+        try? fileManager.removeItem(at: removedURL)
+        Task { await AmberPersonaMotionFrameCache.shared.invalidate(url: removedURL) }
         lastGenerationError = nil
     }
 
@@ -370,6 +374,7 @@ final class AmberPersonaStore {
         }
         motionSlots.removeAll()
         motionThumbnailCache.removeAll()
+        Task { await AmberPersonaMotionFrameCache.shared.clearAll() }
         return true
     }
 

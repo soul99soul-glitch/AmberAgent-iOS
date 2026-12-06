@@ -93,6 +93,9 @@ final class AmberPersonaMotionAvatarTests: XCTestCase {
             "handoff_to_device",
             "delegate_to",
             "relay_send_to_device",
+            "send_to_device",
+            "device_wake",
+            "device_list",
             "device_send_file",
             "device_call",
             "device_screen_snapshot",
@@ -230,5 +233,108 @@ final class AmberPersonaMotionAvatarTests: XCTestCase {
         let afterReset = AmberPersonaStore(defaults: defaults, storageDirectory: tempDir)
         XCTAssertEqual(afterReset.preset, .amberFox)
         XCTAssertFalse(afterReset.hasCustomMotionSlots)
+    }
+
+    func testPriorityRoutingAndMotionStabilizerPreventsPingPong() {
+        // Priority: handoff > searching > working regardless of tool order
+        XCTAssertEqual(
+            AmberPersonaMotionSlot.highestPriorityActiveSlot(for: ["write_file", "web_search", "send_to_device"]),
+            .handoff
+        )
+        XCTAssertEqual(
+            AmberPersonaMotionSlot.highestPriorityActiveSlot(for: ["device_wake", "write_file"]),
+            .handoff
+        )
+        XCTAssertEqual(
+            AmberPersonaMotionSlot.highestPriorityActiveSlot(for: ["write_file", "grep"]),
+            .searching
+        )
+        XCTAssertEqual(
+            AmberPersonaMotionSlot.highestPriorityActiveSlot(for: ["write_file"]),
+            .working
+        )
+
+        var stabilizer = AmberPersonaMotionStabilizer(initialSlot: .idle, now: 10.0)
+        // 1. `.idle -> .working` transitions immediately
+        XCTAssertNil(stabilizer.update(raw: .working, now: 10.0))
+        XCTAssertEqual(stabilizer.displayedSlot, .working)
+
+        // 2. Transient tool (< 280ms) does not switch GIF
+        let handoffDue = stabilizer.update(raw: .handoff, now: 10.10)
+        XCTAssertNotNil(handoffDue)
+        XCTAssertEqual(stabilizer.displayedSlot, .working)
+        XCTAssertNil(stabilizer.update(raw: .working, now: 10.25))
+        XCTAssertEqual(stabilizer.displayedSlot, .working)
+
+        // 3. Sustained `.working -> .handoff` switches after 280ms debounce
+        let sustainedDue = stabilizer.update(raw: .handoff, now: 10.30)
+        XCTAssertEqual(sustainedDue ?? 0, 10.58, accuracy: 0.001)
+        stabilizer.tick(now: 10.58)
+        XCTAssertEqual(stabilizer.displayedSlot, .handoff)
+
+        // 4. Brief inter-tool gap (`.handoff -> .working`) stays sticky for 1.6s and cancels if handoff resumes
+        let gapDue = stabilizer.update(raw: .working, now: 10.80)
+        XCTAssertEqual(gapDue ?? 0, 12.40, accuracy: 0.001)
+        XCTAssertEqual(stabilizer.displayedSlot, .handoff)
+        XCTAssertNil(stabilizer.update(raw: .handoff, now: 11.20))
+        XCTAssertEqual(stabilizer.displayedSlot, .handoff)
+
+        // 5. Minimum dwell (1.6s) holds `.handoff` before switching to `.searching`
+        let searchDue = stabilizer.update(raw: .searching, now: 11.30)
+        XCTAssertEqual(searchDue ?? 0, 12.18, accuracy: 0.001)
+        stabilizer.tick(now: 11.90)
+        XCTAssertEqual(stabilizer.displayedSlot, .handoff)
+        stabilizer.tick(now: 12.18)
+        XCTAssertEqual(stabilizer.displayedSlot, .searching)
+
+        // 6. Run completion -> `.idle` skips 1.6s dwell and settles cleanly at 300ms
+        let idleDue = stabilizer.update(raw: .idle, now: 12.30)
+        XCTAssertEqual(idleDue ?? 0, 12.60, accuracy: 0.001)
+        stabilizer.tick(now: 12.60)
+        XCTAssertEqual(stabilizer.displayedSlot, .idle)
+
+        // 7. Explicit cross-device launch switches immediately even from `.working`
+        stabilizer.update(raw: .working, now: 13.0)
+        XCTAssertNil(stabilizer.update(raw: .handoff, isExplicitHandoff: true, now: 13.05))
+        XCTAssertEqual(stabilizer.displayedSlot, .handoff)
+    }
+
+    func testFourSlotFrameCacheReusesDecodedFramesAndRespectsBounds() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AmberPersonaCacheTests.\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let gifData = try makeSyntheticVariableDelayGIF(delaysSeconds: [0.05, 0.12], side: 120)
+        let cache = AmberPersonaMotionFrameCache(installSystemObservers: false)
+        var urls: [URL] = []
+        for idx in 0..<5 {
+            let url = tempDir.appendingPathComponent("slot-\(idx).gif")
+            try gifData.write(to: url)
+            urls.append(url)
+        }
+
+        // First loop decodes once per frame; second loop hits memory cache (zero extra decodes).
+        let meta = await cache.metadata(for: urls[0], maxPixelSize: 192)
+        XCTAssertEqual(meta?.frameCount, 2)
+        _ = await cache.frame(for: urls[0], at: 0, maxPixelSize: 192)
+        _ = await cache.frame(for: urls[0], at: 1, maxPixelSize: 192)
+        let firstPassDecodes = await cache.decodeCount(for: urls[0])
+        XCTAssertEqual(firstPassDecodes, 2)
+        _ = await cache.frame(for: urls[0], at: 0, maxPixelSize: 192)
+        _ = await cache.frame(for: urls[0], at: 1, maxPixelSize: 192)
+        let secondPassDecodes = await cache.decodeCount(for: urls[0])
+        XCTAssertEqual(secondPassDecodes, 2, "Second loop must hit memory cache without re-decoding")
+
+        // Bounded to 4 slots max
+        for url in urls {
+            _ = await cache.metadata(for: url, maxPixelSize: 192)
+        }
+        let slotCount = await cache.cachedSlotCount()
+        XCTAssertEqual(slotCount, AmberPersonaMotionFrameCache.maxSlotEntries)
+
+        await cache.clearAll()
+        let clearedCount = await cache.cachedSlotCount()
+        XCTAssertEqual(clearedCount, 0)
     }
 }

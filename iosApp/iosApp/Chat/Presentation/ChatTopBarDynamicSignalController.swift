@@ -120,6 +120,8 @@ final class ChatTopBarDynamicSignalController {
     @ObservationIgnored private var lastObservedPasteboardChangeCount = 0
     @ObservationIgnored private var hasBeenBackgrounded: Bool = false
     @ObservationIgnored private var screenshotObserver: NSObjectProtocol?
+    @ObservationIgnored private var pendingViewportScrolledOffBottom: Bool?
+    @ObservationIgnored private var isViewportUpdateScheduled = false
 
     static let dewdropTTLSeconds: TimeInterval = 18.0
     static let checkpointFreshnessSeconds: TimeInterval = 180.0
@@ -214,10 +216,39 @@ final class ChatTopBarDynamicSignalController {
         if latestTurnArtifact != artifact {
             latestTurnArtifact = artifact
         }
-        updateArtifactOffscreen(isViewportScrolledOffBottom && artifact != nil)
+        let offBottom = pendingViewportScrolledOffBottom ?? isViewportScrolledOffBottom
+        updateArtifactOffscreen(offBottom && artifact != nil)
     }
 
+    /// Coalesces scroll-off-bottom transitions onto the next main-queue turn (matching
+    /// `ChatScrollToBottomState.setVisibleDeferred`) so `onScrollGeometryChange` never
+    /// synchronously mutates `@Observable` state during a ScrollView layout pass.
     func updateViewportScrolledOffBottom(_ offBottom: Bool) {
+        pendingViewportScrolledOffBottom = offBottom
+        let targetArtifactOffscreen = offBottom && latestTurnArtifact != nil
+        guard offBottom != isViewportScrolledOffBottom
+            || targetArtifactOffscreen != isLatestTurnArtifactOffscreen else {
+            return
+        }
+        guard !isViewportUpdateScheduled else { return }
+        isViewportUpdateScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isViewportUpdateScheduled = false
+            guard let target = self.pendingViewportScrolledOffBottom else { return }
+            self.pendingViewportScrolledOffBottom = nil
+            if self.isViewportScrolledOffBottom != target {
+                self.isViewportScrolledOffBottom = target
+            }
+            let artifactOffscreen = target && self.latestTurnArtifact != nil
+            if self.isLatestTurnArtifactOffscreen != artifactOffscreen {
+                self.isLatestTurnArtifactOffscreen = artifactOffscreen
+            }
+        }
+    }
+
+    func updateViewportScrolledOffBottomImmediately(_ offBottom: Bool) {
+        pendingViewportScrolledOffBottom = nil
         if isViewportScrolledOffBottom != offBottom {
             isViewportScrolledOffBottom = offBottom
         }

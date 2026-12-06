@@ -18,6 +18,9 @@ final class DesktopDynamicAvatarTests: XCTestCase {
         XCTAssertNil(DesktopAvatarSlot.toolActivity(["terminal_exec"]))
         XCTAssertEqual(DesktopAvatarSlot.toolActivity(["mcp__files__read_file"]), .searching)
         XCTAssertEqual(DesktopAvatarSlot.toolActivity(["web_search", "device_screen_record"]), .handoff)
+        XCTAssertEqual(DesktopAvatarSlot.toolActivity(["send_to_device"]), .handoff)
+        XCTAssertEqual(DesktopAvatarSlot.toolActivity(["device_wake"]), .handoff)
+        XCTAssertEqual(DesktopAvatarSlot.toolActivity(["device_list"]), .handoff)
         XCTAssertEqual(DesktopAvatarSlot.working.fallback, [.working, .idle])
         XCTAssertEqual(DesktopAvatarSlot.searching.fallback, [.searching, .working, .idle])
         XCTAssertEqual(DesktopAvatarSlot.handoff.fallback, [.handoff, .working, .idle])
@@ -49,6 +52,58 @@ final class DesktopDynamicAvatarTests: XCTestCase {
         try store.clear(.working)
         XCTAssertEqual(store.asset(for: .handoff), idle)
         XCTAssertFalse(FileManager.default.fileExists(atPath: working.url.path))
+    }
+
+    func testStabilizerPreventsRapidPingPongAndDecoderCachesFourSlots() async throws {
+        var stabilizer = DesktopAvatarStateStabilizer(initialSlot: .idle, now: 0)
+        XCTAssertNil(stabilizer.update(raw: .working, now: 0))
+        XCTAssertEqual(stabilizer.displayedSlot, .working)
+        // Transient tool < 280ms ignored
+        _ = stabilizer.update(raw: .handoff, now: 0.1)
+        XCTAssertEqual(stabilizer.displayedSlot, .working)
+        _ = stabilizer.update(raw: .working, now: 0.2)
+        XCTAssertEqual(stabilizer.displayedSlot, .working)
+        // Sustained tool switches after 280ms
+        let due = stabilizer.update(raw: .handoff, now: 0.3)
+        XCTAssertEqual(due ?? 0, 0.58, accuracy: 0.001)
+        stabilizer.tick(now: 0.58)
+        XCTAssertEqual(stabilizer.displayedSlot, .handoff)
+        // Inter-tool gap holds sticky for 1.6s
+        let gapDue = stabilizer.update(raw: .working, now: 0.8)
+        XCTAssertEqual(gapDue ?? 0, 2.4, accuracy: 0.001)
+        XCTAssertEqual(stabilizer.displayedSlot, .handoff)
+        // Run completion exits to idle in 300ms (bypassing dwell)
+        let idleDue = stabilizer.update(raw: .idle, now: 0.9)
+        XCTAssertEqual(idleDue ?? 0, 1.2, accuracy: 0.001)
+        stabilizer.tick(now: 1.2)
+        XCTAssertEqual(stabilizer.displayedSlot, .idle)
+
+        // 4-slot decoder cache reuses decoded frames across state switches without re-reading disk
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gifData = try gif()
+        let decoder = DesktopAvatarDecoder()
+        var assets: [DesktopAvatarAsset] = []
+        for idx in 0..<5 {
+            let url = root.appendingPathComponent("slot-\(idx).gif")
+            try gifData.write(to: url)
+            assets.append(DesktopAvatarAsset(url: url))
+        }
+        let firstPrep = await decoder.prepare(assets[0], animate: true)
+        XCTAssertEqual(firstPrep?.count, 2)
+        _ = await decoder.frame(at: 0, for: assets[0])
+        _ = await decoder.frame(at: 1, for: assets[0])
+        _ = await decoder.prepare(assets[1], animate: true)
+        _ = await decoder.prepare(assets[0], animate: true)
+        let loadCount = await decoder.diskLoadCount(for: assets[0].id)
+        XCTAssertEqual(loadCount, 1, "Switching back to a cached slot must reuse decoded frames without re-reading disk")
+
+        for asset in assets {
+            _ = await decoder.prepare(asset, animate: true)
+        }
+        let cachedCount = await decoder.cachedAssetCount()
+        XCTAssertEqual(cachedCount, DesktopAvatarDecoder.maxCachedAssets)
     }
 
     private func gif() throws -> Data {

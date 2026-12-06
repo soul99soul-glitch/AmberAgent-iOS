@@ -196,6 +196,35 @@ enum AmberPersonaMotionSlot: String, CaseIterable, Codable, Identifiable, Sendab
         return normalizedName.isEmpty ? nil : .working
     }
 
+    var activePriority: Int {
+        switch self {
+        case .idle: 0
+        case .working: 1
+        case .searching: 2
+        case .handoff: 3
+        }
+    }
+
+    /// Resolves the highest-priority active slot across parallel tool invocations (`handoff > searching > working`).
+    static func highestPriorityActiveSlot(
+        for tools: [(name: String?, title: String?, input: String?)]
+    ) -> Self? {
+        var best: Self?
+        for tool in tools {
+            guard let classified = classifyTool(name: tool.name, title: tool.title, input: tool.input) else { continue }
+            if best == nil || classified.activePriority > best!.activePriority {
+                best = classified
+                if best == .handoff { return .handoff }
+            }
+        }
+        return best
+    }
+
+    /// Convenience overload when only tool names are available.
+    static func highestPriorityActiveSlot(for toolNames: [String]) -> Self? {
+        highestPriorityActiveSlot(for: toolNames.map { ($0, nil, nil) })
+    }
+
     private static func isHandoffToolName(_ name: String) -> Bool {
         if IOSRelayToolCatalog.toolNames.contains(name) { return true }
         let exact: Set<String> = [
@@ -204,6 +233,9 @@ enum AmberPersonaMotionSlot: String, CaseIterable, Codable, Identifiable, Sendab
             "delegate_to_device",
             "relay_send_to_device",
             "relay_to_device",
+            "send_to_device",
+            "device_wake",
+            "device_list",
             "device_send_file",
             "device_call",
             "device_screen_snapshot",
@@ -220,6 +252,8 @@ enum AmberPersonaMotionSlot: String, CaseIterable, Codable, Identifiable, Sendab
             "delegate_to",
             "relay_send",
             "relay_to_device",
+            "send_to_device",
+            "device_wake",
             "device_send_file",
             "device_call",
             "device_screen",
@@ -280,6 +314,151 @@ enum AmberPersonaMotionSlot: String, CaseIterable, Codable, Identifiable, Sendab
 struct AmberPersonaAvatarRuntimeState: Equatable, Sendable {
     let mood: AmberAgentPersonaMood
     let motionSlot: AmberPersonaMotionSlot
+}
+
+// MARK: - Four-State GIF Motion Stabilizer (Pure State Machine)
+
+/// Pure, clock-injected stabilizer preventing high-frequency GIF ping-pong across
+/// cross-device calls, parallel tools, and inter-tool LLM gaps.
+struct AmberPersonaMotionStabilizer: Equatable, Sendable {
+    struct Timing: Equatable, Sendable {
+        /// Debounce when entering a specialized tool slot (`.working -> .handoff/.searching`).
+        let toolEntryDebounce: TimeInterval
+        /// Minimum dwell time once displayed on an active GIF before switching to another active GIF.
+        let minActiveDwell: TimeInterval
+        /// Sticky hold when `.handoff`/`.searching` temporarily drops to `.working` during tool gaps.
+        let toolGapStickyHold: TimeInterval
+        /// Crisp debounce when a run finishes and returns to `.idle` (bypasses minActiveDwell).
+        let idleExitDebounce: TimeInterval
+
+        static let `default` = Timing(
+            toolEntryDebounce: 0.28,
+            minActiveDwell: 1.6,
+            toolGapStickyHold: 1.6,
+            idleExitDebounce: 0.30
+        )
+    }
+
+    struct PendingTransition: Equatable, Sendable {
+        let target: AmberPersonaMotionSlot
+        let deadline: TimeInterval
+    }
+
+    let timing: Timing
+    private(set) var displayedSlot: AmberPersonaMotionSlot
+    private(set) var enteredDisplayedAt: TimeInterval
+    private(set) var enteredWorkingDirectlyFromIdle: Bool
+    private(set) var pending: PendingTransition?
+
+    init(
+        initialSlot: AmberPersonaMotionSlot = .idle,
+        now: TimeInterval = 0,
+        timing: Timing = .default
+    ) {
+        self.timing = timing
+        self.displayedSlot = initialSlot
+        self.enteredDisplayedAt = now
+        self.enteredWorkingDirectlyFromIdle = false
+        self.pending = nil
+    }
+
+    private static let clockEpsilon: TimeInterval = 0.000_001
+
+    /// Feeds the latest raw slot signal at monotonic timestamp `now`.
+    /// Returns the deadline of any pending scheduled transition (`nil` if settled).
+    @discardableResult
+    mutating func update(
+        raw: AmberPersonaMotionSlot,
+        isExplicitHandoff: Bool = false,
+        immediateIdle: Bool = false,
+        now: TimeInterval
+    ) -> TimeInterval? {
+        // First flush any already-due pending transition if raw still agrees.
+        if let currentPending = pending, now + Self.clockEpsilon >= currentPending.deadline, currentPending.target == raw {
+            commit(raw, now: now)
+            return nil
+        }
+
+        if raw == displayedSlot {
+            pending = nil
+            return nil
+        }
+
+        // 1. Explicit cross-device handoff/peek or `.idle -> active` transitions immediately.
+        if (isExplicitHandoff && raw == .handoff) || displayedSlot == .idle {
+            commit(raw, now: now)
+            return nil
+        }
+
+        // 2. Run genuinely finished -> `.idle`: skip minActiveDwell, crisp ~300ms exit (or immediate for needsInput/blocked).
+        if raw == .idle {
+            if immediateIdle {
+                commit(.idle, now: now)
+                return nil
+            }
+            return schedulePending(target: .idle, deadline: now + timing.idleExitDebounce, now: now)
+        }
+
+        // 3. Active -> active transitions:
+        let dwellDeadline: TimeInterval
+        if displayedSlot == .working && enteredWorkingDirectlyFromIdle {
+            // Initial `.idle -> .working` thinking phase may enter a specialized tool after debounce alone.
+            dwellDeadline = now
+        } else {
+            dwellDeadline = enteredDisplayedAt + timing.minActiveDwell
+        }
+
+        let transitionDelay: TimeInterval
+        if (displayedSlot == .handoff || displayedSlot == .searching) && raw == .working {
+            // Sticky hold across brief inter-tool gaps when activeToolName momentarily becomes nil.
+            transitionDelay = timing.toolGapStickyHold
+        } else {
+            transitionDelay = timing.toolEntryDebounce
+        }
+
+        let targetDeadline = max(now + transitionDelay, dwellDeadline)
+        return schedulePending(target: raw, deadline: targetDeadline, now: now)
+    }
+
+    /// Advances the stabilizer when a scheduled wakeup fires at `now`.
+    @discardableResult
+    mutating func tick(now: TimeInterval) -> TimeInterval? {
+        guard let currentPending = pending else { return nil }
+        if now + Self.clockEpsilon >= currentPending.deadline {
+            commit(currentPending.target, now: now)
+            return nil
+        }
+        return currentPending.deadline
+    }
+
+    private mutating func schedulePending(
+        target: AmberPersonaMotionSlot,
+        deadline: TimeInterval,
+        now: TimeInterval
+    ) -> TimeInterval? {
+        if let existing = pending, existing.target == target {
+            // Preserve the original deadline so frequent SwiftUI evaluations never starve the transition.
+            if now + Self.clockEpsilon >= existing.deadline {
+                commit(target, now: now)
+                return nil
+            }
+            return existing.deadline
+        }
+        if now + Self.clockEpsilon >= deadline {
+            commit(target, now: now)
+            return nil
+        }
+        pending = PendingTransition(target: target, deadline: deadline)
+        return deadline
+    }
+
+    private mutating func commit(_ next: AmberPersonaMotionSlot, now: TimeInterval) {
+        let wasIdle = displayedSlot == .idle
+        displayedSlot = next
+        enteredDisplayedAt = now
+        enteredWorkingDirectlyFromIdle = wasIdle && next == .working
+        pending = nil
+    }
 }
 
 // MARK: - Persisted Local Slot Manifest
@@ -456,21 +635,170 @@ enum AmberAnimatedImageDecoder {
     }
 }
 
-/// One source owned by the view's cancellable playback task. ImageIO work stays off the main actor.
-private actor AmberPersonaFrameReader {
-    private var source: CGImageSource?
+/// Bounded 4-slot in-memory cache for downsampled (`160-240px`) motion avatar thumbnails and metadata.
+/// Eliminates repeated `CGImageSourceCreateThumbnailAtIndex` hard decodes on every GIF loop and state switch,
+/// while automatically releasing decoded frames on backgrounding or iOS memory warnings.
+actor AmberPersonaMotionFrameCache {
+    static let shared = AmberPersonaMotionFrameCache()
 
-    func open(url: URL) -> AmberAnimatedImageMetadata? {
-        guard !Task.isCancelled,
-              let source = AmberAnimatedImageDecoder.imageSource(url: url) else { return nil }
-        self.source = source
-        return AmberAnimatedImageDecoder.inspectMetadata(source: source)
+    static let maxSlotEntries = 4
+    static let maxCachedFramesPerSlot = 96
+    static let maxBytesPerSlot = 8 * 1024 * 1024
+
+    private struct CacheKey: Hashable {
+        let url: URL
+        let maxPixelSize: Int
     }
 
-    func thumbnail(at index: Int, maxPixelSize: Int) -> UIImage? {
-        guard !Task.isCancelled, let source else { return nil }
-        return autoreleasepool {
-            AmberAnimatedImageDecoder.decodeThumbnail(from: source, at: index, maxPixelSize: maxPixelSize)
+    private final class SlotEntry {
+        let key: CacheKey
+        let metadata: AmberAnimatedImageMetadata
+        var source: CGImageSource?
+        var frames: [Int: UIImage] = [:]
+        var cachedBytes: Int = 0
+
+        init(key: CacheKey, metadata: AmberAnimatedImageMetadata, source: CGImageSource?) {
+            self.key = key
+            self.metadata = metadata
+            self.source = source
+        }
+    }
+
+    private var entries: [CacheKey: SlotEntry] = [:]
+    private var lruOrder: [CacheKey] = []
+    private var decodeCountByURL: [URL: Int] = [:]
+    private var observersInstalled = false
+
+    init(installSystemObservers: Bool = true) {
+        if installSystemObservers {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.installObserversIfNeeded()
+            }
+        }
+    }
+
+    private func installObserversIfNeeded() {
+        guard !observersInstalled else { return }
+        observersInstalled = true
+        let center = NotificationCenter.default
+        center.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { await self?.clearAll() }
+        }
+        center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { await self?.clearAll() }
+        }
+    }
+
+    func metadata(for url: URL, maxPixelSize: Int) -> AmberAnimatedImageMetadata? {
+        guard !Task.isCancelled else { return nil }
+        let clampedPixels = max(160, min(maxPixelSize, 240))
+        let key = CacheKey(url: url, maxPixelSize: clampedPixels)
+        if let entry = entries[key] {
+            touchLRU(key)
+            return entry.metadata
+        }
+        guard let source = AmberAnimatedImageDecoder.imageSource(url: url),
+              let metadata = AmberAnimatedImageDecoder.inspectMetadata(source: source) else {
+            return nil
+        }
+        let entry = SlotEntry(key: key, metadata: metadata, source: source)
+        entries[key] = entry
+        touchLRU(key)
+        evictIfNeeded()
+        return metadata
+    }
+
+    func frame(for url: URL, at index: Int, maxPixelSize: Int) -> UIImage? {
+        guard !Task.isCancelled else { return nil }
+        let clampedPixels = max(160, min(maxPixelSize, 240))
+        let key = CacheKey(url: url, maxPixelSize: clampedPixels)
+        guard let entry = entries[key] else {
+            guard metadata(for: url, maxPixelSize: clampedPixels) != nil,
+                  let created = entries[key] else { return nil }
+            return decodeAndStore(in: created, at: index)
+        }
+        touchLRU(key)
+        if let cached = entry.frames[index] {
+            return cached
+        }
+        return decodeAndStore(in: entry, at: index)
+    }
+
+    func invalidate(url: URL) {
+        let matching = entries.keys.filter { $0.url == url }
+        for key in matching {
+            entries.removeValue(forKey: key)
+            lruOrder.removeAll { $0 == key }
+        }
+        decodeCountByURL.removeValue(forKey: url)
+    }
+
+    func clearAll() {
+        entries.removeAll()
+        lruOrder.removeAll()
+    }
+
+    func cachedSlotCount() -> Int {
+        entries.count
+    }
+
+    func decodeCount(for url: URL) -> Int {
+        decodeCountByURL[url] ?? 0
+    }
+
+    private func decodeAndStore(in entry: SlotEntry, at index: Int) -> UIImage? {
+        guard !Task.isCancelled else { return nil }
+        if entry.source == nil {
+            entry.source = AmberAnimatedImageDecoder.imageSource(url: entry.key.url)
+        }
+        guard let source = entry.source else { return nil }
+        let image: UIImage? = autoreleasepool {
+            AmberAnimatedImageDecoder.decodeThumbnail(
+                from: source,
+                at: index,
+                maxPixelSize: entry.key.maxPixelSize
+            )
+        }
+        decodeCountByURL[entry.key.url, default: 0] += 1
+        guard let image else { return nil }
+        let frameBytes: Int = {
+            if let cg = image.cgImage {
+                return max(1, cg.bytesPerRow * cg.height)
+            }
+            return entry.key.maxPixelSize * entry.key.maxPixelSize * 4
+        }()
+        if entry.frames.count < Self.maxCachedFramesPerSlot,
+           entry.cachedBytes + frameBytes <= Self.maxBytesPerSlot {
+            entry.frames[index] = image
+            entry.cachedBytes += frameBytes
+            // Once all frames of a bounded GIF are cached, drop CGImageSource to save memory.
+            if entry.frames.count >= entry.metadata.frameCount {
+                entry.source = nil
+            }
+        }
+        return image
+    }
+
+    private func touchLRU(_ key: CacheKey) {
+        if let existingIdx = lruOrder.firstIndex(of: key) {
+            lruOrder.remove(at: existingIdx)
+        }
+        lruOrder.append(key)
+    }
+
+    private func evictIfNeeded() {
+        while lruOrder.count > Self.maxSlotEntries {
+            let evicted = lruOrder.removeFirst()
+            entries.removeValue(forKey: evicted)
         }
     }
 }
@@ -481,6 +809,7 @@ struct AmberPersonaMotionAvatarView: View {
     let resolvedSlot: AmberPersonaMotionSlot
     let diameter: CGFloat
     let isPaused: Bool
+    var isScrollPaused: Bool = false
     var immediateIdlePreviewToken: Int = 0
 
     @Environment(\.scenePhase) private var scenePhase
@@ -492,23 +821,26 @@ struct AmberPersonaMotionAvatarView: View {
     private struct PlaybackKey: Equatable {
         let url: URL
         let slot: AmberPersonaMotionSlot
-        let isPaused: Bool
+        let isHardPaused: Bool
+        let isScrollPaused: Bool
         let maxPixelSize: Int
         let idlePreviewToken: Int
     }
 
     var body: some View {
-        let paused = isPaused || scenePhase != .active
+        let hardPaused = isPaused || scenePhase != .active
+        let paused = hardPaused || isScrollPaused
         let imageDiameter = max(1, diameter - 2)
         let targetPixels = max(160, min(Int(ceil(diameter * displayScale)), 240))
         let playback = PlaybackKey(
             url: url,
             slot: resolvedSlot,
-            isPaused: paused,
+            isHardPaused: hardPaused,
+            isScrollPaused: isScrollPaused,
             maxPixelSize: targetPixels,
             idlePreviewToken: resolvedSlot == .idle ? immediateIdlePreviewToken : 0
         )
-        let frame = paused || currentFrameURL != url ? firstFrame : currentFrame ?? firstFrame
+        let frame = hardPaused || currentFrameURL != url ? firstFrame : currentFrame ?? firstFrame
 
         Group {
             Image(uiImage: frame)
@@ -525,15 +857,18 @@ struct AmberPersonaMotionAvatarView: View {
         )
         .task(id: playback) {
             guard !Task.isCancelled else { return }
-            currentFrame = nil
-            guard !playback.isPaused else { return }
+            if playback.isHardPaused || currentFrameURL != playback.url {
+                currentFrame = nil
+            }
+            guard !playback.isHardPaused, !playback.isScrollPaused else { return }
             try? await play(playback)
         }
     }
 
     private func play(_ playback: PlaybackKey) async throws {
-        let reader = AmberPersonaFrameReader()
-        guard let metadata = await reader.open(url: playback.url), metadata.isAnimated else { return }
+        let cache = AmberPersonaMotionFrameCache.shared
+        guard let metadata = await cache.metadata(for: playback.url, maxPixelSize: playback.maxPixelSize),
+              metadata.isAnimated else { return }
         try Task.checkCancellation()
         currentFrameURL = playback.url
 
@@ -551,8 +886,10 @@ struct AmberPersonaMotionAvatarView: View {
                 try Task.checkCancellation()
                 let deadline = clock.now + .milliseconds(metadata.frameDelaysMs[index])
                 let last = index + 1 == metadata.frameCount
-                // Decode the next thumbnail during the current frame's visible interval.
-                let nextFrame = last ? nil : await reader.thumbnail(at: index + 1, maxPixelSize: playback.maxPixelSize)
+                // Fetch the next frame from the 4-slot memory cache (decoding only once per frame).
+                let nextFrame = last
+                    ? nil
+                    : await cache.frame(for: playback.url, at: index + 1, maxPixelSize: playback.maxPixelSize)
                 try await clock.sleep(until: deadline)
                 try Task.checkCancellation()
                 if last || nextFrame != nil {

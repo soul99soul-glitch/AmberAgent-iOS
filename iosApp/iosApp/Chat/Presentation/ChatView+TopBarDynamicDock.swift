@@ -3,22 +3,28 @@ import SwiftUI
 
 extension ChatView {
     /// Builds the pure boolean signal snapshot for the 7-state top-bar 40pt liquid glass dock.
-    var resolvedTopBarDockSignals: ChatTopBarDockSignals {
+    /// Evaluated inside `ChatTopBarTrailingDockLeaf` so scroll-off-bottom, typing, and gateway updates
+    /// never invalidate `ChatView.body`.
+    static func resolveTopBarDockSignals(context: ChatTopBarDynamicDockContext) -> ChatTopBarDockSignals {
         let store = MacGatewayStore.shared
-        let dismissed = topBarDynamicSignals.dismissedIDs
+        let signalsController = context.topBarDynamicSignals
+        let viewModel = context.viewModel
+        let dismissed = signalsController.dismissedIDs
+        let isLocalTimelineActive = !context.isCloudHostActive
 
         // L1-1: Approval
         let pendingCrossDevice = store.allPendingCrossDeviceApprovals.first { !dismissed.contains("approval:\($0.id)") }
-        let offscreenAskUserID = topBarDynamicSignals.isViewportScrolledOffBottom ? viewModel.pendingAskUser?.id : nil
-        let awaitingNotice = conversationActivityCenter.notices.first {
+        let offscreenAskUserID = (isLocalTimelineActive && signalsController.isViewportScrolledOffBottom)
+            ? viewModel.pendingAskUser?.id
+            : nil
+        let awaitingNotice = context.conversationActivityCenter.notices.first {
             $0.kind == .awaitingUser && !dismissed.contains("approval:notice:\($0.conversationId)")
         }
 
         // L1-2: Emergency Stop (local phone control takeover or active WebMount takeover outside live control)
-        let phoneOwner = viewModel.phoneControl.ownerRunID
+        let phoneOwner = isLocalTimelineActive ? viewModel.phoneControl.ownerRunID : nil
         let phoneTakeoverActive = phoneOwner != nil && [.starting, .ready, .pairing].contains(viewModel.phoneControl.phase)
-        let webMountTakeoverActive = displayedWebMountSession?.controlOwner == .agent
-            && !browserState.showWebMountDesktopBackends
+        let webMountTakeoverActive = isLocalTimelineActive && context.isWebMountTakeoverActive
         let isTakeoverActive = phoneTakeoverActive || webMountTakeoverActive
         let takeoverLabel: String? = phoneTakeoverActive
             ? "急停本机代操作"
@@ -27,13 +33,14 @@ extension ChatView {
         // L1-3: Recoverable Retry (auth / 429 / network)
         var recoverableFailureID: String? = nil
         var recoverableFailureReason: String? = nil
-        if let failID = failureMessageID,
+        if isLocalTimelineActive,
+           let failID = context.failureMessageID,
            !viewModel.isGenerationActive,
-           let reason = topBarRecoverableFailureReason {
+           let reason = context.recoverableFailureReason {
             recoverableFailureID = failID
             recoverableFailureReason = reason
         }
-        let hasRetried = recoverableFailureID.map { topBarDynamicSignals.retriedFailureIDs.contains($0) } ?? false
+        let hasRetried = recoverableFailureID.map { signalsController.retriedFailureIDs.contains($0) } ?? false
 
         // L2-4: Cross-Device Continuity
         let continuityCandidate = ChatTopBarDynamicSignalController.resolveContinuityCandidate(
@@ -47,14 +54,14 @@ extension ChatView {
         // L2-6: Amber Whisper
         let whisperCandidate = ChatTopBarDynamicSignalController.resolveWhisperCandidate(
             proactiveWhispers: store.pendingProactiveWhispers,
-            notices: conversationActivityCenter.notices,
+            notices: context.conversationActivityCenter.notices,
             voiceRecap: VoiceCallRuntimeRegistry.shared.lastCompletedRecapCandidate,
             dismissedIDs: dismissed
         )
 
-        // L3-7: Offscreen High-Value Artifact from the current turn
-        let offscreenArtifact = topBarDynamicSignals.isLatestTurnArtifactOffscreen
-            ? topBarDynamicSignals.latestTurnArtifact
+        // L3-7: Offscreen High-Value Artifact from the current local turn
+        let offscreenArtifact = (isLocalTimelineActive && signalsController.isLatestTurnArtifactOffscreen)
+            ? signalsController.latestTurnArtifact
             : nil
 
         return ChatTopBarDockSignals(
@@ -62,49 +69,86 @@ extension ChatView {
             offscreenAskUserID: offscreenAskUserID,
             awaitingUserNotice: awaitingNotice,
             isTakeoverActiveOutsideLiveControl: isTakeoverActive,
-            activeTakeoverID: phoneTakeoverActive ? phoneOwner : displayedWebMountSession?.ownerRunId,
+            activeTakeoverID: phoneTakeoverActive ? phoneOwner : context.webMountTakeoverOwnerRunID,
             activeTakeoverLabel: takeoverLabel,
             recoverableFailureID: recoverableFailureID,
             recoverableFailureReason: recoverableFailureReason,
             hasRetriedFailure: hasRetried,
             continuityCandidate: continuityCandidate,
-            dewdrop: topBarDynamicSignals.activeDewdrop,
+            dewdrop: signalsController.activeDewdrop,
             isUserTyping: !viewModel.inputText.isEmpty,
             whisperCandidate: whisperCandidate,
             offscreenArtifact: offscreenArtifact
         )
     }
 
-    func updateLatestTurnArtifactForDynamicDock() {
-        let msgs = viewModel.messages
-        guard let lastUserIdx = msgs.lastIndex(where: { $0.role == MessageRole.user }) else {
-            topBarDynamicSignals.recordLatestTurnArtifact(nil)
-            return
-        }
-        let tailIds = Set(msgs[lastUserIdx...].map(ChatMessageProjector.messageId(for:)))
-        let index = artifactShelf.index
-        if let html = index.htmlPages.last(where: { tailIds.contains($0.source.messageID) }) {
-            topBarDynamicSignals.recordLatestTurnArtifact(
-                ChatTopBarOffscreenArtifact(id: "artifact:\(html.id)", title: html.title, source: html.source)
+    var resolvedTopBarDockSignals: ChatTopBarDockSignals {
+        Self.resolveTopBarDockSignals(
+            context: ChatTopBarDynamicDockContext(
+                viewModel: viewModel,
+                topBarDynamicSignals: topBarDynamicSignals,
+                conversationActivityCenter: conversationActivityCenter,
+                isCloudHostActive: isCloudHostActive,
+                isWebMountTakeoverActive: displayedWebMountSession?.controlOwner == .agent
+                    && !browserState.showWebMountDesktopBackends,
+                webMountTakeoverOwnerRunID: displayedWebMountSession?.ownerRunId,
+                failureMessageID: failureMessageID,
+                recoverableFailureReason: topBarRecoverableFailureReason
             )
-            return
+        )
+    }
+
+    /// Selects the latest high-value artifact produced in the current turn while excluding
+    /// automation / remote-screen process screenshots (`ChatAutomationScreenshotGrouping.isAutomationScreenshotTool`).
+    static func latestTurnOffscreenArtifact(
+        messages: [UIMessage],
+        index: ConversationArtifactIndex
+    ) -> ChatTopBarOffscreenArtifact? {
+        guard let lastUserIdx = messages.lastIndex(where: { $0.role == MessageRole.user }) else {
+            return nil
+        }
+        let tailMessages = Array(messages[lastUserIdx...])
+        let tailIds = Set(tailMessages.map(ChatMessageProjector.messageId(for:)))
+
+        if let html = index.htmlPages.last(where: { tailIds.contains($0.source.messageID) }) {
+            return ChatTopBarOffscreenArtifact(id: "artifact:\(html.id)", title: html.title, source: html.source)
         }
         if let file = index.files.last(where: { group in
             group.versions.last.map { tailIds.contains($0.source.messageID) } ?? false
         }), let version = file.versions.last {
             let name = (file.path as NSString).lastPathComponent
-            topBarDynamicSignals.recordLatestTurnArtifact(
-                ChatTopBarOffscreenArtifact(id: "artifact:\(file.id)", title: name.isEmpty ? file.path : name, source: version.source)
-            )
-            return
+            return ChatTopBarOffscreenArtifact(id: "artifact:\(file.id)", title: name.isEmpty ? file.path : name, source: version.source)
         }
-        if let img = index.images.last(where: { tailIds.contains($0.source.messageID) }) {
-            topBarDynamicSignals.recordLatestTurnArtifact(
-                ChatTopBarOffscreenArtifact(id: "artifact:\(img.id)", title: "生成的图片", source: img.source)
-            )
-            return
+
+        // Build lookup of automation/process-screenshot tool calls in this turn so they never trigger the dock.
+        var automationScreenshotToolIDs: Set<String> = []
+        for message in tailMessages {
+            for part in message.parts {
+                guard let tool = part as? UIMessagePart.Tool else { continue }
+                if ChatAutomationScreenshotGrouping.isAutomationScreenshotTool(tool, allowDiskLookup: false) {
+                    automationScreenshotToolIDs.insert(tool.toolCallId)
+                }
+            }
         }
-        topBarDynamicSignals.recordLatestTurnArtifact(nil)
+        if let img = index.images.last(where: { image in
+            guard tailIds.contains(image.source.messageID) else { return false }
+            if let toolCallID = image.source.toolCallID,
+               automationScreenshotToolIDs.contains(toolCallID) {
+                return false
+            }
+            return true
+        }) {
+            return ChatTopBarOffscreenArtifact(id: "artifact:\(img.id)", title: "生成的图片", source: img.source)
+        }
+        return nil
+    }
+
+    func updateLatestTurnArtifactForDynamicDock() {
+        let artifact = Self.latestTurnOffscreenArtifact(
+            messages: viewModel.messages,
+            index: artifactShelf.index
+        )
+        topBarDynamicSignals.recordLatestTurnArtifact(artifact)
     }
 
     func handleTopBarEmergencyStop() {
@@ -272,6 +316,8 @@ extension ChatView {
     }
 
     func handleTopBarOpenOffscreenArtifact(_ artifact: ChatTopBarOffscreenArtifact) {
+        topBarDynamicSignals.dismiss(id: artifact.id)
+        topBarDynamicSignals.updateArtifactOffscreen(false)
         guard let conversationID = currentConversationIdString,
               let anchor = ConversationArtifactIndex.anchor(
                 for: artifact.source,
@@ -280,6 +326,5 @@ extension ChatView {
                 requestToken: UUID()
               ) else { return }
         requestedMessageAnchor = anchor
-        topBarDynamicSignals.updateArtifactOffscreen(false)
     }
 }

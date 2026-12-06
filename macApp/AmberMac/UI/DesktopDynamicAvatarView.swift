@@ -11,7 +11,7 @@ struct DesktopDynamicAvatarView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var windowVisible = false
-    @State private var decoder = DesktopAvatarDecoder()
+    private let decoder = DesktopAvatarDecoder.shared
     @State private var rendered: (id: UUID, image: CGImage)?
 
     private struct PlaybackKey: Equatable {
@@ -211,6 +211,68 @@ struct DesktopAvatarSettingsCard: View {
                 do { try await store.importImage(url, into: slot) }
                 catch { self.error = error.localizedDescription }
             }
+        }
+    }
+}
+
+struct DesktopStabilizedAvatarBadge: View {
+    let rawSlot: DesktopAvatarSlot
+    let isExplicitHandoff: Bool
+    let waitsForInput: Bool
+    let blocked: Bool
+    let onTap: () -> Void
+
+    private struct Signal: Equatable {
+        let slot: DesktopAvatarSlot
+        let isExplicitHandoff: Bool
+        let immediateIdle: Bool
+    }
+
+    @State private var stabilizer = DesktopAvatarStateStabilizer(
+        initialSlot: .idle,
+        now: ProcessInfo.processInfo.systemUptime
+    )
+
+    var body: some View {
+        let store = DesktopAvatarStore.shared
+        let slot = (waitsForInput || blocked) ? .idle : stabilizer.displayedSlot
+        let signal = Signal(
+            slot: rawSlot,
+            isExplicitHandoff: isExplicitHandoff,
+            immediateIdle: waitsForInput || blocked
+        )
+
+        Group {
+            if let asset = store.asset(for: slot) ?? ((waitsForInput || blocked) ? store.asset(for: .working) : nil) {
+                Button(action: onTap) {
+                    DesktopDynamicAvatarView(asset: asset, slot: slot, size: 44, freeze: waitsForInput || blocked)
+                        .overlay {
+                            Circle().strokeBorder(blocked ? DesktopTheme.danger : waitsForInput ? DesktopTheme.accent : DesktopTheme.hairline)
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("形象人设")
+                .accessibilityValue(blocked ? "遇到问题" : waitsForInput ? "等待确认" : slot.title)
+                .help("形象人设")
+                .padding(.vertical, 6)
+            }
+        }
+        .onChange(of: signal, initial: true) { _, next in
+            stabilizer.update(
+                raw: next.slot,
+                isExplicitHandoff: next.isExplicitHandoff,
+                immediateIdle: next.immediateIdle,
+                now: ProcessInfo.processInfo.systemUptime
+            )
+        }
+        .task(id: stabilizer.pending) {
+            guard let pending = stabilizer.pending else { return }
+            let remaining = pending.deadline - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 {
+                try? await Task.sleep(for: .seconds(remaining))
+            }
+            guard !Task.isCancelled else { return }
+            stabilizer.tick(now: ProcessInfo.processInfo.systemUptime)
         }
     }
 }

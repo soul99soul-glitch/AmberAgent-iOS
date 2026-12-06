@@ -40,8 +40,12 @@ extension ChatView {
         let messages = viewModel.messages
         let awaitingFirstAssistantChunk = isStreamingFollowActive
             && messages.last(where: ChatMessageProjector.isConversationMessage)?.role == MessageRole.user
+        let focusedMessages = viewModel.focusedActiveTask.map { Array($0.generatedMessages.suffix(3)) }
         let activeToolStep = activeToolStepForIsland(
-            messages: messages, focusedMessages: viewModel.focusedActiveTask.map { Array($0.generatedMessages.suffix(3)) }
+            messages: messages, focusedMessages: focusedMessages
+        )
+        let activeAvatarToolSlot = Self.highestPriorityActiveAvatarToolSlot(
+            messages: messages, focusedMessages: focusedMessages
         )
         let failedToolStep = failedToolStepForIsland(messages: messages)
         let lastAssistantHasOpenReasoning = lastAssistantHasOpenReasoning(messages: messages)
@@ -51,6 +55,7 @@ extension ChatView {
             awaitingFirstAssistantChunk: awaitingFirstAssistantChunk,
             lastAssistantHasOpenReasoning: lastAssistantHasOpenReasoning,
             activeToolStep: activeToolStep,
+            activeAvatarToolSlot: activeAvatarToolSlot,
             failedToolStep: failedToolStep,
             browserTaskTitleCandidate: browserTaskTitleCandidate,
             inChatActiveTaskCount: taskCounts.active,
@@ -113,6 +118,55 @@ extension ChatView {
             return active
         }
         return activeStep(in: Array(messages.suffix(3)))
+    }
+
+    /// Evaluates all currently pending tools in parallel using priority `handoff > searching > working`
+    /// instead of tail-order scanning so concurrent tools do not mask cross-device or search activity.
+    static func highestPriorityActiveAvatarToolSlot(
+        messages: [UIMessage],
+        focusedMessages: [UIMessage]? = nil
+    ) -> AmberPersonaMotionSlot? {
+        func bestSlot(in candidates: [UIMessage]) -> AmberPersonaMotionSlot? {
+            var best: AmberPersonaMotionSlot?
+            for message in candidates {
+                let hasAssistantReplyText = message.parts.contains { part in
+                    guard let text = part as? UIMessagePart.Text else { return false }
+                    return text.text.contains { !$0.isWhitespace }
+                }
+                for part in message.parts {
+                    guard let tool = part as? UIMessagePart.Tool, tool.output.isEmpty else { continue }
+                    if hasAssistantReplyText {
+                        let lower = tool.toolName.lowercased()
+                        if lower.contains("subagent") || lower.contains("cloud") || lower.contains("background") {
+                            continue
+                        }
+                    }
+                    let slot = AmberPersonaMotionSlot.classifyTool(
+                        name: tool.toolName,
+                        title: nil,
+                        input: tool.input
+                    )
+                    if let slot, best == nil || slot.activePriority > best!.activePriority {
+                        best = slot
+                        if best == .handoff { return .handoff }
+                    }
+                }
+            }
+            return best
+        }
+        let focusedBest = focusedMessages.flatMap(bestSlot(in:))
+        if focusedBest == .handoff { return .handoff }
+        let tailBest = bestSlot(in: Array(messages.suffix(3)))
+        switch (focusedBest, tailBest) {
+        case let (lhs?, rhs?):
+            return lhs.activePriority >= rhs.activePriority ? lhs : rhs
+        case let (lhs?, nil):
+            return lhs
+        case let (nil, rhs?):
+            return rhs
+        case (nil, nil):
+            return nil
+        }
     }
 
     func refreshStreamingChatListSummary() {
@@ -227,26 +281,45 @@ extension ChatView {
 
     /// Four-state live persona avatar routing for the top bar (idle / working / handoff / searching)
     /// while preserving legacy 4-row mood semantics (`idle` / `running` / `needsInput` / `blocked`).
-    var personaAvatarState: AmberPersonaAvatarRuntimeState {
+    /// Evaluated inside an isolated avatar leaf view so `liveSummaryState` and `focusedActiveTask`
+    /// (`runActivityRevision`) never invalidate `ChatView.body`.
+    static func resolvePersonaAvatarState(
+        context: ChatTopBarPersonaAvatarContext
+    ) -> AmberPersonaAvatarRuntimeState {
+        let viewModel = context.viewModel
+        let liveSummaryState = context.liveSummaryState
         let focusedTask = viewModel.focusedActiveTask
         let activeStep = liveSummaryState.activeToolStep
-        let activeToolName = focusedTask?.activeToolName ?? activeStep?.tool?.toolName
-        let activeToolTitle = focusedTask?.activeToolTitle ?? activeStep?.title
-        let activePresentation = activeTimelinePresentation
-        let isWebBrowsing = displayedWebMountSession.map {
-            $0.controlOwner == .agent || $0.status == IOSWebMountRuntimeStatus.loading.rawValue
-        } ?? false
+        let focusedToolSlot = focusedTask.flatMap {
+            AmberPersonaMotionSlot.classifyTool(name: $0.activeToolName, title: $0.activeToolTitle)
+        }
+        let summaryToolSlot = liveSummaryState.activeAvatarToolSlot
+            ?? activeStep?.personaMotionSlot
+            ?? AmberPersonaMotionSlot.classifyTool(name: activeStep?.tool?.toolName, title: activeStep?.title)
+        let prioritizedToolSlot: AmberPersonaMotionSlot? = {
+            switch (focusedToolSlot, summaryToolSlot) {
+            case let (lhs?, rhs?):
+                return lhs.activePriority >= rhs.activePriority ? lhs : rhs
+            case let (lhs?, nil):
+                return lhs
+            case let (nil, rhs?):
+                return rhs
+            case (nil, nil):
+                return nil
+            }
+        }()
+
         let isGeneratingOrBusy = viewModel.isGenerationActive
             || viewModel.isLoading
             || viewModel.completionFeedback.hasActiveOrDrainingRun
             || !viewModel.activeTaskRunIdsForCurrentConversation.isEmpty
-            || activePresentation?.isActive == true
-            || isWebBrowsing
+            || viewModel.isBackgroundGenerationWaitingForForegroundResume
+            || context.isWebBrowsing
 
         let mood: AmberAgentPersonaMood
-        if activePresentation?.kind == .awaitingUser {
+        if viewModel.hasPendingUserGate {
             mood = .needsInput
-        } else if activePresentation?.tint == .red {
+        } else if context.showsTaskFailure && focusedTask == nil {
             mood = .blocked
         } else if isGeneratingOrBusy {
             mood = .running
@@ -256,14 +329,29 @@ extension ChatView {
 
         let slot = AmberPersonaMotionSlot.resolve(
             mood: mood,
-            activeToolName: isGeneratingOrBusy ? activeToolName : nil,
-            activeToolTitle: isGeneratingOrBusy ? activeToolTitle : nil,
-            projectedToolSlot: isGeneratingOrBusy && (activeToolName == nil || activeToolName == "memory_tool")
-                ? activeStep?.personaMotionSlot : nil,
-            isCrossDeviceHandoff: isPresentingRemoteScreenPeek,
-            isWebBrowsing: isWebBrowsing
+            activeToolName: isGeneratingOrBusy ? (focusedTask?.activeToolName ?? activeStep?.tool?.toolName) : nil,
+            activeToolTitle: isGeneratingOrBusy ? (focusedTask?.activeToolTitle ?? activeStep?.title) : nil,
+            projectedToolSlot: isGeneratingOrBusy ? prioritizedToolSlot : nil,
+            isCrossDeviceHandoff: context.isPresentingRemoteScreenPeek,
+            isWebBrowsing: context.isWebBrowsing
         )
         return AmberPersonaAvatarRuntimeState(mood: mood, motionSlot: slot)
+    }
+
+    var personaAvatarState: AmberPersonaAvatarRuntimeState {
+        let isWebBrowsing = displayedWebMountSession.map {
+            $0.controlOwner == .agent || $0.status == IOSWebMountRuntimeStatus.loading.rawValue
+        } ?? false
+        return Self.resolvePersonaAvatarState(
+            context: ChatTopBarPersonaAvatarContext(
+                viewModel: viewModel,
+                liveSummaryState: liveSummaryState,
+                showsTaskFailure: showsTaskFailure,
+                isPresentingRemoteScreenPeek: isPresentingRemoteScreenPeek,
+                isWebBrowsing: isWebBrowsing,
+                timelineScrollActivity: timelineScrollActivity
+            )
+        )
     }
 
     var timelineActivityState: ChatActivityIslandState {

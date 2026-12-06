@@ -26,6 +26,7 @@ struct ChatView: View {
     @Environment(RouterPath.self)  var router
     private var followGeneration: Bool { IOSChatRenderPreferences.shared.followGeneration }
     @State var scrollToBottomState = ChatScrollToBottomState()
+    @State var timelineScrollActivity = ChatTimelineScrollActivityState()
     @State var latestViewportState = ChatViewportStateBox()
     @State var scrollToBottomTrigger = 0
     /// iPhone Duo 外屏右侧竖条是否承载了返回 / 新对话等操作。
@@ -131,7 +132,7 @@ struct ChatView: View {
         return ids
     }
 
-    private var isCloudHostActive: Bool {
+    var isCloudHostActive: Bool {
         activeSpecialistBot == nil && MacGatewayStore.shared.connection != nil && MacGatewayStore.shared.isCloudMainDialogueSelected
     }
 
@@ -791,9 +792,6 @@ struct ChatView: View {
                 topBarDynamicSignals.noteReturnedToForeground(isUserTyping: !viewModel.inputText.isEmpty)
             }
         }
-        .onChange(of: viewModel.inputText.isEmpty) { _, isEmpty in
-            topBarDynamicSignals.noteUserTypingChanged(isTyping: !isEmpty)
-        }
     }
 
     private var personalContactPickerPresented: Binding<Bool> {
@@ -1278,6 +1276,29 @@ struct ChatView: View {
         let recapLoading = !generating && (currentConversationIdString.map {
             conversationStore.recapGenerator.isLoading(for: $0)
         } ?? false)
+        let isWebBrowsing = displayedWebMountSession.map {
+            $0.controlOwner == .agent || $0.status == IOSWebMountRuntimeStatus.loading.rawValue
+        } ?? false
+        let isWebMountTakeoverActive = displayedWebMountSession?.controlOwner == .agent
+            && !browserState.showWebMountDesktopBackends
+        let personaAvatarContext = ChatTopBarPersonaAvatarContext(
+            viewModel: viewModel,
+            liveSummaryState: liveSummaryState,
+            showsTaskFailure: showsTaskFailure,
+            isPresentingRemoteScreenPeek: isPresentingRemoteScreenPeek,
+            isWebBrowsing: isWebBrowsing,
+            timelineScrollActivity: timelineScrollActivity
+        )
+        let dynamicDockContext = ChatTopBarDynamicDockContext(
+            viewModel: viewModel,
+            topBarDynamicSignals: topBarDynamicSignals,
+            conversationActivityCenter: conversationActivityCenter,
+            isCloudHostActive: isCloudHostActive,
+            isWebMountTakeoverActive: isWebMountTakeoverActive,
+            webMountTakeoverOwnerRunID: displayedWebMountSession?.ownerRunId,
+            failureMessageID: failureMessageID,
+            recoverableFailureReason: topBarRecoverableFailureReason
+        )
         return ChatTopBarView(
             presentation: islandPresentation ?? .idle(currentIslandState),
             conversationID: currentConversationIdString,
@@ -1372,7 +1393,7 @@ struct ChatView: View {
             onSwipeBot: { delta in
                 Task { await swipeSpecialistBotSlot(delta: delta) }
             },
-            personaAvatarState: personaAvatarState,
+            personaAvatarContext: personaAvatarContext,
             onAvatarTap: {
                 if let bot = activeSpecialistBot {
                     editingSpecialistBot = bot
@@ -1380,8 +1401,7 @@ struct ChatView: View {
                     isPresentingEmbodimentHome = true
                 }
             },
-            dynamicDockSignals: resolvedTopBarDockSignals,
-            dismissedDockIDs: topBarDynamicSignals.dismissedIDs,
+            dynamicDockContext: dynamicDockContext,
             onDismissDynamicDock: { topBarDynamicSignals.dismiss(id: $0) },
             onTriggerEmergencyStop: handleTopBarEmergencyStop,
             onTriggerFallbackRetry: handleTopBarFallbackRetry,
@@ -1458,7 +1478,8 @@ struct ChatView: View {
                     activeMacApprovalCard = approval
                 },
                 presentsInlineApprovals: !isCloudHostActive,
-                topContentClearance: topBarContentClearance
+                topContentClearance: topBarContentClearance,
+                timelineScrollActivity: timelineScrollActivity
             )
             .environment(\.chatMessageInteractionStore, conversationStore.interactionStore)
             .environment(\.chatAgentDisplayNameOverride, activeSpecialistBot?.name)

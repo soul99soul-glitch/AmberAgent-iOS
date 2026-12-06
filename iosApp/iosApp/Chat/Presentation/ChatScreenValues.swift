@@ -707,6 +707,7 @@ final class ChatLiveSummaryState {
     var awaitingFirstAssistantChunk = false
     var lastAssistantHasOpenReasoning = false
     var activeToolStep: ChatToolStepModel?
+    var activeAvatarToolSlot: AmberPersonaMotionSlot?
     var failedToolStep: ChatToolStepModel?
     var browserTaskTitleCandidate: String?
     var inChatActiveTaskCount = 0
@@ -716,6 +717,7 @@ final class ChatLiveSummaryState {
         awaitingFirstAssistantChunk: Bool,
         lastAssistantHasOpenReasoning: Bool,
         activeToolStep: ChatToolStepModel?,
+        activeAvatarToolSlot: AmberPersonaMotionSlot? = nil,
         failedToolStep: ChatToolStepModel?,
         browserTaskTitleCandidate: String?,
         inChatActiveTaskCount: Int,
@@ -729,6 +731,9 @@ final class ChatLiveSummaryState {
         }
         if !Self.sameToolStepSummary(self.activeToolStep, activeToolStep) {
             self.activeToolStep = activeToolStep
+        }
+        if self.activeAvatarToolSlot != activeAvatarToolSlot {
+            self.activeAvatarToolSlot = activeAvatarToolSlot
         }
         if self.failedToolStep?.id != failedToolStep?.id {
             self.failedToolStep = failedToolStep
@@ -782,6 +787,57 @@ final class ChatScrollToBottomState {
             isVisible = visible
         }
     }
+}
+
+/// Isolated observable flag tracking whether the chat timeline is actively being dragged
+/// or decelerating. Observed ONLY by the top-bar persona avatar leaf so scrolling pauses
+/// GIF playback without invalidating `ChatView` or `ChatTopBarView`.
+@Observable
+@MainActor
+final class ChatTimelineScrollActivityState {
+    var isTimelineScrolling = false
+    @ObservationIgnored private var pendingScrolling: Bool?
+    @ObservationIgnored private var isScheduled = false
+
+    func setScrolling(_ scrolling: Bool) {
+        pendingScrolling = scrolling
+        guard scrolling != isTimelineScrolling else { return }
+        guard !isScheduled else { return }
+        isScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isScheduled = false
+            guard let target = self.pendingScrolling else { return }
+            self.pendingScrolling = nil
+            if self.isTimelineScrolling != target {
+                self.isTimelineScrolling = target
+            }
+        }
+    }
+}
+
+/// Reference container passed from `ChatView` into the avatar leaf view so reading
+/// `liveSummaryState`, `focusedActiveTask`, and `timelineScrollActivity` never invalidates `ChatView.body`.
+struct ChatTopBarPersonaAvatarContext {
+    let viewModel: ChatViewModel
+    let liveSummaryState: ChatLiveSummaryState
+    let showsTaskFailure: Bool
+    let isPresentingRemoteScreenPeek: Bool
+    let isWebBrowsing: Bool
+    let timelineScrollActivity: ChatTimelineScrollActivityState
+}
+
+/// Reference container passed from `ChatView` into the top-bar trailing dock leaf so reading
+/// `topBarDynamicSignals`, `viewModel.inputText`, and `MacGatewayStore` never invalidates `ChatView.body`.
+struct ChatTopBarDynamicDockContext {
+    let viewModel: ChatViewModel
+    let topBarDynamicSignals: ChatTopBarDynamicSignalController
+    let conversationActivityCenter: ConversationActivityCenter
+    let isCloudHostActive: Bool
+    let isWebMountTakeoverActive: Bool
+    let webMountTakeoverOwnerRunID: String?
+    let failureMessageID: String?
+    let recoverableFailureReason: String?
 }
 
 struct ChatScrollToBottomOverlay: View {

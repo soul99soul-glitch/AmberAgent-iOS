@@ -279,6 +279,7 @@ struct AmberAgentPersonaMedallionView: View {
     var showStagedPreview: Bool = false
     var reduceMotionOverride: Bool? = nil
     var motionSlotOverride: AmberPersonaMotionSlot? = nil
+    var isScrollPaused: Bool = false
     var immediateIdlePreviewToken: Int = 0
 
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
@@ -374,6 +375,7 @@ struct AmberAgentPersonaMedallionView: View {
                     resolvedSlot: resolvedMotion.slot,
                     diameter: diameter,
                     isPaused: effectiveReduceMotion,
+                    isScrollPaused: isScrollPaused,
                     immediateIdlePreviewToken: immediateIdlePreviewToken
                 )
             } else {

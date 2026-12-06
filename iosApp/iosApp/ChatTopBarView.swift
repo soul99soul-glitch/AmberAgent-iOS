@@ -72,10 +72,12 @@ struct ChatTopBarView: View {
     var activeBotSlotIndex: Int = 0
     var onSwipeBot: ((Int) -> Void)? = nil
     var personaAvatarState: AmberPersonaAvatarRuntimeState? = nil
+    var personaAvatarContext: ChatTopBarPersonaAvatarContext? = nil
     var onAvatarTap: (() -> Void)? = nil
     var onAvatarFrameChange: ((CGRect) -> Void)? = nil
 
     // Plan A Phase 1: 7-state unified top-bar dynamic dock signals & actions
+    var dynamicDockContext: ChatTopBarDynamicDockContext? = nil
     var dynamicDockSignals: ChatTopBarDockSignals? = nil
     var dismissedDockIDs: Set<String> = []
     var onDismissDynamicDock: (String) -> Void = { _ in }
@@ -121,6 +123,9 @@ struct ChatTopBarView: View {
     }
 
     private var resolvedDockSignals: ChatTopBarDockSignals {
+        if let dynamicDockContext {
+            return ChatView.resolveTopBarDockSignals(context: dynamicDockContext)
+        }
         if let dynamicDockSignals {
             return dynamicDockSignals
         }
@@ -139,7 +144,8 @@ struct ChatTopBarView: View {
     }
 
     private var dockState: ChatTopBarDockState {
-        .resolve(signals: resolvedDockSignals, dismissedIDs: dismissedDockIDs)
+        let dismissed = dynamicDockContext?.topBarDynamicSignals.dismissedIDs ?? dismissedDockIDs
+        return .resolve(signals: resolvedDockSignals, dismissedIDs: dismissed)
     }
 
     var body: some View {
@@ -247,7 +253,8 @@ struct ChatTopBarView: View {
         .onChange(of: reduceMotion) { _, reduced in
             if reduced { islandScale = 1 }
         }
-        .onChange(of: dockState.dismissID) { _, newID in
+        .onChange(of: dynamicDockContext == nil ? dockState.dismissID : nil) { _, newID in
+            guard dynamicDockContext == nil else { return }
             if newID == nil { tapRegions.dock = .null }
             if panel == .approval || panel == .continuity || panel == .whisper {
                 panel = nil
@@ -279,26 +286,43 @@ struct ChatTopBarView: View {
                 }
             }
             Spacer()
-            ChatTopBarTrailingDock(
-                state: dockState,
-                onTap: tapDock,
-                onDismiss: handleDismissDock,
-                onNewConversation: onNewConversation,
-                loadPreview: loadPreview,
-                previewRevision: previewRevision,
-                onOpenShelf: { panel = .shelf },
-                onExportConversation: onExportConversation,
-                onPasteClipboard: onPasteClipboardDewdrop
-            )
-            .onGeometryChange(for: CGRect.self) {
-                ChatSheetDismissSmoothnessPolicy.effectiveGlobalTapFrame(
-                    $0.frame(in: .global),
-                    isPanelOpen: panel != nil,
-                    isModalSheetPresented: isUnderlyingSheetPresented || isModalSheetPresented
+            if let dynamicDockContext {
+                ChatTopBarTrailingDockLeaf(
+                    context: dynamicDockContext,
+                    panel: $panel,
+                    tapRegions: tapRegions,
+                    isModalSheetPresented: isUnderlyingSheetPresented || isModalSheetPresented,
+                    onTapState: tapDock(state:),
+                    onDismissState: handleDismissDock(dismissID:state:),
+                    onNewConversation: onNewConversation,
+                    loadPreview: loadPreview,
+                    previewRevision: previewRevision,
+                    onOpenShelf: { panel = .shelf },
+                    onExportConversation: onExportConversation,
+                    onPasteClipboard: onPasteClipboardDewdrop
                 )
-            } action: { rect in
-                guard !dockState.isHidden, !rect.isNull else { return }
-                tapRegions.dock = rect
+            } else {
+                ChatTopBarTrailingDock(
+                    state: dockState,
+                    onTap: { tapDock(state: dockState) },
+                    onDismiss: { handleDismissDock(dismissID: $0, state: dockState) },
+                    onNewConversation: onNewConversation,
+                    loadPreview: loadPreview,
+                    previewRevision: previewRevision,
+                    onOpenShelf: { panel = .shelf },
+                    onExportConversation: onExportConversation,
+                    onPasteClipboard: onPasteClipboardDewdrop
+                )
+                .onGeometryChange(for: CGRect.self) {
+                    ChatSheetDismissSmoothnessPolicy.effectiveGlobalTapFrame(
+                        $0.frame(in: .global),
+                        isPanelOpen: panel != nil,
+                        isModalSheetPresented: isUnderlyingSheetPresented || isModalSheetPresented
+                    )
+                } action: { rect in
+                    guard !dockState.isHidden, !rect.isNull else { return }
+                    tapRegions.dock = rect
+                }
             }
         }
         .padding(.top, ChatTopBarLayout.toolbarTopPadding)
@@ -396,6 +420,7 @@ struct ChatTopBarView: View {
             botSlotCount: botSlotCount,
             activeBotSlotIndex: activeBotSlotIndex,
             personaAvatarState: personaAvatarState,
+            personaAvatarContext: personaAvatarContext,
             onAvatarTap: onAvatarTap,
             onAvatarFrameChange: onAvatarFrameChange
         )
@@ -847,11 +872,11 @@ struct ChatTopBarView: View {
         panel = .shelfCollapsed
     }
 
-    private func handleDismissDock(_ dismissID: String) {
-        if case let .approval(_, _, _, .some(notice)) = dockState {
+    private func handleDismissDock(dismissID: String, state: ChatTopBarDockState) {
+        if case let .approval(_, _, _, .some(notice)) = state {
             onDismiss(notice.conversationId)
         }
-        if case let .whisper(candidate) = dockState {
+        if case let .whisper(candidate) = state {
             onDismissWhisper(candidate)
         }
         onDismissDynamicDock(dismissID)
@@ -860,8 +885,8 @@ struct ChatTopBarView: View {
         }
     }
 
-    private func tapDock() {
-        switch dockState {
+    private func tapDock(state: ChatTopBarDockState) {
+        switch state {
         case .hidden:
             panel = nil
         case .approval(_, _, let isCrossDevice, let notice):
@@ -964,5 +989,62 @@ final class ChatDockTapRegions {
 
     func contains(_ point: CGPoint) -> Bool {
         dock.contains(point) || island.contains(point) || panel.contains(point)
+    }
+}
+
+/// Isolated trailing-dock leaf so observing `topBarDynamicSignals`, `viewModel.inputText.isEmpty`,
+/// and `MacGatewayStore` updates never invalidates `ChatView` or `ChatTopBarView`.
+private struct ChatTopBarTrailingDockLeaf: View {
+    let context: ChatTopBarDynamicDockContext
+    @Binding var panel: ChatTopBarPanel?
+    let tapRegions: ChatDockTapRegions
+    let isModalSheetPresented: Bool
+    let onTapState: (ChatTopBarDockState) -> Void
+    let onDismissState: (String, ChatTopBarDockState) -> Void
+    let onNewConversation: () -> Void
+    let loadPreview: (String) async -> String?
+    let previewRevision: (String) -> String?
+    let onOpenShelf: () -> Void
+    let onExportConversation: (IOSConversationExportFormat) -> Void
+    let onPasteClipboard: ([String]) -> Void
+
+    var body: some View {
+        let signals = ChatView.resolveTopBarDockSignals(context: context)
+        let state = ChatTopBarDockState.resolve(
+            signals: signals,
+            dismissedIDs: context.topBarDynamicSignals.dismissedIDs
+        )
+        let isInputEmpty = context.viewModel.inputText.isEmpty
+
+        ChatTopBarTrailingDock(
+            state: state,
+            onTap: { onTapState(state) },
+            onDismiss: { onDismissState($0, state) },
+            onNewConversation: onNewConversation,
+            loadPreview: loadPreview,
+            previewRevision: previewRevision,
+            onOpenShelf: onOpenShelf,
+            onExportConversation: onExportConversation,
+            onPasteClipboard: onPasteClipboard
+        )
+        .onGeometryChange(for: CGRect.self) {
+            ChatSheetDismissSmoothnessPolicy.effectiveGlobalTapFrame(
+                $0.frame(in: .global),
+                isPanelOpen: panel != nil,
+                isModalSheetPresented: isModalSheetPresented
+            )
+        } action: { rect in
+            guard !state.isHidden, !rect.isNull else { return }
+            tapRegions.dock = rect
+        }
+        .onChange(of: state.dismissID) { _, newID in
+            if newID == nil { tapRegions.dock = .null }
+            if panel == .approval || panel == .continuity || panel == .whisper {
+                panel = nil
+            }
+        }
+        .onChange(of: isInputEmpty) { _, isEmpty in
+            context.topBarDynamicSignals.noteUserTypingChanged(isTyping: !isEmpty)
+        }
     }
 }

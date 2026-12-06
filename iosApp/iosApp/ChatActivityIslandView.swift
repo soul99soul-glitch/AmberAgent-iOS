@@ -310,6 +310,7 @@ struct ChatActivityIslandView: View {
     var botSlotCount: Int = 1
     var activeBotSlotIndex: Int = 0
     var personaAvatarState: AmberPersonaAvatarRuntimeState? = nil
+    var personaAvatarContext: ChatTopBarPersonaAvatarContext? = nil
     var onAvatarTap: (() -> Void)? = nil
     var onAvatarFrameChange: ((CGRect) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -321,6 +322,7 @@ struct ChatActivityIslandView: View {
          backgroundRunningCount: Int = 0, capsuleScale: CGFloat = 1,
          activeSpecialistBot: SpecialistBot? = nil, botSlotCount: Int = 1, activeBotSlotIndex: Int = 0,
          personaAvatarState: AmberPersonaAvatarRuntimeState? = nil,
+         personaAvatarContext: ChatTopBarPersonaAvatarContext? = nil,
          onAvatarTap: (() -> Void)? = nil, onAvatarFrameChange: ((CGRect) -> Void)? = nil) {
         self.presentation = presentation
         self.maxWidth = maxWidth
@@ -332,6 +334,7 @@ struct ChatActivityIslandView: View {
         self.botSlotCount = botSlotCount
         self.activeBotSlotIndex = activeBotSlotIndex
         self.personaAvatarState = personaAvatarState
+        self.personaAvatarContext = personaAvatarContext
         self.onAvatarTap = onAvatarTap
         self.onAvatarFrameChange = onAvatarFrameChange
     }
@@ -470,6 +473,15 @@ struct ChatActivityIslandView: View {
                 emoji: activeSpecialistBot.avatarEmoji,
                 diameter: ChatTopBarLayout.avatarDiameter,
                 isRunning: state.isActive || backgroundRunningCount > 0
+            )
+        } else if let personaAvatarContext {
+            ChatActivityIslandPersonaAvatarLeaf(
+                context: personaAvatarContext,
+                fallbackMood: personaMood,
+                fallbackSlot: personaMotionSlot,
+                isIslandBlocked: presentation.isTerminalHold || state.tint == .red,
+                isIslandAwaitingUser: state.kind == .awaitingUser,
+                diameter: ChatTopBarLayout.avatarDiameter
             )
         } else {
             AmberAgentPersonaMedallionView(
@@ -714,5 +726,71 @@ struct SpecialistBotTopMedallionView: View {
                 )
         }
         .accessibilityHidden(true)
+    }
+}
+
+/// Isolated leaf view that observes live task/tool state and timeline scrolling exclusively
+/// for the top-bar persona avatar, preventing `ChatView`, `ChatTopBarView`, and `ChatActivityIslandView`
+/// from invalidating on tool ticks, `runActivityRevision`, or scroll phase changes.
+private struct ChatActivityIslandPersonaAvatarLeaf: View {
+    let context: ChatTopBarPersonaAvatarContext
+    let fallbackMood: AmberAgentPersonaMood
+    let fallbackSlot: AmberPersonaMotionSlot
+    let isIslandBlocked: Bool
+    let isIslandAwaitingUser: Bool
+    let diameter: CGFloat
+
+    private struct RawSignal: Equatable {
+        let slot: AmberPersonaMotionSlot
+        let isExplicitHandoff: Bool
+        let immediateIdle: Bool
+    }
+
+    @State private var stabilizer = AmberPersonaMotionStabilizer(
+        initialSlot: .idle,
+        now: ProcessInfo.processInfo.systemUptime
+    )
+
+    var body: some View {
+        let runtime = ChatView.resolvePersonaAvatarState(context: context)
+        let resolvedMood: AmberAgentPersonaMood = {
+            if isIslandAwaitingUser { return .needsInput }
+            if isIslandBlocked { return .blocked }
+            return runtime.mood
+        }()
+        let rawSlot: AmberPersonaMotionSlot = {
+            if isIslandAwaitingUser || isIslandBlocked { return .idle }
+            return runtime.motionSlot
+        }()
+        let signal = RawSignal(
+            slot: rawSlot,
+            isExplicitHandoff: context.isPresentingRemoteScreenPeek,
+            immediateIdle: resolvedMood == .needsInput || resolvedMood == .blocked
+        )
+        let isScrolling = context.timelineScrollActivity.isTimelineScrolling
+
+        AmberAgentPersonaMedallionView(
+            mood: resolvedMood,
+            diameter: diameter,
+            motionSlotOverride: stabilizer.displayedSlot,
+            isScrollPaused: isScrolling
+        )
+        .onChange(of: signal, initial: true) { _, next in
+            stabilizer.update(
+                raw: next.slot,
+                isExplicitHandoff: next.isExplicitHandoff,
+                immediateIdle: next.immediateIdle,
+                now: ProcessInfo.processInfo.systemUptime
+            )
+        }
+        .task(id: stabilizer.pending) {
+            guard let pending = stabilizer.pending else { return }
+            let remaining = pending.deadline - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 {
+                try? await Task.sleep(for: .seconds(remaining))
+            }
+            guard !Task.isCancelled else { return }
+            stabilizer.tick(now: ProcessInfo.processInfo.systemUptime)
+        }
     }
 }

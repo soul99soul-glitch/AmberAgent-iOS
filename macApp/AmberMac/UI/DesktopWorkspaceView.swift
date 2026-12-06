@@ -989,7 +989,7 @@ struct DesktopWorkspaceView: View {
             }
             let blocked = workspace.errorMessage != nil
             let isHandoff = avatarHandoffs.values.contains(where: { $0 == conversationID })
-            let slot: DesktopAvatarSlot = if waitsForInput || blocked {
+            let rawSlot: DesktopAvatarSlot = if waitsForInput || blocked {
                 .idle
             } else if isHandoff || activities.contains(.handoff) {
                 .handoff
@@ -1000,19 +1000,13 @@ struct DesktopWorkspaceView: View {
             } else {
                 .idle
             }
-            if let asset = store.asset(for: slot) ?? ((waitsForInput || blocked) ? store.asset(for: .working) : nil) {
-                Button { agentSoulPresented = true } label: {
-                    DesktopDynamicAvatarView(asset: asset, slot: slot, size: 44, freeze: waitsForInput || blocked)
-                        .overlay {
-                            Circle().strokeBorder(blocked ? DesktopTheme.danger : waitsForInput ? DesktopTheme.accent : DesktopTheme.hairline)
-                        }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("形象人设")
-                .accessibilityValue(blocked ? "遇到问题" : waitsForInput ? "等待确认" : slot.title)
-                .help("形象人设")
-                .padding(.vertical, 6)
-            }
+            DesktopStabilizedAvatarBadge(
+                rawSlot: rawSlot,
+                isExplicitHandoff: isHandoff,
+                waitsForInput: waitsForInput,
+                blocked: blocked,
+                onTap: { agentSoulPresented = true }
+            )
         }
     }
     private var windowTitle: String {
