@@ -13,6 +13,7 @@ final class ChatCompletionFeedback: Equatable {
     @ObservationIgnored private var runs: [String: RunState] = [:]
     @ObservationIgnored private var messageRunIDs: [String: String] = [:]
     @ObservationIgnored private let trigger: () -> Void
+    @ObservationIgnored var onDidBecomeIdle: (() -> Void)?
 
     private struct Part: Hashable {
         let messageID: String
@@ -36,9 +37,13 @@ final class ChatCompletionFeedback: Equatable {
     }
 
     private func syncActiveOrDrainingState() {
+        let wasActive = hasActiveOrDrainingRun
         let next = runs.values.contains { !$0.terminalReceived || $0.pending != nil }
         if hasActiveOrDrainingRun != next {
             hasActiveOrDrainingRun = next
+            if wasActive && !next {
+                onDidBecomeIdle?()
+            }
         }
     }
 

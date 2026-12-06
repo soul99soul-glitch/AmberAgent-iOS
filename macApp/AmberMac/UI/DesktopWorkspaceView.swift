@@ -673,6 +673,9 @@ struct DesktopWorkspaceView: View {
         store.activeReturnResultHandoffHandler = { [weak workspace] handoff in
             await workspace?.applyReturnResultHandoff(handoff) ?? false
         }
+        store.activeReturnResultConversationBusy = { [weak workspace] conversationId in
+            workspace?.isConversationBusyForReturnResult(conversationIdHex: conversationId) ?? false
+        }
         store.activeIncomingHandoffAutoAcceptor = { [weak workspace] handoff in
             guard let workspace else { return false }
             await workspace.waitUntilLoaded()

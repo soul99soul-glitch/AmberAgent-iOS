@@ -316,6 +316,18 @@ struct AppShell: View {
             }
         }
         store.macSlot?.activeCrossDeviceConversationExists = store.activeCrossDeviceConversationExists
+        let returnResultBusyCheck: @MainActor (String) -> Bool = { [chatViewModel] conversationId in
+            chatViewModel.isConversationBusyForReturnResult(conversationIdHex: conversationId)
+        }
+        store.activeReturnResultConversationBusy = returnResultBusyCheck
+        store.macSlot?.activeReturnResultConversationBusy = returnResultBusyCheck
+        chatViewModel.onConversationMayBeIdleForReturnResult = { [weak store] conversationId in
+            let hex = conversationId.toHexDashString()
+            Task { @MainActor [weak store] in
+                await store?.flushPendingReturnResultHandoffs(for: hex)
+                await store?.macSlot?.flushPendingReturnResultHandoffs(for: hex)
+            }
+        }
         for slot in [store, store.mac] {
             for event in slot.cloudDialogueEvents {
                 slot.writeBackUnifiedDelegatedResultIfNeeded(for: event)

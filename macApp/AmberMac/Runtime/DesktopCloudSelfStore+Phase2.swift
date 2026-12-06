@@ -233,16 +233,7 @@ extension DesktopCloudSelfStore {
                 return
             }
             if item.isReturnResult {
-                if let handler = activeReturnResultHandoffHandler, await handler(item) {
-                    _ = await dismissUnifiedIncomingHandoff(id: item.id)
-                }
-                if NSApp?.isActive != true {
-                    _ = await notifications?.notifyCrossDeviceHandoff(
-                        handoffId: item.id,
-                        sourceDeviceName: item.sourceDeviceName,
-                        isReturnResult: true
-                    )
-                }
+                _ = await receiveReturnResultHandoff(item, notifyIfInactive: true)
                 return
             }
             handoffRefreshGeneration += 1
@@ -276,6 +267,7 @@ extension DesktopCloudSelfStore {
             handoffRefreshGeneration += 1
             incomingHandoffs.removeAll { $0.id == deleted.id }
             unifiedIncomingHandoffs.removeAll { $0.id == deleted.id }
+            removePendingReturnResultHandoff(id: deleted.id)
 
         case "relay.created":
             guard let item = try? decoder.decode(RelayItemMetadata.self, from: payloadData),

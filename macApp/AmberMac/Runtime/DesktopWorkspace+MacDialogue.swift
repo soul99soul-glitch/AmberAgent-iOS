@@ -149,6 +149,7 @@ extension DesktopWorkspace {
             dialogueRunConversationIDs.remove(conversationID)
             dialogueWorkItemByConversation[conversationID] = nil
             agentTasks.unattendedConversations[conversationID] = nil
+            scheduleReturnResultFlushIfIdle(for: conversationID)
             if !dispatchNextPendingRoundtripIfIdle(for: conversationID) {
                 dispatchPendingHandoffAutoGreetIfIdle(for: conversationID)
             }

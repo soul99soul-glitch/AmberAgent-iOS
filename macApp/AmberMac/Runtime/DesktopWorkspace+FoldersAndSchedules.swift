@@ -524,6 +524,7 @@ extension DesktopWorkspace {
             agentTasks.unattendedConversations[conversationID] = nil
             if scheduledRunConversationIDs.remove(conversationID) != nil {
                 scheduledGenerations[conversationID] = nil
+                scheduleReturnResultFlushIfIdle(for: conversationID)
                 _ = dispatchNextPendingRoundtripIfIdle(for: conversationID)
                 drainNextBotDispatch(for: conversationID)
             }
@@ -637,6 +638,7 @@ extension DesktopWorkspace {
         // the run until it returns.
         scheduledRunConversationIDs.remove(conversationID); scheduledGenerations[conversationID] = nil
         agentTasks.unattendedConversations[conversationID] = nil
+        scheduleReturnResultFlushIfIdle(for: conversationID)
         if !dispatchNextPendingRoundtripIfIdle(for: conversationID) {
             dispatchPendingHandoffAutoGreetIfIdle(for: conversationID)
         }

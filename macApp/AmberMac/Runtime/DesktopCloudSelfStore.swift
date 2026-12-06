@@ -130,6 +130,10 @@ import Observation
     @ObservationIgnored var activeScreenVideoCardInserter: (@MainActor (CrossDeviceCard, DesktopScreenCardVideoPayload, String?) async -> Bool)? = nil
     @ObservationIgnored var activeOrchestrationCardInserter: (@MainActor (DesktopOrchestrationCard, String?) async -> Bool)? = nil
     @ObservationIgnored var activeReturnResultHandoffHandler: (@MainActor (DesktopUnifiedHandoffItem) async -> Bool)? = nil
+    @ObservationIgnored var activeReturnResultConversationBusy: (@MainActor (String) -> Bool)? = nil
+    @ObservationIgnored var pendingReturnResultHandoffsByConversation: [String: [DesktopUnifiedHandoffItem]] = [:]
+    @ObservationIgnored var flushingReturnResultConversations: Set<String> = []
+    @ObservationIgnored var returnHandoffsInFlight: Set<String> = []
     @ObservationIgnored var activeIncomingHandoffAutoAcceptor: (@MainActor (DesktopUnifiedHandoffItem) async -> Bool)? = nil
     @ObservationIgnored var activeRemoteAssistantMessageInserter: (@MainActor (_ resultID: String, _ sourceLabel: String, _ text: String, _ images: [DesktopMessageImage], _ conversationId: String?) async -> Bool)? = nil
     @ObservationIgnored var activeOrchestrationsByConversation: [String: DesktopOrchestrationCard] = [:]
@@ -1062,6 +1066,9 @@ import Observation
         busyCrossDeviceApprovalIds = []
         incomingHandoffs = []
         unifiedIncomingHandoffs = []
+        pendingReturnResultHandoffsByConversation.removeAll()
+        flushingReturnResultConversations.removeAll()
+        returnHandoffsInFlight.removeAll()
         peerSessionCheckpoints = []
         dismissedCheckpointKeys = []
         deviceEventSeq = 0

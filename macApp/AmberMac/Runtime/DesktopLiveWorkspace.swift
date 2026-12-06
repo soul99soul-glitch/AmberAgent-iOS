@@ -128,6 +128,9 @@ import Foundation
             cloudStore.activeReturnResultHandoffHandler = { [weak self] handoff in
                 await self?.applyReturnResultHandoff(handoff) ?? false
             }
+            cloudStore.activeReturnResultConversationBusy = { [weak self] conversationId in
+                self?.isConversationBusyForReturnResult(conversationIdHex: conversationId) ?? false
+            }
             cloudStore.activeIncomingHandoffAutoAcceptor = { [weak self] handoff in
                 guard let self else { return false }
                 await self.waitUntilLoaded()

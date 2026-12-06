@@ -1203,4 +1203,256 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         XCTAssertEqual(viewModel.messages.count, 1)
         XCTAssertTrue(deletedIds.withLock { $0.contains("hnd_ret_orphan") })
     }
+
+    // MARK: - Timing Gate (`return_result` Queuing While Target Conversation Is Busy / Revealing)
+
+    private func makeReturnResultHandoff(
+        id: String,
+        roundtripId: String?,
+        targetConvHex: String,
+        text: String,
+        createdAtMs: Int64
+    ) -> IOSHandoffItem {
+        IOSHandoffItem(
+            id: id,
+            kind: "return_result",
+            roundtripId: roundtripId,
+            autoReturn: false,
+            sourceConversationId: "mi-conv",
+            targetConversationId: targetConvHex,
+            host: "local",
+            summary: text,
+            messages: [CrossDeviceHandoffMessage(role: "assistant", text: text)],
+            sourceDeviceId: "mi-15",
+            sourceDeviceName: "小米 15",
+            sourcePlatform: "android",
+            targetDeviceId: "ios-a",
+            createdAtMs: createdAtMs,
+            expiresAtMs: createdAtMs + 900_000
+        )
+    }
+
+    private final class TimingGateDeletedIdsRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ids: [String] = []
+        func append(_ id: String) {
+            lock.lock()
+            ids.append(id)
+            lock.unlock()
+        }
+        func snapshot() -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return ids
+        }
+    }
+
+    private func makeTimingGateHarness() async throws -> (
+        defaults: UserDefaults,
+        suiteName: String,
+        convDir: URL,
+        conversationStore: IOSConversationStore,
+        viewModel: ChatViewModel,
+        store: MacGatewayStore,
+        deletedIds: TimingGateDeletedIdsRecorder
+    ) {
+        let suiteName = "test.roundtrip.timinggate.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let convDir = FileManager.default.temporaryDirectory.appendingPathComponent("timing-gate-ios-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+        let conversationStore = IOSConversationStore(baseDirectory: convDir)
+        await conversationStore.bootstrap()
+
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(), autoGenerateResponses: false)
+        viewModel.conversationStore = conversationStore
+        viewModel.reloadFromStore()
+
+        let deletedIds = TimingGateDeletedIdsRecorder()
+        let client = MacGatewayClient(
+            addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", token: "tok",
+            transport: { request, _ in
+                if request.httpMethod == "DELETE", let last = request.url?.lastPathComponent {
+                    deletedIds.append(last)
+                    return (Data(#"{"deleted":true,"id":"\#(last)"}"#.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+                return (Data("{}".utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        )
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", deviceId: "ios-a"),
+            client: client
+        )
+        store.activeCrossDeviceConversationExists = { [conversationStore, viewModel] id in
+            guard let uuid = KotlinUuid.companion.parseOrNull(uuidString: id) else { return false }
+            if viewModel.currentConversationId == uuid { return true }
+            return (try? await conversationStore.loadConversationForOrchestration(uuid)) != nil
+        }
+        store.activeCrossDeviceAssistantMessageInserter = { [viewModel] dedupeKey, text, sourceLabel, _, _, targetConvId in
+            await viewModel.appendOrUpdateAttributedAssistantMessage(
+                dedupeKey: dedupeKey, text: text, sourceLabel: sourceLabel, targetConversationIdHex: targetConvId
+            )
+        }
+        store.activeReturnResultConversationBusy = { [viewModel] conversationId in
+            viewModel.isConversationBusyForReturnResult(conversationIdHex: conversationId)
+        }
+        viewModel.onConversationMayBeIdleForReturnResult = { [weak store] conversationId in
+            let hex = conversationId.toHexDashString()
+            Task { @MainActor [weak store] in
+                await store?.flushPendingReturnResultHandoffs(for: hex)
+            }
+        }
+        return (defaults, suiteName, convDir, conversationStore, viewModel, store, deletedIds)
+    }
+
+    func testReturnResultTimingGateDefersDuringGenerationAndSegmentedRevealThenFlushesFIFOAndAcks() async throws {
+        let harness = try await makeTimingGateHarness()
+        defer {
+            harness.defaults.removePersistentDomain(forName: harness.suiteName)
+            try? FileManager.default.removeItem(at: harness.convDir)
+        }
+        let viewModel = harness.viewModel
+        let store = harness.store
+        let convId = try XCTUnwrap(viewModel.currentConversationId)
+        let convHex = convId.toHexDashString()
+
+        // 1. Conversation C is actively generating + foreground segmented reveal feedback active.
+        var isGenerating = true
+        viewModel.generationActiveOverrideForTesting = { id in
+            isGenerating && id == convId
+        }
+        let feedback = viewModel.completionFeedback
+        feedback.setForegroundVisible(true)
+        feedback.begin(runID: "run-seg-1")
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        let ret1 = makeReturnResultHandoff(id: "hnd_tg_1", roundtripId: "rt_tg_1", targetConvHex: convHex, text: "小米第一条回复", createdAtMs: nowMs)
+        var ret1Dup = ret1
+        ret1Dup.id = "hnd_tg_1_retry"
+        let ret2 = makeReturnResultHandoff(id: "hnd_tg_2", roundtripId: "rt_tg_2", targetConvHex: convHex, text: "小米第二条回复", createdAtMs: nowMs + 10)
+
+        let applied1 = await store.receiveReturnResultHandoff(ret1)
+        let applied1Dup = await store.receiveReturnResultHandoff(ret1Dup)
+        let applied2 = await store.receiveReturnResultHandoff(ret2)
+
+        XCTAssertFalse(applied1, "Busy target conversation must defer return_result")
+        XCTAssertFalse(applied1Dup, "Duplicate delivery while busy must remain deferred")
+        XCTAssertFalse(applied2, "Second return_result while busy must also queue")
+        XCTAssertTrue(viewModel.messages.isEmpty, "Deferred return_result must not persist while generating")
+        XCTAssertTrue(harness.deletedIds.snapshot().isEmpty, "Deferred return_result must not send DELETE ACK")
+        XCTAssertEqual(
+            store.pendingReturnResultHandoffsByConversation[convHex.lowercased()]?.map(\.resolvedRoundtripKey),
+            ["rt_tg_1", "rt_tg_2"],
+            "Queue must deduplicate by roundtripId ?? handoffId and preserve FIFO order"
+        )
+
+        // 2. LLM stream ends, but segmented reveal still has unrevealed tail pending drain.
+        feedback.complete(runID: "run-seg-1", messageID: "local-msg-1", textParts: [0: "我已经发给小米了，等它回复。"])
+        isGenerating = false
+        viewModel.notifyConversationMayBeIdleForReturnResult(convId)
+        try await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertTrue(viewModel.isConversationBusyForReturnResult(conversationIdHex: convHex), "Pending segmented reveal must keep timing gate closed")
+        XCTAssertTrue(viewModel.messages.isEmpty, "Must not flush before segmented reveal drains")
+        XCTAssertTrue(harness.deletedIds.snapshot().isEmpty, "Must not ACK before segmented reveal drains")
+
+        // 3. Segmented reveal drains completely -> automatic FIFO flush + persist + ACK.
+        feedback.didDrain(runID: "run-seg-1", messageID: "local-msg-1", partIndex: 0, text: "我已经发给小米了，等它回复。")
+        for _ in 0..<40 where harness.deletedIds.snapshot().count < 2 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        XCTAssertFalse(store.hasPendingReturnResultHandoffs(for: convHex))
+        XCTAssertEqual(viewModel.messages.map { $0.toText() }, ["小米第一条回复", "小米第二条回复"])
+        XCTAssertEqual(harness.deletedIds.snapshot(), ["hnd_tg_1", "hnd_tg_2"])
+    }
+
+    func testReturnResultTimingGateDoesNotBlockIdleConversationWhileAnotherIsBusy() async throws {
+        let harness = try await makeTimingGateHarness()
+        defer {
+            harness.defaults.removePersistentDomain(forName: harness.suiteName)
+            try? FileManager.default.removeItem(at: harness.convDir)
+        }
+        let convStore = harness.conversationStore
+        let viewModel = harness.viewModel
+        let store = harness.store
+
+        let convC = try XCTUnwrap(viewModel.currentConversationId)
+        let convCHex = convC.toHexDashString()
+        await convStore.newConversation()
+        viewModel.reloadFromStore()
+        let convD = try XCTUnwrap(viewModel.currentConversationId)
+        XCTAssertNotEqual(convC, convD)
+
+        // Conversation D is actively generating while C is idle.
+        viewModel.generationActiveOverrideForTesting = { id in id == convD }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        let retC = makeReturnResultHandoff(id: "hnd_idle_c", roundtripId: "rt_idle_c", targetConvHex: convCHex, text: "直接写入空闲会话 C", createdAtMs: nowMs)
+        let applied = await store.receiveReturnResultHandoff(retC)
+
+        XCTAssertTrue(applied, "Idle target conversation C must not be blocked by busy conversation D")
+        XCTAssertFalse(store.hasPendingReturnResultHandoffs(for: convCHex))
+        XCTAssertEqual(harness.deletedIds.snapshot(), ["hnd_idle_c"])
+        let loadedC = try await convStore.loadConversationForOrchestration(convC)
+        XCTAssertEqual(loadedC?.currentMessages.last?.toText(), "直接写入空闲会话 C")
+        XCTAssertTrue(viewModel.messages.isEmpty, "Current busy conversation D must not be polluted")
+    }
+
+    func testReturnResultTimingGateFlushesOnCancelFailAndAfterSwitchingAway() async throws {
+        let harness = try await makeTimingGateHarness()
+        defer {
+            harness.defaults.removePersistentDomain(forName: harness.suiteName)
+            try? FileManager.default.removeItem(at: harness.convDir)
+        }
+        let convStore = harness.conversationStore
+        let viewModel = harness.viewModel
+        let store = harness.store
+
+        let convC = try XCTUnwrap(viewModel.currentConversationId)
+        let convCHex = convC.toHexDashString()
+
+        // Case A: Cancel/fail terminal state flushes immediately.
+        var isGeneratingC = true
+        viewModel.generationActiveOverrideForTesting = { id in isGeneratingC && id == convC }
+        let feedbackC = viewModel.completionFeedback
+        feedbackC.setForegroundVisible(true)
+        feedbackC.begin(runID: "run-cancel-1")
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        let retCancel = makeReturnResultHandoff(id: "hnd_cancel_1", roundtripId: "rt_cancel_1", targetConvHex: convCHex, text: "取消后冲刷结果", createdAtMs: nowMs)
+        let cancelDeferred = await store.receiveReturnResultHandoff(retCancel)
+        XCTAssertFalse(cancelDeferred)
+        XCTAssertTrue(harness.deletedIds.snapshot().isEmpty)
+
+        isGeneratingC = false
+        feedbackC.finishWithoutFeedback(runID: "run-cancel-1")
+        for _ in 0..<40 where harness.deletedIds.snapshot().isEmpty {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(viewModel.messages.map { $0.toText() }, ["取消后冲刷结果"])
+        XCTAssertEqual(harness.deletedIds.snapshot(), ["hnd_cancel_1"])
+
+        // Case B: While C is draining segmented reveal, user switches away to conversation D -> C still flushes & ACKs.
+        isGeneratingC = true
+        feedbackC.begin(runID: "run-switch-2")
+        let retSwitch = makeReturnResultHandoff(id: "hnd_switch_2", roundtripId: "rt_switch_2", targetConvHex: convCHex, text: "切会话后照常落盘 C", createdAtMs: nowMs + 20)
+        let switchDeferred = await store.receiveReturnResultHandoff(retSwitch)
+        XCTAssertFalse(switchDeferred)
+        feedbackC.complete(runID: "run-switch-2", messageID: "local-msg-2", textParts: [0: "本端尾段"])
+        isGeneratingC = false
+
+        // Switch UI away to D (ChatCompletionFeedbackVisibility calls setForegroundVisible(false) on C).
+        await convStore.newConversation()
+        viewModel.reloadFromStore()
+        feedbackC.setForegroundVisible(false)
+
+        for _ in 0..<40 where harness.deletedIds.snapshot().count < 2 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertFalse(store.hasPendingReturnResultHandoffs(for: convCHex))
+        XCTAssertEqual(harness.deletedIds.snapshot(), ["hnd_cancel_1", "hnd_switch_2"])
+        let loadedC = try await convStore.loadConversationForOrchestration(convC)
+        XCTAssertEqual(loadedC?.currentMessages.last?.toText(), "切会话后照常落盘 C")
+    }
 }

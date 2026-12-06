@@ -88,6 +88,7 @@ final class ChatViewModel {
     @ObservationIgnored var acceptingHandoffIds = Set<String>()
     @ObservationIgnored var pendingHandoffAutoGreetByConversation: [String: PendingHandoffAutoGreet] = [:]
     @ObservationIgnored var pendingRoundtripReplyIdsByConversation: [String: [String]] = [:]
+    @ObservationIgnored var onConversationMayBeIdleForReturnResult: ((KotlinUuid) -> Void)?
 
 #if DEBUG
     @ObservationIgnored var beforeIdleMailboxPreviewApplyForTesting: (() async -> Void)?
@@ -629,6 +630,24 @@ final class ChatViewModel {
             return true
         }
         return IOSChatBackgroundGenerationCoordinator.shared.hasActiveJob(conversationId: conversationId)
+    }
+
+    /// Returns `true` while `conversationIdHex` is actively generating/running tools
+    /// or still draining its foreground segmented/streaming reveal tail.
+    func isConversationBusyForReturnResult(conversationIdHex: String) -> Bool {
+        let trimmed = conversationIdHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let uuid = KotlinUuid.companion.parseOrNull(uuidString: trimmed) else { return false }
+        if isGenerationActive(conversationId: uuid) { return true }
+        if runRegistry.run(for: uuid)?.state.completionFeedback.hasActiveOrDrainingRun == true {
+            return true
+        }
+        return false
+    }
+
+    func notifyConversationMayBeIdleForReturnResult(_ conversationId: KotlinUuid?) {
+        guard let conversationId else { return }
+        guard !isConversationBusyForReturnResult(conversationIdHex: conversationId.toHexDashString()) else { return }
+        onConversationMayBeIdleForReturnResult?(conversationId)
     }
 
     /// Restore replaces conversation documents. It must not race an in-flight
@@ -1288,6 +1307,9 @@ final class ChatViewModel {
             guard let self,
                   !self.toolOutcomeUnknownDescriptors.contains(descriptor) else { return }
             self.toolOutcomeUnknownDescriptors.append(descriptor)
+        }
+        runRegistry.onConversationFeedbackIdle = { [weak self] conversationId in
+            self?.notifyConversationMayBeIdleForReturnResult(conversationId)
         }
     }
 

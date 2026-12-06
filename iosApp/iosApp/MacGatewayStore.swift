@@ -370,10 +370,13 @@ final class MacGatewayStore {
     @ObservationIgnored var writtenBackDelegationKeys: Set<String> = []
     @ObservationIgnored var retryDelegatedResults: [String: MacGatewayCloudDialogueEvent] = [:]
     @ObservationIgnored var returnHandoffsInFlight: Set<String> = []
+    @ObservationIgnored var pendingReturnResultHandoffsByConversation: [String: [IOSHandoffItem]] = [:]
+    @ObservationIgnored var flushingReturnResultConversations: Set<String> = []
     @ObservationIgnored var autoAcceptingHandoffIds: Set<String> = []
     @ObservationIgnored var roundtripReturnRetriesInFlight: Set<String> = []
     @ObservationIgnored var callWritebacksInFlight: Set<String> = []
     @ObservationIgnored var activeCrossDeviceConversationExists: (@MainActor (String) async -> Bool?)?
+    @ObservationIgnored var activeReturnResultConversationBusy: (@MainActor (String) -> Bool)? = nil
     @ObservationIgnored var activeCrossDeviceCardInserter: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil
     @ObservationIgnored var activeCrossDeviceAssistantMessageInserter: (@MainActor (_ dedupeKey: String, _ text: String, _ sourceLabel: String, _ imageDataURLs: [String], _ files: [CrossDeviceCardAttachment], _ conversationId: String?) async -> Bool)? = nil
     @ObservationIgnored var activeIncomingHandoffAutoAcceptor: (@MainActor (IOSHandoffItem) async -> Bool)? = nil
@@ -417,6 +420,8 @@ final class MacGatewayStore {
             busyCrossDeviceApprovalIds = []
             incomingHandoffs = []
             autoAcceptingHandoffIds.removeAll()
+            pendingReturnResultHandoffsByConversation.removeAll()
+            flushingReturnResultConversations.removeAll()
             remoteSessionCheckpoints = []
             pendingProactiveWhispers = []
             deviceEventsPollSupported = true

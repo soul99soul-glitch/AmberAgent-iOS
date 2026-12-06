@@ -921,9 +921,9 @@ extension MacGatewayStore {
             let previous = incomingHandoffs
             incomingHandoffs = scoped.filter { !$0.isReturnResult }
             var appliedResult = false
-            for item in scoped where item.isReturnResult {
+            for item in scoped.filter(\.isReturnResult).sorted(by: { $0.createdAtMs < $1.createdAtMs }) {
                 guard self.client === client, !Task.isCancelled else { return appliedResult }
-                if await applyReturnResultHandoff(item) { appliedResult = true }
+                if await receiveReturnResultHandoff(item) { appliedResult = true }
             }
             let accepted = await processAutoAcceptIncomingHandoffsIfNeeded(allowAutoReply: allowAutoReply)
             return appliedResult || accepted || incomingHandoffs != previous
@@ -1672,10 +1672,10 @@ extension MacGatewayStore {
                 scoped.pairingDeviceId = connection.deviceId
                 return scoped
             }
-            let returnResultHandoffs = scopedHandoffs.filter(\.isReturnResult)
+            let returnResultHandoffs = scopedHandoffs.filter(\.isReturnResult).sorted { $0.createdAtMs < $1.createdAtMs }
             let continueHandoffs = scopedHandoffs.filter { !$0.isReturnResult }
             for item in returnResultHandoffs {
-                if !(await applyReturnResultHandoff(item)) {
+                if !(await receiveReturnResultHandoff(item)) {
                     cardsSaved = false
                 }
             }

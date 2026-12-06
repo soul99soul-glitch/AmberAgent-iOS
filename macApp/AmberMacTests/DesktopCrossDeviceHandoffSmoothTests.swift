@@ -24,6 +24,8 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
         var calls: [StartCall] = []
         var replyText = "刚才我们在手机上把接口字段都对齐了，接下来我可以直接帮你核对 Mac 端的实现，现在要开始吗？"
         var nextOutcome: Outcome? = nil
+        var deferCompletion = false
+        var activeGenerations: [DesktopGeneration] = []
 
         func userMessage(id: UUID, text: String, attachments: [DesktopMessageAttachment]) throws -> DesktopMessage {
             DesktopMessage(id: id, role: .user, text: text)
@@ -37,6 +39,8 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
         ) throws -> DesktopGeneration {
             calls.append(StartCall(messages: messages, toolsEnabled: false, subagentsEnabled: false, hasRelayTool: false, roundtripId: nil))
             let gen = DesktopGeneration()
+            activeGenerations.append(gen)
+            if deferCompletion { return gen }
             let outcome = nextOutcome ?? .complete(replyText)
             Task { @MainActor in
                 switch outcome {
@@ -67,6 +71,8 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
                 roundtripId: context.roundtripId
             ))
             let gen = DesktopGeneration()
+            activeGenerations.append(gen)
+            if deferCompletion { return gen }
             let outcome = nextOutcome ?? .complete(replyText)
             Task { @MainActor in
                 switch outcome {
@@ -1112,5 +1118,232 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
         await store.handleSSEFrame(.init(id: "ev-deleted-origin", event: "handoff.created", data: String(decoding: envelope, as: UTF8.self)))
         XCTAssertEqual(deletedIds, ["hnd-ret-deleted-conv"])
         XCTAssertEqual(workspace.conversations[0].messages.count, 2)
+    }
+
+    // MARK: - 13. Timing Gate (`return_result` Queuing While Target Conversation Is Busy)
+
+    private func makeTimingGateSetup(
+        conversations: [DesktopConversation]
+    ) throws -> (
+        suite: String,
+        defaults: UserDefaults,
+        provider: CapturingTextProvider,
+        workspace: DesktopWorkspace,
+        store: DesktopCloudSelfStore,
+        deletedIdsBox: Box<[String]>
+    ) {
+        let suite = "amber.roundtrip.timinggate.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let provider = CapturingTextProvider()
+        provider.deferCompletion = true
+        let (workspace, settings, _) = makeWorkspace(defaults: defaults, initialConversations: conversations, provider: provider)
+
+        let tokens = MemoryTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "test-token")
+        let connection = DesktopCloudConnection(
+            gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", deviceId: "mac-self"
+        )
+        defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: tokens,
+            autoStartDeviceToolLoop: false
+        )
+        let deletedIdsBox = Box<[String]>([])
+        RoundtripStubURLProtocol.setHandler { req, _ in
+            if req.httpMethod == "DELETE", let id = req.url?.lastPathComponent {
+                deletedIdsBox.value.append(id)
+                return (200, try! JSONSerialization.data(withJSONObject: ["deleted": true, "id": id]))
+            }
+            return (404, Data())
+        }
+        store.client = DesktopCloudClient(
+            addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", token: "test-token",
+            protocolClasses: [RoundtripStubURLProtocol.self]
+        )
+        workspace.cloudSelf = store
+        store.activeReturnResultHandoffHandler = { [weak workspace] item in
+            await workspace?.applyReturnResultHandoff(item) ?? false
+        }
+        store.activeReturnResultConversationBusy = { [weak workspace] conversationId in
+            workspace?.isConversationBusyForReturnResult(conversationIdHex: conversationId) ?? false
+        }
+        return (suite, defaults, provider, workspace, store, deletedIdsBox)
+    }
+
+    private final class Box<T>: @unchecked Sendable {
+        var value: T
+        init(_ value: T) { self.value = value }
+    }
+
+    private func makeMacReturnResult(
+        id: String,
+        roundtripId: String?,
+        targetConv: UUID,
+        text: String,
+        createdAtMs: Int64
+    ) -> DesktopUnifiedHandoffItem {
+        DesktopUnifiedHandoffItem(
+            id: id,
+            kind: "return_result",
+            roundtripId: roundtripId,
+            autoReturn: false,
+            sourceConversationId: "xiaomi-conv-1",
+            targetConversationId: targetConv.uuidString.lowercased(),
+            summary: text,
+            messages: [.init(role: "assistant", text: text)],
+            sourceDeviceId: "xiaomi-1",
+            sourceDeviceName: "小米 15",
+            sourcePlatform: "android",
+            targetDeviceId: "mac-self",
+            createdAtMs: createdAtMs,
+            expiresAtMs: createdAtMs + 900_000
+        )
+    }
+
+    func testReturnResultTimingGateDefersWhileGeneratingDeduplicatesAndFlushesFIFOAndAcks() async throws {
+        let convC = DesktopConversation(title: "主对话 C", messages: [])
+        let setup = try makeTimingGateSetup(conversations: [convC])
+        defer {
+            RoundtripStubURLProtocol.setHandler(nil)
+            setup.defaults.removePersistentDomain(forName: setup.suite)
+        }
+        let workspace = setup.workspace
+        let store = setup.store
+
+        // Start a real streaming generation in C.
+        workspace.selectedID = convC.id
+        workspace.draft = "给小米发消息问问天气"
+        workspace.send()
+        let gen = try XCTUnwrap(setup.provider.activeGenerations.first)
+        gen.yield(.snapshot(text: "我已经发给小米啦，正在等它回复…", reasoning: ""))
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(workspace.isConversationBusyForReturnResult(convC.id))
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        let ret1 = makeMacReturnResult(id: "hnd-mac-tg-1", roundtripId: "rt-mac-1", targetConv: convC.id, text: "小米第一条回复", createdAtMs: nowMs)
+        var ret1Dup = ret1
+        ret1Dup.id = "hnd-mac-tg-1-dup"
+        let ret2 = makeMacReturnResult(id: "hnd-mac-tg-2", roundtripId: "rt-mac-2", targetConv: convC.id, text: "小米第二条回复", createdAtMs: nowMs + 10)
+
+        // Deliver via SSE & direct receive while C is busy.
+        let payload1 = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(ret1)) as? [String: Any])
+        let env1 = try JSONSerialization.data(withJSONObject: ["type": "handoff.created", "payload": payload1])
+        await store.handleSSEFrame(.init(id: "ev-1", event: "handoff.created", data: String(decoding: env1, as: UTF8.self)))
+        let appliedDup = await store.receiveReturnResultHandoff(ret1Dup)
+        let applied2 = await store.receiveReturnResultHandoff(ret2)
+        XCTAssertFalse(appliedDup)
+        XCTAssertFalse(applied2)
+
+        XCTAssertTrue(setup.deletedIdsBox.value.isEmpty, "Deferred return_result must not send DELETE ACK while busy")
+        XCTAssertEqual(
+            store.pendingReturnResultHandoffsByConversation[convC.id.uuidString.lowercased()]?.map(\.roundtripKey),
+            ["rt-mac-1", "rt-mac-2"],
+            "Queue must deduplicate by roundtripId ?? handoffId and preserve FIFO order"
+        )
+        let midMessages = try XCTUnwrap(workspace.conversations.first(where: { $0.id == convC.id })?.messages)
+        XCTAssertFalse(midMessages.contains(where: { $0.remoteResultID != nil }), "Must not persist return_result while C is streaming")
+
+        // Finish C's generation -> automatic FIFO flush after C's own assistant bubble + ACK.
+        gen.yield(.snapshot(text: "我已经发给小米啦，它回完我就告诉你。", reasoning: ""))
+        gen.yield(.complete)
+        for _ in 0..<50 where setup.deletedIdsBox.value.count < 2 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        XCTAssertFalse(store.hasPendingReturnResultHandoffs(for: convC.id.uuidString))
+        XCTAssertEqual(setup.deletedIdsBox.value, ["hnd-mac-tg-1", "hnd-mac-tg-2"])
+        let finalMessages = try XCTUnwrap(workspace.conversations.first(where: { $0.id == convC.id })?.messages)
+        let assistantTexts = finalMessages.filter { $0.role == .assistant }.map(\.text)
+        XCTAssertEqual(
+            assistantTexts,
+            ["我已经发给小米啦，它回完我就告诉你。", "小米第一条回复", "小米第二条回复"],
+            "Local summary bubble must precede flushed return_result bubbles in FIFO order"
+        )
+    }
+
+    func testReturnResultTimingGateDoesNotBlockIdleConversationWhileAnotherIsBusy() async throws {
+        let convC = DesktopConversation(title: "空闲会话 C", messages: [DesktopMessage(role: .user, text: "问小米")])
+        let convD = DesktopConversation(title: "忙碌会话 D", messages: [])
+        let setup = try makeTimingGateSetup(conversations: [convC, convD])
+        defer {
+            RoundtripStubURLProtocol.setHandler(nil)
+            setup.defaults.removePersistentDomain(forName: setup.suite)
+        }
+        let workspace = setup.workspace
+        let store = setup.store
+
+        // Start generation in D; C stays idle.
+        workspace.selectedID = convD.id
+        workspace.draft = "在 D 里生成一段长文"
+        workspace.send()
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(workspace.isConversationBusyForReturnResult(convD.id))
+        XCTAssertFalse(workspace.isConversationBusyForReturnResult(convC.id))
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        let retC = makeMacReturnResult(id: "hnd-mac-idle-c", roundtripId: "rt-mac-idle-c", targetConv: convC.id, text: "立刻写入空闲会话 C", createdAtMs: nowMs)
+        let applied = await store.receiveReturnResultHandoff(retC)
+
+        XCTAssertTrue(applied, "Idle target conversation C must apply immediately even while D is generating")
+        XCTAssertEqual(setup.deletedIdsBox.value, ["hnd-mac-idle-c"])
+        let updatedC = try XCTUnwrap(workspace.conversations.first(where: { $0.id == convC.id }))
+        XCTAssertEqual(updatedC.messages.last?.text, "立刻写入空闲会话 C")
+        setup.provider.activeGenerations.first?.yield(.cancelled)
+    }
+
+    func testReturnResultTimingGateFlushesOnCancelFailAndAfterSwitchingConversation() async throws {
+        let convC = DesktopConversation(title: "会话 C", messages: [])
+        let convD = DesktopConversation(title: "会话 D", messages: [])
+        let setup = try makeTimingGateSetup(conversations: [convC, convD])
+        defer {
+            RoundtripStubURLProtocol.setHandler(nil)
+            setup.defaults.removePersistentDomain(forName: setup.suite)
+        }
+        let workspace = setup.workspace
+        let store = setup.store
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+
+        // Case A: Cancelled turn in C while user has switched to D -> flushes into C and ACKs.
+        workspace.selectedID = convC.id
+        workspace.draft = "第一轮（会被取消）"
+        workspace.send()
+        let gen1 = try XCTUnwrap(setup.provider.activeGenerations.last)
+        try await Task.sleep(for: .milliseconds(30))
+        workspace.selectedID = convD.id
+
+        let retCancel = makeMacReturnResult(id: "hnd-mac-cancel", roundtripId: "rt-mac-cancel", targetConv: convC.id, text: "取消后依然落盘 C", createdAtMs: nowMs)
+        let cancelDeferred = await store.receiveReturnResultHandoff(retCancel)
+        XCTAssertFalse(cancelDeferred)
+        XCTAssertTrue(setup.deletedIdsBox.value.isEmpty)
+
+        gen1.yield(.cancelled)
+        for _ in 0..<50 where setup.deletedIdsBox.value.isEmpty {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(setup.deletedIdsBox.value, ["hnd-mac-cancel"])
+        XCTAssertEqual(workspace.conversations.first(where: { $0.id == convC.id })?.messages.last?.text, "取消后依然落盘 C")
+
+        // Case B: Failed turn in C -> flushes into C and ACKs.
+        workspace.selectedID = convC.id
+        workspace.draft = "第二轮（会失败）"
+        workspace.send()
+        let gen2 = try XCTUnwrap(setup.provider.activeGenerations.last)
+        try await Task.sleep(for: .milliseconds(30))
+
+        let retFail = makeMacReturnResult(id: "hnd-mac-fail", roundtripId: "rt-mac-fail", targetConv: convC.id, text: "失败后依然落盘 C", createdAtMs: nowMs + 50)
+        let failDeferred = await store.receiveReturnResultHandoff(retFail)
+        XCTAssertFalse(failDeferred)
+        XCTAssertEqual(setup.deletedIdsBox.value, ["hnd-mac-cancel"])
+
+        gen2.yield(.failed("模拟上游超时"))
+        for _ in 0..<50 where setup.deletedIdsBox.value.count < 2 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertFalse(store.hasPendingReturnResultHandoffs(for: convC.id.uuidString))
+        XCTAssertEqual(setup.deletedIdsBox.value, ["hnd-mac-cancel", "hnd-mac-fail"])
+        XCTAssertEqual(workspace.conversations.first(where: { $0.id == convC.id })?.messages.last?.text, "失败后依然落盘 C")
     }
 }

@@ -91,6 +91,7 @@ extension DesktopWorkspace {
             stoppingConversationIDs.remove(conversationID)
             generationOrder.removeAll { $0 == conversationID }
             supplementTargets[conversationID] = nil
+            scheduleReturnResultFlushIfIdle(for: conversationID)
         } else {
             generatingConversationIDs.insert(conversationID)
             if !generationOrder.contains(conversationID) {
@@ -1979,6 +1980,28 @@ extension DesktopWorkspace {
         persist(conversations[index])
         await persistence?.value
         return !unsavedConversationIDs.contains(targetID)
+    }
+
+    /// Returns `true` when `conversationID` currently has an active local/background generation.
+    func isConversationBusyForReturnResult(_ conversationID: UUID) -> Bool {
+        isConversationGenerating(conversationID) || hasBackgroundWriter(conversationID)
+    }
+
+    func isConversationBusyForReturnResult(conversationIdHex: String) -> Bool {
+        let trimmed = conversationIdHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let uuid = UUID(uuidString: trimmed) else { return false }
+        return isConversationBusyForReturnResult(uuid)
+    }
+
+    func scheduleReturnResultFlushIfIdle(for conversationID: UUID) {
+        guard !isConversationBusyForReturnResult(conversationID) else { return }
+        let hex = conversationID.uuidString.lowercased()
+        guard let cloudSelf, cloudSelf.hasPendingReturnResultHandoffs(for: hex) else { return }
+        Task { @MainActor [weak self, weak cloudSelf] in
+            guard let self, let cloudSelf else { return }
+            guard !self.isConversationBusyForReturnResult(conversationID) else { return }
+            await cloudSelf.flushPendingReturnResultHandoffs(for: hex)
+        }
     }
 
     /// §5.2 & §5.3: Handles an incoming `kind == "return_result"` handoff by downloading referenced attachments

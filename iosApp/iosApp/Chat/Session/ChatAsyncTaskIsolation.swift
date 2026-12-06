@@ -777,6 +777,7 @@ extension ChatViewModel {
         scheduleTerminalHostRelease(for: slot, in: run)
         refreshLiveTaskMessageIds(in: run)
         runActivityRevision &+= 1
+        notifyConversationMayBeIdleForReturnResult(run.state.conversationId)
         dequeueNextPendingTasksIfPossible()
     }
 
@@ -859,6 +860,7 @@ extension ChatViewModel {
         }
         for run in runRegistry.allRuns {
             _ = reconcileOrphanSteerQueueIfIdle(state: run.state)
+            notifyConversationMayBeIdleForReturnResult(run.state.conversationId)
         }
         return interruptedRunIds
     }

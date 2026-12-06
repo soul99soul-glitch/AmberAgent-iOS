@@ -368,6 +368,7 @@ extension ChatViewModel {
                             self.dequeueNextPendingTasksIfPossible()
                         }
                     }
+                    self.notifyConversationMayBeIdleForReturnResult(conversationId ?? state.conversationId)
                     if let conversationId {
                         self.dispatchNextPendingRoundtripIfIdle(for: conversationId)
                         self.dispatchPendingHandoffAutoGreetIfIdle(for: conversationId)
@@ -520,8 +521,9 @@ extension ChatViewModel {
                     guard let taskSlot, !taskSlot.isTerminal else { return }
                     taskSlot.lastActivityUptime = ProcessInfo.processInfo.systemUptime
                 },
-                abandonCompletionFeedback: { runId in
+                abandonCompletionFeedback: { [weak self] runId in
                     state.completionFeedback.finishWithoutFeedback(runID: runId)
+                    self?.notifyConversationMayBeIdleForReturnResult(state.conversationId)
                 }
         )
     }

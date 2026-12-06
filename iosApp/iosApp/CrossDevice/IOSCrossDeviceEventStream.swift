@@ -504,7 +504,7 @@ extension MacGatewayStore {
             item.endpointRole = endpointRole
             item.pairingDeviceId = connection.deviceId
             if item.isReturnResult {
-                _ = await applyReturnResultHandoff(item)
+                _ = await receiveReturnResultHandoff(item)
                 return
             }
             incomingHandoffs = CrossDeviceInboxDeduplicator.mergeByID(
@@ -519,6 +519,7 @@ extension MacGatewayStore {
             guard let deleted = try? decoder.decode(CrossDeviceIdOnlyPayload.self, from: envelope.payloadData) else { return }
             handoffRefreshGeneration += 1
             incomingHandoffs.removeAll { $0.id == deleted.id }
+            removePendingReturnResultHandoff(id: deleted.id)
 
         case "relay.created":
             guard let item = try? decoder.decode(IOSRelayItemMetadata.self, from: envelope.payloadData),
@@ -677,6 +678,112 @@ extension MacGatewayStore {
             _ = await pollCloudDialogueEvents(reconcileSubmissions: false)
         default:
             break
+        }
+    }
+
+    private static func normalizedReturnResultConversationKey(_ conversationId: String) -> String {
+        conversationId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    func hasPendingReturnResultHandoffs(for conversationId: String) -> Bool {
+        let key = Self.normalizedReturnResultConversationKey(conversationId)
+        guard !key.isEmpty else { return false }
+        return !(pendingReturnResultHandoffsByConversation[key]?.isEmpty ?? true)
+    }
+
+    private func enqueuePendingReturnResultHandoff(_ item: IOSHandoffItem, conversationKey: String) {
+        let roundtripKey = item.resolvedRoundtripKey
+        var queue = pendingReturnResultHandoffsByConversation[conversationKey] ?? []
+        if queue.contains(where: { $0.resolvedRoundtripKey == roundtripKey }) {
+            return
+        }
+        queue.append(item)
+        pendingReturnResultHandoffsByConversation[conversationKey] = queue
+    }
+
+    private func containsPendingReturnResultHandoff(roundtripKey: String, conversationKey: String) -> Bool {
+        pendingReturnResultHandoffsByConversation[conversationKey]?.contains(where: { $0.resolvedRoundtripKey == roundtripKey }) == true
+    }
+
+    private func removePendingReturnResultHandoff(roundtripKey: String, conversationKey: String) {
+        guard var queue = pendingReturnResultHandoffsByConversation[conversationKey] else { return }
+        queue.removeAll { $0.resolvedRoundtripKey == roundtripKey }
+        if queue.isEmpty {
+            pendingReturnResultHandoffsByConversation.removeValue(forKey: conversationKey)
+        } else {
+            pendingReturnResultHandoffsByConversation[conversationKey] = queue
+        }
+    }
+
+    func removePendingReturnResultHandoff(id handoffId: String) {
+        for key in Array(pendingReturnResultHandoffsByConversation.keys) {
+            guard var queue = pendingReturnResultHandoffsByConversation[key] else { continue }
+            let before = queue.count
+            queue.removeAll { $0.id == handoffId }
+            guard queue.count != before else { continue }
+            if queue.isEmpty {
+                pendingReturnResultHandoffsByConversation.removeValue(forKey: key)
+            } else {
+                pendingReturnResultHandoffsByConversation[key] = queue
+            }
+        }
+    }
+
+    /// Timing Gate for incoming `kind == "return_result"` handoffs:
+    /// Defers persistence and cloud ACK (`DELETE /v2/handoff/{id}`) in a per-conversation in-memory FIFO
+    /// queue (deduplicated by `roundtripId ?? handoffId`) while the target conversation is busy generating
+    /// or still draining its foreground segmented/streaming reveal tail.
+    @discardableResult
+    func receiveReturnResultHandoff(_ item: IOSHandoffItem) async -> Bool {
+        guard item.isReturnResult, let connection,
+              item.pairingDeviceId == nil || item.pairingDeviceId == connection.deviceId,
+              slot(for: item.endpointRole).client != nil else { return false }
+
+        let returnKey = "handoff:return:\(item.resolvedRoundtripKey)"
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        let history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: nowMs)
+        if history[returnKey] != nil {
+            return await applyReturnResultHandoff(item)
+        }
+
+        if item.targetDeviceId == connection.deviceId,
+           let rawTargetConvId = item.targetConversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTargetConvId.isEmpty {
+            let convKey = Self.normalizedReturnResultConversationKey(rawTargetConvId)
+            if activeReturnResultConversationBusy?(rawTargetConvId) == true {
+                enqueuePendingReturnResultHandoff(item, conversationKey: convKey)
+                return false
+            }
+            if let existing = pendingReturnResultHandoffsByConversation[convKey], !existing.isEmpty {
+                enqueuePendingReturnResultHandoff(item, conversationKey: convKey)
+                await flushPendingReturnResultHandoffs(for: rawTargetConvId)
+                return !containsPendingReturnResultHandoff(roundtripKey: item.resolvedRoundtripKey, conversationKey: convKey)
+            }
+        }
+
+        return await applyReturnResultHandoff(item)
+    }
+
+    /// Flushes deferred `return_result` handoffs for `conversationId` in strict FIFO order once the
+    /// conversation is no longer busy generating or revealing segmented output.
+    func flushPendingReturnResultHandoffs(for conversationId: String) async {
+        let trimmed = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = Self.normalizedReturnResultConversationKey(trimmed)
+        guard !key.isEmpty else { return }
+        guard flushingReturnResultConversations.insert(key).inserted else { return }
+        defer { flushingReturnResultConversations.remove(key) }
+
+        while let queue = pendingReturnResultHandoffsByConversation[key], !queue.isEmpty {
+            guard !Task.isCancelled else { return }
+            if activeReturnResultConversationBusy?(trimmed) == true { return }
+            let next = queue[0]
+            let applied = await applyReturnResultHandoff(next)
+            guard !Task.isCancelled else { return }
+            if applied {
+                removePendingReturnResultHandoff(roundtripKey: next.resolvedRoundtripKey, conversationKey: key)
+            } else {
+                return
+            }
         }
     }
 
