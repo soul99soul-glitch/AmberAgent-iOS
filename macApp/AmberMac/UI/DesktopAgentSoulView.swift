@@ -100,6 +100,7 @@ struct DesktopAgentSoulEditorView: View {
                     conflictBackupBanner(backup)
                 }
                 identityFieldsCard
+                DesktopAvatarSettingsCard()
                 markdownEditorCard
                 if !soulStore.history.isEmpty {
                     historyDisclosureCard

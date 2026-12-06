@@ -681,6 +681,7 @@ extension DesktopWorkspace {
                 guard let messageID = active.assistantID ?? active.ownedMessageIDs.last,
                       let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }) else { continue }
                 active.personaStatus?.received(text: text, tools: tools)
+                updateAvatarToolActivity(token: resolvedToken, tools: tools)
                 if conversations[index].messages[messageIndex].text != text {
                     conversations[index].messages[messageIndex].text = text
                 }
@@ -699,6 +700,7 @@ extension DesktopWorkspace {
                 guard !turns.isEmpty else { continue }
                 if let reply = turns.last(where: { $0.role == .assistant }) {
                     active.personaStatus?.received(text: reply.text, tools: reply.tools)
+                    updateAvatarToolActivity(token: resolvedToken, tools: reply.tools)
                 }
                 replaceTaskTurnsInPlace(turns, for: &active, in: &conversations[index].messages)
             case .complete:
@@ -943,10 +945,17 @@ extension DesktopWorkspace {
         for token in activeTaskOrder { stopTask(token) }
     }
 
+    private func updateAvatarToolActivity(token: UUID, tools: [DesktopToolCall]) {
+        let activeNames = tools.filter { $0.status == .running || $0.status == .pending }.map(\.name)
+        let activity = DesktopAvatarSlot.toolActivity(activeNames)
+        if avatarToolActivities[token] != activity { avatarToolActivities[token] = activity }
+    }
+
     func clearTask(token: UUID, conversationID: UUID? = nil) {
         let owner = conversationID ?? activeTasks[token]?.conversationID
         activeTasks[token]?.personaStatus?.clear()
         activeTasks[token] = nil
+        if avatarToolActivities[token] != nil { avatarToolActivities[token] = nil }
         generatingTaskIDs.remove(token)
         stoppingTaskIDs.remove(token)
         activeTaskOrder.removeAll { $0 == token }
@@ -963,6 +972,7 @@ extension DesktopWorkspace {
             activeTasks[token]?.personaStatus?.clear()
             activeTasks[token]?.task?.cancel()
             activeTasks[token] = nil
+            if avatarToolActivities[token] != nil { avatarToolActivities[token] = nil }
             generatingTaskIDs.remove(token)
             stoppingTaskIDs.remove(token)
             activeTaskOrder.removeAll { $0 == token }

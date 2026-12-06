@@ -1,0 +1,72 @@
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+import XCTest
+@testable import AmberMac
+
+final class DesktopDynamicAvatarTests: XCTestCase {
+    func testVariableFrameTimingAndThumbnailSize() throws {
+        let frames = try XCTUnwrap(DesktopAvatarFrames(data: gif()))
+        XCTAssertEqual(frames.count, 2)
+        XCTAssertEqual(frames.delay(at: 0), 0.04, accuracy: 0.001)
+        XCTAssertEqual(frames.delay(at: 1), 0.5, accuracy: 0.001)
+        let frame = try XCTUnwrap(frames.image(at: 1))
+        XCTAssertEqual(max(frame.width, frame.height), 200)
+    }
+
+    func testToolRoutingAndIdlePlaybackPolicy() {
+        XCTAssertNil(DesktopAvatarSlot.toolActivity(["terminal_exec"]))
+        XCTAssertEqual(DesktopAvatarSlot.toolActivity(["mcp__files__read_file"]), .searching)
+        XCTAssertEqual(DesktopAvatarSlot.toolActivity(["web_search", "device_screen_record"]), .handoff)
+        XCTAssertEqual(DesktopAvatarSlot.working.fallback, [.working, .idle])
+        XCTAssertEqual(DesktopAvatarSlot.searching.fallback, [.searching, .working, .idle])
+        XCTAssertEqual(DesktopAvatarSlot.handoff.fallback, [.handoff, .working, .idle])
+        XCTAssertEqual(DesktopAvatarPlayback.idleInterval, 6...12)
+        XCTAssertEqual(DesktopAvatarPlayback.resolve(slot: .idle, canAnimate: true, preview: false), .idle)
+        XCTAssertEqual(DesktopAvatarPlayback.resolve(slot: .idle, canAnimate: true, preview: true), .loop)
+        XCTAssertEqual(DesktopAvatarPlayback.resolve(slot: .working, canAnimate: true, preview: false), .loop)
+        XCTAssertEqual(DesktopAvatarPlayback.resolve(slot: .handoff, canAnimate: false, preview: false), .poster)
+    }
+
+    @MainActor func testLocalImportReplacementAndClear() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.gif")
+        try gif().write(to: source)
+        let directory = root.appendingPathComponent("avatars")
+        let store = DesktopAvatarStore(directory: directory)
+
+        try await store.importImage(source, into: .idle)
+        let idle = try XCTUnwrap(store.assets[.idle])
+        XCTAssertEqual(store.asset(for: .searching), idle)
+        try await store.importImage(source, into: .working)
+        let working = try XCTUnwrap(store.assets[.working])
+        XCTAssertEqual(store.asset(for: .handoff), working)
+        try await store.importImage(source, into: .working)
+        XCTAssertNotEqual(store.assets[.working], working)
+        XCTAssertNotNil(DesktopAvatarStore(directory: directory).assets[.working])
+        try store.clear(.working)
+        XCTAssertEqual(store.asset(for: .handoff), idle)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: working.url.path))
+    }
+
+    private func gif() throws -> Data {
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(data, UTType.gif.identifier as CFString, 2, nil))
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 240, height: 220, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        for (delay, gray) in [(0.04, 0.2), (0.5, 0.8)] {
+            context.setFillColor(gray: gray, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: 240, height: 220))
+            let frame = try XCTUnwrap(context.makeImage())
+            CGImageDestinationAddImage(destination, frame, [
+                kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFUnclampedDelayTime: delay],
+            ] as CFDictionary)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return data as Data
+    }
+}

@@ -25,6 +25,7 @@ struct DesktopWorkspaceView: View {
     @State private var pluginInspectorPresented = false
     @State private var commandPalettePresented = false
     @State private var agentSoulPresented = false
+    @State private var avatarHandoffs: [UUID: UUID] = [:]
     @State private var botEditorMode: DesktopSpecialistBotEditorMode?
     @State private var botDeletionError: String?
     @State private var deleteBotTarget: DesktopSpecialistBot?
@@ -108,6 +109,7 @@ struct DesktopWorkspaceView: View {
                     .transition(.opacity)
                 } else {
                     VStack(spacing: 0) {
+                        dynamicAvatarBadge
                         if let source = workspace.selectedID {
                             let pointer = workspace.handoffSourcePointer(for: source)
                             if let record = workspace.continuityContext(for: source) {
@@ -909,6 +911,9 @@ struct DesktopWorkspaceView: View {
     private func handoffCurrentConversation(to targetDeviceId: String?, store: DesktopCloudSelfStore) {
         guard let source = workspace.selectedID else { return }
         Task {
+            let avatarRun = UUID()
+            avatarHandoffs[avatarRun] = source
+            defer { avatarHandoffs[avatarRun] = nil }
             guard let base = await store.activeConversationFullHandoffProvider?(targetDeviceId, nil, source.uuidString.lowercased(), .continue) else {
                 store.notice = .init(text: "暂时无法准备当前对话的接力内容", isError: true)
                 return
@@ -926,6 +931,9 @@ struct DesktopWorkspaceView: View {
 
     private func returnHandoffResult(source: UUID, pointer: DesktopHandoffSourcePointer, store: DesktopCloudSelfStore) {
         Task {
+            let avatarRun = UUID()
+            avatarHandoffs[avatarRun] = source
+            defer { avatarHandoffs[avatarRun] = nil }
             guard let base = await store.activeConversationFullHandoffProvider?(pointer.sourceDeviceId, nil, source.uuidString.lowercased(), .returnResult) else {
                 store.notice = .init(text: "暂时无法整理结果，请重试", isError: true)
                 return
@@ -966,6 +974,45 @@ struct DesktopWorkspaceView: View {
         .frame(maxWidth: DesktopTheme.contentWidth)
         .padding(.horizontal, 24)
         .padding(.top, 8)
+    }
+
+    @ViewBuilder
+    private var dynamicAvatarBadge: some View {
+        let store = DesktopAvatarStore.shared
+        if !store.assets.isEmpty {
+            let conversationID = workspace.selectedID
+            let active = conversationID.map { workspace.activeTasks(in: $0) } ?? []
+            let activities = active.compactMap { workspace.avatarToolActivities[$0.token] }
+            let waitsForInput = conversationID != nil && workspace.agentTasks.records.contains {
+                $0.conversationID == conversationID && $0.approval != nil
+            }
+            let blocked = workspace.errorMessage != nil
+            let isHandoff = avatarHandoffs.values.contains(where: { $0 == conversationID })
+            let slot: DesktopAvatarSlot = if waitsForInput || blocked {
+                .idle
+            } else if isHandoff || activities.contains(.handoff) {
+                .handoff
+            } else if activities.contains(.searching) {
+                .searching
+            } else if conversationID.map(workspace.isConversationGenerating) == true || workspace.voiceCall.isActive {
+                .working
+            } else {
+                .idle
+            }
+            if let asset = store.asset(for: slot) ?? ((waitsForInput || blocked) ? store.asset(for: .working) : nil) {
+                Button { agentSoulPresented = true } label: {
+                    DesktopDynamicAvatarView(asset: asset, slot: slot, size: 44, freeze: waitsForInput || blocked)
+                        .overlay {
+                            Circle().strokeBorder(blocked ? DesktopTheme.danger : waitsForInput ? DesktopTheme.accent : DesktopTheme.hairline)
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("形象人设")
+                .accessibilityValue(blocked ? "遇到问题" : waitsForInput ? "等待确认" : slot.title)
+                .help("形象人设")
+                .padding(.vertical, 6)
+            }
+        }
     }
 
     private var windowTitle: String {

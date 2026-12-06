@@ -389,6 +389,7 @@ final class DesktopWorkspace {
     @ObservationIgnored let provider: any DesktopTextProvider
     @ObservationIgnored var persistence: Task<Void, Never>?
     @ObservationIgnored var activeTasks: [UUID: ActiveGeneration] = [:]
+    var avatarToolActivities: [UUID: DesktopAvatarSlot] = [:]
     var activeGenerations: [UUID: ActiveGeneration] {
         var result: [UUID: ActiveGeneration] = [:]
         for token in activeTaskOrder {
