@@ -280,7 +280,11 @@ class DeviceToolMailbox(
             return Result.failure(IllegalArgumentException("tool_specs_too_large"))
         }
 
-        val resolvedName = CloudGatewayState.sanitizeDeviceName(request.deviceName) ?: device.name
+        val resolvedName = if (device.nameCustomized) {
+            device.name
+        } else {
+            CloudGatewayState.sanitizeDeviceName(request.deviceName) ?: device.name
+        }
         val now = clockMs()
         return Result.success(
             StoredCapabilities(
@@ -316,6 +320,13 @@ class DeviceToolMailbox(
             liveness.lastActiveAtMs = maxOf(liveness.lastActiveAtMs, stored.updatedAtMs)
             toSnapshotLocked(stored, stored.updatedAtMs)
         }
+
+    fun updateDeviceName(deviceId: String, deviceName: String): DeviceCapabilitiesSnapshot? = synchronized(lock) {
+        val existing = capabilitiesByDevice[deviceId] ?: return@synchronized null
+        val updated = if (existing.deviceName == deviceName) existing else existing.copy(deviceName = deviceName)
+        capabilitiesByDevice[deviceId] = updated
+        toSnapshotLocked(updated, clockMs())
+    }
 
     fun removeDevice(deviceId: String) = synchronized(lock) {
         capabilitiesByDevice.remove(deviceId)

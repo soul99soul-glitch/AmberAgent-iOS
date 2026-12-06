@@ -71,6 +71,7 @@ data class PairedDevice(
     val protocolVersion: Int = 1,
     val nodeRole: String = "hybrid",
     val trustedApprovalSurface: Boolean = true,
+    val nameCustomized: Boolean = false,
 ) {
     fun resolvedPushProvider(): String? {
         val explicit = pushProvider?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
@@ -743,7 +744,7 @@ class CloudGatewayState(
         val existing = devices.firstOrNull { it.id == device.id && it.tokenHash == device.tokenHash }
             ?: return CapabilitiesApplyOutcome.Unauthorized
         val sanitizedName = sanitizeDeviceName(request.deviceName)
-        val nameChanged = sanitizedName != null && sanitizedName != existing.name
+        val nameChanged = !existing.nameCustomized && sanitizedName != null && sanitizedName != existing.name
         val effectiveDevice = if (nameChanged) existing.copy(name = sanitizedName) else existing
         val prepared = mailbox.prepareCapabilities(effectiveDevice, request).getOrElse { err ->
             return CapabilitiesApplyOutcome.Invalid(err.message ?: "invalid_capabilities_payload")
@@ -766,6 +767,63 @@ class CloudGatewayState(
         }
         val snapshot = mailbox.commitCapabilities(prepared)
         return CapabilitiesApplyOutcome.Accepted(device = effectiveDevice, snapshot = snapshot)
+    }
+
+    sealed interface RenameDeviceOutcome {
+        data class Renamed(
+            val device: PairedDevice,
+            val snapshot: DeviceCapabilitiesSnapshot?,
+        ) : RenameDeviceOutcome
+
+        data object InvalidName : RenameDeviceOutcome
+        data object Unauthorized : RenameDeviceOutcome
+        data object NotFound : RenameDeviceOutcome
+        data object StoreUnavailable : RenameDeviceOutcome
+    }
+
+    /**
+     * Manually renames a paired device (`PATCH /v2/devices/{deviceId}`) and marks
+     * `nameCustomized = true` so subsequent automatic `deviceName` reports cannot overwrite it.
+     */
+    @Synchronized
+    internal fun renameDevice(
+        actorDevice: PairedDevice,
+        targetDeviceId: String,
+        rawName: String?,
+        mailbox: DeviceToolMailbox = deviceToolMailbox,
+    ): RenameDeviceOutcome {
+        val sanitizedName = sanitizeDeviceName(rawName) ?: return RenameDeviceOutcome.InvalidName
+        val cleanTargetId = targetDeviceId.trim()
+        val devices = try {
+            loadDevicesStrict()
+        } catch (_: Exception) {
+            return RenameDeviceOutcome.StoreUnavailable
+        }
+        if (devices.none { it.id == actorDevice.id && it.tokenHash == actorDevice.tokenHash }) {
+            return RenameDeviceOutcome.Unauthorized
+        }
+        val existing = devices.firstOrNull { it.id == cleanTargetId }
+            ?: return RenameDeviceOutcome.NotFound
+        val renamed = existing.copy(name = sanitizedName, nameCustomized = true)
+        if (existing.name != renamed.name || !existing.nameCustomized) {
+            try {
+                saveDevicesStrict(devices.map { if (it.id == existing.id) renamed else it })
+            } catch (_: Exception) {
+                return RenameDeviceOutcome.StoreUnavailable
+            }
+            recordAudit(
+                "device-name-renamed",
+                mapOf(
+                    "actor" to actorDevice.id,
+                    "device" to existing.id,
+                    "platform" to existing.platform,
+                    "previousName" to existing.name,
+                    "name" to renamed.name,
+                ),
+            )
+        }
+        val updatedSnapshot = mailbox.updateDeviceName(existing.id, renamed.name)
+        return RenameDeviceOutcome.Renamed(device = renamed, snapshot = updatedSnapshot)
     }
 
     @Synchronized

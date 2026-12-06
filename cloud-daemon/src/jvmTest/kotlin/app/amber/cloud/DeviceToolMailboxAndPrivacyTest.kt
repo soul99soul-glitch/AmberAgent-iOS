@@ -58,6 +58,7 @@ import kotlin.uuid.Uuid
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.get
 import io.ktor.client.request.header
+import io.ktor.client.request.patch
 import io.ktor.client.request.post
 import io.ktor.client.request.put
 import io.ktor.client.request.setBody
@@ -1486,6 +1487,206 @@ class DeviceToolMailboxAndPrivacyTest {
                 "  OnePlus\n15\u0007  ",
             ) as CloudGatewayState.PairResult.Success
             assertEquals("OnePlus 15", state.findDeviceById(pairedSanitized.deviceId)?.name)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `PATCH device renames device persistently and prevents automatic capabilities deviceName overwrite`() = testApplication {
+        val dir = Files.createTempDirectory("patch-device-rename").toFile()
+        val fakeClockSec = AtomicLong(1_700_000_000L)
+        val kernel = CloudAgentKernel(dir, CloudModelClient { _, _ -> UIMessage.assistant("ok") }, masterSecretOverride = "secret-patch-rename")
+        val state = kernel.gatewayState
+        val iphone = state.pairDevice(state.issuePairingTicket(), "ios", "iPhone") as CloudGatewayState.PairResult.Success
+        val oppo = state.pairDevice(state.issuePairingTicket(), "android", "PMA110") as CloudGatewayState.PairResult.Success
+        val offlineHuawei = state.pairDevice(state.issuePairingTicket(), "harmony", "HUAWEI Pura X View") as CloudGatewayState.PairResult.Success
+        application { configureCloudGateway(state) }
+
+        try {
+            // Backward compatibility: legacy devices.json without nameCustomized field decodes with nameCustomized=false
+            val rawDevices = state.devicesFile.readText().replace(Regex(""",\s*"nameCustomized"\s*:\s*false"""), "")
+            state.devicesFile.writeText(rawDevices)
+            assertFalse(state.findDeviceById(oppo.deviceId)!!.nameCustomized)
+
+            // Seed capabilities for OPPO so mailbox has an active snapshot
+            val initCaps = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.9",
+                        "platform":"android",
+                        "deviceName":"OPPO Find X9 Ultra",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, initCaps.status)
+            assertEquals("OPPO Find X9 Ultra", state.findDeviceById(oppo.deviceId)?.name)
+            assertFalse(state.findDeviceById(oppo.deviceId)!!.nameCustomized)
+
+            // 1. Unauthenticated PATCH -> 401
+            val unauth = client.patch("/v2/devices/${oppo.deviceId}") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"name":"主力手机"}""")
+            }
+            assertEquals(HttpStatusCode.Unauthorized, unauth.status)
+
+            // 2. Blank / control-only / missing name -> 400 invalid_device_name
+            for (badBody in listOf("""{"name":"   \r\n\t\u0000  "}""", """{}""", """{"name":""}""")) {
+                val badResp = client.patch("/v2/devices/${oppo.deviceId}") {
+                    bearerAuth(iphone.token)
+                    contentType(ContentType.Application.Json)
+                    setBody(badBody)
+                }
+                assertEquals(HttpStatusCode.BadRequest, badResp.status)
+                assertEquals("invalid_device_name", json.parseToJsonElement(badResp.bodyAsText()).jsonObject["error"]?.jsonPrimitive?.content)
+            }
+
+            // 3. Unknown deviceId -> 404 device_not_found
+            val missingResp = client.patch("/v2/devices/non-existent-device") {
+                bearerAuth(iphone.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"name":"测试机"}""")
+            }
+            assertEquals(HttpStatusCode.NotFound, missingResp.status)
+            assertEquals("device_not_found", json.parseToJsonElement(missingResp.bodyAsText()).jsonObject["error"]?.jsonPrimitive?.content)
+
+            // 4. iPhone manually renames OPPO via PATCH /v2/devices/{deviceId}
+            val renameResp = client.patch("/v2/devices/${oppo.deviceId}") {
+                bearerAuth(iphone.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"name":"  我的\r\nFind\tX9\u0007 主力机  "}""")
+            }
+            assertEquals(HttpStatusCode.OK, renameResp.status)
+            val renameObj = json.parseToJsonElement(renameResp.bodyAsText()).jsonObject
+            assertEquals(true, renameObj["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(oppo.deviceId, renameObj["deviceId"]?.jsonPrimitive?.content)
+            assertEquals("我的 Find X9 主力机", renameObj["name"]?.jsonPrimitive?.content)
+
+            // Persisted with nameCustomized = true (verified after disk reload)
+            assertEquals("我的 Find X9 主力机", state.findDeviceById(oppo.deviceId)?.name)
+            assertTrue(state.findDeviceById(oppo.deviceId)!!.nameCustomized)
+            val reloaded = CloudGatewayState(dir, clockEpochSeconds = { fakeClockSec.get().toDouble() })
+            try {
+                val diskDev = reloaded.findDeviceById(oppo.deviceId)!!
+                assertEquals("我的 Find X9 主力机", diskDev.name)
+                assertTrue(diskDev.nameCustomized)
+            } finally {
+                reloaded.close()
+            }
+
+            // Immediately reflected in mailbox, /v2/devices/capabilities, /v1/status, device_list, and handoff
+            assertEquals("我的 Find X9 主力机", state.deviceToolMailbox.capabilitiesOf(oppo.deviceId)?.deviceName)
+            val capsAfterPatch = client.get("/v2/devices/capabilities") { bearerAuth(iphone.token) }
+            assertEquals(HttpStatusCode.OK, capsAfterPatch.status)
+            val capMap = json.parseToJsonElement(capsAfterPatch.bodyAsText()).jsonArray.associate { el ->
+                val obj = el.jsonObject
+                obj["deviceId"]!!.jsonPrimitive.content to obj["deviceName"]!!.jsonPrimitive.content
+            }
+            assertEquals("我的 Find X9 主力机", capMap[oppo.deviceId])
+
+            val statusResp = client.get("/v1/status") { bearerAuth(oppo.token) }
+            assertEquals(HttpStatusCode.OK, statusResp.status)
+            assertEquals(
+                "我的 Find X9 主力机",
+                json.parseToJsonElement(statusResp.bodyAsText()).jsonObject["device"]!!.jsonObject["name"]!!.jsonPrimitive.content,
+            )
+
+            val executor = DeviceToolInvokeExecutor(state, kernel.memoryStore)
+            val listBeforeAuto = withContext(
+                RouterTurnAuthContext(conversationId = PRIMARY_CONVERSATION_ID.toString(), ownerAuthorized = true, isHubIsolated = false),
+            ) {
+                executor.executeDeviceList()
+            }.jsonArray.associate { el ->
+                val obj = el.jsonObject
+                obj["deviceId"]!!.jsonPrimitive.content to obj["name"]!!.jsonPrimitive.content
+            }
+            assertEquals("我的 Find X9 主力机", listBeforeAuto[oppo.deviceId])
+
+            val handoffResp = client.post("/v2/handoff") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"host":"cloud","title":"改名后接力","summary":"check name","targetPlatform":"ios"}""")
+            }
+            assertEquals(HttpStatusCode.Created, handoffResp.status)
+            assertEquals(
+                "我的 Find X9 主力机",
+                json.parseToJsonElement(handoffResp.bodyAsText()).jsonObject["sourceDeviceName"]?.jsonPrimitive?.content,
+            )
+
+            // 5. Subsequent automatic PUT /v2/devices/self/capabilities with a different deviceName MUST NOT overwrite custom name
+            val autoReport = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.10",
+                        "platform":"android",
+                        "deviceName":"PMA110",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, autoReport.status)
+            assertEquals(
+                "我的 Find X9 主力机",
+                json.parseToJsonElement(autoReport.bodyAsText()).jsonObject["deviceName"]?.jsonPrimitive?.content,
+            )
+            assertEquals("我的 Find X9 主力机", state.findDeviceById(oppo.deviceId)?.name)
+            assertTrue(state.findDeviceById(oppo.deviceId)!!.nameCustomized)
+            assertEquals("我的 Find X9 主力机", state.deviceToolMailbox.capabilitiesOf(oppo.deviceId)?.deviceName)
+
+            // 6. Manual re-rename still works, and applies redaction + 64-char truncation
+            val secondRename = client.patch("/v2/devices/${oppo.deviceId}") {
+                bearerAuth(iphone.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"name":"拍照机 sk-1234567890abcdef123456 ${"Z".repeat(80)}"}""")
+            }
+            assertEquals(HttpStatusCode.OK, secondRename.status)
+            val secondName = json.parseToJsonElement(secondRename.bodyAsText()).jsonObject["name"]!!.jsonPrimitive.content
+            assertTrue(secondName.length <= CloudGatewayState.MAX_DEVICE_NAME_LENGTH)
+            assertFalse(secondName.contains("sk-1234567890abcdef123456"))
+            assertTrue(secondName.contains("«已脱敏»"))
+            assertEquals(secondName, state.findDeviceById(oppo.deviceId)?.name)
+            assertEquals(secondName, state.deviceToolMailbox.capabilitiesOf(oppo.deviceId)?.deviceName)
+
+            // 7. Offline device (no mailbox capabilities yet) can be renamed and stays protected on later capabilities report
+            val offlineRename = client.patch("/v2/devices/${offlineHuawei.deviceId}") {
+                bearerAuth(iphone.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"name":"备用华为折叠屏"}""")
+            }
+            assertEquals(HttpStatusCode.OK, offlineRename.status)
+            assertEquals("备用华为折叠屏", state.findDeviceById(offlineHuawei.deviceId)?.name)
+            assertTrue(state.findDeviceById(offlineHuawei.deviceId)!!.nameCustomized)
+
+            val huaweiCaps = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(offlineHuawei.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.9",
+                        "platform":"harmony",
+                        "deviceName":"HUAWEI Pura X View",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, huaweiCaps.status)
+            assertEquals(
+                "备用华为折叠屏",
+                json.parseToJsonElement(huaweiCaps.bodyAsText()).jsonObject["deviceName"]?.jsonPrimitive?.content,
+            )
+            assertEquals("备用华为折叠屏", state.findDeviceById(offlineHuawei.deviceId)?.name)
         } finally {
             closeKernel(kernel)
             dir.deleteRecursively()

@@ -11,9 +11,11 @@ import io.ktor.server.request.receiveChannel
 import kotlinx.coroutines.CancellationException
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
+import io.ktor.server.routing.patch
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.routing
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -24,10 +26,16 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
+@Serializable
+private data class DeviceRenameRequest(
+    val name: String? = null,
+)
+
 /**
  * P3 device self-service & cross-device call endpoints:
  * - `GET /v2/devices/capabilities`
  * - `PUT /v2/devices/self/capabilities`
+ * - `PATCH /v2/devices/{deviceId}`
  * - `GET /v2/devices/self/calls?wait=0..25`
  * - `POST /v2/devices/self/calls/{callId}/result`
  * - `POST /v2/devices/{targetDeviceId}/calls`
@@ -141,6 +149,61 @@ internal fun Application.configureDeviceToolRoutes(
                     call.respondError(401, "unauthorized")
                 }
                 CloudGatewayState.CapabilitiesApplyOutcome.StoreUnavailable -> {
+                    call.respondError(500, "device_store_unavailable")
+                }
+            }
+        }
+
+        patch("/v2/devices/{deviceId}") {
+            val actor = call.authenticateDevice() ?: return@patch
+            val targetDeviceId = call.parameters["deviceId"].orEmpty().trim()
+            val raw = try {
+                call.receiveChannel().readBoundedBody(4_096)?.decodeToString()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@patch call.respondError(400, "invalid_device_name")
+            } ?: return@patch call.respondError(400, "invalid_device_name")
+            val request = runCatching { json.decodeFromString<DeviceRenameRequest>(raw) }.getOrElse {
+                return@patch call.respondError(400, "invalid_device_name")
+            }
+            when (val outcome = state.renameDevice(actor, targetDeviceId, request.name, mailbox)) {
+                is CloudGatewayState.RenameDeviceOutcome.Renamed -> {
+                    outcome.snapshot?.let { snapshot ->
+                        val sanitized = snapshot.copy(
+                            accountBinding = null,
+                            mailModelDestination = null,
+                            lastReadAtMs = null,
+                            lastErrorCategory = null,
+                        )
+                        state.eventBus.publish(
+                            type = CrossDeviceEventBus.EVENT_DEVICE_PRESENCE,
+                            payload = json.encodeToJsonElement(DeviceCapabilitiesSnapshot.serializer(), sanitized),
+                            targetDeviceId = null,
+                        )
+                    }
+                    call.respondText(
+                        json.encodeToString(
+                            buildJsonObject {
+                                put("ok", true)
+                                put("deviceId", outcome.device.id)
+                                put("name", outcome.device.name)
+                            },
+                        ),
+                        ContentType.Application.Json,
+                        HttpStatusCode.OK,
+                    )
+                }
+                CloudGatewayState.RenameDeviceOutcome.InvalidName -> {
+                    call.respondError(400, "invalid_device_name")
+                }
+                CloudGatewayState.RenameDeviceOutcome.Unauthorized -> {
+                    call.respondError(401, "unauthorized")
+                }
+                CloudGatewayState.RenameDeviceOutcome.NotFound -> {
+                    call.respondError(404, "device_not_found")
+                }
+                CloudGatewayState.RenameDeviceOutcome.StoreUnavailable -> {
                     call.respondError(500, "device_store_unavailable")
                 }
             }
