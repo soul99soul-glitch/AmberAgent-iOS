@@ -250,23 +250,25 @@ private struct ChatLiveEntranceModifier: ViewModifier {
         self.isLive = isLive
         self.ready = ready
         self.onStart = onStart
-        _needsActiveHost = State(initialValue: isLive && !ChatLiveEntranceRegistry.hasRevealed(key))
+        _needsActiveHost = State(initialValue: isLive)
     }
 
     func body(content: Content) -> some View {
-        if needsActiveHost || isLive {
-            content
-                .modifier(ChatActiveLiveEntranceModifier(
-                    key: key,
-                    isLive: isLive,
-                    ready: ready,
-                    onStart: onStart
-                ))
-                .onChange(of: isLive) { _, nowLive in
-                    if nowLive && !needsActiveHost { needsActiveHost = true }
-                }
-        } else {
-            content
+        Group {
+            if needsActiveHost || isLive {
+                content
+                    .modifier(ChatActiveLiveEntranceModifier(
+                        key: key,
+                        isLive: isLive,
+                        ready: ready,
+                        onStart: onStart
+                    ))
+            } else {
+                content
+            }
+        }
+        .onChange(of: isLive, initial: true) { _, nowLive in
+            if nowLive && !needsActiveHost { needsActiveHost = true }
         }
     }
 }
@@ -571,10 +573,15 @@ struct ChatUserSendEntranceModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let armedNow = key.map { ChatUserSendEntranceGate.wasArmedRecently($0) } ?? false
-        if needsActiveHost || armedNow {
-            content.modifier(ChatActiveUserSendEntranceModifier(key: key))
-        } else {
-            content
+        Group {
+            if needsActiveHost || armedNow {
+                content.modifier(ChatActiveUserSendEntranceModifier(key: key))
+            } else {
+                content
+            }
+        }
+        .onChange(of: armedNow, initial: true) { _, armed in
+            if armed && !needsActiveHost { needsActiveHost = true }
         }
     }
 }

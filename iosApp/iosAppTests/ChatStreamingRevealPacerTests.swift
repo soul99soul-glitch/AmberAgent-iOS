@@ -1069,6 +1069,146 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         }
     }
 
+    func testThinGateModifiersPreserveStructuralIdentityAcrossActiveToIdleTransitions() async throws {
+        ChatLiveEntranceRegistry.resetForTesting()
+        ChatUserSendEntranceGate.resetForTesting()
+        defer {
+            ChatLiveEntranceRegistry.resetForTesting()
+            ChatUserSendEntranceGate.resetForTesting()
+        }
+
+        final class IdentityCounter {
+            var initCount = 0
+            var appearCount = 0
+            var disappearCount = 0
+        }
+
+        final class ProbeToken: ObservableObject {
+            let counter: IdentityCounter
+            init(counter: IdentityCounter) {
+                self.counter = counter
+                counter.initCount += 1
+            }
+        }
+
+        struct IdentityProbeChild: View {
+            @StateObject private var token: ProbeToken
+            let counter: IdentityCounter
+            init(counter: IdentityCounter) {
+                self.counter = counter
+                _token = StateObject(wrappedValue: ProbeToken(counter: counter))
+            }
+            var body: some View {
+                Text("probe-\(token.counter.initCount)")
+                    .onAppear { counter.appearCount += 1 }
+                    .onDisappear { counter.disappearCount += 1 }
+            }
+        }
+
+        final class HarnessModel: ObservableObject {
+            @Published var preRevealedLive = true
+            @Published var delayedLive = false
+            @Published var tailActive = false
+            @Published var userSendRevision = 0
+        }
+
+        struct HarnessView: View {
+            @ObservedObject var model: HarnessModel
+            let preRevealedCounter: IdentityCounter
+            let delayedCounter: IdentityCounter
+            let tailCounter: IdentityCounter
+            let userCounter: IdentityCounter
+            let preRevealedKey: String
+            let delayedKey: String
+            let userKey: String
+
+            var body: some View {
+                VStack {
+                    IdentityProbeChild(counter: preRevealedCounter)
+                        .chatLiveEntrance(key: preRevealedKey, isLive: model.preRevealedLive)
+                    IdentityProbeChild(counter: delayedCounter)
+                        .chatLiveEntrance(key: delayedKey, isLive: model.delayedLive)
+                    IdentityProbeChild(counter: tailCounter)
+                        .modifier(ChatSwiftUIStreamingTailVisibilityModifier(
+                            active: model.tailActive,
+                            assumeVisible: true,
+                            onVisibilityChanged: { _ in }
+                        ))
+                    IdentityProbeChild(counter: userCounter)
+                        .chatUserSendEntrance(key: userKey)
+                        .accessibilityValue("\(model.userSendRevision)")
+                }
+                .environment(\.scenePhase, .active)
+            }
+        }
+
+        let preRevealedKey = "identity-pre-revealed"
+        let delayedKey = "identity-delayed"
+        let userKey = "identity-user"
+        _ = ChatLiveEntranceRegistry.claim(preRevealedKey)
+        ChatUserSendEntranceGate.arm(userKey)
+
+        let preRevealedCounter = IdentityCounter()
+        let delayedCounter = IdentityCounter()
+        let tailCounter = IdentityCounter()
+        let userCounter = IdentityCounter()
+        let model = HarnessModel()
+
+        let host = UIHostingController(rootView: HarnessView(
+            model: model,
+            preRevealedCounter: preRevealedCounter,
+            delayedCounter: delayedCounter,
+            tailCounter: tailCounter,
+            userCounter: userCounter,
+            preRevealedKey: preRevealedKey,
+            delayedKey: delayedKey,
+            userKey: userKey
+        ))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        try await pump(host: host, milliseconds: 64)
+        XCTAssertEqual(preRevealedCounter.initCount, 1)
+        XCTAssertEqual(userCounter.initCount, 1)
+
+        // 1. Pre-revealed live bubble finishing (`true -> false`) must never flip `if -> else` or remount.
+        model.preRevealedLive = false
+        try await pump(host: host, milliseconds: 64)
+        XCTAssertEqual(preRevealedCounter.initCount, 1, "已显露的活跃气泡在 isLive: true->false 时不得销毁重建子树")
+        XCTAssertEqual(preRevealedCounter.disappearCount, 0)
+
+        // 2. Rows starting inactive (`false -> true -> false`) must latch on outer Group and never remount on `true -> false`.
+        model.delayedLive = true
+        model.tailActive = true
+        try await pump(host: host, milliseconds: 64)
+        let delayedInitsAfterActivate = delayedCounter.initCount
+        let delayedDisappearsAfterActivate = delayedCounter.disappearCount
+        let tailInitsAfterActivate = tailCounter.initCount
+        let tailDisappearsAfterActivate = tailCounter.disappearCount
+
+        model.delayedLive = false
+        model.tailActive = false
+        try await pump(host: host, milliseconds: 64)
+        XCTAssertEqual(delayedCounter.initCount, delayedInitsAfterActivate, "ChatLiveEntranceModifier 进入活跃态后再翻 false 不得切回 else 重建")
+        XCTAssertEqual(delayedCounter.disappearCount, delayedDisappearsAfterActivate)
+        XCTAssertEqual(tailCounter.initCount, tailInitsAfterActivate, "ChatSwiftUIStreamingTailVisibilityModifier 进入活跃态后再翻 false 不得切回 else 重建")
+        XCTAssertEqual(tailCounter.disappearCount, tailDisappearsAfterActivate)
+
+        // 3. Armed user-send bubble stays latched after freshness window expires (`armedNow: true -> false`).
+        ChatUserSendEntranceGate.resetForTesting()
+        model.userSendRevision &+= 1
+        try await pump(host: host, milliseconds: 64)
+        XCTAssertEqual(userCounter.initCount, 1, "ChatUserSendEntranceModifier 在 armedNow 过期后不得切回 else 重建")
+        XCTAssertEqual(userCounter.disappearCount, 0)
+    }
+
     private func paragraphText(in view: UIView) -> String {
         if let textView = view as? UITextView {
             return textView.text ?? ""

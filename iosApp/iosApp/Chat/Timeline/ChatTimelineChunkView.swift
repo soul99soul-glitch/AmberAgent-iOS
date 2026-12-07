@@ -227,6 +227,7 @@ struct ChatTimelineHistorySectionActivityHost<EntryContent: View, DelegatedConte
     let tracksSectionInvalidation: Bool
     let staticActivity: ChatTimelineActivity?
     let activitySource: ChatTimelineActivityBox?
+    let observesActivitySource: Bool
     let firstEntryID: String?
     let historyLoadTriggerID: String?
     let historyBoundaryIDs: Set<String>
@@ -239,7 +240,10 @@ struct ChatTimelineHistorySectionActivityHost<EntryContent: View, DelegatedConte
     let entryView: (NativeTimelineEntry) -> EntryContent
 
     var body: some View {
-        let resolvedActivity = staticActivity ?? activitySource?.activity
+        // Dynamic Observation tracking: when `observesActivitySource == false`, `activitySource?.activity`
+        // is not read at all so the history section keeps zero activity subscriptions while preserving
+        // a single stable structural view identity across active -> idle transitions.
+        let resolvedActivity = staticActivity ?? (observesActivitySource ? activitySource?.activity : nil)
         let historyActivity = resolvedActivity.flatMap { value in
             chunks.contains(where: { $0.messageIDs.contains(value.anchorMessageID) }) ? value : nil
         }

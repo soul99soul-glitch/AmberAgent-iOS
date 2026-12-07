@@ -308,25 +308,27 @@ struct ChatSwiftUIStreamingTailVisibilityModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        if needsGeometryHost || active {
-            content
-                .onGeometryChange(for: Bool?.self) { proxy in
-                    guard active else { return nil }
-                    if assumeVisible { return true }
-                    guard let viewportBounds = proxy.bounds(of: .scrollView) else { return nil }
-                    return proxy.frame(in: .local).intersects(viewportBounds)
-                } action: { isVisible in
-                    guard let isVisible else { return }
-                    onVisibilityChanged(isVisible)
-                }
-                .onChange(of: active) { _, nowActive in
-                    if nowActive && !needsGeometryHost { needsGeometryHost = true }
-                }
-                .onDisappear {
-                    if active { onVisibilityChanged(false) }
-                }
-        } else {
-            content
+        Group {
+            if needsGeometryHost || active {
+                content
+                    .onGeometryChange(for: Bool?.self) { proxy in
+                        guard active else { return nil }
+                        if assumeVisible { return true }
+                        guard let viewportBounds = proxy.bounds(of: .scrollView) else { return nil }
+                        return proxy.frame(in: .local).intersects(viewportBounds)
+                    } action: { isVisible in
+                        guard let isVisible else { return }
+                        onVisibilityChanged(isVisible)
+                    }
+                    .onDisappear {
+                        if active { onVisibilityChanged(false) }
+                    }
+            } else {
+                content
+            }
+        }
+        .onChange(of: active, initial: true) { _, nowActive in
+            if nowActive && !needsGeometryHost { needsGeometryHost = true }
         }
     }
 }

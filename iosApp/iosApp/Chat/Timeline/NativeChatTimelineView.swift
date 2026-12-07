@@ -271,64 +271,36 @@ struct NativeChatTimelineView: View {
                         // keeps the existing live-tail and bottom-follow geometry stable.
                         ForEach(placement.leading, content: delegatedRowView)
                         if let historySectionMeta {
-                            if historyContainsActivityAnchor && activity == nil && activitySource != nil {
-                                ChatTimelineHistorySectionActivityHost(
-                                    chunks: historyChunks,
-                                    orderedMessageIDs: historySectionMeta.orderedMessageIDs,
-                                    baseSectionSignature: historySectionMeta.signature,
-                                    tracksSectionInvalidation: historySectionMeta.tracksSectionInvalidation,
-                                    staticActivity: nil,
-                                    activitySource: activitySource,
-                                    firstEntryID: firstLocalEntryID,
-                                    historyLoadTriggerID: historyLoadTriggerID,
-                                    historyBoundaryIDs: historyBoundaryIDs,
-                                    hasActivityAnchor: hasActivityAnchor,
-                                    contextCompactState: contextCompactState,
-                                    callbacks: chunkCallbacks,
-                                    delegatedAfterEntry: historySectionMeta.delegatedAfterEntry,
-                                    presentationSignatureForChunk: { chunk, resolvedActivity in
-                                        chunkPresentationSignature(
-                                            chunk,
-                                            firstEntryID: firstLocalEntryID,
-                                            historyLoadTriggerID: historyLoadTriggerID,
-                                            display: displaySettingSignature,
-                                            generative: generativeUiSettingSignature,
-                                            turnStageAnchorID: entryContext.turnStageAnchorID,
-                                            activity: resolvedActivity
-                                        )
-                                    },
-                                    delegatedRowView: delegatedRowView,
-                                    entryView: { entryView($0, context: entryContext) }
-                                )
-                            } else {
-                                ChatTimelineHistorySectionView(
-                                    chunks: historyChunks,
-                                    orderedMessageIDs: historySectionMeta.orderedMessageIDs,
-                                    sectionSignature: historySectionMeta.signature,
-                                    tracksSectionInvalidation: historySectionMeta.tracksSectionInvalidation,
-                                    firstEntryID: firstLocalEntryID,
-                                    historyLoadTriggerID: historyLoadTriggerID,
-                                    historyBoundaryIDs: historyBoundaryIDs,
-                                    activity: staticHistoryActivity,
-                                    hasActivityAnchor: hasActivityAnchor,
-                                    contextCompactState: contextCompactState,
-                                    callbacks: chunkCallbacks,
-                                    delegatedAfterEntry: historySectionMeta.delegatedAfterEntry,
-                                    presentationSignatureForChunk: { chunk in
-                                        chunkPresentationSignature(
-                                            chunk,
-                                            firstEntryID: firstLocalEntryID,
-                                            historyLoadTriggerID: historyLoadTriggerID,
-                                            display: displaySettingSignature,
-                                            generative: generativeUiSettingSignature,
-                                            turnStageAnchorID: entryContext.turnStageAnchorID,
-                                            activity: staticHistoryActivity
-                                        )
-                                    },
-                                    delegatedRowView: delegatedRowView,
-                                    entryView: { entryView($0, context: entryContext) }
-                                ).equatable()
-                            }
+                            let observesHistoryActivity = historyContainsActivityAnchor && activity == nil && activitySource != nil
+                            ChatTimelineHistorySectionActivityHost(
+                                chunks: historyChunks,
+                                orderedMessageIDs: historySectionMeta.orderedMessageIDs,
+                                baseSectionSignature: historySectionMeta.signature,
+                                tracksSectionInvalidation: historySectionMeta.tracksSectionInvalidation,
+                                staticActivity: observesHistoryActivity ? nil : staticHistoryActivity,
+                                activitySource: activitySource,
+                                observesActivitySource: observesHistoryActivity,
+                                firstEntryID: firstLocalEntryID,
+                                historyLoadTriggerID: historyLoadTriggerID,
+                                historyBoundaryIDs: historyBoundaryIDs,
+                                hasActivityAnchor: hasActivityAnchor,
+                                contextCompactState: contextCompactState,
+                                callbacks: chunkCallbacks,
+                                delegatedAfterEntry: historySectionMeta.delegatedAfterEntry,
+                                presentationSignatureForChunk: { chunk, resolvedActivity in
+                                    chunkPresentationSignature(
+                                        chunk,
+                                        firstEntryID: firstLocalEntryID,
+                                        historyLoadTriggerID: historyLoadTriggerID,
+                                        display: displaySettingSignature,
+                                        generative: generativeUiSettingSignature,
+                                        turnStageAnchorID: entryContext.turnStageAnchorID,
+                                        activity: resolvedActivity
+                                    )
+                                },
+                                delegatedRowView: delegatedRowView,
+                                entryView: { entryView($0, context: entryContext) }
+                            )
                         }
                         ForEach(activeChunks) { chunk in
                             let basePresentationSig = chunkPresentationSignature(
@@ -2195,16 +2167,30 @@ private final class NativeTimelineProgressiveBackfillController {
 private struct ChatTurnStageAnchorObserverModifier: ViewModifier {
     let isAnchor: Bool
     let onTopChanged: (CGFloat) -> Void
+    @State private var needsObserverHost: Bool
+
+    init(isAnchor: Bool, onTopChanged: @escaping (CGFloat) -> Void) {
+        self.isAnchor = isAnchor
+        self.onTopChanged = onTopChanged
+        _needsObserverHost = State(initialValue: isAnchor)
+    }
 
     func body(content: Content) -> some View {
-        if isAnchor {
-            content.onGeometryChange(for: CGFloat.self) { proxy in
-                proxy.frame(in: .named(ChatTurnStage.coordinateSpace)).minY
-            } action: { top in
-                onTopChanged(top)
+        Group {
+            if needsObserverHost || isAnchor {
+                content.onGeometryChange(for: CGFloat?.self) { proxy in
+                    guard isAnchor else { return nil }
+                    return proxy.frame(in: .named(ChatTurnStage.coordinateSpace)).minY
+                } action: { top in
+                    guard let top else { return }
+                    onTopChanged(top)
+                }
+            } else {
+                content
             }
-        } else {
-            content
+        }
+        .onChange(of: isAnchor, initial: true) { _, anchor in
+            if anchor && !needsObserverHost { needsObserverHost = true }
         }
     }
 }

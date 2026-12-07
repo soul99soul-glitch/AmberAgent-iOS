@@ -1800,14 +1800,19 @@ private struct ChatSegmentedCollapseClipModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        if needsClipHost || awaitingSegmentedFirstBlock {
-            content
-                .clipShape(Rectangle().inset(by: awaitingSegmentedFirstBlock ? 0 : -24))
-                .onChange(of: awaitingSegmentedFirstBlock) { _, awaiting in
-                    if awaiting && !needsClipHost { needsClipHost = true }
-                }
-        } else {
-            content
+        Group {
+            if needsClipHost || awaitingSegmentedFirstBlock {
+                content
+                    .clipShape(Rectangle().inset(by: awaitingSegmentedFirstBlock ? 0 : -24))
+            } else {
+                content
+            }
+        }
+        .onChange(of: awaitingSegmentedFirstBlock, initial: true) { _, awaiting in
+            if awaiting && !needsClipHost { needsClipHost = true }
+        }
+        .onChange(of: isLiveOrLast, initial: true) { _, liveOrLast in
+            if liveOrLast && !needsClipHost { needsClipHost = true }
         }
     }
 }
@@ -1826,19 +1831,21 @@ private struct ChatBubbleContentReadinessModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        if needsObserverHost || waitsForContent {
-            content
-                .onGeometryChange(for: Bool.self) { proxy in
-                    waitsForContent && proxy.size.height > 0.5
-                } action: { hasContent in
-                    guard hasContent else { return }
-                    onReady()
-                }
-                .onChange(of: waitsForContent) { _, waiting in
-                    if waiting && !needsObserverHost { needsObserverHost = true }
-                }
-        } else {
-            content
+        Group {
+            if needsObserverHost || waitsForContent {
+                content
+                    .onGeometryChange(for: Bool.self) { proxy in
+                        waitsForContent && proxy.size.height > 0.5
+                    } action: { hasContent in
+                        guard hasContent else { return }
+                        onReady()
+                    }
+            } else {
+                content
+            }
+        }
+        .onChange(of: waitsForContent, initial: true) { _, waiting in
+            if waiting && !needsObserverHost { needsObserverHost = true }
         }
     }
 }
