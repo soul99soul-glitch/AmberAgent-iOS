@@ -73,12 +73,9 @@ final class ChatNativeTimelineReplayCompletionTests: ChatNativeTimelineReplayTes
         let key = IOSDisplayPreferenceKeys.completionHaptic
         let previous = defaults.object(forKey: key)
         var events: [AmberHapticEvent] = []
-        var phases: [Double] = []
-        ChatReplyCompletionAnimation.onPhaseForTesting = { phases.append($0) }
         AmberHaptics.onTriggerForTesting = { events.append($0) }
         defer {
             AmberHaptics.onTriggerForTesting = nil
-            ChatReplyCompletionAnimation.onPhaseForTesting = nil
             if let previous { defaults.set(previous, forKey: key) } else { defaults.removeObject(forKey: key) }
         }
         let fixture = makeFixture()
@@ -101,14 +98,17 @@ final class ChatNativeTimelineReplayCompletionTests: ChatNativeTimelineReplayTes
             feedback.complete(runID: run, messageID: reply.id.toHexDashString(), textParts: [0: "合成回复正文"])
             let expected = run == "off" ? 0 : (run == "first" ? 1 : 2)
             XCTAssertTrue(pumpUntil(timeout: 2) { events.count == expected }, "Actual native timeline must deliver every successful reply exactly once")
-            pump(seconds: 0.35)
-            let replyCount = run == "off" ? 1 : (run == "first" ? 2 : 3)
-            XCTAssertEqual(phases, Array(repeating: [0.72, 1.0], count: replyCount).flatMap { $0 },
-                "Completion fades once, independently of the haptic setting")
+            pump(seconds: 0.12)
+            if let paragraph = ScrollFrameProbe.streamingParagraph(in: fixture.host.view) {
+                var currentLayer: CALayer? = paragraph.layer
+                while let layer = currentLayer, layer !== fixture.host.view.layer {
+                    XCTAssertGreaterThan(layer.opacity, 0.99, "Completion must not pulse reply opacity below 1.0")
+                    currentLayer = layer.superlayer
+                }
+            }
             fixture.model.send(.initialLoad)
             pump(seconds: 0.1)
             XCTAssertEqual(events.count, expected, "History reload must not replay feedback")
-            XCTAssertEqual(phases.count, replyCount * 2, "History and reassembly must not replay the fade")
         }
     }
 

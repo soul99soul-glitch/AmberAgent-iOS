@@ -800,10 +800,8 @@ private struct UnifiedDelegatedTimelineTurnView: View {
     let onStop: () -> Void
     let onOpenApproval: () -> Void
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.chatCompletionFeedback) private var completionFeedback
     @State private var pendingConfirmation: PendingConfirmation? = nil
-    @State private var completionAnimation = ChatReplyCompletionAnimation()
 
     private var trimmedResultText: String? {
         guard let raw = run.resultText?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -873,15 +871,13 @@ private struct UnifiedDelegatedTimelineTurnView: View {
                         key: "unified-remote-result:\(run.id)",
                         isLive: shouldAnimateResultEntrance
                     )
-                    .opacity(completionAnimation.opacity)
                     .onAppear {
                         guard shouldAnimateResultEntrance else { return }
                         completionFeedback?.didDrain(
                             runID: run.workItemId ?? run.requestId ?? run.id,
                             messageID: run.id,
                             partIndex: 0,
-                            text: stripAssistantBubbleSplitMarkers(text: resultText),
-                            onCompletion: { completionAnimation.play(reduceMotion: reduceMotion) }
+                            text: stripAssistantBubbleSplitMarkers(text: resultText)
                         )
                     }
                     if run.badge != .completed,

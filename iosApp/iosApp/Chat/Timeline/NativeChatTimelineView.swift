@@ -795,6 +795,9 @@ struct NativeChatTimelineView: View {
             historyStartIndex = liveTargetStart
             if keepBottomAnchored, isNativeScrollDriverActive, effectiveStageIsNil {
                 scrollDriver.submit(.explicitBottom(source: .button, animated: false, keyboardToken: nil))
+                if followGeneration, shouldSettleNativeScrollAfterAttach {
+                    scrollDriver.submit(.generationTerminated)
+                }
             }
         }
     }

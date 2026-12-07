@@ -147,12 +147,9 @@ struct MacGatewayCloudDialogueTests {
         let key = IOSDisplayPreferenceKeys.completionHaptic
         let previous = standard.object(forKey: key)
         var events: [AmberHapticEvent] = []
-        var phases: [Double] = []
-        ChatReplyCompletionAnimation.onPhaseForTesting = { phases.append($0) }
         AmberHaptics.onTriggerForTesting = { events.append($0) }
         defer {
             AmberHaptics.onTriggerForTesting = nil
-            ChatReplyCompletionAnimation.onPhaseForTesting = nil
             if let previous { standard.set(previous, forKey: key) } else { standard.removeObject(forKey: key) }
         }
         let store = MacGatewayStore(defaults: defaults)
@@ -173,7 +170,7 @@ struct MacGatewayCloudDialogueTests {
             role: "assistant", text: "合成历史", topicId: "topic", workItemId: "old", outcome: .completed, soulRevision: nil)
         store.ingestCloudDialogueEventsPage(.init(items: [history], nextCursor: 1, soulRevision: nil), requestedAfter: 0)
         try await Task.sleep(for: .milliseconds(350))
-        #expect(events.isEmpty && phases.isEmpty, "Initial history never vibrates or fades")
+        #expect(events.isEmpty, "Initial history never vibrates")
         for (seq, enabled) in [(Int64(2), false), (Int64(3), true), (Int64(4), true)] {
             standard.set(enabled, forKey: key)
             let event = MacGatewayCloudDialogueEvent(seq: seq, id: "reply-\(seq)", kind: .taskResult,
@@ -186,7 +183,6 @@ struct MacGatewayCloudDialogueTests {
             store.ingestCloudDialogueEventsPage(page, requestedAfter: seq - 1)
             try await Task.sleep(for: .milliseconds(50))
             #expect(events.count == (enabled ? Int(seq) - 2 : 0), "Overlapping event pages must not replay feedback")
-            #expect(phases.count == (Int(seq) - 1) * 2, "Only newly completed reply text fades")
         }
         for (offset, outcome) in [MacGatewayCloudDialogueOutcome.failed, .cancelled, .blocked].enumerated() {
             let seq = Int64(5 + offset)
@@ -195,7 +191,7 @@ struct MacGatewayCloudDialogueTests {
             store.ingestCloudDialogueEventsPage(.init(items: [event], nextCursor: seq, soulRevision: nil), requestedAfter: seq - 1)
         }
         try await Task.sleep(for: .milliseconds(350))
-        #expect(events.count == 2 && phases.count == 6, "Failure, cancellation and blocking are not successful completion")
+        #expect(events.count == 2, "Failure, cancellation and blocking are not successful completion")
     }
 
     @Test @MainActor func standaloneResultNormalizesEveryDisplayConsumerAndPersistence() throws {

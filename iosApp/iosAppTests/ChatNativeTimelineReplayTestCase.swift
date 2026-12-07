@@ -94,6 +94,7 @@ class ChatNativeTimelineReplayTestCase: XCTestCase {
             )
             .environment(\.amberIsUnderlyingSheetPresented, model.pausesDecorativeTimelines)
             .environment(\.chatCompletionFeedback, model.completionFeedback)
+            .environment(\.scenePhase, .active)
         }
     }
 

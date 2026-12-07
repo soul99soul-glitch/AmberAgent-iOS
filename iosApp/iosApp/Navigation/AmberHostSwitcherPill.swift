@@ -1361,8 +1361,6 @@ private struct CloudReplyCompletionText: View {
     let event: MacGatewayCloudDialogueEvent
     let text: String
     let feedback: ChatCompletionFeedback?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var completionAnimation = ChatReplyCompletionAnimation()
 
     var body: some View {
         let bubbles = splitExplicitAssistantBubbles(text: text)
@@ -1389,11 +1387,13 @@ private struct CloudReplyCompletionText: View {
                 }
             }
         }
-        .opacity(completionAnimation.opacity)
         .onAppear {
-            feedback?.didDrain(runID: event.completionFeedbackID, messageID: event.id,
-                partIndex: 0, text: stripAssistantBubbleSplitMarkers(text: event.text),
-                onCompletion: { completionAnimation.play(reduceMotion: reduceMotion) })
+            feedback?.didDrain(
+                runID: event.completionFeedbackID,
+                messageID: event.id,
+                partIndex: 0,
+                text: stripAssistantBubbleSplitMarkers(text: event.text)
+            )
         }
     }
 }
