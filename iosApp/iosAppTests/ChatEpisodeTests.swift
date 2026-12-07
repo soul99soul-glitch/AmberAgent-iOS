@@ -1092,6 +1092,15 @@ final class ChatEpisodeTests: XCTestCase {
             await freshStore.loadIfNeeded(conversationId: convKey, windowStartSeq: 0)
             XCTAssertEqual(freshStore.seqRangeQueriesForTesting, 2)
 
+            // A zero-cap store must trim once its sole in-flight hydration is finished.
+            let zeroCapStore = ChatEpisodeStore(
+                storage: f.conversationStore.storage,
+                baseDirectoryURL: legacyDir,
+                maxCachedNonActiveConversations: 0
+            )
+            await zeroCapStore.loadIfNeeded(conversationId: convKey, windowStartSeq: 0)
+            XCTAssertTrue(zeroCapStore.cachedConversationKeys.isEmpty)
+
             // 2) Hot-zone `countEffectiveTurns` cache avoids full rescan on repeated calls & incremental appends.
             let turnMessages = [u2, a2]
             _ = freshStore.evaluateAutoSealReason(

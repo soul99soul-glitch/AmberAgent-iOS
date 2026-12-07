@@ -29,14 +29,9 @@ object GeminiWireToolMapper {
      * `[{"name":..., "description":..., "parameters": {"type":"object",
      * "properties":..., "required":[...]}}]`.
      *
-     * Gemini's REST / Protobuf `Schema` accepts only a strict subset of
-     * OpenAPI/JSON Schema (scalar `type`, `description`, `nullable`,
-     * `properties`, `required`, `items`), rejecting JSON Schema 2020-12 array
-     * types like `["string", "null"]`, `anyOf`/`oneOf` unions, and keywords
-     * such as `$schema`, `default`, `pattern`, `minimum`, `format`, `enum`,
-     * `additionalProperties`, etc. Both built-in tools (e.g. `theme_pack_import`)
-     * and MCP-sourced tools use those standard JSON Schema constructs, so every
-     * schema node is recursively normalized before leaving the client.
+     * Normalize to the Schema fields shared by Gemini transports. The protobuf
+     * `type` is scalar, while built-in and MCP tools can declare array types.
+     * Use `parametersJsonSchema` for open objects, such as MCP's argument map.
      */
     fun functionDeclarationsJson(tools: List<Tool>): String {
         val array = buildJsonArray {
@@ -45,14 +40,19 @@ object GeminiWireToolMapper {
                     put("name", tool.name)
                     put("description", tool.description)
                     val schema = tool.parameters()
-                    if (schema is InputSchema.Obj) {
-                        put("parameters", normalizeSchemaNode(buildJsonObject {
+                    if (schema is InputSchema.Obj && schema.properties.isNotEmpty()) {
+                        val normalized = normalizeSchemaNode(buildJsonObject {
                             put("type", "object")
                             put("properties", schema.properties)
                             schema.required?.let { required ->
                                 put("required", buildJsonArray { required.forEach { add(it) } })
                             }
-                        }))
+                        })
+                        if (containsOpenObject(normalized)) {
+                            put("parametersJsonSchema", asJsonSchema(normalized))
+                        } else {
+                            put("parameters", normalized)
+                        }
                     }
                 })
             }
@@ -73,6 +73,34 @@ object GeminiWireToolMapper {
         val type: String?,
         val nullable: Boolean,
     )
+
+    private fun containsOpenObject(node: JsonObject): Boolean = when (node["type"]) {
+        JsonPrimitive("object") -> {
+            val properties = node["properties"] as? JsonObject
+            properties.isNullOrEmpty() || properties.values.any { containsOpenObject(it as JsonObject) }
+        }
+        JsonPrimitive("array") -> containsOpenObject(node.getValue("items") as JsonObject)
+        else -> false
+    }
+
+    private fun asJsonSchema(node: JsonObject): JsonObject = buildJsonObject {
+        for ((key, value) in node) {
+            when (key) {
+                "nullable" -> Unit
+                "type" -> put(key, if (node["nullable"] == JsonPrimitive(true)) {
+                    JsonArray(listOf(value, JsonPrimitive("null")))
+                } else value)
+                "properties" -> put(key, JsonObject(
+                    (value as JsonObject).mapValues { (_, property) -> asJsonSchema(property as JsonObject) },
+                ))
+                "items" -> put(key, asJsonSchema(value as JsonObject))
+                else -> put(key, value)
+            }
+        }
+        if (node["type"] == JsonPrimitive("object") && (node["properties"] as? JsonObject).isNullOrEmpty()) {
+            put("additionalProperties", true)
+        }
+    }
 
     private fun normalizeSchemaNode(node: JsonObject): JsonObject {
         val union = (node["anyOf"] as? JsonArray) ?: (node["oneOf"] as? JsonArray)

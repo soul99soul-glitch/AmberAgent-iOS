@@ -14,12 +14,17 @@ import app.amber.core.storage.conversation.BlobRefMemo
 import app.amber.core.storage.conversation.ConversationFile
 import app.amber.core.storage.conversation.JsonConversationStorage
 import app.amber.core.storage.conversation.sha256Hex
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.File
 import java.nio.file.Files
 import kotlin.io.encoding.Base64
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -286,6 +291,23 @@ class SqliteSchemaV2AndOptimizationTest {
 
             rawV1.prepare("INSERT INTO meta VALUES ('schema_version', '1')").use { it.step() }
             rawV1.prepare("INSERT INTO meta VALUES ('legacy_json_migration', 'complete')").use { it.step() }
+            rawV1.execSQL("""
+                CREATE TRIGGER reject_v2_before_commit BEFORE UPDATE ON meta
+                WHEN new.key = 'schema_version' AND new.value = '2'
+                BEGIN SELECT RAISE(ABORT, 'injected upgrade interruption'); END
+            """.trimIndent())
+            val interruption = assertFailsWith<Exception> { ConversationSqlSchema.initializeSchema(rawV1) }
+            assertTrue(interruption.message.orEmpty().contains("injected upgrade interruption"))
+            assertEquals("1", ConversationSqlSchema.getMeta(rawV1, "schema_version"))
+            assertEquals("complete", ConversationSqlSchema.getMeta(rawV1, "legacy_json_migration"))
+            assertFailsWith<Exception> {
+                rawV1.prepare("SELECT search_text FROM messages LIMIT 1").use { it.step() }
+            }
+            rawV1.prepare("SELECT count(*) FROM message_fts").use { stmt ->
+                assertTrue(stmt.step())
+                assertEquals(3L, stmt.getLong(0))
+            }
+            rawV1.execSQL("DROP TRIGGER reject_v2_before_commit")
         } finally {
             rawV1.close()
         }
@@ -344,8 +366,75 @@ class SqliteSchemaV2AndOptimizationTest {
             assertEquals(listOf(convAId), reopened.listSummaries().map { it.id })
             assertEquals(listOf(n1.id), reopened.searchMessages("DeltaNine", conversationId = convAId).map { it.nodeId })
             reopened.verifyFts5Integrity()
+            driver.open(dbPath).use { connection ->
+                connection.prepare("PRAGMA integrity_check").use { stmt ->
+                    assertTrue(stmt.step())
+                    assertEquals("ok", stmt.getText(0))
+                    assertFalse(stmt.step())
+                }
+            }
         } finally {
             reopened.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sameNodeWritePersistsMetadataChangesInsideToolOutput() = runTest {
+        val dir = tempDir("sqlite-mutable-part-metadata")
+        val storage = SqliteConversationStorage(ConversationFile(dir.absolutePath))
+        try {
+            val output = UIMessagePart.Text("result")
+            val tool = UIMessagePart.Tool("tool-1", "lookup", "{}", output = listOf(output))
+            val conversation = Conversation(
+                id = Uuid.random(),
+                assistantId = DEFAULT_ASSISTANT_ID,
+                messageNodes = listOf(MessageNode.of(UIMessage(role = MessageRole.ASSISTANT, parts = listOf(tool)))),
+            )
+            storage.saveConversation(conversation)
+            output.metadata = buildJsonObject { put("receipt", "updated") }
+            storage.saveConversation(conversation)
+
+            val persisted = assertNotNull(storage.loadConversation(conversation.id))
+            val persistedTool = persisted.messageNodes.single().currentMessage.parts.single() as UIMessagePart.Tool
+            assertEquals(output.metadata, persistedTool.output.single().metadata)
+            storage.verifyFts5Integrity()
+        } finally {
+            storage.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cancelledWriterDoesNotLeaveCommittedMessagesHiddenByHotWindowCache() = runTest {
+        val dir = tempDir("sqlite-cancelled-committed-write")
+        val storage = SqliteConversationStorage(ConversationFile(dir.absolutePath))
+        try {
+            val conversation = Conversation(
+                id = Uuid.random(),
+                assistantId = DEFAULT_ASSISTANT_ID,
+                messageNodes = listOf(MessageNode.of(makeMsg(MessageRole.USER, "before"))),
+            )
+            storage.saveConversation(conversation)
+            assertEquals(1, storage.listSummaries().single().messageCount)
+            assertEquals(1, storage.loadHotWindow(conversation.id, minTail = 80, hardCap = 400)?.totalNodeCount)
+
+            val writer = launch(start = CoroutineStart.LAZY) {
+                storage.saveConversation(conversation.copy(
+                    messageNodes = conversation.messageNodes + MessageNode.of(makeMsg(MessageRole.ASSISTANT, "after")),
+                ))
+            }
+            storage.onMessageRowUpsertedForTesting = { writer.cancel() }
+            writer.start()
+            writer.join()
+
+            assertTrue(writer.isCancelled)
+            assertEquals(2, storage.loadConversation(conversation.id)?.messageNodes?.size)
+            assertEquals(2, storage.loadHotWindow(conversation.id, minTail = 80, hardCap = 400)?.totalNodeCount)
+            assertEquals(2, storage.listSummaries().single().messageCount)
+            storage.verifyFts5Integrity()
+        } finally {
+            storage.close()
             dir.deleteRecursively()
         }
     }

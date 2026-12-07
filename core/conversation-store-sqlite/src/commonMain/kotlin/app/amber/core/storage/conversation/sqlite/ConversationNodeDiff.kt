@@ -1,6 +1,8 @@
 package app.amber.core.storage.conversation.sqlite
 
+import app.amber.ai.ui.UIMessagePart
 import app.amber.core.model.MessageNode
+import kotlinx.serialization.json.JsonObject
 
 internal data class ExistingNodeMeta(
     val nodeId: String,
@@ -9,10 +11,20 @@ internal data class ExistingNodeMeta(
 )
 
 internal class CachedNodeWrite(
-    val nodeRef: MessageNode,
-    val seq: Long,
-    val contentHash: String,
-)
+    private val nodeRef: MessageNode,
+    private val contentHash: String,
+) {
+    private val partMetadata = buildList<Pair<UIMessagePart, JsonObject?>> {
+        fun capture(part: UIMessagePart) {
+            add(part to part.metadata)
+            if (part is UIMessagePart.Tool) part.output.forEach(::capture)
+        }
+        nodeRef.messages.forEach { it.parts.forEach(::capture) }
+    }
+
+    fun matches(node: MessageNode, storedHash: String): Boolean =
+        nodeRef === node && contentHash == storedHash && partMetadata.all { (part, saved) -> part.metadata == saved }
+}
 
 internal data class SeqPlan(
     val assignedSeqs: LongArray,

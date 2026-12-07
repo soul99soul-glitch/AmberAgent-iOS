@@ -2,6 +2,7 @@ package shared
 
 import app.amber.ai.core.InputSchema
 import app.amber.ai.core.Tool
+import app.amber.ai.core.createMcpCallToolDeclaration
 import app.amber.ai.core.iosToolDeclarationNames
 import app.amber.ai.core.iosToolDeclarations
 import kotlinx.serialization.json.Json
@@ -69,6 +70,29 @@ class GeminiWireToolMapperTest {
         val raw = GeminiWireToolMapper.functionDeclarationsJson(listOf(tool))
         val declaration = json.parseToJsonElement(raw).jsonArray.first().jsonObject
         assertFalse(declaration.containsKey("parameters"))
+    }
+
+    @Test
+    fun noArgumentToolsOmitParametersAndOpenObjectArgumentsUseJsonSchema() {
+        val noArguments = Tool(
+            name = "no_arguments",
+            description = "No arguments",
+            parameters = { InputSchema.Obj(properties = buildJsonObject {}) },
+            execute = { emptyList() },
+        )
+        val declarations = json.parseToJsonElement(
+            GeminiWireToolMapper.functionDeclarationsJson(listOf(noArguments, createMcpCallToolDeclaration())),
+        ).jsonArray.map { it.jsonObject }
+
+        assertNull(declarations[0]["parameters"])
+        assertNull(declarations[0]["parametersJsonSchema"])
+        assertNull(declarations[1]["parameters"])
+        val schema = declarations[1]["parametersJsonSchema"]!!.jsonObject
+        assertEquals("object", schema["type"]!!.jsonPrimitive.content)
+        val arguments = schema["properties"]!!.jsonObject["arguments"]!!.jsonObject
+        assertEquals("object", arguments["type"]!!.jsonPrimitive.content)
+        assertEquals(JsonPrimitive(true), arguments["additionalProperties"])
+        assertEquals(listOf("server", "tool"), schema["required"]!!.jsonArray.map { it.jsonPrimitive.content })
     }
 
     @Test

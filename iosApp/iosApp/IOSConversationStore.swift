@@ -293,7 +293,6 @@ final class IOSConversationStore {
     private let latestImageGenerationFileURL: URL
     @ObservationIgnored private var latestImageGenerationStore = IOSLatestImageGenerationStoreState()
     @ObservationIgnored private var metadataHydrationTask: Task<Void, Never>?
-    @ObservationIgnored private var metadataHydrationGeneration: UInt64 = 0
     @ObservationIgnored private var dirtyListPreviewKeys: Set<String> = []
     @ObservationIgnored private var dirtyListIconKeys: Set<String> = []
     @ObservationIgnored private var didMutateLatestImageGenerationStore = false
@@ -631,6 +630,7 @@ final class IOSConversationStore {
                 relationRestoreError = error
             }
         }
+        await metadataHydrationTask?.value
         deletedConversationIds.removeAll()
         writeSequences.removeAll()
         windowStartSeqByConversation.removeAll()
@@ -639,11 +639,6 @@ final class IOSConversationStore {
         totalNodeCountByConversation.removeAll()
         cachedBranchIdentifierByConversation.removeAll()
         importEpoch &+= 1
-        metadataHydrationGeneration &+= 1
-        metadataHydrationTask?.cancel()
-        metadataHydrationTask = nil
-        dirtyListPreviewKeys.removeAll()
-        dirtyListIconKeys.removeAll()
         for id in restoredIds {
             listPreviewsByConversationId.removeValue(forKey: id)
             listIconsByConversationId.removeValue(forKey: id)
@@ -1545,6 +1540,7 @@ final class IOSConversationStore {
         onDeletionCommitted: ([KotlinUuid]) -> Void = { _ in }
     ) async -> Bool {
         let operationImportEpoch = importEpoch
+        await metadataHydrationTask?.value
         let descendants: [KotlinUuid]
         do {
             if let dao = threadEdgeDaoProvider?() {
@@ -2141,14 +2137,12 @@ final class IOSConversationStore {
         let previewsURL = listPreviewsFileURL
         let iconsURL = listIconsFileURL
         let latestImageGenURL = latestImageGenerationFileURL
-        let generation = metadataHydrationGeneration
         metadataHydrationTask = Task.detached(priority: .utility) { [weak self] in
             let previews = Self.loadListPreviews(from: previewsURL)
             let icons = Self.loadListPreviews(from: iconsURL)
             let latestImageGen = Self.loadLatestImageGenerationStore(from: latestImageGenURL)
             await MainActor.run {
-                guard let self, self.metadataHydrationGeneration == generation else { return }
-                self.applyHydratedAuxiliaryMetadata(
+                self?.applyHydratedAuxiliaryMetadata(
                     previews: previews,
                     icons: icons,
                     latestImageGen: latestImageGen
@@ -2200,9 +2194,15 @@ final class IOSConversationStore {
             }
             latestImageGenerationStore = sanitized
         }
-        dirtyListPreviewKeys.removeAll()
-        dirtyListIconKeys.removeAll()
         metadataHydrationTask = nil
+        if !dirtyListPreviewKeys.isEmpty {
+            dirtyListPreviewKeys.removeAll()
+            persistListPreviews()
+        }
+        if !dirtyListIconKeys.isEmpty {
+            dirtyListIconKeys.removeAll()
+            persistListIcons()
+        }
     }
 
     nonisolated private static func loadListPreviews(from url: URL) -> [String: String] {
@@ -2214,6 +2214,7 @@ final class IOSConversationStore {
     }
 
     private func persistListPreviews() {
+        guard metadataHydrationTask == nil else { return }
         do {
             let directory = listPreviewsFileURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -2225,6 +2226,7 @@ final class IOSConversationStore {
     }
 
     private func persistListIcons() {
+        guard metadataHydrationTask == nil else { return }
         do {
             let directory = listIconsFileURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

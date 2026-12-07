@@ -577,7 +577,6 @@ final class IOSMessageInteractionStore {
         let msgKey = messageId.lowercased()
         let previous = byConversation[convKey]?[msgKey] ?? IOSMessageInteractionMetadata()
         if !isHydrated {
-            preHydrationDeletedConversations.remove(convKey)
             preHydrationRemovedMessages[convKey]?.remove(msgKey)
             if preHydrationRemovedMessages[convKey]?.isEmpty == true {
                 preHydrationRemovedMessages.removeValue(forKey: convKey)
@@ -614,6 +613,7 @@ final class IOSMessageInteractionStore {
         for messageId: String,
         in conversationId: String
     ) {
+        finishHydrationSynchronously()
         var meta = metadata(for: messageId, in: conversationId)
         if let originRef { meta.originRef = originRef }
         if let replyTo { meta.replyTo = replyTo }
@@ -622,6 +622,7 @@ final class IOSMessageInteractionStore {
 
     func toggleLocalUserReaction(emoji: String, for messageId: String, in conversationId: String) {
         guard MacGatewayMessageReactionConstants.proactiveWhitelist.contains(emoji) else { return }
+        finishHydrationSynchronously()
         var meta = metadata(for: messageId, in: conversationId)
         let convKey = conversationId.lowercased()
         let msgKey = messageId.lowercased()
@@ -661,6 +662,7 @@ final class IOSMessageInteractionStore {
                 error: "unsupported_emoji"
             )
         }
+        finishHydrationSynchronously()
         var meta = metadata(for: messageId, in: conversationId)
         let convKey = conversationId.lowercased()
         let msgKey = messageId.lowercased()
@@ -778,15 +780,7 @@ final class IOSMessageInteractionStore {
     func flushPersistenceNow() {
         if !isHydrated {
             guard needsPersistAfterHydration else { return }
-            // App backgrounding/flushing after a pre-hydration mutation: read & merge disk first
-            // so partial in-memory state never overwrites unhydrated disk interactions.
-            hydrationTask?.cancel()
-            hydrationTask = nil
-            let targetURL = fileURL
-            let decoded: [String: [String: IOSMessageInteractionMetadata]] = Self.persistQueue.sync {
-                Self.readSnapshot(from: targetURL) ?? [:]
-            }
-            completeHydration(with: decoded)
+            finishHydrationSynchronously()
         }
         guard pendingPersistTask != nil else { return }
         pendingPersistTask?.cancel()
@@ -799,6 +793,15 @@ final class IOSMessageInteractionStore {
         Self.persistQueue.sync {
             Self.writeSnapshot(snapshot, to: targetURL)
         }
+    }
+
+    private func finishHydrationSynchronously() {
+        guard !isHydrated else { return }
+        // Read existing fields before read-modify-write operations or an immediate flush.
+        hydrationTask?.cancel()
+        let targetURL = fileURL
+        let decoded = Self.persistQueue.sync { Self.readSnapshot(from: targetURL) ?? [:] }
+        completeHydration(with: decoded)
     }
 
     private func enqueuePendingPersistAsyncIfNeeded() {

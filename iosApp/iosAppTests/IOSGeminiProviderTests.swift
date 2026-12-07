@@ -416,7 +416,9 @@ final class IOSGeminiProviderTests: XCTestCase {
     }
 
     func testPayloadBuilderIncludesFunctionDeclarationsForToolCapableModel() {
-        let params = makeParams(model: makeModel(), tools: [makeTool()])
+        let params = makeParams(model: makeModel(), tools: [
+            makeTool(), ToolKt.createSelectedFileReadToolDeclaration(), ToolKt.createMcpCallToolDeclaration()
+        ])
         let body = IOSGeminiPayloadBuilder.makeBody(messages: [userMessage("hi")], params: params)
         let tools = body["tools"] as? [[String: Any]]
         let declarations = tools?.first?["functionDeclarations"] as? [[String: Any]]
@@ -427,6 +429,17 @@ final class IOSGeminiProviderTests: XCTestCase {
         let parameters = declarations?.first?["parameters"] as? [String: Any]
         XCTAssertEqual(parameters?["type"] as? String, "object")
         XCTAssertNotNil(parameters?["properties"] as? [String: Any])
+        let byName = Dictionary(uniqueKeysWithValues: (declarations ?? []).compactMap { declaration in
+            (declaration["name"] as? String).map { ($0, declaration) }
+        })
+        XCTAssertNotNil(byName["file_read_selected"])
+        XCTAssertNil(byName["file_read_selected"]?["parameters"])
+        XCTAssertNil(byName["file_read_selected"]?["parametersJsonSchema"])
+        XCTAssertNil(byName["mcp_call"]?["parameters"])
+        let mcpSchema = byName["mcp_call"]?["parametersJsonSchema"] as? [String: Any]
+        let mcpProperties = mcpSchema?["properties"] as? [String: [String: Any]]
+        XCTAssertEqual(mcpProperties?["arguments"]?["type"] as? String, "object")
+        XCTAssertEqual(mcpProperties?["arguments"]?["additionalProperties"] as? Bool, true)
     }
 
     func testApiKeyPayloadSendsGemini37ThinkingLevel() {

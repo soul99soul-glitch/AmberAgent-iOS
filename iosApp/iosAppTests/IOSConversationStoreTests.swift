@@ -5,6 +5,31 @@ import XCTest
 
 @MainActor
 final class IOSConversationStoreTests: IOSConversationStoreTestCase {
+    func testEarlyListMetadataWritesPreserveUnrelatedDiskEntriesAndClearOldValues() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let updated = KotlinUuid.companion.parse(uuidString: UUID().uuidString)
+        let untouched = KotlinUuid.companion.parse(uuidString: UUID().uuidString)
+        let updatedKey = String(describing: updated)
+        let untouchedKey = String(describing: untouched)
+        let previews = directory.appendingPathComponent("list-previews.json")
+        let icons = directory.appendingPathComponent("list-icons.json")
+        let seed = [updatedKey: "old", untouchedKey: "keep"]
+        try JSONEncoder().encode(seed).write(to: previews)
+        try JSONEncoder().encode(seed).write(to: icons)
+
+        let store = IOSConversationStore(baseDirectory: directory)
+        store.setListPreview(id: updated, preview: "new")
+        store.setListIconKey(id: updated, key: nil)
+        await store.bootstrap()
+
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: Data(contentsOf: previews)),
+                       [updatedKey: "new", untouchedKey: "keep"])
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: Data(contentsOf: icons)),
+                       [untouchedKey: "keep"])
+    }
+
     func testSavingNewMessagesRefreshesConversationAndSummaryUpdateTime() async throws {
         let baseDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("IOSConversationStoreUpdateTime-")

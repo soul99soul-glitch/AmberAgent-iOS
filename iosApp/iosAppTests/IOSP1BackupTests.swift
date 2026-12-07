@@ -20,6 +20,16 @@ final class IOSP1BackupTests: XCTestCase {
         XCTAssertNil(try IOSSyncBackup.conversationsZip(fromDirectory: dir))
     }
 
+    func testConversationBackupExcludesHealthToolNameWithJSONEscape() throws {
+        let dir = try makeTempDir("EscapedHealthPrivacy")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try #"{"parts":[{"tool_name":"health\u005fsummary_read"}]}"#.write(
+            to: dir.appendingPathComponent("health.json"), atomically: true, encoding: .utf8
+        )
+
+        XCTAssertNil(try IOSSyncBackup.conversationsZip(fromDirectory: dir))
+    }
+
     func testConversationsZipBundlesJsonFiles() throws {
         let dir = try makeTempDir("Conv")
         defer { try? FileManager.default.removeItem(at: dir) }

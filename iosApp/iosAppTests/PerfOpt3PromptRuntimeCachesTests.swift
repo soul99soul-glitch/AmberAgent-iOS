@@ -400,7 +400,12 @@ final class PerfOpt3PromptRuntimeCachesTests: IOSChatKernelRunHostTestCase {
         // must merge disk first rather than overwriting existing disk interactions.
         let bgStore = IOSMessageInteractionStore(fileURL: fileURL, asyncHydration: true)
         XCTAssertFalse(bgStore.isHydrated)
-        bgStore.toggleLocalUserReaction(emoji: "🎉", for: "bg-msg", in: "conv-1")
+        var pendingReaction = IOSMessageInteractionMetadata()
+        pendingReaction.reactions["user"] = MacGatewayMessageReactionState(
+            emoji: "🎉", seq: 1, updatedAtMs: 1, sourceLedgerId: "local:conv-1"
+        )
+        bgStore.setMetadata(pendingReaction, for: "bg-msg", in: "conv-1")
+        XCTAssertFalse(bgStore.isHydrated)
         bgStore.flushPersistenceNow()
         XCTAssertTrue(bgStore.isHydrated)
 
@@ -408,5 +413,12 @@ final class PerfOpt3PromptRuntimeCachesTests: IOSChatKernelRunHostTestCase {
         XCTAssertEqual(afterBg.metadata(for: "disk-msg", in: "conv-1").reactions["user"]?.emoji, "❤️")
         XCTAssertEqual(afterBg.metadata(for: "new-msg", in: "conv-1").reactions["user"]?.emoji, "👍")
         XCTAssertEqual(afterBg.metadata(for: "bg-msg", in: "conv-1").reactions["user"]?.emoji, "🎉")
+
+        let toggled = IOSMessageInteractionStore(fileURL: fileURL, asyncHydration: true)
+        toggled.toggleLocalUserReaction(emoji: "❤️", for: "disk-msg", in: "conv-1")
+        toggled.flushPersistenceNow()
+        let afterToggle = IOSMessageInteractionStore(fileURL: fileURL, asyncHydration: false)
+        XCTAssertNil(afterToggle.metadata(for: "disk-msg", in: "conv-1").reactions["user"])
+        XCTAssertEqual(afterToggle.metadata(for: "disk-msg", in: "conv-1").replyTo, diskReply)
     }
 }

@@ -140,7 +140,8 @@ struct IOSSyncBackup {
                 guard let document = try await storage.exportConversationDocument(id: id) else { continue }
                 try autoreleasepool {
                     let data = Data(document.utf8)
-                    guard !containsHealthToolCall(data) else { return }
+                    // SQLite exports canonical Kotlin JSON, where ASCII tool names are literal.
+                    if data.range(of: healthToolNameUTF8) != nil, containsHealthToolCall(data) { return }
                     exportedConversationIDs.insert(idString)
                     let virtualFileURL = baseDirectory.appendingPathComponent("\(idString).json")
                     archive.append(
@@ -303,8 +304,6 @@ struct IOSSyncBackup {
     }
 
     private static func containsHealthToolCall(_ data: Data) -> Bool {
-        // Fast O(N) byte prefilter: skip full JSONSerialization parse when the tool name never appears.
-        guard data.range(of: healthToolNameUTF8) != nil else { return false }
         guard let root = try? JSONSerialization.jsonObject(with: data) else { return false }
         return containsHealthToolCall(root)
     }

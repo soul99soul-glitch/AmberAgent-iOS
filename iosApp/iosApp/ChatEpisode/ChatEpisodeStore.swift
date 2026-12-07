@@ -102,6 +102,7 @@ final class ChatEpisodeStore {
         guard let key = normalizedKey(conversationId) else { return }
         if storageByConversation[key] !== storage {
             storageByConversation[key] = storage
+            inFlightLoads.removeValue(forKey: key)?.cancel()
             loadedFromSQLite.remove(key)
             seqCoverageStartByConversation.removeValue(forKey: key)
         }
@@ -124,6 +125,10 @@ final class ChatEpisodeStore {
         }
         guard let targetStorage = resolvedStorage(for: key) else { return }
 
+        if let existingTask = inFlightLoads[key] {
+            await existingTask.value
+            guard !existingTask.isCancelled, !Task.isCancelled else { return }
+        }
         if loadedFromSQLite.contains(key) {
             touchLRU(key)
             if let windowStartSeq,
@@ -143,15 +148,15 @@ final class ChatEpisodeStore {
             return
         }
 
-        if let existingTask = inFlightLoads[key] {
-            await existingTask.value
-            return
-        }
-
         let sidecarDirectory = legacySidecarDirectoryURL
         let loadTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.inFlightLoads[key] = nil }
+            defer {
+                if !Task.isCancelled {
+                    self.inFlightLoads[key] = nil
+                    self.evictOverflowIfNeeded()
+                }
+            }
             await self.performSQLiteLoad(
                 key: key,
                 uuid: uuid,
@@ -1113,7 +1118,10 @@ final class ChatEpisodeStore {
         sidecarDirectory: URL,
         windowStartSeq: Int64?
     ) async {
+        await pendingWriteTask?.value
+        guard !Task.isCancelled else { return }
         var dbRows = (try? await storage.episodes(id: uuid)) ?? []
+        guard !Task.isCancelled else { return }
 
         // One-time idempotent legacy sidecar import (§3.1):
         // Only runs when SQLite has no episodes for this conversation and the legacy JSON exists.
@@ -1133,6 +1141,18 @@ final class ChatEpisodeStore {
         }
 
         let loadedRecords = dbRows.map(ChatEpisodeRecord.init(row:))
+        let hotStartSeq: Int64
+        if let windowStartSeq, windowStartSeq != Int64.min {
+            hotStartSeq = max(0, windowStartSeq)
+        } else if let lastEp = loadedRecords.last, lastEp.endSeq != Int64.min {
+            let tailMargin = Int64(40) * ChatEpisodeConstants.seqStride
+            hotStartSeq = max(0, lastEp.endSeq - tailMargin)
+        } else {
+            hotStartSeq = 0
+        }
+        let dbTimestamps = (try? await storage.timestampsInSeqRange(id: uuid, fromSeq: hotStartSeq)) ?? [:]
+        guard !Task.isCancelled else { return }
+
         var merged = cache[key] ?? ChatEpisodeLedger(conversationId: key)
         let previousEpisodes = merged.episodes
         let previousTimestamps = merged.messageTimestampsMillis
@@ -1157,18 +1177,6 @@ final class ChatEpisodeStore {
         merged.episodes = sortedEpisodes
         merged.nextOrdinal = max(merged.nextOrdinal, (sortedEpisodes.map(\.ordinal).max() ?? 0) + 1)
 
-        // Scope both timestamp and seq hydration to the hot window (no full 3,000-row scan).
-        let hotStartSeq: Int64
-        if let windowStartSeq, windowStartSeq != Int64.min {
-            hotStartSeq = max(0, windowStartSeq)
-        } else if let lastEp = sortedEpisodes.last, lastEp.endSeq != Int64.min {
-            let tailMargin = Int64(40) * ChatEpisodeConstants.seqStride
-            hotStartSeq = max(0, lastEp.endSeq - tailMargin)
-        } else {
-            hotStartSeq = 0
-        }
-
-        let dbTimestamps = (try? await storage.timestampsInSeqRange(id: uuid, fromSeq: hotStartSeq)) ?? [:]
         for (msgId, boxedTs) in dbTimestamps {
             let ts = boxedTs.int64Value
             if merged.messageTimestampsMillis[msgId] == nil, ts > 0 {
@@ -1179,7 +1187,6 @@ final class ChatEpisodeStore {
         cache[key] = merged
         loadedFromSQLite.insert(key)
         touchLRU(key)
-        evictOverflowIfNeeded()
 
         // Hydrate window message seqs via zero-decode index lookup so seq-based boundary checks work
         // even when boundary messages were deleted.
@@ -1187,7 +1194,7 @@ final class ChatEpisodeStore {
             await refreshMessageSeqs(for: key, uuid: uuid, storage: storage, fromSeq: hotStartSeq)
         }
 
-        if merged.episodes != previousEpisodes || merged.messageTimestampsMillis != previousTimestamps {
+        if !Task.isCancelled && (merged.episodes != previousEpisodes || merged.messageTimestampsMillis != previousTimestamps) {
             mutationRevision &+= 1
         }
     }
@@ -1213,7 +1220,8 @@ final class ChatEpisodeStore {
         }
 
         guard !storage.isReadOnlyLegacyFallback,
-              let fetchedPairs = try? await storage.fetchNodesByMessageId(id: uuid, messageIds: Array(lookupIds)) else {
+              let fetchedPairs = try? await storage.fetchNodesByMessageId(id: uuid, messageIds: Array(lookupIds)),
+              !Task.isCancelled else {
             return false
         }
         let lookup = Self.nodeLookupByMessageId(from: fetchedPairs)
@@ -1280,7 +1288,7 @@ final class ChatEpisodeStore {
             id: uuid,
             fromSeq: effectiveStart,
             limit: 600
-        ) else {
+        ), !Task.isCancelled else {
             return
         }
         if !fetched.isEmpty {

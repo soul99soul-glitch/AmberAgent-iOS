@@ -26,7 +26,9 @@ import app.amber.core.storage.conversation.extractNodeBlobNames
 import app.amber.core.storage.conversation.fileVersion
 import app.amber.core.storage.conversation.listChildNames
 import app.amber.core.storage.conversation.sha256Hex
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -282,7 +284,7 @@ class SqliteConversationStorage(
     override suspend fun importConversations(serializedConversations: List<String>) {
         val pool = ensureReady()
         requireWritable(pool)
-        pool.writerMutex.withLock {
+        pool.writeUpdatingCaches {
             val importedIds: List<String> = withContext(Dispatchers.Default) {
                 val validated = serializedConversations.mapIndexed { index, text ->
                     runCatching {
@@ -379,7 +381,7 @@ class SqliteConversationStorage(
     override suspend fun deleteConversation(id: Uuid) {
         val pool = ensureReady()
         requireWritable(pool)
-        pool.writerMutex.withLock {
+        pool.writeUpdatingCaches {
             val idText = id.toString().lowercase()
             val childLineIds = withContext(Dispatchers.Default) {
                 val children = mutableListOf<Uuid>()
@@ -428,7 +430,7 @@ class SqliteConversationStorage(
     override suspend fun updateMetadata(id: Uuid, title: String?, isPinned: Boolean?) {
         val pool = ensureReady()
         requireWritable(pool)
-        pool.writerMutex.withLock {
+        pool.writeUpdatingCaches {
             val idText = id.toString().lowercase()
             val updated = withContext(Dispatchers.Default) {
                 inImmediateTransaction(pool.writer) {
@@ -457,7 +459,7 @@ class SqliteConversationStorage(
     ): Boolean {
         val pool = ensureReady()
         requireWritable(pool)
-        return pool.writerMutex.withLock {
+        return pool.writeUpdatingCaches {
             val idText = id.toString().lowercase()
             val updated = withContext(Dispatchers.Default) {
                 inImmediateTransaction(pool.writer) {
@@ -479,7 +481,7 @@ class SqliteConversationStorage(
     override suspend fun updateMemoryMode(id: Uuid, memoryMode: ConversationMemoryMode): Boolean {
         val pool = ensureReady()
         requireWritable(pool)
-        return pool.writerMutex.withLock {
+        return pool.writeUpdatingCaches {
             val idText = id.toString().lowercase()
             val changed = withContext(Dispatchers.Default) {
                 inImmediateTransaction(pool.writer) {
@@ -616,7 +618,7 @@ class SqliteConversationStorage(
                             if (lazyBlobHydration) {
                                 val hydratedNode = blobCodec.hydrateLazyNode(id, diskNode)
                                 hydratedNodes += hydratedNode
-                                warmEntries += nodeId to CachedNodeWrite(hydratedNode, seq, contentHash)
+                                warmEntries += nodeId to CachedNodeWrite(hydratedNode, contentHash)
                             } else {
                                 val resolved = blobCodec.resolveNode(id, diskNode)
                                 hydratedNodes += resolved.node
@@ -624,7 +626,7 @@ class SqliteConversationStorage(
                                 if (resolved.hadFailures) {
                                     anyResolveFailures = true
                                 } else {
-                                    warmEntries += nodeId to CachedNodeWrite(resolved.node, seq, contentHash)
+                                    warmEntries += nodeId to CachedNodeWrite(resolved.node, contentHash)
                                 }
                             }
                         }
@@ -704,12 +706,12 @@ class SqliteConversationStorage(
                         if (lazyBlobHydration) {
                             val hydratedNode = blobCodec.hydrateLazyNode(id, diskNode)
                             nodes += hydratedNode
-                            warmEntries += nodeId to CachedNodeWrite(hydratedNode, seq, contentHash)
+                            warmEntries += nodeId to CachedNodeWrite(hydratedNode, contentHash)
                         } else {
                             val resolved = blobCodec.resolveNode(id, diskNode)
                             nodes += resolved.node
                             if (!resolved.hadFailures) {
-                                warmEntries += nodeId to CachedNodeWrite(resolved.node, seq, contentHash)
+                                warmEntries += nodeId to CachedNodeWrite(resolved.node, contentHash)
                             }
                         }
                     }
@@ -739,7 +741,7 @@ class SqliteConversationStorage(
     ): ConversationWindow {
         val pool = ensureReady()
         requireWritable(pool)
-        return pool.writerMutex.withLock {
+        return pool.writeUpdatingCaches {
             saveWindowLocked(pool, conversation, windowStartSeq)
         }
     }
@@ -875,16 +877,12 @@ class SqliteConversationStorage(
                     val existing = existingWindowRows[nodeId]
                     val cached = writeCacheSnapshot[nodeId]
 
-                    if (existing != null
-                        && cached != null
-                        && cached.nodeRef === node
-                        && existing.contentHash == cached.contentHash
-                    ) {
+                    if (existing != null && cached != null && cached.matches(node, existing.contentHash)) {
                         if (existing.seq != targetSeq) {
                             updateMessageSeq(pool.writer, pool.writerStatements, idText, nodeId, targetSeq)
                         }
                         resultNodes += node
-                        pendingCacheUpdates[nodeId] = CachedNodeWrite(node, targetSeq, existing.contentHash)
+                        pendingCacheUpdates[nodeId] = cached
                         continue
                     }
 
@@ -949,7 +947,7 @@ class SqliteConversationStorage(
 
                     resultNodes += returnNode
                     if (!preparedNode.containsPlaceholder) {
-                        pendingCacheUpdates[nodeId] = CachedNodeWrite(returnNode, targetSeq, contentHash)
+                        pendingCacheUpdates[nodeId] = CachedNodeWrite(returnNode, contentHash)
                     } else {
                         cacheDrops += nodeId
                     }
@@ -1537,7 +1535,7 @@ class SqliteConversationStorage(
     ): Conversation {
         val pool = ensureReady()
         requireWritable(pool)
-        return pool.writerMutex.withLock {
+        return pool.writeUpdatingCaches {
             val idText = id.toString().lowercase()
             val result = withContext(Dispatchers.Default) {
                 val parentIdText = parentId.toString().lowercase()
@@ -1615,7 +1613,7 @@ class SqliteConversationStorage(
     suspend fun insertEpisode(row: ConversationEpisodeRow) {
         val pool = ensureReady()
         requireWritable(pool)
-        pool.writerMutex.withLock {
+        pool.writeUpdatingCaches {
             withContext(Dispatchers.Default) {
                 inImmediateTransaction(pool.writer) {
                     ConversationEpisodeRows.upsertEpisode(pool.writer, row, pool.writerStatements)
@@ -1634,7 +1632,7 @@ class SqliteConversationStorage(
     ) {
         val pool = ensureReady()
         requireWritable(pool)
-        pool.writerMutex.withLock {
+        pool.writeUpdatingCaches {
             withContext(Dispatchers.Default) {
                 inImmediateTransaction(pool.writer) {
                     for (episode in episodes) {
@@ -1683,7 +1681,7 @@ class SqliteConversationStorage(
     suspend fun deleteEpisodes(id: Uuid) {
         val pool = ensureReady()
         requireWritable(pool)
-        pool.writerMutex.withLock {
+        pool.writeUpdatingCaches {
             withContext(Dispatchers.Default) {
                 inImmediateTransaction(pool.writer) {
                     ConversationEpisodeRows.deleteEpisodes(pool.writer, id, pool.writerStatements)
@@ -1910,7 +1908,7 @@ class SqliteConversationStorage(
         pool.writerMutex.withLock {
             withContext(Dispatchers.Default) {
                 if (pool.isFts5Available) {
-                    pool.writer.execSQL("INSERT INTO message_fts(message_fts) VALUES('integrity-check')")
+                    pool.writer.execSQL("INSERT INTO message_fts(message_fts, rank) VALUES('integrity-check', 1)")
                 }
             }
         }
@@ -2212,6 +2210,16 @@ class SqliteConversationStorage(
         private val hotWindowCache = LruMap<HotWindowCacheKey, ConversationWindow>(MAX_HOT_WINDOW_ENTRIES)
         private val writeCaches = LruMap<String, LruMap<String, CachedNodeWrite>>(MAX_CACHED_CONVERSATIONS)
         private val blobMemos = LruMap<String, BlobRefMemo>(MAX_CACHED_CONVERSATIONS)
+
+        suspend fun <T> writeUpdatingCaches(write: suspend () -> T): T = writerMutex.withLock {
+            try {
+                write()
+            } catch (cancelled: CancellationException) {
+                // SQLite can already have committed when the dispatcher delivers cancellation.
+                withContext(NonCancellable) { clearAllCaches() }
+                throw cancelled
+            }
+        }
 
         suspend fun currentWriteEpoch(): Long = cacheMutex.withLock { writeEpoch }
 
