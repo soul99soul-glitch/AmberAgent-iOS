@@ -370,8 +370,8 @@ enum ChatEpisodeConstants {
     static let maxTitleChars: Int = 18
     static let defaultIndexSummaryMaxChars: Int = 56
     static let recallToolName: String = "episode_recall"
-    /// Zero-coupling notification name observed by `ProactiveInsightSignalBridge` when a normal Episode seals.
-    static let proactiveEpisodeSealedNotificationName = Notification.Name("app.amber.ios.proactive.episodeSealed")
+    /// Canonical notification name observed by `ProactiveInsightSignalBridge` when a normal Episode seals.
+    static let proactiveEpisodeSealedNotificationName = Notification.Name.amberEpisodeSealedForProactive
     static let proactiveFollowupWindowMillis: Int64 = 24 * 3_600_000
 }
 

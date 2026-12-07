@@ -93,7 +93,13 @@ extension ChatViewModel {
             return .deferred("任务执行线正在更新，等待更新完成后续跑。")
         }
 
-        // B2-HOOK: sealActiveEpisodeIfNeeded(trigger: .scheduledWake, conversationId: executionConversationID, messages: storedMessages, incomingMillis: Int64(Date().timeIntervalSince1970 * 1000))
+        _ = sealActiveEpisodeIfNeeded(
+            trigger: .scheduledWake,
+            incomingMillis: Int64(Date().timeIntervalSince1970 * 1_000.0),
+            conversationId: executionConversationID,
+            messages: storedMessages,
+            isExecutionLine: executionConversationID != parentConversationID
+        )
         let wakeMessage: UIMessage
         do { wakeMessage = try Self.scheduledWakeMessage(task) }
         catch { return .failed("未能准备续跑来源资料：\(error.localizedDescription)") }

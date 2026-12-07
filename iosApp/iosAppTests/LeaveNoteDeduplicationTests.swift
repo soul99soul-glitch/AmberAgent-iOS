@@ -365,4 +365,93 @@ final class LeaveNoteDeduplicationTests: XCTestCase {
         XCTAssertEqual(uploadedTodo.windowStartMs, nowMs + 36 * 3_600_000)
         XCTAssertEqual(uploadedTodo.windowEndMs, nowMs + 48 * 3_600_000)
     }
+
+    func testEpisodeStoreSealedNotificationFeedsProactiveInsightSignalBridgeEndToEnd() async throws {
+        let nc = NotificationCenter()
+        let nowMs: Int64 = 1_765_100_000_000
+        var uploadedBatches: [[ProactiveFollowupCandidate]] = []
+        let bridge = ProactiveInsightSignalBridge(
+            notificationCenter: nc,
+            nowMs: { nowMs },
+            uploader: { batch in
+                uploadedBatches.append(batch)
+                return ProactiveFollowupUploadResponse(accepted: batch.count, skipped: 0)
+            }
+        )
+        bridge.startObserving()
+        defer { bridge.stopObserving() }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("episode-proactive-seam-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let episodeStore = ChatEpisodeStore(baseDirectoryURL: tempDir)
+
+        let normalEpisode = ChatEpisodeRecord(
+            id: "ep_0007",
+            conversationId: "conv-main-1234",
+            ordinal: 7,
+            afterMessageId: "m4",
+            startSeq: 0,
+            endSeq: 3,
+            startMessageId: "m1",
+            endMessageId: "m4",
+            turnCount: 2,
+            startedAtMillis: nowMs - 3_600_000,
+            sealedAtMillis: nowMs,
+            sealReason: .crossDay,
+            title: "周五复查血压安排",
+            summary: "约定周五上午去门诊复查血压并带记录本",
+            distillationStatus: .pending
+        )
+        episodeStore.postProactiveEpisodeSealedNotificationIfNeeded(
+            episode: normalEpisode,
+            isExecutionLine: false,
+            notificationCenter: nc
+        )
+
+        for _ in 0..<20 where uploadedBatches.isEmpty {
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(uploadedBatches.count, 1)
+        let uploaded = try XCTUnwrap(uploadedBatches.first?.first)
+        XCTAssertEqual(uploaded.kind, .openQuestion)
+        XCTAssertEqual(uploaded.subject, "周五复查血压安排")
+        XCTAssertEqual(uploaded.contextHint, "约定周五上午去门诊复查血压并带记录本")
+        XCTAssertEqual(uploaded.sourceEpisodeId, "ep_0007")
+        XCTAssertEqual(uploaded.windowStartMs, nowMs)
+        XCTAssertEqual(uploaded.windowEndMs, nowMs + ChatEpisodeConstants.proactiveFollowupWindowMillis)
+
+        // Execution lines and legacy backfill episodes must never emit proactive candidates.
+        episodeStore.postProactiveEpisodeSealedNotificationIfNeeded(
+            episode: normalEpisode,
+            isExecutionLine: true,
+            notificationCenter: nc
+        )
+        let legacyEpisode = ChatEpisodeRecord(
+            id: "ep_0008",
+            conversationId: "conv-main-1234",
+            ordinal: 8,
+            afterMessageId: "m99",
+            startSeq: 0,
+            endSeq: 99,
+            startMessageId: "m0",
+            endMessageId: "m99",
+            turnCount: 50,
+            startedAtMillis: nowMs - 86_400_000,
+            sealedAtMillis: nowMs,
+            sealReason: .legacyBackfill,
+            title: "历史归档",
+            summary: "旧消息归档",
+            distillationStatus: .skippedShort
+        )
+        episodeStore.postProactiveEpisodeSealedNotificationIfNeeded(
+            episode: legacyEpisode,
+            isExecutionLine: false,
+            notificationCenter: nc
+        )
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(uploadedBatches.count, 1)
+    }
 }

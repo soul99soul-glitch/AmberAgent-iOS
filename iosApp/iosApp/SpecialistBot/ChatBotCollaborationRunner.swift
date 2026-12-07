@@ -159,7 +159,13 @@ final class ChatBotCollaborationRunner {
             storedMessages = (await store.messages(for: targetUuid)) ?? ensured.currentMessages
         }
 
-        // B2-HOOK: chatViewModel.sealActiveEpisodeIfNeeded(trigger: .botRelay, conversationId: targetUuid, messages: storedMessages, incomingMillis: Int64(Date().timeIntervalSince1970 * 1000))
+        _ = chatViewModel.sealActiveEpisodeIfNeeded(
+            trigger: .botRelay,
+            incomingMillis: Int64(Date().timeIntervalSince1970 * 1_000.0),
+            conversationId: targetUuid,
+            messages: storedMessages,
+            isExecutionLine: false
+        )
         let relayMessage = Self.makeRelayUserMessage(text: messageText, metadata: metadata)
         let snapshot = storedMessages + [relayMessage]
         let didPersist = await chatViewModel.persistMessagesSnapshot(

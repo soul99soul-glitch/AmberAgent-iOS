@@ -623,11 +623,10 @@ final class ChatEpisodeStore {
         return boundaries
     }
 
-    // MARK: - Proactive Insight Signal Notification (Zero-Dependency Bridge)
+    // MARK: - Proactive Insight Signal Notification
 
-    /// Emits `app.amber.ios.proactive.episodeSealed` for normal conversations when a non-`legacyBackfill`,
-    /// non-execution-line Episode seals. Does not reference `ProactiveInsightSignalBridge` directly so
-    /// parallel branches compile independently with zero coupling.
+    /// Emits `.amberEpisodeSealedForProactive` with typed `ProactiveFollowupCandidate` items
+    /// for normal conversations when a non-`legacyBackfill`, non-execution-line Episode seals.
     func postProactiveEpisodeSealedNotificationIfNeeded(
         episode: ChatEpisodeRecord,
         isExecutionLine: Bool,
@@ -640,18 +639,21 @@ final class ChatEpisodeStore {
             ? episode.sealedAtMillis
             : Int64((Date().timeIntervalSince1970 * 1_000).rounded())
         let windowEndMs = windowStartMs + ChatEpisodeConstants.proactiveFollowupWindowMillis
-        let candidateDict: [String: Any] = [
-            "id": candidateId,
-            "kind": "open_question",
-            "subject": episode.title,
-            "contextHint": episode.summary,
-            "windowStartMs": windowStartMs,
-            "windowEndMs": windowEndMs,
-            "needsWebCheck": false,
-            "sourceEpisodeId": episode.id
-        ]
+        let candidate = ProactiveFollowupCandidate(
+            id: candidateId,
+            kind: .openQuestion,
+            subject: episode.title,
+            contextHint: episode.summary,
+            windowStartMs: windowStartMs,
+            windowEndMs: windowEndMs,
+            needsWebCheck: false,
+            sourceEpisodeId: episode.id
+        )
+        if notificationCenter === NotificationCenter.default {
+            ProactiveInsightSignalBridge.shared.startObserving()
+        }
         notificationCenter.post(
-            name: ChatEpisodeConstants.proactiveEpisodeSealedNotificationName,
+            name: .amberEpisodeSealedForProactive,
             object: nil,
             userInfo: [
                 "conversationId": episode.conversationId,
@@ -662,7 +664,7 @@ final class ChatEpisodeStore {
                 "turnCount": episode.turnCount,
                 "startedAtMillis": episode.startedAtMillis,
                 "sealedAtMillis": episode.sealedAtMillis,
-                "candidates": [candidateDict]
+                ProactiveInsightSignalBridge.candidatesUserInfoKey: [candidate]
             ]
         )
     }
