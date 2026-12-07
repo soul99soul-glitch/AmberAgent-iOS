@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import UIKit
 import XCTest
@@ -734,6 +735,40 @@ final class ConversationArtifactIndexTests: XCTestCase {
                 metadata: nil
             )]
         )
+    }
+
+    func testLazyAmberBlobImagesIndexAndResolveForExportAndPreview() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("amber-blob-seam-\(UUID().uuidString)", isDirectory: true)
+        let convID = UUID().uuidString.lowercased()
+        let blobDir = baseDir.appendingPathComponent("\(convID).blobs", isDirectory: true)
+        try FileManager.default.createDirectory(at: blobDir, withIntermediateDirectories: true)
+        IOSConversationBlobResolver.registerBaseDirectory(baseDir)
+        defer {
+            IOSConversationBlobResolver.unregisterBaseDirectory(baseDir)
+            try? FileManager.default.removeItem(at: baseDir)
+        }
+
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03])
+        let shaHex = SHA256.hash(data: pngBytes).map { String(format: "%02x", $0) }.joined()
+        let blobFile = blobDir.appendingPathComponent("\(shaHex).png")
+        try pngBytes.write(to: blobFile, options: .atomic)
+        let blobURLString = "amber-blob://\(convID)/\(shaHex).png"
+
+        let assistant = message(
+            role: .assistant,
+            parts: [UIMessagePart.Image(url: blobURLString, metadata: nil)]
+        )
+        let index = ConversationArtifactIndex.make(from: [userMessage(), assistant])
+        XCTAssertEqual(index.images.count, 1)
+        XCTAssertEqual(index.images[0].url, blobURLString)
+        XCTAssertEqual(index.images[0].id, "media:\(blobURLString)")
+
+        let resolved = try XCTUnwrap(IOSImageGenerationRepository.resolvedImageURL(from: blobURLString))
+        XCTAssertTrue(resolved.isFileURL, "amber-blob:// must resolve to local file:// URL, not raw non-file scheme")
+        XCTAssertEqual(resolved.standardizedFileURL, blobFile.standardizedFileURL)
+        let loaded = try IOSImageGenerationRepository.imageData(from: blobURLString)
+        XCTAssertEqual(loaded, pngBytes)
     }
 
     private func message(role: MessageRole, parts: [UIMessagePart]) -> UIMessage {
