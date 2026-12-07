@@ -150,6 +150,11 @@ enum AmberPersonaMotionSlot: String, CaseIterable, Codable, Identifiable, Sendab
             .lowercased()
 
         if !normalizedName.isEmpty {
+            // Internal tool-catalog discovery runs at the start of turns and should stay on `.working`
+            // instead of flashing the `.searching` GIF before real work begins.
+            if normalizedName == "tool_search" || normalizedName.hasSuffix("__tool_search") {
+                return .working
+            }
             if isHandoffToolName(normalizedName) {
                 return .handoff
             }
@@ -264,11 +269,11 @@ enum AmberPersonaMotionSlot: String, CaseIterable, Codable, Identifiable, Sendab
     }
 
     private static func isSearchingToolName(_ name: String) -> Bool {
+        if name == "tool_search" || name.hasSuffix("__tool_search") { return false }
         if IOSWorkspaceToolCatalog.readToolNames.contains(name) { return true }
         let exact: Set<String> = [
             "web_search",
             "search",
-            "tool_search",
             "memory_search",
             "memory_query",
             "memory_retrieve",
@@ -332,7 +337,7 @@ struct AmberPersonaMotionStabilizer: Equatable, Sendable {
         let idleExitDebounce: TimeInterval
 
         static let `default` = Timing(
-            toolEntryDebounce: 0.28,
+            toolEntryDebounce: 0.40,
             minActiveDwell: 1.6,
             toolGapStickyHold: 1.6,
             idleExitDebounce: 0.30

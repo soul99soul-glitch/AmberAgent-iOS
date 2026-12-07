@@ -16,6 +16,7 @@ final class DesktopDynamicAvatarTests: XCTestCase {
 
     func testToolRoutingAndIdlePlaybackPolicy() {
         XCTAssertNil(DesktopAvatarSlot.toolActivity(["terminal_exec"]))
+        XCTAssertNil(DesktopAvatarSlot.toolActivity(["tool_search"]), "Internal tool_search must fall back to .working, not .searching")
         XCTAssertEqual(DesktopAvatarSlot.toolActivity(["mcp__files__read_file"]), .searching)
         XCTAssertEqual(DesktopAvatarSlot.toolActivity(["web_search", "device_screen_record"]), .handoff)
         XCTAssertEqual(DesktopAvatarSlot.toolActivity(["send_to_device"]), .handoff)
@@ -58,24 +59,24 @@ final class DesktopDynamicAvatarTests: XCTestCase {
         var stabilizer = DesktopAvatarStateStabilizer(initialSlot: .idle, now: 0)
         XCTAssertNil(stabilizer.update(raw: .working, now: 0))
         XCTAssertEqual(stabilizer.displayedSlot, .working)
-        // Transient tool < 280ms ignored
+        // Transient tool < 400ms ignored
         _ = stabilizer.update(raw: .handoff, now: 0.1)
         XCTAssertEqual(stabilizer.displayedSlot, .working)
-        _ = stabilizer.update(raw: .working, now: 0.2)
+        _ = stabilizer.update(raw: .working, now: 0.35)
         XCTAssertEqual(stabilizer.displayedSlot, .working)
-        // Sustained tool switches after 280ms
-        let due = stabilizer.update(raw: .handoff, now: 0.3)
-        XCTAssertEqual(due ?? 0, 0.58, accuracy: 0.001)
-        stabilizer.tick(now: 0.58)
+        // Sustained tool switches after 400ms
+        let due = stabilizer.update(raw: .handoff, now: 0.4)
+        XCTAssertEqual(due ?? 0, 0.80, accuracy: 0.001)
+        stabilizer.tick(now: 0.80)
         XCTAssertEqual(stabilizer.displayedSlot, .handoff)
         // Inter-tool gap holds sticky for 1.6s
-        let gapDue = stabilizer.update(raw: .working, now: 0.8)
-        XCTAssertEqual(gapDue ?? 0, 2.4, accuracy: 0.001)
+        let gapDue = stabilizer.update(raw: .working, now: 1.0)
+        XCTAssertEqual(gapDue ?? 0, 2.6, accuracy: 0.001)
         XCTAssertEqual(stabilizer.displayedSlot, .handoff)
         // Run completion exits to idle in 300ms (bypassing dwell)
-        let idleDue = stabilizer.update(raw: .idle, now: 0.9)
-        XCTAssertEqual(idleDue ?? 0, 1.2, accuracy: 0.001)
-        stabilizer.tick(now: 1.2)
+        let idleDue = stabilizer.update(raw: .idle, now: 1.1)
+        XCTAssertEqual(idleDue ?? 0, 1.4, accuracy: 0.001)
+        stabilizer.tick(now: 1.4)
         XCTAssertEqual(stabilizer.displayedSlot, .idle)
 
         // 4-slot decoder cache reuses decoded frames across state switches without re-reading disk

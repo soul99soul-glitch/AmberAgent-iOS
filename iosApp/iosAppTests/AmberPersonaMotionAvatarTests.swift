@@ -132,7 +132,13 @@ final class AmberPersonaMotionAvatarTests: XCTestCase {
         XCTAssertEqual(AmberPersonaMotionSlot.classifyTool(name: "memory_tool", input: #"{"action":"search"}"#), .searching)
         XCTAssertEqual(AmberPersonaMotionSlot.classifyTool(name: "memory_tool", input: #"{"action":"write"}"#), .working)
 
-        // 3. Working / general execution / idle / legacy moods
+        // 3. Working / general execution / internal tool_search / idle / legacy moods
+        XCTAssertEqual(AmberPersonaMotionSlot.resolve(mood: .running, activeToolName: "tool_search"), .working)
+        XCTAssertEqual(
+            AmberPersonaMotionSlot.classifyTool(name: "tool_search", title: "正在查找可用工具"),
+            .working,
+            "Internal tool_search must stay on .working instead of flashing .searching"
+        )
         XCTAssertEqual(AmberPersonaMotionSlot.resolve(mood: .running, activeToolName: "write_file"), .working)
         XCTAssertEqual(AmberPersonaMotionSlot.resolve(mood: .running, activeToolName: nil), .working)
         XCTAssertEqual(AmberPersonaMotionSlot.resolve(mood: .idle), .idle)
@@ -259,38 +265,38 @@ final class AmberPersonaMotionAvatarTests: XCTestCase {
         XCTAssertNil(stabilizer.update(raw: .working, now: 10.0))
         XCTAssertEqual(stabilizer.displayedSlot, .working)
 
-        // 2. Transient tool (< 280ms) does not switch GIF
+        // 2. Transient tool (< 400ms) does not switch GIF
         let handoffDue = stabilizer.update(raw: .handoff, now: 10.10)
         XCTAssertNotNil(handoffDue)
         XCTAssertEqual(stabilizer.displayedSlot, .working)
-        XCTAssertNil(stabilizer.update(raw: .working, now: 10.25))
+        XCTAssertNil(stabilizer.update(raw: .working, now: 10.35))
         XCTAssertEqual(stabilizer.displayedSlot, .working)
 
-        // 3. Sustained `.working -> .handoff` switches after 280ms debounce
-        let sustainedDue = stabilizer.update(raw: .handoff, now: 10.30)
-        XCTAssertEqual(sustainedDue ?? 0, 10.58, accuracy: 0.001)
-        stabilizer.tick(now: 10.58)
+        // 3. Sustained `.working -> .handoff` switches after 400ms debounce
+        let sustainedDue = stabilizer.update(raw: .handoff, now: 10.40)
+        XCTAssertEqual(sustainedDue ?? 0, 10.80, accuracy: 0.001)
+        stabilizer.tick(now: 10.80)
         XCTAssertEqual(stabilizer.displayedSlot, .handoff)
 
         // 4. Brief inter-tool gap (`.handoff -> .working`) stays sticky for 1.6s and cancels if handoff resumes
-        let gapDue = stabilizer.update(raw: .working, now: 10.80)
-        XCTAssertEqual(gapDue ?? 0, 12.40, accuracy: 0.001)
+        let gapDue = stabilizer.update(raw: .working, now: 11.00)
+        XCTAssertEqual(gapDue ?? 0, 12.60, accuracy: 0.001)
         XCTAssertEqual(stabilizer.displayedSlot, .handoff)
-        XCTAssertNil(stabilizer.update(raw: .handoff, now: 11.20))
+        XCTAssertNil(stabilizer.update(raw: .handoff, now: 11.40))
         XCTAssertEqual(stabilizer.displayedSlot, .handoff)
 
         // 5. Minimum dwell (1.6s) holds `.handoff` before switching to `.searching`
-        let searchDue = stabilizer.update(raw: .searching, now: 11.30)
-        XCTAssertEqual(searchDue ?? 0, 12.18, accuracy: 0.001)
-        stabilizer.tick(now: 11.90)
+        let searchDue = stabilizer.update(raw: .searching, now: 11.50)
+        XCTAssertEqual(searchDue ?? 0, 12.40, accuracy: 0.001)
+        stabilizer.tick(now: 12.10)
         XCTAssertEqual(stabilizer.displayedSlot, .handoff)
-        stabilizer.tick(now: 12.18)
+        stabilizer.tick(now: 12.40)
         XCTAssertEqual(stabilizer.displayedSlot, .searching)
 
         // 6. Run completion -> `.idle` skips 1.6s dwell and settles cleanly at 300ms
-        let idleDue = stabilizer.update(raw: .idle, now: 12.30)
-        XCTAssertEqual(idleDue ?? 0, 12.60, accuracy: 0.001)
-        stabilizer.tick(now: 12.60)
+        let idleDue = stabilizer.update(raw: .idle, now: 12.50)
+        XCTAssertEqual(idleDue ?? 0, 12.80, accuracy: 0.001)
+        stabilizer.tick(now: 12.80)
         XCTAssertEqual(stabilizer.displayedSlot, .idle)
 
         // 7. Explicit cross-device launch switches immediately even from `.working`

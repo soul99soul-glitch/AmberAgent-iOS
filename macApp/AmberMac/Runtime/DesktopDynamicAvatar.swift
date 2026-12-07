@@ -72,7 +72,7 @@ struct DesktopAvatarStateStabilizer: Equatable, Sendable {
         let idleExitDebounce: TimeInterval
 
         static let `default` = Timing(
-            toolEntryDebounce: 0.28,
+            toolEntryDebounce: 0.40,
             minActiveDwell: 1.6,
             toolGapStickyHold: 1.6,
             idleExitDebounce: 0.30
