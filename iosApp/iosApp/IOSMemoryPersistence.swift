@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UIKit
 @preconcurrency import Shared
 
 enum IOSMemoryToolWritePolicy: Equatable {
@@ -1115,6 +1116,20 @@ struct IOSMemoryTombstone: Equatable, Sendable {
     var deletedConfirmedAtMs: Int64?
 }
 
+private let sensitiveMemoryRegexes: [NSRegularExpression] = {
+    let patterns = [
+        #"(?i)(password|passwd|secret|api[_\s-]?key|access[_\s-]?token|refresh[_\s-]?token|private[_\s-]?key|webhook[_\s-]?secret|bot[_\s-]?token|app[_\s-]?secret|验证码|otp|口令|密码|银行卡|身份证)"#,
+        #"\bsk-[A-Za-z0-9_\-]{12,}"#,
+        #"\b(?:gh[pousr]_[A-Za-z0-9]{12,}|glpat-[A-Za-z0-9_\-]{12,}|xox[abprs]-[A-Za-z0-9\-]{10,})"#,
+        #"\b(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{24,})"#,
+        IOSCredentialRedactor.googleAuthorizationKeyPattern,
+        #"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"#,
+        #"whsec_[0-9a-f]{64}"#,
+        #"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{8,}"#,
+    ]
+    return patterns.compactMap { try? NSRegularExpression(pattern: $0) }
+}()
+
 /// Sensitive-content filter shared across iOS memory cloud sync (matches cloud/macOS rules).
 func isSensitiveMemoryContent(_ content: String) -> Bool {
     let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1127,21 +1142,9 @@ func isSensitiveMemoryContent(_ content: String) -> Bool {
     {
         return true
     }
-    let patterns = [
-        #"(?i)(password|passwd|secret|api[_\s-]?key|access[_\s-]?token|refresh[_\s-]?token|private[_\s-]?key|webhook[_\s-]?secret|bot[_\s-]?token|app[_\s-]?secret|验证码|otp|口令|密码|银行卡|身份证)"#,
-        #"\bsk-[A-Za-z0-9_\-]{12,}"#,
-        #"\b(?:gh[pousr]_[A-Za-z0-9]{12,}|glpat-[A-Za-z0-9_\-]{12,}|xox[abprs]-[A-Za-z0-9\-]{10,})"#,
-        #"\b(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{24,})"#,
-        IOSCredentialRedactor.googleAuthorizationKeyPattern,
-        #"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"#,
-        #"whsec_[0-9a-f]{64}"#,
-        #"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{8,}"#,
-    ]
     let range = NSRange(trimmed.startIndex..., in: trimmed)
-    for pattern in patterns {
-        if let regex = try? NSRegularExpression(pattern: pattern),
-           regex.firstMatch(in: trimmed, range: range) != nil
-        {
+    for regex in sensitiveMemoryRegexes {
+        if regex.firstMatch(in: trimmed, range: range) != nil {
             return true
         }
     }
@@ -1164,6 +1167,15 @@ final class IOSMemoryPersistence {
     private let fileURL: URL
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+    @ObservationIgnored private let asyncDebouncedWrites: Bool
+    @ObservationIgnored private let recordsSnapshotFile: DebouncedSnapshotFile?
+    @ObservationIgnored private let profileSnapshotFile: DebouncedSnapshotFile?
+    @ObservationIgnored private var pendingPersistedRecords: [PersistedMemoryRecord]?
+    @ObservationIgnored private var pendingProfileWrite: IOSMemoryProfile?
+    @ObservationIgnored private var hasPendingProfileDelete = false
+    @ObservationIgnored private var hydrationTask: Task<Void, Never>?
+    @ObservationIgnored private var markdownSyncTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var backgroundObserver: NSObjectProtocol?
     /// Derived Markdown documents (index.md + topics/) next to memories.json.
     let markdownStore: IOSMemoryMarkdownStore
     let events: IOSMemoryEventStore
@@ -1182,35 +1194,287 @@ final class IOSMemoryPersistence {
     @ObservationIgnored private var needsSyncPreparation = true
     @ObservationIgnored var onLocalSyncableMutation: (() -> Void)?
 
-    init(fileURL: URL, encoder: JSONEncoder = JSONEncoder(), decoder: JSONDecoder = JSONDecoder()) {
+    init(
+        fileURL: URL,
+        encoder: JSONEncoder = JSONEncoder(),
+        decoder: JSONDecoder = JSONDecoder(),
+        asyncDebouncedWrites: Bool = false
+    ) {
         self.fileURL = fileURL
         self.encoder = encoder
         self.decoder = decoder
+        self.asyncDebouncedWrites = asyncDebouncedWrites
+        if asyncDebouncedWrites {
+            let recFile = DebouncedSnapshotFile(url: fileURL)
+            recFile.delay = .milliseconds(300)
+            self.recordsSnapshotFile = recFile
+            let profFile = DebouncedSnapshotFile(
+                url: fileURL.deletingLastPathComponent().appendingPathComponent("profile.json", isDirectory: false)
+            )
+            profFile.delay = .milliseconds(300)
+            self.profileSnapshotFile = profFile
+        } else {
+            self.recordsSnapshotFile = nil
+            self.profileSnapshotFile = nil
+        }
         self.markdownStore = IOSMemoryMarkdownStore(directory: fileURL.deletingLastPathComponent())
-        self.events = IOSMemoryEventStore(directory: fileURL.deletingLastPathComponent())
+        self.events = IOSMemoryEventStore(
+            directory: fileURL.deletingLastPathComponent(),
+            deferInitialLoad: asyncDebouncedWrites,
+            asyncDebouncedWrites: asyncDebouncedWrites
+        )
         self.experiences = IOSAgentExperienceStore(directory: fileURL.deletingLastPathComponent())
-        self.health = IOSMemoryHealthStore(directory: fileURL.deletingLastPathComponent())
+        self.health = IOSMemoryHealthStore(
+            directory: fileURL.deletingLastPathComponent(),
+            deferInitialLoad: asyncDebouncedWrites,
+            asyncDebouncedWrites: asyncDebouncedWrites
+        )
         records = IosMemoryFactory.shared.getAllRecords()
+        if asyncDebouncedWrites {
+            installBackgroundFlushObserver()
+        }
     }
 
     private init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        fileURL = docs.appendingPathComponent("memories", isDirectory: true)
+        let url = docs.appendingPathComponent("memories", isDirectory: true)
             .appendingPathComponent("memories.json", isDirectory: false)
-        encoder = JSONEncoder()
-        decoder = JSONDecoder()
-        markdownStore = IOSMemoryMarkdownStore(directory: fileURL.deletingLastPathComponent())
-        events = IOSMemoryEventStore(directory: fileURL.deletingLastPathComponent())
-        experiences = IOSAgentExperienceStore(directory: fileURL.deletingLastPathComponent())
-        health = IOSMemoryHealthStore(directory: fileURL.deletingLastPathComponent())
+        self.fileURL = url
+        self.encoder = JSONEncoder()
+        self.decoder = JSONDecoder()
+        self.asyncDebouncedWrites = true
+        let recFile = DebouncedSnapshotFile(url: url)
+        recFile.delay = .milliseconds(300)
+        self.recordsSnapshotFile = recFile
+        let profFile = DebouncedSnapshotFile(
+            url: url.deletingLastPathComponent().appendingPathComponent("profile.json", isDirectory: false)
+        )
+        profFile.delay = .milliseconds(300)
+        self.profileSnapshotFile = profFile
+        markdownStore = IOSMemoryMarkdownStore(directory: url.deletingLastPathComponent())
+        events = IOSMemoryEventStore(
+            directory: url.deletingLastPathComponent(),
+            deferInitialLoad: true,
+            asyncDebouncedWrites: true
+        )
+        experiences = IOSAgentExperienceStore(directory: url.deletingLastPathComponent())
+        health = IOSMemoryHealthStore(
+            directory: url.deletingLastPathComponent(),
+            deferInitialLoad: true,
+            asyncDebouncedWrites: true
+        )
         records = IosMemoryFactory.shared.getAllRecords()
+        installBackgroundFlushObserver()
+    }
+
+    deinit {
+        if let observer = backgroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func installBackgroundFlushObserver() {
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.flushPendingWritesSync()
+            }
+        }
+    }
+
+    /// Starts non-blocking background hydration for cold launch so frame 1 performs zero sync disk I/O.
+    func startAsyncHydrationIfNeeded() {
+        guard loadState == .notLoaded, hydrationTask == nil else { return }
+        let memoriesURL = fileURL
+        let profURL = profileURL
+        hydrationTask = Task { @MainActor [weak self] in
+            enum DiskLoadOutcome: @unchecked Sendable {
+                case missing(IOSMemoryProfile?)
+                case loaded([PersistedMemoryRecord], IOSMemoryProfile?)
+                case unreadable(IOSMemoryProfile?)
+            }
+            let outcome: DiskLoadOutcome = await Task.detached(priority: .userInitiated) {
+                let bgDecoder = JSONDecoder()
+                let decodedProfile = (try? Data(contentsOf: profURL))
+                    .flatMap { try? bgDecoder.decode(IOSMemoryProfile.self, from: $0) }
+                guard FileManager.default.fileExists(atPath: memoriesURL.path) else {
+                    return .missing(decodedProfile)
+                }
+                do {
+                    let data = try Data(contentsOf: memoriesURL)
+                    let persisted = try bgDecoder.decode([PersistedMemoryRecord].self, from: data)
+                    return .loaded(persisted, decodedProfile)
+                } catch {
+                    return .unreadable(decodedProfile)
+                }
+            }.value
+
+            guard let self else { return }
+            defer { self.hydrationTask = nil }
+            guard self.loadState == .notLoaded else { return }
+            self.needsSyncPreparation = true
+            switch outcome {
+            case .missing(let decodedProfile):
+                self.profile = decodedProfile
+                IosMemoryFactory.shared.replaceAll(records: [])
+                self.syncMetaById = [:]
+                self.tombstones = []
+                self.loadState = .missing
+                self.lastErrorMessage = nil
+                self.refresh()
+                self.scheduleMarkdownSync(records: [], profile: decodedProfile)
+            case .loaded(let persisted, let decodedProfile):
+                self.profile = decodedProfile
+                do {
+                    let (liveRecords, loadedMeta, loadedTombstones) = try Self.materializePersistedRecords(persisted)
+                    IosMemoryFactory.shared.replaceAll(records: liveRecords)
+                    self.syncMetaById = loadedMeta
+                    self.tombstones = loadedTombstones
+                    self.records = liveRecords
+                    self.revision += 1
+                    self.loadState = .loaded
+                    self.lastErrorMessage = nil
+                    self.scheduleMarkdownSync(records: liveRecords, profile: decodedProfile)
+                } catch {
+                    self.loadState = .unreadable
+                    self.lastErrorMessage = "无法读取现有记忆，已停止写入以保护原文件。"
+                }
+            case .unreadable(let decodedProfile):
+                self.profile = decodedProfile
+                self.loadState = .unreadable
+                self.lastErrorMessage = "无法读取现有记忆，已停止写入以保护原文件。"
+            }
+            await self.events.hydrateAsyncIfNeeded()
+            await self.health.hydrateAsyncIfNeeded()
+        }
+    }
+
+    func awaitHydrationIfNeeded() async {
+        if loadState == .notLoaded, hydrationTask == nil {
+            startAsyncHydrationIfNeeded()
+        }
+        if let task = hydrationTask {
+            await task.value
+        }
+    }
+
+    func flushPendingWritesSync() {
+        if let pending = pendingPersistedRecords {
+            recordsSnapshotFile?.cancel()
+            pendingPersistedRecords = nil
+            do {
+                try FileManager.default.createDirectory(
+                    at: fileURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                let data = try encoder.encode(pending)
+                try data.write(to: fileURL, options: [.atomic])
+            } catch {
+                print("[IOSMemoryPersistence] flush failed: \(error.localizedDescription)")
+            }
+        }
+        if let pendingProfile = pendingProfileWrite {
+            profileSnapshotFile?.cancel()
+            pendingProfileWrite = nil
+            hasPendingProfileDelete = false
+            do {
+                try FileManager.default.createDirectory(
+                    at: profileURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try encoder.encode(pendingProfile).write(to: profileURL, options: [.atomic])
+            } catch {
+                print("[IOSMemoryPersistence] profile flush failed: \(error.localizedDescription)")
+            }
+        } else if hasPendingProfileDelete {
+            profileSnapshotFile?.cancel()
+            hasPendingProfileDelete = false
+            if FileManager.default.fileExists(atPath: profileURL.path) {
+                try? FileManager.default.removeItem(at: profileURL)
+            }
+        }
+        events.flushPendingWritesSync()
+        health.flushPendingWritesSync()
+    }
+
+    func flush() async {
+        if let task = recordsSnapshotFile?.pending {
+            await task.value
+        }
+        if let task = profileSnapshotFile?.pending {
+            await task.value
+        }
+        await events.flush()
+        await health.flush()
+    }
+
+    private func scheduleMarkdownSync(records: [MemoryRecord], profile: IOSMemoryProfile?) {
+        if !asyncDebouncedWrites {
+            markdownStore.syncIfChanged(records: records, profile: profile)
+            return
+        }
+        markdownSyncTask?.cancel()
+        markdownSyncTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled else { return }
+            self.markdownStore.syncIfChanged(records: self.records, profile: self.profile)
+        }
+    }
+
+    private static func materializePersistedRecords(
+        _ persisted: [PersistedMemoryRecord]
+    ) throws -> ([MemoryRecord], [Int32: IOSMemorySyncMeta], [IOSMemoryTombstone]) {
+        var liveRecords: [MemoryRecord] = []
+        var loadedMeta: [Int32: IOSMemorySyncMeta] = [:]
+        var loadedTombstones: [IOSMemoryTombstone] = []
+        for item in persisted {
+            if item.deleted == true {
+                guard Int32(exactly: item.id) != nil else {
+                    throw DecodingError.dataCorrupted(.init(
+                        codingPath: [],
+                        debugDescription: "Memory id is outside the 32-bit signed integer range"
+                    ))
+                }
+                loadedTombstones.append(
+                    IOSMemoryTombstone(
+                        id: item.id,
+                        uid: item.uid ?? "",
+                        scope: item.scope,
+                        kind: item.kind,
+                        assistantId: item.assistantId,
+                        syncedRev: item.syncedRev ?? 0,
+                        dirty: item.dirty ?? false,
+                        localOnly: item.localOnly ?? false,
+                        updatedAt: item.updatedAt,
+                        deletedConfirmedAtMs: item.deletedConfirmedAtMs
+                    )
+                )
+            } else {
+                let kmp = try item.toKmp()
+                liveRecords.append(kmp)
+                loadedMeta[kmp.id] = IOSMemorySyncMeta(
+                    uploadAttempted: item.uploadAttempted ?? false,
+                    uid: item.uid ?? "",
+                    syncedRev: item.syncedRev ?? 0,
+                    dirty: item.dirty ?? false,
+                    localOnly: item.localOnly ?? false
+                )
+            }
+        }
+        return (liveRecords, loadedMeta, loadedTombstones)
     }
 
     /// Load persisted records into the KMP store. Call once at app startup.
     /// A missing file starts an empty library. An unreadable file is preserved
     /// and blocks later writes until a subsequent load succeeds.
     func load() {
+        flushPendingWritesSync()
+        hydrationTask?.cancel()
+        hydrationTask = nil
         needsSyncPreparation = true
         profile = (try? Data(contentsOf: profileURL)).flatMap { try? decoder.decode(IOSMemoryProfile.self, from: $0) }
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
@@ -1227,43 +1491,7 @@ final class IOSMemoryPersistence {
         do {
             let data = try Data(contentsOf: fileURL)
             let persisted = try decoder.decode([PersistedMemoryRecord].self, from: data)
-            var liveRecords: [MemoryRecord] = []
-            var loadedMeta: [Int32: IOSMemorySyncMeta] = [:]
-            var loadedTombstones: [IOSMemoryTombstone] = []
-            for item in persisted {
-                if item.deleted == true {
-                    guard Int32(exactly: item.id) != nil else {
-                        throw DecodingError.dataCorrupted(.init(
-                            codingPath: [],
-                            debugDescription: "Memory id is outside the 32-bit signed integer range"
-                        ))
-                    }
-                    loadedTombstones.append(
-                        IOSMemoryTombstone(
-                            id: item.id,
-                            uid: item.uid ?? "",
-                            scope: item.scope,
-                            kind: item.kind,
-                            assistantId: item.assistantId,
-                            syncedRev: item.syncedRev ?? 0,
-                            dirty: item.dirty ?? false,
-                            localOnly: item.localOnly ?? false,
-                            updatedAt: item.updatedAt,
-                            deletedConfirmedAtMs: item.deletedConfirmedAtMs
-                        )
-                    )
-                } else {
-                    let kmp = try item.toKmp()
-                    liveRecords.append(kmp)
-                    loadedMeta[kmp.id] = IOSMemorySyncMeta(
-                        uploadAttempted: item.uploadAttempted ?? false,
-                        uid: item.uid ?? "",
-                        syncedRev: item.syncedRev ?? 0,
-                        dirty: item.dirty ?? false,
-                        localOnly: item.localOnly ?? false
-                    )
-                }
-            }
+            let (liveRecords, loadedMeta, loadedTombstones) = try Self.materializePersistedRecords(persisted)
             IosMemoryFactory.shared.replaceAll(records: liveRecords)
             syncMetaById = loadedMeta
             tombstones = loadedTombstones
@@ -1448,7 +1676,7 @@ final class IOSMemoryPersistence {
                profile.coveredRecords(in: snapshot, now: nowMs) == nil {
                 saveProfile(nil)
             }
-            markdownStore.syncIfChanged(records: snapshot, profile: profile)
+            scheduleMarkdownSync(records: snapshot, profile: profile)
             if hasSyncableLocalMutation {
                 onLocalSyncableMutation?()
             }
@@ -1473,6 +1701,16 @@ final class IOSMemoryPersistence {
             return PersistedMemoryRecord.from(record, meta: meta)
         }
         persisted.append(contentsOf: tombstones.map { PersistedMemoryRecord.fromTombstone($0) })
+        if asyncDebouncedWrites, let recordsSnapshotFile {
+            pendingPersistedRecords = persisted
+            let payload = persisted
+            recordsSnapshotFile.schedule(encode: {
+                try JSONEncoder().encode(payload)
+            }, didWrite: { [weak self] _ in
+                self?.pendingPersistedRecords = nil
+            })
+            return
+        }
         try FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -1876,6 +2114,34 @@ final class IOSMemoryPersistence {
     @discardableResult
     func saveProfile(_ newProfile: IOSMemoryProfile?) -> Bool {
         guard loadState == .loaded || loadState == .missing else { return false }
+        if asyncDebouncedWrites, let profileSnapshotFile {
+            if let newProfile {
+                pendingProfileWrite = newProfile
+                hasPendingProfileDelete = false
+                profileSnapshotFile.schedule(encode: {
+                    try JSONEncoder().encode(newProfile)
+                }, didWrite: { [weak self] _ in
+                    self?.pendingProfileWrite = nil
+                })
+            } else {
+                profileSnapshotFile.cancel()
+                pendingProfileWrite = nil
+                hasPendingProfileDelete = true
+                let url = profileURL
+                Task.detached(priority: .utility) { [weak self] in
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                    await MainActor.run {
+                        self?.hasPendingProfileDelete = false
+                    }
+                }
+            }
+            profile = newProfile
+            revision += 1
+            scheduleMarkdownSync(records: records, profile: newProfile)
+            return true
+        }
         do {
             if let newProfile {
                 try FileManager.default.createDirectory(

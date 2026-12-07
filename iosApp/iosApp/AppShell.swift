@@ -132,16 +132,12 @@ struct AppShell: View {
                 )
             }
         )
-        // Load before ChatViewModel can prepare its first provider request.
-        // AppShell is MainActor-isolated, so this synchronous file read cannot
-        // race the first view render or an early memory mutation.
+        // Hydrate memories asynchronously off the main thread so frame 1 is never blocked by disk I/O.
         let memoryPersistenceSignpost = Self.coldStartSignposter.beginInterval(
             "IOSMemoryPersistence.shared",
             id: Self.coldStartSignposter.makeSignpostID()
         )
-        if IOSMemoryPersistence.shared.loadState == .notLoaded {
-            IOSMemoryPersistence.shared.load()
-        }
+        IOSMemoryPersistence.shared.startAsyncHydrationIfNeeded()
         Self.coldStartSignposter.endInterval("IOSMemoryPersistence.shared", memoryPersistenceSignpost)
         UIDevice.current.isBatteryMonitoringEnabled = true
         IOSMemoryExtractionCoordinator.shared.configure(
@@ -846,58 +842,71 @@ struct AppShell: View {
             // 会话引导是首帧内容的唯一前置：先于其它恢复任务加载摘要并选中
             // 最近会话，根聊天页才能不等整条 recovery 链就能落位。
             await conversationStore.bootstrap()
-            for (conversationId, replies) in MacGatewayStore.shared.legacyCloudReplyCardsByConversation() {
-                guard let id = KotlinUuid.companion.parseOrNull(uuidString: conversationId) else { continue }
-                await conversationStore.removeLegacyCloudReplyCards(replies, from: id)
-            }
             didBootstrapConversations = true
+
+            // Post-first-frame background hydrations & one-time migrations (non-blocking).
+            Task(priority: .utility) { @MainActor in
+                await IOSWorkspaceStore.shared.hydrateAsyncIfNeeded()
+            }
+            Task(priority: .utility) { @MainActor in
+                await IOSBuiltinSkills.seedIfNeededOnStartup(enableWith: sharedSettings)
+            }
+            Task(priority: .utility) { @MainActor in
+                await self.cleanupLegacyCloudReplyCardsOnceIfNeeded()
+            }
+
+            await IOSAdvancedTaskStore.shared.hydrateAsyncIfNeeded()
             let interruptedCouncilTaskIds = IOSAdvancedTaskStore.shared.markInterruptedCouncilTasks()
             IOSAdvancedTaskStore.shared.markInterruptedRemoteCommandTasks()
             IOSAdvancedTaskStore.shared.markInterruptedEmbeddedIshTasks()
             CouncilRoomArchiveStore.shared.markInterrupted(taskIds: interruptedCouncilTaskIds)
             councilChatViewModel.recoverInterruptedTasks(interruptedCouncilTaskIds)
             await councilChatViewModel.reconcileDurableRuns()
+            await IOSMiniAppRepository.shared.hydrateAsyncIfNeeded()
             await IOSMiniAppAIRunRecovery.reconcile()
             let backgroundRunIds = IOSChatBackgroundGenerationCoordinator.shared.restorableRunIds
             let backgroundRecoveryExclusions = IOSChatBackgroundGenerationCoordinator.shared
                 .startupRecoveryExclusionRunIds
             let runStore = chatViewModel.runStore
-            let recoveredPendingApprovals = await IOSRunRecovery.recoverPendingApprovalDescriptors(
-                excludingRunIds: backgroundRecoveryExclusions,
-                runStore: runStore
-            )
+            // Single SQLite query for startup recovery (replaces 4 redundant queries); short-circuit when empty.
             let startupRecoverableRuns = try? await runStore.recoverableRuns()
-            let startupCandidateRunIds = Set(startupRecoverableRuns?.map(\.runId) ?? [])
-            IOSBuiltinSkills.installIfMissing(enableWith: sharedSettings)
             await chatViewModel.reconcilePendingMiniAppMutationsAfterConversationBootstrap()
 
-            // A failed approval-owner query makes it unsafe to classify any
-            // unfinished run: an awaiting approval could otherwise be swept
-            // as an ordinary interruption with its tool output still empty.
-            if let recoveredPendingApprovals {
-                await chatViewModel.terminateRecoveredPendingApprovals(recoveredPendingApprovals)
-                let pendingApprovalRunIds = Set(recoveredPendingApprovals.map(\.runId))
-                let excludedFromInterrupted = backgroundRecoveryExclusions.union(pendingApprovalRunIds)
-                if let interruptedRunConversationPairs = await IOSRunRecovery.unfinishedRunConversationPairs(
-                    candidateRunIds: startupCandidateRunIds,
-                    excludingRunIds: excludedFromInterrupted,
-                    runStore: runStore
+            // A failed query makes it unsafe to classify any unfinished run: an awaiting
+            // approval could otherwise be swept as an ordinary interruption with its tool output still empty.
+            if let startupRecoverableRuns, !startupRecoverableRuns.isEmpty {
+                let startupCandidateRunIds = Set(startupRecoverableRuns.map(\.runId))
+                if let recoveredPendingApprovals = await IOSRunRecovery.recoverPendingApprovalDescriptors(
+                    excludingRunIds: backgroundRecoveryExclusions,
+                    runStore: runStore,
+                    preloadedRuns: startupRecoverableRuns
                 ) {
-                    let recoveryResult = await chatViewModel.applyToolCallLedgerRecovery(
-                        forInterruptedRuns: interruptedRunConversationPairs
-                    )
-                    staleBackgroundOutcomeUnknownRunIds.formUnion(
-                        recoveryResult.outcomeUnknownRunIds.intersection(backgroundRunIds)
-                    )
-                    let unreconciledRunIds = Set(interruptedRunConversationPairs.map(\.runId))
-                        .subtracting(recoveryResult.reconciledRunIds)
-                    _ = await IOSRunRecovery.recoverInterruptedRuns(
+                    await chatViewModel.terminateRecoveredPendingApprovals(recoveredPendingApprovals)
+                    let pendingApprovalRunIds = Set(recoveredPendingApprovals.map(\.runId))
+                    let excludedFromInterrupted = backgroundRecoveryExclusions.union(pendingApprovalRunIds)
+                    if let interruptedRunConversationPairs = await IOSRunRecovery.unfinishedRunConversationPairs(
                         candidateRunIds: startupCandidateRunIds,
-                        excludingRunIds: excludedFromInterrupted
-                            .union(unreconciledRunIds)
-                            .union(recoveryResult.outcomeUnknownRunIds),
-                        runStore: runStore
-                    )
+                        excludingRunIds: excludedFromInterrupted,
+                        runStore: runStore,
+                        preloadedRuns: startupRecoverableRuns
+                    ) {
+                        let recoveryResult = await chatViewModel.applyToolCallLedgerRecovery(
+                            forInterruptedRuns: interruptedRunConversationPairs
+                        )
+                        staleBackgroundOutcomeUnknownRunIds.formUnion(
+                            recoveryResult.outcomeUnknownRunIds.intersection(backgroundRunIds)
+                        )
+                        let unreconciledRunIds = Set(interruptedRunConversationPairs.map(\.runId))
+                            .subtracting(recoveryResult.reconciledRunIds)
+                        _ = await IOSRunRecovery.recoverInterruptedRuns(
+                            candidateRunIds: startupCandidateRunIds,
+                            excludingRunIds: excludedFromInterrupted
+                                .union(unreconciledRunIds)
+                                .union(recoveryResult.outcomeUnknownRunIds),
+                            runStore: runStore,
+                            preloadedRuns: startupRecoverableRuns
+                        )
+                    }
                 }
             }
             await AgentLiveActivityController.shared.restoreExistingActivity(
@@ -909,6 +918,7 @@ struct AppShell: View {
                 IOSChatBackgroundGenerationCoordinator.shared
                     .resumeRecoverableJobsIfNeeded()
             }
+            await IOSMemoryPersistence.shared.awaitHydrationIfNeeded()
             didCompleteStartupRecovery = true
             finalizeStaleBackgroundJobsIfNeeded()
         } else {
@@ -944,6 +954,26 @@ struct AppShell: View {
         // Create the explicit preview after launch recovery has removed orphan cards.
         await IOSPhoneControlActivityPreview.runIfRequested()
         #endif
+    }
+
+    static func legacyCloudReplyCardMigrationKey(gatewayId: String) -> String {
+        "app.amber.ios.migratedLegacyCloudReplyCards.\(gatewayId)"
+    }
+
+    private func cleanupLegacyCloudReplyCardsOnceIfNeeded(
+        userDefaults: UserDefaults = .standard
+    ) async {
+        let store = MacGatewayStore.shared
+        guard let gatewayId = store.connection?.gatewayId, !gatewayId.isEmpty else { return }
+        let migrationKey = Self.legacyCloudReplyCardMigrationKey(gatewayId: gatewayId)
+        guard !userDefaults.bool(forKey: migrationKey) else { return }
+        await store.awaitInitialPayloadHydrationIfNeeded()
+        guard store.connection?.gatewayId == gatewayId else { return }
+        for (conversationId, replies) in store.legacyCloudReplyCardsByConversation() {
+            guard let id = KotlinUuid.companion.parseOrNull(uuidString: conversationId) else { continue }
+            await conversationStore.removeLegacyCloudReplyCards(replies, from: id)
+        }
+        userDefaults.set(true, forKey: migrationKey)
     }
 
     // MARK: - Adaptive root (iPhone Duo inner display / iPad)

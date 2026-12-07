@@ -76,7 +76,9 @@ final class IOSWebMountController {
         self.desktopBackend = resolvedDesktopBackend
         self.mcpServerProvider = mcpServerProvider
         self.resolveHost = resolveHost
-        IOSWebMountScreenshotArtifactStore.cleanupExpired()
+        Task.detached(priority: .utility) {
+            IOSWebMountScreenshotArtifactStore.cleanupExpired()
+        }
         let factory = runtimeFactory ?? { IOSWebMountWKRuntime() }
         let restoredFactory: ((String) -> IOSWebMountRuntimeServicing)? = runtimeFactory == nil
             ? { IOSWebMountWKRuntime(sessionId: $0) }

@@ -82,6 +82,18 @@ enum ChatRunBackgroundHandoffBuilder {
             !IOSDynamicToolRegistry.isDynamicWorkflowToolName(tool.name)
                 || backgroundDynamicNames.contains(tool.name)
         }
+        let markedDisplayMessages = IOSIntelligentUITerminal.markSourcesPending(
+            displayMessages, baseline: displayBaseline, runID: runId
+        )
+        let markedUploadMessages: [UIMessage]
+        if uploadMessages.count == displayMessages.count,
+           zip(uploadMessages, displayMessages).allSatisfy({ $0 === $1 }) {
+            markedUploadMessages = markedDisplayMessages
+        } else {
+            markedUploadMessages = IOSIntelligentUITerminal.markSourcesPending(
+                uploadMessages, baseline: displayBaseline, runID: runId
+            )
+        }
         return IOSChatBackgroundHandoff(
             runId: runId,
             startedAt: startedAt,
@@ -90,12 +102,8 @@ enum ChatRunBackgroundHandoffBuilder {
             providerId: providerSetting.id.toHexDashString(),
             providerSetting: providerSetting,
             params: params.replacingTools(backgroundVisibleTools),
-            uploadMessages: IOSIntelligentUITerminal.markSourcesPending(
-                uploadMessages, baseline: displayBaseline, runID: runId
-            ),
-            displayMessages: IOSIntelligentUITerminal.markSourcesPending(
-                displayMessages, baseline: displayBaseline, runID: runId
-            ),
+            uploadMessages: markedUploadMessages,
+            displayMessages: markedDisplayMessages,
             mode: .continueModel,
             generativeUiRequirement: generativeUiRequirement,
             generativeUiFallbackAttempted: generativeUiFallbackAttempted,

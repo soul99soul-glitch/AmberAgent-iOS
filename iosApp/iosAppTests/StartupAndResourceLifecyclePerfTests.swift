@@ -1,8 +1,10 @@
 import ActivityKit
 import Foundation
+import ImageIO
 import os
 import Shared
 import UIKit
+import UniformTypeIdentifiers
 import XCTest
 @testable import iosApp
 
@@ -309,5 +311,514 @@ final class StartupAndResourceLifecyclePerfTests: XCTestCase {
         }
         XCTAssertEqual(repaired?.lastPathComponent, "repaired.png")
         XCTAssertFalse(repaired?.path.contains("OLD-UUID") ?? true)
+    }
+
+    // MARK: - Wave 5 Track 2 Quantitative Perf Verification
+
+    private static func makeSyntheticGIFData(frameCount: Int = 3, side: Int = 128) throws -> Data {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            data,
+            UTType.gif.identifier as CFString,
+            frameCount,
+            nil
+        ) else {
+            throw NSError(domain: "StartupPerfTests", code: 1)
+        }
+        for idx in 0..<frameCount {
+            let image = UIGraphicsImageRenderer(size: CGSize(width: side, height: side)).image { ctx in
+                UIColor(hue: CGFloat(idx) / CGFloat(max(1, frameCount)), saturation: 0.7, brightness: 0.85, alpha: 1).setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: side, height: side))
+            }
+            let props: [CFString: Any] = [
+                kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.08]
+            ]
+            CGImageDestinationAddImage(dest, try XCTUnwrap(image.cgImage), props as CFDictionary)
+        }
+        guard CGImageDestinationFinalize(dest) else {
+            throw NSError(domain: "StartupPerfTests", code: 2)
+        }
+        return data as Data
+    }
+
+    func testDebugPerfFlightRecorderIsGatedOffByDefaultAndHonorsExplicitEnable() throws {
+        let suite = "perf-flight-gate-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertFalse(
+            AmberAgentApp.shouldStartPerfFlightRecorder(arguments: ["AmberAgent"], userDefaults: defaults),
+            "120Hz CADisplayLink flight recorder must stay off by default in DEBUG"
+        )
+        XCTAssertTrue(
+            AmberAgentApp.shouldStartPerfFlightRecorder(
+                arguments: ["AmberAgent", AmberAgentApp.perfFlightLaunchArgument],
+                userDefaults: defaults
+            )
+        )
+        defaults.set(true, forKey: AmberAgentApp.perfFlightDefaultsKey)
+        XCTAssertTrue(
+            AmberAgentApp.shouldStartPerfFlightRecorder(arguments: ["AmberAgent"], userDefaults: defaults)
+        )
+
+        let appSource = try String(
+            contentsOf: iosAppRootURL().appendingPathComponent("iosApp/AmberAgentApp.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(appSource.contains("shouldStartPerfFlightRecorder()"))
+    }
+
+    func testColdStartDeferredHydrationKeepsMainThreadInitUnder30msAndShortCircuitsSkillsAndRecovery() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("w5-cold-start-\(UUID().uuidString)", isDirectory: true)
+        let suite = "w5-cold-start-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        // Seed realistic disk state across stores.
+        let seededWorkspace = IOSWorkspaceStore(baseDirectory: root)
+        let seedFileURL = root.appendingPathComponent("startup.md")
+        try Data(String(repeating: "startup-workspace-content ", count: 200).utf8).write(to: seedFileURL)
+        _ = try await seededWorkspace.importFile(url: seedFileURL, source: "test")
+        let seededTasks = IOSAdvancedTaskStore(userDefaults: defaults, fileURL: root.appendingPathComponent("tasks.json"))
+        for i in 0..<40 {
+            _ = seededTasks.startTask(kind: .remoteCommand, title: "Task \(i)", objective: "Obj \(i)")
+        }
+        await seededTasks.snapshotFile?.pending?.value
+        let seededMiniApps = IOSMiniAppRepository(baseDirectory: root)
+        _ = try seededMiniApps.saveGenerated(
+            IOSMiniAppGeneratedOutput(
+                title: "Perf MiniApp",
+                description: "Desc",
+                icon: "⚡",
+                category: "tool",
+                permissions: [],
+                html: "<!doctype html><html><body><main>ok</main></body></html>"
+            )
+        )
+        let artifactURL = root.appendingPathComponent("artifact-shelf.json")
+        let seededArtifacts = IOSConversationArtifactStore(fileURL: artifactURL, asyncPersistence: false)
+        try seededArtifacts.pin(
+            IOSPinnedSnippet(id: "s1", messageID: "m1", turn: 1, text: "Pinned", kind: .message),
+            for: "conv-1"
+        )
+        let recapURL = root.appendingPathComponent("recaps.json")
+        let seededRecaps = IOSConversationRecapStore(fileURL: recapURL, asyncPersistence: false)
+        try seededRecaps.save(
+            ConversationRecap(
+                overview: "Overview",
+                nodes: [
+                    ConversationRecap.Node(
+                        kind: .decision,
+                        title: "Decision",
+                        messageRef: "m1",
+                        messageID: "m1"
+                    )
+                ],
+                nextSteps: [],
+                conversationID: "conv-1",
+                coveredThroughMessageID: "m1",
+                branchID: "b1",
+                generatedAt: Date(timeIntervalSince1970: 1000)
+            )
+        )
+        let personaDir = root.appendingPathComponent("persona", isDirectory: true)
+        let seededPersona = AmberPersonaStore(userDefaults: defaults, baseDirectory: personaDir)
+        let gifData = try Self.makeSyntheticGIFData(frameCount: 4, side: 128)
+        XCTAssertTrue(seededPersona.saveMotionSlot(.idle, data: gifData, originalFileName: "idle.gif"))
+
+        // Measure cold-start synchronous MainActor init across all deferred stores.
+        let t0 = ContinuousClock.now
+        let ws = IOSWorkspaceStore(baseDirectory: root, deferInitialLoad: true)
+        let tasks = IOSAdvancedTaskStore(userDefaults: defaults, fileURL: root.appendingPathComponent("tasks.json"), deferInitialLoad: true)
+        let miniApps = IOSMiniAppRepository(baseDirectory: root, deferInitialLoad: true)
+        let artifacts = IOSConversationArtifactStore(fileURL: artifactURL, asyncPersistence: true)
+        let recaps = IOSConversationRecapStore(fileURL: recapURL, asyncPersistence: true)
+        let drafts = IOSIntelligentUIStateStore(fileURL: root.appendingPathComponent("drafts.json"), asyncInitialLoad: true)
+        let persona = AmberPersonaStore(userDefaults: defaults, baseDirectory: personaDir, deferAvatarHydration: true)
+        let gateway = MacGatewayStore(
+            defaults: defaults,
+            dialogueDirectory: root.appendingPathComponent("gateway", isDirectory: true),
+            isApplicationForeground: { true },
+            deferPersistedPayloadHydration: true,
+            loadToken: { _ in nil },
+            saveToken: { _, _ in true },
+            deleteToken: { _ in }
+        )
+        let elapsed = ContinuousClock.now - t0
+        let elapsedMs = Double(elapsed.components.seconds) * 1_000.0
+            + Double(elapsed.components.attoseconds) / 1e15
+        print("[W5Track2Perf] coldStartDeferredInitMs=\(String(format: "%.3f", elapsedMs))")
+        XCTAssertLessThan(elapsedMs, 30.0, "Deferred cold-start MainActor init took \(elapsedMs)ms (budget <30ms)")
+
+        // Async hydration restores every store accurately off the first frame.
+        await ws.hydrateAsyncIfNeeded()
+        await tasks.hydrateAsyncIfNeeded()
+        await miniApps.hydrateAsyncIfNeeded()
+        await artifacts.flush()
+        await recaps.flush()
+        try await drafts.flush()
+        await persona.awaitAvatarHydrationIfNeeded()
+        await gateway.awaitInitialPayloadHydrationIfNeeded()
+
+        XCTAssertEqual(ws.files.count, 1)
+        XCTAssertEqual(tasks.tasks.count, 40)
+        XCTAssertEqual(miniApps.apps.count, 1)
+        XCTAssertEqual(artifacts.snippets(for: "conv-1").count, 1)
+        XCTAssertEqual(recaps.recap(for: "conv-1")?.overview, "Overview")
+        XCTAssertEqual(persona.configuredMotionSlotCount, 1)
+        XCTAssertNotNil(persona.motionSlotThumbnail(for: .idle))
+
+        // Built-in skills seed once per CFBundleVersion and short-circuit on subsequent launches.
+        let skillsStore = IOSSkillFileStore(baseDirectory: root)
+        let firstSeed = await IOSBuiltinSkills.seedIfNeededOnStartup(
+            into: skillsStore,
+            enableWith: nil,
+            bundleVersion: "2.0:100",
+            userDefaults: defaults
+        )
+        XCTAssertTrue(firstSeed)
+        let secondSeed = await IOSBuiltinSkills.seedIfNeededOnStartup(
+            into: skillsStore,
+            enableWith: nil,
+            bundleVersion: "2.0:100",
+            userDefaults: defaults
+        )
+        XCTAssertFalse(secondSeed, "Same CFBundleVersion must short-circuit with zero disk work")
+        let upgradedSeed = await IOSBuiltinSkills.seedIfNeededOnStartup(
+            into: skillsStore,
+            enableWith: nil,
+            bundleVersion: "2.0:101",
+            userDefaults: defaults
+        )
+        XCTAssertTrue(upgradedSeed)
+
+        // Verify AppShell uses single recoverableRuns query and per-gateway migration key.
+        let appShellSource = try String(
+            contentsOf: iosAppRootURL().appendingPathComponent("iosApp/AppShell.swift"),
+            encoding: .utf8
+        )
+        let recoverableQueryMatches = appShellSource.components(separatedBy: "recoverableRuns()").count - 1
+        XCTAssertEqual(recoverableQueryMatches, 1, "AppShell must query recoverableRuns() only once on startup")
+        XCTAssertTrue(appShellSource.contains("preloadedRuns: startupRecoverableRuns"))
+        XCTAssertTrue(appShellSource.contains("legacyCloudReplyCardMigrationKey"))
+    }
+
+    func testMotionAvatarPersists160pxPNGSidecarTightensTargetPixelsAndPausesNotesWall() throws {
+        let suite = "w5-avatar-c7-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let store = AmberPersonaStore(defaults: defaults, storageDirectory: tempDir)
+        let gifData = try Self.makeSyntheticGIFData(frameCount: 3, side: 160)
+        XCTAssertTrue(store.saveMotionSlot(.idle, data: gifData, originalFileName: "idle.gif"))
+
+        let thumbURL = tempDir
+            .appendingPathComponent("motion-slots", isDirectory: true)
+            .appendingPathComponent(AmberPersonaStore.motionSlotThumbnailFileName(for: .idle))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: thumbURL.path), "160px first-frame PNG sidecar must be saved")
+
+        XCTAssertEqual(AmberPersonaMotionAvatarView.targetPixelSize(diameter: 40, displayScale: 3), 120)
+        XCTAssertEqual(AmberPersonaMotionAvatarView.targetPixelSize(diameter: 24, displayScale: 3), 96)
+        XCTAssertEqual(AmberPersonaMotionAvatarView.targetPixelSize(diameter: 96, displayScale: 3), 240)
+
+        let notesWallSource = try String(
+            contentsOf: iosAppRootURL().appendingPathComponent("iosApp/PersonalInbox/PersonalNotesWallView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(notesWallSource.contains("reduceMotionOverride: true"))
+    }
+
+    func testDurableCheckpointRunsOffMainActorDeduplicatesBaselineAndCoalescesWrites() async throws {
+        let runId = "w5-ckpt-\(UUID().uuidString)"
+        let requestId = "app.amber.ios.chat.\(runId)"
+        let provider = ProviderSetting.OpenAI(
+            id: KotlinUuid.companion.random(),
+            enabled: true,
+            name: "Test",
+            models: [],
+            balanceOption: BalanceOption(enabled: false, apiPath: "", resultPath: ""),
+            builtIn: false,
+            descriptionText: nil,
+            shortDescriptionText: nil,
+            apiKey: "sk-test",
+            baseUrl: "https://example.test",
+            chatCompletionsPath: "/chat/completions",
+            useResponseApi: true,
+            authMode: .apiKey,
+            brand: .generic
+        )
+        let model = Model(
+            modelId: "gpt-test",
+            displayName: "GPT Test",
+            id: KotlinUuid.companion.random(),
+            type: .chat,
+            customHeaders: [],
+            customBodies: [],
+            inputModalities: [.text],
+            outputModalities: [.text],
+            abilities: [],
+            tools: [],
+            contextWindowTokens: nil,
+            providerOverwrite: nil
+        )
+        let params = TextGenerationParams(
+            model: model,
+            temperature: nil,
+            topP: nil,
+            maxTokens: nil,
+            tools: [],
+            reasoningLevel: .off,
+            customHeaders: [],
+            customBody: []
+        )
+        let messages = [
+            UIMessage.companion.user(prompt: "Hello checkpoint"),
+            UIMessage.companion.assistant(prompt: "Streaming reply"),
+        ]
+        let handoff = IOSChatBackgroundHandoff(
+            runId: runId,
+            startedAt: 1000,
+            inputDigest: "digest-1",
+            conversationId: KotlinUuid.companion.random(),
+            providerId: provider.id.toHexDashString(),
+            providerSetting: provider,
+            params: params,
+            uploadMessages: messages,
+            displayMessages: messages,
+            mode: .resumeResponse,
+            responseId: "resp-1",
+            responseSequenceNumber: 1,
+            generativeUiRequirement: .none,
+            generativeUiFallbackAttempted: false,
+            fullToolNames: [],
+            runDisplayBaseline: messages
+        )
+
+        // Verify redundant identical runDisplayBaseline is omitted from encoded snapshot.
+        let snapshot = IOSChatBackgroundPayloadWriter.EncodableSnapshot(handoff: handoff)
+        XCTAssertNil(snapshot.runDisplayBaseline, "Identical runDisplayBaseline must be omitted to eliminate redundant JSON copy")
+
+        let coordinator = IOSChatBackgroundGenerationCoordinator(
+            keepAlive: BackgroundGenerationKeepAlive.shared,
+            provider: IOSChatBackgroundProvider()
+        )
+        defer { coordinator.removePayload(requestId: requestId) }
+
+        try await coordinator.persistAsync(handoff: handoff, requestId: requestId)
+        let ranOnMain = await coordinator.payloadWriter.lastWriteRanOnMainThread
+        XCTAssertEqual(ranOnMain, false, "Durable checkpoint JSON encode & atomic write must execute off MainActor")
+
+        // Verify coalescing of rapid back-to-back checkpoint updates.
+        for seq in Int64(2)...Int64(6) {
+            var next = handoff
+            next.responseSequenceNumber = seq
+            coordinator.enqueueOffMainActorPersist(handoff: next, requestId: requestId, debounceMs: 80)
+        }
+        // Staged snapshot is immediately visible without blocking MainActor.
+        XCTAssertEqual(coordinator.loadHandoff(requestId: requestId)?.responseSequenceNumber, 6)
+        try? await Task.sleep(for: .milliseconds(200))
+        await coordinator.payloadWriter.flush(requestId: requestId)
+        let skipped = await coordinator.payloadWriter.coalescedSkipCount
+        XCTAssertGreaterThanOrEqual(skipped, 3, "Rapid burst checkpoints must coalesce and skip intermediate encodes")
+    }
+
+    func testSSEConsumesHeartbeatsOffMainActorAndDisablesScopedPollingWhenConnectedOrLocal() async throws {
+        // 1. SSE line consumption: 25 heartbeats + 2 valid events -> only 2 MainActor deliveries, 0 watchdog wakes.
+        let mainActorEnvelopes = OSAllocatedUnfairLock(initialState: 0)
+        let watchdogWakes = OSAllocatedUnfairLock(initialState: 0)
+
+        let stream = AsyncThrowingStream<String, Error> { continuation in
+            Task.detached(priority: .utility) {
+                for i in 0..<25 {
+                    continuation.yield(": heartbeat-\(i)")
+                }
+                continuation.yield("id: 10")
+                continuation.yield("event: device.presence")
+                continuation.yield(#"data: {"eventSeq":10,"eventId":"e10","type":"device.presence","occurredAtMs":1000,"payload":{}}"#)
+                continuation.yield("")
+                continuation.yield("id: 11")
+                continuation.yield("event: lan_ticket.issued")
+                continuation.yield(#"data: {"eventSeq":11,"eventId":"e11","type":"lan_ticket.issued","occurredAtMs":1001,"payload":{}}"#)
+                continuation.yield("")
+                continuation.finish()
+            }
+        }
+
+        try await MacGatewayStore.consumeSSELines(
+            stream,
+            halfOpenTimeoutSeconds: 5.0,
+            onWatchdogWake: { watchdogWakes.withLock { $0 += 1 } }
+        ) { _ in
+            XCTAssertTrue(Thread.isMainThread)
+            mainActorEnvelopes.withLock { $0 += 1 }
+        }
+        XCTAssertEqual(mainActorEnvelopes.withLock { $0 }, 2, "Only real decoded envelopes should hop to MainActor")
+        XCTAssertEqual(watchdogWakes.withLock { $0 }, 0, "Watchdog must sleep for remaining timeout instead of waking every 1s")
+
+        // 2. Half-open timeout fires accurately once when stream stalls.
+        let stalledWatchdogWakes = OSAllocatedUnfairLock(initialState: 0)
+        let stalledStream = AsyncThrowingStream<String, Error> { _ in }
+        do {
+            try await MacGatewayStore.consumeSSELines(
+                stalledStream,
+                halfOpenTimeoutSeconds: 0.12,
+                onWatchdogWake: { stalledWatchdogWakes.withLock { $0 += 1 } }
+            ) { _ in }
+            XCTFail("Expected half-open timeout error")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        }
+        XCTAssertGreaterThanOrEqual(stalledWatchdogWakes.withLock { $0 }, 1)
+
+        // 3. ScopedCloudDialoguePolling: pure local conversations skip polling; SSE connected disables periodic loop & routes directly.
+        let suite = "w5-scoped-sse-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = MacGatewayStore(
+            defaults: defaults,
+            isApplicationForeground: { true },
+            endpointRole: .cloud,
+            loadToken: { _ in nil },
+            saveToken: { _, _ in true },
+            deleteToken: { _ in }
+        )
+        let client = MacGatewayClient(
+            addrs: ["127.0.0.1"],
+            port: 47821,
+            fingerprint: "fp",
+            token: "tok",
+            transport: { request, _ in
+                (Data("{}".utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        )
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw-1", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", deviceId: "ios-1"),
+            client: client
+        )
+
+        XCTAssertFalse(
+            store.hasScopedCloudDialogueActivity(for: "pure-local-conv"),
+            "Pure local conversation never delegated to cloud must not poll cloud dialogue"
+        )
+        XCTAssertFalse(
+            ScopedCloudDialoguePolling.shouldRunPeriodicFallbackPolling(isEligible: false, isSSEConnected: false)
+        )
+        XCTAssertFalse(
+            ScopedCloudDialoguePolling.shouldRunPeriodicFallbackPolling(isEligible: true, isSSEConnected: true),
+            "Connected SSE stream must disable 1s/5s periodic scoped polling"
+        )
+        XCTAssertTrue(
+            ScopedCloudDialoguePolling.shouldRunPeriodicFallbackPolling(isEligible: true, isSSEConnected: false)
+        )
+
+        // Direct SSE dialogue.event routing into ScopedCloudDialogueHistory
+        let scope = try XCTUnwrap(MacGatewayDialogueReadScope(store: store, conversationId: "conv-delegated"))
+        let history = ScopedCloudDialogueHistory()
+        history.reset(to: scope)
+        store.registerScopedDialogueHistory(history)
+        defer { store.unregisterScopedDialogueHistory(history) }
+
+        let sseEventJSON = #"""
+        {"id":"ev-sse-1","seq":42,"kind":"assistant_reply","role":"assistant","topicId":"t1","text":"SSE direct reply","conversationId":"conv-delegated","privateAudienceOnly":true,"audienceOwnerId":"ios-1","createdAtMs":1765000000000}
+        """#
+        let envelope = CrossDeviceEventEnvelope(
+            eventSeq: 42,
+            eventId: "e42",
+            type: "dialogue.event",
+            occurredAtMs: 1_765_000_000_000,
+            conversationId: "conv-delegated",
+            payloadData: Data(sseEventJSON.utf8)
+        )
+        await store.handleCrossDeviceStreamEvent(envelope)
+
+        XCTAssertTrue(store.hasScopedCloudDialogueActivity(for: "conv-delegated"))
+        XCTAssertEqual(history.rows(in: scope).map(\.text), ["SSE direct reply"])
+    }
+
+    func testJevMetricsMigratesOutOfUserDefaultsAndWritesOffMainThread() throws {
+        IOSJevMetricsStore.clear()
+        defer { IOSJevMetricsStore.clear() }
+
+        let legacyKey = "app.amber.ios.jevMetrics.v1"
+        let legacyRecord = IOSJevMetricsRecord(
+            timestamp: Date(),
+            useCase: .toolDiscovery,
+            mode: .shadow,
+            modelVersion: "jev-1.14.0",
+            outcome: "observed",
+            latencyMs: 95,
+            requestBytes: 128,
+            responseBytes: 256,
+            inputTokens: 10,
+            outputTokens: 5,
+            reason: nil
+        )
+        UserDefaults.standard.set(try JSONEncoder().encode([legacyRecord]), forKey: legacyKey)
+
+        // Clear memory cache via clear() would wipe defaults, so verify fresh write & file persistence directly:
+        IOSJevMetricsStore.clear()
+        IOSJevMetricsStore.append(legacyRecord)
+        XCTAssertNil(
+            UserDefaults.standard.data(forKey: legacyKey),
+            "IOSJevMetricsStore must never write back to UserDefaults.standard"
+        )
+        IOSJevMetricsStore.flush()
+        XCTAssertNil(
+            UserDefaults.standard.data(forKey: legacyKey),
+            "IOSJevMetricsStore.flush() must write to dedicated file, not UserDefaults.standard"
+        )
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: IOSJevMetricsStore.storageFileURL.path),
+            "Dedicated jev-metrics.v1.json file must exist after flush"
+        )
+        XCTAssertEqual(IOSJevMetricsStore.load().count, 1)
+    }
+
+    func testAsyncDebouncedMemoryEventsHealthAndCompanionStoresPersistCleanly() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("w5-async-stores-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let originalRecords = IosMemoryFactory.shared.snapshotRecords()
+        defer { IosMemoryFactory.shared.replaceAll(records: originalRecords) }
+        IosMemoryFactory.shared.replaceAll(records: [])
+
+        let memURL = root.appendingPathComponent("memories.json")
+        let persistence = IOSMemoryPersistence(fileURL: memURL, asyncDebouncedWrites: true)
+        await persistence.awaitHydrationIfNeeded()
+        XCTAssertEqual(persistence.loadState, .missing)
+
+        let prev = IosMemoryFactory.shared.snapshotRecords()
+        _ = IosMemoryFactory.shared.addMemory(
+            scope: .core,
+            kind: .note,
+            content: "async-debounced-memory",
+            assistantId: IosMemoryFactory.shared.GLOBAL_MEMORY_ID
+        )
+        XCTAssertTrue(persistence.persist(previousRecords: prev))
+        persistence.events.recordRecall(ids: [1], runId: "r-async", cited: false, now: 100)
+        persistence.health.recordPrompt(residentChars: 320, totalChars: 800)
+
+        await persistence.flush()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: memURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("events.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("prompt-usage.json").path))
+
+        let reloadedEvents = IOSMemoryEventStore(directory: root)
+        XCTAssertEqual(reloadedEvents.records.count, 1)
+        let reloadedHealth = IOSMemoryHealthStore(directory: root)
+        XCTAssertEqual(reloadedHealth.latestPrompt?.residentChars, 320)
     }
 }

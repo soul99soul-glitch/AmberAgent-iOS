@@ -279,6 +279,7 @@ extension MacGatewayStore {
                 crossDeviceEventStreamFallbackTimerTask?.cancel()
                 crossDeviceEventStreamFallbackTimerTask = nil
                 crossDeviceEventStreamState = .connected
+                crossDeviceEventStreamReconnectRevision &+= 1
                 if deviceEventsPollSupported {
                     stopForegroundCrossDeviceInboxPolling()
                 } else {
@@ -296,21 +297,13 @@ extension MacGatewayStore {
                 }
                 guard !Task.isCancelled, crossDeviceEventStreamGeneration == generation else { return }
 
-                var parser = CrossDeviceSSEFrameParser()
                 let halfOpenSeconds = crossDeviceEventStreamHalfOpenTimeoutSeconds
-                try await consumeSSELines(lines, halfOpenTimeoutSeconds: halfOpenSeconds) { [weak self] line in
+                try await Self.consumeSSELines(lines, halfOpenTimeoutSeconds: halfOpenSeconds) { [weak self] envelope in
                     guard let self,
                           self.crossDeviceEventStreamGeneration == generation,
                           self.client === client else { return }
                     attempt = 0
-                    switch parser.feed(line: line) {
-                    case .none, .heartbeat:
-                        break
-                    case .frame(let frame):
-                        if let envelope = CrossDeviceEventEnvelope.decode(from: frame) {
-                            await self.handleCrossDeviceStreamEvent(envelope)
-                        }
-                    }
+                    await self.handleCrossDeviceStreamEvent(envelope)
                 }
 
                 guard !Task.isCancelled,
@@ -372,11 +365,14 @@ extension MacGatewayStore {
         }
     }
 
-    /// Reads lines from the SSE stream while enforcing the §2.2 45-second half-open connection watchdog.
-    private func consumeSSELines(
+    /// Reads, parses, and JSON-decodes SSE lines completely off `@MainActor`, waking `@MainActor`
+    /// only for valid decoded envelopes. The §2.2 half-open watchdog sleeps for the exact remaining
+    /// timeout (~45s) off `@MainActor` instead of waking every second.
+    nonisolated static func consumeSSELines(
         _ stream: AsyncThrowingStream<String, Error>,
         halfOpenTimeoutSeconds: Double,
-        onLine: @escaping @MainActor (String) async -> Void
+        onWatchdogWake: (@Sendable () -> Void)? = nil,
+        onEnvelope: @escaping @MainActor (CrossDeviceEventEnvelope) async -> Void
     ) async throws {
         final class ActivityTracker: @unchecked Sendable {
             private let lock = NSLock()
@@ -386,27 +382,45 @@ extension MacGatewayStore {
                 lastActivity = .now
                 lock.unlock()
             }
-            func isExpired(timeout: Duration) -> Bool {
+            func remainingUntilExpiry(timeout: Duration) -> Duration {
                 lock.lock()
                 let elapsed = ContinuousClock.now - lastActivity
                 lock.unlock()
-                return elapsed >= timeout
+                return timeout - elapsed
+            }
+            func isExpired(timeout: Duration) -> Bool {
+                remainingUntilExpiry(timeout: timeout) <= .zero
             }
         }
 
         let timeoutDuration = Duration.seconds(max(0.05, halfOpenTimeoutSeconds))
         let tracker = ActivityTracker()
-        let readerTask = Task<Void, Error> {
+        let readerTask = Task.detached(priority: .utility) { () throws -> Void in
+            var parser = CrossDeviceSSEFrameParser()
             for try await line in stream {
                 tracker.touch()
-                await onLine(line)
+                switch parser.feed(line: line) {
+                case .none, .heartbeat:
+                    continue
+                case .frame(let frame):
+                    if let envelope = CrossDeviceEventEnvelope.decode(from: frame) {
+                        await onEnvelope(envelope)
+                    }
+                }
             }
+            try Task.checkCancellation()
         }
-        let watchdogTask = Task<Void, Never> {
-            let checkStep = min(timeoutDuration, Duration.seconds(1))
+        let watchdogTask = Task.detached(priority: .utility) {
             while !Task.isCancelled {
-                try? await Task.sleep(for: checkStep)
+                let remaining = tracker.remainingUntilExpiry(timeout: timeoutDuration)
+                if remaining <= .zero {
+                    onWatchdogWake?()
+                    readerTask.cancel()
+                    return
+                }
+                try? await Task.sleep(for: remaining)
                 if Task.isCancelled { return }
+                onWatchdogWake?()
                 if tracker.isExpired(timeout: timeoutDuration) {
                     readerTask.cancel()
                     return
@@ -597,6 +611,8 @@ extension MacGatewayStore {
 
         case "dialogue.event":
             guard let dialogueEvent = try? decoder.decode(MacGatewayCloudDialogueEvent.self, from: envelope.payloadData) else { return }
+            markScopedConversationDelegated(dialogueEvent.conversationId ?? envelope.conversationId)
+            routeStreamedScopedDialogueEvent(dialogueEvent)
             let nextCursor = max(cloudDialogueCursor, dialogueEvent.seq)
             let page = MacGatewayCloudDialogueEventsPage(
                 items: [dialogueEvent],
@@ -610,6 +626,7 @@ extension MacGatewayStore {
 
         case "dialogue.process":
             guard let process = try? decoder.decode(CrossDeviceDialogueProcessPayload.self, from: envelope.payloadData) else { return }
+            markScopedConversationDelegated(process.conversationId ?? envelope.conversationId)
             let trimmed = process.statusText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
             if let workItemId = process.workItemId, !workItemId.isEmpty {
@@ -652,6 +669,7 @@ extension MacGatewayStore {
 
         case "stream.reset":
             lastCrossDeviceInboxCursorMs = 0
+            crossDeviceEventStreamReconnectRevision &+= 1
             await triggerCrossDeviceFallbackSync(includeCloudDialogue: true)
 
         default:

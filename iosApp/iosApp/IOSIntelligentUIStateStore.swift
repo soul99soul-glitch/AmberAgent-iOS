@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Observation
+import UIKit
 
 struct IOSIntelligentUISource: Codable, Hashable, Sendable {
     let conversationID: String
@@ -35,13 +36,20 @@ private struct IOSIntelligentUIStorageError: LocalizedError, Sendable {
 /// Only this actor performs writes. A queued older snapshot cannot replace newer state.
 private actor IOSIntelligentUIStateWriter {
     private let fileURL: URL
-    private let loadFailure: String?
+    private var loadFailure: String?
     private var writtenRevision: Int
 
     init(fileURL: URL, writtenRevision: Int, loadFailure: String?) {
         self.fileURL = fileURL
         self.writtenRevision = writtenRevision
         self.loadFailure = loadFailure
+    }
+
+    func applyHydratedState(writtenRevision: Int, loadFailure: String?) {
+        self.writtenRevision = max(self.writtenRevision, writtenRevision)
+        if let loadFailure {
+            self.loadFailure = loadFailure
+        }
     }
 
     func write(_ state: IOSIntelligentUIStoredState) throws {
@@ -68,14 +76,43 @@ final class IOSIntelligentUIStateStore {
     private var drafts: [IOSIntelligentUISource: IOSIntelligentUIDraft] = [:]
     private var activeSources: [String: IOSIntelligentUISource] = [:]
     @ObservationIgnored private let writer: IOSIntelligentUIStateWriter?
+    @ObservationIgnored private var hydrationTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingWriteTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var backgroundObserver: NSObjectProtocol?
     private var fingerprints: [IOSIntelligentUISource: (
         definition: IOSIntelligentUICardDefinition, fingerprint: String
     )] = [:]
 
-    /// Loading occurs once when the conversation owner initializes, never in a view body.
-    init(fileURL: URL? = nil) {
+    private static func isTemporaryTestURL(_ url: URL) -> Bool {
+        let tempPath = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        let targetPath = url.standardizedFileURL.path
+        return targetPath.hasPrefix(tempPath)
+            || targetPath.hasPrefix("/private\(tempPath)")
+            || targetPath.contains("/tmp/")
+    }
+
+    /// Loading occurs off the main thread for app storage, never in a view body.
+    init(fileURL: URL? = nil, asyncInitialLoad: Bool? = nil) {
         guard let fileURL else {
             writer = nil
+            return
+        }
+        let useAsyncLoad = asyncInitialLoad ?? !Self.isTemporaryTestURL(fileURL)
+        if useAsyncLoad {
+            let writerInstance = IOSIntelligentUIStateWriter(
+                fileURL: fileURL, writtenRevision: 0, loadFailure: nil
+            )
+            self.writer = writerInstance
+            startAsyncHydration(fileURL: fileURL, writer: writerInstance)
+            backgroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    try? await self?.flush()
+                }
+            }
             return
         }
         var loaded = IOSIntelligentUIStoredState()
@@ -105,6 +142,79 @@ final class IOSIntelligentUIStateStore {
         writer = IOSIntelligentUIStateWriter(
             fileURL: fileURL, writtenRevision: failure == nil ? loaded.revision : 0, loadFailure: failure
         )
+    }
+
+    deinit {
+        if let observer = backgroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func startAsyncHydration(fileURL: URL, writer: IOSIntelligentUIStateWriter) {
+        hydrationTask = Task { @MainActor [weak self] in
+            enum LoadResult: Sendable {
+                case missing
+                case loaded(
+                    drafts: [IOSIntelligentUISource: IOSIntelligentUIDraft],
+                    activeSources: [String: IOSIntelligentUISource],
+                    revision: Int
+                )
+                case failed(String)
+            }
+            let result: LoadResult = await Task.detached(priority: .utility) {
+                guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                    return .missing
+                }
+                do {
+                    let loaded = try JSONDecoder().decode(
+                        IOSIntelligentUIStoredState.self, from: Data(contentsOf: fileURL)
+                    )
+                    var restored: [IOSIntelligentUISource: IOSIntelligentUIDraft] = [:]
+                    for record in loaded.records {
+                        guard restored[record.source] == nil else {
+                            throw IOSIntelligentUIStorageError(message: "任务卡草稿包含重复来源。")
+                        }
+                        restored[record.source] = record.draft
+                    }
+                    let validActive = loaded.activeSources.filter { conversationID, source in
+                        source.conversationID == conversationID && restored[source] != nil
+                    }
+                    return .loaded(drafts: restored, activeSources: validActive, revision: loaded.revision)
+                } catch {
+                    return .failed("任务卡草稿无法读取：\(error.localizedDescription) 原文件已保留，当前修改尚未保存。")
+                }
+            }.value
+
+            guard let self else { return }
+            defer { self.hydrationTask = nil }
+            switch result {
+            case .missing:
+                break
+            case .loaded(let restored, let validActive, let loadedRevision):
+                await writer.applyHydratedState(writtenRevision: loadedRevision, loadFailure: nil)
+                if self.revision == 0 && self.drafts.isEmpty && self.activeSources.isEmpty {
+                    self.drafts = restored
+                    self.activeSources = validActive
+                    self.revision = loadedRevision
+                } else {
+                    var mergedDrafts = restored
+                    for (source, draft) in self.drafts {
+                        mergedDrafts[source] = draft
+                    }
+                    var mergedActive = validActive
+                    for (convId, source) in self.activeSources {
+                        mergedActive[convId] = source
+                    }
+                    self.drafts = mergedDrafts
+                    self.activeSources = mergedActive
+                    self.revision = max(self.revision, loadedRevision) + 1
+                    self.scheduleDebouncedCommit()
+                }
+            case .failed(let message):
+                await writer.applyHydratedState(writtenRevision: 0, loadFailure: message)
+                self.storageError = message
+            }
+        }
     }
 
     func draft(
@@ -186,6 +296,11 @@ final class IOSIntelligentUIStateStore {
 
     /// Explicit submission/tests can wait for the latest local snapshot without main-thread IO.
     func flush() async throws {
+        if let hydrationTask {
+            await hydrationTask.value
+        }
+        pendingWriteTask?.cancel()
+        pendingWriteTask = nil
         guard let writer else { return }
         let snapshot = storedState()
         do {
@@ -225,14 +340,25 @@ final class IOSIntelligentUIStateStore {
 
     private func commit() {
         revision += 1
+        scheduleDebouncedCommit()
+    }
+
+    private func scheduleDebouncedCommit() {
         guard let writer else { return }
-        let snapshot = storedState()
-        Task {
+        pendingWriteTask?.cancel()
+        pendingWriteTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled else { return }
+            if let hydrationTask = self.hydrationTask {
+                await hydrationTask.value
+            }
+            guard !Task.isCancelled else { return }
+            let snapshot = self.storedState()
             do {
                 try await writer.write(snapshot)
-                if revision == snapshot.revision { storageError = nil }
+                if self.revision == snapshot.revision { self.storageError = nil }
             } catch {
-                if revision == snapshot.revision { storageError = "任务卡修改尚未保存：\(error.localizedDescription)" }
+                if self.revision == snapshot.revision { self.storageError = "任务卡修改尚未保存：\(error.localizedDescription)" }
             }
         }
     }

@@ -745,6 +745,161 @@ extension MacGatewayStore {
         return .ready(modelSummary: targetSlot.connection?.name)
     }
 
+    private struct AsyncPayloadHydrationResult: @unchecked Sendable {
+        let tasks: [MacGatewayCloudTaskRecord]
+        let tasksNeedPersist: Bool
+        let dialogueNeedsMainThreadJournalLoad: Bool
+        let envelope: MacGatewayCloudDialoguePersistedEnvelope?
+        let normalizedEnvelope: MacGatewayCloudDialoguePersistedEnvelope?
+        let encodedBytes: Int
+        let dialogueError: String?
+    }
+
+    func scheduleAsyncPersistedPayloadHydration(for connection: MacGatewayConnection) {
+        initialPayloadHydrationTask?.cancel()
+        hasHydratedInitialPayloads = false
+        let (epoch, identity) = persistenceCoordinator.snapshot()
+        let coordinator = persistenceCoordinator
+        let tasksKey = tasksStorageKey
+        let dialogueKey = dialogueStorageKey
+        let snapshotURL = dialogueFiles?.snapshot.url
+        let journalURL = dialogueFiles?.journalURL
+        let hasDialogueFiles = dialogueFiles != nil
+        nonisolated(unsafe) let targetDefaults = defaults
+
+        initialPayloadHydrationTask = Task { @MainActor [weak self] in
+            let result: AsyncPayloadHydrationResult = await Task.detached(priority: .userInitiated) {
+                // 1. Decode persisted cloud tasks off MainActor.
+                var hydratedTasks: [MacGatewayCloudTaskRecord] = []
+                var tasksNeedPersist = false
+                if let taskData = targetDefaults.data(forKey: tasksKey),
+                   let decoded = try? JSONDecoder().decode([MacGatewayCloudTaskRecord].self, from: taskData) {
+                    let filtered = decoded.filter {
+                        $0.deviceId == connection.deviceId && $0.gatewayId == connection.gatewayId
+                    }
+                    hydratedTasks = filtered
+                    tasksNeedPersist = filtered.count != decoded.count
+                }
+
+                // 2. Decode dialogue snapshot + run 10-regex redaction off MainActor.
+                if let journalURL, FileManager.default.fileExists(atPath: journalURL.path) {
+                    return AsyncPayloadHydrationResult(
+                        tasks: hydratedTasks,
+                        tasksNeedPersist: tasksNeedPersist,
+                        dialogueNeedsMainThreadJournalLoad: true,
+                        envelope: nil,
+                        normalizedEnvelope: nil,
+                        encodedBytes: 0,
+                        dialogueError: nil
+                    )
+                }
+
+                let decoder = JSONDecoder()
+                var restoredEnvelope: MacGatewayCloudDialoguePersistedEnvelope?
+                var restoredSize = 0
+                var dialogueError: String?
+
+                if hasDialogueFiles, let snapshotURL {
+                    do {
+                        if FileManager.default.fileExists(atPath: snapshotURL.path) {
+                            let data = try Data(contentsOf: snapshotURL)
+                            let candidate = try decoder.decode(MacGatewayCloudDialoguePersistedEnvelope.self, from: data)
+                            if candidate.gatewayId == connection.gatewayId && candidate.deviceId == connection.deviceId {
+                                restoredEnvelope = candidate
+                                restoredSize = data.count
+                            } else {
+                                try? FileManager.default.removeItem(at: snapshotURL)
+                            }
+                        }
+                        if let legacy = targetDefaults.data(forKey: dialogueKey),
+                           let candidate = try? decoder.decode(MacGatewayCloudDialoguePersistedEnvelope.self, from: legacy),
+                           candidate.gatewayId == connection.gatewayId && candidate.deviceId == connection.deviceId {
+                            if restoredEnvelope == nil {
+                                restoredEnvelope = candidate
+                                restoredSize = legacy.count
+                                if (try? DebouncedSnapshotFile.write(legacy, to: snapshotURL)) != nil {
+                                    targetDefaults.removeObject(forKey: dialogueKey)
+                                }
+                            } else {
+                                targetDefaults.removeObject(forKey: dialogueKey)
+                            }
+                        }
+                    } catch {
+                        dialogueError = error.localizedDescription
+                    }
+                } else if let data = targetDefaults.data(forKey: dialogueKey),
+                          let saved = try? decoder.decode(MacGatewayCloudDialoguePersistedEnvelope.self, from: data),
+                          saved.gatewayId == connection.gatewayId, saved.deviceId == connection.deviceId {
+                    restoredEnvelope = saved
+                    restoredSize = data.count
+                }
+
+                let normalized = restoredEnvelope.map { Self.redactedEnvelopeForPersistence($0) }
+                return AsyncPayloadHydrationResult(
+                    tasks: hydratedTasks,
+                    tasksNeedPersist: tasksNeedPersist,
+                    dialogueNeedsMainThreadJournalLoad: false,
+                    envelope: restoredEnvelope,
+                    normalizedEnvelope: normalized,
+                    encodedBytes: restoredSize,
+                    dialogueError: dialogueError
+                )
+            }.value
+
+            guard let self else { return }
+            defer {
+                self.hasHydratedInitialPayloads = true
+                self.initialPayloadHydrationTask = nil
+            }
+            guard !Task.isCancelled,
+                  coordinator.canCommit(epoch: epoch, identity: identity),
+                  self.connection?.gatewayId == connection.gatewayId,
+                  self.connection?.deviceId == connection.deviceId else { return }
+
+            if self.cloudTasks.isEmpty {
+                self.cloudTasks = result.tasks
+                if result.tasksNeedPersist {
+                    self.persistCloudTasks(result.tasks)
+                }
+            }
+
+            if result.dialogueNeedsMainThreadJournalLoad {
+                self.loadPersistedCloudDialogueState()
+                return
+            }
+
+            if let errorText = result.dialogueError {
+                self.resetCloudDialogueMemoryState()
+                self.cloudDialogueLastError = errorText
+                return
+            }
+
+            guard let envelope = result.envelope, let normalized = result.normalizedEnvelope else {
+                return
+            }
+
+            // If live events/submissions arrived before background hydration completed, avoid clobbering them.
+            guard self.cloudDialogueEvents.isEmpty,
+                  self.cloudDialogueSubmissions.isEmpty,
+                  self.cloudDialogueProgressByWorkItem.isEmpty else { return }
+
+            self.applyLoadedCloudDialogueState(
+                envelope: envelope,
+                normalized: normalized,
+                size: result.encodedBytes
+            )
+        }
+    }
+
+    func awaitInitialPayloadHydrationIfNeeded() async {
+        if let task = initialPayloadHydrationTask {
+            await task.value
+        }
+        if let macSlot {
+            await macSlot.awaitInitialPayloadHydrationIfNeeded()
+        }
+    }
+
     func loadPersistedCloudDialogueState() {
         let storageKey = dialogueStorageKey
         guard let connection else {
@@ -775,6 +930,14 @@ extension MacGatewayStore {
             return
         }
         let normalized = Self.redactedEnvelopeForPersistence(envelope)
+        applyLoadedCloudDialogueState(envelope: envelope, normalized: normalized, size: size)
+    }
+
+    private func applyLoadedCloudDialogueState(
+        envelope: MacGatewayCloudDialoguePersistedEnvelope,
+        normalized: MacGatewayCloudDialoguePersistedEnvelope,
+        size: Int
+    ) {
         cloudDialogueEncodedBytes = size
         Self.recordCloudDialogueSizeDiagnostic(byteCount: size)
         isCloudMainDialogueSelected = normalized.isCloudMainDialogueSelected
@@ -797,6 +960,7 @@ extension MacGatewayStore {
         let restoredDismissed = normalized.dismissedUnifiedMacRunIds ?? []
         dismissedUnifiedMacRunIdOrder = restoredDismissed
         dismissedUnifiedMacRunIds = Set(restoredDismissed)
+        rebuildScopedDelegatedConversationIds()
         let didTrimWindow = trimCloudDialogueMemoryWindowIfNeeded()
         for event in cloudDialogueEvents { updateCloudSuggestionTrigger(event) }
         if normalized != envelope || didTrimWindow {
@@ -1282,6 +1446,7 @@ extension MacGatewayStore {
         cloudDialogueFollowups = []
         cloudDialogueProgressByWorkItem = [:]
         cloudDialogueSubmissions = []
+        scopedDelegatedConversationIds.removeAll()
         writtenBackDelegationKeys.removeAll()
         retryDelegatedResults.removeAll()
         cloudDialogueInitialHistoryThroughSeq = nil

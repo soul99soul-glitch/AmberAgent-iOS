@@ -616,7 +616,7 @@ enum AmberAnimatedImageDecoder {
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: clampedPixels,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: true,
         ]
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else {
             return nil
@@ -705,7 +705,7 @@ actor AmberPersonaMotionFrameCache {
 
     func metadata(for url: URL, maxPixelSize: Int) -> AmberAnimatedImageMetadata? {
         guard !Task.isCancelled else { return nil }
-        let clampedPixels = max(160, min(maxPixelSize, 240))
+        let clampedPixels = max(96, min(maxPixelSize, 240))
         let key = CacheKey(url: url, maxPixelSize: clampedPixels)
         if let entry = entries[key] {
             touchLRU(key)
@@ -724,7 +724,7 @@ actor AmberPersonaMotionFrameCache {
 
     func frame(for url: URL, at index: Int, maxPixelSize: Int) -> UIImage? {
         guard !Task.isCancelled else { return nil }
-        let clampedPixels = max(160, min(maxPixelSize, 240))
+        let clampedPixels = max(96, min(maxPixelSize, 240))
         let key = CacheKey(url: url, maxPixelSize: clampedPixels)
         guard let entry = entries[key] else {
             guard metadata(for: url, maxPixelSize: clampedPixels) != nil,
@@ -832,11 +832,15 @@ struct AmberPersonaMotionAvatarView: View {
         let idlePreviewToken: Int
     }
 
+    static func targetPixelSize(diameter: CGFloat, displayScale: CGFloat) -> Int {
+        max(96, min(Int(ceil(diameter * displayScale)), 240))
+    }
+
     var body: some View {
         let hardPaused = isPaused || scenePhase != .active
         let paused = hardPaused || isScrollPaused
         let imageDiameter = max(1, diameter - 2)
-        let targetPixels = max(160, min(Int(ceil(diameter * displayScale)), 240))
+        let targetPixels = Self.targetPixelSize(diameter: diameter, displayScale: displayScale)
         let playback = PlaybackKey(
             url: url,
             slot: resolvedSlot,

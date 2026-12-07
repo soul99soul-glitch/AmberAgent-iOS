@@ -5,10 +5,23 @@ struct AmberAgentApp: App {
     @UIApplicationDelegateAdaptor(AmberAppDelegate.self) private var appDelegate
     @State private var settingsStore = SettingsStore()
 
+    static let perfFlightLaunchArgument = "-amber-perf-flight"
+    static let perfFlightDefaultsKey = "app.amber.debug.perfFlightEnabled"
+
+    static func shouldStartPerfFlightRecorder(
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        userDefaults: UserDefaults = .standard
+    ) -> Bool {
+        arguments.contains(perfFlightLaunchArgument)
+            || userDefaults.bool(forKey: perfFlightDefaultsKey)
+    }
+
     init() {
         #if DEBUG
-        ChatRenderProbe.enabled = true
-        AmberLivePerfFlightRecorder.shared.start()
+        if Self.shouldStartPerfFlightRecorder() {
+            ChatRenderProbe.enabled = true
+            AmberLivePerfFlightRecorder.shared.start()
+        }
         #endif
         IOSAppLanguagePreference.normalize()
         // Explicit device acceptance uses the normal new-conversation/model/tool path.

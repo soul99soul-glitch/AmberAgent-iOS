@@ -132,7 +132,7 @@ final class MacGatewayPersistenceCoordinator: @unchecked Sendable {
 @MainActor
 @Observable
 final class MacGatewayStore {
-    static let shared = MacGatewayStore()
+    static let shared = MacGatewayStore(deferPersistedPayloadHydration: true)
 
     struct Notice: Equatable {
         var text: String
@@ -533,6 +533,12 @@ final class MacGatewayStore {
     @ObservationIgnored var onDismissedProactiveSignalIdsReceived: (@MainActor ([String]) -> Void)?
     @ObservationIgnored let dialogueFiles: MacGatewayDialogueFiles?
     @ObservationIgnored let persistenceCoordinator = MacGatewayPersistenceCoordinator()
+    @ObservationIgnored let deferPersistedPayloadHydration: Bool
+    @ObservationIgnored var initialPayloadHydrationTask: Task<Void, Never>?
+    @ObservationIgnored var hasHydratedInitialPayloads = false
+    @ObservationIgnored var scopedDialogueHistories: [ObjectIdentifier: WeakScopedDialogueHistoryBox] = [:]
+    var scopedDelegatedConversationIds: Set<String> = []
+    var crossDeviceEventStreamReconnectRevision: Int = 0
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let biometricAuthenticator: any MacGatewayBiometricAuthenticating
     @ObservationIgnored let isApplicationForeground: @MainActor () -> Bool
@@ -549,10 +555,12 @@ final class MacGatewayStore {
         isApplicationInBackground: (@MainActor () -> Bool)? = nil,
         endpointRole: MacGatewayEndpointRole = .cloud,
         isChildSlot: Bool = false,
+        deferPersistedPayloadHydration: Bool = false,
         loadToken: @escaping @Sendable (String) -> String? = { IOSCredentialSideTable.load(key: $0) },
         saveToken: @escaping @Sendable (String, String) -> Bool = { IOSCredentialSideTable.store(key: $0, value: $1) },
         deleteToken: @escaping @Sendable (String) -> Void = { IOSCredentialSideTable.delete(key: $0) }
     ) {
+        self.deferPersistedPayloadHydration = deferPersistedPayloadHydration
         let resolvedForeground: @MainActor () -> Bool = isApplicationForeground ?? { @MainActor in UIApplication.shared.applicationState == .active }
         let resolvedBackground: @MainActor () -> Bool = isApplicationInBackground ?? (
             isApplicationForeground != nil
@@ -617,6 +625,7 @@ final class MacGatewayStore {
                 isApplicationInBackground: resolvedBackground,
                 endpointRole: .mac,
                 isChildSlot: true,
+                deferPersistedPayloadHydration: deferPersistedPayloadHydration,
                 loadToken: loadToken,
                 saveToken: saveToken,
                 deleteToken: deleteToken
@@ -662,8 +671,13 @@ final class MacGatewayStore {
             if endpointRole == .cloud, let client {
                 deviceToolLoop.attach(transport: client)
             }
-            loadPersistedCloudTasks()
-            loadPersistedCloudDialogueState()
+            if deferPersistedPayloadHydration {
+                scheduleAsyncPersistedPayloadHydration(for: saved)
+            } else {
+                hasHydratedInitialPayloads = true
+                loadPersistedCloudTasks()
+                loadPersistedCloudDialogueState()
+            }
             return
         }
         // Fallback if migration could not write the new Keychain key: keep the legacy pairing alive in memory.
@@ -678,10 +692,16 @@ final class MacGatewayStore {
             if endpointRole == .cloud, let client {
                 deviceToolLoop.attach(transport: client)
             }
-            loadPersistedCloudTasks()
-            loadPersistedCloudDialogueState()
+            if deferPersistedPayloadHydration {
+                scheduleAsyncPersistedPayloadHydration(for: legacySaved)
+            } else {
+                hasHydratedInitialPayloads = true
+                loadPersistedCloudTasks()
+                loadPersistedCloudDialogueState()
+            }
             return
         }
+        hasHydratedInitialPayloads = true
         persistenceCoordinator.advance(connection: nil)
     }
 

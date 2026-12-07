@@ -190,13 +190,18 @@ struct IOSToolCallRecoveryPlan: Equatable {
 enum IOSRunRecovery {
     static func recoverPendingApprovalDescriptors(
         excludingRunIds: Set<String> = [],
-        runStore: IOSDurableRunStore = IOSDurableRunStore()
+        runStore: IOSDurableRunStore = IOSDurableRunStore(),
+        preloadedRuns: [IOSDurableRunStore.Snapshot]? = nil
     ) async -> [IOSPendingApprovalRecoveryDescriptor]? {
         let runs: [IOSDurableRunStore.Snapshot]
-        do {
-            runs = try await runStore.recoverableRuns()
-        } catch {
-            return nil
+        if let preloadedRuns {
+            runs = preloadedRuns
+        } else {
+            do {
+                runs = try await runStore.recoverableRuns()
+            } catch {
+                return nil
+            }
         }
         return runs.compactMap { run -> IOSPendingApprovalRecoveryDescriptor? in
             guard run.status == .awaitingPermission,
@@ -236,9 +241,17 @@ enum IOSRunRecovery {
         excludingRunIds: Set<String> = [],
         reason: String = "process_killed",
         now: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
-        runStore: IOSDurableRunStore = IOSDurableRunStore()
+        runStore: IOSDurableRunStore = IOSDurableRunStore(),
+        preloadedRuns: [IOSDurableRunStore.Snapshot]? = nil
     ) async -> Int {
-        guard let runs = try? await runStore.recoverableRuns() else { return 0 }
+        let runs: [IOSDurableRunStore.Snapshot]
+        if let preloadedRuns {
+            runs = preloadedRuns
+        } else if let fetched = try? await runStore.recoverableRuns() {
+            runs = fetched
+        } else {
+            return 0
+        }
         var transitioned = 0
         for run in runs where
             (candidateRunIds == nil || candidateRunIds?.contains(run.runId) == true) &&
@@ -269,9 +282,17 @@ enum IOSRunRecovery {
     static func unfinishedRunConversationPairs(
         candidateRunIds: Set<String>? = nil,
         excludingRunIds: Set<String> = [],
-        runStore: IOSDurableRunStore = IOSDurableRunStore()
+        runStore: IOSDurableRunStore = IOSDurableRunStore(),
+        preloadedRuns: [IOSDurableRunStore.Snapshot]? = nil
     ) async -> [(runId: String, conversationId: String)]? {
-        guard let runs = try? await runStore.recoverableRuns() else { return nil }
+        let runs: [IOSDurableRunStore.Snapshot]
+        if let preloadedRuns {
+            runs = preloadedRuns
+        } else if let fetched = try? await runStore.recoverableRuns() {
+            runs = fetched
+        } else {
+            return nil
+        }
         return runs.compactMap { run -> (runId: String, conversationId: String)? in
             guard (candidateRunIds == nil || candidateRunIds?.contains(run.runId) == true),
                   !excludingRunIds.contains(run.runId),

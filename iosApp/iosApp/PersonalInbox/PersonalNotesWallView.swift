@@ -869,7 +869,7 @@ private struct NoteAuthorAvatarView: View {
 
     var body: some View {
         if isMainPersona {
-            AmberAgentPersonaMedallionView(mood: .idle, diameter: size)
+            AmberAgentPersonaMedallionView(mood: .idle, diameter: size, reduceMotionOverride: true)
         } else {
             ZStack {
                 Circle()

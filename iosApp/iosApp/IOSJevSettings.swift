@@ -697,7 +697,8 @@ struct IOSJevSettings: Codable, Equatable, Sendable {
 // MARK: - Metrics store（上限 7 天 / 5 MiB，可清除）
 
 enum IOSJevMetricsStore {
-    private static let key = "app.amber.ios.jevMetrics.v1"
+    private static let legacyDefaultsKey = "app.amber.ios.jevMetrics.v1"
+    private static let storageFileName = "jev-metrics.v1.json"
     private static let maxAgeSeconds: TimeInterval = 7 * 24 * 60 * 60
     private static let maxBytes = 5 * 1_024 * 1_024
     private static let maxCount = 2_000
@@ -705,6 +706,11 @@ enum IOSJevMetricsStore {
     private static let flushCount = 50
 
     private static var defaults: UserDefaults { .standard }
+    private static let ioQueue = DispatchQueue(label: "app.amber.ios.jev-metrics-io", qos: .utility)
+
+    static var storageFileURL: URL {
+        URL.applicationSupportDirectory.appendingPathComponent(storageFileName, isDirectory: false)
+    }
 
     /// load→append→set 的读改写必须原子，否则并发 shadow 判断互相覆盖丢记录。
     private static let lock = NSLock()
@@ -712,15 +718,19 @@ enum IOSJevMetricsStore {
     nonisolated(unsafe) private static var unflushedCount = 0
     nonisolated(unsafe) private static var pendingFlush: DispatchWorkItem?
     nonisolated(unsafe) private static var isInBackground = false
+    nonisolated(unsafe) private static var lastFlushRanOnMainThreadForTesting: Bool?
     nonisolated(unsafe) private static let backgroundObserver: NSObjectProtocol = NotificationCenter.default.addObserver(
         forName: UIApplication.didEnterBackgroundNotification,
         object: nil,
         queue: nil
     ) { _ in
         lock.lock()
-        defer { lock.unlock() }
         isInBackground = true
-        flushLocked()
+        let snapshot = takeFlushSnapshotLocked()
+        lock.unlock()
+        if let snapshot {
+            writeSnapshotToDisk(snapshot)
+        }
     }
     nonisolated(unsafe) private static let foregroundObserver: NSObjectProtocol = NotificationCenter.default.addObserver(
         forName: UIApplication.willEnterForegroundNotification,
@@ -732,6 +742,12 @@ enum IOSJevMetricsStore {
         isInBackground = false
     }
 
+    static var lastFlushRanOnMainThread: Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastFlushRanOnMainThreadForTesting
+    }
+
     /// 协调器创建时即注册，确保在首条 late 指标出现前已接收后台通知。
     static func startObservingLifecycle() {
         _ = backgroundObserver
@@ -741,9 +757,14 @@ enum IOSJevMetricsStore {
     static func setApplicationBackgroundState(_ background: Bool) {
         startObservingLifecycle()
         lock.lock()
-        defer { lock.unlock() }
         isInBackground = background
-        if background { flushLocked() }
+        let snapshot = background ? takeFlushSnapshotLocked() : nil
+        lock.unlock()
+        if let snapshot {
+            ioQueue.async {
+                writeSnapshotToDisk(snapshot)
+            }
+        }
     }
 
     static func load(now: Date = Date()) -> [IOSJevMetricsRecord] {
@@ -756,9 +777,22 @@ enum IOSJevMetricsStore {
 
     private static func loadLocked(now: Date) -> [IOSJevMetricsRecord] {
         if memoryRecords == nil {
-            if let data = defaults.data(forKey: key),
+            let fileURL = storageFileURL
+            if FileManager.default.fileExists(atPath: fileURL.path),
+               let data = try? Data(contentsOf: fileURL),
                let records = try? JSONDecoder().decode([IOSJevMetricsRecord].self, from: data) {
                 memoryRecords = records
+                if defaults.object(forKey: legacyDefaultsKey) != nil {
+                    defaults.removeObject(forKey: legacyDefaultsKey)
+                }
+            } else if let legacyData = defaults.data(forKey: legacyDefaultsKey),
+                      let records = try? JSONDecoder().decode([IOSJevMetricsRecord].self, from: legacyData) {
+                // One-time migration out of UserDefaults.standard to stop polluting cfprefsd.
+                memoryRecords = records
+                defaults.removeObject(forKey: legacyDefaultsKey)
+                ioQueue.async {
+                    writeSnapshotToDisk(records)
+                }
             } else {
                 memoryRecords = []
             }
@@ -771,7 +805,6 @@ enum IOSJevMetricsStore {
         _ = backgroundObserver
         _ = foregroundObserver
         lock.lock()
-        defer { lock.unlock() }
         var records = loadLocked(now: now)
         records.append(record)
         records = records.filter { $0.timestamp >= now.addingTimeInterval(-maxAgeSeconds) }
@@ -780,34 +813,78 @@ enum IOSJevMetricsStore {
         }
         memoryRecords = records
         unflushedCount += 1
+        let immediateSnapshot: [IOSJevMetricsRecord]?
         if isInBackground || unflushedCount >= flushCount {
-            flushLocked()
-        } else if pendingFlush == nil {
-            let item = DispatchWorkItem { flush() }
-            pendingFlush = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + flushInterval, execute: item)
+            immediateSnapshot = takeFlushSnapshotLocked()
+        } else {
+            immediateSnapshot = nil
+            if pendingFlush == nil {
+                let item = DispatchWorkItem { flushAsyncOnIOQueue() }
+                pendingFlush = item
+                ioQueue.asyncAfter(deadline: .now() + flushInterval, execute: item)
+            }
+        }
+        lock.unlock()
+        if let immediateSnapshot {
+            ioQueue.async {
+                writeSnapshotToDisk(immediateSnapshot)
+            }
         }
     }
 
+    /// Synchronously drains pending writes on the dedicated background I/O queue (never writes to UserDefaults).
     static func flush() {
         lock.lock()
-        defer { lock.unlock() }
-        flushLocked()
+        let snapshot = takeFlushSnapshotLocked()
+        lock.unlock()
+        ioQueue.sync {
+            if let snapshot {
+                writeSnapshotToDisk(snapshot)
+            }
+        }
     }
 
-    private static func flushLocked() {
+    private static func flushAsyncOnIOQueue() {
+        lock.lock()
+        let snapshot = takeFlushSnapshotLocked()
+        lock.unlock()
+        if let snapshot {
+            writeSnapshotToDisk(snapshot)
+        }
+    }
+
+    private static func takeFlushSnapshotLocked() -> [IOSJevMetricsRecord]? {
         pendingFlush?.cancel()
         pendingFlush = nil
-        guard unflushedCount > 0, var records = memoryRecords else { return }
-        var data = try? JSONEncoder().encode(records)
+        guard unflushedCount > 0, let records = memoryRecords else { return nil }
+        unflushedCount = 0
+        return records
+    }
+
+    private static func writeSnapshotToDisk(_ initialRecords: [IOSJevMetricsRecord]) {
+        var records = initialRecords
+        let encoder = JSONEncoder()
+        var data = try? encoder.encode(records)
         while let bytes = data, bytes.count > maxBytes, records.count > 1 {
             records.removeFirst(max(1, records.count / 2))
-            data = try? JSONEncoder().encode(records)
+            data = try? encoder.encode(records)
         }
-        if let data, data.count <= maxBytes {
-            memoryRecords = records
-            defaults.set(data, forKey: key)
-            unflushedCount = 0
+        guard let data, data.count <= maxBytes else { return }
+        let url = storageFileURL
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try data.write(to: url, options: [.atomic])
+            lock.lock()
+            lastFlushRanOnMainThreadForTesting = Thread.isMainThread
+            if memoryRecords?.count == initialRecords.count, records.count < initialRecords.count {
+                memoryRecords = records
+            }
+            lock.unlock()
+        } catch {
+            // Non-fatal telemetry write failure; keep memory buffer intact.
         }
     }
 
@@ -815,12 +892,17 @@ enum IOSJevMetricsStore {
         _ = backgroundObserver
         _ = foregroundObserver
         lock.lock()
-        defer { lock.unlock() }
         pendingFlush?.cancel()
         pendingFlush = nil
         memoryRecords = []
         unflushedCount = 0
-        defaults.removeObject(forKey: key)
+        lastFlushRanOnMainThreadForTesting = nil
+        lock.unlock()
+        defaults.removeObject(forKey: legacyDefaultsKey)
+        let url = storageFileURL
+        ioQueue.sync {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     struct UseCaseSummary: Equatable {

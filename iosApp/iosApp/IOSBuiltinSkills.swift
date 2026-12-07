@@ -17,6 +17,64 @@ enum IOSBuiltinSkills {
     /// 有出厂备份、可「恢复出厂」的技能名（必需 + 可选）。
     static var factorySeedNames: [String] { requiredNames + optionalSeedNames }
 
+    static let lastSeededBundleVersionKey = "app.amber.ios.builtinSkills.lastSeededBundleVersion"
+
+    static func currentBundleVersion() -> String {
+        let shortVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
+        let buildVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? ""
+        let combined = "\(shortVersion):\(buildVersion)"
+        return combined == ":" ? "unknown" : combined
+    }
+
+    /// Cold-start background seeding gated by `CFBundleVersion` cache key.
+    /// Short-circuits with zero disk I/O when this build has already seeded built-in skills.
+    @MainActor
+    @discardableResult
+    static func seedIfNeededOnStartup(
+        into store: IOSSkillFileStore = IOSSkillFileStore(),
+        enableWith settings: IOSSharedSettingsStore? = nil,
+        bundleVersion: String? = nil,
+        userDefaults: UserDefaults = .standard
+    ) async -> Bool {
+        let resolvedVersion = bundleVersion ?? currentBundleVersion()
+        if resolvedVersion != "unknown",
+           userDefaults.string(forKey: lastSeededBundleVersionKey) == resolvedVersion {
+            return false
+        }
+        let baseDirectory = store.skillsDirectory.deletingLastPathComponent()
+        let removedDeprecated: [String] = await Task.detached(priority: .utility) {
+            let backgroundStore = IOSSkillFileStore(baseDirectory: baseDirectory)
+            let existing = Set(backgroundStore.listSkillDirNames())
+            var removed: [String] = []
+            for name in deprecatedSeedNames where existing.contains(name) {
+                try? backgroundStore.deleteSkill(dirName: name)
+                removed.append(name)
+            }
+            for name in requiredNames {
+                _ = seedOrRefresh(name: name, existing: existing, into: backgroundStore)
+            }
+            for name in optionalSeedNames {
+                if isOptionalSeedRemoved(name, store: backgroundStore) { continue }
+                _ = seedOrRefresh(name: name, existing: existing, into: backgroundStore)
+            }
+            return removed
+        }.value
+
+        if let settings {
+            for name in removedDeprecated {
+                settings.setSkillEnabled(name: name, enabled: false)
+                settings.removeSkillFromAllAssistants(name: name)
+            }
+            for name in requiredNames {
+                settings.setSkillEnabled(name: name, enabled: true)
+            }
+        }
+        if resolvedVersion != "unknown" {
+            userDefaults.set(resolvedVersion, forKey: lastSeededBundleVersionKey)
+        }
+        return true
+    }
+
     @discardableResult
     static func installIfMissing(
         into store: IOSSkillFileStore = IOSSkillFileStore(),

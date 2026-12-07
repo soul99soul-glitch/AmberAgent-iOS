@@ -133,7 +133,7 @@ enum AmberPersonaImageGenerationRoute: Equatable, Sendable {
 final class AmberPersonaStore {
     private(set) static weak var loadedShared: AmberPersonaStore?
     static let shared: AmberPersonaStore = {
-        let store = AmberPersonaStore()
+        let store = AmberPersonaStore(deferAvatarHydration: true)
         store.onPresetChange = { preset in
             if let id = AgentSoulStore.syncableAvatarPresetId(for: preset) {
                 AgentSoulStore.shared.updateAvatarPresetId(id)
@@ -188,8 +188,16 @@ final class AmberPersonaStore {
     @ObservationIgnored var staticGeneratorOverrideForTesting: ((_ prompt: String, _ sourceImageDataURL: String?) async throws -> UIImage)?
     @ObservationIgnored var spriteSheetGeneratorOverrideForTesting: ((_ prompt: String, _ sourceImageDataURL: String?) async throws -> UIImage)?
     @ObservationIgnored private var activeGenerationTask: Task<Void, Never>?
+    @ObservationIgnored private var avatarHydrationTask: Task<Void, Never>?
+    @ObservationIgnored private var avatarMutationGeneration: UInt64 = 0
     @ObservationIgnored private var referenceImageCache: [String: UIImage] = [:]
     @ObservationIgnored private var motionThumbnailCache: [AmberPersonaMotionSlot: UIImage] = [:]
+
+    nonisolated static let motionThumbnailMaxPixelSize = 160
+
+    nonisolated static func motionSlotThumbnailFileName(for slot: AmberPersonaMotionSlot) -> String {
+        "slot_\(slot.rawValue)_thumb.png"
+    }
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let fileManager: FileManager
@@ -209,7 +217,8 @@ final class AmberPersonaStore {
         userDefaults: UserDefaults = .standard,
         fileManager: FileManager = .default,
         baseDirectory: URL? = nil,
-        motionDirectory: URL? = nil
+        motionDirectory: URL? = nil,
+        deferAvatarHydration: Bool = false
     ) {
         self.defaults = userDefaults
         self.fileManager = fileManager
@@ -240,7 +249,15 @@ final class AmberPersonaStore {
            let decoded = try? JSONDecoder().decode([AmberPersonaReferenceItem].self, from: data) {
             self.referenceItems = decoded
         }
-        reloadAvatarFromDisk()
+        if deferAvatarHydration {
+            startAsyncAvatarHydration()
+        } else {
+            reloadAvatarFromDisk()
+        }
+    }
+
+    func awaitAvatarHydrationIfNeeded() async {
+        await avatarHydrationTask?.value
     }
 
     convenience init(defaults: UserDefaults, storageDirectory: URL) {
@@ -295,7 +312,11 @@ final class AmberPersonaStore {
             return false
         }
         guard CGImageSourceGetStatus(source) == .statusComplete,
-              let thumb = AmberAnimatedImageDecoder.decodeThumbnail(from: source, at: 0, maxPixelSize: 240) else {
+              let thumb = AmberAnimatedImageDecoder.decodeThumbnail(
+                from: source,
+                at: 0,
+                maxPixelSize: Self.motionThumbnailMaxPixelSize
+              ) else {
             lastGenerationError = "无法解码所选动图首帧，请更换文件后重试。"
             return false
         }
@@ -303,6 +324,7 @@ final class AmberPersonaStore {
         let ext = AmberAnimatedImageDecoder.preferredFileExtension(for: source)
         let targetFileName = "slot_\(slot.rawValue)_\(UUID().uuidString).\(ext)"
         let targetURL = motionDirectory.appendingPathComponent(targetFileName)
+        let thumbURL = motionDirectory.appendingPathComponent(Self.motionSlotThumbnailFileName(for: slot))
         let oldRecord = motionSlots[slot]
         var updatedSlots = motionSlots
         updatedSlots[slot] = AmberPersonaMotionSlotRecord(
@@ -318,11 +340,15 @@ final class AmberPersonaStore {
             try fileManager.createDirectory(at: motionDirectory, withIntermediateDirectories: true)
             try data.write(to: targetURL, options: .atomic)
             try persistMotionSlotsManifest(updatedSlots)
+            if let pngData = thumb.pngData() {
+                try? pngData.write(to: thumbURL, options: .atomic)
+            }
         } catch {
             try? fileManager.removeItem(at: targetURL)
             lastGenerationError = "保存状态头像失败：\(error.localizedDescription)"
             return false
         }
+        avatarMutationGeneration &+= 1
         motionSlots = updatedSlots
         motionThumbnailCache[slot] = thumb
         if let oldRecord {
@@ -355,10 +381,13 @@ final class AmberPersonaStore {
             lastGenerationError = "清除状态头像失败：\(error.localizedDescription)"
             return
         }
+        avatarMutationGeneration &+= 1
         motionSlots = updatedSlots
         motionThumbnailCache.removeValue(forKey: slot)
         let removedURL = motionDirectory.appendingPathComponent(record.fileName)
+        let thumbURL = motionDirectory.appendingPathComponent(Self.motionSlotThumbnailFileName(for: slot))
         try? fileManager.removeItem(at: removedURL)
+        try? fileManager.removeItem(at: thumbURL)
         Task { await AmberPersonaMotionFrameCache.shared.invalidate(url: removedURL) }
         lastGenerationError = nil
     }
@@ -372,6 +401,7 @@ final class AmberPersonaStore {
             lastGenerationError = "清除状态头像失败：\(error.localizedDescription)"
             return false
         }
+        avatarMutationGeneration &+= 1
         motionSlots.removeAll()
         motionThumbnailCache.removeAll()
         Task { await AmberPersonaMotionFrameCache.shared.clearAll() }
@@ -560,6 +590,7 @@ final class AmberPersonaStore {
 
     /// Immediately persists a static custom avatar (and disables any previous multi-frame animation so the two states remain distinct).
     func saveCustomAvatar(_ image: UIImage) {
+        avatarMutationGeneration &+= 1
         try? fileManager.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
         let downscaled = Self.downscale(image, maxDimension: 512)
         guard let data = downscaled.pngData() else { return }
@@ -972,11 +1003,81 @@ final class AmberPersonaStore {
         pendingSpriteSheetLayout = layout
     }
 
-    private func reloadAvatarFromDisk() {
+    private struct DiskAvatarHydrationPayload: @unchecked Sendable {
+        let customAvatarImage: UIImage?
+        let customAnimationClips: [AmberAgentPersonaMood: [UIImage]]
+        let animationFrameIntervalMs: Int?
+        let hasValidAnimationClips: Bool
+        let motionSlots: [AmberPersonaMotionSlot: AmberPersonaMotionSlotRecord]
+        let motionThumbnails: [AmberPersonaMotionSlot: UIImage]
+    }
+
+    private func startAsyncAvatarHydration() {
+        avatarHydrationTask?.cancel()
+        let baseDir = baseDirectory
+        let motionDir = motionDirectory
+        let startGeneration = avatarMutationGeneration
+        avatarHydrationTask = Task { @MainActor [weak self] in
+            let payload = await Task.detached(priority: .userInitiated) {
+                Self.loadAvatarHydrationPayloadFromDisk(
+                    baseDirectory: baseDir,
+                    motionDirectory: motionDir
+                )
+            }.value
+            guard let self else { return }
+            defer { self.avatarHydrationTask = nil }
+            guard !Task.isCancelled, self.avatarMutationGeneration == startGeneration else { return }
+            if let avatar = payload.customAvatarImage {
+                self.customAvatarImage = avatar
+            }
+            if payload.hasValidAnimationClips {
+                self.customAnimationClips = payload.customAnimationClips
+                if let interval = payload.animationFrameIntervalMs {
+                    self.animationFrameIntervalMs = interval
+                }
+            } else {
+                self.isMultiFrameAnimationActive = false
+            }
+            self.motionThumbnailCache = payload.motionThumbnails
+            self.motionSlots = payload.motionSlots
+        }
+    }
+
+    private nonisolated static func loadMotionThumbnailFromDisk(
+        slot: AmberPersonaMotionSlot,
+        fileURL: URL,
+        motionDirectory: URL
+    ) -> UIImage? {
+        let thumbURL = motionDirectory.appendingPathComponent(motionSlotThumbnailFileName(for: slot))
+        if let thumbData = try? Data(contentsOf: thumbURL),
+           let thumbImage = UIImage(data: thumbData) {
+            return thumbImage.preparingForDisplay() ?? thumbImage
+        }
+        // Legacy slot without pre-rendered PNG thumbnail: decode once off-main-thread and persist PNG sidecar.
+        guard let decoded = AmberAnimatedImageDecoder.decodeFirstFrameThumbnail(
+            from: fileURL,
+            maxPixelSize: motionThumbnailMaxPixelSize
+        ) else {
+            return nil
+        }
+        if let pngData = decoded.pngData() {
+            try? pngData.write(to: thumbURL, options: .atomic)
+        }
+        return decoded
+    }
+
+    private nonisolated static func loadAvatarHydrationPayloadFromDisk(
+        baseDirectory: URL,
+        motionDirectory: URL
+    ) -> DiskAvatarHydrationPayload {
+        var customAvatarImage: UIImage?
         let url = baseDirectory.appendingPathComponent("avatar.png")
         if let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
             customAvatarImage = image.preparingForDisplay() ?? image
         }
+        var customAnimationClips: [AmberAgentPersonaMood: [UIImage]] = [:]
+        var animationFrameIntervalMs: Int?
+        var hasValidAnimationClips = false
         let manifestURL = baseDirectory.appendingPathComponent("animation_manifest.json")
         if let manifestData = try? Data(contentsOf: manifestURL),
            let manifest = try? JSONDecoder().decode(AmberPersonaAnimationManifest.self, from: manifestData) {
@@ -998,38 +1099,64 @@ final class AmberPersonaStore {
                 }
                 customAnimationClips = loadedClips
                 animationFrameIntervalMs = max(300, manifest.frameIntervalMs)
+                hasValidAnimationClips = true
                 if customAvatarImage == nil {
                     customAvatarImage = idleClip.first
                 }
-            } else {
-                isMultiFrameAnimationActive = false
+            }
+        }
+
+        var loadedSlots: [AmberPersonaMotionSlot: AmberPersonaMotionSlotRecord] = [:]
+        var loadedThumbs: [AmberPersonaMotionSlot: UIImage] = [:]
+        let motionManifestURL = motionDirectory.appendingPathComponent("motion_slots_manifest.json")
+        if let data = try? Data(contentsOf: motionManifestURL),
+           let manifest = try? JSONDecoder().decode(AmberPersonaMotionManifest.self, from: data) {
+            for slot in AmberPersonaMotionSlot.allCases {
+                guard let record = manifest.slots[slot.rawValue],
+                      record.slot == slot,
+                      record.fileName.hasPrefix("slot_\(slot.rawValue)"),
+                      !record.fileName.contains("/") else { continue }
+                let fileURL = motionDirectory.appendingPathComponent(record.fileName)
+                guard FileManager.default.fileExists(atPath: fileURL.path),
+                      let thumb = loadMotionThumbnailFromDisk(
+                        slot: slot,
+                        fileURL: fileURL,
+                        motionDirectory: motionDirectory
+                      ) else {
+                    continue
+                }
+                loadedSlots[slot] = record
+                loadedThumbs[slot] = thumb
+            }
+        }
+        return DiskAvatarHydrationPayload(
+            customAvatarImage: customAvatarImage,
+            customAnimationClips: customAnimationClips,
+            animationFrameIntervalMs: animationFrameIntervalMs,
+            hasValidAnimationClips: hasValidAnimationClips,
+            motionSlots: loadedSlots,
+            motionThumbnails: loadedThumbs
+        )
+    }
+
+    private func reloadAvatarFromDisk() {
+        let payload = Self.loadAvatarHydrationPayloadFromDisk(
+            baseDirectory: baseDirectory,
+            motionDirectory: motionDirectory
+        )
+        if let avatar = payload.customAvatarImage {
+            customAvatarImage = avatar
+        }
+        if payload.hasValidAnimationClips {
+            customAnimationClips = payload.customAnimationClips
+            if let interval = payload.animationFrameIntervalMs {
+                animationFrameIntervalMs = interval
             }
         } else {
             isMultiFrameAnimationActive = false
         }
-        reloadMotionSlotsFromDisk()
-    }
-
-    private func reloadMotionSlotsFromDisk() {
-        let manifestURL = motionDirectory.appendingPathComponent("motion_slots_manifest.json")
-        guard let data = try? Data(contentsOf: manifestURL),
-              let manifest = try? JSONDecoder().decode(AmberPersonaMotionManifest.self, from: data) else {
-            return
-        }
-        var loaded: [AmberPersonaMotionSlot: AmberPersonaMotionSlotRecord] = [:]
-        for slot in AmberPersonaMotionSlot.allCases {
-            guard let record = manifest.slots[slot.rawValue],
-                  record.slot == slot,
-                  record.fileName.hasPrefix("slot_\(slot.rawValue)"),
-                  !record.fileName.contains("/") else { continue }
-            let fileURL = motionDirectory.appendingPathComponent(record.fileName)
-            guard let thumb = AmberAnimatedImageDecoder.decodeFirstFrameThumbnail(from: fileURL, maxPixelSize: 240) else {
-                continue
-            }
-            loaded[slot] = record
-            motionThumbnailCache[slot] = thumb
-        }
-        motionSlots = loaded
+        motionThumbnailCache = payload.motionThumbnails
+        motionSlots = payload.motionSlots
     }
 
     private func persistMotionSlotsManifest(_ slots: [AmberPersonaMotionSlot: AmberPersonaMotionSlotRecord]) throws {

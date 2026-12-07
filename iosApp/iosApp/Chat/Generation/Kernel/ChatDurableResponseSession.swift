@@ -24,7 +24,7 @@ final class ChatDurableResponseSession {
         provider = ChatKernelDurableTextProvider(
             onCheckpoint: { [weak host] responseId, sequenceNumber, requestToken in
                 Task { @MainActor in
-                    host?.recordDurableResponseCheckpoint(
+                    await host?.recordDurableResponseCheckpointAsync(
                         runId: runId, responseId: responseId,
                         sequenceNumber: sequenceNumber, requestToken: requestToken
                     )
@@ -36,6 +36,37 @@ final class ChatDurableResponseSession {
                 }
             }
         )
+    }
+
+    func checkpointAsync(
+        responseId: String,
+        sequenceNumber: Int64,
+        handoff source: IOSChatBackgroundHandoff,
+        requestToken: UUID? = nil
+    ) async -> Checkpoint? {
+        if let requestToken, !provider.isCurrentRequest(requestToken) { return nil }
+        var handoff = source
+        let isNew = handoff.responseId != responseId
+            || handoff.responseSequenceNumber == nil
+            || sequenceNumber > (handoff.responseSequenceNumber ?? -1)
+        handoff.mode = .resumeResponse
+        handoff.responseId = responseId
+        handoff.responseSequenceNumber = sequenceNumber
+        // Resume replays from event zero, so sequence-only progress stays with
+        // this live cursor rather than advancing disk beyond its message snapshot.
+        if persistedMode == .resumeResponse, cursor?.responseId == responseId, !checkpointWriteFailed {
+            cursor = (responseId, sequenceNumber)
+            return Checkpoint(handoff: handoff, isNew: isNew)
+        }
+        guard await backgroundCoordinator.checkpointDurableResponseAsync(handoff) else {
+            checkpointWriteFailed = true
+            return nil
+        }
+        if let requestToken, !provider.isCurrentRequest(requestToken) { return nil }
+        cursor = (responseId, sequenceNumber)
+        persistedMode = .resumeResponse
+        checkpointWriteFailed = false
+        return Checkpoint(handoff: handoff, isNew: isNew)
     }
 
     func checkpoint(
@@ -58,7 +89,9 @@ final class ChatDurableResponseSession {
             cursor = (responseId, sequenceNumber)
             return Checkpoint(handoff: handoff, isNew: isNew)
         }
-        guard backgroundCoordinator.checkpointDurableResponse(handoff) else {
+        guard backgroundCoordinator.checkpointDurableResponse(handoff, onBackgroundFailure: { [weak self] _ in
+            self?.checkpointWriteFailed = true
+        }) else {
             checkpointWriteFailed = true
             return nil
         }
@@ -72,7 +105,9 @@ final class ChatDurableResponseSession {
         guard hasPersistedOwner else { return true }
         // Queued cursor callbacks from the completed request cannot reclaim this round.
         provider.invalidateCompletedRequest()
-        guard backgroundCoordinator.checkpointForegroundContinuation(handoff) else {
+        guard backgroundCoordinator.checkpointForegroundContinuation(handoff, onBackgroundFailure: { [weak self] _ in
+            self?.checkpointWriteFailed = true
+        }) else {
             checkpointWriteFailed = true
             return false
         }

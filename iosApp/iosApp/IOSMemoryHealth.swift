@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UIKit
 @preconcurrency import Shared
 
 /// Same four input fields as the UI branch's MemoryHealthCheckSnapshot. Keep
@@ -35,19 +36,126 @@ struct IOSMemoryPendingReview: Identifiable {
 @Observable @MainActor
 final class IOSMemoryHealthStore {
     private let fileURL: URL
+    @ObservationIgnored private let asyncDebouncedWrites: Bool
+    @ObservationIgnored private let snapshotFile: DebouncedSnapshotFile?
+    @ObservationIgnored private var isHydrated: Bool
+    @ObservationIgnored private var hydrationTask: Task<Void, Never>?
+    @ObservationIgnored private var hasPendingWrite = false
+    @ObservationIgnored nonisolated(unsafe) private var backgroundObserver: NSObjectProtocol?
     private(set) var latestPrompt: IOSMemoryPromptUsage?
     private(set) var errorMessage: String?
 
-    init(directory: URL) {
-        fileURL = directory.appendingPathComponent("prompt-usage.json")
+    init(
+        directory: URL,
+        deferInitialLoad: Bool = false,
+        asyncDebouncedWrites: Bool = false
+    ) {
+        let url = directory.appendingPathComponent("prompt-usage.json")
+        self.fileURL = url
+        self.asyncDebouncedWrites = asyncDebouncedWrites
+        if asyncDebouncedWrites {
+            let file = DebouncedSnapshotFile(url: url)
+            file.delay = .milliseconds(400)
+            self.snapshotFile = file
+        } else {
+            self.snapshotFile = nil
+        }
+        self.isHydrated = !deferInitialLoad
+        if !deferInitialLoad {
+            loadFromDiskSynchronously()
+        }
+        if asyncDebouncedWrites {
+            backgroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.flushPendingWritesSync()
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let observer = backgroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func loadFromDiskSynchronously() {
+        isHydrated = true
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
         do { latestPrompt = try JSONDecoder().decode(IOSMemoryPromptUsage.self, from: Data(contentsOf: fileURL)) }
         catch { errorMessage = "注入统计无法读取。" }
     }
 
+    func hydrateAsyncIfNeeded() async {
+        guard !isHydrated else { return }
+        if let existing = hydrationTask {
+            await existing.value
+            return
+        }
+        let url = fileURL
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            let loaded: Result<IOSMemoryPromptUsage?, Error> = await Task.detached(priority: .utility) {
+                guard FileManager.default.fileExists(atPath: url.path) else { return .success(nil) }
+                do {
+                    let data = try Data(contentsOf: url)
+                    return .success(try JSONDecoder().decode(IOSMemoryPromptUsage.self, from: data))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self else { return }
+            defer { self.hydrationTask = nil }
+            guard !self.isHydrated else { return }
+            self.isHydrated = true
+            switch loaded {
+            case .success(let value):
+                if self.latestPrompt == nil {
+                    self.latestPrompt = value
+                }
+            case .failure:
+                self.errorMessage = "注入统计无法读取。"
+            }
+        }
+        hydrationTask = task
+        await task.value
+    }
+
+    func flushPendingWritesSync() {
+        guard hasPendingWrite, let snapshotFile, let latestPrompt else { return }
+        snapshotFile.cancel()
+        hasPendingWrite = false
+        do {
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(latestPrompt).write(to: fileURL, options: .atomic)
+        } catch {
+            errorMessage = "注入统计无法保存。"
+        }
+    }
+
+    func flush() async {
+        if let task = snapshotFile?.pending {
+            await task.value
+        }
+    }
+
     func recordPrompt(residentChars: Int, totalChars: Int) {
         let observation = IOSMemoryPromptUsage(residentChars: residentChars, residentBudget: 1000, totalMemoryPromptChars: totalChars)
         guard observation != latestPrompt else { return }
+        if asyncDebouncedWrites, let snapshotFile {
+            latestPrompt = observation
+            errorMessage = nil
+            hasPendingWrite = true
+            snapshotFile.schedule(encode: {
+                try JSONEncoder().encode(observation)
+            }, didWrite: { [weak self] _ in
+                self?.hasPendingWrite = false
+            })
+            return
+        }
         do {
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(observation).write(to: fileURL, options: .atomic)

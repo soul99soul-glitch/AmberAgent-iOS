@@ -245,6 +245,7 @@ extension MacGatewayStore {
         guard let normalizedConversationId else {
             return .failure(MacGatewayError.server(localized("缺少稳定的会话标识，无法派发给 Mac")))
         }
+        markScopedConversationDelegated(normalizedConversationId)
         if let targetWorkItemId = Self.nonEmptyTrimmed(targetWorkItemId) {
             return await sendCloudWorkItemInput(
                 workItemId: targetWorkItemId,
@@ -799,6 +800,103 @@ struct ScopedCloudReplyDraft: Equatable {
     }
 }
 
+@MainActor
+final class WeakScopedDialogueHistoryBox {
+    weak var history: ScopedCloudDialogueHistory?
+    init(_ history: ScopedCloudDialogueHistory) {
+        self.history = history
+    }
+}
+
+extension MacGatewayStore {
+    private static func normalizedScopedConversationKey(_ conversationId: String?) -> String? {
+        guard let trimmed = nonEmptyTrimmed(conversationId) else { return nil }
+        return trimmed.lowercased()
+    }
+
+    func markScopedConversationDelegated(_ conversationId: String?) {
+        guard let key = Self.normalizedScopedConversationKey(conversationId),
+              !scopedDelegatedConversationIds.contains(key) else { return }
+        scopedDelegatedConversationIds.insert(key)
+    }
+
+    func rebuildScopedDelegatedConversationIds() {
+        var ids = Set<String>()
+        for submission in cloudDialogueSubmissions {
+            if let key = Self.normalizedScopedConversationKey(submission.conversationId) {
+                ids.insert(key)
+            }
+        }
+        for progress in cloudDialogueProgressByWorkItem.values {
+            if let key = Self.normalizedScopedConversationKey(progress.conversationId) {
+                ids.insert(key)
+            }
+        }
+        for event in cloudDialogueEvents {
+            if let key = Self.normalizedScopedConversationKey(event.conversationId) {
+                ids.insert(key)
+            }
+        }
+        let merged = scopedDelegatedConversationIds.union(ids)
+        if merged != scopedDelegatedConversationIds {
+            scopedDelegatedConversationIds = merged
+        }
+    }
+
+    /// Returns `true` only when `conversationId` has cloud main dialogue context, active cloud target
+    /// selection, or prior/active cloud delegation activity. Pure local conversations return `false`
+    /// so `ScopedCloudDialoguePolling` performs zero background HTTP polls.
+    func hasScopedCloudDialogueActivity(for conversationId: String) -> Bool {
+        guard endpointRole == .cloud, connection != nil else { return false }
+        if isCloudMainDialogueSelected || effectiveComposerTarget == .cloud {
+            return true
+        }
+        guard let key = Self.normalizedScopedConversationKey(conversationId) else { return false }
+        if key == cloudMainConversationScope.lowercased() {
+            return true
+        }
+        if scopedDelegatedConversationIds.contains(key) {
+            return true
+        }
+        if cloudDialogueSubmissions.contains(where: { Self.normalizedScopedConversationKey($0.conversationId) == key }) {
+            scopedDelegatedConversationIds.insert(key)
+            return true
+        }
+        if cloudDialogueProgressByWorkItem.values.contains(where: { Self.normalizedScopedConversationKey($0.conversationId) == key }) {
+            scopedDelegatedConversationIds.insert(key)
+            return true
+        }
+        if cloudDialogueEvents.contains(where: { Self.normalizedScopedConversationKey($0.conversationId) == key }) {
+            scopedDelegatedConversationIds.insert(key)
+            return true
+        }
+        return false
+    }
+
+    func registerScopedDialogueHistory(_ history: ScopedCloudDialogueHistory) {
+        let id = ObjectIdentifier(history)
+        scopedDialogueHistories[id] = WeakScopedDialogueHistoryBox(history)
+    }
+
+    func unregisterScopedDialogueHistory(_ history: ScopedCloudDialogueHistory) {
+        scopedDialogueHistories.removeValue(forKey: ObjectIdentifier(history))
+    }
+
+    func routeStreamedScopedDialogueEvent(_ event: MacGatewayCloudDialogueEvent) {
+        var staleKeys: [ObjectIdentifier] = []
+        for (key, box) in scopedDialogueHistories {
+            guard let history = box.history else {
+                staleKeys.append(key)
+                continue
+            }
+            history.ingestStreamedEvent(event, store: self)
+        }
+        for key in staleKeys {
+            scopedDialogueHistories.removeValue(forKey: key)
+        }
+    }
+}
+
 @MainActor @Observable
 final class ScopedCloudDialogueHistory {
     private var scope: MacGatewayDialogueReadScope?
@@ -924,6 +1022,58 @@ final class ScopedCloudDialogueHistory {
         }
         return hasNextPage
     }
+
+    /// Direct SSE `dialogue.event` ingestion so connected clients receive scoped conversation events
+    /// immediately without running a 1s/5s periodic HTTP polling loop.
+    func ingestStreamedEvent(_ event: MacGatewayCloudDialogueEvent, store: MacGatewayStore) {
+        guard let expected = scope,
+              event.conversationId?.caseInsensitiveCompare(expected.conversationId) == .orderedSame else {
+            return
+        }
+        guard !event.privateAudienceOnly || event.audienceOwnerId == expected.deviceId else { return }
+        if event.kind == .messageReaction, let target = event.resolvedReactionTarget(),
+           target.conversationId.caseInsensitiveCompare(expected.conversationId) == .orderedSame,
+           let actor = event.actor {
+            var updatedReactions = reactions
+            updatedReactions.apply(
+                reactionEventId: event.id,
+                target: target,
+                actor: actor,
+                emoji: event.emoji,
+                seq: event.seq,
+                updatedAtMs: event.updatedAtMs ?? 0,
+                sourceLedgerId: event.originLedgerId ?? event.ledgerId ?? target.originLedgerId
+            )
+            if updatedReactions != reactions { reactions = updatedReactions }
+            cursor = max(cursor, event.seq)
+            return
+        }
+        guard event.requiresConversationScope else { return }
+        switch event.kind {
+        case .userMessage, .followup, .assistantReply, .taskResult, .proactiveMessage:
+            let origin = event.timelineOrigin
+            guard !events.contains(where: { $0.timelineOrigin == origin }) else {
+                cursor = max(cursor, event.seq)
+                return
+            }
+            if event.timelineDate == nil {
+                liveArrivalDates[origin] = Date()
+            }
+            var updated = events
+            updated.append(MacGatewayStore.cloudDialogueDisplayEvent(event))
+            if updated.count > MacGatewayStore.maxRetainedCloudDialogueEvents {
+                updated = Array(updated.suffix(MacGatewayStore.maxRetainedCloudDialogueEvents))
+                let retained = Set(updated.map(\.timelineOrigin))
+                liveArrivalDates = liveArrivalDates.filter { retained.contains($0.key) }
+            }
+            events = updated
+            cursor = max(cursor, event.seq)
+            caughtUp = true
+            store.finishScopedDialogueTurn(event, conversationId: expected.conversationId)
+        default:
+            break
+        }
+    }
 }
 
 struct ScopedCloudDialoguePolling: ViewModifier {
@@ -932,25 +1082,75 @@ struct ScopedCloudDialoguePolling: ViewModifier {
     let history: ScopedCloudDialogueHistory
     @Environment(\.scenePhase) private var scenePhase
 
+    private struct PollTaskKey: Equatable {
+        let scope: MacGatewayDialogueReadScope?
+        let isEligible: Bool
+        let isSSEConnected: Bool
+        let sseReconnectRevision: Int
+    }
+
+    static func shouldRunPeriodicFallbackPolling(
+        isEligible: Bool,
+        isSSEConnected: Bool
+    ) -> Bool {
+        isEligible && !isSSEConnected
+    }
+
     func body(content: Content) -> some View {
         let active = scenePhase == .active ? scope : nil
-        content.task(id: active) {
+        let isEligible = active.map { store.hasScopedCloudDialogueActivity(for: $0.conversationId) } ?? false
+        let isSSEConnected = store.isCrossDeviceEventStreamConnected
+        let taskKey = PollTaskKey(
+            scope: active,
+            isEligible: isEligible,
+            isSSEConnected: isSSEConnected,
+            sseReconnectRevision: store.crossDeviceEventStreamReconnectRevision
+        )
+        content.task(id: taskKey) {
             guard !Task.isCancelled else { return }
             if !history.matches(scope: active) {
                 history.reset(to: active)
             }
             guard let active, let client = store.client else { return }
-            while !Task.isCancelled {
+            store.registerScopedDialogueHistory(history)
+            defer { store.unregisterScopedDialogueHistory(history) }
+
+            // Pure local conversations with no cloud delegation skip periodic polling completely;
+            // the history remains registered above so incoming SSE events are still delivered directly.
+            guard taskKey.isEligible else { return }
+
+            // Perform one catch-up alignment (on enter, foreground return, or SSE reconnect).
+            do {
+                while !Task.isCancelled, try await history.readPage(store: store, scope: active) {}
+            } catch {
+                guard !Task.isCancelled, store.client === client else { return }
+                if store.forgetIfRevoked(error, for: client) { return }
+                if case MacGatewayError.forbidden = error { history.reset(to: active) }
+            }
+
+            // When SSE is connected, scoped events arrive via `dialogue.event` direct routing —
+            // do not run a 1s/5s periodic HTTP polling loop.
+            guard Self.shouldRunPeriodicFallbackPolling(
+                isEligible: taskKey.isEligible,
+                isSSEConnected: store.isCrossDeviceEventStreamConnected
+            ) else {
+                return
+            }
+
+            while !Task.isCancelled, !store.isCrossDeviceEventStreamConnected {
+                let interval = store.hasActiveCloudDialogueWork ? store.currentCloudDialoguePollInterval()
+                    : store.cloudDialoguePollStepDurations.last ?? .seconds(5)
+                do { try await Task.sleep(for: interval) } catch { return }
+                guard !Task.isCancelled,
+                      store.client === client,
+                      !store.isCrossDeviceEventStreamConnected else { return }
                 do {
-                    if try await history.readPage(store: store, scope: active) { continue }
+                    while !Task.isCancelled, try await history.readPage(store: store, scope: active) {}
                 } catch {
                     guard !Task.isCancelled, store.client === client else { return }
                     if store.forgetIfRevoked(error, for: client) { return }
                     if case MacGatewayError.forbidden = error { history.reset(to: active) }
                 }
-                let interval = store.hasActiveCloudDialogueWork ? store.currentCloudDialoguePollInterval()
-                    : store.cloudDialoguePollStepDurations.last ?? .seconds(5)
-                do { try await Task.sleep(for: interval) } catch { return }
             }
         }
     }

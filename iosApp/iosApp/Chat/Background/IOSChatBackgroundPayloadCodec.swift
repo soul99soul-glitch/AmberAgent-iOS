@@ -4,36 +4,292 @@ import OSLog
 import UIKit
 @preconcurrency import Shared
 
+/// Serial background actor that encodes and atomically writes durable chat handoff payloads
+/// completely off `@MainActor`, with per-request generation fencing and latest-wins coalescing.
+actor IOSChatBackgroundPayloadWriter {
+    struct EncodableSnapshot: @unchecked Sendable {
+        let runId: String
+        let startedAt: Int64
+        let inputDigest: String
+        let conversationId: KotlinUuid
+        let providerSetting: ProviderSetting
+        let params: TextGenerationParams
+        let uploadMessages: [UIMessage]
+        let displayMessages: [UIMessage]
+        let modeRawValue: String
+        let responseId: String?
+        let responseSequenceNumber: Int64?
+        let generativeUiRequired: Bool
+        let generativeUiExpectSlides: Bool
+        let generativeUiExpectFullHtmlDeck: Bool
+        let generativeUiFallbackAttempted: Bool
+        let fullToolNames: [String]
+        let executionPolicyJson: String?
+        let subAgentTimeoutSeconds: Double?
+        let runDisplayBaseline: [UIMessage]?
+
+        @MainActor
+        init(handoff: IOSChatBackgroundHandoff) {
+            self.runId = handoff.runId
+            self.startedAt = handoff.startedAt
+            self.inputDigest = handoff.inputDigest
+            self.conversationId = handoff.conversationId
+            self.providerSetting = handoff.providerSetting
+            self.params = handoff.params
+            self.uploadMessages = handoff.uploadMessages
+            self.displayMessages = handoff.displayMessages
+            self.modeRawValue = handoff.mode.rawValue
+            self.responseId = handoff.responseId
+            self.responseSequenceNumber = handoff.responseSequenceNumber
+            self.generativeUiRequired = handoff.generativeUiRequirement.required
+            self.generativeUiExpectSlides = handoff.generativeUiRequirement.expectSlides
+            self.generativeUiExpectFullHtmlDeck = handoff.generativeUiRequirement.expectFullHtmlDeck
+            self.generativeUiFallbackAttempted = handoff.generativeUiFallbackAttempted
+            self.fullToolNames = handoff.fullToolNames
+            self.executionPolicyJson = handoff.executionPolicy?.encodedJSON
+            self.subAgentTimeoutSeconds = handoff.subAgentTimeoutSeconds
+            self.runDisplayBaseline = Self.deduplicatedBaseline(
+                baseline: handoff.runDisplayBaseline,
+                displayMessages: handoff.displayMessages
+            )
+        }
+
+        static func deduplicatedBaseline(
+            baseline: [UIMessage]?,
+            displayMessages: [UIMessage]
+        ) -> [UIMessage]? {
+            guard let baseline else { return nil }
+            guard baseline.count == displayMessages.count else { return baseline }
+            for (lhs, rhs) in zip(baseline, displayMessages) {
+                if lhs !== rhs && lhs != rhs {
+                    return baseline
+                }
+            }
+            // Identical to displayMessages: omit redundant copy on disk; loadHandoff restores from displayMessages.
+            return nil
+        }
+
+        func encodeJSON() -> String {
+            IosChatBackgroundPayloadJsonBridge.shared.encode(
+                runId: runId,
+                startedAt: startedAt,
+                inputDigest: inputDigest,
+                conversationId: conversationId,
+                providerSetting: providerSetting,
+                params: params,
+                uploadMessages: uploadMessages,
+                displayMessages: displayMessages,
+                mode: modeRawValue,
+                responseId: responseId,
+                responseSequenceNumber: responseSequenceNumber.map { KotlinLong(value: $0) },
+                generativeUiRequired: generativeUiRequired,
+                generativeUiExpectSlides: generativeUiExpectSlides,
+                generativeUiExpectFullHtmlDeck: generativeUiExpectFullHtmlDeck,
+                generativeUiFallbackAttempted: generativeUiFallbackAttempted,
+                fullToolNames: fullToolNames,
+                executionPolicyJson: executionPolicyJson,
+                subAgentTimeoutSeconds: subAgentTimeoutSeconds.map { KotlinDouble(value: $0) },
+                runDisplayBaseline: runDisplayBaseline
+            )
+        }
+    }
+
+    private var latestGenerationByRequestId: [String: UInt64] = [:]
+    private var scheduledTasksByRequestId: [String: Task<Void, Never>] = [:]
+    private(set) var completedWriteCount: Int = 0
+    private(set) var coalescedSkipCount: Int = 0
+    private(set) var lastWriteRanOnMainThread: Bool?
+
+    func persistNow(
+        snapshot: EncodableSnapshot,
+        requestId: String,
+        generation: UInt64,
+        directory: URL,
+        url: URL
+    ) throws {
+        scheduledTasksByRequestId.removeValue(forKey: requestId)?.cancel()
+        latestGenerationByRequestId[requestId] = max(latestGenerationByRequestId[requestId] ?? 0, generation)
+        guard latestGenerationByRequestId[requestId] == generation else {
+            coalescedSkipCount += 1
+            return
+        }
+        lastWriteRanOnMainThread = Thread.isMainThread
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let json = snapshot.encodeJSON()
+        guard latestGenerationByRequestId[requestId] == generation else {
+            coalescedSkipCount += 1
+            return
+        }
+        try Data(json.utf8).write(to: url, options: [.atomic])
+        completedWriteCount += 1
+    }
+
+    func enqueueCoalesced(
+        snapshot: EncodableSnapshot,
+        requestId: String,
+        generation: UInt64,
+        directory: URL,
+        url: URL,
+        debounceMs: UInt64,
+        onFinished: @escaping @Sendable (UInt64, Error?) -> Void
+    ) {
+        if let existing = scheduledTasksByRequestId.removeValue(forKey: requestId) {
+            existing.cancel()
+            coalescedSkipCount += 1
+        }
+        latestGenerationByRequestId[requestId] = max(latestGenerationByRequestId[requestId] ?? 0, generation)
+        let expectedGen = latestGenerationByRequestId[requestId] ?? generation
+        guard expectedGen == generation else {
+            coalescedSkipCount += 1
+            onFinished(generation, nil)
+            return
+        }
+        scheduledTasksByRequestId[requestId] = Task(priority: .utility) { [weak self] in
+            if debounceMs > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMs))
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.performCoalescedWrite(
+                snapshot: snapshot,
+                requestId: requestId,
+                generation: generation,
+                directory: directory,
+                url: url,
+                onFinished: onFinished
+            )
+        }
+    }
+
+    private func performCoalescedWrite(
+        snapshot: EncodableSnapshot,
+        requestId: String,
+        generation: UInt64,
+        directory: URL,
+        url: URL,
+        onFinished: @escaping @Sendable (UInt64, Error?) -> Void
+    ) {
+        guard latestGenerationByRequestId[requestId] == generation else {
+            coalescedSkipCount += 1
+            return
+        }
+        do {
+            lastWriteRanOnMainThread = Thread.isMainThread
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let json = snapshot.encodeJSON()
+            guard latestGenerationByRequestId[requestId] == generation else {
+                coalescedSkipCount += 1
+                return
+            }
+            try Data(json.utf8).write(to: url, options: [.atomic])
+            completedWriteCount += 1
+            scheduledTasksByRequestId.removeValue(forKey: requestId)
+            onFinished(generation, nil)
+        } catch {
+            scheduledTasksByRequestId.removeValue(forKey: requestId)
+            onFinished(generation, error)
+        }
+    }
+
+    func cancelAndRemove(requestId: String, generation: UInt64, url: URL?) {
+        scheduledTasksByRequestId.removeValue(forKey: requestId)?.cancel()
+        latestGenerationByRequestId[requestId] = max(latestGenerationByRequestId[requestId] ?? 0, generation)
+        if let url {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    func flush(requestId: String) async {
+        if let task = scheduledTasksByRequestId[requestId] {
+            await task.value
+        }
+    }
+}
+
 @MainActor
 extension IOSChatBackgroundGenerationCoordinator {
     func persist(handoff: IOSChatBackgroundHandoff, requestId: String) throws {
 #if DEBUG
         if let override = persistHandoffOverrideForTesting { try override(handoff, requestId); return }
 #endif
-        let json = IosChatBackgroundPayloadJsonBridge.shared.encode(
-            runId: handoff.runId,
-            startedAt: handoff.startedAt,
-            inputDigest: handoff.inputDigest,
-            conversationId: handoff.conversationId,
-            providerSetting: handoff.providerSetting,
-            params: handoff.params,
-            uploadMessages: handoff.uploadMessages,
-            displayMessages: handoff.displayMessages,
-            mode: handoff.mode.rawValue,
-            responseId: handoff.responseId,
-            responseSequenceNumber: handoff.responseSequenceNumber.map { KotlinLong(value: $0) },
-            generativeUiRequired: handoff.generativeUiRequirement.required,
-            generativeUiExpectSlides: handoff.generativeUiRequirement.expectSlides,
-            generativeUiExpectFullHtmlDeck: handoff.generativeUiRequirement.expectFullHtmlDeck,
-            generativeUiFallbackAttempted: handoff.generativeUiFallbackAttempted,
-            fullToolNames: handoff.fullToolNames,
-            executionPolicyJson: handoff.executionPolicy?.encodedJSON,
-            subAgentTimeoutSeconds: handoff.subAgentTimeoutSeconds.map { KotlinDouble(value: $0) },
-            runDisplayBaseline: handoff.runDisplayBaseline
-        )
+        let snapshot = IOSChatBackgroundPayloadWriter.EncodableSnapshot(handoff: handoff)
+        let json = snapshot.encodeJSON()
         let directory = try jobsDirectory()
         let url = payloadURL(for: requestId, in: directory)
+        pendingPayloadGeneration &+= 1
+        let gen = pendingPayloadGeneration
+        pendingPayloadSnapshots.removeValue(forKey: requestId)
         try Data(json.utf8).write(to: url, options: [.atomic])
+        Task(priority: .utility) { [payloadWriter] in
+            await payloadWriter.cancelAndRemove(requestId: requestId, generation: gen, url: nil)
+        }
+    }
+
+    /// Encodes and atomically writes the durable handoff payload completely off `@MainActor`.
+    func persistAsync(handoff: IOSChatBackgroundHandoff, requestId: String) async throws {
+#if DEBUG
+        if let override = persistHandoffOverrideForTesting { try override(handoff, requestId); return }
+#endif
+        let directory = resolvedJobsDirectoryURL()
+        let url = payloadURL(for: requestId, in: directory)
+        pendingPayloadGeneration &+= 1
+        let generation = pendingPayloadGeneration
+        pendingPayloadSnapshots[requestId] = (generation: generation, handoff: handoff)
+        let snapshot = IOSChatBackgroundPayloadWriter.EncodableSnapshot(handoff: handoff)
+        do {
+            try await payloadWriter.persistNow(
+                snapshot: snapshot,
+                requestId: requestId,
+                generation: generation,
+                directory: directory,
+                url: url
+            )
+            if pendingPayloadSnapshots[requestId]?.generation == generation {
+                pendingPayloadSnapshots.removeValue(forKey: requestId)
+            }
+        } catch {
+            if pendingPayloadSnapshots[requestId]?.generation == generation {
+                pendingPayloadSnapshots.removeValue(forKey: requestId)
+            }
+            throw error
+        }
+    }
+
+    /// Schedules a coalesced off-`@MainActor` encode & atomic write, preserving immediate
+    /// in-memory visibility for `loadHandoff(requestId:)` until the background write completes.
+    func enqueueOffMainActorPersist(
+        handoff: IOSChatBackgroundHandoff,
+        requestId: String,
+        debounceMs: UInt64 = 40,
+        onFailure: (@MainActor (Error) -> Void)? = nil
+    ) {
+        let directory = resolvedJobsDirectoryURL()
+        let url = payloadURL(for: requestId, in: directory)
+        pendingPayloadGeneration &+= 1
+        let generation = pendingPayloadGeneration
+        pendingPayloadSnapshots[requestId] = (generation: generation, handoff: handoff)
+        let snapshot = IOSChatBackgroundPayloadWriter.EncodableSnapshot(handoff: handoff)
+        let writer = payloadWriter
+        Task(priority: .utility) { [weak self] in
+            await writer.enqueueCoalesced(
+                snapshot: snapshot,
+                requestId: requestId,
+                generation: generation,
+                directory: directory,
+                url: url,
+                debounceMs: debounceMs
+            ) { [weak self] completedGen, error in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.pendingPayloadSnapshots[requestId]?.generation == completedGen {
+                        self.pendingPayloadSnapshots.removeValue(forKey: requestId)
+                    }
+                    if let error {
+                        NSLog("[AmberChatBG] Off-MainActor checkpoint persist failed for \(requestId): \(error)")
+                        onFailure?(error)
+                    }
+                }
+            }
+        }
     }
 
     func persistGenerativeUiRetryCheckpoint(
@@ -74,6 +330,9 @@ extension IOSChatBackgroundGenerationCoordinator {
     }
 
     func loadHandoff(requestId: String) -> IOSChatBackgroundHandoff? {
+        if let staged = pendingPayloadSnapshots[requestId]?.handoff {
+            return staged
+        }
         do {
             let url = payloadURL(for: requestId, in: try jobsDirectory())
             let data = try Data(contentsOf: url)
@@ -137,7 +396,7 @@ extension IOSChatBackgroundGenerationCoordinator {
                 dynamicToolSnapshot: nil,
                 executionPolicy: executionPolicy,
                 subAgentTimeoutSeconds: payload.subAgentTimeoutSeconds?.doubleValue,
-                runDisplayBaseline: payload.runDisplayBaseline
+                runDisplayBaseline: payload.runDisplayBaseline ?? payload.displayMessages
             )
         } catch {
             NSLog("[AmberChatBG] Failed to load background payload \(requestId): \(error)")
@@ -146,11 +405,13 @@ extension IOSChatBackgroundGenerationCoordinator {
     }
 
     func removePayload(requestId: String) {
-        do {
-            let url = payloadURL(for: requestId, in: try jobsDirectory())
-            try? FileManager.default.removeItem(at: url)
-        } catch {
-            NSLog("[AmberChatBG] Failed to resolve payload URL for cleanup: \(error)")
+        pendingPayloadGeneration &+= 1
+        let generation = pendingPayloadGeneration
+        pendingPayloadSnapshots.removeValue(forKey: requestId)
+        let url = payloadURL(for: requestId, in: resolvedJobsDirectoryURL())
+        try? FileManager.default.removeItem(at: url)
+        Task(priority: .utility) { [payloadWriter] in
+            await payloadWriter.cancelAndRemove(requestId: requestId, generation: generation, url: url)
         }
     }
 
@@ -160,10 +421,14 @@ extension IOSChatBackgroundGenerationCoordinator {
         IOSChatBackgroundHandoffMode(rawValue: rawValue)
     }
 
-    private func jobsDirectory() throws -> URL {
+    private func resolvedJobsDirectoryURL() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-        let directory = base.appendingPathComponent("ChatBackgroundJobs", isDirectory: true)
+        return base.appendingPathComponent("ChatBackgroundJobs", isDirectory: true)
+    }
+
+    private func jobsDirectory() throws -> URL {
+        let directory = resolvedJobsDirectoryURL()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }

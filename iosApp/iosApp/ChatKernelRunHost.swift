@@ -896,6 +896,27 @@ final class ChatKernelRunHost {
         return session.provider
     }
 
+    func recordDurableResponseCheckpointAsync(
+        runId: String, responseId: String, sequenceNumber: Int64,
+        requestToken: UUID? = nil
+    ) async {
+        guard currentRunId == runId, cancelCause == nil,
+              let handoff = backgroundHandoff,
+              let session = durableResponseSession,
+              let checkpoint = await session.checkpointAsync(
+                responseId: responseId, sequenceNumber: sequenceNumber, handoff: handoff,
+                requestToken: requestToken
+              ) else { return }
+        guard currentRunId == runId, cancelCause == nil else { return }
+        backgroundHandoff = checkpoint.handoff
+        if checkpoint.isNew, canReportPhoneWorkProgress(runId: runId) {
+            backgroundExecution.advanceProgress(runId)
+        }
+        if pendingBackgroundConversationStore != nil {
+            _ = detachDurableResponse(runId: runId)
+        }
+    }
+
     func recordDurableResponseCheckpoint(
         runId: String, responseId: String, sequenceNumber: Int64,
         requestToken: UUID? = nil

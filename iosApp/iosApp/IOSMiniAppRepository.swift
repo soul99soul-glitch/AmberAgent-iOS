@@ -97,7 +97,7 @@ final class IOSMiniAppRepository {
         fileprivate let undo: IOSMiniAppMutationUndo
     }
 
-    static let shared = IOSMiniAppRepository()
+    static let shared = IOSMiniAppRepository(deferInitialLoad: true)
 
     private(set) var apps: [IOSMiniAppRecord] = []
     private(set) var storageError: String?
@@ -112,11 +112,14 @@ final class IOSMiniAppRepository {
     @ObservationIgnored private let decoder: JSONDecoder
     @ObservationIgnored private var writeBlockedByDecodeError = false
     @ObservationIgnored private let seedOnMissingStore: Bool
+    @ObservationIgnored private var isHydrated = false
+    @ObservationIgnored private var hydrationTask: Task<Void, Never>?
 
     init(
         baseDirectory: URL? = nil,
         seedOnMissingStore: Bool = false,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        deferInitialLoad: Bool = false
     ) {
         self.fileManager = fileManager
         self.seedOnMissingStore = seedOnMissingStore
@@ -127,10 +130,81 @@ final class IOSMiniAppRepository {
         self.encoder = JSONEncoder()
         self.encoder.outputFormatting = [.sortedKeys]
         self.decoder = JSONDecoder()
+        if !deferInitialLoad {
+            reload()
+        }
+    }
+
+    func hydrateAsyncIfNeeded() async {
+        guard !isHydrated else { return }
+        if let existing = hydrationTask {
+            await existing.value
+            return
+        }
+        let fileURL = self.fileURL
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            enum DiskReadResult: @unchecked Sendable {
+                case missing
+                case decoded(IOSMiniAppStoreState)
+                case failed(String)
+            }
+            let result: DiskReadResult = await Task.detached(priority: .utility) {
+                guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                    return .missing
+                }
+                do {
+                    let data = try Data(contentsOf: fileURL)
+                    let decoded = try JSONDecoder().decode(IOSMiniAppStoreState.self, from: data)
+                    return .decoded(decoded)
+                } catch {
+                    return .failed(error.localizedDescription)
+                }
+            }.value
+            guard let self else { return }
+            defer { self.hydrationTask = nil }
+            guard !self.isHydrated else { return }
+            self.isHydrated = true
+            self.writeBlockedByDecodeError = false
+            self.storageError = nil
+            switch result {
+            case .missing:
+                self.state = IOSMiniAppStoreState()
+                if self.seedOnMissingStore {
+                    self.seedSample()
+                    do { try self.persist() } catch { self.storageError = error.localizedDescription }
+                }
+                self.publish()
+            case .decoded(let decodedState):
+                self.state = decodedState
+                if !self.seedOnMissingStore, self.removeLegacySeedIfPresent() {
+                    do {
+                        try self.persist()
+                    } catch {
+                        self.state = decodedState
+                        self.storageError = error.localizedDescription
+                    }
+                }
+                self.publish()
+            case .failed(let message):
+                self.state = IOSMiniAppStoreState()
+                self.storageError = message
+                self.writeBlockedByDecodeError = true
+                self.publish()
+            }
+        }
+        hydrationTask = task
+        await task.value
+    }
+
+    private func ensureHydratedSyncIfNeeded() {
+        guard !isHydrated else { return }
         reload()
     }
 
     func reload() {
+        isHydrated = true
+        hydrationTask?.cancel()
+        hydrationTask = nil
         writeBlockedByDecodeError = false
         storageError = nil
 
@@ -831,6 +905,7 @@ final class IOSMiniAppRepository {
     }
 
     private func ensureWritable() throws {
+        ensureHydratedSyncIfNeeded()
         if writeBlockedByDecodeError {
             throw IOSMiniAppStoreError.storeCorrupt(storageError ?? "decode failed")
         }

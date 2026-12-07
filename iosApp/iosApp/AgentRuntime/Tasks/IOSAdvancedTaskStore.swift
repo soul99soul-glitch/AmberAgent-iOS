@@ -5,10 +5,10 @@ import os
 @MainActor
 @Observable
 final class IOSAdvancedTaskStore {
-    static let shared = IOSAdvancedTaskStore()
+    static let shared = IOSAdvancedTaskStore(deferInitialLoad: true)
 
     private static let defaultStorageKey = "app.amber.ios.advancedTasks.v1"
-    private static let maxPersistedTasks = 80
+    nonisolated private static let maxPersistedTasks = 80
     private static let maxFieldLength = 4_000
     private static let maxLogLength = 24_000
 
@@ -18,22 +18,84 @@ final class IOSAdvancedTaskStore {
     @ObservationIgnored private let storageKey: String
     @ObservationIgnored let snapshotFile: DebouncedSnapshotFile?
     @ObservationIgnored private var logStreams: [String: TaskLogStream] = [:]
+    @ObservationIgnored private var isHydrated: Bool
+    @ObservationIgnored private var hydrationTask: Task<Void, Never>?
 
     init(
         userDefaults: UserDefaults = .standard,
         storageKey: String = IOSAdvancedTaskStore.defaultStorageKey,
-        fileURL: URL? = nil
+        fileURL: URL? = nil,
+        deferInitialLoad: Bool = false
     ) {
         self.userDefaults = userDefaults
         self.storageKey = storageKey
         let url = fileURL ?? (userDefaults === UserDefaults.standard
             ? URL.applicationSupportDirectory.appending(path: storageKey + ".json") : nil)
         self.snapshotFile = url.map(DebouncedSnapshotFile.init)
-        self.tasks = Self.load(from: userDefaults, key: storageKey, fileURL: url)
-        // Establish the process boundary at the moment this store hydrates.
-        // AppShell may be created after a new dispatch has already started;
-        // sweeping there would incorrectly interrupt that live execution.
-        markInterruptedSubAgentTasks(now: Date())
+        if deferInitialLoad {
+            self.tasks = []
+            self.isHydrated = false
+        } else {
+            self.tasks = Self.load(from: userDefaults, key: storageKey, fileURL: url)
+            self.isHydrated = true
+            // Establish the process boundary at the moment this store hydrates.
+            // AppShell may be created after a new dispatch has already started;
+            // sweeping there would incorrectly interrupt that live execution.
+            markInterruptedSubAgentTasks(now: Date())
+        }
+    }
+
+    func hydrateAsyncIfNeeded() async {
+        guard !isHydrated else { return }
+        if let existing = hydrationTask {
+            await existing.value
+            return
+        }
+        nonisolated(unsafe) let defaults = userDefaults
+        let key = storageKey
+        let url = snapshotFile?.url
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            let loaded = await Task.detached(priority: .utility) {
+                Self.load(from: defaults, key: key, fileURL: url)
+            }.value
+            guard let self else { return }
+            defer { self.hydrationTask = nil }
+            guard !self.isHydrated else { return }
+            self.mergeHydratedRecords(loaded, now: Date())
+        }
+        hydrationTask = task
+        await task.value
+    }
+
+    private func ensureHydratedSyncIfNeeded() {
+        guard !isHydrated else { return }
+        hydrationTask?.cancel()
+        hydrationTask = nil
+        let loaded = Self.load(from: userDefaults, key: storageKey, fileURL: snapshotFile?.url)
+        mergeHydratedRecords(loaded, now: Date())
+    }
+
+    private func mergeHydratedRecords(_ loaded: [IOSAdvancedTaskRecord], now: Date) {
+        isHydrated = true
+        let liveIDs = Set(tasks.map(\.id))
+        var merged = tasks
+        var didInterruptSubAgent = false
+        for var record in loaded where !liveIDs.contains(record.id) {
+            if record.kind == .subAgent && !record.status.isTerminal {
+                record.status = .interrupted
+                record.retryable = false
+                record.cancelCapability = false
+                record.metadata["interruption_reason"] = "process_terminated"
+                record.metadata["execution_finished_at"] = String(now.timeIntervalSince1970)
+                record.updatedAt = now
+                didInterruptSubAgent = true
+            }
+            merged.append(record)
+        }
+        tasks = Array(merged.sorted { $0.updatedAt > $1.updatedAt }.prefix(Self.maxPersistedTasks))
+        if didInterruptSubAgent {
+            persist(immediately: false)
+        }
     }
 
     @discardableResult
@@ -237,6 +299,7 @@ final class IOSAdvancedTaskStore {
 
     @discardableResult
     func upsert(_ record: IOSAdvancedTaskRecord) -> IOSAdvancedTaskRecord {
+        ensureHydratedSyncIfNeeded()
         var sanitized = record
         sanitized.title = Self.redacted(record.title)
         sanitized.objective = Self.redacted(record.objective)
@@ -287,7 +350,7 @@ final class IOSAdvancedTaskStore {
         }
     }
 
-    private static func load(from defaults: UserDefaults, key: String, fileURL: URL?) -> [IOSAdvancedTaskRecord] {
+    nonisolated private static func load(from defaults: UserDefaults, key: String, fileURL: URL?) -> [IOSAdvancedTaskRecord] {
         do {
             let data: Data
             if let fileURL, FileManager.default.fileExists(atPath: fileURL.path) {

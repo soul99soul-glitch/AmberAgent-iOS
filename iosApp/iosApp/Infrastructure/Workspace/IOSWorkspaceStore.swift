@@ -146,13 +146,15 @@ final class IOSWorkspaceStore: Equatable {
     nonisolated static func == (lhs: IOSWorkspaceStore, rhs: IOSWorkspaceStore) -> Bool {
         lhs === rhs
     }
-    static let shared = IOSWorkspaceStore()
+    static let shared = IOSWorkspaceStore(deferInitialLoad: true)
 
     private(set) var files: [IOSWorkspaceFileRecord] = []
     private(set) var artifacts: [IOSWorkspaceArtifactRecord] = []
     private(set) var loadState: LoadState = .missing
     private(set) var errorMessage: String?
     private(set) var revision: Int = 0
+    @ObservationIgnored private var isHydrated = false
+    @ObservationIgnored private var hydrationTask: Task<Void, Never>?
 
     let maxImportBytes: Int64 = 20 * 1024 * 1024
     let maxPreviewCharacters = 60_000
@@ -169,7 +171,8 @@ final class IOSWorkspaceStore: Equatable {
     init(
         baseDirectory: URL? = nil,
         fileManager: FileManager = .default,
-        previewParser: (@MainActor (URL, String) async -> Result<SelectedDocumentReadResult, Error>)? = nil
+        previewParser: (@MainActor (URL, String) async -> Result<SelectedDocumentReadResult, Error>)? = nil,
+        deferInitialLoad: Bool = false
     ) {
         self.previewParser = previewParser
         self.fileManager = fileManager
@@ -181,6 +184,59 @@ final class IOSWorkspaceStore: Equatable {
         self.artifactsDirectory = rootDirectory.appendingPathComponent("artifacts", isDirectory: true)
         self.stateURL = rootDirectory.appendingPathComponent("workspace.json", isDirectory: false)
         encoder.outputFormatting = [.sortedKeys]
+        if !deferInitialLoad {
+            reload()
+        }
+    }
+
+    func hydrateAsyncIfNeeded() async {
+        guard !isHydrated else { return }
+        if let existing = hydrationTask {
+            await existing.value
+            return
+        }
+        let stateURL = self.stateURL
+        let filesDirectory = self.filesDirectory
+        let artifactsDirectory = self.artifactsDirectory
+        let undoDirectory = self.undoDirectory
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            let outcome: (files: [IOSWorkspaceFileRecord], artifacts: [IOSWorkspaceArtifactRecord], loadState: LoadState, errorMessage: String?) = await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                do {
+                    try fm.createDirectory(at: filesDirectory, withIntermediateDirectories: true)
+                    try fm.createDirectory(at: artifactsDirectory, withIntermediateDirectories: true)
+                    try fm.createDirectory(at: undoDirectory, withIntermediateDirectories: true)
+                    guard fm.fileExists(atPath: stateURL.path) else {
+                        return ([], [], .missing, nil)
+                    }
+                    let data = try Data(contentsOf: stateURL)
+                    let state = try JSONDecoder().decode(IOSWorkspaceState.self, from: data)
+                    return (state.files, state.artifacts, .loaded, nil)
+                } catch {
+                    return ([], [], .unreadable, error.localizedDescription)
+                }
+            }.value
+            guard let self else { return }
+            defer { self.hydrationTask = nil }
+            guard !self.isHydrated else { return }
+            self.files = outcome.files
+            self.artifacts = outcome.artifacts
+            self.loadState = outcome.loadState
+            self.errorMessage = outcome.errorMessage
+            self.isHydrated = true
+            self.revision &+= 1
+            Task.detached(priority: .background) { [weak self] in
+                await MainActor.run {
+                    self?.pruneExpiredUndoSnapshots()
+                }
+            }
+        }
+        hydrationTask = task
+        await task.value
+    }
+
+    private func ensureHydratedSyncIfNeeded() {
+        guard !isHydrated else { return }
         reload()
     }
 
@@ -243,6 +299,9 @@ final class IOSWorkspaceStore: Equatable {
     }
 
     func reload() {
+        isHydrated = true
+        hydrationTask?.cancel()
+        hydrationTask = nil
         do {
             try ensureDirectories()
             guard fileManager.fileExists(atPath: stateURL.path) else {
@@ -1490,6 +1549,7 @@ final class IOSWorkspaceStore: Equatable {
     func undoEnsureDirectories() throws { try ensureDirectories() }
 
     private func requireWritableState() throws {
+        ensureHydratedSyncIfNeeded()
         guard loadState != .unreadable else {
             throw IOSWorkspaceStoreError.storage(
                 "Workspace index is unreadable and has been preserved. Writes are blocked to prevent overwriting existing data."
