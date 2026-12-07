@@ -38,6 +38,33 @@ enum ChatEpisodeContextSupport {
         return filtered
     }
 
+    private struct RecentEpisodesPromptCacheKey: Hashable {
+        let storeId: ObjectIdentifier
+        let conversationId: String
+        let mutationRevision: UInt64
+        let maxTokens: Int
+    }
+
+    private struct RecentEpisodesPromptCacheEntry {
+        weak var store: ChatEpisodeStore?
+        let prompt: String
+    }
+
+    @MainActor
+    private static var recentEpisodesPromptCache: [RecentEpisodesPromptCacheKey: RecentEpisodesPromptCacheEntry] = [:]
+    private static let recentEpisodesPromptCacheCapacity = 32
+
+    #if DEBUG
+    @MainActor
+    static var recentEpisodesPromptFormatCountForTesting = 0
+
+    @MainActor
+    static func resetRecentEpisodesPromptCacheForTesting() {
+        recentEpisodesPromptCache.removeAll(keepingCapacity: false)
+        recentEpisodesPromptFormatCountForTesting = 0
+    }
+    #endif
+
     /// Builds the resident `Recent Episodes Index` prompt section for the latest `<= 8` sealed Episodes,
     /// strictly enforcing `<= 300` estimated tokens.
     /// Orchestrated child worker threads receive `""` to preserve strict worker context isolation.
@@ -45,15 +72,44 @@ enum ChatEpisodeContextSupport {
     static func recentEpisodesPrompt(
         conversationId: String?,
         isOrchestratedChild: Bool = false,
+        maxTokens: Int = ChatEpisodeConstants.maxRecentEpisodesIndexTokens,
         store: ChatEpisodeStore = .shared
     ) -> String {
         guard !isOrchestratedChild else { return "" }
-        let allEpisodes = store.episodes(for: conversationId)
-        guard !allEpisodes.isEmpty else { return "" }
-        return formatRecentEpisodesPrompt(
-            episodes: Array(allEpisodes.suffix(ChatEpisodeConstants.maxRecentEpisodesInIndex)),
-            maxTokens: ChatEpisodeConstants.maxRecentEpisodesIndexTokens
+        guard let rawId = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawId.isEmpty else {
+            return ""
+        }
+        let cacheKey = RecentEpisodesPromptCacheKey(
+            storeId: ObjectIdentifier(store),
+            conversationId: rawId.lowercased(),
+            mutationRevision: store.mutationRevision,
+            maxTokens: maxTokens
         )
+        if let cached = recentEpisodesPromptCache[cacheKey], cached.store === store {
+            return cached.prompt
+        }
+        let allEpisodes = store.episodes(for: conversationId)
+        let prompt: String
+        if allEpisodes.isEmpty {
+            prompt = ""
+        } else {
+            #if DEBUG
+            recentEpisodesPromptFormatCountForTesting += 1
+            #endif
+            prompt = formatRecentEpisodesPrompt(
+                episodes: Array(allEpisodes.suffix(ChatEpisodeConstants.maxRecentEpisodesInIndex)),
+                maxTokens: maxTokens
+            )
+        }
+        if recentEpisodesPromptCache.count >= recentEpisodesPromptCacheCapacity {
+            recentEpisodesPromptCache = recentEpisodesPromptCache.filter { $0.value.store != nil }
+            if recentEpisodesPromptCache.count >= recentEpisodesPromptCacheCapacity {
+                recentEpisodesPromptCache.removeAll(keepingCapacity: true)
+            }
+        }
+        recentEpisodesPromptCache[cacheKey] = RecentEpisodesPromptCacheEntry(store: store, prompt: prompt)
+        return prompt
     }
 
     /// Pure formatter so unit tests can verify exact `<= 8` item selection and `<= 300` token budgeting deterministically.

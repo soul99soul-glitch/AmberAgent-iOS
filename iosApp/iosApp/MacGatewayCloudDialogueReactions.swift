@@ -384,11 +384,18 @@ final class IOSMessageInteractionStore {
     @MainActor
     @Observable
     final class MessageSlot {
+        let rawMessageId: String
         var metadata: IOSMessageInteractionMetadata
 
-        init(_ metadata: IOSMessageInteractionMetadata) {
+        init(rawMessageId: String, _ metadata: IOSMessageInteractionMetadata) {
+            self.rawMessageId = rawMessageId
             self.metadata = metadata
         }
+    }
+
+    private struct PreHydrationMessageKey: Hashable {
+        let convKey: String
+        let msgKey: String
     }
 
     private static let persistQueue = DispatchQueue(
@@ -396,23 +403,43 @@ final class IOSMessageInteractionStore {
         qos: .utility
     )
     private static var pendingFlushers: [URL: () -> Void] = [:]
+    private static var pendingAsyncFlushers: [URL: () -> Void] = [:]
+
+    private static func isTemporaryTestURL(_ url: URL) -> Bool {
+        let tempPath = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        let targetPath = url.standardizedFileURL.path
+        return targetPath.hasPrefix(tempPath)
+            || targetPath.hasPrefix("/private\(tempPath)")
+            || targetPath.contains("/tmp/")
+    }
 
     @ObservationIgnored private let fileURL: URL
     @ObservationIgnored private(set) var byConversation: [String: [String: IOSMessageInteractionMetadata]] = [:]
     @ObservationIgnored private(set) var revision: UInt64 = 0
+    @ObservationIgnored private(set) var isHydrated: Bool
     @ObservationIgnored private var slotsByKey: [String: MessageSlot] = [:]
     @ObservationIgnored private var pendingPersistTask: Task<Void, Never>?
+    @ObservationIgnored private var hydrationTask: Task<Void, Never>?
+    @ObservationIgnored private var preHydrationMutatedKeys: Set<PreHydrationMessageKey> = []
+    @ObservationIgnored private var preHydrationRemovedMessages: [String: Set<String>] = [:]
+    @ObservationIgnored private var preHydrationDeletedConversations: Set<String> = []
+    @ObservationIgnored private var needsPersistAfterHydration = false
     @ObservationIgnored nonisolated(unsafe) private var lifecycleObservers: [NSObjectProtocol] = []
 
-    init(fileURL: URL) {
+    init(fileURL: URL, asyncHydration: Bool? = nil) {
         self.fileURL = fileURL
-        let standardized = fileURL.standardizedFileURL
-        // Ensure any in-flight debounced write to the same file path lands before reloading.
-        Self.pendingFlushers[standardized]?()
-        Self.persistQueue.sync {}
-        if let data = try? Data(contentsOf: fileURL),
-           let decoded = try? JSONDecoder().decode([String: [String: IOSMessageInteractionMetadata]].self, from: data) {
-            self.byConversation = decoded
+        let useAsync = asyncHydration ?? !Self.isTemporaryTestURL(fileURL)
+        self.isHydrated = !useAsync
+        if useAsync {
+            startAsyncHydration()
+        } else {
+            let standardized = fileURL.standardizedFileURL
+            // Ensure any in-flight debounced write to the same file path lands before reloading.
+            Self.pendingFlushers[standardized]?()
+            Self.persistQueue.sync {}
+            if let decoded = Self.readSnapshot(from: fileURL) {
+                self.byConversation = decoded
+            }
         }
         let center = NotificationCenter.default
         let resignObserver = center.addObserver(
@@ -438,6 +465,90 @@ final class IOSMessageInteractionStore {
         }
     }
 
+    func awaitHydrationIfNeeded() async {
+        if let hydrationTask {
+            await hydrationTask.value
+        }
+    }
+
+    private func startAsyncHydration() {
+        let targetURL = fileURL
+        let standardized = targetURL.standardizedFileURL
+        // Non-blocking handoff: enqueue any debounced write on the serial persistQueue before reading.
+        Self.pendingAsyncFlushers[standardized]?()
+        hydrationTask = Task { @MainActor [weak self] in
+            let decoded: [String: [String: IOSMessageInteractionMetadata]] = await withCheckedContinuation { continuation in
+                Self.persistQueue.async {
+                    continuation.resume(returning: Self.readSnapshot(from: targetURL) ?? [:])
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.completeHydration(with: decoded)
+        }
+    }
+
+    private func completeHydration(with diskData: [String: [String: IOSMessageInteractionMetadata]]) {
+        guard !isHydrated else { return }
+        isHydrated = true
+        hydrationTask = nil
+
+        let previous = byConversation
+        let merged: [String: [String: IOSMessageInteractionMetadata]]
+        if preHydrationMutatedKeys.isEmpty
+            && preHydrationRemovedMessages.isEmpty
+            && preHydrationDeletedConversations.isEmpty {
+            merged = diskData
+        } else {
+            var next = diskData
+            for convKey in preHydrationDeletedConversations {
+                next.removeValue(forKey: convKey)
+            }
+            for (convKey, deletedIds) in preHydrationRemovedMessages {
+                guard var records = next[convKey] else { continue }
+                _ = Self.applyMessageRemovals(deletedIds, in: convKey, to: &records)
+                next[convKey] = records.isEmpty ? nil : records
+            }
+            for key in preHydrationMutatedKeys {
+                if let inMemoryValue = byConversation[key.convKey]?[key.msgKey], !inMemoryValue.isEmpty {
+                    next[key.convKey, default: [:]][key.msgKey] = inMemoryValue
+                } else {
+                    next[key.convKey]?.removeValue(forKey: key.msgKey)
+                    if next[key.convKey]?.isEmpty == true {
+                        next.removeValue(forKey: key.convKey)
+                    }
+                }
+            }
+            preHydrationMutatedKeys.removeAll(keepingCapacity: false)
+            preHydrationRemovedMessages.removeAll(keepingCapacity: false)
+            preHydrationDeletedConversations.removeAll(keepingCapacity: false)
+            merged = next
+        }
+
+        byConversation = merged
+        if previous != merged {
+            revision &+= 1
+        }
+        if !slotsByKey.isEmpty {
+            for (slotKey, slot) in slotsByKey {
+                let parts = slotKey.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+                guard parts.count == 2 else { continue }
+                let convKey = String(parts[0])
+                let msgKey = String(parts[1])
+                let updated = merged[convKey]?[msgKey] ?? IOSMessageInteractionMetadata()
+                let old = slot.metadata
+                guard old != updated else { continue }
+                slot.metadata = updated
+                if old.replyTo != updated.replyTo || old.reactions.isEmpty != updated.reactions.isEmpty {
+                    ChatTimelineRowLayoutInvalidation.markRowDirty(slot.rawMessageId)
+                }
+            }
+        }
+        if needsPersistAfterHydration {
+            needsPersistAfterHydration = false
+            schedulePersist()
+        }
+    }
+
     private static func slotKey(convKey: String, msgKey: String) -> String {
         "\(convKey)|\(msgKey)"
     }
@@ -452,7 +563,7 @@ final class IOSMessageInteractionStore {
             return slot.metadata
         }
         let current = byConversation[convKey]?[msgKey] ?? IOSMessageInteractionMetadata()
-        let slot = MessageSlot(current)
+        let slot = MessageSlot(rawMessageId: messageId, current)
         slotsByKey[key] = slot
         return slot.metadata
     }
@@ -465,6 +576,15 @@ final class IOSMessageInteractionStore {
         let convKey = conversationId.lowercased()
         let msgKey = messageId.lowercased()
         let previous = byConversation[convKey]?[msgKey] ?? IOSMessageInteractionMetadata()
+        if !isHydrated {
+            preHydrationDeletedConversations.remove(convKey)
+            preHydrationRemovedMessages[convKey]?.remove(msgKey)
+            if preHydrationRemovedMessages[convKey]?.isEmpty == true {
+                preHydrationRemovedMessages.removeValue(forKey: convKey)
+            }
+            preHydrationMutatedKeys.insert(PreHydrationMessageKey(convKey: convKey, msgKey: msgKey))
+            needsPersistAfterHydration = true
+        }
         guard previous != meta else { return }
         var convMap = byConversation[convKey] ?? [:]
         if meta.isEmpty {
@@ -578,11 +698,11 @@ final class IOSMessageInteractionStore {
         )
     }
 
-    func removeMessages(_ messageIds: Set<String>, in conversationId: String) {
-        let key = conversationId.lowercased()
-        guard var records = byConversation[key], !messageIds.isEmpty else { return }
-        let deleted = Set(messageIds.map { $0.lowercased() })
-        let previous = records
+    private static func applyMessageRemovals(
+        _ deleted: Set<String>,
+        in key: String,
+        to records: inout [String: IOSMessageInteractionMetadata]
+    ) -> [String] {
         for id in deleted { records.removeValue(forKey: id) }
         var updatedReplyIDs: [String] = []
         for (id, record) in records {
@@ -594,6 +714,23 @@ final class IOSMessageInteractionStore {
             records[id]?.replyTo = reply
             updatedReplyIDs.append(id)
         }
+        return updatedReplyIDs
+    }
+
+    func removeMessages(_ messageIds: Set<String>, in conversationId: String) {
+        guard !messageIds.isEmpty else { return }
+        let key = conversationId.lowercased()
+        let deleted = Set(messageIds.map { $0.lowercased() })
+        if !isHydrated {
+            preHydrationRemovedMessages[key, default: []].formUnion(deleted)
+            for id in deleted {
+                preHydrationMutatedKeys.remove(PreHydrationMessageKey(convKey: key, msgKey: id))
+            }
+            needsPersistAfterHydration = true
+        }
+        guard var records = byConversation[key] else { return }
+        let previous = records
+        let updatedReplyIDs = Self.applyMessageRemovals(deleted, in: key, to: &records)
         guard previous != records else { return }
         byConversation[key] = records.isEmpty ? nil : records
         revision &+= 1
@@ -613,7 +750,16 @@ final class IOSMessageInteractionStore {
     }
 
     func removeConversations(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
         let loweredIDs = Set(ids.map { $0.lowercased() })
+        if !isHydrated {
+            preHydrationDeletedConversations.formUnion(loweredIDs)
+            for convKey in loweredIDs {
+                preHydrationRemovedMessages.removeValue(forKey: convKey)
+            }
+            preHydrationMutatedKeys = preHydrationMutatedKeys.filter { !loweredIDs.contains($0.convKey) }
+            needsPersistAfterHydration = true
+        }
         let remaining = byConversation.filter { !loweredIDs.contains($0.key) }
         guard remaining.count != byConversation.count else { return }
         byConversation = remaining
@@ -630,23 +776,57 @@ final class IOSMessageInteractionStore {
     }
 
     func flushPersistenceNow() {
+        if !isHydrated {
+            guard needsPersistAfterHydration else { return }
+            // App backgrounding/flushing after a pre-hydration mutation: read & merge disk first
+            // so partial in-memory state never overwrites unhydrated disk interactions.
+            hydrationTask?.cancel()
+            hydrationTask = nil
+            let targetURL = fileURL
+            let decoded: [String: [String: IOSMessageInteractionMetadata]] = Self.persistQueue.sync {
+                Self.readSnapshot(from: targetURL) ?? [:]
+            }
+            completeHydration(with: decoded)
+        }
         guard pendingPersistTask != nil else { return }
         pendingPersistTask?.cancel()
         pendingPersistTask = nil
         let targetURL = fileURL
         let standardized = targetURL.standardizedFileURL
         Self.pendingFlushers.removeValue(forKey: standardized)
+        Self.pendingAsyncFlushers.removeValue(forKey: standardized)
         let snapshot = byConversation
         Self.persistQueue.sync {
             Self.writeSnapshot(snapshot, to: targetURL)
         }
     }
 
+    private func enqueuePendingPersistAsyncIfNeeded() {
+        guard isHydrated, pendingPersistTask != nil else { return }
+        pendingPersistTask?.cancel()
+        pendingPersistTask = nil
+        let targetURL = fileURL
+        let standardized = targetURL.standardizedFileURL
+        Self.pendingFlushers.removeValue(forKey: standardized)
+        Self.pendingAsyncFlushers.removeValue(forKey: standardized)
+        let snapshot = byConversation
+        Self.persistQueue.async {
+            Self.writeSnapshot(snapshot, to: targetURL)
+        }
+    }
+
     private func schedulePersist() {
+        guard isHydrated else {
+            needsPersistAfterHydration = true
+            return
+        }
         let targetURL = fileURL
         let standardized = targetURL.standardizedFileURL
         Self.pendingFlushers[standardized] = { [weak self] in
             self?.flushPersistenceNow()
+        }
+        Self.pendingAsyncFlushers[standardized] = { [weak self] in
+            self?.enqueuePendingPersistAsyncIfNeeded()
         }
         pendingPersistTask?.cancel()
         pendingPersistTask = Task { @MainActor [weak self] in
@@ -658,11 +838,19 @@ final class IOSMessageInteractionStore {
             guard let self, !Task.isCancelled else { return }
             self.pendingPersistTask = nil
             Self.pendingFlushers.removeValue(forKey: standardized)
+            Self.pendingAsyncFlushers.removeValue(forKey: standardized)
             let snapshot = self.byConversation
             Self.persistQueue.async {
                 Self.writeSnapshot(snapshot, to: targetURL)
             }
         }
+    }
+
+    private nonisolated static func readSnapshot(
+        from fileURL: URL
+    ) -> [String: [String: IOSMessageInteractionMetadata]]? {
+        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        return try? JSONDecoder().decode([String: [String: IOSMessageInteractionMetadata]].self, from: data)
     }
 
     private nonisolated static func writeSnapshot(

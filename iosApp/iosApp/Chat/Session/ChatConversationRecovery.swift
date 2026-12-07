@@ -78,14 +78,13 @@ extension ChatViewModel {
         runRegistry.retainActive(keeping: selectedRun)
         let selectedID = store.currentConversation?.id
         ChatEpisodeStore.shared.bindStorage(store.storage, for: selectedID?.toHexDashString())
-        refreshIntelligentUIReceipts(messages: messages, conversationID: selectedID?.toHexDashString())
         refreshContextCompactBoundaries()
         // P1-a: 队列随会话切换重灌（冷启动恢复：只进队列 UI，不自动发送）。
         syncObservedRunActivity()
         bumpMessageRevision(reason: reason)
         chatSuggestions = []
-        // P1-e: 会话切换时异步刷新子线程只读缓存（Room 一次查询；composer 判定
-        // 在切换后立即生效）。
+        // P1-e: 会话切换时异步刷新子线程只读缓存、任务卡回执与 Episode 索引，
+        // 避免切会话同步主帧遍历数百条消息桥接 metadata。
         orchestratedStatusRefreshTask?.cancel()
         orchestratedStatusRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -94,6 +93,10 @@ extension ChatViewModel {
                   self.conversationStore === store,
                   self.currentConversationId == selectedID,
                   let selectedID else { return }
+            self.refreshIntelligentUIReceipts(
+                messages: self.messages,
+                conversationID: selectedID.toHexDashString()
+            )
             await self.ensureEpisodesLoadedAndBackfillIfNeeded(conversationId: selectedID)
         }
     }
@@ -109,6 +112,10 @@ extension ChatViewModel {
         tokenRevision &+= 1
     }
 
+    /// Only inspect the recent tail window for unfinished search tool calls on conversation reload,
+    /// avoiding synchronous KMP `parts` bridging across 200-400+ completed historical messages.
+    static let staleSearchTailWindow = 16
+
     private func messagesByTerminatingStaleSearches(
         in storedMessages: [UIMessage],
         store: IOSConversationStore
@@ -117,7 +124,8 @@ extension ChatViewModel {
               !isGenerationActive(conversationId: conversationId) else {
             return nil
         }
-        let pendingSearches = storedMessages.flatMap { message -> [UIMessagePart.Tool] in
+        let tailMessages = storedMessages.suffix(Self.staleSearchTailWindow)
+        let pendingSearches = tailMessages.flatMap { message -> [UIMessagePart.Tool] in
             guard message.role == MessageRole.assistant, message.finishedAt != nil else { return [] }
             return message.parts.compactMap { $0 as? UIMessagePart.Tool }.filter {
                 IOSSearchExecutor.supportedToolNames.contains($0.toolName) && $0.output.isEmpty

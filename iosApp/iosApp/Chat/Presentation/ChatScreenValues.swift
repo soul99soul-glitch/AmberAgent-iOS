@@ -148,6 +148,10 @@ final class ChatListSummaryHistoryCache {
     private var lastEpisodeMutationRevision: UInt64 = 0
     private var isAtEmptyEpisodeBoundary = false
 
+    #if DEBUG
+    private(set) var prependFastPathHitsForTesting = 0
+    #endif
+
     func resolve(
         messages: [UIMessage],
         conversationId: String?,
@@ -247,6 +251,70 @@ final class ChatListSummaryHistoryCache {
             return currentSlice()
         }
 
+        // Fast path 4: pure older-history prepend (e.g. scroll-up pagination loading ~60 older messages).
+        // Only scan the newly prepended slice instead of re-bridging 200-400+ historical messages.
+        if !lastMessages.isEmpty,
+           conversationId == lastConversationId,
+           messages.count > lastMessages.count {
+            let prependedCount = messages.count - lastMessages.count
+            if Self.suffixIdentical(messages, matching: lastMessages, offset: prependedCount) {
+                #if DEBUG
+                prependFastPathHitsForTesting += 1
+                #endif
+                var nextAllIDs = messageIDsBox.set
+                var prependedUserCount = 0
+                if userMessageCount > 0 {
+                    // Latest user message remains in the existing suffix, so all prepended rows precede it.
+                    var nextBeforeUserIDs = messageIDsBeforeLatestUserBox.set
+                    for index in 0..<prependedCount {
+                        let message = messages[index]
+                        let id = ChatMessageProjector.messageId(for: message)
+                        nextAllIDs.insert(id)
+                        nextBeforeUserIDs.insert(id)
+                        if message.role == MessageRole.user && ChatMessageProjector.isConversationMessage(message) {
+                            prependedUserCount += 1
+                        }
+                    }
+                    if nextBeforeUserIDs.count != messageIDsBeforeLatestUserBox.set.count {
+                        messageIDsBeforeLatestUserBox = ChatMessageIDSetBox(nextBeforeUserIDs)
+                    }
+                } else {
+                    let prependedLastUserIndex = messages[0..<prependedCount].lastIndex {
+                        $0.role == MessageRole.user && ChatMessageProjector.isConversationMessage($0)
+                    } ?? 0
+                    var nextBeforeUserIDs: Set<String> = []
+                    nextBeforeUserIDs.reserveCapacity(prependedLastUserIndex)
+                    for index in 0..<prependedCount {
+                        let message = messages[index]
+                        let id = ChatMessageProjector.messageId(for: message)
+                        nextAllIDs.insert(id)
+                        if index < prependedLastUserIndex {
+                            nextBeforeUserIDs.insert(id)
+                        }
+                        if message.role == MessageRole.user && ChatMessageProjector.isConversationMessage(message) {
+                            prependedUserCount += 1
+                        }
+                    }
+                    if messageIDsBeforeLatestUserBox.set != nextBeforeUserIDs {
+                        messageIDsBeforeLatestUserBox = ChatMessageIDSetBox(nextBeforeUserIDs)
+                    }
+                }
+                if nextAllIDs.count != messageIDsBox.set.count {
+                    messageIDsBox = ChatMessageIDSetBox(nextAllIDs)
+                }
+                userMessageCount += prependedUserCount
+                lastMessages = messages
+                lastConversationId = conversationId
+                lastEpisodeMutationRevision = episodeRevision
+                isAtEmptyEpisodeBoundary = ChatView.resolvedIsAtEmptyEpisodeBoundary(
+                    conversationId: conversationId,
+                    messages: messages,
+                    episodeStore: episodeStore
+                )
+                return currentSlice()
+            }
+        }
+
         // Full rebuild for conversation switch, branch switch, deletion, or middle-history edit.
         let lastUserIndex = messages.lastIndex {
             $0.role == MessageRole.user && ChatMessageProjector.isConversationMessage($0)
@@ -305,6 +373,15 @@ final class ChatListSummaryHistoryCache {
         }
         return true
     }
+
+    private static func suffixIdentical(_ messages: [UIMessage], matching previous: [UIMessage], offset: Int) -> Bool {
+        for index in 0..<previous.count {
+            if messages[offset + index] !== previous[index] {
+                return false
+            }
+        }
+        return true
+    }
 }
 
 /// Keeps the counts and grouped task segments used by the chat chrome independent of repeated body evaluations.
@@ -335,6 +412,7 @@ final class ChatTaskCountCache {
 
     #if DEBUG
     var cachedEntryCountForTesting: Int { entries.count }
+    private(set) var prependFastPathHitsForTesting = 0
     #endif
 
     func counts(messages: [UIMessage], isGenerationActive: Bool) -> Counts {
@@ -453,6 +531,94 @@ final class ChatTaskCountCache {
                 }
                 latestTaskSegments = collectedGroups
                 return (lastTotal, collectedGroups)
+            }
+        }
+
+        // Incremental prepend fast path when older history is prepended ahead of the exact previous suffix
+        // (e.g. scroll-up pagination loading ~60 older messages): scan only `0..<prependedCount` and shift
+        // existing tool-bearing indices instead of re-bridging all 200-400+ historical messages.
+        if !orderedMessages.isEmpty, messages.count > orderedMessages.count {
+            let prependedCount = messages.count - orderedMessages.count
+            var suffixMatches = true
+            for index in 0..<orderedMessages.count {
+                if messages[prependedCount + index] !== orderedMessages[index] {
+                    suffixMatches = false
+                    break
+                }
+            }
+            if suffixMatches {
+                var existingToolMutated = false
+                for oldIndex in toolBearingIndices where oldIndex < orderedEntries.count {
+                    if let entry = orderedEntries[oldIndex],
+                       let identity = entry.identity,
+                       !identity.matches(orderedMessages[oldIndex]) {
+                        existingToolMutated = true
+                        break
+                    }
+                }
+                if !existingToolMutated {
+                    #if DEBUG
+                    prependFastPathHitsForTesting += 1
+                    #endif
+                    var prefixEntries: [Entry?] = Array(repeating: nil, count: prependedCount)
+                    var prefixToolIndices: [Int] = []
+                    var prefixTotal = Counts()
+                    for index in 0..<prependedCount {
+                        let message = messages[index]
+                        guard message.role == MessageRole.assistant else { continue }
+                        let id = ChatMessageProjector.messageId(for: message)
+                        let entry = computeEntry(for: message, id: id, isTail: false)
+                        if entries[id] == nil {
+                            entries[id] = entry
+                        }
+                        prefixEntries[index] = entry
+                        if entry.hasTools {
+                            prefixToolIndices.append(index)
+                        }
+                        prefixTotal.active += entry.counts.active
+                        prefixTotal.needsAttention += entry.counts.needsAttention
+                    }
+                    orderedMessages = messages
+                    orderedEntries = prefixEntries + orderedEntries
+                    toolBearingIndices = prefixToolIndices + toolBearingIndices.map { $0 + prependedCount }
+                    lastTotal.active += prefixTotal.active
+                    lastTotal.needsAttention += prefixTotal.needsAttention
+
+                    var tailMutated = false
+                    if lastIsGenerationActive != isGenerationActive {
+                        let tailIndex = messages.count - 1
+                        let tailMessage = messages[tailIndex]
+                        if tailMessage.role == MessageRole.assistant {
+                            let previousTail = orderedEntries[tailIndex]
+                            let tailId = previousTail?.id ?? ChatMessageProjector.messageId(for: tailMessage)
+                            let updatedTail = computeEntry(for: tailMessage, id: tailId, isTail: isGenerationActive)
+                            if let previousTail {
+                                lastTotal.active -= previousTail.counts.active
+                                lastTotal.needsAttention -= previousTail.counts.needsAttention
+                            }
+                            orderedEntries[tailIndex] = updatedTail
+                            entries[tailId] = updatedTail
+                            lastTotal.active += updatedTail.counts.active
+                            lastTotal.needsAttention += updatedTail.counts.needsAttention
+                            if (previousTail?.hasTools ?? false) != updatedTail.hasTools {
+                                toolBearingIndices = orderedEntries.indices.filter { orderedEntries[$0]?.hasTools == true }
+                            }
+                            tailMutated = true
+                        }
+                        lastIsGenerationActive = isGenerationActive
+                    }
+
+                    if !prefixToolIndices.isEmpty || tailMutated {
+                        var collectedGroups: [ChatTaskRunSegment] = []
+                        for index in toolBearingIndices.reversed() {
+                            if let groups = orderedEntries[index]?.taskGroups, !groups.isEmpty {
+                                collectedGroups.append(contentsOf: groups.reversed())
+                            }
+                        }
+                        latestTaskSegments = collectedGroups
+                    }
+                    return (lastTotal, latestTaskSegments)
+                }
             }
         }
 

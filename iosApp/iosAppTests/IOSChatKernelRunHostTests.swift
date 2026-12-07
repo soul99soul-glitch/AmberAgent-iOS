@@ -91,9 +91,9 @@ final class IOSChatKernelRunHostTests: IOSChatKernelRunHostTestCase {
         XCTAssertEqual(provider.callCount, 1)
     }
 
-    /// P3a:Jev 关闭时,基线注入(只用于压缩预算估算)与最终注入各算一次记忆召回,
-    /// 最终注入在压缩/投影之后现算(读到最新记忆);usage marking 复用最终注入的结果,
-    /// 标记的记忆必须与实际注入的一致。原实现三处各算一次。
+    /// P3a / Opt-3: Jev 关闭且无压缩/投影改写时，普通路径复用第 1 遍基线注入结果与记忆召回结果，
+    /// 避免同一轮内重复执行 `memoryRecallResultForRun` 与 `messagesByInjectingRuntimeContext`；
+    /// usage marking 同样复用该次召回结果，确保标记的记忆与实际注入一致。
     func testMemoryRecallComputedForBaselineAndFinalInjectionAndMarkingReusesFinal() async {
         let harness = makeHarness()
         harness.bindings.prepareJevMemoryRecall = { _, _ in nil } // Jev off/shadow：no override.
@@ -125,10 +125,10 @@ final class IOSChatKernelRunHostTests: IOSChatKernelRunHostTestCase {
         let idle = await waitForHostIdle(host)
         XCTAssertTrue(idle)
 
-        XCTAssertEqual(ruleHitRecording, [false, true], "压缩预算探测只读，最终注入才能计数")
-        XCTAssertEqual(computations.count, 2, "基线注入与最终注入各算一次，usage marking 不再单独计算")
-        XCTAssertEqual(injectionOverrides.map { $0?.prompt }, ["recall-1", "recall-2"], "最终注入必须用注入时刻现算的结果")
-        XCTAssertEqual(recordIdsOverrides.map { $0?.prompt }, ["recall-2"], "标记的记忆必须与最终注入一致")
+        XCTAssertEqual(ruleHitRecording, [false], "普通路径复用第 1 遍注入结果，消除重复注入")
+        XCTAssertEqual(computations.count, 1, "普通路径每轮仅算一次记忆召回，不再重复打分")
+        XCTAssertEqual(injectionOverrides.map { $0?.prompt }, ["recall-1"])
+        XCTAssertEqual(recordIdsOverrides.map { $0?.prompt }, ["recall-1"], "标记的记忆必须与实际注入一致")
     }
 
     func testTerminalCASFailureReleasesLocalOwnerAndSuppressesExternalCompletion() async {
@@ -543,7 +543,7 @@ final class IOSChatKernelRunHostTests: IOSChatKernelRunHostTestCase {
     // MARK: - 逐轮上传准备
 
     /// 上传准备(B1 组合点)必须每轮执行:两个模型轮 → 编排链接刷新两次、
-    /// 运行时语境注入每轮两次(overhead 基线 + 最终注入,CG-C :1977/:2025)。
+    /// 普通路径下每轮运行时语境注入去重为一次(复用第 1 遍基线注入结果)。
     /// session_search 在 nil store 下产出结构化不可用输出,循环继续——
     /// 正好提供一次免审批的工具轮。
     func testUploadPrepRunsEveryRound() async {
@@ -570,7 +570,7 @@ final class IOSChatKernelRunHostTests: IOSChatKernelRunHostTestCase {
         XCTAssertTrue(idleAfterPrep)
         XCTAssertEqual(provider.callCount, 2)
         XCTAssertEqual(orchestrationRefreshCount, 2, "每轮组装前刷新编排链接缓存(CG-C :2024)")
-        XCTAssertEqual(runtimeInjectionCount, 4, "每轮两次注入调用(基线 + 最终)")
+        XCTAssertEqual(runtimeInjectionCount, 2, "普通路径每轮仅注入一次(复用第 1 遍基线注入)")
     }
 
     // MARK: - Adapter 组合钩子 / Host 后台交接

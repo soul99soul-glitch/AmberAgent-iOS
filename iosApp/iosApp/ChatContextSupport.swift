@@ -719,31 +719,49 @@ struct ChatRuntimeContextBuilder {
         return prepared
     }
 
-    private static func systemMessageWithMemoryMetadata(_ text: String, ids: [Int32]) -> UIMessage {
-        let payload: [[String: Any]] = [[
-            "type": "text",
-            "text": text,
-            "metadata": [
-                Self.memoryCitationMetadataKey: Array(Set(ids)).sorted().map { Int($0) },
-                PromptTranscriptKt.PROMPT_SECTION_METADATA: "memory",
-            ]
-        ]]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload),
-              let json = String(data: data, encoding: .utf8),
-              let parts = try? IosToolOutputJsonBridge.shared.decode(json: json) else {
-            return UIMessage.companion.system(prompt: text)
+    private final class MemoryMetadataJsonMemo: @unchecked Sendable {
+        static let shared = MemoryMetadataJsonMemo()
+        private static let capacity = 64
+
+        private let lock = NSLock()
+        let memorySectionElement: Kotlinx_serialization_jsonJsonElement =
+            Kotlinx_serialization_jsonJson.companion.parseToJsonElement(string: "\"memory\"")
+        private var idsElements: [[Int32]: Kotlinx_serialization_jsonJsonElement] = [:]
+
+        func idsElement(for sortedUniqueIds: [Int32]) -> Kotlinx_serialization_jsonJsonElement {
+            if let cached = lock.withLock({ idsElements[sortedUniqueIds] }) {
+                return cached
+            }
+            let jsonArray = "[\(sortedUniqueIds.map(String.init).joined(separator: ","))]"
+            let element = Kotlinx_serialization_jsonJson.companion.parseToJsonElement(string: jsonArray)
+            lock.withLock {
+                if idsElements.count >= Self.capacity {
+                    idsElements.removeAll(keepingCapacity: true)
+                }
+                idsElements[sortedUniqueIds] = element
+            }
+            return element
         }
-        let base = PromptTranscript.shared.sectionMessage(name: "memory", text: text)
-        return base.doCopy(
-            id: base.id,
-            role: base.role,
-            parts: parts,
-            annotations: base.annotations,
-            createdAt: base.createdAt,
-            finishedAt: base.finishedAt,
-            modelId: base.modelId,
-            usage: base.usage,
-            translation: base.translation
+    }
+
+    static func systemMessageWithMemoryMetadata(_ text: String, ids: [Int32]) -> UIMessage {
+        let sortedUniqueIds = Array(Set(ids)).sorted()
+        let memo = MemoryMetadataJsonMemo.shared
+        let metadata: [String: Kotlinx_serialization_jsonJsonElement] = [
+            Self.memoryCitationMetadataKey: memo.idsElement(for: sortedUniqueIds),
+            PromptTranscriptKt.PROMPT_SECTION_METADATA: memo.memorySectionElement,
+        ]
+        let part = IosToolOutputJsonBridge.shared.textPart(text: text, metadata: metadata)
+        return UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: MessageRole.system,
+            parts: [part],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
         )
     }
 

@@ -181,14 +181,32 @@ final class ChatRunUploadPreparation {
             if isFastFirstUpload && !completedFastFirstUpload { cancelRecallWarmup() }
         }
 
-        // 基线注入只用于压缩预算估算，先算一次召回结果给它；最终注入在下方
-        // 按原时机（压缩与投影的 await 之后）现算，保证读到注入前最新的记忆。
+        // 每轮组装前先刷新编排链接缓存(CG-C :2022-2024)，使第 1 遍基线注入即包含最新编排语境，
+        // 从而普通路径（无压缩、无 Jev 改写、无生图提示插入）可直接复用第 1 遍注入结果。
+        await bindings.refreshOrchestrationLinks()
+        try Task.checkCancellation()
+
+        let conversationIdHex = conversationId?.toHexDashString()
+        let hadCompactionBefore = conversationId.map {
+            IOSContextCompactionCoordinator.shared.hasCompletedCompaction(conversationId: $0)
+        } ?? false
+        let continuityBefore: PendingCrossDeviceContinuityContext? = if crossDeviceRoundtripSystemPrompt != nil {
+            crossDeviceRoundtripContinuity
+        } else {
+            conversationIdHex.flatMap { IOSCrossDeviceContinuityStore.shared.active(for: $0) }
+        }
+
+        // 基线注入用于压缩预算估算；预先包含生图路由提示（若当前可见工具含 generate_image），
+        // 使普通路径（无压缩、无 Jev 改写）可直接复用第 1 遍注入结果与 fallbackMemoryRecallResult，
+        // 消除同一轮内的第 2 遍重复拼装。
+        let imageGenPromptMessage = Self.imageGenerationPromptMessageIfNeeded(params: effectiveParams)
+        let baselineInputMessages = imageGenPromptMessage.map { [$0] + requestMessages } ?? requestMessages
         let fallbackMemoryRecallResult = bindings.memoryRecallResultForRun(requestMessages)
 
         // 注入开销估算基于 canonical 输入（无投影），保证压缩预算口径与
         // 原行为一致（等价于 Phase 1 之前 Host 的估算方式）。
         let runtimeBaseline = messagesByInjectingRuntimeContext(
-            requestMessages,
+            baselineInputMessages,
             memoryRecallOverride: fallbackMemoryRecallResult,
             recordRuleHits: false
         )
@@ -249,10 +267,7 @@ final class ChatRunUploadPreparation {
         }
         try Task.checkCancellation()
         guard isCurrentRun() else { return messages }
-        let promptedUploadMessages = Self.messagesByInjectingImageGenerationPromptIfNeeded(
-            preparedUploadMessages,
-            params: effectiveParams
-        )
+        let promptedUploadMessages = imageGenPromptMessage.map { [$0] + preparedUploadMessages } ?? preparedUploadMessages
 
         // Jev Phase 2（上下文筛选）：投影放在压缩之后——压缩摘要的来源始终是
         // canonical 原文（P0），且压缩的预算截断不会伤及省略 marker；同时投影
@@ -272,12 +287,8 @@ final class ChatRunUploadPreparation {
         }
         try Task.checkCancellation()
 
-        // 每轮组装前刷新编排链接缓存(CG-C :2022-2024)。
-        await bindings.refreshOrchestrationLinks()
-        try Task.checkCancellation()
-
         // Jev Phase 1（记忆召回）：在注入前计算本轮统一选中集合，显式持有并
-        // 传给后续两次注入与 usage marking——中途的 await（图片识别等）不会
+        // 传给后续注入与 usage marking——中途的 await（图片识别等）不会
         // 导致注入与标记各拿一份结果。off/shadow 返回 nil，走同步原行为。
         if let memoryRecallTask {
             await withTaskCancellationHandler {
@@ -288,12 +299,46 @@ final class ChatRunUploadPreparation {
             recallWarmup = nil
         }
         try Task.checkCancellation()
-        // Jev 未给出结果时在注入时刻现算（与原行为同一时机与输入），并复用给
-        // usage marking，使标记的记忆与实际注入的一致。
-        let memoryRecallOverride = isFastFirstUpload
-            ? fallbackMemoryRecallResult : (recallBox.value ?? bindings.memoryRecallResultForRun(projectedMessages))
+
+        let hadCompactionAfter = conversationId.map {
+            IOSContextCompactionCoordinator.shared.hasCompletedCompaction(conversationId: $0)
+        } ?? false
+        let continuityAfter: PendingCrossDeviceContinuityContext? = if crossDeviceRoundtripSystemPrompt != nil {
+            crossDeviceRoundtripContinuity
+        } else {
+            conversationIdHex.flatMap { IOSCrossDeviceContinuityStore.shared.active(for: $0) }
+        }
+        let messagesUnchanged = projectedMessages.count == baselineInputMessages.count
+            && zip(projectedMessages, baselineInputMessages).allSatisfy(===)
+        let canReuseRuntimeBaseline = messagesUnchanged
+            && recallBox.value == nil
+            && hadCompactionAfter == hadCompactionBefore
+            && continuityAfter == continuityBefore
+
+        let memoryRecallOverride: ChatMemoryContextBuilder.RecallResult
+        let runtimeInjectedMessages: [UIMessage]
+        if canReuseRuntimeBaseline {
+            memoryRecallOverride = fallbackMemoryRecallResult
+            runtimeInjectedMessages = runtimeBaseline
+            if AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationIdHex),
+               !IOSProceduralRuleStore.shared.rules.isEmpty {
+                _ = IOSProceduralRuleStore.shared.selectActiveForInjection(
+                    conversationId: conversationIdHex,
+                    recordHit: true
+                )
+            }
+        } else {
+            // 压缩/投影/Jev 召回/生图提示或连续性状态变化时走第 2 遍注入，确保最新结果生效。
+            memoryRecallOverride = isFastFirstUpload
+                ? fallbackMemoryRecallResult : (recallBox.value ?? bindings.memoryRecallResultForRun(projectedMessages))
+            runtimeInjectedMessages = messagesByInjectingRuntimeContext(
+                projectedMessages,
+                memoryRecallOverride: memoryRecallOverride,
+                recordRuleHits: true
+            )
+        }
         let rawPreparedMessages = try await bindings.prepareImageAttachments(
-            messagesByInjectingRuntimeContext(projectedMessages, memoryRecallOverride: memoryRecallOverride, recordRuleHits: true),
+            runtimeInjectedMessages,
             effectiveParams.model,
             settings,
             conversationId
@@ -449,15 +494,14 @@ final class ChatRunUploadPreparation {
     }
 
     /// CG-C :2098-2118 同款:generate_image 在目录时前置路由指引系统消息。
-    private static func messagesByInjectingImageGenerationPromptIfNeeded(
-        _ messages: [UIMessage],
+    private static func imageGenerationPromptMessageIfNeeded(
         params: TextGenerationParams
-    ) -> [UIMessage] {
+    ) -> UIMessage? {
         guard params.tools.contains(where: { $0.name == "generate_image" }) else {
-            return messages
+            return nil
         }
         let prompt = ChatImageGenerationReference.routingGuidancePrompt
-        let systemMessage = UIMessage(
+        return UIMessage(
             id: KotlinUuid.companion.random(),
             role: MessageRole.system,
             parts: [UIMessagePart.Text(text: prompt, metadata: nil)],
@@ -468,7 +512,6 @@ final class ChatRunUploadPreparation {
             usage: nil,
             translation: nil
         )
-        return [systemMessage] + messages
     }
 
     /// CG-C applyCompactEvent :2067-2096 同款映射。

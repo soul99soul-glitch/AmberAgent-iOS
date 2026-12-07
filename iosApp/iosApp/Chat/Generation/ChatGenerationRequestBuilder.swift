@@ -166,7 +166,9 @@ extension ChatViewModel {
                 let latestUserMessage = uploadableMessages[latestUserIndex]
                 let rawUserText = latestUserMessage.toText().trimmingCharacters(in: .whitespacesAndNewlines)
                 isHandoffOpenTurn = rawUserText.hasPrefix("[internal:handoff_open]")
-                if !rawUserText.isEmpty, !rawUserText.hasPrefix("[mailbox "),
+                // Pass 1 (recordRuleHits == false) captures user intent once per round;
+                // skip duplicate capture if Pass 2 runs after compaction / Jev projection.
+                if !recordRuleHits, !rawUserText.isEmpty, !rawUserText.hasPrefix("[mailbox "),
                    !isHandoffOpenTurn,
                    !BotCollaborationCoordinator.isRelayMessage(latestUserMessage) {
                     let currentTurnToolNames = Set(
@@ -245,14 +247,18 @@ extension ChatViewModel {
         override: ChatMemoryContextBuilder.RecallResult? = nil,
         state: ChatConversationRunState? = nil
     ) -> [Int32] {
+        let conversationId = (state ?? currentRun.state).conversationId?.toHexDashString()
+        if let override {
+            return AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationId) ? override.ids : []
+        }
         let uploadableMessages = messages.filter { !Self.isLocalGenerationError($0) }
         return ChatRuntimeContextBuilder(
             sharedSettings: sharedSettings,
             mcpTools: mcpManager.tools,
             miniAppRepository: miniAppRepository,
             miniAppRuntimeEnabled: isMiniAppRuntimeEnabled,
-            conversationId: (state ?? currentRun.state).conversationId?.toHexDashString()
-        ).memoryRecallResult(for: uploadableMessages, override: override).ids
+            conversationId: conversationId
+        ).memoryRecallResult(for: uploadableMessages, override: nil).ids
     }
 
     /// P3a：Jev 关闭/未提供覆盖时的兜底记忆召回结果，供 `ChatKernelRunHost`
@@ -540,161 +546,145 @@ extension ChatViewModel {
             providerOverwrite: currentModel?.providerOverwrite
         )
         // Tool declarations: iOS search/scrape, memory, WebMount, MCP,
-        // sub-agent dispatch, and model-council run. The model decides which to
-        // call; the iOS onComplete dispatch routes each to its executor.
-        var toolDeclarations: [Tool] = []
-        if searchEnabled {
-            toolDeclarations.append(ToolKt.createSearchWebToolDeclaration())
-            toolDeclarations.append(ToolKt.createScrapeWebToolDeclaration())
-        }
-        if AmberHubStore.shared.allowsGlobalMemory(conversationId: state.conversationId?.toHexDashString()),
-           IOSMemoryToolExecutor.isEnabled(runtime: sharedSettings.agentRuntime) {
-            toolDeclarations.append(MemoryWikiToolKt.createMemoryWikiEnabledToolDeclaration())
-        }
-        if imageGenerationConfigured {
-            toolDeclarations.append(ToolKt.createImageGenToolDeclaration())
-        }
-        if localToolExecutor != nil {
-            toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-                names: workspaceToolNamesForCurrentTurn()
-            ))
-        }
-        if localToolExecutor != nil {
-            toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-                names: ishToolNamesForCurrentTurn()
-            ))
-        }
-        if localToolExecutor != nil, isWebMountRuntimeEnabled {
-            toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-                names: Array(IOSWebMountToolCatalog.supportedToolNames).sorted()
-            ))
-        }
-        toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-            names: Array(IOSSkillToolCatalog.toolNames).sorted()
-        ))
-        toolDeclarations.append(ToolKt.createSoulImportToolDeclaration())
-        // Agent 形象人设（Soul）：读免审批；写按产品决定直通，旧版自动进快照栈可回退。
-        toolDeclarations.append(contentsOf: AgentSoulToolDeclarationsKt.createAgentSoulToolDeclarations())
-        toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-            names: Array(IOSRecipeToolCatalog.toolNames).sorted()
-        ))
-        toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-            names: Array(IOSPluginToolCatalog.toolNames).sorted()
-        ))
-        // Apple device capabilities are default-deferred. They enter the full
-        // bridge catalog so tool_search can expose them only when relevant,
-        // excluding capabilities disabled by policy or missing required entitlements.
-        toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-            names: enabledModelToolNames(IOSAppleAgentToolCatalog.toolNames)
-        ))
-        toolDeclarations.append(contentsOf: IOSWakeToolCatalog.declarations)
-        toolDeclarations.append(contentsOf: IOSShortcutAuthoringToolCatalog.declarations)
-        toolDeclarations.append(IOSPhoneControlToolCatalog.preflightDeclaration)
-        if includesPhoneTools {
-            toolDeclarations.append(contentsOf: IOSPhoneControlToolCatalog.declarations)
-        }
+        // sub-agent dispatch, and model-council run. Immutable Kotlin `Tool`
+        // declarations are cached by configuration revision key so every send
+        // avoids re-bridging 60-100+ Kotlin Tool objects and re-reading
+        // `Bundle.main.infoDictionary`; only the lightweight per-run
+        // `IosToolExposureBridge` is created fresh.
+        let memoryWikiEnabled = AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationIdHex)
+            && IOSMemoryToolExecutor.isEnabled(runtime: sharedSettings.agentRuntime)
+        let hasLocalExecutor = localToolExecutor != nil
+        let ishToolNames = hasLocalExecutor ? ishToolNamesForCurrentTurn() : []
+        let appleToolNames = enabledModelToolNamesForDefaultBundle(IOSAppleAgentToolCatalog.toolNames)
         let mcpNetworkEnabled = isCapabilityPolicyEnabled("ios.mcp.tool_call")
-        if mcpNetworkEnabled {
-            toolDeclarations.append(ToolKt.createMcpCallToolDeclaration())
-        }
-        var mcpManagementNames = Array(IOSMcpManagementToolCatalog.toolNames)
-        if !mcpNetworkEnabled {
-            mcpManagementNames.removeAll {
-                $0 == "mcp_test" || $0 == "mcp_import_from_skill"
+        let mcpFingerprint: [ChatStaticToolDeclarationCache.MCPToolFingerprint] = {
+            guard mcpNetworkEnabled else { return [] }
+            let enabledServerNames = Set(mcpManager.servers.filter(\.enabled).map(\.name))
+            guard !enabledServerNames.isEmpty else { return [] }
+            return mcpManager.tools.compactMap { discovered in
+                guard enabledServerNames.contains(discovered.serverName),
+                      discovered.tool.enabled else { return nil }
+                return ChatStaticToolDeclarationCache.MCPToolFingerprint(
+                    serverName: discovered.serverName,
+                    toolName: discovered.tool.name,
+                    description: discovered.tool.description,
+                    inputSchema: discovered.tool.inputSchema
+                )
             }
-        }
-        toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-            names: mcpManagementNames.sorted()
-        ))
-        // P0-b: flatten discovered MCP tools into `mcp__{server}__{tool}`
-        // declarations. They are appended to the BRIDGE's input (never to the
-        // final params — the bridge defers them behind tool_search; mcp_call
-        // stays as the always-on passthrough). Disabled network policy omits
-        // them so they cannot be searched or called this run.
-        if mcpNetworkEnabled {
-            toolDeclarations.append(contentsOf: expandedMcpToolDeclarations(mcpManager: mcpManager))
-        }
-        // P1-c/P1-d: 线程编排六工具声明。非常驻——照 mcp__* 展开先例只进 bridge
-        // 全目录（tool_search 命中后才进 params.tools），不加新设置项。
-        toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-            names: ["spawn_agent", "list_agents", "interrupt_agent", "send_message", "followup_task", "wait_agent"]
-        ))
-        // 跨会话读取工具声明（session_search/session_read）。非常驻——照线程编排
-        // 先例只进 bridge 全目录（tool_search 命中后才进 params.tools），无设置项。
-        toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-            names: ["session_search", "session_read"]
-        ))
-        // 当前会话原始历史检索（history_search/history_fetch）与归档话题召回（episode_recall）。
-        // 常驻：分段归档或压缩后模型必须能立刻回查原文，不能先依赖 tool_search 的额外一轮。
-        toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-            names: ["history_search", "history_fetch"]
-        ))
-        // 常驻免审批当前时间工具：无论是否开启每轮时间注入，主对话、专职 Bot 与子代理均可直接精准查时间。
-        toolDeclarations.append(contentsOf: IOSCurrentTimeToolCatalog.declarations)
-        if !state.isOrchestratedChild {
-            toolDeclarations.append(ChatEpisodeRecallTool.declaration)
-            toolDeclarations.append(contentsOf: BotCollaborationToolCatalog.declarations.filter {
-                canCreateSpecialistBot || $0.name != BotCollaborationToolCatalog.createToolName
-            })
-            toolDeclarations.append(IOSMessageReactionToolCatalog.declaration)
-            toolDeclarations.append(contentsOf: PersonalTodoToolCatalog.declarations)
-            toolDeclarations.append(LeaveNoteToolCatalog.declaration)
-            toolDeclarations.append(contentsOf: IOSRelayToolCatalog.declarations(onlineDevices: MacGatewayStore.shared.pairedDevicesCapabilities))
-            if !isSpecialistBot { toolDeclarations.append(VoiceCallSession.toolDeclaration) }
-        }
-        // Agent 自配置 provider/model：非常驻 deferred；写密钥仅前台 + 审批。
-        toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-            names: Array(IOSProviderConfigToolCatalog.toolNames).sorted()
-        ))
-        toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-            names: Array(IOSThemePackToolCatalog.toolNames).sorted()
-        ))
-        // SSH profile & key CRUD：非常驻 deferred；写工具仅前台 + 高风险审批。
-        toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-            names: Array(IOSSSHProfileToolCatalog.toolNames).sorted()
-        ))
-        toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(
-            names: Array(IOSSSHKeyToolCatalog.toolNames).sorted()
-        ))
-        // M5: discovery 引导（toolSearchDiscoveryGuidance）教模型用 tools_list
-        // 识别精确工具名——iOS 主目录声明它（常驻；KMP IOS_RESIDENT_TOOL_NAMES
-        // 与 DISCOVERY_UTILITY_TOOLS 已把它列为 resident），执行在桥本地。
-        toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(names: ["tools_list"]))
-        // runtime_status：agent 运行时自省（Jev 模式/凭据存在性/门控/目录计数）。
-        // 常驻首轮可见——模型无需先 tool_search 就能回答"我有什么能力"；
-        // 本地只读执行（ChatToolRuntime.dispatchRuntimeStatusToolCall），无设置项。
-        toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(names: ["runtime_status"]))
-        // P3-a: exec 纯求值工具（JavaScriptCore 沙箱，无 tools 桥）。默认关——
-        // 仅在开关开时进桥输入全目录（非常驻 deferred 池，tool_search 命中后才
-        // 可见可调）；关时零痕迹（声明与执行路径都不存在，模型调用走未知名
-        // 硬失败语义）。
-        // P3-c: wait 与 exec 同开关（cell 生命周期续取，无独立设置项）。
-        if settingsStore.execJavaScriptEnabled {
-            toolDeclarations.append(ToolKt.createExecToolDeclaration())
-            toolDeclarations.append(ToolKt.createWaitToolDeclaration())
-        }
-        if isSlice3ToolEnabled("model_council_run") {
-            toolDeclarations.append(ToolKt.createModelCouncilRunToolDeclaration())
-        }
-        // Standard chat can pause for a focused user decision, same tool surface as novel discussion.
-        toolDeclarations.append(ToolKt.createAskUserToolDeclaration())
-        // Wave B1 (§13.2.4 run-start seam, §16.1): include recipe declarations
-        // from the dynamic registry's CURRENT snapshot. Every recipe is
-        // default-deferred — it enters the bridge's full catalog
-        // (tool_search-searchable) but never the visible set. Descriptors and
-        // search info come from ONE snapshot object, so declaration and
-        // execution availability cannot diverge by revision. No snapshot
-        // (store unreadable) → no recipe surface at all.
-        var recipeSearchInfo: [String: String] = [:]
+        }()
+        let onlineDevices: [IOSPairedDeviceCapabilitiesSnapshot] = state.isOrchestratedChild
+            ? []
+            : MacGatewayStore.shared.pairedDevicesCapabilities
+        let execJavaScriptEnabled = settingsStore.execJavaScriptEnabled
+        let modelCouncilEnabled = isSlice3ToolEnabled("model_council_run")
         let dynamicCatalog = IOSDynamicToolRegistry.shared.currentSnapshot
         lastAssembledDynamicToolSnapshot = dynamicCatalog
-        if let dynamicCatalog,
-           !dynamicCatalog.recipeTools.isEmpty {
-            toolDeclarations.append(contentsOf: dynamicCatalog.recipeDeclarations())
-            recipeSearchInfo = dynamicCatalog.searchInfoByName
-        }
-        if !excludedToolNames.isEmpty {
-            toolDeclarations.removeAll { excludedToolNames.contains($0.name) }
+
+        let cacheKey = ChatStaticToolDeclarationCache.CatalogKey(
+            searchEnabled: searchEnabled,
+            memoryWikiEnabled: memoryWikiEnabled,
+            imageGenerationConfigured: imageGenerationConfigured,
+            hasLocalToolExecutor: hasLocalExecutor,
+            isWebMountRuntimeEnabled: isWebMountRuntimeEnabled,
+            ishToolNames: ishToolNames,
+            appleToolNames: appleToolNames,
+            includesPhoneTools: includesPhoneTools,
+            mcpNetworkEnabled: mcpNetworkEnabled,
+            mcpFingerprint: mcpFingerprint,
+            isOrchestratedChild: state.isOrchestratedChild,
+            canCreateSpecialistBot: canCreateSpecialistBot,
+            isSpecialistBot: isSpecialistBot,
+            onlineDevices: onlineDevices,
+            execJavaScriptEnabled: execJavaScriptEnabled,
+            modelCouncilEnabled: modelCouncilEnabled,
+            dynamicCatalogRevision: dynamicCatalog?.revision,
+            dynamicCatalogContentHash: dynamicCatalog?.contentHash,
+            excludedToolNames: excludedToolNames
+        )
+        let cachedCatalog = ChatStaticToolDeclarationCache.shared.catalog(for: cacheKey) {
+            var toolDeclarations: [Tool] = []
+            if searchEnabled {
+                toolDeclarations.append(contentsOf: ChatStaticToolDeclarationCache.searchTools)
+            }
+            if memoryWikiEnabled {
+                toolDeclarations.append(ChatStaticToolDeclarationCache.memoryWikiTool)
+            }
+            if imageGenerationConfigured {
+                toolDeclarations.append(ChatStaticToolDeclarationCache.imageGenTool)
+            }
+            if hasLocalExecutor {
+                toolDeclarations.append(contentsOf: ChatStaticToolDeclarationCache.workspaceTools)
+                if !ishToolNames.isEmpty {
+                    toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(names: ishToolNames))
+                }
+                if isWebMountRuntimeEnabled {
+                    toolDeclarations.append(contentsOf: ChatStaticToolDeclarationCache.webMountTools)
+                }
+            }
+            toolDeclarations.append(contentsOf: ChatStaticToolDeclarationCache.baseBlock1Tools)
+            // Apple device capabilities are default-deferred. They enter the full
+            // bridge catalog so tool_search can expose them only when relevant,
+            // excluding capabilities disabled by policy or missing required entitlements.
+            if !appleToolNames.isEmpty {
+                toolDeclarations.append(contentsOf: ToolKt.iosToolDeclarations(names: appleToolNames))
+            }
+            toolDeclarations.append(contentsOf: ChatStaticToolDeclarationCache.baseBlock2Tools)
+            if includesPhoneTools {
+                toolDeclarations.append(contentsOf: IOSPhoneControlToolCatalog.declarations)
+            }
+            if mcpNetworkEnabled {
+                toolDeclarations.append(ChatStaticToolDeclarationCache.mcpCallTool)
+            }
+            toolDeclarations.append(
+                contentsOf: mcpNetworkEnabled
+                    ? ChatStaticToolDeclarationCache.mcpManagementAllTools
+                    : ChatStaticToolDeclarationCache.mcpManagementOfflineTools
+            )
+            // P0-b: flatten discovered MCP tools into `mcp__{server}__{tool}`
+            // declarations. They are appended to the BRIDGE's input (never to the
+            // final params — the bridge defers them behind tool_search; mcp_call
+            // stays as the always-on passthrough). Disabled network policy omits
+            // them so they cannot be searched or called this run.
+            if mcpNetworkEnabled && !mcpFingerprint.isEmpty {
+                toolDeclarations.append(contentsOf: expandedMcpToolDeclarations(mcpManager: mcpManager))
+            }
+            toolDeclarations.append(contentsOf: ChatStaticToolDeclarationCache.baseBlock3Tools)
+            if !state.isOrchestratedChild {
+                toolDeclarations.append(ChatEpisodeRecallTool.declaration)
+                toolDeclarations.append(contentsOf: BotCollaborationToolCatalog.declarations.filter {
+                    canCreateSpecialistBot || $0.name != BotCollaborationToolCatalog.createToolName
+                })
+                toolDeclarations.append(IOSMessageReactionToolCatalog.declaration)
+                toolDeclarations.append(contentsOf: PersonalTodoToolCatalog.declarations)
+                toolDeclarations.append(LeaveNoteToolCatalog.declaration)
+                toolDeclarations.append(contentsOf: IOSRelayToolCatalog.declarations(onlineDevices: onlineDevices))
+                if !isSpecialistBot { toolDeclarations.append(VoiceCallSession.toolDeclaration) }
+            }
+            toolDeclarations.append(contentsOf: ChatStaticToolDeclarationCache.baseBlock4Tools)
+            // P3-a/P3-c: exec & wait tools (only declared when switch enabled).
+            if execJavaScriptEnabled {
+                toolDeclarations.append(contentsOf: ChatStaticToolDeclarationCache.execTools)
+            }
+            if modelCouncilEnabled {
+                toolDeclarations.append(ChatStaticToolDeclarationCache.modelCouncilTool)
+            }
+            toolDeclarations.append(ChatStaticToolDeclarationCache.askUserTool)
+            // Wave B1 (§13.2.4 run-start seam, §16.1): include recipe declarations
+            // from the dynamic registry's CURRENT snapshot.
+            var recipeSearchInfo: [String: String] = [:]
+            if let dynamicCatalog,
+               !dynamicCatalog.recipeTools.isEmpty {
+                toolDeclarations.append(contentsOf: dynamicCatalog.recipeDeclarations())
+                recipeSearchInfo = dynamicCatalog.searchInfoByName
+            }
+            if !excludedToolNames.isEmpty {
+                toolDeclarations.removeAll { excludedToolNames.contains($0.name) }
+            }
+            return ChatStaticToolDeclarationCache.CachedCatalog(
+                toolDeclarations: toolDeclarations,
+                availableToolNames: Set(toolDeclarations.map(\.name)),
+                recipeSearchInfo: recipeSearchInfo
+            )
         }
         // P0-a tool discovery: wrap the full static declarations in the shared
         // KMP exposure bridge and surface only the first-round visible subset
@@ -702,7 +692,10 @@ extension ChatViewModel {
         // skill management, … — is exposed on demand via tool_search). The
         // bridge instance is handed to the run coordinator, which owns it for
         // the whole run so hits become callable on the NEXT round.
-        let exposureBridge = IosToolExposureBridge(tools: toolDeclarations, recipeSearchInfo: recipeSearchInfo)
+        let exposureBridge = IosToolExposureBridge(
+            tools: cachedCatalog.toolDeclarations,
+            recipeSearchInfo: cachedCatalog.recipeSearchInfo
+        )
         exposureBridge.exposeToolNames(names: IOSCurrentTimeToolCatalog.supportedToolNames.sorted())
         if !isSpecialistBot {
             exposureBridge.exposeToolNames(names: Array(AgentSoulToolCatalog.toolNames).sorted())
@@ -740,10 +733,9 @@ extension ChatViewModel {
         if includesPhoneTools {
             exposureBridge.exposeToolNames(names: Array(IOSPhoneControlToolCatalog.toolNames).sorted())
         }
-        let availableToolNames = Set(toolDeclarations.map(\.name))
         let passthroughNames = Self.firstRoundPassthroughToolNames(
             for: messages,
-            availableToolNames: availableToolNames
+            availableToolNames: cachedCatalog.availableToolNames
         )
         if !passthroughNames.isEmpty {
             exposureBridge.exposeToolNames(names: passthroughNames)
@@ -841,12 +833,8 @@ extension ChatViewModel {
         return selected
     }
 
-    private func workspaceToolNamesForCurrentTurn() -> [String] {
-        Array(IOSWorkspaceToolCatalog.supportedToolNames).sorted()
-    }
-
     private func ishToolNamesForCurrentTurn() -> [String] {
-        enabledModelToolNames(IOSAgentTerminalToolCatalog.supportedToolNames)
+        enabledModelToolNamesForDefaultBundle(IOSAgentTerminalToolCatalog.supportedToolNames)
     }
 
     #if DEBUG
@@ -1038,6 +1026,16 @@ extension ChatViewModel {
         return localToolExecutor.permissionPolicy(capabilityId: capabilityId) != .disabled
     }
 
+    private func enabledModelToolNamesForDefaultBundle(_ names: Set<String>) -> [String] {
+        let entitledMap = ChatStaticToolDeclarationCache.defaultEntitledCapabilityByToolName
+        return names.filter { toolName in
+            guard let capabilityId = entitledMap[toolName] else { return false }
+            guard let localToolExecutor else { return true }
+            return localToolExecutor.permissionPolicy(capabilityId: capabilityId) != .disabled
+        }
+        .sorted()
+    }
+
     func enabledModelToolNames(
         _ names: Set<String>,
         bundleIdentifier: String? = Bundle.main.bundleIdentifier,
@@ -1057,5 +1055,163 @@ extension ChatViewModel {
             return localToolExecutor.permissionPolicy(capabilityId: capability.id) != .disabled
         }
         .sorted()
+    }
+}
+
+/// Process-lifetime bounded cache for immutable Kotlin `Tool` declaration catalogs
+/// and default-bundle entitlement lookups used by `ChatViewModel.makeTextGenerationParams`.
+@MainActor
+final class ChatStaticToolDeclarationCache {
+    static let shared = ChatStaticToolDeclarationCache()
+    private static let maxEntries = 8
+
+    struct MCPToolFingerprint: Equatable {
+        let serverName: String
+        let toolName: String
+        let description: String?
+        let inputSchema: String?
+    }
+
+    struct CatalogKey: Equatable {
+        let searchEnabled: Bool
+        let memoryWikiEnabled: Bool
+        let imageGenerationConfigured: Bool
+        let hasLocalToolExecutor: Bool
+        let isWebMountRuntimeEnabled: Bool
+        let ishToolNames: [String]
+        let appleToolNames: [String]
+        let includesPhoneTools: Bool
+        let mcpNetworkEnabled: Bool
+        let mcpFingerprint: [MCPToolFingerprint]
+        let isOrchestratedChild: Bool
+        let canCreateSpecialistBot: Bool
+        let isSpecialistBot: Bool
+        let onlineDevices: [IOSPairedDeviceCapabilitiesSnapshot]
+        let execJavaScriptEnabled: Bool
+        let modelCouncilEnabled: Bool
+        let dynamicCatalogRevision: Int64?
+        let dynamicCatalogContentHash: String?
+        let excludedToolNames: Set<String>
+    }
+
+    struct CachedCatalog {
+        let toolDeclarations: [Tool]
+        let availableToolNames: Set<String>
+        let recipeSearchInfo: [String: String]
+    }
+
+    /// Precomputed once from `Bundle.main` (which is immutable for the app process lifetime).
+    static let defaultEntitledCapabilityByToolName: [String: String] = {
+        let bundleIdentifier = Bundle.main.bundleIdentifier
+        let infoDictionary = Bundle.main.infoDictionary
+        var mapping: [String: String] = [:]
+        for capability in IOSCapabilityRegistry.capabilities where capability.status != .unsupported {
+            guard IOSSystemPermissionCoordinator.missingEntitlements(
+                for: capability,
+                bundleIdentifier: bundleIdentifier,
+                infoDictionary: infoDictionary
+            ).isEmpty else {
+                continue
+            }
+            for toolName in capability.modelToolNames where mapping[toolName] == nil {
+                mapping[toolName] = capability.id
+            }
+        }
+        return mapping
+    }()
+
+    static let searchTools: [Tool] = [
+        ToolKt.createSearchWebToolDeclaration(),
+        ToolKt.createScrapeWebToolDeclaration(),
+    ]
+    static let memoryWikiTool: Tool = MemoryWikiToolKt.createMemoryWikiEnabledToolDeclaration()
+    static let imageGenTool: Tool = ToolKt.createImageGenToolDeclaration()
+    static let workspaceTools: [Tool] = ToolKt.iosToolDeclarations(
+        names: Array(IOSWorkspaceToolCatalog.supportedToolNames).sorted()
+    )
+    static let webMountTools: [Tool] = ToolKt.iosToolDeclarations(
+        names: Array(IOSWebMountToolCatalog.supportedToolNames).sorted()
+    )
+    static let baseBlock1Tools: [Tool] = {
+        var tools: [Tool] = []
+        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSSkillToolCatalog.toolNames).sorted()))
+        tools.append(ToolKt.createSoulImportToolDeclaration())
+        tools.append(contentsOf: AgentSoulToolDeclarationsKt.createAgentSoulToolDeclarations())
+        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSRecipeToolCatalog.toolNames).sorted()))
+        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSPluginToolCatalog.toolNames).sorted()))
+        return tools
+    }()
+    static let baseBlock2Tools: [Tool] = {
+        var tools: [Tool] = []
+        tools.append(contentsOf: IOSWakeToolCatalog.declarations)
+        tools.append(contentsOf: IOSShortcutAuthoringToolCatalog.declarations)
+        tools.append(IOSPhoneControlToolCatalog.preflightDeclaration)
+        return tools
+    }()
+    static let mcpCallTool: Tool = ToolKt.createMcpCallToolDeclaration()
+    static let mcpManagementAllTools: [Tool] = ToolKt.iosToolDeclarations(
+        names: Array(IOSMcpManagementToolCatalog.toolNames).sorted()
+    )
+    static let mcpManagementOfflineTools: [Tool] = {
+        var names = Array(IOSMcpManagementToolCatalog.toolNames)
+        names.removeAll { $0 == "mcp_test" || $0 == "mcp_import_from_skill" }
+        return ToolKt.iosToolDeclarations(names: names.sorted())
+    }()
+    static let baseBlock3Tools: [Tool] = {
+        var tools: [Tool] = []
+        tools.append(contentsOf: ToolKt.iosToolDeclarations(
+            names: ["spawn_agent", "list_agents", "interrupt_agent", "send_message", "followup_task", "wait_agent"]
+        ))
+        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: ["session_search", "session_read"]))
+        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: ["history_search", "history_fetch"]))
+        tools.append(contentsOf: IOSCurrentTimeToolCatalog.declarations)
+        return tools
+    }()
+    static let baseBlock4Tools: [Tool] = {
+        var tools: [Tool] = []
+        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSProviderConfigToolCatalog.toolNames).sorted()))
+        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSThemePackToolCatalog.toolNames).sorted()))
+        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSSSHProfileToolCatalog.toolNames).sorted()))
+        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSSSHKeyToolCatalog.toolNames).sorted()))
+        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: ["tools_list"]))
+        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: ["runtime_status"]))
+        return tools
+    }()
+    static let execTools: [Tool] = [
+        ToolKt.createExecToolDeclaration(),
+        ToolKt.createWaitToolDeclaration(),
+    ]
+    static let modelCouncilTool: Tool = ToolKt.createModelCouncilRunToolDeclaration()
+    static let askUserTool: Tool = ToolKt.createAskUserToolDeclaration()
+
+    private var entries: [(key: CatalogKey, value: CachedCatalog)] = []
+
+    #if DEBUG
+    private(set) var buildCountForTesting = 0
+
+    func resetForTesting() {
+        entries.removeAll(keepingCapacity: false)
+        buildCountForTesting = 0
+    }
+    #endif
+
+    func catalog(for key: CatalogKey, build: () -> CachedCatalog) -> CachedCatalog {
+        if let index = entries.firstIndex(where: { $0.key == key }) {
+            let hit = entries[index]
+            if index != entries.count - 1 {
+                entries.remove(at: index)
+                entries.append(hit)
+            }
+            return hit.value
+        }
+        #if DEBUG
+        buildCountForTesting += 1
+        #endif
+        let built = build()
+        if entries.count >= Self.maxEntries {
+            entries.removeFirst()
+        }
+        entries.append((key: key, value: built))
+        return built
     }
 }
