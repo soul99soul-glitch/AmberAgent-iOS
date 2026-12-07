@@ -14,7 +14,7 @@ enum BotCollaborationToolCatalog {
         sendMessageToolName,
     ]
 
-    nonisolated static let maxRelayHops = 2
+    nonisolated static let maxRelayHops = 4
     nonisolated static let relayHopMetadataKey = "bot_relay_hop"
     nonisolated static let relayFromIdMetadataKey = "bot_relay_from_id"
     nonisolated static let relayFromNameMetadataKey = "bot_relay_from_name"
@@ -68,7 +68,7 @@ enum BotCollaborationToolCatalog {
             ),
             makeTool(
                 name: sendMessageToolName,
-                description: "Send an asynchronous message or task to another Specialist Bot (by bot_id or name) or back to the main persona (target=\"main\"). Runs concurrently on the target's own conversation without blocking you. Guarded by max_hops=2 and forbids sending to yourself.",
+                description: "Send an asynchronous message or task to another Specialist Bot (by bot_id or name) or back to the main persona (target=\"main\"). Runs concurrently on the target's own conversation without blocking you. Guarded by max_hops=\(maxRelayHops) and forbids sending to yourself.",
                 schema: """
                 {
                   "type": "object",
@@ -83,7 +83,7 @@ enum BotCollaborationToolCatalog {
                     },
                     "reply_to_sender": {
                       "type": "boolean",
-                      "description": "Optional. If true, automatically relay the target bot's reply back to your conversation when done (subject to max_hops=2). Defaults to false."
+                      "description": "Optional. If true, automatically relay the target bot's reply back to your conversation when done (subject to max_hops=\(maxRelayHops)). Defaults to false."
                     }
                   },
                   "required": ["target", "message"],
@@ -105,14 +105,12 @@ enum BotCollaborationToolCatalog {
     static func canCreateBot(
         conversationId: String?,
         isOrchestratedChild: Bool = false,
-        specialistBotStore: SpecialistBotStore = .shared,
-        automationLines: IOSPhoneAutomationLines = .shared
+        specialistBotStore: SpecialistBotStore = .shared
     ) -> Bool {
         guard !isOrchestratedChild else { return false }
         let normalized = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !normalized.isEmpty else { return true }
-        return !automationLines.isDedicated(conversationID: normalized)
-            && specialistBotStore.findByConversationId(normalized) == nil
+        return specialistBotStore.findByConversationId(normalized) == nil
     }
 
     private nonisolated static func makeTool(name: String, description: String, schema: String) -> Tool {
@@ -271,20 +269,17 @@ final class BotCollaborationCoordinator {
 
     private let specialistBotStore: SpecialistBotStore
     private let agentSoulStore: AgentSoulStore
-    private let automationLines: IOSPhoneAutomationLines
     private var mainConversationIdProvider: @MainActor () -> String?
     private var dispatcher: (any BotMessageDispatching)?
 
     init(
         specialistBotStore: SpecialistBotStore = .shared,
         agentSoulStore: AgentSoulStore = .shared,
-        automationLines: IOSPhoneAutomationLines = .shared,
         mainConversationIdProvider: (@MainActor () -> String?)? = nil,
         dispatcher: (any BotMessageDispatching)? = nil
     ) {
         self.specialistBotStore = specialistBotStore
         self.agentSoulStore = agentSoulStore
-        self.automationLines = automationLines
         self.mainConversationIdProvider = mainConversationIdProvider ?? { [weak specialistBotStore] in
             specialistBotStore?.mainConversationId
         }
@@ -379,18 +374,15 @@ final class BotCollaborationCoordinator {
     private func resolvedMainConversationId(fallbackSenderId: String?) -> String? {
         if let provided = mainConversationIdProvider()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !provided.isEmpty,
-           !automationLines.isDedicated(conversationID: provided),
            specialistBotStore.findByConversationId(provided) == nil {
             return provided
         }
         if let remembered = specialistBotStore.mainConversationId?.lowercased(),
-           !automationLines.isDedicated(conversationID: remembered),
            specialistBotStore.findByConversationId(remembered) == nil {
             return remembered
         }
         if let fallback = fallbackSenderId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !fallback.isEmpty,
-           !automationLines.isDedicated(conversationID: fallback),
            specialistBotStore.findByConversationId(fallback) == nil {
             return fallback
         }
@@ -498,9 +490,10 @@ final class BotCollaborationCoordinator {
                 "message": "只有主化身会话可以创建新的专职 Bot。",
             ])
         }
-        // Align with macOS: any ordinary main-persona conversation may create a Specialist Bot
-        // even if the user switched foreground tabs or resumed headless in the background.
-        // Only Specialist Bot conversations, dedicated phone-automation lines, and subagents are denied.
+        // Any non-bot main-persona conversation may create a Specialist Bot,
+        // even if the user switched foreground tabs, resumed headless in the background,
+        // or previously ran a phone automation in that session.
+        // Only Specialist Bot conversations and subagents are denied.
         if specialistBotStore.findByConversationId(senderConversationId) != nil {
             return Self.json([
                 "ok": false,
@@ -511,8 +504,7 @@ final class BotCollaborationCoordinator {
         guard BotCollaborationToolCatalog.canCreateBot(
             conversationId: senderConversationId,
             isOrchestratedChild: false,
-            specialistBotStore: specialistBotStore,
-            automationLines: automationLines
+            specialistBotStore: specialistBotStore
         ) else {
             return Self.json([
                 "ok": false,

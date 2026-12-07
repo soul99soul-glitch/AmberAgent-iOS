@@ -245,41 +245,44 @@ struct SpecialistBotAndReactionsTests {
         )
         #expect(ChatToolCallParsing.jsonObject(selfSendRaw)?["error"] as? String == "self_send_forbidden")
 
-        // 5. Cross-turn max_hops=2 loop guard rejects hop 2 -> hop 3.
-        let hop2Message = ChatBotCollaborationRunner.makeRelayUserMessage(
-            text: "来自上游的第2跳消息",
-            metadata: [BotCollaborationToolCatalog.relayHopMetadataKey: "2"]
+        // 5. Cross-turn max_hops=4 loop guard rejects hop 4 -> hop 5.
+        #expect(BotCollaborationToolCatalog.maxRelayHops == 4)
+        let hop4Message = ChatBotCollaborationRunner.makeRelayUserMessage(
+            text: "来自上游的第4跳消息",
+            metadata: [BotCollaborationToolCatalog.relayHopMetadataKey: "4"]
         )
-        #expect(BotCollaborationCoordinator.extractRelayHop(from: [hop2Message]) == 2)
+        #expect(BotCollaborationCoordinator.extractRelayHop(from: [hop4Message]) == 4)
         let hopExceededRaw = await coordinator.execute(
             toolName: BotCollaborationToolCatalog.sendMessageToolName,
-            arguments: #"{"target":"main","message":"尝试第3跳"}"#,
+            arguments: #"{"target":"main","message":"尝试第5跳"}"#,
             conversationId: bot.conversationId,
-            messages: [hop2Message]
+            messages: [hop4Message]
         )
         #expect(ChatToolCallParsing.jsonObject(hopExceededRaw)?["error"] as? String == "max_hops_exceeded")
     }
 
-    @Test @MainActor func botCreateAllowsBackgroundOrNonSelectedMainSessionAndBlocksDedicatedOrSubagent() async throws {
+    @Test @MainActor func botCreateAllowsAnyMainSessionIncludingAutomationBoundAndBlocksBotOrSubagent() async throws {
         let defaults = makeIsolatedDefaults()
         let foregroundMainConvId = "11111111-2222-3333-4444-555555555555"
         let backgroundMainConvId = "66666666-7777-8888-9999-aaaaaaaaaaaa"
         let headlessMainConvId = "77777777-8888-9999-aaaa-bbbbbbbbbbbb"
-        let dedicatedConvId = "88888888-9999-aaaa-bbbb-cccccccccccc"
+        let automationBoundMainConvId = "88888888-9999-aaaa-bbbb-cccccccccccc"
 
         let botStore = SpecialistBotStore(storageURL: nil, userDefaults: defaults)
         let soulStore = AgentSoulStore(userDefaults: defaults)
         let automationLines = IOSPhoneAutomationLines(defaults: defaults)
-        #expect(automationLines.bindSavedTask(actionID: "duolingo", title: "多邻国打卡", conversationID: dedicatedConvId))
+        #expect(automationLines.bindSavedTask(actionID: "duolingo", title: "多邻国打卡", conversationID: automationBoundMainConvId))
+        #expect(automationLines.isDedicated(conversationID: automationBoundMainConvId))
 
-        let queue = BotPerTargetDispatchQueue { _, _, _ in
-            BotMessageTurnOutcome(succeeded: true, replyText: "ok")
+        var deliveredTargets: [(convId: String, text: String, metadata: [String: String])] = []
+        let queue = BotPerTargetDispatchQueue { targetConvId, text, metadata in
+            deliveredTargets.append((targetConvId, text, metadata))
+            return BotMessageTurnOutcome(succeeded: true, replyText: "ok")
         }
         var currentForegroundMainId: String? = foregroundMainConvId
         let coordinator = BotCollaborationCoordinator(
             specialistBotStore: botStore,
             agentSoulStore: soulStore,
-            automationLines: automationLines,
             mainConversationIdProvider: { currentForegroundMainId },
             dispatcher: queue
         )
@@ -302,15 +305,29 @@ struct SpecialistBotAndReactionsTests {
         )
         #expect(ChatToolCallParsing.jsonObject(createHeadlessRaw)?["ok"] as? Bool == true)
 
-        // 3. Dedicated phone-automation line is rejected with main_session_only.
+        // 3. Even a main session marked as `isDedicated` allows bot_create, main memory, and target="main" delivery.
+        currentForegroundMainId = automationBoundMainConvId
+        botStore.rememberMainConversationIfApplicable(automationBoundMainConvId)
+        #expect(botStore.mainConversationId == automationBoundMainConvId)
         let createFromDedicatedRaw = await coordinator.execute(
             toolName: BotCollaborationToolCatalog.createToolName,
-            arguments: #"{"name":"越权专用线Bot","instructions":"不应创建"}"#,
-            conversationId: dedicatedConvId
+            arguments: #"{"name":"自动化主线Bot","instructions":"协助整理任务"}"#,
+            conversationId: automationBoundMainConvId
         )
-        let createFromDedicatedObj = ChatToolCallParsing.jsonObject(createFromDedicatedRaw)
-        #expect(createFromDedicatedObj?["ok"] as? Bool == false)
-        #expect(createFromDedicatedObj?["error"] as? String == "main_session_only")
+        #expect(ChatToolCallParsing.jsonObject(createFromDedicatedRaw)?["ok"] as? Bool == true)
+
+        let reportToDedicatedMainRaw = await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.sendMessageToolName,
+            arguments: #"{"target":"main","message":"汇报给标记了专用线的主会话"}"#,
+            conversationId: createdBot.conversationId
+        )
+        let reportToDedicatedMainObj = ChatToolCallParsing.jsonObject(reportToDedicatedMainRaw)
+        #expect(reportToDedicatedMainObj?["ok"] as? Bool == true)
+        #expect(reportToDedicatedMainObj?["target_conversation_id"] as? String == automationBoundMainConvId)
+        for _ in 0..<20 where deliveredTargets.isEmpty {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(deliveredTargets.last?.convId == automationBoundMainConvId)
 
         // 4. Specialist bot conversation is still rejected.
         let createFromBotRaw = await coordinator.execute(
@@ -353,7 +370,7 @@ struct SpecialistBotAndReactionsTests {
         #expect(ChatToolCallParsing.jsonObject(dispatchedSubagentRaw)?["error"] as? String == "subagent_not_allowed")
     }
 
-    @Test @MainActor func botCreateExposureAndPromptStayConsistentAcrossMainBotSubagentAndDedicatedLine() throws {
+    @Test @MainActor func botCreateExposureAndPromptStayConsistentAcrossMainAutomationBoundBotAndSubagent() throws {
         let defaults = makeIsolatedDefaults()
         let sharedSettings = IOSSharedSettingsStore(userDefaults: defaults)
         let soulStore = AgentSoulStore(userDefaults: defaults, settingsStore: sharedSettings)
@@ -362,14 +379,15 @@ struct SpecialistBotAndReactionsTests {
         let automationLines = IOSPhoneAutomationLines(defaults: defaults)
 
         let mainUuid = KotlinUuid.companion.random()
-        let dedicatedUuid = KotlinUuid.companion.random()
+        let automationBoundUuid = KotlinUuid.companion.random()
         let childUuid = KotlinUuid.companion.random()
         let botUuid = try #require(IOSOrchestrationLaunchPolicy.parseKotlinUuid(bot.conversationId))
         #expect(automationLines.bindSavedTask(
             actionID: "daily-checkin",
             title: "每日打卡",
-            conversationID: dedicatedUuid.toHexDashString()
+            conversationID: automationBoundUuid.toHexDashString()
         ))
+        #expect(automationLines.isDedicated(conversationID: automationBoundUuid.toHexDashString()))
 
         let viewModel = ChatViewModel(
             settingsStore: SettingsStore(userDefaults: defaults),
@@ -380,50 +398,47 @@ struct SpecialistBotAndReactionsTests {
         let mainState = viewModel.runRegistry.current(for: mainUuid).state
         let mainParams = viewModel.makeTextGenerationParams(
             state: mainState,
-            specialistBotStore: botStore,
-            phoneAutomationLines: automationLines
+            specialistBotStore: botStore
         )
         #expect(mainParams.tools.contains { $0.name == BotCollaborationToolCatalog.createToolName })
 
-        let dedicatedState = viewModel.runRegistry.current(for: dedicatedUuid).state
-        let dedicatedParams = viewModel.makeTextGenerationParams(
-            state: dedicatedState,
-            specialistBotStore: botStore,
-            phoneAutomationLines: automationLines
+        // Even when marked `isDedicated`, a main-persona conversation still exposes bot_create + collaboration tools.
+        let automationBoundState = viewModel.runRegistry.current(for: automationBoundUuid).state
+        let automationBoundParams = viewModel.makeTextGenerationParams(
+            state: automationBoundState,
+            specialistBotStore: botStore
         )
-        #expect(!dedicatedParams.tools.contains { $0.name == BotCollaborationToolCatalog.createToolName })
-        #expect(!(dedicatedState.toolExposureBridge?.fullToolDeclarations().contains {
-            $0.name == BotCollaborationToolCatalog.createToolName
-        } ?? false))
-        #expect(dedicatedParams.tools.contains { $0.name == BotCollaborationToolCatalog.listToolName })
-        #expect(dedicatedParams.tools.contains { $0.name == BotCollaborationToolCatalog.sendMessageToolName })
+        #expect(automationBoundParams.tools.contains { $0.name == BotCollaborationToolCatalog.createToolName })
+        #expect(automationBoundParams.tools.contains { $0.name == BotCollaborationToolCatalog.listToolName })
+        #expect(automationBoundParams.tools.contains { $0.name == BotCollaborationToolCatalog.sendMessageToolName })
 
         let botState = viewModel.runRegistry.current(for: botUuid).state
         let botParams = viewModel.makeTextGenerationParams(
             state: botState,
-            specialistBotStore: botStore,
-            phoneAutomationLines: automationLines
+            specialistBotStore: botStore
         )
         #expect(!botParams.tools.contains { $0.name == BotCollaborationToolCatalog.createToolName })
         #expect(!(botState.toolExposureBridge?.fullToolDeclarations().contains {
             $0.name == BotCollaborationToolCatalog.createToolName
         } ?? false))
+        #expect(botParams.tools.contains { $0.name == BotCollaborationToolCatalog.listToolName })
+        #expect(botParams.tools.contains { $0.name == BotCollaborationToolCatalog.sendMessageToolName })
 
         let childState = viewModel.runRegistry.current(for: childUuid).state
         childState.isOrchestratedChild = true
         let childParams = viewModel.makeTextGenerationParams(
             state: childState,
-            specialistBotStore: botStore,
-            phoneAutomationLines: automationLines
+            specialistBotStore: botStore
         )
         for name in BotCollaborationToolCatalog.toolNames {
             #expect(!childParams.tools.contains { $0.name == name })
             #expect(!(childState.toolExposureBridge?.fullToolDeclarations().contains { $0.name == name } ?? false))
         }
 
-        // Prompt guidance consistency: only ordinary main persona session receives bot_create guidance.
+        // Prompt guidance consistency: main sessions (including automation-bound) receive bot_create guidance;
+        // specialist bots receive their dedicated instructions instead; subagents receive neither.
         let baseMessages = [UIMessage.companion.user(prompt: "帮我建个专职助手")]
-        func hasBotCreateGuidance(conversationId: String, isOrchestratedChild: Bool = false) -> Bool {
+        func injectedSystemText(conversationId: String, isOrchestratedChild: Bool = false) -> String {
             let injected = ChatRuntimeContextBuilder(
                 sharedSettings: sharedSettings,
                 mcpTools: [],
@@ -431,17 +446,124 @@ struct SpecialistBotAndReactionsTests {
                 miniAppRuntimeEnabled: false,
                 soulStore: soulStore,
                 specialistBotStore: botStore,
-                phoneAutomationLines: automationLines,
                 conversationId: conversationId,
                 isOrchestratedChild: isOrchestratedChild
             ).injectingRuntimeContext(into: baseMessages, coalesceSystemMessages: false)
-            return injected.contains { $0.toText().contains(BotCollaborationToolCatalog.mainPersonaGuidancePrompt) }
+            return injected.map { $0.toText() }.joined(separator: "\n")
         }
 
-        #expect(hasBotCreateGuidance(conversationId: mainUuid.toHexDashString()) == true)
-        #expect(hasBotCreateGuidance(conversationId: dedicatedUuid.toHexDashString()) == false)
-        #expect(hasBotCreateGuidance(conversationId: bot.conversationId) == false)
-        #expect(hasBotCreateGuidance(conversationId: childUuid.toHexDashString(), isOrchestratedChild: true) == false)
+        #expect(injectedSystemText(conversationId: mainUuid.toHexDashString()).contains(BotCollaborationToolCatalog.mainPersonaGuidancePrompt))
+        #expect(injectedSystemText(conversationId: automationBoundUuid.toHexDashString()).contains(BotCollaborationToolCatalog.mainPersonaGuidancePrompt))
+        let botSystemText = injectedSystemText(conversationId: bot.conversationId)
+        #expect(!botSystemText.contains(BotCollaborationToolCatalog.mainPersonaGuidancePrompt))
+        #expect(botSystemText.contains("<specialist_bot_instructions>"))
+        #expect(botSystemText.contains("只处理家庭记账"))
+        #expect(!injectedSystemText(conversationId: childUuid.toHexDashString(), isOrchestratedChild: true).contains(BotCollaborationToolCatalog.mainPersonaGuidancePrompt))
+    }
+
+    @Test @MainActor func botToBotMultiHopRelayAndReplyToSenderFullChain() async throws {
+        let defaults = makeIsolatedDefaults()
+        let mainConvId = "dddddddd-1111-2222-3333-444444444444"
+        let botStore = SpecialistBotStore(storageURL: nil, userDefaults: defaults)
+        let soulStore = AgentSoulStore(userDefaults: defaults)
+        let botA = try botStore.create(name: "协调BotA", instructions: "负责拆解任务并向 BotB 核对")
+        let botB = try botStore.create(name: "核对BotB", instructions: "负责核对数据并回复结论")
+
+        struct DispatchedTurn {
+            let targetConversationId: String
+            let text: String
+            let metadata: [String: String]
+        }
+        var dispatchedTurns: [DispatchedTurn] = []
+        var coordinator: BotCollaborationCoordinator!
+
+        let queue = BotPerTargetDispatchQueue { targetConvId, text, metadata in
+            dispatchedTurns.append(DispatchedTurn(targetConversationId: targetConvId, text: text, metadata: metadata))
+            let hop = Int(metadata[BotCollaborationToolCatalog.relayHopMetadataKey] ?? "0") ?? 0
+            let incomingRelay = ChatBotCollaborationRunner.makeRelayUserMessage(text: text, metadata: metadata)
+
+            if targetConvId == botA.conversationId.lowercased(), hop == 1 {
+                // Hop 1 -> Hop 2: BotA delegates to BotB with reply_to_sender=true.
+                let forwardRaw = await coordinator.execute(
+                    toolName: BotCollaborationToolCatalog.sendMessageToolName,
+                    arguments: #"{"target":"核对BotB","message":"帮我核对本月账单","reply_to_sender":true}"#,
+                    conversationId: botA.conversationId,
+                    messages: [incomingRelay]
+                )
+                let forwardObj = ChatToolCallParsing.jsonObject(forwardRaw)
+                #expect(forwardObj?["ok"] as? Bool == true)
+                #expect(forwardObj?["hop"] as? Int == 2)
+                #expect(forwardObj?["reply_to_sender"] as? Bool == true)
+                return BotMessageTurnOutcome(succeeded: true, replyText: "已转交核对BotB处理")
+            }
+
+            if targetConvId == botB.conversationId.lowercased(), hop == 2 {
+                // BotB replies; coordinator must auto-relay back to BotA at hop 3.
+                return BotMessageTurnOutcome(succeeded: true, replyText: "本月账单核对无误，总计 3200 元")
+            }
+
+            if targetConvId == botA.conversationId.lowercased(), hop == 3 {
+                // Hop 3 -> Hop 4: BotA receives BotB's back-relay and reports final conclusion to main.
+                #expect(text.contains("本月账单核对无误，总计 3200 元"))
+                #expect(metadata[BotCollaborationToolCatalog.relayFromIdMetadataKey] == botB.id)
+                #expect(metadata[BotCollaborationToolCatalog.relayTargetBotIdMetadataKey] == botA.id)
+                let reportRaw = await coordinator.execute(
+                    toolName: BotCollaborationToolCatalog.sendMessageToolName,
+                    arguments: #"{"target":"main","message":"已从核对BotB确认：本月账单 3200 元"}"#,
+                    conversationId: botA.conversationId,
+                    messages: [incomingRelay]
+                )
+                let reportObj = ChatToolCallParsing.jsonObject(reportRaw)
+                #expect(reportObj?["ok"] as? Bool == true)
+                #expect(reportObj?["hop"] as? Int == 4)
+                return BotMessageTurnOutcome(succeeded: true, replyText: "已向主化身汇报")
+            }
+
+            if targetConvId == mainConvId, hop == 4 {
+                // Hop 4 -> Hop 5 must be rejected by loop guard.
+                let overLimitRaw = await coordinator.execute(
+                    toolName: BotCollaborationToolCatalog.sendMessageToolName,
+                    arguments: #"{"target":"协调BotA","message":"不应继续第5跳"}"#,
+                    conversationId: mainConvId,
+                    messages: [incomingRelay]
+                )
+                #expect(ChatToolCallParsing.jsonObject(overLimitRaw)?["error"] as? String == "max_hops_exceeded")
+                return BotMessageTurnOutcome(succeeded: true, replyText: "主化身已收到汇总")
+            }
+
+            return BotMessageTurnOutcome(succeeded: true, replyText: "done")
+        }
+
+        coordinator = BotCollaborationCoordinator(
+            specialistBotStore: botStore,
+            agentSoulStore: soulStore,
+            mainConversationIdProvider: { mainConvId },
+            dispatcher: queue
+        )
+
+        // Kick off Hop 0 -> Hop 1 from main persona to BotA.
+        let kickRaw = await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.sendMessageToolName,
+            arguments: #"{"target":"协调BotA","message":"找核对BotB查一下账单再告诉我"}"#,
+            conversationId: mainConvId
+        )
+        let kickObj = ChatToolCallParsing.jsonObject(kickRaw)
+        #expect(kickObj?["ok"] as? Bool == true)
+        #expect(kickObj?["hop"] as? Int == 1)
+
+        // Wait for all 4 hops (Main->BotA[1], BotA->BotB[2], BotB->BotA[3], BotA->Main[4]) to complete.
+        for _ in 0..<50 where dispatchedTurns.count < 4 {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(dispatchedTurns.count == 4)
+        #expect(dispatchedTurns.map(\.targetConversationId) == [
+            botA.conversationId.lowercased(),
+            botB.conversationId.lowercased(),
+            botA.conversationId.lowercased(),
+            mainConvId,
+        ])
+        #expect(dispatchedTurns.map { $0.metadata[BotCollaborationToolCatalog.relayHopMetadataKey] } == ["1", "2", "3", "4"])
+        #expect(dispatchedTurns[3].text.contains("本月账单 3200 元"))
     }
 
     @Test @MainActor func botDispatchQueueSerializesSameTargetAndRunsDistinctBotsConcurrently() async throws {

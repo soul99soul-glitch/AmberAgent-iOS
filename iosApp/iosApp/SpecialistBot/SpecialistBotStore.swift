@@ -181,7 +181,6 @@ final class SpecialistBotStore {
     func rememberMainConversationIfApplicable(_ conversationId: String?) {
         guard let clean = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !clean.isEmpty,
-              !IOSPhoneAutomationLines.shared.isDedicated(conversationID: clean),
               findByConversationId(clean) == nil else {
             return
         }

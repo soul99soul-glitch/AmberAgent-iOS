@@ -438,8 +438,7 @@ extension ChatViewModel {
         includePhoneControlTools: Bool = false,
         state: ChatConversationRunState? = nil,
         excludedToolNames: Set<String> = [],
-        specialistBotStore: SpecialistBotStore = .shared,
-        phoneAutomationLines: IOSPhoneAutomationLines = .shared
+        specialistBotStore: SpecialistBotStore = .shared
     ) -> TextGenerationParams {
         let state = state ?? currentRun.state
         let conversationIdHex = state.conversationId?.toHexDashString()
@@ -447,8 +446,7 @@ extension ChatViewModel {
         let canCreateSpecialistBot = BotCollaborationToolCatalog.canCreateBot(
             conversationId: conversationIdHex,
             isOrchestratedChild: state.isOrchestratedChild,
-            specialistBotStore: specialistBotStore,
-            automationLines: phoneAutomationLines
+            specialistBotStore: specialistBotStore
         )
         let messages = state.messages
         let includesPhoneTools = includePhoneControlTools

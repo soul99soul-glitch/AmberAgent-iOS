@@ -217,7 +217,6 @@ final class IOSConversationStore {
     @ObservationIgnored private var latestImageGenerationStore = IOSLatestImageGenerationStoreState()
     private let subagentConversationIDsProvider: () async throws -> Set<String>
     private let threadEdgeDaoProvider: (() -> ThreadEdgeDao)?
-    @ObservationIgnored private let phoneAutomationLines: IOSPhoneAutomationLines
     private var deletedConversationIds: Set<String> = []
     private var subagentConversationIDs: Set<String> = []
     private var didLoadSummaries = false
@@ -245,10 +244,8 @@ final class IOSConversationStore {
         baseDirectory: URL? = nil,
         subagentConversationIDsProvider: (() async throws -> Set<String>)? = nil,
         threadEdgeDaoProvider: (() -> ThreadEdgeDao)? = nil,
-        lazyBlobHydration: Bool? = nil,
-        phoneAutomationLines: IOSPhoneAutomationLines = .shared
+        lazyBlobHydration: Bool? = nil
     ) {
-        self.phoneAutomationLines = phoneAutomationLines
         // Documents/conversations/ —— iOS Documents 目录会被 iTunes 文件共享暴露，
         // 第一版可接受（便于调试）；后续如要隐藏可换 Application Support。
         let directory = baseDirectory ?? Self.appDirectory
@@ -339,20 +336,9 @@ final class IOSConversationStore {
         applySummaryVisibility()
     }
 
-    /// Visible summaries eligible for implicit default selection (bootstrap, deletion fallback,
-    /// empty-conversation reuse, and "open latest" deep link). Dedicated phone-automation lines
-    /// remain in `summaries` for explicit opening/continuation, but are never auto-selected.
-    var defaultSelectableSummaries: [ConversationSummary] {
-        summaries.filter { !isDedicatedPhoneAutomationConversation($0.id) }
-    }
-
-    private func isDedicatedPhoneAutomationConversation(_ id: KotlinUuid) -> Bool {
-        phoneAutomationLines.isDedicated(conversationID: id.toHexDashString())
-    }
-
     // MARK: - Bootstrap
 
-    /// App 启动时调用：加载摘要列表，选最近一条非专用线会话作为 current；无历史则新建空会话。
+    /// App 启动时调用：加载摘要列表，选最近一条作为 current；无历史则新建空会话。
     func bootstrap(allowNewConversationDuringImport: Bool = false) async {
         didLoadSummaries = false
         isBootstrapped = false
@@ -362,7 +348,7 @@ final class IOSConversationStore {
         _ = await loadSummaryProjectionIfNeeded()
         guard didLoadSummaries, selectionUnchanged() else { return }
 
-        if let first = defaultSelectableSummaries.first,
+        if let first = summaries.first,
            await selectConversationIfAvailable(
                id: first.id, commitIf: selectionUnchanged, allowDuringImport: allowNewConversationDuringImport
            ) {
@@ -374,7 +360,7 @@ final class IOSConversationStore {
         // Resolve that ambiguity before creating the user's first durable conversation.
         await scheduleIndexMaintenance().value
         guard didLoadSummaries, selectionUnchanged() else { return }
-        for candidate in defaultSelectableSummaries {
+        for candidate in summaries {
             if await selectConversationIfAvailable(
                 id: candidate.id, commitIf: selectionUnchanged, allowDuringImport: allowNewConversationDuringImport
             ) { return }
@@ -594,14 +580,11 @@ final class IOSConversationStore {
     func startNewConversationReusingEmpty(commitIf: () -> Bool = { true }) async -> Bool {
         let operationImportEpoch = importEpoch
         guard acceptsImportEpoch(operationImportEpoch) else { return false }
-        if let currentConversation,
-           !isDedicatedPhoneAutomationConversation(currentConversation.id),
-           Self.isReusableEmptyConversation(currentConversation) {
+        if let currentConversation, Self.isReusableEmptyConversation(currentConversation) {
             return true
         }
 
         let sourceSummaries = await visibleSummariesForListing()
-            .filter { !isDedicatedPhoneAutomationConversation($0.id) }
         guard acceptsImportEpoch(operationImportEpoch) else { return false }
 
         if let mostRecent = sourceSummaries.first,
@@ -1275,14 +1258,9 @@ final class IOSConversationStore {
         await removeSummaryOrRefresh(id: id)
 
         if currentConversation?.id == id {
-            var didSelectFallback = false
-            for next in defaultSelectableSummaries {
-                if await selectConversationIfAvailable(id: next.id) {
-                    didSelectFallback = true
-                    break
-                }
-            }
-            if !didSelectFallback {
+            if let next = summaries.first {
+                await selectConversation(id: next.id)
+            } else {
                 await newConversation()
             }
         }

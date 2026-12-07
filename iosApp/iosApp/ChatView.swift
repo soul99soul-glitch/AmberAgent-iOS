@@ -967,7 +967,6 @@ struct ChatView: View {
         func isMainCandidate(_ id: String) -> Bool {
             id.caseInsensitiveCompare(excludedId ?? "") != .orderedSame
                 && !store.isSpecialistBotConversation(id)
-                && !IOSPhoneAutomationLines.shared.isDedicated(conversationID: id)
         }
         // 1. Prefer remembered non-bot main conversation ID if still available.
         if let remembered = store.mainConversationId,
@@ -981,7 +980,7 @@ struct ChatView: View {
                 return
             }
         }
-        // 2. Fall back to the latest non-bot, non-dedicated conversation summary (preserving all history).
+        // 2. Fall back to the latest non-bot conversation summary (preserving all history).
         guard canSelect() else { return }
         if let fallback = conversationStore.summaries.first(where: { summary in
             isMainCandidate(summary.id.toHexDashString())

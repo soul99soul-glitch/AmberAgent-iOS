@@ -649,159 +649,47 @@ final class IOSConversationStoreTests: IOSConversationStoreTestCase {
         )
     }
 
-    func testBootstrapSkipsDedicatedPhoneAutomationLines() async throws {
+    func testBootstrapAndDeletionOpenMostRecentConversationEvenWhenAutomationBound() async throws {
         let baseDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("IOSConversationStoreDedicatedBootstrap-\(UUID().uuidString)")
+            .appendingPathComponent("IOSConversationStoreRecentBootstrap-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: baseDirectory) }
 
-        let suite = "app.amber.ios.tests.dedicated.bootstrap.\(UUID().uuidString)"
+        let suite = "app.amber.ios.tests.recent.bootstrap.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let lines = IOSPhoneAutomationLines(defaults: defaults)
-        let seed = IOSConversationStore(baseDirectory: baseDirectory, phoneAutomationLines: lines)
+        let seed = IOSConversationStore(baseDirectory: baseDirectory)
         await seed.bootstrap()
-        let normalID = try XCTUnwrap(seed.currentConversation?.id)
-        await seed.saveCurrent(messages: [UIMessage.companion.user(prompt: "普通主对话")])
+        let olderID = try XCTUnwrap(seed.currentConversation?.id)
+        await seed.saveCurrent(messages: [UIMessage.companion.user(prompt: "旧对话")])
 
         try await Task.sleep(nanoseconds: 5_000_000)
         await seed.newConversation()
-        let dedicatedID = try XCTUnwrap(seed.currentConversation?.id)
+        let mostRecentID = try XCTUnwrap(seed.currentConversation?.id)
         XCTAssertTrue(lines.bindSavedTask(
             actionID: "duolingo",
             title: "多邻国",
-            conversationID: dedicatedID.toHexDashString()
+            conversationID: mostRecentID.toHexDashString()
         ))
-        await seed.saveCurrent(messages: [UIMessage.companion.user(prompt: "多邻国自动化")])
+        await seed.saveCurrent(messages: [UIMessage.companion.user(prompt: "用户最近的主对话")])
 
-        // 1. Cold start selects the ordinary conversation even though the dedicated line is newer.
-        let restarted = IOSConversationStore(baseDirectory: baseDirectory, phoneAutomationLines: lines)
+        // Cold start must open the user's most recent conversation without forcibly switching away.
+        let restarted = IOSConversationStore(baseDirectory: baseDirectory)
         await restarted.bootstrap()
-        XCTAssertEqual(restarted.currentConversation?.id, normalID)
-        XCTAssertTrue(restarted.summaries.contains { $0.id == dedicatedID }, "Explicit phone-automation entry still resolves its summary")
+        XCTAssertEqual(restarted.currentConversation?.id, mostRecentID)
 
-        // 2. When only dedicated phone-automation lines exist, cold start creates a fresh ordinary conversation.
-        let onlyDedicatedDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("IOSConversationStoreOnlyDedicated-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: onlyDedicatedDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: onlyDedicatedDir) }
-
-        let dedicatedOnlySeed = IOSConversationStore(baseDirectory: onlyDedicatedDir, phoneAutomationLines: lines)
-        await dedicatedOnlySeed.newConversation()
-        let loneDedicatedID = try XCTUnwrap(dedicatedOnlySeed.currentConversation?.id)
-        XCTAssertTrue(lines.bindSavedTask(
-            actionID: "only-dedicated",
-            title: "独立自动化",
-            conversationID: loneDedicatedID.toHexDashString()
-        ))
-
-        let restartedOnlyDedicated = IOSConversationStore(baseDirectory: onlyDedicatedDir, phoneAutomationLines: lines)
-        await restartedOnlyDedicated.bootstrap()
-        let selectedID = try XCTUnwrap(restartedOnlyDedicated.currentConversation?.id)
-        XCTAssertNotEqual(selectedID, loneDedicatedID)
-        XCTAssertFalse(lines.isDedicated(conversationID: selectedID.toHexDashString()))
-    }
-
-    func testDeleteCurrentConversationSkipsDedicatedPhoneAutomationFallback() async throws {
-        let baseDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("IOSConversationStoreDedicatedDelete-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: baseDirectory) }
-
-        let suite = "app.amber.ios.tests.dedicated.delete.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defaults.removePersistentDomain(forName: suite)
-        defer { defaults.removePersistentDomain(forName: suite) }
-
-        let lines = IOSPhoneAutomationLines(defaults: defaults)
-        let store = IOSConversationStore(baseDirectory: baseDirectory, phoneAutomationLines: lines)
-        await store.bootstrap()
-        let olderNormalID = try XCTUnwrap(store.currentConversation?.id)
-        await store.saveCurrent(messages: [UIMessage.companion.user(prompt: "旧普通对话")])
-
+        // Deleting a newer session falls back to the next most recent summary normally.
         try await Task.sleep(nanoseconds: 5_000_000)
-        await store.newConversation()
-        let dedicatedID = try XCTUnwrap(store.currentConversation?.id)
-        XCTAssertTrue(lines.bindSavedTask(
-            actionID: "saved-checkin",
-            title: "打卡任务",
-            conversationID: dedicatedID.toHexDashString()
-        ))
-        await store.saveCurrent(messages: [UIMessage.companion.user(prompt: "自动打卡")])
-
-        try await Task.sleep(nanoseconds: 5_000_000)
-        await store.newConversation()
-        let latestNormalID = try XCTUnwrap(store.currentConversation?.id)
-        await store.saveCurrent(messages: [UIMessage.companion.user(prompt: "最新普通对话")])
-
-        // Deleting latestNormalID must skip the newer dedicated line and fall back to olderNormalID.
-        let firstDeleted = await store.deleteConversation(id: latestNormalID)
-        XCTAssertTrue(firstDeleted)
-        XCTAssertEqual(store.currentConversation?.id, olderNormalID)
-
-        // Deleting the last ordinary conversation must create a fresh ordinary conversation instead of falling into dedicatedID.
-        let secondDeleted = await store.deleteConversation(id: olderNormalID)
-        XCTAssertTrue(secondDeleted)
-        let fallbackID = try XCTUnwrap(store.currentConversation?.id)
-        XCTAssertNotEqual(fallbackID, dedicatedID)
-        XCTAssertFalse(lines.isDedicated(conversationID: fallbackID.toHexDashString()))
-    }
-
-    func testStartNewConversationReusingEmptySkipsDedicatedPhoneAutomationLines() async throws {
-        let baseDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("IOSConversationStoreDedicatedReuseEmpty-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: baseDirectory) }
-
-        let suite = "app.amber.ios.tests.dedicated.reuse.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defaults.removePersistentDomain(forName: suite)
-        defer { defaults.removePersistentDomain(forName: suite) }
-
-        let lines = IOSPhoneAutomationLines(defaults: defaults)
-        let store = IOSConversationStore(baseDirectory: baseDirectory, phoneAutomationLines: lines)
-        await store.bootstrap()
-        let emptyNormalID = try XCTUnwrap(store.currentConversation?.id)
-
-        // Create a newer empty dedicated line and stay on it.
-        try await Task.sleep(nanoseconds: 5_000_000)
-        await store.newConversation()
-        let emptyDedicatedID = try XCTUnwrap(store.currentConversation?.id)
-        XCTAssertTrue(lines.bindSavedTask(
-            actionID: "empty-automation",
-            title: "未运行自动化",
-            conversationID: emptyDedicatedID.toHexDashString()
-        ))
-
-        // 1. Calling startNewConversationReusingEmpty while on an empty dedicated line must NOT stay in it.
-        let reusedFromDedicated = await store.startNewConversationReusingEmpty()
-        XCTAssertTrue(reusedFromDedicated)
-        XCTAssertEqual(store.currentConversation?.id, emptyNormalID)
-
-        // 2. Make the ordinary conversation non-empty, then create a newer empty dedicated line
-        // and switch back to the ordinary conversation so the dedicated line is at summaries.first.
-        await store.saveCurrent(messages: [UIMessage.companion.user(prompt: "普通聊天")])
-        try await Task.sleep(nanoseconds: 5_000_000)
-        await store.newConversation()
-        let newerEmptyDedicatedID = try XCTUnwrap(store.currentConversation?.id)
-        XCTAssertTrue(lines.bindSavedTask(
-            actionID: "newer-empty-automation",
-            title: "更新的未运行自动化",
-            conversationID: newerEmptyDedicatedID.toHexDashString()
-        ))
-        await store.selectConversation(id: emptyNormalID)
-        XCTAssertEqual(store.summaries.first?.id, newerEmptyDedicatedID)
-
-        // Starting a new conversation must NOT reuse the newer empty dedicated line; it creates a new ordinary one.
-        let createdOrdinary = await store.startNewConversationReusingEmpty()
-        XCTAssertTrue(createdOrdinary)
-        let nextID = try XCTUnwrap(store.currentConversation?.id)
-        XCTAssertNotEqual(nextID, emptyDedicatedID)
-        XCTAssertNotEqual(nextID, newerEmptyDedicatedID)
-        XCTAssertNotEqual(nextID, emptyNormalID)
-        XCTAssertFalse(lines.isDedicated(conversationID: nextID.toHexDashString()))
+        await restarted.newConversation()
+        let tempID = try XCTUnwrap(restarted.currentConversation?.id)
+        await restarted.saveCurrent(messages: [UIMessage.companion.user(prompt: "临时会话")])
+        let deleted = await restarted.deleteConversation(id: tempID)
+        XCTAssertTrue(deleted)
+        XCTAssertEqual(restarted.currentConversation?.id, mostRecentID)
+        XCTAssertNotEqual(restarted.currentConversation?.id, olderID)
     }
 
 }

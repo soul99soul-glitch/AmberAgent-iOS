@@ -40,12 +40,10 @@ final class ChatBotCollaborationRunner {
         BotCollaborationCoordinator.shared.attach(
             mainConversationIdProvider: { [weak conversationStore] in
                 if let currentId = conversationStore?.currentConversation?.id.toHexDashString().lowercased(),
-                   !IOSPhoneAutomationLines.shared.isDedicated(conversationID: currentId),
                    !SpecialistBotStore.shared.isSpecialistBotConversation(currentId) {
                     return currentId
                 }
                 if let remembered = SpecialistBotStore.shared.mainConversationId,
-                   !IOSPhoneAutomationLines.shared.isDedicated(conversationID: remembered),
                    !SpecialistBotStore.shared.isSpecialistBotConversation(remembered) {
                     return remembered
                 }
