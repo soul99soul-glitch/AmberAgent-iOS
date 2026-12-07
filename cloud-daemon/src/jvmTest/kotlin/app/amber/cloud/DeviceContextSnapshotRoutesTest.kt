@@ -566,7 +566,8 @@ class DeviceContextSnapshotRoutesTest {
 
             // 2 hours later (past the 1h heartbeat TTL!), listActiveSnapshots still returns full calendar items intact
             val tPlus2h = t0 + 2 * 3_600_000L
-            val active = state.deviceContextStore.listActiveSnapshots(nowEpochMs = tPlus2h, allowedDeviceIds = setOf(owner.id))
+            val reopened = DeviceContextSnapshotStore(state.deviceContextStore.dir)
+            val active = reopened.listActiveSnapshots(nowEpochMs = tPlus2h, allowedDeviceIds = setOf(owner.id))
             assertEquals(1, active.size, "2 小时后快照不得被误删")
             val calItem = active.single().domains.calendarUpcoming!!.items.single()
             assertEquals("12月手机新品发布会彩排", calItem.title)

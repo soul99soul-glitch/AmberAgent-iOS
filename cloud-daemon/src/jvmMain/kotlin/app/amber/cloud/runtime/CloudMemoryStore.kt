@@ -762,7 +762,7 @@ class CloudMemoryStore(
         val active = local + global
         val localIds = local.map { it.id }.toSet()
         if (active.isEmpty()) return emptyList()
-        val terms = tokenizeQuery(query)
+        val terms = query.lowercase().split(Regex("""\s+""")).filter { it.length >= 2 }
         val candidates = if (requireMatch) active.filter { record ->
             terms.any { term -> record.content.contains(term, ignoreCase = true) }
         } else active
@@ -774,22 +774,6 @@ class CloudMemoryStore(
                 }
                 .thenByDescending { it.updatedAt }
         ).take(limit)
-    }
-
-    private fun tokenizeQuery(query: String): List<String> {
-        val lowered = query.lowercase()
-        val out = LinkedHashSet<String>()
-        for (match in Regex("""[a-z0-9]+(?:[._-][a-z0-9]+)*""").findAll(lowered)) {
-            if (match.value.length >= 2) out.add(match.value)
-        }
-        for (match in Regex("""[\u4E00-\u9FFF\u3400-\u4DBF]+""").findAll(lowered)) {
-            val run = match.value
-            if (run.length < 2) continue
-            for (i in 0 until run.length - 1) {
-                out.add(run.substring(i, i + 2))
-            }
-        }
-        return out.toList()
     }
 
     @Synchronized

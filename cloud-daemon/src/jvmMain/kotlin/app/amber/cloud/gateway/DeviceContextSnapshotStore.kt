@@ -109,8 +109,7 @@ data class StoredDeviceContextSnapshot(
 class DeviceContextSnapshotStore(
     val dir: File,
 ) {
-    private val strictJson = Json { ignoreUnknownKeys = false; prettyPrint = false; encodeDefaults = false }
-    private val tolerantJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val snapshotJson = Json
 
     init {
         dir.mkdirs()
@@ -305,7 +304,7 @@ class DeviceContextSnapshotStore(
             activeSummary = if ("activeSummary" in obj) activeSummary else existing?.activeSummary,
         )
         val target = fileForDevice(device.id)
-        atomicWrite0600(target, tolerantJson.encodeToString(snapshot))
+        atomicWrite0600(target, snapshotJson.encodeToString(snapshot))
         return PutResult.Stored(snapshot)
     }
 
@@ -314,7 +313,7 @@ class DeviceContextSnapshotStore(
         val file = fileForDevice(deviceId)
         if (!file.exists()) return ReadResult.Missing
         val snapshot = runCatching {
-            strictJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
+            snapshotJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
         }.getOrElse {
             file.delete()
             return ReadResult.Missing
@@ -344,7 +343,7 @@ class DeviceContextSnapshotStore(
         val active = mutableListOf<StoredDeviceContextSnapshot>()
         for (file in files) {
             val snapshot = runCatching {
-                strictJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
+                snapshotJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
             }.getOrNull()
             if (snapshot == null || nowEpochMs >= snapshot.expiresAtEpochMs) {
                 file.delete()
@@ -364,7 +363,7 @@ class DeviceContextSnapshotStore(
         var removed = 0
         for (file in files) {
             val snapshot = runCatching {
-                strictJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
+                snapshotJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
             }.getOrNull()
             if (snapshot == null || nowEpochMs >= snapshot.expiresAtEpochMs) {
                 if (file.delete()) removed++

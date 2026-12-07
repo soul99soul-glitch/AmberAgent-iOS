@@ -40,7 +40,8 @@ class TodoDeadlineTriggerSource(
             val shouldTrigger = when {
                 resolved.remindAtMs != null -> {
                     val triggerEndMs = maxOf(resolved.dueAtMs, resolved.remindAtMs) + GRACE_AFTER_DUE_MS
-                    nowEpochMs >= resolved.remindAtMs && nowEpochMs <= triggerEndMs
+                    nowEpochMs >= resolved.remindAtMs && nowEpochMs <= triggerEndMs &&
+                        (!resolved.inferred || resolved.dueAtMs - nowEpochMs in 0L..DEADLINE_WINDOW_MS)
                 }
                 else -> {
                     val deltaMs = resolved.dueAtMs - nowEpochMs
@@ -81,6 +82,7 @@ class TodoDeadlineTriggerSource(
         val remindAtMs: Long?,
         val dateKey: String,
         val evePrepHint: String? = null,
+        val inferred: Boolean = false,
     )
 
     internal fun resolveDeadline(
@@ -90,33 +92,42 @@ class TodoDeadlineTriggerSource(
     ): ResolvedDeadline? {
         val structuredDue = todo.dueAtMs
         val structuredRemind = todo.remindAtMs
+        val combinedText = listOfNotNull(todo.title, todo.notes).joinToString("\n")
+        val eveHint = extractEvePrepHint(combinedText)
         if (structuredDue != null || structuredRemind != null) {
             val effectiveDue = structuredDue ?: structuredRemind!!
             val dueDate = Instant.ofEpochMilli(effectiveDue).atZone(zoneId).toLocalDate()
-            val combinedText = listOfNotNull(todo.title, todo.notes).joinToString("\n")
-            val eveHint = extractEvePrepHint(combinedText)
+            val eveReminder = eveReminderAt(eveHint, dueDate, zoneId)
             return ResolvedDeadline(
                 dueAtMs = effectiveDue,
-                remindAtMs = structuredRemind,
+                remindAtMs = structuredRemind ?: eveReminder,
                 dateKey = dueDate.toString(),
                 evePrepHint = eveHint,
+                inferred = structuredRemind == null && eveReminder != null,
             )
         }
 
-        val combinedText = listOfNotNull(todo.title, todo.notes).joinToString("\n")
-        val extractedDate = extractExplicitDate(combinedText, today) ?: return null
-        val eveHint = extractEvePrepHint(combinedText)
-        val extractedTime = extractEventTime(todo.title) ?: LocalTime.of(9, 0)
+        val extractedDate = extractExplicitDate(todo.title, today)
+            ?: extractExplicitDate(todo.notes.orEmpty(), today) ?: return null
+        val extractedTime = extractEventTime(EVE_PREP_REGEX.replace(todo.title, ""))
+            ?: extractEventTime(EVE_PREP_REGEX.replace(todo.notes.orEmpty(), ""))
+            ?: LocalTime.of(9, 0)
         val dueAtMs = LocalDateTime.of(extractedDate, extractedTime)
             .atZone(zoneId)
             .toInstant()
             .toEpochMilli()
         return ResolvedDeadline(
             dueAtMs = dueAtMs,
-            remindAtMs = null,
+            remindAtMs = eveReminderAt(eveHint, extractedDate, zoneId),
             dateKey = extractedDate.toString(),
             evePrepHint = eveHint,
+            inferred = true,
         )
+    }
+
+    private fun eveReminderAt(hint: String?, dueDate: LocalDate, zoneId: ZoneId): Long? {
+        val prepTime = hint?.let(::extractEventTime) ?: return null
+        return dueDate.minusDays(1).atTime(prepTime).minusHours(1).atZone(zoneId).toInstant().toEpochMilli()
     }
 
     private fun buildReminderText(
@@ -185,7 +196,6 @@ class TodoDeadlineTriggerSource(
         }
 
         internal fun extractEventTime(title: String): LocalTime? {
-            if (EVE_PREP_REGEX.containsMatchIn(title)) return null
             CLOCK_COLON_REGEX.find(title)?.let { m ->
                 val h = m.groupValues[1].toIntOrNull()
                 val min = m.groupValues[2].toIntOrNull()

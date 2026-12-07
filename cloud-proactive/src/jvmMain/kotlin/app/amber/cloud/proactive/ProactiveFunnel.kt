@@ -64,6 +64,7 @@ sealed class L1Outcome {
         val checkPrompt: String? = null,
         val expiresAtEpochMs: Long? = null,
         val preferActiveDelivery: Boolean = false,
+        val retryableDedupKey: String? = null,
     ) : L1Outcome() {
         val requiresPrivateConversation: Boolean
             get() = requiresPrivateOrigin(topicKey) || deltaSummary.contains("<untrusted_device_data", ignoreCase = true)
@@ -133,6 +134,15 @@ class L1DeterministicFilter(
         val reportedConflictSignatures: List<String> = emptyList(),
         val processedDeduplicationKeys: List<String> = emptyList(),
         val timedDedupKeys: Map<String, Long> = emptyMap(),
+        val routinePrepBaselines: Map<String, RoutinePrepBaseline> = emptyMap(),
+    )
+
+    @Serializable
+    private data class RoutinePrepBaseline(
+        val materialHash: String,
+        val eventSignature: String,
+        val changed: Boolean,
+        val seenAtMs: Long,
     )
 
     companion object {
@@ -290,6 +300,7 @@ class L1DeterministicFilter(
     private val reportedConflictSignatures = LinkedHashSet<String>()
     private val processedDeduplicationKeys = LinkedHashSet<String>()
     private val timedDedupKeys = LinkedHashMap<String, Long>()
+    private val routinePrepBaselines = LinkedHashMap<String, RoutinePrepBaseline>()
 
     init {
         loadFromDisk()
@@ -321,7 +332,41 @@ class L1DeterministicFilter(
     }
 
     @Synchronized
+    internal fun releaseRetryableDedupKey(key: String) {
+        if (processedDeduplicationKeys.remove(key) || timedDedupKeys.remove(key) != null) persistToDisk()
+    }
+
+    @Synchronized
     fun hasReportedConflictSignature(signature: String): Boolean = reportedConflictSignatures.contains(signature)
+
+    @Synchronized
+    fun shouldPrepareRoutineEvent(signal: ProactiveTriggerSignal.UpcomingEventPrepSignal, zoneId: ZoneId): Boolean {
+        if (!signal.isRoutine || signal.isImportant) return true
+        val series = signal.seriesKey
+            ?: sha256Hex(signal.eventTitle.trim().replace(WHITESPACE_REGEX, " ").lowercase()).take(24)
+        val start = Instant.ofEpochMilli(signal.startMs).atZone(zoneId).toLocalTime()
+        // Compare the recurring schedule, without the occurrence date. The delivery key
+        // below still includes the absolute times so changes within an occurrence are visible.
+        val material = buildPrepMaterialHash(
+            startMs = start.toNanoOfDay() / 1_000_000L,
+            endMs = signal.endMs - signal.startMs,
+            location = signal.location?.replace(WHITESPACE_REGEX, " "),
+            notesSummary = signal.notesSummary?.replace(WHITESPACE_REGEX, " "),
+            memoryMaterialSignature = prepMemorySignature(signal),
+        )
+        val previous = routinePrepBaselines[series]?.takeIf {
+            signal.timestampEpochMs - it.seenAtMs in 0L until PREP_DEDUP_WINDOW_MS
+        }
+        val hasConflict = !signal.conflictSignature.isNullOrBlank()
+        if (previous?.materialHash == material && previous.eventSignature == signal.eventSignature) {
+            return previous.changed || hasConflict
+        }
+        val changed = previous != null && previous.materialHash != material
+        routinePrepBaselines[series] = RoutinePrepBaseline(material, signal.eventSignature, changed, signal.timestampEpochMs)
+        routinePrepBaselines.entries.removeIf { signal.timestampEpochMs - it.value.seenAtMs >= PREP_DEDUP_WINDOW_MS }
+        persistToDisk()
+        return changed || hasConflict
+    }
 
     @Synchronized
     fun evaluate(
@@ -408,6 +453,7 @@ class L1DeterministicFilter(
         state.timedDedupKeys.entries.toList().takeLast(MAX_DEDUP_KEYS).forEach { (k, ts) ->
             if (k.isNotBlank()) timedDedupKeys[k] = ts
         }
+        routinePrepBaselines.putAll(state.routinePrepBaselines)
     }
 
     private fun persistToDisk() {
@@ -417,6 +463,7 @@ class L1DeterministicFilter(
             reportedConflictSignatures = reportedConflictSignatures.toList().takeLast(MAX_DEDUP_KEYS),
             processedDeduplicationKeys = processedDeduplicationKeys.toList().takeLast(MAX_DEDUP_KEYS),
             timedDedupKeys = timedDedupKeys.entries.toList().takeLast(MAX_DEDUP_KEYS).associate { it.key to it.value },
+            routinePrepBaselines = routinePrepBaselines.toMap(),
         )
         ProactiveFilePersistence.atomicWrite0600(file, persistenceJson.encodeToString(snapshot))
     }
@@ -652,21 +699,15 @@ class L1DeterministicFilter(
         val memories = signal.recalledMemories.map { it.trim() }.filter { it.isNotEmpty() }
         val safeNotes = signal.notesSummary?.let { CredentialRedactor.redact(it).trim() }?.takeIf { it.isNotEmpty() }
         val safeLocation = signal.location?.let { CredentialRedactor.redact(it).trim() }?.takeIf { it.isNotEmpty() }
-        val hasAgendaOrConflict = safeNotes != null || !signal.conflictSignature.isNullOrBlank()
-        // 反重复例会硬约束：常规周期例会无新增议程/实质变更/冲突 -> 0 输出、0 L2 调用
-        if (signal.isRoutine && !signal.isImportant && !hasAgendaOrConflict) {
+        if (!shouldPrepareRoutineEvent(signal, zoneId)) {
             return L1Outcome.DroppedUnchanged(reason = "常规周期例会无新增议程或实质变化，跳过会前准备")
-        }
-
-        val effectiveMemSig = signal.memoryMaterialSignature.trim().ifEmpty {
-            memories.sorted().joinToString("\n")
         }
         val materialHash = buildPrepMaterialHash(
             startMs = signal.startMs,
             endMs = signal.endMs,
             location = safeLocation,
             notesSummary = safeNotes,
-            memoryMaterialSignature = effectiveMemSig,
+            memoryMaterialSignature = prepMemorySignature(signal),
             conflictSignature = signal.conflictSignature,
         )
         val dedupKey = buildPrepDedupKey(
@@ -678,6 +719,7 @@ class L1DeterministicFilter(
             return L1Outcome.DroppedUnchanged(reason = "临近日程 $dedupKey 14 天内已生成过会前准备且无实质变更")
         }
 
+        val deliverySignalId = "${signal.signalId.take(31)}_$materialHash"
         val safeTitle = CredentialRedactor.redact(signal.eventTitle.trim()).ifBlank { "临近日程" }
         val startLocal = Instant.ofEpochMilli(signal.startMs).atZone(zoneId).toLocalTime()
         val startTimeText = "%02d:%02d".format(startLocal.hour, startLocal.minute)
@@ -695,13 +737,14 @@ class L1DeterministicFilter(
                 append("。")
             }
             return L1Outcome.PassedWithDelta(
-                signalId = signal.signalId,
+                signalId = deliverySignalId,
                 category = signal.category,
                 topicKey = signal.topicKey,
                 title = "「$safeTitle」${signal.minutesUntilStart} 分钟后开始",
                 deltaSummary = singleLine,
                 skipL2 = true,
                 preferActiveDelivery = true,
+                retryableDedupKey = dedupKey,
                 expiresAtEpochMs = signal.endMs + UPCOMING_EVENT_EXPIRY_GRACE_MS,
             )
         }
@@ -725,7 +768,7 @@ class L1DeterministicFilter(
         }.trim()
 
         return L1Outcome.PassedWithDelta(
-            signalId = signal.signalId,
+            signalId = deliverySignalId,
             category = signal.category,
             topicKey = signal.topicKey,
             title = "会前提醒 · $safeTitle",
@@ -734,6 +777,11 @@ class L1DeterministicFilter(
             expiresAtEpochMs = signal.endMs + UPCOMING_EVENT_EXPIRY_GRACE_MS,
         )
     }
+
+    private fun prepMemorySignature(signal: ProactiveTriggerSignal.UpcomingEventPrepSignal): String =
+        signal.memoryMaterialSignature.trim().ifEmpty {
+            signal.recalledMemories.map { it.trim() }.filter { it.isNotEmpty() }.sorted().joinToString("\n")
+        }
 
     private fun evaluateOverdueReminderPrep(signal: ProactiveTriggerSignal.OverdueReminderPrepSignal): L1Outcome {
         if (signal.overdueItems.isEmpty()) {
@@ -876,6 +924,7 @@ class L1DeterministicFilter(
             deltaSummary = safeBody,
             skipL2 = true,
             preferActiveDelivery = true,
+            retryableDedupKey = dedupKey,
             expiresAtEpochMs = maxOf(signal.dueAtMs, signal.timestampEpochMs) + 24L * 3_600_000L,
         )
     }
@@ -898,6 +947,7 @@ class L1DeterministicFilter(
             deltaSummary = safeBody,
             skipL2 = true,
             preferActiveDelivery = signal.activeDelivery,
+            retryableDedupKey = dedupKey,
             expiresAtEpochMs = signal.timestampEpochMs + 72L * 3_600_000L,
         )
     }

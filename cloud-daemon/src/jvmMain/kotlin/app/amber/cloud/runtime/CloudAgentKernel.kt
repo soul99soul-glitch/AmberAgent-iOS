@@ -345,6 +345,7 @@ class CloudAgentKernel(
     val deviceContextPrepTriggerSource: DeviceContextPrepTriggerSource = DeviceContextPrepTriggerSource(
         deviceContextStore = gatewayState.deviceContextStore,
         memoryStore = memoryStore,
+        l1Filter = proactiveEngine.l1Filter,
         pairedDevicesProvider = gatewayState::loadDevicesStrict,
         zoneIdProvider = { proactiveEngine.restraintGate.budgetConfig.zoneId },
     )
@@ -489,6 +490,7 @@ class CloudAgentKernel(
     private val proactiveScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var proactiveJob: Job? = null
     @Volatile private var activeHeartbeatDigJob: Job? = null
+    private var activeInsightJob: Job? = null
 
     suspend fun awaitOpenLoopScoringIdle() {
         commitmentExtractor.awaitIdle()
@@ -512,7 +514,6 @@ class CloudAgentKernel(
         proactiveEngine.registerTriggerSource(dailyPulseTriggerSource)
         proactiveEngine.registerTriggerSource(calendarConflictTriggerSource)
         proactiveEngine.registerTriggerSource(todoDeadlineTriggerSource)
-        proactiveEngine.registerTriggerSource(proactiveInsightCheckinSource)
         app.amber.cloud.tasks.TaskExecutionTools(taskWorkspace, taskProcesses).register(toolRegistry)
         app.amber.cloud.tasks.TaskNetworkTools(publicHttp, taskWorkspace).register(toolRegistry)
         search.register(toolRegistry) {
@@ -825,7 +826,19 @@ class CloudAgentKernel(
                 try {
                     gatewayState.eventBus.pruneNow()
                     gatewayState.deviceToolMailbox.expireStaleCalls()
-                    runProactiveCycle()
+                    val nowMs = clockMs()
+                    runRegularProactiveCycle(nowMs)
+                    if (activeInsightJob?.isActive != true) {
+                        activeInsightJob = launch {
+                            try {
+                                pollProactiveInsight(nowMs, clockMs)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                recordProactiveDiagnosticError("proactive_insight_check_error", "${e::class.simpleName}: ${e.message.orEmpty()}")
+                            }
+                        }
+                    }
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
@@ -886,6 +899,12 @@ class CloudAgentKernel(
      */
     suspend fun runProactiveCycle(nowOverrideMs: Long? = null): List<ProactiveRunResult> {
         val nowMs = nowOverrideMs ?: clockMs()
+        val results = runRegularProactiveCycle(nowMs)
+        val evaluationClock = if (nowOverrideMs != null) ({ nowOverrideMs }) else clockMs
+        return results + pollProactiveInsight(nowMs, evaluationClock)
+    }
+
+    private suspend fun runRegularProactiveCycle(nowMs: Long): List<ProactiveRunResult> {
         supertagMaintenance.runDue(nowMs)
         scheduleRunner.runDue(nowMs)
         launchBoundedHeartbeatDigIfIdle(nowMs)
@@ -904,11 +923,18 @@ class CloudAgentKernel(
             targetChatId = "",
             channel = null,
             nowOverrideMs = nowMs,
-        ) { signal, result ->
-            val delivered = if (result is ProactiveRunResult.PushedAtL3) deliverProactiveCardToOwner(result) else result
-            proactiveRunHistoryStore.recordFromResult(delivered, fallbackSignal = signal, timestampEpochMs = nowMs)
-            delivered
+        ) { signal, result -> completeProactiveResult(signal, result, nowMs) }
+    }
+
+    private suspend fun pollProactiveInsight(nowMs: Long, evaluationClock: () -> Long): List<ProactiveRunResult> =
+        proactiveEngine.pollSource(proactiveInsightCheckinSource, "", null, nowMs, evaluationClock) { signal, result ->
+            completeProactiveResult(signal, result, evaluationClock())
         }
+
+    private suspend fun completeProactiveResult(signal: ProactiveTriggerSignal, result: ProactiveRunResult, nowMs: Long): ProactiveRunResult {
+        val delivered = if (result is ProactiveRunResult.PushedAtL3) deliverProactiveCardToOwner(result) else result
+        proactiveRunHistoryStore.recordFromResult(delivered, fallbackSignal = signal, timestampEpochMs = nowMs)
+        return delivered
     }
 
     /**
@@ -1094,7 +1120,7 @@ class CloudAgentKernel(
         val signalId = delta.signalId
         var firstReceipt: OutboundReceipt? = pushed.receipt
 
-        // 1. Write proactive_message DialogueEvent (idempotent by id="proactive:{signalId}"; failures must not block delivery)
+        // 1. Persist the card before notifying; the event ID also protects delivery on replay.
         val safeTopicKey = CredentialRedactor.redact(delta.topicKey).take(160)
         val safeCheckPrompt = delta.checkPrompt?.trim()?.takeIf { it.isNotEmpty() }
             ?.let { CredentialRedactor.redact(it).take(2_000) }
@@ -1143,7 +1169,7 @@ class CloudAgentKernel(
                 )
             }
             // Fail closed: never deliver externally when durable event persistence fails.
-            return pushed
+            return pushed.copy(durablyRecorded = false)
         }
 
         // 1b. Publish real-time proactive.whisper event for paired devices on `/v2/devices/self/events`
@@ -1222,7 +1248,7 @@ class CloudAgentKernel(
             )
         }
 
-        return pushed.copy(card = card, receipt = firstReceipt)
+        return pushed.copy(card = card, receipt = firstReceipt, durablyRecorded = true)
     }
 
     // Retained synchronous entry for existing direct callers and the P1 approval lifecycle.

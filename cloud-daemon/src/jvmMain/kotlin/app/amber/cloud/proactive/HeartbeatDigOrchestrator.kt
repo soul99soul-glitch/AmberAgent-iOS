@@ -358,7 +358,7 @@ class HeartbeatDigOrchestrator(
             val loop = openLoopStore.getLoop(pendingEvidence.loopId)
             if (loop != null && loop.status == OpenLoopRecord.STATUS_ACTIVE && loop.expiresAtMs > nowMs) {
                 restraintGate.recordHeartbeatCheck(nowMs)
-                return publishPendingEvidence(loop, pendingEvidence, nowMs)
+                return recordTickOutcome(nowMs, publishPendingEvidence(loop, pendingEvidence, nowMs))
             }
         }
 
@@ -369,15 +369,15 @@ class HeartbeatDigOrchestrator(
         val dedicatedJudge = configuredJudge?.takeIf { it.supportsBoundedOutput }
         val publicJudge = dedicatedJudge ?: mainModel.takeIf { useMainModelForPublicDig && it.supportsBoundedOutput }
         val loop = openLoopStore.selectNextDueLoop(nowMs, mailSpreadMs, includePublicLoops = publicJudge != null)
-        if (loop == null) {
-            restraintGate.recordHeartbeatCheck(nowMs, outcome = "no_due_loop")
-            return HeartbeatTickOutcome.Skipped("no_due_loop")
-        }
-
-        val outcome = when (loop.kind) {
+        val outcome = when (loop?.kind) {
+            null -> HeartbeatTickOutcome.Skipped("no_due_loop")
             OpenLoopRecord.KIND_MAIL_WATCH -> executeMailWatchDig(loop, nowMs)
             else -> executePublicLoopDig(loop, nowMs, checkNotNull(publicJudge), includeConversationSummaries = dedicatedJudge != null)
         }
+        return recordTickOutcome(nowMs, outcome)
+    }
+
+    private fun recordTickOutcome(nowMs: Long, outcome: HeartbeatTickOutcome): HeartbeatTickOutcome {
         val outcomeCode = when (outcome) {
             is HeartbeatTickOutcome.Skipped -> outcome.reason
             is HeartbeatTickOutcome.NoDeltaSilent -> outcome.reason

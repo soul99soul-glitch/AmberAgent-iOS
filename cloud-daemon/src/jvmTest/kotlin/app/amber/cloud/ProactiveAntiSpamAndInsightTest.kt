@@ -15,6 +15,7 @@ import app.amber.cloud.proactive.HeartbeatTickOutcome
 import app.amber.cloud.proactive.L2EvaluationRequest
 import app.amber.cloud.proactive.ProactiveFeedbackAction
 import app.amber.cloud.proactive.ProactiveFollowupCandidate
+import app.amber.cloud.proactive.ProactiveFollowupStore
 import app.amber.cloud.proactive.ProactiveInsightCheckinSource
 import app.amber.cloud.proactive.ProactiveRunResult
 import app.amber.cloud.proactive.ProactiveTriggerSignal
@@ -31,7 +32,10 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
@@ -60,10 +64,58 @@ class ProactiveAntiSpamAndInsightTest {
 
     private fun closeKernel(kernel: CloudAgentKernel) = runBlocking {
         kernel.stopProactiveLoop()
+        kernel.nativeDialogue.closeAndJoin()
         kernel.conversationTagger.closeAndJoin()
         kernel.supertagStore.close()
         kernel.agentRegistry.close()
         kernel.orchestrationStore.close()
+    }
+
+    @Test
+    fun `slow insight leaves deterministic polling running and cannot send after quiet hours start`() = runBlocking {
+        val dir = Files.createTempDirectory("proactive-insight-poll").toFile()
+        val now = AtomicReference(epochMsAt(2026, 12, 12, 22, 58))
+        val modelStarted = CompletableDeferred<Unit>()
+        val modelReply = CompletableDeferred<UIMessage>()
+        val todoPush = CompletableDeferred<PushMessagePayload>()
+        val kernel = CloudAgentKernel(dir, CloudModelClient { messages, _ ->
+            if (messages.any { it.toText().contains("<untrusted_insight_context>") }) {
+                modelStarted.complete(Unit)
+                modelReply.await()
+            } else UIMessage.assistant("{}")
+        }, masterSecretOverride = "insight-poll", clockMs = { now.get() })
+        try {
+            val paired = pairIosWithPush(kernel)
+            val device = kernel.gatewayState.findDeviceById(paired.deviceId)!!
+            kernel.proactiveEngine.restraintGate.updateConfig(heartbeatIntervalMinutes = 30, nowEpochMs = now.get())
+            kernel.gatewayState.pushSender = PushSender { payload ->
+                todoPush.complete(payload)
+                Result.success(Unit)
+            }
+            val remindAt = epochMsAt(2026, 12, 12, 22, 59)
+            kernel.gatewayState.todoSyncStore.mergeBatch(device, listOf(
+                SyncTodoItem(id = "late-train", title = "带上车票", status = "open", remindAtMs = remindAt, updatedAtMs = now.get()),
+            ))
+            kernel.startProactiveLoop(pollIntervalMs = 20)
+            withTimeout(5_000) { modelStarted.await() }
+            now.set(remindAt)
+            assertEquals("带上车票", withTimeout(5_000) { todoPush.await() }.title)
+            now.set(epochMsAt(2026, 12, 12, 23, 0))
+            modelReply.complete(UIMessage.assistant(
+                """{"should_send":true,"category":"timely_care","topic_key":"慢洞察","title":"刚好想起你","body":"今天事情都办妥了，今晚早点休息。"}""",
+            ))
+            withTimeout(5_000) {
+                while (kernel.proactiveRunHistoryStore.recent().none {
+                    it.topicKey.startsWith("insight:") && it.outcome == "suppressed_quiet_hours"
+                }) delay(20)
+            }
+            assertTrue(kernel.orchestrationStore.dialogue.page(after = 0, limit = 100).items.none {
+                it.proactive?.sourceLabel == "洞察留言"
+            })
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
     }
 
     private fun pairIosWithPush(
@@ -122,7 +174,7 @@ class ProactiveAntiSpamAndInsightTest {
                       "domains": {
                         "calendarUpcoming": {
                           "items": [
-                            {"title":"玄戒x 影像专项讨论","startMs":$start,"endMs":${start + 30 * 60_000L},"allDay":false,"routine":true,"seriesKey":"$routineSeries"}
+                            {"title":"玄戒x 影像专项讨论","startMs":$start,"endMs":${start + 30 * 60_000L},"allDay":false,"routine":true,"seriesKey":"$routineSeries","notesSummary":"例行确认本周进度"}
                           ]
                         }
                       }
@@ -134,6 +186,19 @@ class ProactiveAntiSpamAndInsightTest {
                 assertTrue(kernel.runProactiveCycle(nowOverrideMs = now).isEmpty())
             }
             assertEquals(0, l2Calls.get(), "常规周期例会无变化连续两天必须 0 产出、0 L2 调用")
+
+            val revisedAt = day2Now + 60_000L
+            val revisedAgenda = """
+                {"capturedAtEpochMs":$revisedAt,"ttlSeconds":86400,"domains":{"calendarUpcoming":{"items":[
+                    {"title":"玄戒x 影像专项讨论","startMs":$day2Start,"endMs":${day2Start + 30 * 60_000L},"allDay":false,"routine":true,"seriesKey":"$routineSeries","notesSummary":"确认延期的联调窗口"}
+                ]}}}
+            """.trimIndent()
+            assertIs<DeviceContextSnapshotStore.PutResult.Stored>(
+                kernel.gatewayState.deviceContextStore.putRawJson(device, revisedAgenda.toByteArray(), revisedAt),
+            )
+            val revised = assertIs<ProactiveRunResult.PushedAtL3>(kernel.runProactiveCycle(nowOverrideMs = revisedAt).single())
+            assertTrue(revised.card.markdownBody.contains("确认延期的联调窗口"))
+            assertEquals(0, l2Calls.get())
 
             // 3. Non-routine Chinese title WITH memory -> CJK 2-gram recalls memory, calls L2 once, active APNs push with readable title
             kernel.memoryStore.upsertMemory("12月手机新品发布会前记得检查演示机、翻页笔和备用电源")
@@ -309,8 +374,18 @@ class ProactiveAntiSpamAndInsightTest {
             // Quiet hours inside 48h window (Dec 12 01:00) -> 0 signals
             assertTrue(kernel.todoDeadlineTriggerSource.pollAll(epochMsAt(2026, 12, 12, 1, 0)).isEmpty())
 
-            // Daytime inside 48h window (Dec 12 10:00) -> triggers 1 active deterministic reminder with 0 L2 calls
-            val triggerNow = epochMsAt(2026, 12, 12, 10, 0)
+            assertTrue(kernel.todoDeadlineTriggerSource.pollAll(epochMsAt(2026, 12, 12, 20, 59)).isEmpty())
+            // The 22:00 prep starts the night before. Remind at 21:00, and retry inside the window after a budget deferral.
+            val triggerNow = epochMsAt(2026, 12, 12, 21, 0)
+            val gate = kernel.proactiveEngine.restraintGate
+            gate.updateConfig(dailyMaxPushes = 1, nowEpochMs = triggerNow)
+            assertIs<RestraintVerdict.AllowedToPush>(gate.evaluateAndConsume(
+                topicKey = "test:earlier-reminder", summary = "另一条提醒", score = 20, noteworthy = true, nowEpochMs = triggerNow,
+            ))
+            val deferred = assertIs<ProactiveRunResult.SuppressedAtGate>(kernel.runProactiveCycle(nowOverrideMs = triggerNow).single())
+            assertIs<RestraintVerdict.DeferredByBudget>(deferred.restraintVerdict)
+            assertTrue(capturedPushes.isEmpty())
+            gate.updateConfig(dailyMaxPushes = 5, nowEpochMs = triggerNow)
             val cycle1 = kernel.runProactiveCycle(nowOverrideMs = triggerNow)
             val pushed = assertIs<ProactiveRunResult.PushedAtL3>(cycle1.single())
             assertEquals(0, l2Calls.get(), "Todo 临期提醒走轨道一确定性链路，0 L2 调用")
@@ -319,6 +394,15 @@ class ProactiveAntiSpamAndInsightTest {
             assertFalse(pushed.restraintVerdict.silentDelivery, "Todo 临期提醒必须默认 active 推送")
             assertTrue(pushed.card.markdownBody.contains("前一晚 22:00 后禁食禁水"))
             assertEquals(1, capturedPushes.size)
+
+            assertIs<TodoSyncStore.BatchOutcome.Merged>(kernel.gatewayState.todoSyncStore.mergeBatch(device, listOf(
+                SyncTodoItem(id = "todo-evening", title = "12月15日交稿", notes = "18:00截止", status = "open", updatedAtMs = triggerNow),
+            )))
+            assertTrue(kernel.todoDeadlineTriggerSource.pollAll(epochMsAt(2026, 12, 13, 17, 59)).none())
+            val evening = assertIs<ProactiveTriggerSignal.TodoDeadlineSignal>(
+                kernel.todoDeadlineTriggerSource.pollAll(epochMsAt(2026, 12, 13, 18, 0)).single(),
+            )
+            assertEquals(epochMsAt(2026, 12, 15, 18, 0), evening.dueAtMs)
             assertEquals("active", capturedPushes.single().interruptionLevel)
             assertTrue(capturedPushes.single().title.contains("京东门诊体检"))
 
@@ -365,6 +449,13 @@ class ProactiveAntiSpamAndInsightTest {
                 assertEquals(401, client.post("/v2/proactive/followups") {
                     contentType(ContentType.Application.Json)
                     setBody("""{"candidates":[]}""")
+                }.status.value)
+
+                val beyondTtl = nowRef.get() + 31L * 86_400_000L
+                assertEquals(400, client.post("/v2/proactive/followups") {
+                    bearerAuth(ios.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"candidates":[{"id":"too-far","subject":"确认时间","windowStartMs":$beyondTtl,"windowEndMs":$beyondTtl,"expiresAtMs":$beyondTtl}]}""")
                 }.status.value)
 
                 val winStart = epochMsAt(2026, 12, 12, 9, 0)
@@ -415,6 +506,7 @@ class ProactiveAntiSpamAndInsightTest {
                 val listRes = client.get("/v2/proactive/followups") { bearerAuth(ios.token) }
                 assertEquals(200, listRes.status.value)
                 assertEquals(3, json.parseToJsonElement(listRes.bodyAsText()).jsonObject["candidates"]!!.jsonArray.size)
+                assertEquals(3, ProactiveFollowupStore(dir.resolve("proactive")).listDue(nowRef.get()).size)
 
                 // Toggle pushHidePreview via PATCH /v2/proactive/restraint
                 val patchHide = client.patch("/v2/proactive/restraint") {

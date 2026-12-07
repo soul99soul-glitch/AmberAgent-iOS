@@ -17,6 +17,7 @@ class DeviceContextPrepTriggerSource(
     private val deviceContextStore: DeviceContextSnapshotStore,
     private val memoryStore: CloudMemoryStore,
     private val pairedDevicesProvider: () -> List<PairedDevice>,
+    private val l1Filter: L1DeterministicFilter,
     private val zoneIdProvider: () -> ZoneId = { ZoneId.of("Asia/Shanghai") },
 ) : TriggerSource {
 
@@ -44,7 +45,8 @@ class DeviceContextPrepTriggerSource(
 
             // 1. 会前 15–30 分钟临近日程（非全天、非无实质变更的常规周期例会、日历域 24h 内新鲜）
             for (item in nonAllDayItems) {
-                val hasAgenda = !item.notesSummary.isNullOrBlank()
+                val deltaMs = item.startMs - nowEpochMs
+                if (deltaMs < UPCOMING_WINDOW_MIN_MS || deltaMs > UPCOMING_WINDOW_MAX_MS) continue
                 val conflictPeers = nonAllDayItems.filter { other ->
                     other !== item &&
                         !(item.routine && other.routine) &&
@@ -56,9 +58,6 @@ class DeviceContextPrepTriggerSource(
                     .sorted()
                     .takeIf { it.isNotEmpty() }
                     ?.joinToString(";")
-                if (item.routine && !item.important && !hasAgenda) continue
-                val deltaMs = item.startMs - nowEpochMs
-                if (deltaMs < UPCOMING_WINDOW_MIN_MS || deltaMs > UPCOMING_WINDOW_MAX_MS) continue
                 val normalizedTitle = item.title.trim().replace(WHITESPACE_REGEX, " ").lowercase()
                 val sig = L1DeterministicFilter.sha256Hex(
                     "$normalizedTitle|${item.startMs}"
@@ -88,28 +87,30 @@ class DeviceContextPrepTriggerSource(
                     .sortedBy { it.id }
                     .joinToString(",") { "${it.id}:${it.updatedAt}" }
                 val minutesUntil = (deltaMs.toDouble() / 60_000.0).roundToInt().coerceIn(15, 30)
-                val topicKey = item.seriesKey?.let { "prep:event:s:$it" } ?: "prep:event:$sig"
-                signals.add(
-                    ProactiveTriggerSignal.UpcomingEventPrepSignal(
-                        signalId = "prep_ev_$sig",
-                        eventSignature = sig,
-                        eventTitle = item.title,
-                        startMs = item.startMs,
-                        endMs = item.endMs,
-                        minutesUntilStart = minutesUntil,
-                        deviceName = deviceLabel,
-                        recalledMemories = recalled,
-                        topicKey = topicKey,
-                        timestampEpochMs = nowEpochMs,
-                        seriesKey = item.seriesKey,
-                        isRoutine = item.routine,
-                        isImportant = item.important,
-                        location = item.location,
-                        notesSummary = item.notesSummary,
-                        memoryMaterialSignature = memoryMaterialSig,
-                        conflictSignature = conflictSig,
-                    )
+                val seriesKey = item.seriesKey ?: if (item.routine) {
+                    L1DeterministicFilter.sha256Hex(normalizedTitle).take(24)
+                } else null
+                val topicKey = seriesKey?.let { "prep:event:s:$it" } ?: "prep:event:$sig"
+                val signal = ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                    signalId = "prep_ev_$sig",
+                    eventSignature = sig,
+                    eventTitle = item.title,
+                    startMs = item.startMs,
+                    endMs = item.endMs,
+                    minutesUntilStart = minutesUntil,
+                    deviceName = deviceLabel,
+                    recalledMemories = recalled,
+                    topicKey = topicKey,
+                    timestampEpochMs = nowEpochMs,
+                    seriesKey = seriesKey,
+                    isRoutine = item.routine,
+                    isImportant = item.important,
+                    location = item.location,
+                    notesSummary = item.notesSummary,
+                    memoryMaterialSignature = memoryMaterialSig,
+                    conflictSignature = conflictSig,
                 )
+                if (l1Filter.shouldPrepareRoutineEvent(signal, zoneIdProvider())) signals.add(signal)
             }
 
             // 2. 延期超过 24 小时的待办提醒
