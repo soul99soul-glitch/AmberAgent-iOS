@@ -63,6 +63,19 @@ struct ConversationsView: View {
         return hasher.finalize()
     }
 
+    static func emptyListTitle(
+        didLoadSummaries: Bool,
+        isBootstrapped: Bool,
+        migrationStatusText: String?,
+        isSearching: Bool
+    ) -> LocalizedStringKey {
+        if !didLoadSummaries {
+            if let migrationStatusText { return LocalizedStringKey(migrationStatusText) }
+            return isBootstrapped ? "暂时无法读取会话" : "正在加载会话…"
+        }
+        return isSearching ? "没有匹配的会话" : "还没有会话"
+    }
+
     var body: some View {
         // snapshot 为 @ObservationIgnored；读 revision 才能在改昵称后刷新头像首字。
         let _ = sharedSettings.revision
@@ -114,7 +127,12 @@ struct ConversationsView: View {
                 }
 
                 if visibleSummaries.isEmpty {
-                    HomeEmptyCard(title: isSearchExpanded && !searchQuery.isEmpty ? "没有匹配的会话" : "还没有会话")
+                    HomeEmptyCard(title: Self.emptyListTitle(
+                        didLoadSummaries: conversationStore.didLoadSummaries,
+                        isBootstrapped: conversationStore.isBootstrapped,
+                        migrationStatusText: conversationStore.migrationStatusText,
+                        isSearching: isSearchExpanded && !searchQuery.isEmpty
+                    ))
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)

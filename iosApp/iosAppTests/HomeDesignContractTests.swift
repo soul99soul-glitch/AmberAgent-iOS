@@ -1,10 +1,28 @@
 import Foundation
 import Shared
+import SwiftUI
 import UIKit
 import XCTest
 @testable import iosApp
 
 final class HomeDesignContractTests: XCTestCase {
+    @MainActor
+    func testHistoryShowsMigrationProgressBeforeSummariesAreReady() {
+        let progress = "正在升级本地对话存储…(42/220)"
+        XCTAssertEqual(ConversationsView.emptyListTitle(
+            didLoadSummaries: false, isBootstrapped: false, migrationStatusText: progress, isSearching: true
+        ), LocalizedStringKey(progress))
+        XCTAssertEqual(ConversationsView.emptyListTitle(
+            didLoadSummaries: false, isBootstrapped: false, migrationStatusText: nil, isSearching: false
+        ), LocalizedStringKey("正在加载会话…"))
+        XCTAssertEqual(ConversationsView.emptyListTitle(
+            didLoadSummaries: false, isBootstrapped: true, migrationStatusText: nil, isSearching: false
+        ), LocalizedStringKey("暂时无法读取会话"))
+        XCTAssertEqual(ConversationsView.emptyListTitle(
+            didLoadSummaries: true, isBootstrapped: true, migrationStatusText: nil, isSearching: false
+        ), LocalizedStringKey("还没有会话"))
+    }
+
     /// 设计硬约束：首页图标统一 Phosphor fill（路径数据与定稿原型内嵌 symbol 同源）。
     /// 每个字形必须能被解析器完整消化：非空、整体落在 256 viewBox 内（含贝塞尔控制点余量）。
     func testHomePhosphorGlyphsParse() {

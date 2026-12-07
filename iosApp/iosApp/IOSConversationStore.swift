@@ -288,7 +288,7 @@ final class IOSConversationStore {
     private let threadEdgeDaoProvider: (() -> ThreadEdgeDao)?
     private var deletedConversationIds: Set<String> = []
     private var subagentConversationIDs: Set<String> = []
-    private var didLoadSummaries = false
+    private(set) var didLoadSummaries = false
     private var writeSequences: [String: UInt64] = [:]
     @ObservationIgnored var branchMutationConversationIDs: Set<String> = []
     @ObservationIgnored var messageSnapshotWriteCounts: [String: Int] = [:]
