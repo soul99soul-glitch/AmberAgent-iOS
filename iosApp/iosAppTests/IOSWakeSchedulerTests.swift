@@ -550,6 +550,76 @@ final class IOSWakeSchedulerTests: XCTestCase {
         XCTAssertEqual(afterContinuousTrigger.fireAt, currentNow.addingTimeInterval(60 * 60))
         XCTAssertTrue(afterContinuousTrigger.resultText?.contains("已发布 v2.1.0") == true)
     }
+
+    func testWakeTaskPresentationPartitionsFiltersBoilerplateAndMapsSemanticTones() {
+        let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let origin = IOSWakeOrigin(userMessageID: "u1", userText: "origin")
+        let running = IOSWakeTask(
+            id: "running", requestID: "r1", conversationID: conversationID, sourceRunID: "s1",
+            origin: origin, title: "运行中任务", prompt: "p", createdAt: baseDate.addingTimeInterval(10),
+            fireAt: baseDate, event: nil, requiresForeground: false, status: .running
+        )
+        let scheduled = IOSWakeTask(
+            id: "scheduled", requestID: "r2", conversationID: conversationID, sourceRunID: "s1",
+            origin: origin, title: "待触发任务", prompt: "p", createdAt: baseDate.addingTimeInterval(20),
+            fireAt: baseDate.addingTimeInterval(300), event: nil, requiresForeground: false, status: .scheduled
+        )
+        let failedBoilerplate = IOSWakeTask(
+            id: "failed", requestID: "r3", conversationID: conversationID, sourceRunID: "s1",
+            origin: origin, title: "失败任务", prompt: "p", createdAt: baseDate.addingTimeInterval(30),
+            fireAt: baseDate, event: nil, requiresForeground: false, status: .failed,
+            lastMessage: "请查看原对话中的执行结果。"
+        )
+        let interruptedReal = IOSWakeTask(
+            id: "interrupted", requestID: "r4", conversationID: conversationID, sourceRunID: "s1",
+            origin: origin, title: "中断任务", prompt: "p", createdAt: baseDate.addingTimeInterval(5),
+            fireAt: baseDate, event: nil, requiresForeground: false, status: .interrupted,
+            lastMessage: "系统后台时间已结束，请重试。"
+        )
+        let cancelled = IOSWakeTask(
+            id: "cancelled", requestID: "r5", conversationID: conversationID, sourceRunID: "s1",
+            origin: origin, title: "取消任务", prompt: "p", createdAt: baseDate.addingTimeInterval(15),
+            fireAt: baseDate, event: nil, requiresForeground: true, status: .cancelled,
+            finishedAt: baseDate.addingTimeInterval(100),
+            lastMessage: "请查看原对话中的执行结果。"
+        )
+        let completed = IOSWakeTask(
+            id: "completed", requestID: "r6", conversationID: conversationID, sourceRunID: "s1",
+            origin: origin, title: "完成任务", prompt: "p", createdAt: baseDate.addingTimeInterval(12),
+            fireAt: baseDate, event: nil, requiresForeground: false, status: .completed,
+            finishedAt: baseDate.addingTimeInterval(200),
+            lastMessage: "已完成报告整理。"
+        )
+
+        let partitioned = IOSWakeTaskPresentation.partition([
+            cancelled, failedBoilerplate, completed, scheduled, interruptedReal, running
+        ])
+        XCTAssertEqual(partitioned.active.map(\.id), ["running", "scheduled", "interrupted", "failed"])
+        XCTAssertEqual(partitioned.history.map(\.id), ["completed", "cancelled"])
+
+        XCTAssertNil(IOSWakeTaskPresentation.meaningfulSummary(for: failedBoilerplate))
+        XCTAssertNil(IOSWakeTaskPresentation.meaningfulSummary(for: cancelled))
+        XCTAssertEqual(IOSWakeTaskPresentation.meaningfulSummary(for: interruptedReal), "系统后台时间已结束，请重试。")
+        XCTAssertEqual(IOSWakeTaskPresentation.meaningfulSummary(for: completed), "已完成报告整理。")
+
+        XCTAssertEqual(IOSWakeTaskPresentation.semanticTone(for: .scheduled), .active)
+        XCTAssertEqual(IOSWakeTaskPresentation.semanticTone(for: .running), .active)
+        XCTAssertEqual(IOSWakeTaskPresentation.semanticTone(for: .failed), .danger)
+        XCTAssertEqual(IOSWakeTaskPresentation.semanticTone(for: .interrupted), .danger)
+        XCTAssertEqual(IOSWakeTaskPresentation.semanticTone(for: .completed), .success)
+        XCTAssertEqual(IOSWakeTaskPresentation.semanticTone(for: .cancelled), .neutral)
+        XCTAssertEqual(IOSWakeTaskPresentation.badgeTitle(for: .interrupted), "执行中断")
+
+        XCTAssertEqual(IOSWakeTaskPresentation.conciseInterval(30), "每 30 分钟")
+        XCTAssertEqual(IOSWakeTaskPresentation.conciseInterval(120), "每 2 小时")
+        XCTAssertEqual(IOSWakeTaskPresentation.conciseInterval(1440), "每天")
+        XCTAssertEqual(IOSWakeTaskPresentation.conciseInterval(2880), "每 2 天")
+
+        XCTAssertNil(IOSWakeTaskPresentation.schedulingWarningText(from: "没有待执行的续跑任务。"))
+        XCTAssertNil(IOSWakeTaskPresentation.schedulingWarningText(from: "已申请后台执行；系统决定实际时间，也可由快捷指令触发。"))
+        XCTAssertNotNil(IOSWakeTaskPresentation.schedulingWarningText(from: "后台触发注册失败；仍可通过快捷指令或打开 Amber 执行。"))
+        XCTAssertNotNil(IOSWakeTaskPresentation.schedulingWarningText(from: "计划已保存，后台请求未获准：Denied。"))
+    }
 }
 
 @MainActor

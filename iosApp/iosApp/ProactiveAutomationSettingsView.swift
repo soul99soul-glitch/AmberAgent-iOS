@@ -6,6 +6,8 @@ import SwiftUI
 @MainActor
 struct ProactiveAutomationSettingsView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(RouterPath.self) private var router
 
     var gatewayStore: MacGatewayStore = .shared
@@ -22,7 +24,6 @@ struct ProactiveAutomationSettingsView: View {
                 header
                 ScrollView {
                     VStack(spacing: 0) {
-                        introNote
                         cloudProactiveSection
                         IOSWakeTasksSection(scheduler: wakeScheduler)
                     }
@@ -33,6 +34,7 @@ struct ProactiveAutomationSettingsView: View {
         }
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
+        .tint(AmberTheme.accent)
     }
 
     private var header: some View {
@@ -58,46 +60,99 @@ struct ProactiveAutomationSettingsView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
-        .padding(.bottom, 16)
-    }
-
-    private var introNote: some View {
-        Text(IOSAppLocalization.string(
-            "在这里集中管理本机定时续跑、云端静默巡检、防打扰时段与运行日志；产出的主动发现会自动贴到「动态」便签墙。",
-            defaultValue: "在这里集中管理本机定时续跑、云端静默巡检、防打扰时段与运行日志；产出的主动发现会自动贴到「动态」便签墙。"
-        ))
-        .font(.footnote)
-        .foregroundStyle(AmberTheme.muted)
-        .lineSpacing(2)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.bottom, 10)
+        .padding(.bottom, 8)
     }
 
     private var cloudProactiveSection: some View {
         VStack(spacing: 0) {
             AmberSectionLabel(text: "云端主动巡检与提醒")
             AmberFormGroup {
-                AmberFormRow(
-                    systemImage: "bell.badge",
-                    iconColor: AmberTheme.accent,
-                    iconUsesAccentPlate: true,
-                    title: IOSAppLocalization.string("云端主动提醒与心跳", defaultValue: "云端主动提醒与心跳"),
-                    subtitle: cloudConnected
-                        ? IOSAppLocalization.string("网页监控、定时提醒、心跳节奏、防打扰与运行记录", defaultValue: "网页监控、定时提醒、心跳节奏、防打扰与运行记录")
-                        : IOSAppLocalization.string("配对 Amber · 云端后可管理 24×7 主动巡检与提醒", defaultValue: "配对 Amber · 云端后可管理 24×7 主动巡检与提醒"),
-                    trailing: cloudConnected ? IOSAppLocalization.string("已配对", defaultValue: "已配对") : IOSAppLocalization.string("未配对", defaultValue: "未配对"),
-                    showsChevron: true
-                ) {
+                Button {
                     if cloudConnected {
                         router.navigate(to: .cloudProactiveCenter)
                     } else {
                         router.navigate(to: .macGateway)
                     }
+                } label: {
+                    let rowLayout = dynamicTypeSize.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                        : AnyLayout(HStackLayout(spacing: 12))
+
+                    rowLayout {
+                        HStack(spacing: 12) {
+                            Image(systemName: "bell.badge")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(AmberTheme.accent)
+                                .frame(width: 28, height: 28)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(AmberTheme.accentTint)
+                                )
+                                .accessibilityHidden(true)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(IOSAppLocalization.string("云端主动提醒与心跳", defaultValue: "云端主动提醒与心跳"))
+                                    .font(.body)
+                                    .foregroundStyle(AmberTheme.foreground)
+                                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+
+                                Text(
+                                    cloudConnected
+                                        ? IOSAppLocalization.string("巡检、定时提醒、心跳与防打扰", defaultValue: "巡检、定时提醒、心跳与防打扰")
+                                        : IOSAppLocalization.string("配对后开启 24×7 主动巡检与提醒", defaultValue: "配对后开启 24×7 主动巡检与提醒")
+                                )
+                                .font(.caption)
+                                .foregroundStyle(AmberTheme.muted)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        HStack(spacing: 8) {
+                            if dynamicTypeSize.isAccessibilitySize {
+                                Spacer(minLength: 0)
+                            }
+                            cloudStatusBadge
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(AmberTheme.muted2)
+                        }
+                        .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: false)
+                    }
+                    .frame(minHeight: 56)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 10 : 6)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.985, haptic: .selection))
                 .accessibilityIdentifier("settings.proactive.openCloudCenter")
             }
         }
+    }
+
+    private var cloudStatusBadge: some View {
+        let inkColor: Color = cloudConnected ? MacDelegationSemanticInk.success : AmberTheme.muted
+        let dotColor: Color = cloudConnected ? MacDelegationSemanticInk.success : AmberTheme.muted.opacity(0.6)
+        let fillColor: Color = cloudConnected
+            ? MacDelegationSemanticInk.success.opacity(colorScheme == .dark ? 0.18 : 0.10)
+            : AmberTheme.surface2
+
+        return HStack(spacing: 5) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
+            Text(
+                cloudConnected
+                    ? IOSAppLocalization.string("已配对", defaultValue: "已配对")
+                    : IOSAppLocalization.string("未配对", defaultValue: "未配对")
+            )
+            .font(.caption.weight(.medium))
+            .lineLimit(1)
+        }
+        .foregroundStyle(inkColor)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(fillColor, in: Capsule(style: .continuous))
+        .fixedSize()
     }
 }
