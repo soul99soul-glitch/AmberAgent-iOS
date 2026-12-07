@@ -40,7 +40,7 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
 
     private var chunkLayoutSignature: Int {
         var hash = Hasher()
-        hash.combine(chunk.signature)
+        hash.combine(chunk.layoutSignature)
         hash.combine(presentationSignature)
         hash.combine(hasActivityAnchor)
         hash.combine(delegatedAfterEntry.count)
@@ -149,17 +149,15 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
                             ChatTimelineActivityRowView(activity: activity, showAgentName: !entry.isAssistantContinuation, onAction: { callbacks.action($0) })
                                 .id(entry.id)
                         } else if entry.kind == .message,
-                                  let message = entry.message,
-                                  let executionCard = ChatExecutionCardMetadata.decode(from: message) {
+                                  let executionCard = entry.executionCard {
                             ChatExecutionCardView(
                                 card: executionCard,
-                                conclusionText: message.plainDisplayText()
+                                conclusionText: entry.executionCardConclusionText ?? entry.message?.plainDisplayText() ?? ""
                             )
                             .id(entry.id)
                         } else if entry.kind == .message,
                                   entry.role == MessageRole.user,
-                                  let message = entry.message,
-                                  let relayCard = ChatBotRelayCardModel.decode(from: message) {
+                                  let relayCard = entry.botRelayCard {
                             ChatBotRelayCardView(card: relayCard)
                                 .id(entry.id)
                         } else {

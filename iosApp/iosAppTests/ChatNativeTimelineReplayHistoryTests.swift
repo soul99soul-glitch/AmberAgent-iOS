@@ -850,6 +850,321 @@ final class ChatNativeTimelineReplayHistoryTests: ChatNativeTimelineReplayTestCa
         XCTAssertEqual(sqlitePrependCount, 2, "到顶后再次触顶不得再触发前插请求")
         XCTAssertEqual(viewModel.messages.count, 200)
     }
+
+    func testEpisodeBoundariesPreserveIncrementalTailAppendAndSkipUnloadedFacts() {
+        let cache = NativeTimelineProjectionCache()
+        let renderStateStore = ChatRenderStateStore()
+        let contentHashCache = ChatRowContentHashCache()
+        let messages = longConversation(turns: 50) // 100 messages (0..<100)
+
+        func makeEpisodeBoundary(id: String, after message: UIMessage, title: String) -> ChatContextCompactBoundary {
+            ChatContextCompactBoundary(
+                id: id,
+                afterMessageId: ChatMessageProjector.messageId(for: message),
+                coveredMessageIds: [],
+                state: ChatContextCompactState(
+                    status: .completed,
+                    summary: title,
+                    updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                    customCompletedTitle: title
+                ),
+                isEpisodeBoundary: true
+            )
+        }
+
+        let boundaries = [
+            makeEpisodeBoundary(id: "ep-unloaded", after: messages[10], title: "未加载历史分段"),
+            makeEpisodeBoundary(id: "ep-loaded", after: messages[65], title: "已加载历史分段"),
+            makeEpisodeBoundary(id: "ep-tail", after: messages[99], title: "尾部之前分段")
+        ]
+
+        var hashedIndices = Set<Int>()
+        let initial = cache.projection(
+            messages: messages,
+            event: .conversationLoaded,
+            sourceRevision: 1,
+            startIndex: 40,
+            configurationIssue: nil,
+            isGenerationActive: false,
+            isLoading: false,
+            isRecognizingImages: false,
+            contextCompactState: .idle,
+            contextCompactBoundaries: boundaries,
+            viewportState: ChatViewportState(),
+            displaySettingSignature: 1,
+            generativeUiSettingSignature: 1,
+            renderStateRevision: 0,
+            reasoningLevelLabel: nil,
+            streamedMessageIDs: [],
+            renderStateStore: renderStateStore,
+            variantInfoProvider: { _ in nil }
+        ) { row, _ in
+            hashedIndices.insert(row.index)
+            return contentHashCache.contentHash(for: row)
+        }
+
+        XCTAssertEqual(hashedIndices, Set(40..<100), "Episode 分隔线不应迫使冷启动遍历未加载历史 0..<40")
+        XCTAssertFalse(initial.entries.contains { $0.id == "context-compact-ep-unloaded" })
+        XCTAssertTrue(initial.entries.contains { $0.id == "context-compact-ep-loaded" })
+        XCTAssertTrue(initial.entries.contains { $0.id == "context-compact-ep-tail" })
+        XCTAssertTrue(initial.entries.allSatisfy { !$0.isCompactedHistory })
+
+        // Append a new user + assistant turn while Episode boundaries remain active.
+        let appendedUser = makeUserMessage("新的一轮提问")
+        let appendedAssistant = makeAssistantMessage(text: "新的一轮回复", finished: true)
+        let extended = messages + [appendedUser, appendedAssistant]
+
+        ChatRenderProbe.reset()
+        ChatRenderProbe.enabled = true
+        defer {
+            ChatRenderProbe.enabled = false
+            ChatRenderProbe.reset()
+        }
+        hashedIndices.removeAll()
+
+        let updated = cache.projection(
+            messages: extended,
+            event: .userMessageAppended,
+            sourceRevision: 2,
+            startIndex: 40,
+            configurationIssue: nil,
+            isGenerationActive: false,
+            isLoading: false,
+            isRecognizingImages: false,
+            contextCompactState: .idle,
+            contextCompactBoundaries: boundaries,
+            viewportState: ChatViewportState(),
+            displaySettingSignature: 1,
+            generativeUiSettingSignature: 1,
+            renderStateRevision: 0,
+            reasoningLevelLabel: nil,
+            streamedMessageIDs: [],
+            renderStateStore: renderStateStore,
+            variantInfoProvider: { _ in nil }
+        ) { row, _ in
+            hashedIndices.insert(row.index)
+            return contentHashCache.contentHash(for: row)
+        }
+
+        let incrementalHits = ChatRenderProbe.counts["projection:incremental-tail"]?.values.reduce(0, +) ?? 0
+        let fullBuilds = ChatRenderProbe.counts["projection:full-build"]?.values.reduce(0, +) ?? 0
+        XCTAssertEqual(incrementalHits, 1, "存在 Episode 分隔线时尾部追加必须命中 O(1) 增量快路径")
+        XCTAssertEqual(fullBuilds, 0, "存在 Episode 分隔线时尾部追加不得退化为全量 build")
+        XCTAssertTrue(hashedIndices.isSubset(of: Set(98..<102)), "增量尾部追加只能重算尾部回合，不得重算旧消息: \(hashedIndices)")
+
+        let reference = NativeTimelineProjector.build(
+            messages: extended,
+            event: .userMessageAppended,
+            contextCompactBoundaries: boundaries,
+            displaySettingSignature: 1,
+            generativeUiSettingSignature: 1,
+            renderStateStore: renderStateStore,
+            contentHashProvider: { row, _ in contentHashCache.contentHash(for: row) },
+            startIndex: 40
+        )
+        XCTAssertEqual(updated.entries.map(\.id), reference.entries.map(\.id))
+        XCTAssertEqual(updated.entries.map(\.index), reference.entries.map(\.index))
+        XCTAssertEqual(updated.entries.map(\.isCompactedHistory), reference.entries.map(\.isCompactedHistory))
+    }
+
+    func testHistoryPrependKeepsInvariantChunkIDsAndReusesExistingFacts() {
+        let cache = NativeTimelineProjectionCache()
+        let renderStateStore = ChatRenderStateStore()
+        let contentHashCache = ChatRowContentHashCache()
+
+        // 163 total messages: initial hot window = last 80 (indices 83..<163),
+        // prepend #1 = 60 messages (23..<83), prepend #2 = non-multiple-of-10 23 messages (0..<23).
+        let allMessages = longConversation(turns: 81) + [makeUserMessage("最末尾单条提问")]
+        XCTAssertEqual(allMessages.count, 163)
+        let hotWindow = Array(allMessages[83..<163]) // 80 messages
+        let existingEpisode = ChatContextCompactBoundary(
+            id: "ep-hot",
+            afterMessageId: ChatMessageProjector.messageId(for: hotWindow[40]),
+            coveredMessageIds: [],
+            state: ChatContextCompactState(
+                status: .completed,
+                summary: "热窗内分段",
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_100),
+                customCompletedTitle: "热窗内分段"
+            ),
+            isEpisodeBoundary: true
+        )
+
+        cache.prepareDisplayTextsForWindowReset(messages: hotWindow, windowSize: hotWindow.count)
+        let initialProjection = cache.projection(
+            messages: hotWindow,
+            event: .conversationLoaded,
+            sourceRevision: 1,
+            startIndex: 0,
+            configurationIssue: nil,
+            isGenerationActive: false,
+            isLoading: false,
+            isRecognizingImages: false,
+            contextCompactState: .idle,
+            contextCompactBoundaries: [existingEpisode],
+            viewportState: ChatViewportState(),
+            displaySettingSignature: 1,
+            generativeUiSettingSignature: 1,
+            renderStateRevision: 0,
+            reasoningLevelLabel: nil,
+            streamedMessageIDs: [],
+            renderStateStore: renderStateStore,
+            variantInfoProvider: { _ in nil }
+        ) { row, _ in
+            contentHashCache.contentHash(for: row)
+        }
+        let chunksBefore = cache.chunks(for: initialProjection)
+        let chunkIDByMessageIDBefore: [String: String] = Dictionary(
+            uniqueKeysWithValues: chunksBefore.flatMap { chunk in
+                chunk.orderedMessageIDs.map { ($0, chunk.id) }
+            }
+        )
+        let layoutSigByChunkIDBefore: [String: Int] = Dictionary(
+            uniqueKeysWithValues: chunksBefore.map { ($0.id, $0.layoutSignature) }
+        )
+        let existingMessageIDs = Set(hotWindow.map(ChatMessageProjector.messageId(for:)))
+        XCTAssertEqual(chunkIDByMessageIDBefore.count, 80)
+
+        // Prepend #1: 60 older messages + 1 Episode divider inside the prepended page.
+        let afterPage1Messages = Array(allMessages[23..<163]) // 140 messages
+        let page1Episode = ChatContextCompactBoundary(
+            id: "ep-page1",
+            afterMessageId: ChatMessageProjector.messageId(for: afterPage1Messages[25]),
+            coveredMessageIds: [],
+            state: ChatContextCompactState(
+                status: .completed,
+                summary: "第一页历史分段",
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_050),
+                customCompletedTitle: "第一页历史分段"
+            ),
+            isEpisodeBoundary: true
+        )
+
+        ChatRenderProbe.reset()
+        ChatRenderProbe.enabled = true
+        defer {
+            ChatRenderProbe.enabled = false
+            ChatRenderProbe.reset()
+        }
+        var hashedIDsOnPrepend1 = Set<String>()
+
+        cache.prependHistory(messages: afterPage1Messages, prependedCount: 60, sourceRevision: 2)
+        let displayFactsVisits = ChatRenderProbe.counts["display-facts:visit"]?.values.reduce(0, +) ?? 0
+        XCTAssertEqual(displayFactsVisits, 60, "前插 60 条时只能为新前插的 60 条构建 display facts，不得重建既有 80 条")
+        XCTAssertEqual(cache.chunkOriginOffset, -60)
+
+        let projectionAfter1 = cache.projection(
+            messages: afterPage1Messages,
+            event: .historyPrepended,
+            sourceRevision: 2,
+            startIndex: 0,
+            configurationIssue: nil,
+            isGenerationActive: false,
+            isLoading: false,
+            isRecognizingImages: false,
+            contextCompactState: .idle,
+            contextCompactBoundaries: [page1Episode, existingEpisode],
+            viewportState: ChatViewportState(),
+            displaySettingSignature: 1,
+            generativeUiSettingSignature: 1,
+            renderStateRevision: 0,
+            reasoningLevelLabel: nil,
+            streamedMessageIDs: [],
+            renderStateStore: renderStateStore,
+            variantInfoProvider: { _ in nil },
+            prependedCount: 60
+        ) { row, _ in
+            hashedIDsOnPrepend1.insert(row.messageId)
+            return contentHashCache.contentHash(for: row)
+        }
+
+        let incrementalPrependHits = ChatRenderProbe.counts["projection:incremental-prepend"]?.values.reduce(0, +) ?? 0
+        let fullBuilds = ChatRenderProbe.counts["projection:full-build"]?.values.reduce(0, +) ?? 0
+        XCTAssertEqual(incrementalPrependHits, 1, "historyPrepended 必须命中增量前插快路径")
+        XCTAssertEqual(fullBuilds, 0, "historyPrepended 不得退化为全量重建")
+        XCTAssertTrue(
+            hashedIDsOnPrepend1.isDisjoint(with: existingMessageIDs),
+            "增量前插不得对既有 80 条消息重新计算 contentHash"
+        )
+        XCTAssertEqual(hashedIDsOnPrepend1.count, 60)
+
+        let chunksAfter1 = cache.chunks(for: projectionAfter1)
+        XCTAssertEqual(Set(chunksAfter1.map(\.id)).count, chunksAfter1.count, "前插后所有 chunk.id 必须唯一无碰撞")
+        let chunkIDByMessageIDAfter1: [String: String] = Dictionary(
+            uniqueKeysWithValues: chunksAfter1.flatMap { chunk in
+                chunk.orderedMessageIDs.map { ($0, chunk.id) }
+            }
+        )
+        for (messageID, oldChunkID) in chunkIDByMessageIDBefore {
+            XCTAssertEqual(
+                chunkIDByMessageIDAfter1[messageID],
+                oldChunkID,
+                "前插 60 条后既有消息 \(messageID) 的 chunk.id 必须 100% 保持不变"
+            )
+        }
+        for chunk in chunksAfter1 where layoutSigByChunkIDBefore[chunk.id] != nil {
+            XCTAssertEqual(
+                chunk.layoutSignature,
+                layoutSigByChunkIDBefore[chunk.id],
+                "前插索引平移不应破坏既有 chunk(\(chunk.id)) 的 layoutSignature"
+            )
+        }
+
+        let reference1 = NativeTimelineProjector.build(
+            messages: afterPage1Messages,
+            event: .historyPrepended,
+            contextCompactBoundaries: [page1Episode, existingEpisode],
+            displaySettingSignature: 1,
+            generativeUiSettingSignature: 1,
+            renderStateStore: renderStateStore,
+            contentHashProvider: { row, _ in contentHashCache.contentHash(for: row) },
+            startIndex: 0
+        )
+        XCTAssertEqual(projectionAfter1.entries.map(\.id), reference1.entries.map(\.id))
+        XCTAssertEqual(projectionAfter1.entries.map(\.index), reference1.entries.map(\.index))
+        XCTAssertEqual(projectionAfter1.entries.map(\.isAssistantContinuation), reference1.entries.map(\.isAssistantContinuation))
+
+        // Prepend #2: non-multiple-of-10 partial final page (23 messages, total 163).
+        cache.prependHistory(messages: allMessages, prependedCount: 23, sourceRevision: 3)
+        XCTAssertEqual(cache.chunkOriginOffset, -83)
+        let projectionAfter2 = cache.projection(
+            messages: allMessages,
+            event: .historyPrepended,
+            sourceRevision: 3,
+            startIndex: 0,
+            configurationIssue: nil,
+            isGenerationActive: false,
+            isLoading: false,
+            isRecognizingImages: false,
+            contextCompactState: .idle,
+            contextCompactBoundaries: [page1Episode, existingEpisode],
+            viewportState: ChatViewportState(),
+            displaySettingSignature: 1,
+            generativeUiSettingSignature: 1,
+            renderStateRevision: 0,
+            reasoningLevelLabel: nil,
+            streamedMessageIDs: [],
+            renderStateStore: renderStateStore,
+            variantInfoProvider: { _ in nil },
+            prependedCount: 23
+        ) { row, _ in
+            contentHashCache.contentHash(for: row)
+        }
+        let chunksAfter2 = cache.chunks(for: projectionAfter2)
+        XCTAssertEqual(Set(chunksAfter2.map(\.id)).count, chunksAfter2.count, "非 10 整数倍前插后 chunk.id 必须保持唯一无碰撞")
+        let chunkIDByMessageIDAfter2: [String: String] = Dictionary(
+            uniqueKeysWithValues: chunksAfter2.flatMap { chunk in
+                chunk.orderedMessageIDs.map { ($0, chunk.id) }
+            }
+        )
+        for (messageID, oldChunkID) in chunkIDByMessageIDBefore {
+            XCTAssertEqual(chunkIDByMessageIDAfter2[messageID], oldChunkID)
+        }
+
+        // Conversation switch reset must clear chunkOriginOffset back to 0.
+        cache.reset(forRevision: 4, preservingPreparedFacts: false)
+        XCTAssertEqual(cache.chunkOriginOffset, 0)
+    }
 }
 
 private struct SqlitePagedTimelineHost: View {

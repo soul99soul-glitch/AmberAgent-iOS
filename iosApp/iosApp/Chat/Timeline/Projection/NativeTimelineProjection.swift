@@ -30,6 +30,9 @@ struct NativeTimelineMessageFacts {
     let isSubAgentResult: Bool
     let voiceCallCard: VoiceCallSummaryCardModel?
     let crossDeviceCard: CrossDeviceCard?
+    let executionCard: ChatExecutionCardPayload?
+    let executionCardConclusionText: String?
+    let botRelayCard: ChatBotRelayCardModel?
     var isVoiceCallSummaryCard: Bool { voiceCallCard != nil }
     let effectiveRole: MessageRole
     let isGlobalStatusOnly: Bool
@@ -77,6 +80,14 @@ struct NativeTimelineMessageFacts {
         self.isSubAgentResult = subAgentResult
         self.voiceCallCard = ChatVoiceCallMetadata.summaryCard(for: message)
         self.crossDeviceCard = ChatCrossDeviceCardMetadata.card(for: message)
+        let decodedExecutionCard = rawRole == MessageRole.assistant
+            ? ChatExecutionCardMetadata.decode(from: message, parts: parts)
+            : nil
+        self.executionCard = decodedExecutionCard
+        self.executionCardConclusionText = decodedExecutionCard != nil ? message.plainDisplayText() : nil
+        self.botRelayCard = rawRole == MessageRole.user
+            ? ChatBotRelayCardModel.decode(from: message, parts: parts)
+            : nil
         self.effectiveRole = effectiveRole
 
         var observesGen = false
@@ -208,7 +219,7 @@ struct NativeTimelineEntry: Identifiable, Equatable {
     let messageId: String?
     let message: UIMessage?
     let role: MessageRole?
-    let index: Int?
+    var index: Int?
     let isLastMessage: Bool
     let isStreaming: Bool
     let hasEverStreamed: Bool
@@ -238,6 +249,9 @@ struct NativeTimelineEntry: Identifiable, Equatable {
     var displayTexts: [Int: String] = [:]
     var voiceCallCard: VoiceCallSummaryCardModel?
     var crossDeviceCard: CrossDeviceCard? = nil
+    var executionCard: ChatExecutionCardPayload? = nil
+    var executionCardConclusionText: String? = nil
+    var botRelayCard: ChatBotRelayCardModel? = nil
     var createdAtDate: Date? = nil
 
     var isGenerating: Bool {
@@ -338,6 +352,14 @@ struct NativeTimelineVariantInfo: Equatable {
 }
 
 enum NativeTimelineProjector {
+    /// Returns true only when `boundaries` includes at least one history-compacting
+    /// boundary (non-Episode or non-empty `coveredMessageIds`). Episode dividers
+    /// (`isEpisodeBoundary == true && coveredMessageIds.isEmpty`) never alter
+    /// `isCompactedHistory` and keep all O(1) incremental/lazy projection paths active.
+    static func hasCompactionBoundaries(_ boundaries: [ChatContextCompactBoundary]) -> Bool {
+        boundaries.contains { !$0.isEpisodeBoundary || !$0.coveredMessageIds.isEmpty }
+    }
+
     static func build(
         messages: [UIMessage],
         event: ChatEvent,
@@ -435,24 +457,29 @@ enum NativeTimelineProjector {
             )
         }
 
-        // Most conversations have no compaction markers. Keep their initial
-        // projection proportional to the loaded history window, without bridging
-        // every message ID just to validate an empty set of boundaries.
-        let boundaries: [ChatContextCompactBoundary]
+        // Most conversations have no compaction markers (only optional Episode dividers).
+        // Keep projection proportional to the loaded history window without bridging every
+        // unloaded message ID unless a real compaction boundary requires `isCompactedHistory`.
+        let compactedIds: Set<String>
+        let boundariesByAnchor: [String: [ChatContextCompactBoundary]]
         if contextCompactBoundaries.isEmpty {
-            boundaries = []
+            compactedIds = []
+            boundariesByAnchor = [:]
+        } else if !Self.hasCompactionBoundaries(contextCompactBoundaries) {
+            compactedIds = []
+            boundariesByAnchor = Dictionary(grouping: contextCompactBoundaries, by: \.afterMessageId)
         } else {
             let existingIds = Set(messages.indices.map { facts(at: $0).messageId })
-            boundaries = contextCompactBoundaries.filter {
+            let boundaries = contextCompactBoundaries.filter {
                 $0.coveredMessageIds.isSubset(of: existingIds) && existingIds.contains($0.afterMessageId)
             }
+            let anchors = Set(boundaries.filter { !$0.isEpisodeBoundary }.map(\.afterMessageId))
+            let compactedEnd = anchors.isEmpty ? nil : messages.indices.last {
+                anchors.contains(facts(at: $0).messageId)
+            }
+            compactedIds = Set((0 ..< (compactedEnd.map { $0 + 1 } ?? 0)).map { facts(at: $0).messageId })
+            boundariesByAnchor = Dictionary(grouping: boundaries, by: \.afterMessageId)
         }
-        let anchors = Set(boundaries.filter { !$0.isEpisodeBoundary }.map(\.afterMessageId))
-        let compactedEnd = anchors.isEmpty ? nil : messages.indices.last {
-            anchors.contains(facts(at: $0).messageId)
-        }
-        let compactedIds = Set((0 ..< (compactedEnd.map { $0 + 1 } ?? 0)).map { facts(at: $0).messageId })
-        let boundariesByAnchor = Dictionary(grouping: boundaries, by: \.afterMessageId)
 
         var previousVisibleWasRawAssistant: Bool?
         var hasVisibleAssistantInTurn: Bool?
@@ -694,6 +721,9 @@ enum NativeTimelineProjector {
             displayTexts: tailFacts.displayTexts,
             voiceCallCard: tailFacts.voiceCallCard,
             crossDeviceCard: tailFacts.crossDeviceCard,
+            executionCard: tailFacts.executionCard,
+            executionCardConclusionText: tailFacts.executionCardConclusionText,
+            botRelayCard: tailFacts.botRelayCard,
             createdAtDate: tailFacts.createdAtDate
         )
         if ChatPhoneToolGrouping.tailMayAffectGroups(
@@ -974,6 +1004,7 @@ enum NativeTimelineProjector {
         isGenerationActive: Bool,
         isRecognizingImages: Bool,
         contextCompactState: ChatContextCompactState,
+        episodeBoundariesByAnchor: [String: [ChatContextCompactBoundary]] = [:],
         viewportState: ChatViewportState,
         displaySettingSignature: Int,
         generativeUiSettingSignature: Int,
@@ -1072,6 +1103,14 @@ enum NativeTimelineProjector {
                 reused.assistantTurn = nil
                 reused.automationScreenshotGroup = nil
                 entries.append(reused)
+                for boundary in episodeBoundariesByAnchor[messageId] ?? [] {
+                    var marker = decorationEntry(
+                        id: "context-compact-\(boundary.id)", kind: .contextMarker,
+                        renderToken: "\(boundary.id)-\(boundary.state.summary)"
+                    )
+                    marker.compactState = boundary.state
+                    entries.append(marker)
+                }
                 continue
             }
 
@@ -1117,6 +1156,14 @@ enum NativeTimelineProjector {
                 liveTaskTailIDs: liveTaskTailIDs
             )
             entries.append(projected)
+            for boundary in episodeBoundariesByAnchor[messageId] ?? [] {
+                var marker = decorationEntry(
+                    id: "context-compact-\(boundary.id)", kind: .contextMarker,
+                    renderToken: "\(boundary.id)-\(boundary.state.summary)"
+                )
+                marker.compactState = boundary.state
+                entries.append(marker)
+            }
         }
 
         if shouldIncludePendingAssistant {
@@ -1137,6 +1184,309 @@ enum NativeTimelineProjector {
             factsByObjectID: factsByObjectID
         )
 
+        let latestRenderToken: String
+        if let lastMessageEntry = entries.last(where: { $0.kind == .message }),
+           let lastID = lastMessageEntry.messageId {
+            latestRenderToken = "\(visibleMessageCount):\(lastID):\(lastMessageEntry.renderToken):\(shouldIncludePendingAssistant)"
+        } else {
+            latestRenderToken = shouldIncludePendingAssistant ? "empty:pending" : "empty"
+        }
+        return NativeTimelineProjection(entries: entries, latestRenderToken: latestRenderToken)
+    }
+
+    /// Incrementally prepends newly revealed older messages `[startIndex ..< prependedCount + previousStartIndex)`
+    /// onto an existing `previous` projection, shifting existing message entries' `index` and
+    /// `renderDigest.presentation` by `+prependedCount` without re-hashing, re-decoding, or
+    /// re-projecting untouched history.
+    static func prependingHistory(
+        from previous: NativeTimelineProjection,
+        prependedCount: Int,
+        previousStartIndex: Int,
+        startIndex: Int,
+        messages: [UIMessage],
+        orderedFacts: [NativeTimelineMessageFacts?],
+        factsByObjectID: [ObjectIdentifier: NativeTimelineMessageFacts],
+        episodeBoundariesByAnchor: [String: [ChatContextCompactBoundary]],
+        isGenerationActive: Bool,
+        viewportState: ChatViewportState,
+        displaySettingSignature: Int,
+        generativeUiSettingSignature: Int,
+        renderStateRevision: UInt64,
+        reasoningLevelLabel: String?,
+        streamedMessageIDs: Set<String>,
+        liveTaskTailIDs: Set<String>,
+        renderStateStore: ChatRenderStateStore,
+        includePendingAssistant: Bool? = nil,
+        variantInfoProvider: (Int) -> IOSConversationStore.VariantInfo?,
+        contentHashProvider: (ChatMessageRowModel, Bool) -> Int,
+        expandedPhoneToolGroupIDs: Set<String>
+    ) -> NativeTimelineProjection? {
+        guard prependedCount > 0 else { return nil }
+        let clampedStart = max(0, min(startIndex, messages.count))
+        let existingStartInNewMessages = prependedCount + max(0, previousStartIndex)
+        guard clampedStart <= existingStartInNewMessages,
+              existingStartInNewMessages <= messages.count else { return nil }
+
+        // Keep any leading compact configuration notice ahead of prepended messages (matching `build`).
+        let existingSliceStart: Int
+        var entries: [NativeTimelineEntry] = []
+        entries.reserveCapacity(previous.entries.count + (existingStartInNewMessages - clampedStart) + 4)
+        if let first = previous.entries.first, case .configurationIssue = first.kind {
+            entries.append(first)
+            existingSliceStart = 1
+        } else {
+            existingSliceStart = 0
+        }
+
+        let existingTailSlice = previous.entries[existingSliceStart...]
+        guard existingTailSlice.contains(where: { $0.kind == .message }) else {
+            return nil
+        }
+        if existingTailSlice.contains(where: { $0.isStreaming || $0.canAnimateInsertion }) {
+            return nil
+        }
+
+        func resolvedFacts(at index: Int) -> NativeTimelineMessageFacts {
+            if index < orderedFacts.count, let existing = orderedFacts[index] {
+                return existing
+            }
+            let message = messages[index]
+            return factsByObjectID[ObjectIdentifier(message)] ?? NativeTimelineMessageFacts(message: message, index: index)
+        }
+
+        var previousVisibleWasRawAssistant: Bool?
+        var hasVisibleAssistantInTurn: Bool?
+
+        for index in clampedStart ..< existingStartInNewMessages {
+            let messageFacts = resolvedFacts(at: index)
+            guard messageFacts.isVisibleInTimeline else { continue }
+
+            if previousVisibleWasRawAssistant == nil {
+                var foundPrevRawAssistant = false
+                if index > 0 {
+                    for prevIndex in (0 ..< index).reversed() {
+                        let prevFacts = resolvedFacts(at: prevIndex)
+                        if prevFacts.isVisibleInTimeline {
+                            foundPrevRawAssistant = prevFacts.rawRole == MessageRole.assistant
+                            break
+                        }
+                    }
+                }
+                previousVisibleWasRawAssistant = foundPrevRawAssistant
+            }
+            if hasVisibleAssistantInTurn == nil {
+                hasVisibleAssistantInTurn = hasVisibleAssistantBefore(
+                    index: index,
+                    in: messages,
+                    factsAt: resolvedFacts
+                )
+            }
+
+            let message = messages[index]
+            let messageId = messageFacts.messageId
+            let isResult = messageFacts.isSubAgentResult
+            let hasEverStreamed = !isResult && streamedMessageIDs.contains(messageId)
+            let plannerContinuation = messageFacts.rawRole == MessageRole.assistant && (previousVisibleWasRawAssistant == true)
+            previousVisibleWasRawAssistant = messageFacts.rawRole == MessageRole.assistant
+
+            let entryContinuation: Bool
+            if messageFacts.isSubAgentResult || messageFacts.isVoiceCallSummaryCard {
+                entryContinuation = false
+                hasVisibleAssistantInTurn = false
+            } else if messageFacts.effectiveRole == MessageRole.assistant {
+                entryContinuation = hasVisibleAssistantInTurn == true
+                if !messageFacts.isGlobalStatusOnly {
+                    hasVisibleAssistantInTurn = true
+                }
+            } else {
+                entryContinuation = false
+                hasVisibleAssistantInTurn = false
+            }
+
+            let plannerRow = ChatMessageRowModel(
+                rowId: messageId,
+                messageId: messageId,
+                message: message,
+                role: messageFacts.effectiveRole,
+                parts: messageFacts.parts,
+                index: index,
+                isLast: false,
+                isStreaming: false,
+                hasEverStreamed: hasEverStreamed,
+                canAnimateInsertion: false,
+                isAssistantContinuation: plannerContinuation
+            )
+            var chatEntry = ChatTimelinePlanner.messageEntry(
+                for: plannerRow,
+                partTokensBody: messageFacts.partTokensBody
+            )
+            chatEntry.isAssistantContinuation = entryContinuation
+
+            let resolvedVariant = resolvedVariantInfo(
+                at: index,
+                in: messages,
+                isAssistantContinuation: chatEntry.isAssistantContinuation,
+                variantInfoProvider: variantInfoProvider,
+                factsAt: resolvedFacts
+            )
+            let projected = nativeMessageEntry(
+                for: chatEntry,
+                parts: messageFacts.parts,
+                facts: messageFacts,
+                isGenerationActive: isGenerationActive,
+                viewportState: viewportState,
+                displaySettingSignature: displaySettingSignature,
+                generativeUiSettingSignature: generativeUiSettingSignature,
+                renderStateRevision: renderStateRevision,
+                reasoningLevelLabel: reasoningLevelLabel,
+                renderStateStore: renderStateStore,
+                variantInfo: resolvedVariant,
+                contentHashProvider: contentHashProvider,
+                liveTaskTailIDs: liveTaskTailIDs
+            )
+            entries.append(projected)
+
+            for boundary in episodeBoundariesByAnchor[messageId] ?? [] {
+                var marker = decorationEntry(
+                    id: "context-compact-\(boundary.id)", kind: .contextMarker,
+                    renderToken: "\(boundary.id)-\(boundary.state.summary)"
+                )
+                marker.compactState = boundary.state
+                entries.append(marker)
+            }
+        }
+
+        let existingInsertStart = entries.count
+        var seamContinuationActive = hasVisibleAssistantInTurn == true
+        var seamPrevWasRawAssistant = previousVisibleWasRawAssistant == true
+
+        for old in existingTailSlice {
+            guard old.kind == .message, let oldIndex = old.index else {
+                entries.append(old)
+                continue
+            }
+            let shiftedIndex = oldIndex + prependedCount
+            guard messages.indices.contains(shiftedIndex) else { return nil }
+
+            if seamContinuationActive {
+                let messageFacts = resolvedFacts(at: shiftedIndex)
+                let expectedContinuation: Bool
+                if messageFacts.isSubAgentResult || messageFacts.isVoiceCallSummaryCard {
+                    expectedContinuation = false
+                    seamContinuationActive = false
+                } else if messageFacts.effectiveRole == MessageRole.assistant {
+                    expectedContinuation = true
+                    if !messageFacts.isGlobalStatusOnly {
+                        seamContinuationActive = false
+                    }
+                } else {
+                    expectedContinuation = false
+                    seamContinuationActive = false
+                }
+                let expectedPlannerContinuation = messageFacts.rawRole == MessageRole.assistant && seamPrevWasRawAssistant
+                seamPrevWasRawAssistant = messageFacts.rawRole == MessageRole.assistant
+                if old.isAssistantContinuation != expectedContinuation {
+                    let message = messages[shiftedIndex]
+                    let messageId = messageFacts.messageId
+                    let plannerRow = ChatMessageRowModel(
+                        rowId: messageId,
+                        messageId: messageId,
+                        message: message,
+                        role: messageFacts.effectiveRole,
+                        parts: messageFacts.parts,
+                        index: shiftedIndex,
+                        isLast: old.isLastMessage,
+                        isStreaming: false,
+                        hasEverStreamed: old.hasEverStreamed,
+                        canAnimateInsertion: false,
+                        isAssistantContinuation: expectedPlannerContinuation
+                    )
+                    var chatEntry = ChatTimelinePlanner.messageEntry(
+                        for: plannerRow,
+                        partTokensBody: messageFacts.partTokensBody
+                    )
+                    chatEntry.isAssistantContinuation = expectedContinuation
+                    let resolvedVariant = resolvedVariantInfo(
+                        at: shiftedIndex,
+                        in: messages,
+                        isAssistantContinuation: expectedContinuation,
+                        variantInfoProvider: variantInfoProvider,
+                        factsAt: resolvedFacts
+                    )
+                    var rebuilt = nativeMessageEntry(
+                        for: chatEntry,
+                        parts: messageFacts.parts,
+                        facts: messageFacts,
+                        isGenerationActive: isGenerationActive,
+                        viewportState: viewportState,
+                        displaySettingSignature: displaySettingSignature,
+                        generativeUiSettingSignature: generativeUiSettingSignature,
+                        renderStateRevision: renderStateRevision,
+                        reasoningLevelLabel: reasoningLevelLabel,
+                        renderStateStore: renderStateStore,
+                        variantInfo: resolvedVariant,
+                        contentHashProvider: contentHashProvider,
+                        liveTaskTailIDs: liveTaskTailIDs
+                    )
+                    rebuilt.isCompactedHistory = old.isCompactedHistory
+                    entries.append(rebuilt)
+                    continue
+                }
+            }
+
+            var shifted = old
+            shifted.index = shiftedIndex
+            var presentation = Hasher()
+            presentation.combine(shiftedIndex)
+            let shiftedPresentation = String(presentation.finalize())
+            if let oldDigest = old.renderDigest {
+                shifted.renderDigest = ChatRowDigest(layout: oldDigest.layout, presentation: shiftedPresentation)
+            }
+            if let oldBaseDigest = old.baseRenderDigest {
+                shifted.baseRenderDigest = ChatRowDigest(layout: oldBaseDigest.layout, presentation: shiftedPresentation)
+            }
+            entries.append(shifted)
+        }
+
+        let hasRelayScreenCards = entries.contains { entry in
+            guard let card = entry.crossDeviceCard else { return false }
+            return card.kind == .screen || CrossDeviceScreenRelay.legacyCardRelayID(card) != nil
+        }
+        let annotateEnd: Int
+        if hasRelayScreenCards {
+            annotateEnd = entries.count
+        } else {
+            var seamEnd = entries.count
+            for cursor in existingInsertStart ..< entries.count {
+                let e = entries[cursor]
+                if e.kind == .contextMarker || (e.kind == .message && e.role == MessageRole.user) {
+                    seamEnd = cursor
+                    break
+                }
+            }
+            annotateEnd = seamEnd
+        }
+        for cursor in existingInsertStart ..< annotateEnd where entries[cursor].kind == .message {
+            if let base = entries[cursor].baseRenderDigest {
+                entries[cursor].renderDigest = base
+            }
+            entries[cursor].baseRenderDigest = nil
+            entries[cursor].phoneToolGroup = nil
+            entries[cursor].assistantTurn = nil
+            entries[cursor].automationScreenshotGroup = nil
+        }
+        ChatPhoneToolGrouping.annotate(
+            &entries,
+            messages: messages,
+            expandedGroupIDs: expandedPhoneToolGroupIDs,
+            isGenerationActive: isGenerationActive,
+            fromEntryIndex: 0,
+            throughEntryIndex: annotateEnd,
+            factsByObjectID: factsByObjectID
+        )
+
+        let shouldIncludePendingAssistant = includePendingAssistant ?? entries.contains { $0.kind == .pendingAssistant }
+        let visibleMessageCount = entries.reduce(0) { $0 + ($1.kind == .message ? 1 : 0) }
         let latestRenderToken: String
         if let lastMessageEntry = entries.last(where: { $0.kind == .message }),
            let lastID = lastMessageEntry.messageId {
@@ -1290,6 +1640,9 @@ enum NativeTimelineProjector {
             displayTexts: facts.displayTexts,
             voiceCallCard: facts.voiceCallCard,
             crossDeviceCard: facts.crossDeviceCard,
+            executionCard: facts.executionCard,
+            executionCardConclusionText: facts.executionCardConclusionText,
+            botRelayCard: facts.botRelayCard,
             createdAtDate: facts.createdAtDate
         )
     }

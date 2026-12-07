@@ -1,8 +1,9 @@
 import Foundation
 
-/// Absolute message indices keep every row in the same block across prepends.
-/// Markers after a message belong to that message's block; the bottom anchor
-/// remains in its own stable block instead of moving as the history grows.
+/// Absolute message indices shifted by `originOffset` keep every row in the same
+/// block across SQLite history prepends. Markers after a message belong to that
+/// message's block; the bottom anchor remains in its own stable block instead of
+/// moving as the history grows.
 struct NativeTimelineChunk: Identifiable {
     let id: String
     let blockIndex: Int?
@@ -13,15 +14,33 @@ struct NativeTimelineChunk: Identifiable {
     let observesIndependentTaskMode: Bool
     let hasResultCrossDeviceCard: Bool
     let signature: Int
+    /// Height-affecting signature excluding `renderDigest.presentation` (index-only action routing),
+    /// so `ChatTimelineChunkLayout` preserves cached chunk measurements across prepend index shifts.
+    let layoutSignature: Int
 
-    static func group(_ entries: [NativeTimelineEntry], reusing previousChunks: [Self]? = nil) -> [Self] {
+    static func floorDiv(_ value: Int, _ divisor: Int) -> Int {
+        precondition(divisor > 0)
+        let quotient = value / divisor
+        let remainder = value % divisor
+        return remainder < 0 ? quotient - 1 : quotient
+    }
+
+    static func blockIndex(for messageIndex: Int, originOffset: Int) -> Int {
+        floorDiv(messageIndex + originOffset, 10)
+    }
+
+    static func group(
+        _ entries: [NativeTimelineEntry],
+        reusing previousChunks: [Self]? = nil,
+        originOffset: Int = 0
+    ) -> [Self] {
         var groups: [(id: String, blockIndex: Int?, entries: [NativeTimelineEntry])] = []
         var previousMessageBlock: (id: String, blockIndex: Int)?
         for entry in entries {
             let blockID: String
             let blockIndex: Int?
             if let index = entry.index {
-                let b = index / 10
+                let b = Self.blockIndex(for: index, originOffset: originOffset)
                 blockID = "chunk-\(b)"
                 blockIndex = b
                 previousMessageBlock = (blockID, b)
@@ -52,6 +71,7 @@ struct NativeTimelineChunk: Identifiable {
                 return previous
             }
             var hash = Hasher()
+            var layoutHash = Hasher()
             var orderedIDs: [String] = []
             orderedIDs.reserveCapacity(chunkEntries.count)
             var observesGen = false
@@ -65,22 +85,46 @@ struct NativeTimelineChunk: Identifiable {
                 if entry.observesIndependentTaskMode { observesIndep = true }
                 if entry.crossDeviceCard?.kind == .result { hasResultCard = true }
                 hash.combine(entry.id); hash.combine(entry.renderDigest)
+                layoutHash.combine(entry.id); layoutHash.combine(entry.renderDigest?.layout)
                 hash.combine(entry.renderToken); hash.combine(String(describing: entry.kind))
-                if entry.isGenerating && entry.isLastMessage { hash.combine(true) }
+                layoutHash.combine(entry.renderToken); layoutHash.combine(String(describing: entry.kind))
+                if entry.isGenerating && entry.isLastMessage {
+                    hash.combine(true)
+                    layoutHash.combine(true)
+                }
                 hash.combine(entry.isStreaming)
+                layoutHash.combine(entry.isStreaming)
                 hash.combine(entry.hasEverStreamed); hash.combine(entry.canAnimateInsertion)
+                layoutHash.combine(entry.hasEverStreamed); layoutHash.combine(entry.canAnimateInsertion)
                 hash.combine(entry.isAssistantContinuation); hash.combine(entry.isGlobalStatusOnly)
+                layoutHash.combine(entry.isAssistantContinuation); layoutHash.combine(entry.isGlobalStatusOnly)
                 hash.combine(entry.isCompactedHistory); hash.combine(entry.isTaskLive)
+                layoutHash.combine(entry.isCompactedHistory); layoutHash.combine(entry.isTaskLive)
                 hash.combine(entry.variantInfo?.variantCount); hash.combine(entry.variantInfo?.selectedIndex)
+                layoutHash.combine(entry.variantInfo?.variantCount); layoutHash.combine(entry.variantInfo?.selectedIndex)
                 hash.combine(entry.phoneToolGroup?.signature); hash.combine(entry.assistantTurn?.signature); hash.combine(entry.automationScreenshotGroup?.signature)
+                layoutHash.combine(entry.phoneToolGroup?.signature); layoutHash.combine(entry.assistantTurn?.signature); layoutHash.combine(entry.automationScreenshotGroup?.signature)
                 hash.combine(entry.renderState?.rendererMode.rawValue)
                 hash.combine(entry.renderState?.liveRenderingEnabled)
                 hash.combine(entry.renderState?.hasEverStreamed)
+                layoutHash.combine(entry.renderState?.rendererMode.rawValue)
+                layoutHash.combine(entry.renderState?.liveRenderingEnabled)
+                layoutHash.combine(entry.renderState?.hasEverStreamed)
+                if let card = entry.executionCard {
+                    hash.combine(card.taskId); hash.combine(card.runId); hash.combine(card.status); hash.combine(card.title)
+                    layoutHash.combine(card.taskId); layoutHash.combine(card.runId); layoutHash.combine(card.status); layoutHash.combine(card.title)
+                }
+                if let relay = entry.botRelayCard {
+                    hash.combine(relay.senderId); hash.combine(relay.senderName); hash.combine(relay.body.utf16.count)
+                    layoutHash.combine(relay.senderId); layoutHash.combine(relay.senderName); layoutHash.combine(relay.body.utf16.count)
+                }
                 // A frozen snapshot changes only with its render-state revision,
                 // which is already included in renderDigest. Do not rehash prose.
                 if let state = entry.compactState {
                     hash.combine(String(describing: state.status)); hash.combine(state.summary)
                     hash.combine(state.updatedAt); hash.combine(state.customCompletedTitle)
+                    layoutHash.combine(String(describing: state.status)); layoutHash.combine(state.summary)
+                    layoutHash.combine(state.updatedAt); layoutHash.combine(state.customCompletedTitle)
                 }
             }
             return Self(
@@ -92,7 +136,8 @@ struct NativeTimelineChunk: Identifiable {
                 observesGenerationState: observesGen,
                 observesIndependentTaskMode: observesIndep,
                 hasResultCrossDeviceCard: hasResultCard,
-                signature: hash.finalize()
+                signature: hash.finalize(),
+                layoutSignature: layoutHash.finalize()
             )
         }
     }
@@ -120,6 +165,8 @@ struct NativeTimelineChunk: Identifiable {
                 a.automationScreenshotGroup != b.automationScreenshotGroup ||
                 a.renderState != b.renderState ||
                 a.compactState != b.compactState ||
+                a.executionCard != b.executionCard ||
+                a.botRelayCard != b.botRelayCard ||
                 a.message !== b.message ||
                 a.observesGenerationState != b.observesGenerationState {
                 return false

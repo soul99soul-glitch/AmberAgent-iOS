@@ -898,4 +898,95 @@ final class ChatScheduledWakeTests: XCTestCase {
         let modernColdRead = await IOSWakeTaskOutput.text(for: modernTask, in: store)
         XCTAssertEqual(modernColdRead, "执行线内的最新巡检结果")
     }
+
+    func testExecutionAndBotRelayCardsArePreExtractedAndOrdinaryMessagesSkipExecutionCardJSONDecoding() throws {
+        ChatRenderProbe.reset()
+        ChatRenderProbe.enabled = true
+        defer {
+            ChatRenderProbe.enabled = false
+            ChatRenderProbe.reset()
+        }
+
+        let plainUser = UIMessage.companion.user(prompt: "普通用户消息")
+        let plainAssistant = IOSChatForegroundFixtures.assistantText("普通助手回复")
+        let unrelatedMetaPart = IosToolOutputJsonBridge.shared.mergeTextMetadata(
+            part: UIMessagePart.Text(text: "带其他元数据的普通助手回复", metadata: nil),
+            updates: [
+                IOSIntelligentUITerminal.completedKey: "completed",
+                IOSIntelligentUITerminal.runIDKey: "run-unrelated-123"
+            ]
+        )
+        let unrelatedMetaAssistant = IOSChatForegroundFixtures.assistantMessage(parts: [unrelatedMetaPart])
+
+        // Ordinary messages (both nil metadata and unrelated metadata) must NEVER trigger JSON decoding.
+        XCTAssertNil(ChatExecutionCardMetadata.decode(from: plainAssistant))
+        XCTAssertNil(ChatExecutionCardMetadata.decode(from: unrelatedMetaAssistant))
+        XCTAssertEqual(ChatRenderProbe.counts["execution-card:decode"]?.values.reduce(0, +) ?? 0, 0)
+        XCTAssertEqual(ChatRenderProbe.counts["execution-card:json-fallback"]?.values.reduce(0, +) ?? 0, 0)
+
+        let cardPayload = ChatExecutionCardPayload(
+            taskId: "task-opt2",
+            executionConversationId: "exec-conv-opt2",
+            runId: "run-opt2",
+            status: ChatExecutionCardStatus.completed.rawValue,
+            title: "每日巡检结论"
+        )
+        let cardMessage = ChatExecutionCardMetadata.makeMessage(
+            id: KotlinUuid.companion.random(),
+            payload: cardPayload,
+            conclusionText: "今日巡检全部正常"
+        )
+        let relayPart = IosToolOutputJsonBridge.shared.mergeTextMetadata(
+            part: UIMessagePart.Text(
+                text: "来自「研究员」的协作消息：已完成竞品调研摘要。",
+                metadata: nil
+            ),
+            updates: [
+                BotCollaborationToolCatalog.relayFromIdMetadataKey: "bot-research",
+                BotCollaborationToolCatalog.relayFromNameMetadataKey: "研究员",
+                BotCollaborationToolCatalog.relayHopMetadataKey: "1"
+            ]
+        )
+        let relayMessage = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: MessageRole.user,
+            parts: [relayPart],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: chatNowLocalDateTime(),
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+
+        let projection = NativeTimelineProjector.build(
+            messages: [plainUser, plainAssistant, unrelatedMetaAssistant, cardMessage, relayMessage],
+            event: .conversationLoaded
+        )
+
+        // Only the single real execution card message should have triggered decode (via metadataString, 0 json-fallback).
+        XCTAssertEqual(ChatRenderProbe.counts["execution-card:decode"]?.values.reduce(0, +) ?? 0, 1)
+        XCTAssertEqual(ChatRenderProbe.counts["execution-card:json-fallback"]?.values.reduce(0, +) ?? 0, 0)
+
+        let plainUserEntry = try XCTUnwrap(projection.messageEntry(for: ChatMessageProjector.messageId(for: plainUser)))
+        XCTAssertNil(plainUserEntry.executionCard)
+        XCTAssertNil(plainUserEntry.botRelayCard)
+
+        let plainAssistantEntry = try XCTUnwrap(projection.messageEntry(for: ChatMessageProjector.messageId(for: plainAssistant)))
+        XCTAssertNil(plainAssistantEntry.executionCard)
+        XCTAssertNil(plainAssistantEntry.executionCardConclusionText)
+
+        let unrelatedMetaEntry = try XCTUnwrap(projection.messageEntry(for: ChatMessageProjector.messageId(for: unrelatedMetaAssistant)))
+        XCTAssertNil(unrelatedMetaEntry.executionCard)
+
+        let cardEntry = try XCTUnwrap(projection.messageEntry(for: ChatMessageProjector.messageId(for: cardMessage)))
+        XCTAssertEqual(cardEntry.executionCard, cardPayload)
+        XCTAssertEqual(cardEntry.executionCardConclusionText, "今日巡检全部正常")
+
+        let relayEntry = try XCTUnwrap(projection.messageEntry(for: ChatMessageProjector.messageId(for: relayMessage)))
+        XCTAssertEqual(relayEntry.botRelayCard?.senderId, "bot-research")
+        XCTAssertEqual(relayEntry.botRelayCard?.senderName, "研究员")
+        XCTAssertEqual(relayEntry.botRelayCard?.hop, 1)
+        XCTAssertEqual(relayEntry.botRelayCard?.body, "已完成竞品调研摘要。")
+    }
 }

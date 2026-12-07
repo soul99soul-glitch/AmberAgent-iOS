@@ -75,15 +75,27 @@ enum ChatExecutionCardMetadata {
         )
     }
 
-    static func decode(from message: UIMessage?) -> ChatExecutionCardPayload? {
+    static func decode(from message: UIMessage?, parts: [UIMessagePart]? = nil) -> ChatExecutionCardPayload? {
         guard let message, message.role == MessageRole.assistant else { return nil }
-        for part in message.parts {
+        let resolvedParts = parts ?? message.parts
+        for part in resolvedParts {
             guard let textPart = part as? UIMessagePart.Text else { continue }
-            if let encodedString = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: key),
-               let cardData = encodedString.data(using: .utf8),
-               let payload = try? JSONDecoder().decode(ChatExecutionCardPayload.self, from: cardData) {
-                return payload
+            // Fast guard: skip ordinary messages without `amber.execution.card` before
+            // ever touching `metadataJson` (Kotlin `JsonObject.toString()` + Swift `JSONSerialization`).
+            guard let metadata = textPart.metadata, metadata[key] != nil else { continue }
+            #if DEBUG
+            ChatRenderProbe.record("execution-card:decode")
+            #endif
+            if let encodedString = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: key) {
+                if let cardData = encodedString.data(using: .utf8),
+                   let payload = try? JSONDecoder().decode(ChatExecutionCardPayload.self, from: cardData) {
+                    return payload
+                }
+                continue
             }
+            #if DEBUG
+            ChatRenderProbe.record("execution-card:json-fallback")
+            #endif
             guard let rawJSON = IosToolOutputJsonBridge.shared.metadataJson(part: textPart),
                   let data = rawJSON.data(using: .utf8),
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -117,9 +129,10 @@ struct ChatBotRelayCardModel: Equatable, Sendable {
         body.count > 120 || body.contains("\n")
     }
 
-    static func decode(from message: UIMessage?) -> ChatBotRelayCardModel? {
+    static func decode(from message: UIMessage?, parts: [UIMessagePart]? = nil) -> ChatBotRelayCardModel? {
         guard let message, message.role == MessageRole.user else { return nil }
-        for part in message.parts {
+        let resolvedParts = parts ?? message.parts
+        for part in resolvedParts {
             guard let textPart = part as? UIMessagePart.Text else { continue }
             guard let senderId = IosToolOutputJsonBridge.shared.metadataString(
                 part: textPart,

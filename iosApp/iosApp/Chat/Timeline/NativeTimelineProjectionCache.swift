@@ -12,6 +12,7 @@ final class NativeTimelineProjectionCache {
     private var cachedChunksProjectionToken: String?
     private var structuralKey: Int?
     private var cachedBaseConfigKey: Int?
+    private var cachedPrependConfigKey: Int?
     let settings = NativeTimelineSettingsCache()
     private var messageCount = 0
     var cachedMessageCount: Int { messageCount }
@@ -22,6 +23,9 @@ final class NativeTimelineProjectionCache {
     var cachedLoadedStartIndex: Int? {
         cachedProjection != nil ? startIndex : nil
     }
+    private(set) var chunkOriginOffset = 0
+    private var lastPrependedRevision: Int?
+    private var pendingPrependCount = 0
     private var sourceMessages: [UIMessage] = []
     private var preparedMessagesSnapshot: [UIMessage] = []
     private var preparedWindowStart = 0
@@ -42,20 +46,88 @@ final class NativeTimelineProjectionCache {
         messages: [UIMessage],
         windowSize: Int = NativeChatTimelineView.historyPageSize
     ) {
+        chunkOriginOffset = 0
+        lastPrependedRevision = nil
+        pendingPrependCount = 0
         let initialWindowStart = max(0, messages.count - max(1, windowSize))
         rebuildPreparedDisplayTexts(messages: messages, from: initialWindowStart)
     }
 
-    /// SQLite cursor prepend invalidates the cached projection and facts completely
-    /// (no index-shifting optimization; §5 Track B1) and prepares display texts for
-    /// the newly revealed window `[max(0, prependedCount - historyPageSize), messages.count)`.
-    func invalidateForHistoryPrepend(
+    /// Incrementally handles SQLite cursor history prepend:
+    /// shifts `chunkOriginOffset -= prependedCount` so existing chunks keep invariant IDs,
+    /// preserves existing `factsByObjectID`, `displayTexts`, `cachedProjection`, and
+    /// `previousReusableChunks`, and prepares facts only for the newly revealed prefix
+    /// `[max(0, prependedCount - historyPageSize), prependedCount)`.
+    func prependHistory(
         messages: [UIMessage],
-        prependedCount: Int
+        prependedCount: Int,
+        sourceRevision: Int? = nil
     ) {
-        reset(forRevision: nil, preservingPreparedFacts: false)
+        if let sourceRevision, lastPrependedRevision == sourceRevision {
+            return
+        }
         let revealedStart = max(0, min(messages.count, prependedCount - NativeChatTimelineView.historyPageSize))
-        rebuildPreparedDisplayTexts(messages: messages, from: revealedStart)
+        guard prependedCount > 0, prependedCount <= messages.count else {
+            reset(forRevision: nil, preservingPreparedFacts: false)
+            rebuildPreparedDisplayTexts(messages: messages, from: revealedStart)
+            lastPrependedRevision = sourceRevision
+            return
+        }
+
+        let baseline = !sourceMessages.isEmpty ? sourceMessages : preparedMessagesSnapshot
+        let canIncrementallyPrepend: Bool = {
+            guard !baseline.isEmpty, messages.count == baseline.count + prependedCount else {
+                return false
+            }
+            return baseline.withUnsafeBufferPointer { oldBuf in
+                messages.withUnsafeBufferPointer { newBuf in
+                    for index in 0 ..< oldBuf.count {
+                        if oldBuf[index] !== newBuf[prependedCount + index] { return false }
+                    }
+                    return true
+                }
+            }
+        }()
+
+        guard canIncrementallyPrepend else {
+            reset(forRevision: nil, preservingPreparedFacts: false)
+            rebuildPreparedDisplayTexts(messages: messages, from: revealedStart)
+            lastPrependedRevision = sourceRevision
+            return
+        }
+
+        chunkOriginOffset -= prependedCount
+        for index in revealedStart ..< prependedCount {
+            let message = messages[index]
+            let key = ObjectIdentifier(message)
+            if let cached = factsByObjectID[key],
+               cached.hasPreparedDisplayTexts,
+               cached.identity.matches(message) {
+                ChatPreparedMessageIdentityCache.shared.store(cached.identity)
+                continue
+            }
+            ChatRenderProbe.record("display-facts:visit")
+            let identity = ChatMessageContentIdentity(message, index: index)
+            ChatPreparedMessageIdentityCache.shared.store(identity)
+            factsByObjectID[key] = NativeTimelineMessageFacts(
+                message: message,
+                identity: identity,
+                displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message)
+            )
+        }
+        preparedWindowStart = revealedStart
+        preparedMessagesSnapshot = messages
+        if let existingChunks = cachedChunks {
+            previousReusableChunks = existingChunks
+        }
+        cachedChunks = nil
+        cachedChunksProjectionToken = nil
+        indexedMessagesSnapshot = []
+        messageIndexByID.removeAll(keepingCapacity: true)
+        if !sourceMessages.isEmpty {
+            pendingPrependCount += prependedCount
+        }
+        lastPrependedRevision = sourceRevision
     }
 
     private func rebuildPreparedDisplayTexts(messages: [UIMessage], from start: Int) {
@@ -275,7 +347,8 @@ final class NativeTimelineProjectionCache {
         }
         let grouped = NativeTimelineChunk.group(
             projection.entries,
-            reusing: cachedChunks ?? previousReusableChunks
+            reusing: cachedChunks ?? previousReusableChunks,
+            originOffset: chunkOriginOffset
         )
         cachedChunks = grouped
         previousReusableChunks = grouped
@@ -336,10 +409,20 @@ final class NativeTimelineProjectionCache {
         renderStateStore: ChatRenderStateStore,
         variantInfoProvider: (Int) -> IOSConversationStore.VariantInfo?,
         expandedPhoneToolGroupIDs: Set<String> = [],
+        prependedCount: Int = 0,
         contentHashProvider: (ChatMessageRowModel, Bool) -> Int
     ) -> NativeTimelineProjection {
-        if event == .historyPrepended, cachedProjection != nil, self.sourceRevision != sourceRevision {
-            reset(forRevision: nil, preservingPreparedFacts: false)
+        if event == .historyPrepended,
+           self.sourceRevision != sourceRevision,
+           lastPrependedRevision != sourceRevision {
+            let effectivePrependedCount = prependedCount > 0
+                ? prependedCount
+                : max(0, messages.count - sourceMessages.count)
+            prependHistory(
+                messages: messages,
+                prependedCount: effectivePrependedCount,
+                sourceRevision: sourceRevision
+            )
         }
         let lastID: String? = {
             guard let last = messages.last else { return nil }
@@ -348,6 +431,7 @@ final class NativeTimelineProjectionCache {
             }
             return ChatMessageProjector.messageId(for: last)
         }()
+        let hasCompactionBoundaries = NativeTimelineProjector.hasCompactionBoundaries(contextCompactBoundaries)
         let key = Self.structuralKey(
             expandedPhoneToolGroupIDs: expandedPhoneToolGroupIDs,
             configurationIssue: configurationIssue,
@@ -375,6 +459,20 @@ final class NativeTimelineProjectionCache {
             liveTaskTailIDs: liveTaskTailIDs,
             renderStateStore: renderStateStore
         )
+        let prependConfigKey = Self.prependConfigKey(
+            expandedPhoneToolGroupIDs: expandedPhoneToolGroupIDs,
+            configurationIssue: configurationIssue,
+            isGenerationActive: isGenerationActive,
+            isRecognizingImages: isRecognizingImages,
+            contextCompactState: contextCompactState,
+            viewportFarFromBottom: viewportState.liveRenderingFarFromBottom,
+            displaySettingSignature: displaySettingSignature,
+            generativeUiSettingSignature: generativeUiSettingSignature,
+            renderStateRevision: renderStateRevision,
+            reasoningLevelLabel: reasoningLevelLabel,
+            liveTaskTailIDs: liveTaskTailIDs,
+            renderStateStore: renderStateStore
+        )
 
         let canReuseStructure = key == structuralKey &&
             baseConfigKey == cachedBaseConfigKey &&
@@ -383,11 +481,111 @@ final class NativeTimelineProjectionCache {
             self.liveTaskTailIDs == liveTaskTailIDs
 
         if canReuseStructure,
+           pendingPrependCount == 0,
            self.sourceRevision == sourceRevision,
            renderRevision == renderStateRevision,
            cachedStreamedMessageIDs == streamedMessageIDs,
            let cachedProjection {
             return cachedProjection
+        }
+
+        // Incremental SQLite history prepend fast path:
+        // preserve existing projected entries, facts, displayTexts, and chunk IDs;
+        // build facts and entries only for the newly revealed prepended prefix.
+        if pendingPrependCount > 0,
+           let cachedProjection,
+           !sourceMessages.isEmpty,
+           messages.count == sourceMessages.count + pendingPrependCount,
+           prependConfigKey == cachedPrependConfigKey,
+           cachedStreamedMessageIDs == streamedMessageIDs,
+           startIndex <= pendingPrependCount + self.startIndex,
+           boundariesAllowIncrementalPrepend(
+               nextBoundaries: contextCompactBoundaries,
+               previousProjection: cachedProjection
+           ) {
+            let effectivePrependedCount = pendingPrependCount
+            let suffixMatches = sourceMessages.withUnsafeBufferPointer { srcBuf in
+                messages.withUnsafeBufferPointer { msgBuf in
+                    for index in 0 ..< srcBuf.count {
+                        if srcBuf[index] !== msgBuf[effectivePrependedCount + index] { return false }
+                    }
+                    return true
+                }
+            }
+            if suffixMatches {
+                let clampedStart = max(0, min(startIndex, messages.count))
+                let existingStartInNewMessages = effectivePrependedCount + max(0, self.startIndex)
+                var nextOrderedFacts = [NativeTimelineMessageFacts?](repeating: nil, count: messages.count)
+                if orderedFacts.count == sourceMessages.count {
+                    for index in 0 ..< sourceMessages.count {
+                        nextOrderedFacts[effectivePrependedCount + index] = orderedFacts[index]
+                    }
+                } else {
+                    for index in 0 ..< sourceMessages.count {
+                        let message = messages[effectivePrependedCount + index]
+                        nextOrderedFacts[effectivePrependedCount + index] = factsByObjectID[ObjectIdentifier(message)]
+                    }
+                }
+                for index in clampedStart ..< existingStartInNewMessages {
+                    if let existing = nextOrderedFacts[index], existing.identity.matches(messages[index]) {
+                        factsByObjectID[ObjectIdentifier(messages[index])] = existing
+                        continue
+                    }
+                    let message = messages[index]
+                    let msgKey = ObjectIdentifier(message)
+                    let fact = factsByObjectID[msgKey].flatMap { $0.identity.matches(message) ? $0 : nil }
+                        ?? NativeTimelineMessageFacts(message: message, index: index)
+                    nextOrderedFacts[index] = fact
+                    factsByObjectID[msgKey] = fact
+                }
+                let episodeBoundariesByAnchor = contextCompactBoundaries.isEmpty
+                    ? [:]
+                    : Dictionary(grouping: contextCompactBoundaries, by: \.afterMessageId)
+                if let increment = NativeTimelineProjector.prependingHistory(
+                    from: cachedProjection,
+                    prependedCount: effectivePrependedCount,
+                    previousStartIndex: self.startIndex,
+                    startIndex: startIndex,
+                    messages: messages,
+                    orderedFacts: nextOrderedFacts,
+                    factsByObjectID: factsByObjectID,
+                    episodeBoundariesByAnchor: episodeBoundariesByAnchor,
+                    isGenerationActive: isGenerationActive,
+                    viewportState: viewportState,
+                    displaySettingSignature: displaySettingSignature,
+                    generativeUiSettingSignature: generativeUiSettingSignature,
+                    renderStateRevision: renderStateRevision,
+                    reasoningLevelLabel: reasoningLevelLabel,
+                    streamedMessageIDs: streamedMessageIDs,
+                    liveTaskTailIDs: liveTaskTailIDs,
+                    renderStateStore: renderStateStore,
+                    variantInfoProvider: variantInfoProvider,
+                    contentHashProvider: contentHashProvider,
+                    expandedPhoneToolGroupIDs: expandedPhoneToolGroupIDs
+                ) {
+                    #if DEBUG
+                    ChatRenderProbe.record("projection:incremental-prepend")
+                    #endif
+                    self.orderedFacts = nextOrderedFacts
+                    recordState(
+                        projection: increment,
+                        messages: messages,
+                        lastID: lastID,
+                        structuralKey: key,
+                        baseConfigKey: baseConfigKey,
+                        prependConfigKey: prependConfigKey,
+                        sourceRevision: sourceRevision,
+                        renderStateRevision: renderStateRevision,
+                        startIndex: startIndex,
+                        compactBoundaries: contextCompactBoundaries,
+                        liveTaskTailIDs: liveTaskTailIDs,
+                        streamedMessageIDs: streamedMessageIDs,
+                        event: event,
+                        isGenerationActive: isGenerationActive
+                    )
+                    return increment
+                }
+            }
         }
 
         if canReuseStructure,
@@ -425,6 +623,7 @@ final class NativeTimelineProjectionCache {
                 lastID: lastID,
                 structuralKey: key,
                 baseConfigKey: baseConfigKey,
+                prependConfigKey: prependConfigKey,
                 sourceRevision: sourceRevision,
                 renderStateRevision: renderStateRevision,
                 startIndex: startIndex,
@@ -512,6 +711,7 @@ final class NativeTimelineProjectionCache {
                             lastID: lastID,
                             structuralKey: key,
                             baseConfigKey: baseConfigKey,
+                            prependConfigKey: prependConfigKey,
                             sourceRevision: sourceRevision,
                             renderStateRevision: renderStateRevision,
                             startIndex: startIndex,
@@ -532,9 +732,11 @@ final class NativeTimelineProjectionCache {
         }
 
         // Fast in-place tail append path (user send / new assistant message appended):
-        // avoids allocating 2,000+ element orderedFacts/factsByObjectID/unchangedFlags arrays.
+        // Episode dividers do not compact history, so keep O(1) tail append active whenever
+        // there are no real compaction boundaries and boundary definitions are unchanged.
         if baseConfigKey == cachedBaseConfigKey,
-           contextCompactBoundaries.isEmpty,
+           !hasCompactionBoundaries,
+           self.compactBoundaries == contextCompactBoundaries,
            self.startIndex == startIndex,
            !sourceMessages.isEmpty,
            messages.count > sourceMessages.count,
@@ -569,21 +771,24 @@ final class NativeTimelineProjectionCache {
                    ) {
                     for index in commonPrefixCount..<sharedCount {
                         let message = messages[index]
-                        let key = ObjectIdentifier(message)
-                        let fact = factsByObjectID[key].flatMap { $0.identity.matches(message) ? $0 : nil }
+                        let msgKey = ObjectIdentifier(message)
+                        let fact = factsByObjectID[msgKey].flatMap { $0.identity.matches(message) ? $0 : nil }
                             ?? NativeTimelineMessageFacts(message: message, index: index)
                         orderedFacts[index] = fact
-                        factsByObjectID[key] = fact
+                        factsByObjectID[msgKey] = fact
                     }
                     orderedFacts.reserveCapacity(messages.count)
                     for index in sharedCount..<messages.count {
                         let message = messages[index]
-                        let key = ObjectIdentifier(message)
-                        let fact = factsByObjectID[key].flatMap { $0.identity.matches(message) ? $0 : nil }
+                        let msgKey = ObjectIdentifier(message)
+                        let fact = factsByObjectID[msgKey].flatMap { $0.identity.matches(message) ? $0 : nil }
                             ?? NativeTimelineMessageFacts(message: message, index: index)
                         orderedFacts.append(fact)
-                        factsByObjectID[key] = fact
+                        factsByObjectID[msgKey] = fact
                     }
+                    let episodeBoundariesByAnchor = contextCompactBoundaries.isEmpty
+                        ? [:]
+                        : Dictionary(grouping: contextCompactBoundaries, by: \.afterMessageId)
                     let increment = NativeTimelineProjector.projectingIncrementalTail(
                         from: cachedProjection,
                         splitEntryIndex: splitEntryIndex,
@@ -596,6 +801,7 @@ final class NativeTimelineProjectionCache {
                         isGenerationActive: isGenerationActive,
                         isRecognizingImages: isRecognizingImages,
                         contextCompactState: contextCompactState,
+                        episodeBoundariesByAnchor: episodeBoundariesByAnchor,
                         viewportState: viewportState,
                         displaySettingSignature: displaySettingSignature,
                         generativeUiSettingSignature: generativeUiSettingSignature,
@@ -608,12 +814,16 @@ final class NativeTimelineProjectionCache {
                         contentHashProvider: contentHashProvider,
                         expandedPhoneToolGroupIDs: expandedPhoneToolGroupIDs
                     )
+                    #if DEBUG
+                    ChatRenderProbe.record("projection:incremental-tail")
+                    #endif
                     recordState(
                         projection: increment,
                         messages: messages,
                         lastID: lastID,
                         structuralKey: key,
                         baseConfigKey: baseConfigKey,
+                        prependConfigKey: prependConfigKey,
                         sourceRevision: sourceRevision,
                         renderStateRevision: renderStateRevision,
                         startIndex: startIndex,
@@ -636,7 +846,7 @@ final class NativeTimelineProjectionCache {
         ) = resolveFacts(
             for: messages,
             startIndex: startIndex,
-            hasCompactBoundaries: !contextCompactBoundaries.isEmpty,
+            hasCompactionBoundaries: hasCompactionBoundaries,
             canReuseStructure: canReuseStructure
         )
 
@@ -687,6 +897,7 @@ final class NativeTimelineProjectionCache {
                     lastID: lastID,
                     structuralKey: key,
                     baseConfigKey: baseConfigKey,
+                    prependConfigKey: prependConfigKey,
                     sourceRevision: sourceRevision,
                     renderStateRevision: renderStateRevision,
                     startIndex: startIndex,
@@ -704,7 +915,8 @@ final class NativeTimelineProjectionCache {
         // and generation completion: slice unchanged history before the active turn's
         // breaking user message and project only the tail turn.
         if baseConfigKey == cachedBaseConfigKey,
-           contextCompactBoundaries.isEmpty,
+           !hasCompactionBoundaries,
+           self.compactBoundaries == contextCompactBoundaries,
            !sourceMessages.isEmpty,
            !messages.isEmpty,
            commonUnchangedPrefixCount > max(0, startIndex),
@@ -717,6 +929,9 @@ final class NativeTimelineProjectionCache {
                isGenerationActive: isGenerationActive,
                streamedMessageIDs: streamedMessageIDs
            ) {
+            let episodeBoundariesByAnchor = contextCompactBoundaries.isEmpty
+                ? [:]
+                : Dictionary(grouping: contextCompactBoundaries, by: \.afterMessageId)
             let increment = NativeTimelineProjector.projectingIncrementalTail(
                 from: cachedProjection,
                 splitEntryIndex: splitEntryIndex,
@@ -729,6 +944,7 @@ final class NativeTimelineProjectionCache {
                 isGenerationActive: isGenerationActive,
                 isRecognizingImages: isRecognizingImages,
                 contextCompactState: contextCompactState,
+                episodeBoundariesByAnchor: episodeBoundariesByAnchor,
                 viewportState: viewportState,
                 displaySettingSignature: displaySettingSignature,
                 generativeUiSettingSignature: generativeUiSettingSignature,
@@ -741,6 +957,9 @@ final class NativeTimelineProjectionCache {
                 contentHashProvider: contentHashProvider,
                 expandedPhoneToolGroupIDs: expandedPhoneToolGroupIDs
             )
+            #if DEBUG
+            ChatRenderProbe.record("projection:incremental-tail")
+            #endif
             self.orderedFacts = nextOrderedFacts
             self.factsByObjectID = nextFactsByObjectID
             recordState(
@@ -749,6 +968,7 @@ final class NativeTimelineProjectionCache {
                 lastID: lastID,
                 structuralKey: key,
                 baseConfigKey: baseConfigKey,
+                prependConfigKey: prependConfigKey,
                 sourceRevision: sourceRevision,
                 renderStateRevision: renderStateRevision,
                 startIndex: startIndex,
@@ -784,6 +1004,9 @@ final class NativeTimelineProjectionCache {
             expandedPhoneToolGroupIDs: expandedPhoneToolGroupIDs,
             factsByObjectID: nextFactsByObjectID
         )
+        #if DEBUG
+        ChatRenderProbe.record("projection:full-build")
+        #endif
         self.orderedFacts = nextOrderedFacts
         self.factsByObjectID = nextFactsByObjectID
         recordState(
@@ -792,6 +1015,7 @@ final class NativeTimelineProjectionCache {
             lastID: lastID,
             structuralKey: key,
             baseConfigKey: baseConfigKey,
+            prependConfigKey: prependConfigKey,
             sourceRevision: sourceRevision,
             renderStateRevision: renderStateRevision,
             startIndex: startIndex,
@@ -804,12 +1028,30 @@ final class NativeTimelineProjectionCache {
         return projection
     }
 
+    private func boundariesAllowIncrementalPrepend(
+        nextBoundaries: [ChatContextCompactBoundary],
+        previousProjection: NativeTimelineProjection
+    ) -> Bool {
+        guard !NativeTimelineProjector.hasCompactionBoundaries(nextBoundaries),
+              !NativeTimelineProjector.hasCompactionBoundaries(compactBoundaries) else {
+            return false
+        }
+        if compactBoundaries == nextBoundaries {
+            return true
+        }
+        let existingLoadedIDs = Set(previousProjection.entries.compactMap(\.messageId))
+        let previousExisting = compactBoundaries.filter { existingLoadedIDs.contains($0.afterMessageId) }
+        let nextExisting = nextBoundaries.filter { existingLoadedIDs.contains($0.afterMessageId) }
+        return previousExisting == nextExisting
+    }
+
     private func recordState(
         projection: NativeTimelineProjection,
         messages: [UIMessage],
         lastID: String?,
         structuralKey: Int,
         baseConfigKey: Int,
+        prependConfigKey: Int,
         sourceRevision: Int,
         renderStateRevision: UInt64,
         startIndex: Int,
@@ -827,6 +1069,8 @@ final class NativeTimelineProjectionCache {
         self.cachedChunksProjectionToken = nil
         self.structuralKey = structuralKey
         self.cachedBaseConfigKey = baseConfigKey
+        self.cachedPrependConfigKey = prependConfigKey
+        self.pendingPrependCount = 0
         self.messageCount = messages.count
         self.lastMessageID = lastID
         self.sourceRevision = sourceRevision
@@ -843,11 +1087,11 @@ final class NativeTimelineProjectionCache {
     private func resolveFacts(
         for messages: [UIMessage],
         startIndex: Int,
-        hasCompactBoundaries: Bool,
+        hasCompactionBoundaries: Bool,
         canReuseStructure: Bool
     ) -> ([NativeTimelineMessageFacts?], [ObjectIdentifier: NativeTimelineMessageFacts], Int, [Bool]) {
         let clampedStart = max(0, min(startIndex, messages.count))
-        let requiredFactsStart = hasCompactBoundaries ? 0 : clampedStart
+        let requiredFactsStart = hasCompactionBoundaries ? 0 : clampedStart
         var nextOrdered: [NativeTimelineMessageFacts?] = []
         nextOrdered.reserveCapacity(messages.count)
         var nextByObjectID: [ObjectIdentifier: NativeTimelineMessageFacts] = [:]
@@ -858,8 +1102,8 @@ final class NativeTimelineProjectionCache {
         let sharedCount = min(sourceMessages.count, messages.count)
         let isPureAppend = !canReuseStructure && messages.count > sourceMessages.count
         let lazyMetadataCutoff: Int
-        if !hasCompactBoundaries,
-           self.compactBoundaries.isEmpty,
+        if !hasCompactionBoundaries,
+           !NativeTimelineProjector.hasCompactionBoundaries(self.compactBoundaries),
            self.startIndex == startIndex,
            isPureAppend || startIndex > 0 {
             let upper = isPureAppend
@@ -1046,9 +1290,13 @@ final class NativeTimelineProjectionCache {
         cachedChunksProjectionToken = nil
         structuralKey = nil
         cachedBaseConfigKey = nil
+        cachedPrependConfigKey = nil
         messageCount = 0
         lastMessageID = nil
         sourceRevision = nil
+        chunkOriginOffset = 0
+        lastPrependedRevision = nil
+        pendingPrependCount = 0
         sourceMessages = []
         orderedFacts = []
         if !preservingPreparedFacts {
@@ -1064,6 +1312,40 @@ final class NativeTimelineProjectionCache {
         cachedEvent = nil
         cachedIsGenerationActive = false
         lastResetRevision = revision
+    }
+
+    private static func prependConfigKey(
+        expandedPhoneToolGroupIDs: Set<String>,
+        configurationIssue: ChatConfigurationIssue?,
+        isGenerationActive: Bool,
+        isRecognizingImages: Bool,
+        contextCompactState: ChatContextCompactState,
+        viewportFarFromBottom: Bool,
+        displaySettingSignature: Int,
+        generativeUiSettingSignature: Int,
+        renderStateRevision: UInt64,
+        reasoningLevelLabel: String?,
+        liveTaskTailIDs: Set<String>,
+        renderStateStore: ChatRenderStateStore
+    ) -> Int {
+        var key = Hasher()
+        key.combine(configurationIssue?.title)
+        key.combine(configurationIssue?.message)
+        key.combine(isGenerationActive)
+        key.combine(isRecognizingImages)
+        key.combine(String(describing: contextCompactState.status))
+        key.combine(contextCompactState.updatedAt)
+        key.combine(contextCompactState.summary)
+        key.combine(viewportFarFromBottom)
+        key.combine(displaySettingSignature)
+        key.combine(generativeUiSettingSignature)
+        key.combine(renderStateRevision)
+        key.combine(reasoningLevelLabel)
+        key.combine(expandedPhoneToolGroupIDs)
+        key.combine(liveTaskTailIDs)
+        key.combine(ObjectIdentifier(renderStateStore))
+        key.combine(renderStateStore.stateMutationCount)
+        return key.finalize()
     }
 
     private static func baseConfigKey(
@@ -1091,6 +1373,7 @@ final class NativeTimelineProjectionCache {
         for boundary in contextCompactBoundaries {
             key.combine(boundary.id)
             key.combine(boundary.afterMessageId)
+            key.combine(boundary.isEpisodeBoundary)
             key.combine(boundary.state.summary)
             key.combine(String(describing: boundary.state.status))
         }

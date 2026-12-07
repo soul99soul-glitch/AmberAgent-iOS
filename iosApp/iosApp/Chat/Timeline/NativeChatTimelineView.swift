@@ -171,7 +171,8 @@ struct NativeChatTimelineView: View {
             liveTaskTailIDs: liveTaskTailIDs,
             renderStateStore: renderStateStore,
             variantInfoProvider: variantInfoProvider,
-            expandedPhoneToolGroupIDs: expandedPhoneToolGroupIDs
+            expandedPhoneToolGroupIDs: expandedPhoneToolGroupIDs,
+            prependedCount: signal.prependedCount
         ) { [contentHashCache] row, isStreamingLayout in
             isStreamingLayout
                 ? contentHashCache.streamingTailLayoutToken(for: row)

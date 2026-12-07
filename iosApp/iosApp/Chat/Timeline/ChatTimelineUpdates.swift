@@ -141,17 +141,20 @@ final class ChatTimelineUpdates {
             )
         case .historyPrepended:
             resetsWindow = false
-            projectionCache.invalidateForHistoryPrepend(
+            projectionCache.prependHistory(
                 messages: messages,
-                prependedCount: signal.prependedCount
+                prependedCount: signal.prependedCount,
+                sourceRevision: signal.revision
             )
         default:
             resetsWindow = false
             projectionCache.prepareDisplayTexts(messages: messages)
         }
         structuralMessages = messages
-        if let tail = messages.last,
-           let tailParts = (projectionCache.preparedIdentity(for: tail)?.cachedParts ?? tail.parts) as [UIMessagePart]?,
+        let tail = messages.last
+        let resolvedTailParts = tail.map { projectionCache.preparedIdentity(for: $0)?.cachedParts ?? $0.parts }
+        if let tail,
+           let tailParts = resolvedTailParts,
            Self.canPrepareStreamBypass(for: tail, parts: tailParts) {
             updateTrackedIdentities(for: messages, resetsWindow: resetsWindow)
             tailHasBodyText = Self.hasBodyText(parts: tailParts)
@@ -162,7 +165,7 @@ final class ChatTimelineUpdates {
             loadedIdentitiesByObjectID.removeAll(keepingCapacity: true)
             verifiedMetadataEpoch = Self.partMetadataMutationEpoch
             lastTailIdentity = nil
-            tailHasBodyText = messages.last.map { Self.hasBodyText(parts: $0.parts) } ?? false
+            tailHasBodyText = resolvedTailParts.map { Self.hasBodyText(parts: $0) } ?? false
             canBypassNextStreamDelta = false
         }
         return true
