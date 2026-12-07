@@ -715,6 +715,7 @@ final class IOSGeminiClient {
         onChunk: (MessageChunk) -> Void
     ) async throws -> (finishReason: String?, usage: TokenUsage?) {
         let (request, wireModelId) = try await makeStreamRequest(messages: messages, params: params)
+        try Task.checkCancellation()
         let (bytes, response) = try await session.bytes(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
@@ -1058,6 +1059,7 @@ final class IOSGeminiClient {
             let (base, _) = IOSAntigravityModelId.split(params.model.modelId)
             if IOSAntigravityModelVariants.effortsByBase[base] == nil {
                 _ = try? await fetchAntigravityModels()
+                try Task.checkCancellation()
             }
             wireModelId = IOSAntigravityModelId.wireModelId(
                 params.model.modelId,

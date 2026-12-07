@@ -229,6 +229,31 @@ private extension String {
 }
 
 extension MacGatewayStore {
+    /// Returns the latest live, stoppable workItemId delegated from `conversationId` on this endpoint slot.
+    func latestStoppableUnifiedWorkItemId(for conversationId: String?) -> String? {
+        guard let targetConversationId = Self.nonEmptyTrimmed(conversationId) else { return nil }
+        return cloudDialogueProgressByWorkItem.values
+            .filter { progress in
+                guard progress.isLive,
+                      !progress.isStopRequested,
+                      !progress.needsOutcomeUnknownAction,
+                      !progress.workItemId.hasPrefix("topic:"),
+                      let progressConvId = Self.nonEmptyTrimmed(progress.conversationId) else {
+                    return false
+                }
+                return progressConvId.caseInsensitiveCompare(targetConversationId) == .orderedSame
+                    && cloudDialogueWorkItemAcceptsInput(progress.workItemId)
+            }
+            .max(by: { $0.lastEventSeq < $1.lastEventSeq })?
+            .workItemId
+    }
+
+    var hasInFlightStopWorkItemRequest: Bool {
+        cloudDialogueSubmissions.contains {
+            $0.kind == .stopWorkItem && busyCloudDialogueRequestIds.contains($0.requestId)
+        }
+    }
+
     /// Explicit single-owner delegation to the paired Mac from the unified main timeline.
     /// Always sends `X-Amber-Dialogue-Version: 1` with a stable `conversationId`.
     /// On weak network or missing receipt, preserves the pending submission for explicit recheck/cancel

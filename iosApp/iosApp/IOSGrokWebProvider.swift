@@ -432,6 +432,7 @@ private final class IOSGrokWebBrowserTransport: NSObject, WKNavigationDelegate, 
     private var streamContinuation: CheckedContinuation<Void, Error>?
     private var activeRequestId: String?
     private var onLine: ((String) throws -> Bool)?
+    private var isCancelled = false
 
     override init() {
         let configuration = WKWebViewConfiguration()
@@ -471,7 +472,11 @@ private final class IOSGrokWebBrowserTransport: NSObject, WKNavigationDelegate, 
         )
 
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled || isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 activeRequestId = requestId
                 streamContinuation = continuation
                 self.onLine = onLine
@@ -569,12 +574,23 @@ private final class IOSGrokWebBrowserTransport: NSObject, WKNavigationDelegate, 
     }
 
     private func loadOrigin() async throws {
+        try Task.checkCancellation()
         if webView.url?.host?.lowercased() == "grok.com", !webView.isLoading {
             return
         }
-        try await withCheckedThrowingContinuation { continuation in
-            loadContinuation = continuation
-            webView.load(URLRequest(url: URL(string: IOSGrokWebConstants.origin)!))
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled || isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                loadContinuation = continuation
+                webView.load(URLRequest(url: URL(string: IOSGrokWebConstants.origin)!))
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancel()
+            }
         }
     }
 
@@ -608,8 +624,11 @@ private final class IOSGrokWebBrowserTransport: NSObject, WKNavigationDelegate, 
     }
 
     private func cancel() {
+        isCancelled = true
         activeRequestId = nil
+        webView.stopLoading()
         webView.evaluateJavaScript("window.__amberGrokAbort && window.__amberGrokAbort.abort();")
+        finishLoading(throwing: CancellationError())
         finishStream(throwing: CancellationError())
     }
 

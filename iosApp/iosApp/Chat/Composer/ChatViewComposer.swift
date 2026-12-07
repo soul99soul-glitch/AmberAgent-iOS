@@ -352,9 +352,13 @@ extension ChatView {
                                     isAttachExpanded: composerState.isAttachExpanded,
                                     hasPendingComposerGate: hasPendingComposerGate,
                                     isRunActive: isCurrentConversationRunActive,
-                                    isCloudMainDialogueActive: isCloudMainDialogueActive || isUnifiedMacDelegationTargeted,
+                                    isStopping: isCurrentComposerStopInFlight,
+                                    isCloudMainDialogueActive: isCloudMainDialogueActive,
+                                    isRemoteSendTarget: isCloudMainDialogueActive || isUnifiedMacDelegationTargeted,
                                     isSubmittingCloudDialogue: composerState.isSubmittingCloudDialogue,
-                                    cloudStopTargetWorkItemId: isCloudMainDialogueActive ? effectiveCloudDialogueTargetWorkItemId : nil,
+                                    cloudStopTargetWorkItemId: isCloudMainDialogueActive
+                                        ? effectiveCloudDialogueTargetWorkItemId
+                                        : activeUnifiedRemoteStopTarget?.workItemId,
                                     collapsesComposerForDuetPanel: collapsesComposerForDuetPanel,
                                     inputPlaceholder: inputPlaceholder,
                                     isInputFocused: inputFocusBinding,
@@ -375,11 +379,21 @@ extension ChatView {
                                     },
                                     onSendMessage: sendComposerMessage,
                                     onStopGeneration: {
-                                        if isCloudMainDialogueActive {
+                                        switch Self.resolvedComposerStopAction(
+                                            isCloudMainDialogueActive: isCloudMainDialogueActive,
+                                            isRecognizingImages: viewModel.isRecognizingImages,
+                                            isLocalRunActive: isCurrentConversationRunActive,
+                                            unifiedRemoteTarget: activeUnifiedRemoteStopTarget
+                                        ) {
+                                        case .cloudMainDialogue:
                                             stopActiveCloudWorkItemFromComposer()
-                                        } else if viewModel.isRecognizingImages {
+                                        case .visionRecognition:
                                             viewModel.cancelVisionRecognition()
-                                        } else {
+                                        case .localGeneration:
+                                            viewModel.cancelGeneration()
+                                        case .unifiedRemote(let role, let workItemId):
+                                            stopUnifiedRemoteWorkItemFromComposer(role: role, workItemId: workItemId)
+                                        case .none:
                                             viewModel.cancelGeneration()
                                         }
                                     }
@@ -1333,6 +1347,111 @@ extension ChatView {
         }
     }
 
+    enum ComposerStopAction: Equatable {
+        case cloudMainDialogue
+        case visionRecognition
+        case localGeneration
+        case unifiedRemote(role: MacGatewayEndpointRole, workItemId: String)
+        case none
+    }
+
+    static func resolvedComposerStopMode(
+        isCloudMainDialogueActive: Bool,
+        isRemoteSendTarget: Bool,
+        isRunActive: Bool,
+        isRecognizingImages: Bool,
+        hasSendableContent: Bool,
+        sendEnabled: Bool,
+        remoteStopTargetWorkItemId: String?,
+        isSubmittingCloudDialogue: Bool
+    ) -> Bool {
+        if isCloudMainDialogueActive {
+            return cloudComposerSendButtonIsStopMode(
+                hasTrimmedInput: hasSendableContent,
+                activeTargetWorkItemId: remoteStopTargetWorkItemId,
+                isSubmittingCloudDialogue: isSubmittingCloudDialogue
+            )
+        }
+        if isRunActive || isRecognizingImages {
+            return composerSendButtonIsStopMode(
+                isRunActive: isRunActive,
+                isRecognizingImages: isRecognizingImages,
+                hasSendableContent: hasSendableContent,
+                sendEnabled: sendEnabled
+            )
+        }
+        if isRemoteSendTarget {
+            return cloudComposerSendButtonIsStopMode(
+                hasTrimmedInput: hasSendableContent,
+                activeTargetWorkItemId: remoteStopTargetWorkItemId,
+                isSubmittingCloudDialogue: isSubmittingCloudDialogue
+            )
+        }
+        return false
+    }
+
+    static func resolvedComposerStopAction(
+        isCloudMainDialogueActive: Bool,
+        isRecognizingImages: Bool,
+        isLocalRunActive: Bool,
+        unifiedRemoteTarget: (role: MacGatewayEndpointRole, workItemId: String)?
+    ) -> ComposerStopAction {
+        if isCloudMainDialogueActive {
+            return .cloudMainDialogue
+        }
+        if isRecognizingImages {
+            return .visionRecognition
+        }
+        if isLocalRunActive {
+            return .localGeneration
+        }
+        if let unifiedRemoteTarget,
+           !unifiedRemoteTarget.workItemId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .unifiedRemote(role: unifiedRemoteTarget.role, workItemId: unifiedRemoteTarget.workItemId)
+        }
+        return .none
+    }
+
+    private var activeUnifiedRemoteStopTarget: (role: MacGatewayEndpointRole, workItemId: String)? {
+        guard !isCloudMainDialogueActive, let role = activeUnifiedDelegationRole else { return nil }
+        let slot = MacGatewayStore.shared.slot(for: role)
+        if let followupId = composerState.unifiedMacFollowupWorkItemId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !followupId.isEmpty,
+           slot.cloudDialogueWorkItemAcceptsInput(followupId) {
+            return (role, followupId)
+        }
+        guard let workItemId = slot.latestStoppableUnifiedWorkItemId(for: currentConversationIdString) else {
+            return nil
+        }
+        return (role, workItemId)
+    }
+
+    private var isCurrentComposerStopInFlight: Bool {
+        if isCloudMainDialogueActive {
+            return MacGatewayStore.shared.hasInFlightStopWorkItemRequest
+        }
+        if isCurrentConversationRunActive {
+            return viewModel.isCancellingCurrentConversation
+        }
+        if let role = activeUnifiedDelegationRole {
+            return MacGatewayStore.shared.slot(for: role).hasInFlightStopWorkItemRequest
+        }
+        return false
+    }
+
+    private func stopUnifiedRemoteWorkItemFromComposer(role: MacGatewayEndpointRole, workItemId: String) {
+        let slot = MacGatewayStore.shared.slot(for: role)
+        composerState.cloudDialogueErrorMessage = nil
+        composerState.cloudDialogueTaskNotice = nil
+        let conversationId = currentConversationIdString
+        Task { @MainActor in
+            let result = await slot.stopCloudWorkItem(workItemId: workItemId, conversationId: conversationId)
+            if case .failure(let error) = result {
+                composerState.cloudDialogueErrorMessage = slot.cloudDialogueFriendlyErrorMessage(for: error)
+            }
+        }
+    }
+
     private func stopActiveCloudWorkItemFromComposer() {
         let store = MacGatewayStore.shared
         let committedText = composerInputController.currentText() ?? viewModel.inputText
@@ -1830,7 +1949,9 @@ private struct ChatComposerInputDockRow: View {
     let isAttachExpanded: Bool
     let hasPendingComposerGate: Bool
     let isRunActive: Bool
+    let isStopping: Bool
     let isCloudMainDialogueActive: Bool
+    let isRemoteSendTarget: Bool
     let isSubmittingCloudDialogue: Bool
     let cloudStopTargetWorkItemId: String?
     let collapsesComposerForDuetPanel: Bool
@@ -1851,21 +1972,19 @@ private struct ChatComposerInputDockRow: View {
         let hasPendingAttachments = !viewModel.pendingImages.isEmpty || viewModel.pendingSelectedFilePreview != nil
         let hasSendableContent = trimmedNonEmpty || hasPendingAttachments
         let _ = sharedSettings.revision
-        let isSendEnabled = isCloudMainDialogueActive
+        let isSendEnabled = isRemoteSendTarget
             ? (hasSendableContent && !viewModel.isAttachingSelectedFile && !isSubmittingCloudDialogue)
             : (viewModel.composerSendBlockReason(for: currentInputText) == nil)
-        let isStopMode = isCloudMainDialogueActive
-            ? ChatView.cloudComposerSendButtonIsStopMode(
-                hasTrimmedInput: hasSendableContent,
-                activeTargetWorkItemId: cloudStopTargetWorkItemId,
-                isSubmittingCloudDialogue: isSubmittingCloudDialogue
-            )
-            : ChatView.composerSendButtonIsStopMode(
-                isRunActive: isRunActive,
-                isRecognizingImages: viewModel.isRecognizingImages,
-                hasSendableContent: hasSendableContent,
-                sendEnabled: isSendEnabled
-            )
+        let isStopMode = ChatView.resolvedComposerStopMode(
+            isCloudMainDialogueActive: isCloudMainDialogueActive,
+            isRemoteSendTarget: isRemoteSendTarget,
+            isRunActive: isRunActive,
+            isRecognizingImages: viewModel.isRecognizingImages,
+            hasSendableContent: hasSendableContent,
+            sendEnabled: isSendEnabled,
+            remoteStopTargetWorkItemId: cloudStopTargetWorkItemId,
+            isSubmittingCloudDialogue: isSubmittingCloudDialogue
+        )
 
         // 发送/停止圆钮与左侧输入胶囊独立分离，不包入 GlassEffectContainer，避免 tint 切换叠加键盘收起时玻璃层延迟 morph。
         HStack(alignment: .bottom, spacing: 8) {
@@ -1921,6 +2040,7 @@ private struct ChatComposerInputDockRow: View {
 
             ComposerDockSendButton(
                 isLoading: isStopMode,
+                isStopping: isStopping,
                 sendEnabled: isSendEnabled,
                 diameter: 54,
                 onSend: onSendMessage,

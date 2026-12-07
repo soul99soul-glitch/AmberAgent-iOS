@@ -37,6 +37,7 @@ final class ChatKernelRunHost {
     private let textProviderOverride: (any IOSAgentTextProvider)?
 #if DEBUG
     var backgroundStartOverrideForTesting: ((IOSChatBackgroundHandoff, IOSConversationStore) -> Bool)?
+    var providerResolverOverrideForTesting: (@MainActor (ProviderSetting) async throws -> ProviderSetting)?
 #endif
     private lazy var projection = ChatKernelProjection(bindings: bindings)
 
@@ -66,6 +67,7 @@ final class ChatKernelRunHost {
 
     private var adapter: ChatRunKernelAdapter?
     private var runTask: Task<Void, Never>?
+    private var preambleTask: Task<ProviderSetting, Error>?
     private(set) var currentRunId: String?
     private var didYieldForeground = false
     private var currentStartedAt: Int64 = 0
@@ -122,6 +124,7 @@ final class ChatKernelRunHost {
     private var approvalSession = ChatRunApprovalSession()
 
     var isRunning: Bool { currentRunId != nil }
+    var isCancelling: Bool { currentRunId != nil && cancelCause != nil && !didFinalizeTerminal }
     var hasPendingToolApproval: Bool { approvalSession.hasPendingApproval }
     private var canHandoffActiveTool: Bool {
         activeToolExecutionName == nil ||
@@ -386,10 +389,27 @@ final class ChatKernelRunHost {
             // Codex / Grok OAuth resolve：保持与旧生产入口相同的身份重写链。
             let effectiveProvider: ProviderSetting
             do {
-                effectiveProvider = try await IOSGrokWebProviderResolver.resolved(
-                    try await IOSCodexProviderResolver.resolved(providerSetting)
-                )
+                let resolverTask = Task<ProviderSetting, Error> { @MainActor in
+                    try Task.checkCancellation()
+#if DEBUG
+                    if let override = self.providerResolverOverrideForTesting {
+                        return try await override(providerSetting)
+                    }
+#endif
+                    return try await IOSGrokWebProviderResolver.resolved(
+                        try await IOSCodexProviderResolver.resolved(providerSetting)
+                    )
+                }
+                self.preambleTask = resolverTask
+                effectiveProvider = try await resolverTask.value
+                self.preambleTask = nil
             } catch {
+                self.preambleTask = nil
+                guard self.currentRunId == runId else { return }
+                if self.cancelCause != nil || error is CancellationError {
+                    await self.finalizeTerminal(runId: runId)
+                    return
+                }
                 await self.preambleFailed(
                     rawMessage: (error as NSError).localizedDescription,
                     modelId: params.model.modelId,
@@ -740,11 +760,21 @@ final class ChatKernelRunHost {
     /// B4:入后台/租约到期按 `.backgroundInterruption` 取消(durable 终态
     /// interrupted,CG-C finishKeepAliveExpiration :1002-1011 同款)。
     func cancel(cause: CancellationCause) {
-        guard let runId = currentRunId, cancelCause == nil, !didFinalizeTerminal else { return }
+        guard let runId = currentRunId, !didFinalizeTerminal else { return }
         // 图片结果已返回并开始写工具终态后即进入提交点；此时再把 UI 改写为
         // cancelled 会制造 Finished(completed) 与取消消息互相矛盾的快照。
         if imageToolRun?.terminalClaimed == true { return }
+        if cancelCause != nil {
+            // 取消仍在退场窗口内再次点击停止：不得静默吞掉，立即重推取消并强制发布取消终态。
+            preambleTask?.cancel()
+            if adapterDidStart {
+                adapter?.forcePublishCancellationIfPending()
+            }
+            approvalSession.cancel()
+            return
+        }
         cancelCause = cause
+        preambleTask?.cancel()
         phoneControl.revoke(runID: runId)
         toolRuntime.discardPreparedThemeImport()
         let toolFailureReason: String
@@ -1230,6 +1260,11 @@ final class ChatKernelRunHost {
         callbacks.onRunTerminal = { [weak self] status in
             guard let self, self.currentRunId == runId else { return }
             self.terminalWireName = status
+            if self.cancelCause != nil, !self.didFinalizeTerminal {
+                Task { @MainActor [weak self] in
+                    await self?.finalizeTerminal(runId: runId)
+                }
+            }
         }
         callbacks.onProviderFailure = { [weak self] message in
             guard let self, self.currentRunId == runId else { return }
@@ -1504,6 +1539,7 @@ final class ChatKernelRunHost {
         clearRunIdentity()
         adapter = nil
         citationTracker = nil
+        bindings.setIsLoading(false)
         Task { @MainActor [bindings, conversationId, runId, terminalMessages, terminalBaseline, terminalStatus] in
             await bindings.onRunTerminal(conversationId, runId, terminalStatus, terminalMessages, terminalBaseline)
         }
@@ -1584,6 +1620,8 @@ final class ChatKernelRunHost {
 
     private func clearRunIdentity() {
         toolRuntime.discardPreparedThemeImport()
+        preambleTask?.cancel()
+        preambleTask = nil
         currentRunId = nil
         externallyManagedBackgroundExecution = false
         currentStartedAt = 0

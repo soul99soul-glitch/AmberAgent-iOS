@@ -2271,13 +2271,29 @@ extension ChatViewModel {
         if let convHex = currentConversationId?.toHexDashString() {
             cancelPendingHandoffAutoGreet(for: convHex)
         }
-        if let activeSlot = currentRun.orderedSlots.last(where: \.isActiveOrQueued) {
+        defer {
+            if !currentRun.hasActiveOrQueuedTask,
+               !isGenerationActiveForCurrentConversation,
+               currentRun.state.isLoading {
+                currentRun.state.isLoading = false
+                runActivityRevision &+= 1
+            }
+        }
+        if let activeSlot = currentRun.orderedSlots.last(where: { $0.isActiveOrQueued && $0.host?.isCancelling != true })
+            ?? currentRun.orderedSlots.last(where: \.isActiveOrQueued) {
             _ = cancelGeneration(runId: activeSlot.runId)
             return
         }
         // cancel() itself publishes the cancelled watch snapshot; do not clear first.
+        if let activeHost = currentRun.allActiveHosts.last(where: { !$0.isCancelling })
+            ?? currentRun.allActiveHosts.last {
+            activeHost.cancel()
+            runActivityRevision &+= 1
+            return
+        }
         if kernelRunHost.isRunning {
             kernelRunHost.cancel()
+            runActivityRevision &+= 1
             return
         }
         defer { _ = reconcileOrphanSteerQueueIfIdle(state: currentRun.state) }
@@ -2329,12 +2345,25 @@ extension ChatViewModel {
             }
             if let host = slot.host,
                host.cancel(runId: slot.runId) || host.cancel(runId: runId) {
+                // 不在 Host 提交取消快照前提前置 slot.isTerminal = true，否则
+                // setMessages / persistMessagesSnapshot 会因 guard !taskSlot.isTerminal
+                // 静默丢弃已生成的半截回复与 "User cancelled." 工具填充；
+                // Host 终态提交完成后由 finishCancelledRun -> setIsLoading(false) / onRunTerminal 统一收口。
+                slot.keepaliveMonitorTask?.cancel()
+                slot.keepaliveMonitorTask = nil
+                slot.personaStatus.clear()
+                runActivityRevision &+= 1
+                _ = reconcileOrphanSteerQueueIfIdle(state: run.state)
+                return true
+            }
+            if !slot.isTerminal, slot.host?.isRunning != true {
                 markTaskSlotTerminal(slot, in: run)
                 _ = reconcileOrphanSteerQueueIfIdle(state: run.state)
                 return true
             }
         }
         if host(runId: runId)?.cancel(runId: runId) == true {
+            runActivityRevision &+= 1
             dequeueNextPendingTasksIfPossible()
             return true
         }

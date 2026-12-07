@@ -396,7 +396,8 @@ struct IOSAgentProviderStep: Sendable {
                 )
             }
         case .blocking:
-            return try await provider.generateText(
+            return try await Self.generateTextCancellably(
+                provider: provider,
                 providerSetting: request.providerSetting,
                 messages: messages,
                 params: request.params
@@ -557,6 +558,113 @@ struct IOSAgentProviderStep: Sendable {
             usage: nil,
             translation: nil
         )
+    }
+
+    /// Races a blocking `IOSAgentTextProvider.generateText` call against Swift Task
+    /// cancellation so KMP suspend bridges (which ignore Swift cancellation) cannot
+    /// stall cancellation until network timeout.
+    static func generateTextCancellably(
+        provider: any IOSAgentTextProvider,
+        providerSetting: ProviderSetting,
+        messages: [UIMessage],
+        params: TextGenerationParams
+    ) async throws -> MessageChunk {
+        try Task.checkCancellation()
+        final class BlockingBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<MessageChunk, Error>?
+            private var resumed = false
+            private var cancelled = false
+
+            func install(_ continuation: CheckedContinuation<MessageChunk, Error>) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if cancelled || resumed { return false }
+                self.continuation = continuation
+                return true
+            }
+
+            func resume(returning chunk: MessageChunk) {
+                let target: CheckedContinuation<MessageChunk, Error>?
+                lock.lock()
+                if !resumed {
+                    resumed = true
+                    target = continuation
+                    continuation = nil
+                } else {
+                    target = nil
+                }
+                lock.unlock()
+                target?.resume(returning: chunk)
+            }
+
+            func resume(throwing error: Error) {
+                let target: CheckedContinuation<MessageChunk, Error>?
+                lock.lock()
+                if !resumed {
+                    resumed = true
+                    target = continuation
+                    continuation = nil
+                } else {
+                    target = nil
+                }
+                lock.unlock()
+                target?.resume(throwing: error)
+            }
+
+            func cancel() {
+                let target: CheckedContinuation<MessageChunk, Error>?
+                lock.lock()
+                cancelled = true
+                if !resumed {
+                    resumed = true
+                    target = continuation
+                    continuation = nil
+                } else {
+                    target = nil
+                }
+                lock.unlock()
+                target?.resume(throwing: CancellationError())
+            }
+        }
+        let box = BlockingBox()
+        let boxedSetting = UncheckedProviderSettingBox(providerSetting)
+        let boxedMessages = UncheckedUIMessageBox(messages)
+        let boxedParams = UncheckedTextGenerationParamsBox(params)
+        let innerTask = Task {
+            do {
+                let chunk = try await provider.generateText(
+                    providerSetting: boxedSetting.value,
+                    messages: boxedMessages.value,
+                    params: boxedParams.value
+                )
+                box.resume(returning: chunk)
+            } catch {
+                box.resume(throwing: error)
+            }
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<MessageChunk, Error>) in
+                guard box.install(continuation), !Task.isCancelled else {
+                    innerTask.cancel()
+                    box.cancel()
+                    return
+                }
+            }
+        } onCancel: {
+            innerTask.cancel()
+            box.cancel()
+        }
+    }
+
+    private struct UncheckedProviderSettingBox: @unchecked Sendable {
+        let value: ProviderSetting
+        init(_ value: ProviderSetting) { self.value = value }
+    }
+
+    private struct UncheckedTextGenerationParamsBox: @unchecked Sendable {
+        let value: TextGenerationParams
+        init(_ value: TextGenerationParams) { self.value = value }
     }
 
 }

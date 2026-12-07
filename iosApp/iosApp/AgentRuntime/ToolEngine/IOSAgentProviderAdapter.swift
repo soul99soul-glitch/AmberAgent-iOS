@@ -82,12 +82,19 @@ public struct OpenAIKmpProviderAdapter: IOSAgentTextProvider, IOSAgentStreamingP
         if let google = resolvedProvider as? ProviderSetting.Google,
            IOSGeminiProviderResolver.supportsChat(google) {
             let boxed = UncheckedUIMessageBox(messages)
-            return try await Task { @MainActor in
-                try await IOSGeminiClient(provider: google).generateText(
-                    messages: boxed.value,
-                    params: resolvedParams
+            let task = Task<UncheckedMessageChunkBox, Error> { @MainActor in
+                UncheckedMessageChunkBox(
+                    try await IOSGeminiClient(provider: google).generateText(
+                        messages: boxed.value,
+                        params: resolvedParams
+                    )
                 )
-            }.value
+            }
+            return try await withTaskCancellationHandler {
+                try await task.value.value
+            } onCancel: {
+                task.cancel()
+            }
         }
         throw NSError(
             domain: "AmberAgent.AgentToolEngine",
@@ -192,6 +199,11 @@ public struct OpenAIKmpProviderAdapter: IOSAgentTextProvider, IOSAgentStreamingP
             ],
             usage: nil
         )
+    }
+
+    private struct UncheckedMessageChunkBox: @unchecked Sendable {
+        let value: MessageChunk
+        init(_ value: MessageChunk) { self.value = value }
     }
 }
 

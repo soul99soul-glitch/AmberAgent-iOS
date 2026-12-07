@@ -158,9 +158,16 @@ final class ChatRunKernelAdapter {
     /// 引擎段的驱动子任务——Host 取消手势的取消点(只取消引擎段,适配器自身
     /// 任务保持存活以完成收口)。
     private var hasProvisionalSnapshot = false
+    private var latestProvisionalAssistant: UIMessage?
     private var driverTask: Task<IOSAgentToolEngineResult, Never>?
+    private var cancelGraceTask: Task<Void, Never>?
     /// 审批后的执行不在引擎 driver 内，仍由同一 run 持有取消权。
     private var approvalExecutionTask: Task<ApprovalResolution, Never>?
+#if DEBUG
+    var streamingCancelGraceNanoseconds: UInt64 = 150_000_000
+#else
+    private let streamingCancelGraceNanoseconds: UInt64 = 150_000_000
+#endif
     /// Host 取消(CG C cancel 的适配层等价)。取消后:引擎回调一律忽略
     /// (取消填充是权威快照),迟到的引擎结果不回灌。
     private var isCancelledByHost = false
@@ -417,6 +424,7 @@ final class ChatRunKernelAdapter {
                         self.firstVisibleDeltaRound &+= 1
                         self.didClaimFirstVisibleDelta = false
                         self.isExecutingTool = false
+                        self.latestProvisionalAssistant = nil
                         self.callbacks.onAssistantTurnStarted()
                     },
                     onAssistantTurnSuperseded: { [weak self] in self?.callbacks.onAssistantTurnSuperseded() },
@@ -427,6 +435,7 @@ final class ChatRunKernelAdapter {
                             self.lastAppliedSnapshotSeq = self.snapshotSeq
                             if self.working != box.value || self.hasProvisionalSnapshot {
                                 self.hasProvisionalSnapshot = false
+                                self.latestProvisionalAssistant = nil
                                 self.working = box.value
                                 self.callbacks.onMessagesUpdated(box.value)
                             }
@@ -504,6 +513,7 @@ final class ChatRunKernelAdapter {
                                   seq > self.lastAppliedSnapshotSeq else { return }
                             self.lastAppliedSnapshotSeq = seq
                             self.hasProvisionalSnapshot = true
+                            self.latestProvisionalAssistant = box.value
                             self.callbacks.onAssistantMessageSnapshot(box.value)
                         }
                     },
@@ -538,6 +548,7 @@ final class ChatRunKernelAdapter {
                                   seq > self.lastAppliedSnapshotSeq else { return }
                             self.lastAppliedSnapshotSeq = seq
                             self.hasProvisionalSnapshot = false
+                            self.latestProvisionalAssistant = nil
                             self.working = box.value
                             self.callbacks.onMessagesUpdated(box.value)
                         }
@@ -547,6 +558,8 @@ final class ChatRunKernelAdapter {
             driverTask = driver
             let result = await driver.value
             driverTask = nil
+            cancelGraceTask?.cancel()
+            cancelGraceTask = nil
             // Keep completed tool outcomes frozen while accepting only the
             // interrupted assistant snapshot returned by the cancelled driver.
             if isCancelledByHost {
@@ -703,13 +716,43 @@ final class ChatRunKernelAdapter {
                 // The assistant turn is already authoritative before execution;
                 // a tool that ignores cancellation must not delay its UI terminal.
                 publishCancellation()
+            } else {
+                scheduleStreamingCancelGrace()
             }
             return
         }
         publishCancellation()
     }
 
+    /// 供 Host 在二次点击停止或流式宽限超时后强制发布取消终态，确保不卡死在停止态。
+    func forcePublishCancellationIfPending() {
+        guard isCancelledByHost, !didReportTerminal else { return }
+        driverTask?.cancel()
+        approvalExecutionTask?.cancel()
+        if let provisional = latestProvisionalAssistant {
+            latestProvisionalAssistant = nil
+            let provisionalId = provisional.id.toHexDashString()
+            if !working.contains(where: { $0.id.toHexDashString() == provisionalId }) {
+                working.append(provisional)
+            }
+        }
+        publishCancellation()
+    }
+
+    private func scheduleStreamingCancelGrace() {
+        cancelGraceTask?.cancel()
+        let delay = streamingCancelGraceNanoseconds
+        cancelGraceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard let self, !Task.isCancelled else { return }
+            self.forcePublishCancellationIfPending()
+        }
+    }
+
     private func publishCancellation() {
+        cancelGraceTask?.cancel()
+        cancelGraceTask = nil
+        latestProvisionalAssistant = nil
         guard !didReportTerminal else { return }
         var filled = runtime.messagesByFailingPendingToolCalls(
             in: working,
@@ -736,6 +779,9 @@ final class ChatRunKernelAdapter {
         guard !didReportTerminal, !isStoppedByHost else { return }
         isDetachedByHost = true
         lastAppliedSnapshotSeq = .max
+        cancelGraceTask?.cancel()
+        cancelGraceTask = nil
+        latestProvisionalAssistant = nil
         driverTask?.cancel()
         driverTask = nil
         approvalExecutionTask?.cancel()

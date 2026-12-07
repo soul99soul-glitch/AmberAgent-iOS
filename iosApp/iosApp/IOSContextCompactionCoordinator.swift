@@ -669,7 +669,8 @@ final class IOSContextCompactionCoordinator {
             ),
             provider: provider
         )
-        let chunk = try await textProvider.generateText(
+        let chunk = try await IOSAgentProviderStep.generateTextCancellably(
+            provider: textProvider,
             providerSetting: provider,
             messages: [UIMessage.companion.user(prompt: prompt)],
             params: params

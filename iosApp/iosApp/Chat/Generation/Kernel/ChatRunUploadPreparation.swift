@@ -105,7 +105,7 @@ final class ChatRunUploadPreparation {
         var prepareInterval = ChatPerfTrace.begin("PrepareUpload")
         defer { ChatPerfTrace.end(&prepareInterval) }
         if uploadRoundIndex == 0, let initialSoulSync = MacGatewayStore.shared.initialCloudSoulSync {
-            await initialSoulSync.value
+            try await Self.awaitCancellably(initialSoulSync)
         }
         try Task.checkCancellation()
         guard isCurrentRun() else { return messages }
@@ -372,6 +372,68 @@ final class ChatRunUploadPreparation {
         try onPreparedUpload(provider, effectiveParams, finalUploadMessages)
         completedFastFirstUpload = true
         return finalUploadMessages
+    }
+
+    private static func awaitCancellably(_ task: Task<Void, Never>) async throws {
+        try Task.checkCancellation()
+        final class WaitBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Void, Error>?
+            private var resumed = false
+            private var cancelled = false
+
+            func install(_ continuation: CheckedContinuation<Void, Error>) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if cancelled || resumed { return false }
+                self.continuation = continuation
+                return true
+            }
+
+            func resumeSuccess() {
+                let target: CheckedContinuation<Void, Error>?
+                lock.lock()
+                if !resumed {
+                    resumed = true
+                    target = continuation
+                    continuation = nil
+                } else {
+                    target = nil
+                }
+                lock.unlock()
+                target?.resume()
+            }
+
+            func resumeCancelled() {
+                let target: CheckedContinuation<Void, Error>?
+                lock.lock()
+                cancelled = true
+                if !resumed {
+                    resumed = true
+                    target = continuation
+                    continuation = nil
+                } else {
+                    target = nil
+                }
+                lock.unlock()
+                target?.resume(throwing: CancellationError())
+            }
+        }
+        let box = WaitBox()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard box.install(continuation), !Task.isCancelled else {
+                    box.resumeCancelled()
+                    return
+                }
+                Task {
+                    await task.value
+                    box.resumeSuccess()
+                }
+            }
+        } onCancel: {
+            box.resumeCancelled()
+        }
     }
 
     private static func uploadPrepError(_ message: String) -> NSError {

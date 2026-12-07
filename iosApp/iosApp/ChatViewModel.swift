@@ -601,6 +601,13 @@ final class ChatViewModel {
         return computeIsGenerationActiveForCurrentConversation()
     }
 
+    var isCancellingCurrentConversation: Bool {
+        _ = runActivityRevision
+        let hosts = currentRun.allActiveHosts
+        guard !hosts.isEmpty else { return false }
+        return hosts.allSatisfy(\.isCancelling)
+    }
+
     private func computeIsGenerationActiveForCurrentConversation() -> Bool {
         guard let currentConversationId else { return false }
         if currentRun.hasActiveOrQueuedTask {

@@ -411,7 +411,6 @@ final class ChatRunTerminalCommit {
     /// 也不 generationSucceeded。
     func cancelled(run: Run) async -> Result {
         let runId = run.runId
-        await phoneControl.stop(runID: runId)
         // cancelledTerminal 不经过 teardownRun,单独补同名事件,保持三种终态
         // (完成/失败/取消)都能发出 RunTerminal。
         ChatPerfTrace.event("RunTerminal")
@@ -446,6 +445,7 @@ final class ChatRunTerminalCommit {
         // 系统 continued-processing 立即掐掉(CG-C :1539-1542);持久化完成前
         // 保留 UIKit 短窗,下方 end 统一归还。
         backgroundExecution.abandonSystemAssertion(runId)
+        await phoneControl.stop(runID: runId)
 
         let baseline = run.cancelBaseline ?? bindings.capturePersistMessagesBaseline(conversationId)
         let didPersist = await bindings.persistMessagesSnapshot(messages, conversationId, baseline)

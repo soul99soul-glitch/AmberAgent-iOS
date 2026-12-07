@@ -22,15 +22,25 @@ public final class IOSLiveInterjectionSignal: @unchecked Sendable {
 
     struct Superseded: Error {}
 
+    private struct UncheckedChunkBox: @unchecked Sendable {
+        let value: MessageChunk
+        init(_ value: MessageChunk) { self.value = value }
+    }
+
     func stream(at revision: Int, operation: @escaping @Sendable () async throws -> MessageChunk) async throws -> MessageChunk {
         let (results, completion) = AsyncThrowingStream<MessageChunk, Error>.makeStream()
-        let provider = Task {
+        let provider = Task<UncheckedChunkBox, Error> {
             do {
                 try Task.checkCancellation()
                 guard self.revision == revision else { throw Superseded() }
-                completion.yield(try await operation())
+                let chunk = try await operation()
+                completion.yield(chunk)
                 completion.finish()
-            } catch { completion.finish(throwing: error) }
+                return UncheckedChunkBox(chunk)
+            } catch {
+                completion.finish(throwing: error)
+                throw error
+            }
         }
         let cancel: @Sendable () -> Void = {
             provider.cancel()
@@ -46,17 +56,29 @@ public final class IOSLiveInterjectionSignal: @unchecked Sendable {
             provider.cancel()
         }
         guard installed else { throw Superseded() }
-        do {
-            for try await chunk in results {
-                try Task.checkCancellation()
-                guard self.revision == revision else { throw Superseded() }
-                return chunk
+        return try await withTaskCancellationHandler {
+            do {
+                for try await chunk in results {
+                    try Task.checkCancellation()
+                    guard self.revision == revision else { throw Superseded() }
+                    return chunk
+                }
+                if self.revision != revision { throw Superseded() }
+                // Outer task cancellation terminates `AsyncThrowingStream` before the
+                // cancelled provider finishes throwing `StreamStepFailure` with the partial
+                // assistant snapshot. Await the already-cancelled provider to preserve it.
+                return try await provider.value.value
+            } catch let failure as StreamStepFailure {
+                throw failure
+            } catch {
+                if self.revision != revision { throw Superseded() }
+                if Task.isCancelled {
+                    return try await provider.value.value
+                }
+                throw error
             }
-            throw CancellationError()
-        } catch {
-            try Task.checkCancellation()
-            if self.revision != revision { throw Superseded() }
-            throw error
+        } onCancel: {
+            provider.cancel()
         }
     }
 }
@@ -620,7 +642,9 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 }
                 continue
             } catch let failure as StreamStepFailure {
-                let cancelled = failure.underlying is CancellationError || Task.isCancelled
+                let cancelled = failure.underlying is CancellationError
+                    || (failure.underlying as? URLError)?.code == .cancelled
+                    || Task.isCancelled
                 if let assistant = failure.assistant {
                     let assistant = configuration.fastFirstReasoning
                         ? IOSAssistantContinuationMarker.filteredMessage(assistant, final: false) : assistant
@@ -1103,7 +1127,9 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 guardStopped: true
             )
         } catch let failure as StreamStepFailure {
-            let cancelled = failure.underlying is CancellationError || Task.isCancelled
+            let cancelled = failure.underlying is CancellationError
+                || (failure.underlying as? URLError)?.code == .cancelled
+                || Task.isCancelled
             var finalMessages = messages
             if let assistant = failure.assistant {
                 let parts = assistant.parts.filter { !($0 is UIMessagePart.Tool) }
