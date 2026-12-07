@@ -398,17 +398,28 @@ struct IOSCrossDeviceCardView: View {
 
     private func loadScreenMediaAssets() async {
         guard card.kind == .screen else { return }
-        if let imageRef = card.payload.imageRef, !imageRef.isEmpty,
-           FileManager.default.fileExists(atPath: imageRef) {
-            loadedScreenImage = UIImage(contentsOfFile: imageRef)
+        if let imageRef = card.payload.imageRef, !imageRef.isEmpty {
+            let fileURL = URL(fileURLWithPath: imageRef)
+            let decoded = try? await ChatMediaImageLoader.shared.image(
+                urlString: fileURL.absoluteString,
+                pixelLimit: 1_600
+            )
+            guard !Task.isCancelled else { return }
+            loadedScreenImage = decoded
         } else {
             loadedScreenImage = nil
         }
 
         if let posterRef = card.payload.posterRef, !posterRef.isEmpty {
-            if FileManager.default.fileExists(atPath: posterRef) {
-                loadedPosterImage = UIImage(contentsOfFile: posterRef)
+            let posterURL = URL(fileURLWithPath: posterRef)
+            if let decoded = try? await ChatMediaImageLoader.shared.image(
+                urlString: posterURL.absoluteString,
+                pixelLimit: 1_200
+            ) {
+                guard !Task.isCancelled else { return }
+                loadedPosterImage = decoded
             } else {
+                guard !Task.isCancelled else { return }
                 loadedPosterImage = await IOSCrossDeviceCardActionRouter.shared.onLoadPoster?(card)
             }
         } else {
@@ -863,8 +874,13 @@ struct IOSCrossDeviceCardView: View {
                     .buttonStyle(.plain)
                     .task(id: item.id) {
                         guard item.mimeType.hasPrefix("image/"), resultImages[item.id] == nil,
-                              let url = await IOSCrossDeviceCardActionRouter.shared.onLoadFile?(card.fileCard(for: item)) else { return }
-                        resultImages[item.id] = UIImage(contentsOfFile: url.path)
+                              let url = await IOSCrossDeviceCardActionRouter.shared.onLoadFile?(card.fileCard(for: item)),
+                              let decoded = try? await ChatMediaImageLoader.shared.image(
+                                  urlString: url.absoluteString,
+                                  pixelLimit: 1_200
+                              ),
+                              !Task.isCancelled else { return }
+                        resultImages[item.id] = decoded
                     }
                 }
             }
@@ -1302,8 +1318,13 @@ struct IOSCrossDeviceCardView: View {
                         .buttonStyle(.plain)
                         .task(id: item.id) {
                             guard item.mimeType.hasPrefix("image/"), resultImages[item.id] == nil,
-                                  let url = await IOSCrossDeviceCardActionRouter.shared.onLoadFile?(card.fileCard(for: item)) else { return }
-                            resultImages[item.id] = UIImage(contentsOfFile: url.path)
+                                  let url = await IOSCrossDeviceCardActionRouter.shared.onLoadFile?(card.fileCard(for: item)),
+                                  let decoded = try? await ChatMediaImageLoader.shared.image(
+                                      urlString: url.absoluteString,
+                                      pixelLimit: 1_200
+                                  ),
+                                  !Task.isCancelled else { return }
+                            resultImages[item.id] = decoded
                         }
                     }
                 }

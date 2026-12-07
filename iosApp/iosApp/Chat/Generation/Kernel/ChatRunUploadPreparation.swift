@@ -292,12 +292,22 @@ final class ChatRunUploadPreparation {
         // usage marking，使标记的记忆与实际注入的一致。
         let memoryRecallOverride = isFastFirstUpload
             ? fallbackMemoryRecallResult : (recallBox.value ?? bindings.memoryRecallResultForRun(projectedMessages))
-        let runtimePreparedMessages = try await bindings.prepareImageAttachments(
+        let rawPreparedMessages = try await bindings.prepareImageAttachments(
             messagesByInjectingRuntimeContext(projectedMessages, memoryRecallOverride: memoryRecallOverride, recordRuleHits: true),
             effectiveParams.model,
             settings,
             conversationId
         )
+        // Safety net for custom test bindings: ensure no lazy `amber-blob://` URL reaches a provider.
+        let runtimePreparedMessages: [UIMessage]
+        if IOSConversationBlobResolver.containsBlobURL(in: rawPreparedMessages) {
+            nonisolated(unsafe) let source = rawPreparedMessages
+            runtimePreparedMessages = await Task.detached(priority: .userInitiated) {
+                IOSConversationBlobResolver.hydrateMessagesForUpload(source)
+            }.value
+        } else {
+            runtimePreparedMessages = rawPreparedMessages
+        }
         try Task.checkCancellation()
         guard isCurrentRun() else { throw CancellationError() }
         let selectedMemoryIds = bindings.memoryRecordIdsForRuntimeContext(

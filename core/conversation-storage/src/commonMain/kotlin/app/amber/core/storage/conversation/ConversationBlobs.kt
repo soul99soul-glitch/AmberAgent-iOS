@@ -61,6 +61,33 @@ private const val BASE64_MARKER = ";base64,"
 
 internal fun isValidBlobName(name: String): Boolean = BLOB_NAME_PATTERN.matches(name)
 
+internal data class ParsedBlobRef(
+    val conversationId: Uuid?,
+    val blobName: String,
+)
+
+/**
+ * Parses both canonical on-disk refs (`amber-blob://{sha256}.{ext}`) and
+ * lazy in-memory refs (`amber-blob://{conversationId}/{sha256}.{ext}`).
+ */
+internal fun parseBlobRef(url: String): ParsedBlobRef? {
+    if (!url.startsWith(BLOB_URL_SCHEME)) return null
+    val body = url.removePrefix(BLOB_URL_SCHEME)
+    val slashIndex = body.indexOf('/')
+    if (slashIndex < 0) {
+        return if (isValidBlobName(body)) ParsedBlobRef(null, body) else null
+    }
+    if (body.indexOf('/', slashIndex + 1) >= 0) return null
+    val convPart = body.substring(0, slashIndex)
+    val namePart = body.substring(slashIndex + 1)
+    if (!isValidBlobName(namePart)) return null
+    val convId = runCatching { Uuid.parse(convPart) }.getOrNull() ?: return null
+    return ParsedBlobRef(convId, namePart)
+}
+
+internal fun qualifiedBlobRef(conversationId: Uuid, blobName: String): String =
+    "$BLOB_URL_SCHEME$conversationId/$blobName"
+
 /**
  * data URL -> blob reference for one conversation, so consecutive saves do not re-decode and
  * re-hash every screenshot. Keyed by a sampled fingerprint and confirmed with full string
@@ -128,11 +155,24 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
         val hadFailures: Boolean,
     )
 
+    class LazyResolved(
+        /** Conversation with canonical refs qualified as `amber-blob://{conversationId}/{sha256}.{ext}`. */
+        val conversation: Conversation,
+        /** Blob file names belonging to this conversation that the decoded JSON referenced. */
+        val diskRefs: Set<String>,
+    )
+
     /** conversation -> (message id + part path) -> original reference, for placeholders handed out. */
     private val placeholderRefs = HashMap<Uuid, HashMap<String, String>>()
 
     /** conversation -> blob names that failed to resolve in this process; never deleted by pruning. */
     private val unresolvedBlobs = HashMap<Uuid, HashSet<String>>()
+
+    fun protectedConversationIds(): Set<Uuid> =
+        HashSet<Uuid>(placeholderRefs.size + unresolvedBlobs.size).apply {
+            addAll(placeholderRefs.keys)
+            addAll(unresolvedBlobs.keys)
+        }
 
     fun blobDirectory(id: Uuid): ConversationFile = baseDir.child("$id$BLOB_DIRECTORY_SUFFIX")
 
@@ -192,9 +232,24 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
                 return keepReference(part, ref, part.metadata)
             }
             if (url.startsWith(BLOB_URL_SCHEME)) {
-                // Already a reference (e.g. imported from a backup made from raw files).
-                url.removePrefix(BLOB_URL_SCHEME).takeIf(::isValidBlobName)?.let { referenced += it }
-                return part
+                val parsed = parseBlobRef(url) ?: return part
+                val canonicalRef = BLOB_URL_SCHEME + parsed.blobName
+                if (parsed.conversationId != null && parsed.conversationId != conversation.id) {
+                    // Forked or copied from another conversation: copy blob into this conversation's directory.
+                    val sourceFile = blobDirectory(parsed.conversationId).child(parsed.blobName)
+                    val targetFile = directory.child(parsed.blobName)
+                    if (!validateBlob(targetFile, canonicalRef).matches) {
+                        val bytes = sourceFile.readBytesOrNull()
+                        if (bytes != null && sha256Hex(bytes) == parsed.blobName.substringBeforeLast('.')) {
+                            runCatching {
+                                directory.mkdirs()
+                                targetFile.writeBytesDurably(bytes)
+                            }
+                        }
+                    }
+                }
+                referenced += parsed.blobName
+                return if (url == canonicalRef) part else part.copy(url = canonicalRef)
             }
             if (url.length < INLINE_DATA_URL_THRESHOLD_CHARS || !url.startsWith("data:")) return part
 
@@ -272,6 +327,41 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
     }
 
     /**
+     * Lazy hydration: keeps `amber-blob://` references off disk by rewriting canonical
+     * `amber-blob://{sha256}.{ext}` references to `amber-blob://{conversationId}/{sha256}.{ext}`
+     * purely in memory (zero disk reads, zero SHA-256, zero Base64).
+     */
+    fun hydrateLazy(conversation: Conversation): LazyResolved {
+        val diskRefs = mutableSetOf<String>()
+
+        fun qualifyImage(part: UIMessagePart.Image): UIMessagePart.Image {
+            val url = part.url
+            if (!url.startsWith(BLOB_URL_SCHEME)) return part
+            val parsed = parseBlobRef(url) ?: return part
+            val ownerId = parsed.conversationId ?: conversation.id
+            if (ownerId == conversation.id) {
+                diskRefs += parsed.blobName
+            }
+            val qualified = qualifiedBlobRef(ownerId, parsed.blobName)
+            return if (url == qualified) part else part.copy(url = qualified)
+        }
+
+        fun qualifyPart(part: UIMessagePart, @Suppress("UNUSED_PARAMETER") position: String): UIMessagePart = when (part) {
+            is UIMessagePart.Image -> qualifyImage(part)
+            is UIMessagePart.Tool -> {
+                val output = part.output.mapIndexedPreservingIdentity { index, child ->
+                    qualifyPart(child, "$position/o$index")
+                }
+                if (output === part.output) part else part.copy(output = output)
+            }
+            else -> part
+        }
+
+        val qualified = conversation.mapParts(::qualifyPart)
+        return LazyResolved(conversation = qualified, diskRefs = diskRefs)
+    }
+
+    /**
      * Turns blob references back into the exact data URLs the conversation was saved with.
      * With [failOnUnreadable], an unreadable or corrupt blob throws instead of becoming
      * a placeholder, so export cannot silently include damaged screenshot data.
@@ -285,11 +375,16 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
         fun resolveImage(part: UIMessagePart.Image, position: String): UIMessagePart.Image {
             val url = part.url
             if (!url.startsWith(BLOB_URL_SCHEME)) return part
-            val name = url.removePrefix(BLOB_URL_SCHEME)
-            val valid = isValidBlobName(name)
-            if (valid) diskRefs += name
+            val parsed = parseBlobRef(url)
+            val name = parsed?.blobName ?: url.removePrefix(BLOB_URL_SCHEME)
+            val valid = parsed != null
+            val targetDir = parsed?.conversationId?.let(::blobDirectory) ?: directory
+            val canonicalRef = if (valid) BLOB_URL_SCHEME + name else url
+            if (valid && (parsed.conversationId == null || parsed.conversationId == conversation.id)) {
+                diskRefs += name
+            }
             val mime = if (valid) MIME_BY_EXTENSION[name.substringAfterLast('.')] else null
-            val file = directory.child(name)
+            val file = targetDir.child(name)
             val beforeVersion = file.fileVersion()
             val bytes = mime?.let { file.readBytesOrNull() }
             if (mime != null && bytes != null) {
@@ -297,7 +392,7 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
                     val dataUrl = "data:$mime$BASE64_MARKER${Base64.encode(bytes)}"
                     val afterVersion = file.fileVersion()
                     val validatedVersion = beforeVersion?.takeIf { it == afterVersion }
-                    memo.put(dataUrl, url, validatedVersion)
+                    memo.put(dataUrl, canonicalRef, validatedVersion)
                     return part.copy(url = dataUrl)
                 }
                 if (failOnUnreadable) {
@@ -307,8 +402,8 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
             if (failOnUnreadable && mime != null && bytes == null && file.exists()) {
                 throw ConversationStorageException("Blob exists but could not be read: ${file.path}")
             }
-            failures[position] = url
-            val metadata = JsonObject((part.metadata ?: emptyMap()) + (MISSING_BLOB_METADATA_KEY to JsonPrimitive(url)))
+            failures[position] = canonicalRef
+            val metadata = JsonObject((part.metadata ?: emptyMap()) + (MISSING_BLOB_METADATA_KEY to JsonPrimitive(canonicalRef)))
             return part.copy(url = MISSING_BLOB_PLACEHOLDER_URL, metadata = metadata)
         }
 
@@ -360,19 +455,34 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
      * Removes `{id}.blobs` directories whose conversation is gone: no `{id}.json` and no other
      * `{id}.*` file (import staging/backup), not seen by this process, and untouched for at
      * least [minAgeSeconds] (directory mtime moves on every blob write or delete).
+     * Uses an O(N) HashSet prefix index so lock-free maintenance scales cleanly with 261+ sessions.
      */
-    fun sweepOrphanDirectories(nowEpochSeconds: Long, minAgeSeconds: Long) {
+    fun sweepOrphanDirectories(
+        nowEpochSeconds: Long,
+        minAgeSeconds: Long,
+        protectedIds: Set<Uuid> = protectedConversationIds(),
+    ) {
         val names = baseDir.listChildNames()
-        val ids = names.filter { it.endsWith(BLOB_DIRECTORY_SUFFIX) }.mapNotNull { name ->
-            runCatching { Uuid.parse(name.removeSuffix(BLOB_DIRECTORY_SUFFIX)) }.getOrNull()?.let { name to it }
+        if (names.isEmpty()) return
+        val activePrefixes = HashSet<String>(names.size)
+        val blobDirs = ArrayList<Pair<String, Uuid>>()
+        for (name in names) {
+            if (name.endsWith(BLOB_DIRECTORY_SUFFIX)) {
+                val idText = name.removeSuffix(BLOB_DIRECTORY_SUFFIX)
+                runCatching { Uuid.parse(idText) }.getOrNull()?.let { blobDirs.add(name to it) }
+            } else {
+                val dotIndex = name.indexOf('.')
+                if (dotIndex > 0) {
+                    activePrefixes.add(name.substring(0, dotIndex).lowercase())
+                }
+            }
         }
-        ids.forEach { (dirName, id) ->
-            val prefix = "$id."
-            if (names.any { it != dirName && it.startsWith(prefix) }) return@forEach
-            if (id in placeholderRefs || id in unresolvedBlobs) return@forEach
+        for ((dirName, id) in blobDirs) {
+            if (id.toString().lowercase() in activePrefixes) continue
+            if (id in protectedIds) continue
             val directory = baseDir.child(dirName)
-            val version = directory.fileVersion() ?: return@forEach
-            if (nowEpochSeconds - version.modifiedSeconds < minAgeSeconds) return@forEach
+            val version = directory.fileVersion() ?: continue
+            if (nowEpochSeconds - version.modifiedSeconds < minAgeSeconds) continue
             runCatching { directory.deleteRecursively() }
         }
     }

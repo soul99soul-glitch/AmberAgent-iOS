@@ -353,9 +353,21 @@ extension ChatViewModel {
         settings: Settings,
         conversationId: KotlinUuid?
     ) async throws -> [UIMessage] {
-        guard !Self.modelSupportsImageInput(model) else { return messages }
-        let imageURLs = messages.flatMap(\.parts).compactMap { ($0 as? UIMessagePart.Image)?.url }
-        guard !imageURLs.isEmpty else { return messages }
+        // Hydrate only surviving `amber-blob://` references (after IOSToolImageRequestBudget
+        // has already dropped older tool screenshots) off the main actor.
+        let hydratedMessages: [UIMessage]
+        if IOSConversationBlobResolver.containsBlobURL(in: messages) {
+            nonisolated(unsafe) let source = messages
+            hydratedMessages = await Task.detached(priority: .userInitiated) {
+                IOSConversationBlobResolver.hydrateMessagesForUpload(source)
+            }.value
+            try Task.checkCancellation()
+        } else {
+            hydratedMessages = messages
+        }
+        guard !Self.modelSupportsImageInput(model) else { return hydratedMessages }
+        let imageURLs = hydratedMessages.flatMap(\.parts).compactMap { ($0 as? UIMessagePart.Image)?.url }
+        guard !imageURLs.isEmpty else { return hydratedMessages }
         let texts = try await performVisionRecognition(
             imageURLs: imageURLs,
             settings: settings,
@@ -363,7 +375,7 @@ extension ChatViewModel {
         ).get()
         try Task.checkCancellation()
         cacheVisionRecognitionTexts(texts)
-        return try messages.map { message in
+        return try hydratedMessages.map { message in
             guard message.parts.contains(where: { $0 is UIMessagePart.Image }) else { return message }
             let newParts: [UIMessagePart] = try message.parts.map { part in
                 guard let image = part as? UIMessagePart.Image else { return part }

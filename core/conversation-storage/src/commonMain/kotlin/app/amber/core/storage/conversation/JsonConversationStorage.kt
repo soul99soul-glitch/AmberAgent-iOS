@@ -4,13 +4,19 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.core.agent.utils.JsonInstant
 import app.amber.core.model.Conversation
 import app.amber.core.model.ConversationMemoryMode
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlin.concurrent.Volatile
 import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
 private val SUMMARY_STORAGE_JSON: Json = JsonInstant
@@ -44,9 +50,22 @@ class JsonConversationStorage(
 ) : ConversationStorageInterface {
 
     private val operationMutex = Mutex()
+    private val summaryCacheWriteMutex = Mutex()
+    private val maintenanceScope = CoroutineScope(SupervisorJob() + conversationMaintenanceDispatcher)
     private val indexFile: ConversationFile get() = baseDir.child(INDEX_FILENAME)
     private val summaryCache = mutableMapOf<String, SummaryCacheEntry>()
     private var didLoadSummaryCache = false
+    private var pendingSummaryCacheSnapshot: Map<String, SummaryCacheEntry>? = null
+    private var summaryCacheSnapshotVersion = 0L
+    private var lastWrittenSummaryCacheVersion = 0L
+    private var summaryCachePersistJob: Job? = null
+    /**
+     * Per-conversation write generation bumped on every mutation under [operationMutex].
+     * Lock-free [reconcileIndex] snapshots this before scanning and CAS-skips any conversation
+     * whose generation advanced concurrently, so foreground saves never get overwritten.
+     */
+    private val mutationGenerations = HashMap<Uuid, Long>()
+    private var importGeneration = 0L
     /**
      * Recent complete snapshots avoid decoding the same conversation again when the user
      * switches away and back. Keep this intentionally small: the current conversation is
@@ -56,17 +75,34 @@ class JsonConversationStorage(
     private val blobCodec = ConversationBlobCodec(baseDir)
     private var cachedIndex: CachedIndex? = null
     private var indexWriteFailed = false
+    @Volatile
     private var needsStartupReconciliation = false
+    private var lazyBlobHydration = false
 
     /** For consumers that must discover interrupted writes before their first listing. */
     constructor(baseDir: ConversationFile, reconcileOnFirstList: Boolean) : this(baseDir) {
         needsStartupReconciliation = reconcileOnFirstList
     }
 
+    /**
+     * For consumers that resolve `amber-blob://{conversationId}/{sha256}.{ext}` references on
+     * demand (display downsampling, upload preparation, backup export) instead of eagerly
+     * Base64-inlining every historical screenshot on conversation load.
+     */
+    constructor(
+        baseDir: ConversationFile,
+        reconcileOnFirstList: Boolean,
+        lazyBlobHydration: Boolean,
+    ) : this(baseDir) {
+        needsStartupReconciliation = reconcileOnFirstList
+        this.lazyBlobHydration = lazyBlobHydration
+    }
+
     internal var beforeUpdateMetadataSaveForTesting: (suspend () -> Unit)? = null
     internal var beforeSummaryDecodeForTesting: (() -> Unit)? = null
     internal var beforeConversationDecodeForTesting: (() -> Unit)? = null
     internal var beforeImportCommitForTesting: ((Int) -> Unit)? = null
+    internal var beforeReconcileScanForTesting: (suspend () -> Unit)? = null
 
     init {
         // 确保目录存在；不存在则静默创建（首次启动/全新安装场景）。
@@ -74,38 +110,140 @@ class JsonConversationStorage(
     }
 
     @Throws(Throwable::class)
-    override suspend fun listSummaries(): List<ConversationSummary> = operationMutex.withLock {
-        if (needsStartupReconciliation) reconcileIndexLocked()
-        withContext(Dispatchers.Default) {
-            readIndex() ?: rebuildIndex()
+    override suspend fun listSummaries(): List<ConversationSummary> {
+        if (needsStartupReconciliation) {
+            reconcileIndex()
+        }
+        return operationMutex.withLock {
+            withContext(Dispatchers.Default) {
+                readIndex() ?: rebuildIndex()
+            }
         }
     }
 
-    /** Check the derived index against canonical files and reclaim unowned blob directories. */
+    /**
+     * Check the derived index against canonical files and reclaim unowned blob directories.
+     *
+     * Directory scan, summary-cache lookup, lightweight header extraction and orphan blob
+     * sweeping all execute completely outside [operationMutex] on [conversationMaintenanceDispatcher],
+     * eliminating priority inversion against foreground `loadConversation`/`saveConversation`.
+     * Only the final merge into `index.json` acquires [operationMutex] briefly (<1ms) and
+     * CAS-skips any conversation mutated concurrently during the scan.
+     */
     @Throws(Throwable::class)
-    suspend fun reconcileIndex(): Boolean = operationMutex.withLock { reconcileIndexLocked() }
+    suspend fun reconcileIndex(): Boolean = withContext(conversationMaintenanceDispatcher) {
+        // Phase 1: brief snapshot under mutex.
+        val snapshot = operationMutex.withLock {
+            ensureBaseDir()
+            ReconcileSnapshot(
+                importGeneration = importGeneration,
+                mutationGenerations = mutationGenerations.toMap(),
+                warmSummaryCache = if (didLoadSummaryCache) summaryCache.toMap() else null,
+                protectedBlobIds = blobCodec.protectedConversationIds(),
+            )
+        }
 
-    private suspend fun reconcileIndexLocked(): Boolean = withContext(conversationMaintenanceDispatcher) {
-        ensureBaseDir()
-        val current = readIndex()
-        val recovered = readConversationFileSummaries()
-        val changed = current == null || current.size != recovered.size ||
-            current.toSet() != recovered.toSet()
-        if (changed) persistIndex(orderSummaries(recovered))
+        // Phase 2: completely lock-free directory scan, lightweight summary decode & orphan sweep.
+        beforeReconcileScanForTesting?.invoke()
+        val scanResult = scanConversationSummariesUnlocked(snapshot.warmSummaryCache)
         blobCodec.sweepOrphanDirectories(
             nowEpochSeconds = Clock.System.now().epochSeconds,
             minAgeSeconds = ORPHAN_BLOB_DIRECTORY_MIN_AGE_SECONDS,
+            protectedIds = snapshot.protectedBlobIds,
         )
-        needsStartupReconciliation = false
+
+        // Phase 3: brief CAS merge under mutex (<1ms).
+        var cacheToPersist: Pair<Long, Map<String, SummaryCacheEntry>>? = null
+        val changed = operationMutex.withLock {
+            if (importGeneration != snapshot.importGeneration) {
+                needsStartupReconciliation = false
+                return@withLock false
+            }
+            if (!didLoadSummaryCache) {
+                summaryCache.putAll(scanResult.initialDiskCache)
+                didLoadSummaryCache = true
+            }
+            val current = readIndex()
+            val currentById = current?.associateBy { it.id }.orEmpty()
+            val merged = ArrayList<ConversationSummary>(scanResult.summaries.size)
+            val seenIds = HashSet<Uuid>(scanResult.summaries.size)
+            var cacheChanged = false
+
+            for (scanned in scanResult.summaries) {
+                val id = scanned.id
+                seenIds.add(id)
+                val fileName = "$id.json"
+                val dirty = mutationGenerations[id] != snapshot.mutationGenerations[id]
+                if (dirty) {
+                    currentById[id]?.let { merged.add(it) }
+                } else {
+                    merged.add(scanned)
+                    val updatedEntry = scanResult.updatedCache[fileName]
+                    if (updatedEntry != null && summaryCache[fileName] != updatedEntry) {
+                        summaryCache[fileName] = updatedEntry
+                        cacheChanged = true
+                    } else if (updatedEntry == null && summaryCache.remove(fileName) != null) {
+                        cacheChanged = true
+                    }
+                }
+            }
+
+            // Preserve any conversation created concurrently during Phase 2.
+            for ((id, summary) in currentById) {
+                if (id !in seenIds && mutationGenerations[id] != snapshot.mutationGenerations[id]) {
+                    merged.add(summary)
+                }
+            }
+
+            // Drop summaryCache entries for files that no longer exist and were not concurrently written.
+            val removedKeys = summaryCache.keys.filter { key ->
+                if (key in scanResult.currentFileNames) return@filter false
+                val id = runCatching { Uuid.parse(key.removeSuffix(".json")) }.getOrNull() ?: return@filter true
+                mutationGenerations[id] == snapshot.mutationGenerations[id]
+            }
+            if (removedKeys.isNotEmpty()) {
+                removedKeys.forEach { summaryCache.remove(it) }
+                cacheChanged = true
+            }
+
+            val indexChanged = current == null || current.size != merged.size ||
+                current.toSet() != merged.toSet()
+            if (indexChanged) {
+                persistIndex(orderSummaries(merged))
+            }
+            if (cacheChanged || pendingSummaryCacheSnapshot != null || scanResult.diskCacheNeedsWrite) {
+                summaryCacheSnapshotVersion += 1L
+                pendingSummaryCacheSnapshot = null
+                cacheToPersist = summaryCacheSnapshotVersion to summaryCache.toMap()
+            }
+            needsStartupReconciliation = false
+            indexChanged
+        }
+
+        cacheToPersist?.let { (version, cacheSnapshot) ->
+            writeSummaryCacheUnlocked(version, cacheSnapshot)
+        }
         changed
+    }
+
+    /** Wait for any deferred background `summary-cache-v1.cache` write to finish. */
+    suspend fun flushSummaryCache() {
+        while (true) {
+            val job = operationMutex.withLock { summaryCachePersistJob } ?: return
+            job.join()
+            val hasMore = operationMutex.withLock { pendingSummaryCacheSnapshot != null }
+            if (!hasMore) return
+        }
     }
 
     @Throws(Throwable::class)
     suspend fun clearMemoryCache() = operationMutex.withLock {
+        importGeneration += 1L
         conversationCache.clear()
         // Placeholder recovery belongs to the storage owner, independent of cached snapshots.
         summaryCache.clear()
         didLoadSummaryCache = false
+        pendingSummaryCacheSnapshot = null
         cachedIndex = null
     }
 
@@ -148,6 +286,18 @@ class JsonConversationStorage(
             conversationCache.remove(file.path)
             return null
         }
+        if (lazyBlobHydration) {
+            val lazy = blobCodec.hydrateLazy(decoded)
+            if (before != null && before == file.fileVersion()) {
+                putCacheEntry(
+                    file.path,
+                    ConversationCacheEntry(before, lazy.conversation, BlobRefMemo(), lazy.diskRefs),
+                )
+            } else {
+                conversationCache.remove(file.path)
+            }
+            return lazy.conversation
+        }
         // Upper layers always see inline data URLs; blob references never leave storage.
         val resolved = blobCodec.resolve(decoded)
         // A conversation with an unresolved blob is never cached, so the next load retries
@@ -188,11 +338,10 @@ class JsonConversationStorage(
     private fun saveConversationLocked(conversation: Conversation): Conversation {
         ensureBaseDir()
         val conversationToSave = mergeMessageWriteWithExistingMetadata(conversation)
-        saveConversationReplacingAllFieldsLocked(conversationToSave)
-        return conversationToSave
+        return saveConversationReplacingAllFieldsLocked(conversationToSave)
     }
 
-    private fun saveConversationReplacingAllFieldsLocked(conversationToSave: Conversation) {
+    private fun saveConversationReplacingAllFieldsLocked(conversationToSave: Conversation): Conversation {
         val file = conversationFile(conversationToSave.id)
         // Blobs are durably on disk before the JSON that references them is written.
         // Every caller loads under this mutex first, so a cache entry here mirrors the file
@@ -203,17 +352,24 @@ class JsonConversationStorage(
         // Drop the pre-write snapshot first so a failed write can never leave it trusted.
         conversationCache.remove(file.path)
         file.writeText(text)
+        mutationGenerations[conversationToSave.id] = (mutationGenerations[conversationToSave.id] ?: 0L) + 1L
+        val returnedConversation = if (lazyBlobHydration) {
+            blobCodec.hydrateLazy(prepared.forDisk).conversation
+        } else {
+            conversationToSave
+        }
         // Keep what was just written cached under the new fingerprint so the next save's
         // metadata merge does not re-read and re-decode the file. The size check guards the
         // stat-after-write window: any other writer that changed the file in between makes
         // the fingerprint disagree with our bytes, and we fall back to a disk read next time.
         val version = file.fileVersion()
-        if (!prepared.containsPlaceholder && version != null && version.size == text.utf8ByteCount()) {
+        val versionMatches = version != null && version.size == text.utf8ByteCount()
+        if (!prepared.containsPlaceholder && versionMatches) {
             putCacheEntry(
                 file.path,
                 ConversationCacheEntry(
                     version,
-                    conversationToSave.asDecodedFromDisk(),
+                    returnedConversation.asDecodedFromDisk(),
                     prepared.memo,
                     prepared.referenced,
                 ),
@@ -226,9 +382,24 @@ class JsonConversationStorage(
         if (previousDiskRefs != null && !prepared.containsPlaceholder) {
             runCatching { blobCodec.prune(conversationToSave.id, previousDiskRefs, prepared.referenced) }
         }
+        val summary = conversationToSave.toSummary()
+        // Hot-update in-memory summaryCache and schedule coalesced background persist so
+        // the next launch's reconcileIndex hits cache with 0 JSON decodes.
+        val fileName = "${conversationToSave.id}.json"
+        if (versionMatches) {
+            ensureSummaryCacheLoadedLocked()
+            val entry = SummaryCacheEntry(version, summary)
+            if (summaryCache[fileName] != entry) {
+                summaryCache[fileName] = entry
+                scheduleSummaryCachePersistLocked()
+            }
+        } else if (didLoadSummaryCache && summaryCache.remove(fileName) != null) {
+            scheduleSummaryCachePersistLocked()
+        }
         // The conversation file is canonical; index.json is a derived cache and
         // must not turn an already-committed message write into a false failure.
-        runCatching { upsertIndex(conversationToSave.toSummary()) }
+        runCatching { upsertIndex(summary) }
+        return returnedConversation
     }
 
     /** What a disk read would produce for transient (non-serialized) fields. */
@@ -303,8 +474,11 @@ class JsonConversationStorage(
             }
 
             // Every new document and original backup is on disk before replacing any file.
+            importGeneration += 1L
             conversationCache.clear()
             summaryCache.clear()
+            didLoadSummaryCache = false
+            pendingSummaryCacheSnapshot = null
             try {
                 prepared.forEachIndexed { index, document ->
                     beforeImportCommitForTesting?.invoke(index)
@@ -384,7 +558,11 @@ class JsonConversationStorage(
         if (!file.delete() && file.exists()) {
             throw ConversationStorageException("Failed to delete conversation: ${file.path}")
         }
+        mutationGenerations[id] = (mutationGenerations[id] ?: 0L) + 1L
         conversationCache.remove(file.path)
+        if (didLoadSummaryCache && summaryCache.remove("$id.json") != null) {
+            scheduleSummaryCachePersistLocked()
+        }
         // JSON first, so no surviving document can reference a deleted blob. A leftover
         // directory is only wasted space and is pruned by any later save of this id.
         runCatching { blobCodec.deleteAll(id) }
@@ -493,50 +671,65 @@ class JsonConversationStorage(
         return orderSummaries(readConversationFileSummaries()).also(::persistIndex)
     }
 
-    private fun readConversationFileSummaries(): List<ConversationSummary> {
-        if (!didLoadSummaryCache) {
-            // Use filenames, not sandbox paths: iOS may relocate the app container.
-            // The cache has its own versioned filename and is excluded from JSON backups.
-            val text = baseDir.child(SUMMARY_CACHE_FILENAME).readText()
-            if (text != null) {
-                runCatching {
-                    JsonInstant.decodeFromString<Map<String, SummaryCacheEntry>>(text)
-                }.getOrNull()?.let { summaryCache.putAll(it) }
-            }
-            didLoadSummaryCache = true
-        }
-        val previousCache = summaryCache.toMap()
-        val files = baseDir.listFilesByExtension("json")
-            .filter { file ->
-                // Previews, recaps and other sidecars are not conversation documents.
-                runCatching { Uuid.parse(file.path.substringAfterLast(separatorChar()).removeSuffix(".json")) }.isSuccess
-            }
-        val currentNames = files.mapTo(mutableSetOf()) { it.path.substringAfterLast(separatorChar()) }
-        summaryCache.entries.removeAll { it.key !in currentNames }
-        val summaries = files.mapNotNull { file ->
-            val name = file.path.substringAfterLast(separatorChar())
-            val before = file.fileVersion()
-            if (before != null) {
-                summaryCache[name]?.takeIf { it.version == before }?.let {
-                    return@mapNotNull it.summary
-                }
-            }
+    private fun ensureSummaryCacheLoadedLocked() {
+        if (didLoadSummaryCache) return
+        summaryCache.putAll(loadDiskSummaryCacheUnlocked())
+        didLoadSummaryCache = true
+    }
 
-            val text = file.readText()
-            val summary = text?.let {
-                beforeSummaryDecodeForTesting?.invoke()
-                runCatching {
-                    JsonInstant.decodeFromString<Conversation>(it)
-                }.getOrNull()?.toSummary()
+    private fun loadDiskSummaryCacheUnlocked(): Map<String, SummaryCacheEntry> {
+        // Use filenames, not sandbox paths: iOS may relocate the app container.
+        // The cache has its own versioned filename and is excluded from JSON backups.
+        val text = baseDir.child(SUMMARY_CACHE_FILENAME).readText() ?: return emptyMap()
+        return runCatching {
+            JsonInstant.decodeFromString<Map<String, SummaryCacheEntry>>(text)
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun scheduleSummaryCachePersistLocked() {
+        summaryCacheSnapshotVersion += 1L
+        pendingSummaryCacheSnapshot = summaryCache.toMap()
+        if (summaryCachePersistJob?.isActive != true) {
+            summaryCachePersistJob = maintenanceScope.launch {
+                drainSummaryCachePersist()
             }
-            val after = file.fileVersion()
-            if (summary != null && before != null && before == after) {
-                summaryCache[name] = SummaryCacheEntry(before, summary)
-            } else {
-                summaryCache.remove(name)
-            }
-            summary
         }
+    }
+
+    private suspend fun drainSummaryCachePersist() {
+        while (true) {
+            val pending = operationMutex.withLock {
+                val snapshot = pendingSummaryCacheSnapshot ?: return
+                val version = summaryCacheSnapshotVersion
+                pendingSummaryCacheSnapshot = null
+                version to snapshot
+            }
+            writeSummaryCacheUnlocked(pending.first, pending.second)
+        }
+    }
+
+    private suspend fun writeSummaryCacheUnlocked(
+        version: Long,
+        snapshot: Map<String, SummaryCacheEntry>,
+    ) {
+        summaryCacheWriteMutex.withLock {
+            if (version < lastWrittenSummaryCacheVersion) return
+            if (!baseDir.exists()) return
+            // A cache failure must not hide canonical conversations or fail a saved turn.
+            runCatching {
+                baseDir.child(SUMMARY_CACHE_FILENAME)
+                    .writeText(SUMMARY_STORAGE_JSON.encodeToString(snapshot))
+            }
+            lastWrittenSummaryCacheVersion = version
+        }
+    }
+
+    private fun readConversationFileSummaries(): List<ConversationSummary> {
+        ensureSummaryCacheLoadedLocked()
+        val scan = scanConversationSummariesUnlocked(summaryCache)
+        val previousCache = summaryCache.toMap()
+        summaryCache.clear()
+        summaryCache.putAll(scan.updatedCache)
         if (summaryCache != previousCache) {
             // A cache failure must not hide canonical conversations or fail a saved turn.
             runCatching {
@@ -544,8 +737,120 @@ class JsonConversationStorage(
                     .writeText(SUMMARY_STORAGE_JSON.encodeToString(summaryCache))
             }
         }
-        return summaries
+        return scan.summaries
     }
+
+    private fun scanConversationSummariesUnlocked(
+        warmCache: Map<String, SummaryCacheEntry>?,
+    ): ScanResult {
+        val initialDiskCache = warmCache ?: loadDiskSummaryCacheUnlocked()
+        val workingCache = initialDiskCache.toMutableMap()
+        val files = baseDir.listFilesByExtension("json")
+            .filter { file ->
+                // Previews, recaps and other sidecars are not conversation documents.
+                runCatching { Uuid.parse(file.path.substringAfterLast(separatorChar()).removeSuffix(".json")) }.isSuccess
+            }
+        val currentNames = files.mapTo(HashSet(files.size)) { it.path.substringAfterLast(separatorChar()) }
+        val prunedMissing = workingCache.entries.removeAll { it.key !in currentNames }
+        var cacheMutated = prunedMissing
+        val summaries = ArrayList<ConversationSummary>(files.size)
+        for (file in files) {
+            val name = file.path.substringAfterLast(separatorChar())
+            val before = file.fileVersion()
+            if (before != null) {
+                workingCache[name]?.takeIf { it.version == before }?.let {
+                    summaries.add(it.summary)
+                    continue
+                }
+            }
+
+            val text = file.readText()
+            val summary = text?.let {
+                beforeSummaryDecodeForTesting?.invoke()
+                extractConversationSummary(it)
+            }
+            val after = file.fileVersion()
+            if (summary != null && before != null && before == after) {
+                val entry = SummaryCacheEntry(before, summary)
+                if (workingCache[name] != entry) {
+                    workingCache[name] = entry
+                    cacheMutated = true
+                }
+            } else if (workingCache.remove(name) != null) {
+                cacheMutated = true
+            }
+            if (summary != null) {
+                summaries.add(summary)
+            }
+        }
+        return ScanResult(
+            summaries = summaries,
+            updatedCache = workingCache,
+            initialDiskCache = initialDiskCache,
+            currentFileNames = currentNames,
+            diskCacheNeedsWrite = cacheMutated,
+        )
+    }
+
+    /**
+     * Extracts [ConversationSummary] without allocating full `UIMessage`/`UIMessagePart` trees
+     * for ordinary conversations that do not contain `generate_image`. Falls back to full
+     * decoding only when the document contains `"generate_image"` so `hasImageGenerationTool`
+     * stays 100% exact across selected message branches.
+     */
+    private fun extractConversationSummary(text: String): ConversationSummary? {
+        if (!text.contains(IMAGE_GENERATION_TOOL_NAME)) {
+            return runCatching {
+                val header = JsonInstant.decodeFromString<LightweightConversationHeader>(text)
+                ConversationSummary(
+                    id = header.id,
+                    title = header.title,
+                    assistantId = header.assistantId,
+                    createAt = header.createAt,
+                    updateAt = header.updateAt,
+                    isPinned = header.isPinned,
+                    messageCount = header.messageNodes.size,
+                    memoryMode = header.memoryMode,
+                    hasImageGenerationTool = false,
+                )
+            }.getOrNull()
+        }
+        return runCatching {
+            JsonInstant.decodeFromString<Conversation>(text).toSummary()
+        }.getOrNull()
+    }
+
+    private class ReconcileSnapshot(
+        val importGeneration: Long,
+        val mutationGenerations: Map<Uuid, Long>,
+        val warmSummaryCache: Map<String, SummaryCacheEntry>?,
+        val protectedBlobIds: Set<Uuid>,
+    )
+
+    private class ScanResult(
+        val summaries: List<ConversationSummary>,
+        val updatedCache: Map<String, SummaryCacheEntry>,
+        val initialDiskCache: Map<String, SummaryCacheEntry>,
+        val currentFileNames: Set<String>,
+        val diskCacheNeedsWrite: Boolean,
+    )
+
+    @Serializable
+    private class SkippedMessageNode
+
+    @Serializable
+    private data class LightweightConversationHeader(
+        val id: Uuid = Uuid.random(),
+        val assistantId: Uuid,
+        val title: String = "",
+        val messageNodes: List<SkippedMessageNode>,
+        val isPinned: Boolean = false,
+        val memoryMode: ConversationMemoryMode = ConversationMemoryMode.ENABLED,
+        @Serializable(with = app.amber.ai.util.InstantSerializer::class)
+        val createAt: Instant = Clock.System.now(),
+        @Serializable(with = app.amber.ai.util.InstantSerializer::class)
+        val updateAt: Instant = Clock.System.now(),
+    )
 
     @Serializable
     private data class SummaryCacheEntry(
@@ -590,6 +895,7 @@ class JsonConversationStorage(
     private companion object {
         const val INDEX_FILENAME = "index.json"
         const val SUMMARY_CACHE_FILENAME = "summary-cache-v1.cache"
+        const val IMAGE_GENERATION_TOOL_NAME = "generate_image"
         val SUMMARY_ORDER = compareByDescending<ConversationSummary> { it.isPinned }.thenByDescending { it.updateAt }
         const val MAX_CONVERSATION_CACHE_ENTRIES = 4
         const val MAX_CONVERSATION_CACHE_BYTES = 24L * 1024 * 1024

@@ -69,9 +69,15 @@ struct ChatGeneratedImagePreview: View {
     }
 
     private var isDataURL: Bool { urlString.hasPrefix("data:") }
-    private var url: URL? { IOSImageGenerationRepository.resolvedImageURL(from: urlString) }
+    private var url: URL? {
+        IOSConversationBlobResolver.resolvedFileURL(from: urlString)
+            ?? IOSImageGenerationRepository.resolvedImageURL(from: urlString)
+    }
 
     static func shareItem(for urlString: String) -> ChatGeneratedImageShareItem? {
+        if let blobFileURL = IOSConversationBlobResolver.resolvedFileURL(from: urlString) {
+            return .url(blobFileURL)
+        }
         if urlString.hasPrefix("data:") {
             guard let payload = ChatGeneratedImageSharePayload(urlString: urlString) else { return nil }
             return .data(payload)

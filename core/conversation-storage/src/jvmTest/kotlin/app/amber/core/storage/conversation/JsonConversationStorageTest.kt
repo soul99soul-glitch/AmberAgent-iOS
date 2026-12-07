@@ -7,11 +7,17 @@ import app.amber.core.agent.utils.JsonInstant
 import app.amber.core.model.Conversation
 import app.amber.core.model.MessageNode
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.nio.file.Files
+import kotlin.io.encoding.Base64
+import kotlin.random.Random
+import kotlin.system.measureNanoTime
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -857,6 +863,167 @@ class JsonConversationStorageTest {
         assertEquals(42, decoded.messageCount)
         // JSON 中应出现 ISO 字符串形式，而非某种结构体/object——这是 InstantSerializer 的契约。
         assertTrue(json.contains("2024-03-15T10:30:45.123Z"), "Instant 必须序列化为 ISO 字符串: $json")
+    }
+
+    @Test
+    fun reconcileIndexRunsLockFreeDuring261SessionScanAndPreservesConcurrentWrites() = runTest {
+        val ids = List(261) { Uuid.random() }
+        ids.forEachIndexed { idx, id ->
+            storage.saveConversation(sampleConversation(id = id, title = "session-$idx", userText = "body-$idx"))
+        }
+        storage.flushSummaryCache()
+
+        val reopened = JsonConversationStorage(tempDir)
+        val scanEntered = CompletableDeferred<Unit>()
+        val releaseScan = CompletableDeferred<Unit>()
+        reopened.beforeReconcileScanForTesting = {
+            scanEntered.complete(Unit)
+            releaseScan.await()
+        }
+
+        withContext(Dispatchers.Default) {
+            val reconcileTask = async(Dispatchers.IO) { reopened.reconcileIndex() }
+            withTimeout(5_000) { scanEntered.await() }
+
+            // While reconcileIndex is paused mid-scan, foreground loadConversation & saveConversation
+            // must proceed immediately without blocking on operationMutex.
+            val targetId = ids.first()
+            val concurrentLoad = withTimeout(2_000) { reopened.loadConversation(targetId) }
+            assertNotNull(concurrentLoad)
+            assertEquals("session-0", concurrentLoad.title)
+
+            val newId = Uuid.random()
+            withTimeout(2_000) {
+                reopened.updateMetadata(targetId, title = "concurrent-rename", isPinned = true)
+                reopened.saveConversation(sampleConversation(id = newId, title = "concurrent-new"))
+            }
+
+            releaseScan.complete(Unit)
+            withTimeout(10_000) { reconcileTask.await() }
+
+            val summaries = reopened.listSummaries()
+            assertEquals(262, summaries.size, "Concurrent creation must survive Phase 3 CAS merge")
+            val targetSummary = summaries.single { it.id == targetId }
+            assertEquals("concurrent-rename", targetSummary.title, "Concurrent rename must not be clobbered by stale scan")
+            assertTrue(targetSummary.isPinned)
+            assertEquals("concurrent-new", summaries.single { it.id == newId }.title)
+        }
+    }
+
+    @Test
+    fun saveHotUpdatesSummaryCacheSoColdRestartReconcileDecodesZeroFiles() = runTest {
+        val ids = List(261) { Uuid.random() }
+        ids.forEachIndexed { idx, id ->
+            storage.saveConversation(sampleConversation(id = id, title = "warm-$idx", userText = "text-$idx"))
+        }
+        storage.flushSummaryCache()
+
+        val reopened = JsonConversationStorage(tempDir)
+        var decodeCount = 0
+        reopened.beforeSummaryDecodeForTesting = { decodeCount += 1 }
+        val reconcileNs = measureNanoTime {
+            assertFalse(reopened.reconcileIndex())
+        }
+        assertEquals(0, decodeCount, "Cold restart after saves must hit summary-cache-v1.cache with 0 JSON decodes")
+        assertEquals(261, reopened.listSummaries().size)
+        println("W5_KMP_BENCH 261_sessions_cold_reconcile_ms=${"%.2f".format(reconcileNs / 1_000_000.0)} decodes=$decodeCount")
+    }
+
+    @Test
+    fun lazyBlobHydrationLoads50LargeImageSessionWithoutDiskReadsAndRoundTripsSaves() = runTest {
+        val lazyStorage = JsonConversationStorage(
+            baseDir = tempDir,
+            reconcileOnFirstList = false,
+            lazyBlobHydration = true,
+        )
+        val id = Uuid.random()
+        val dataUrls = List(50) { index ->
+            "data:image/png;base64," + Base64.encode(Random(1000 + index).nextBytes(200_000))
+        }
+        val nodes = listOf(
+            MessageNode.of(UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("50 screenshots")))),
+            MessageNode.of(
+                UIMessage(
+                    role = MessageRole.ASSISTANT,
+                    parts = dataUrls.mapIndexed { idx, url ->
+                        if (idx % 5 == 0) {
+                            UIMessagePart.Image(url = url)
+                        } else {
+                            UIMessagePart.Tool(
+                                toolCallId = "call-$idx",
+                                toolName = "phone_screenshot",
+                                input = "{}",
+                                output = listOf(UIMessagePart.Text("step $idx"), UIMessagePart.Image(url = url)),
+                            )
+                        }
+                    },
+                ),
+            ),
+        )
+        val saved = lazyStorage.saveConversation(
+            Conversation(
+                id = id,
+                assistantId = app.amber.core.model.DEFAULT_ASSISTANT_ID,
+                title = "50 large blobs",
+                messageNodes = nodes,
+            ),
+        )
+        val savedUrls = collectImageUrls(saved)
+        assertEquals(50, savedUrls.size)
+        assertTrue(savedUrls.all { it.startsWith("$BLOB_URL_SCHEME$id/") }, "Saved lazy conversation must hold qualified amber-blob refs")
+        assertEquals(50, File(tempDir.path, "$id.blobs").listFiles()?.size)
+
+        // Benchmark cold lazy load vs cold eager load on the exact same 50-blob session.
+        val coldLazy = JsonConversationStorage(tempDir, reconcileOnFirstList = false, lazyBlobHydration = true)
+        var loadedLazy: Conversation? = null
+        val lazyNs = measureNanoTime {
+            loadedLazy = coldLazy.loadConversation(id)
+        }
+        val coldEager = JsonConversationStorage(tempDir, reconcileOnFirstList = false, lazyBlobHydration = false)
+        var loadedEager: Conversation? = null
+        val eagerNs = measureNanoTime {
+            loadedEager = coldEager.loadConversation(id)
+        }
+
+        val lazyConv = assertNotNull(loadedLazy)
+        val eagerConv = assertNotNull(loadedEager)
+        val lazyUrls = collectImageUrls(lazyConv)
+        val eagerUrls = collectImageUrls(eagerConv)
+        assertEquals(50, lazyUrls.size)
+        assertTrue(lazyUrls.all { it.startsWith("$BLOB_URL_SCHEME$id/") })
+        assertEquals(dataUrls, eagerUrls)
+
+        val lazyMs = lazyNs / 1_000_000.0
+        val eagerMs = eagerNs / 1_000_000.0
+        println("W5_KMP_BENCH 50_large_blobs_load lazy_ms=${"%.2f".format(lazyMs)} eager_ms=${"%.2f".format(eagerMs)} speedup=${"%.1f".format(eagerMs / maxOf(lazyMs, 0.01))}x")
+
+        // Re-saving a lazy-loaded conversation preserves canonical on-disk refs & blobs,
+        // and removing one image prunes only that blob.
+        val trimmedNodes = lazyConv.messageNodes.mapIndexed { idx, node ->
+            if (idx == 1) {
+                val msg = node.messages.single()
+                node.copy(messages = listOf(msg.copy(parts = msg.parts.dropLast(1))))
+            } else node
+        }
+        coldLazy.saveConversation(lazyConv.copy(messageNodes = trimmedNodes))
+        assertEquals(49, File(tempDir.path, "$id.blobs").listFiles()?.size)
+        val onDiskJson = File(tempDir.path, "$id.json").readText()
+        assertFalse(onDiskJson.contains("$BLOB_URL_SCHEME$id/"), "On-disk JSON keeps canonical amber-blob://{sha256}.{ext} format")
+        assertTrue(onDiskJson.contains(BLOB_URL_SCHEME))
+
+        // Export still inlines all 49 blobs back to exact data URLs.
+        val exported = inlineConversationBlobsForExport(File(tempDir.path, "$id.json").absolutePath, onDiskJson)
+        assertFalse(exported.contains(BLOB_URL_SCHEME))
+        assertEquals(dataUrls.dropLast(1), collectImageUrls(JsonInstant.decodeFromString(exported)))
+    }
+
+    private fun collectImageUrls(conversation: Conversation): List<String> {
+        fun walk(part: UIMessagePart): List<String> = when (part) {
+            is UIMessagePart.Image -> listOf(part.url)
+            is UIMessagePart.Tool -> part.output.flatMap(::walk)
+            else -> emptyList()
+        }
+        return conversation.messageNodes.flatMap { node -> node.messages.flatMap { it.parts.flatMap(::walk) } }
     }
 
     private fun sampleConversation(

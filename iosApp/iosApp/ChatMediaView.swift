@@ -185,7 +185,10 @@ actor ChatMediaImageLoader {
             return image
         }
         let image: UIImage
-        if urlString.hasPrefix("data:image/"), let comma = urlString.firstIndex(of: ","),
+        if let blobFileURL = IOSConversationBlobResolver.resolvedFileURL(from: urlString) {
+            // Decode lazy amber-blob:// directly via CGImageSourceCreateWithURL (zero Base64 round-trip).
+            image = try Self.decode(file: blobFileURL, pixelLimit: pixelLimit)
+        } else if urlString.hasPrefix("data:image/"), let comma = urlString.firstIndex(of: ","),
            let data = Data(base64Encoded: String(urlString[urlString.index(after: comma)...])) {
             image = try Self.decode(data: data, pixelLimit: pixelLimit)
         } else {
@@ -346,7 +349,7 @@ struct ChatMediaGallery: View {
                     .frame(maxWidth: compact ? 220 : .infinity, alignment: .leading)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 8) {
+                    LazyHStack(alignment: .top, spacing: 8) {
                         ForEach(items) { item in tile(item).frame(width: 220) }
                     }
                 }
@@ -467,8 +470,13 @@ struct ChatMediaGalleryPreview: View {
             .task(id: items.first(where: { $0.id == selectedID })?.url) {
                 guard let item = items.first(where: { $0.id == selectedID }) else { return }
                 let content: ShareContent
-                if item.url.hasPrefix("data:") {
-                    if case .success(let image) = await ChatDataImageLoadState.resolve(urlString: item.url) {
+                if let blobFileURL = IOSConversationBlobResolver.resolvedFileURL(from: item.url) {
+                    content = .url(blobFileURL)
+                } else if item.url.hasPrefix("data:") {
+                    if case .success(let image) = await ChatDataImageLoadState.resolve(
+                        urlString: item.url,
+                        maxPixelSize: ChatGeneratedImagePreview.previewPixelLimit
+                    ) {
                         content = .image(image)
                     } else {
                         content = .failure

@@ -122,6 +122,10 @@ final class IOSConversationStore {
     /// 编排详情、存储统计和清理操作按明确目标访问。
     private(set) var allSummaries: [ConversationSummary] = []
 
+    /// 单调递增的摘要列表修订号：每次 summaries / allSummaries 变化时 +1。
+    /// 供视图层 O(1) 监听摘要集合变更，避免每次 body 重算都遍历 261 条摘要做 Hasher。
+    private(set) var summariesRevision: Int = 0
+
     /// 首页列表 meta 用的 LLM 浓缩预览（会话 id 字符串 → 单行文案）。
     /// 与 KMP `ConversationSummary` 解耦：不改 index schema，落盘在 conversations/list-previews.json。
     private(set) var listPreviewsByConversationId: [String: String] = [:]
@@ -200,11 +204,17 @@ final class IOSConversationStore {
         try? directory.setResourceValues(values)
         return directory
     }()
-    private static let appStorage = JsonConversationStorage(baseDir: ConversationFile(path: appDirectory.path))
+    private static let appStorage = JsonConversationStorage(
+        baseDir: ConversationFile(path: appDirectory.path),
+        reconcileOnFirstList: false,
+        lazyBlobHydration: true
+    )
     let storage: JsonConversationStorage
     @ObservationIgnored private var indexMaintenanceTask: Task<Void, Never>?
     private let listPreviewsFileURL: URL
     private let listIconsFileURL: URL
+    private let latestImageGenerationFileURL: URL
+    @ObservationIgnored private var latestImageGenerationStore = IOSLatestImageGenerationStoreState()
     private let subagentConversationIDsProvider: () async throws -> Set<String>
     private let threadEdgeDaoProvider: (() -> ThreadEdgeDao)?
     private var deletedConversationIds: Set<String> = []
@@ -233,15 +243,28 @@ final class IOSConversationStore {
     init(
         baseDirectory: URL? = nil,
         subagentConversationIDsProvider: (() async throws -> Set<String>)? = nil,
-        threadEdgeDaoProvider: (() -> ThreadEdgeDao)? = nil
+        threadEdgeDaoProvider: (() -> ThreadEdgeDao)? = nil,
+        lazyBlobHydration: Bool? = nil
     ) {
         // Documents/conversations/ —— iOS Documents 目录会被 iTunes 文件共享暴露，
         // 第一版可接受（便于调试）；后续如要隐藏可换 Application Support。
         let directory = baseDirectory ?? Self.appDirectory
         let previewsURL = directory.appendingPathComponent("list-previews.json")
         let iconsURL = directory.appendingPathComponent("list-icons.json")
-        self.storage = baseDirectory.map { JsonConversationStorage(baseDir: ConversationFile(path: $0.path)) }
-            ?? Self.appStorage
+        let latestImageGenURL = directory.appendingPathComponent("latest-image-gen-v1.json")
+        let effectiveLazyBlobs = lazyBlobHydration ?? (baseDirectory == nil)
+        if let baseDirectory {
+            self.storage = JsonConversationStorage(
+                baseDir: ConversationFile(path: baseDirectory.path),
+                reconcileOnFirstList: false,
+                lazyBlobHydration: effectiveLazyBlobs
+            )
+            if effectiveLazyBlobs {
+                IOSConversationBlobResolver.registerBaseDirectory(baseDirectory)
+            }
+        } else {
+            self.storage = Self.appStorage
+        }
         self.artifactStore = IOSConversationArtifactStore(
             fileURL: directory.appendingPathComponent("artifact-shelf.json")
         )
@@ -256,6 +279,7 @@ final class IOSConversationStore {
         )
         self.listPreviewsFileURL = previewsURL
         self.listIconsFileURL = iconsURL
+        self.latestImageGenerationFileURL = latestImageGenURL
         let edgeDao: (() -> ThreadEdgeDao)? = threadEdgeDaoProvider
             ?? (baseDirectory == nil ? { IosDatabaseFactory.shared.createDatabase().threadEdgeDao() } : nil)
         self.threadEdgeDaoProvider = edgeDao
@@ -271,6 +295,7 @@ final class IOSConversationStore {
         }
         self.listPreviewsByConversationId = Self.loadListPreviews(from: previewsURL)
         self.listIconsByConversationId = Self.loadListPreviews(from: iconsURL)
+        self.latestImageGenerationStore = Self.loadLatestImageGenerationStore(from: latestImageGenURL)
         if let error = artifactStore.storageError {
             publishIOError(operation: "读取产物架", detail: error.localizedDescription)
         }
@@ -489,6 +514,7 @@ final class IOSConversationStore {
         }
         persistListPreviews()
         persistListIcons()
+        resetLatestImageGenerationStore()
         // Keep the gate up through the reload. Otherwise a new run could
         // observe the new epoch while `currentConversation` still holds the
         // pre-restore document and write that old snapshot back.
@@ -544,7 +570,7 @@ final class IOSConversationStore {
     private func commitNewConversation(_ conversation: Conversation, commitIf: () -> Bool) async -> Bool {
         guard commitIf() else { return false }
         setCurrentAsSwitch(conversation)
-        await refreshSummaries()
+        await upsertSummaryOrRefresh(for: conversation)
         return true
     }
 
@@ -666,7 +692,7 @@ final class IOSConversationStore {
             }
             return nil
         }
-        await refreshSummaries()
+        await upsertSummaryOrRefresh(for: persisted)
         guard acceptsImportEpoch(operationImportEpoch), !isDeletedConversation(id) else { return nil }
         if writeBaseline(for: id).sequence != baseline.sequence &+ 1 {
             return await loadEnsuredConversation(id: id, importEpoch: operationImportEpoch)
@@ -782,7 +808,8 @@ final class IOSConversationStore {
         }
         finishMessageSnapshotWrite(to: id)
         snapshotWriteReleased = true
-        await refreshSummaries()
+        recordPersistedImageGenerationProjection(for: persisted)
+        await upsertSummaryOrRefresh(for: persisted)
         return acceptsImportEpoch(operationImportEpoch)
     }
 
@@ -1006,7 +1033,8 @@ final class IOSConversationStore {
         if currentConversation?.id == conversation.id {
             setCurrent(persisted)
         }
-        await refreshSummaries()
+        recordPersistedImageGenerationProjection(for: persisted)
+        await upsertSummaryOrRefresh(for: persisted)
         return acceptsImportEpoch(operationImportEpoch)
     }
 
@@ -1057,7 +1085,19 @@ final class IOSConversationStore {
             if updated {
                 advanceWriteSequence(for: id)
                 await refreshCurrentMemoryMode(for: id, expectedImportEpoch: operationImportEpoch)
-                await refreshSummaries()
+                await patchSummaryOrRefresh(id: id) { existing in
+                    ConversationSummary(
+                        id: existing.id,
+                        title: existing.title,
+                        assistantId: existing.assistantId,
+                        createAt: existing.createAt,
+                        updateAt: existing.updateAt,
+                        isPinned: existing.isPinned,
+                        messageCount: existing.messageCount,
+                        memoryMode: .enabled,
+                        hasImageGenerationTool: existing.hasImageGenerationTool
+                    )
+                }
             }
             return updated
         } catch {
@@ -1215,7 +1255,8 @@ final class IOSConversationStore {
         if listIconsByConversationId.removeValue(forKey: sequenceKey(for: id)) != nil {
             persistListIcons()
         }
-        await refreshSummaries()
+        recordDeletedConversationForImageGenerationProjection(id: id)
+        await removeSummaryOrRefresh(id: id)
 
         if currentConversation?.id == id {
             if let next = summaries.first {
@@ -1282,7 +1323,19 @@ final class IOSConversationStore {
             publishIOError(operation: "重命名", detail: "\(id): \(error)")
             return false
         }
-        await refreshSummaries()
+        await patchSummaryOrRefresh(id: id) { existing in
+            ConversationSummary(
+                id: existing.id,
+                title: title,
+                assistantId: existing.assistantId,
+                createAt: existing.createAt,
+                updateAt: existing.updateAt,
+                isPinned: existing.isPinned,
+                messageCount: existing.messageCount,
+                memoryMode: existing.memoryMode,
+                hasImageGenerationTool: existing.hasImageGenerationTool
+            )
+        }
         if currentConversation?.id == id, let refreshed = try? await storage.loadConversation(id: id) {
             setCurrent(refreshed)
         }
@@ -1297,14 +1350,33 @@ final class IOSConversationStore {
         }
         defer { finishConversationWrite() }
         let currentPinned = allSummaries.first(where: { $0.id == id })?.isPinned ?? false
-        let newPinned = KotlinBoolean(value: !currentPinned)
+        let newPinnedBool = !currentPinned
+        let newPinned = KotlinBoolean(value: newPinnedBool)
+        var didUpdateMetadata = false
         do {
             try await storage.updateMetadata(id: id, title: nil, isPinned: newPinned)
             advanceWriteSequence(for: id)
+            didUpdateMetadata = true
         } catch {
             publishIOError(operation: "置顶", detail: "\(id): \(error)")
         }
-        await refreshSummaries()
+        if didUpdateMetadata {
+            await patchSummaryOrRefresh(id: id) { existing in
+                ConversationSummary(
+                    id: existing.id,
+                    title: existing.title,
+                    assistantId: existing.assistantId,
+                    createAt: existing.createAt,
+                    updateAt: existing.updateAt,
+                    isPinned: newPinnedBool,
+                    messageCount: existing.messageCount,
+                    memoryMode: existing.memoryMode,
+                    hasImageGenerationTool: existing.hasImageGenerationTool
+                )
+            }
+        } else {
+            await refreshSummaries()
+        }
         if currentConversation?.id == id, let refreshed = try? await storage.loadConversation(id: id) {
             setCurrent(refreshed)
         }
@@ -1632,6 +1704,56 @@ final class IOSConversationStore {
         }
     }
 
+    private func upsertSummaryOrRefresh(for conversation: Conversation) async {
+        guard didLoadSummaries else {
+            await refreshSummaries()
+            return
+        }
+        guard !isDeletedConversation(conversation.id) else { return }
+        applyIncrementalSummaryUpsert(conversation.toSummary())
+    }
+
+    private func patchSummaryOrRefresh(
+        id: KotlinUuid,
+        transform: (ConversationSummary) -> ConversationSummary
+    ) async {
+        guard didLoadSummaries,
+              let existing = allSummaries.first(where: { $0.id == id }) else {
+            await refreshSummaries()
+            return
+        }
+        applyIncrementalSummaryUpsert(transform(existing))
+    }
+
+    private func removeSummaryOrRefresh(id: KotlinUuid) async {
+        guard didLoadSummaries else {
+            await refreshSummaries()
+            return
+        }
+        let originalCount = allSummaries.count
+        allSummaries.removeAll { $0.id == id }
+        if allSummaries.count != originalCount {
+            applySummaryVisibility()
+        }
+    }
+
+    private func applyIncrementalSummaryUpsert(_ summary: ConversationSummary) {
+        var updated = allSummaries
+        updated.removeAll { $0.id == summary.id }
+        let insertionIndex = updated.firstIndex { Self.summarySortsBefore(summary, $0) } ?? updated.endIndex
+        updated.insert(summary, at: insertionIndex)
+        allSummaries = updated
+        applySummaryVisibility()
+    }
+
+    private static func summarySortsBefore(_ lhs: ConversationSummary, _ rhs: ConversationSummary) -> Bool {
+        if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+        let lhsMs = lhs.updateAt.toEpochMilliseconds()
+        let rhsMs = rhs.updateAt.toEpochMilliseconds()
+        if lhsMs != rhsMs { return lhsMs > rhsMs }
+        return lhs.updateAt.nanosecondsOfSecond > rhs.updateAt.nanosecondsOfSecond
+    }
+
     private func loadSummaryProjectionIfNeeded() async -> [ConversationSummary] {
         if !didLoadSummaries { await refreshSummaries() }
         return summaries
@@ -1644,6 +1766,108 @@ final class IOSConversationStore {
     private func applySummaryVisibility() {
         summaries = allSummaries.filter { summary in
             !subagentConversationIDs.contains(subagentConversationKey(for: summary.id))
+        }
+        summariesRevision &+= 1
+    }
+
+    // MARK: - Persisted Latest Image Generation Projection (O(1) Home Resume)
+
+    func cachedLatestImageGenerationProjection() -> (
+        latest: ChatImageGenerationResumeContext?,
+        scannedVersions: [String: Int64]
+    ) {
+        (latestImageGenerationStore.latest?.context, latestImageGenerationStore.scannedVersions)
+    }
+
+    func commitImageGenerationProjectionScan(
+        latest: ChatImageGenerationResumeContext?,
+        scannedVersions: [String: Int64]
+    ) {
+        let next = IOSLatestImageGenerationStoreState(
+            latest: latest.map(IOSLatestImageGenerationStoreState.Entry.init),
+            scannedVersions: scannedVersions
+        )
+        guard next != latestImageGenerationStore else { return }
+        latestImageGenerationStore = next
+        persistLatestImageGenerationStore()
+    }
+
+    private func recordPersistedImageGenerationProjection(for conversation: Conversation) {
+        let convKey = conversation.id.toHexDashString()
+        let summary = conversation.toSummary()
+        let updatedAtMs = conversation.updateAt.toEpochMilliseconds()
+        let ownsLatest = latestImageGenerationStore.latest?.conversationID == convKey
+        guard summary.hasImageGenerationTool || ownsLatest else { return }
+
+        var next = latestImageGenerationStore
+        if summary.hasImageGenerationTool {
+            next.scannedVersions[convKey] = updatedAtMs
+            let latestCompleted = ChatImageGenerationResumeProjection.latest(
+                in: conversation.currentMessages,
+                conversationID: convKey,
+                isGenerationActive: false
+            )
+            if let latestCompleted {
+                let candidateEntry = IOSLatestImageGenerationStoreState.Entry(latestCompleted)
+                if let current = next.latest, current.conversationID != convKey {
+                    let preferred = ChatImageGenerationResumeProjection.preferred(in: [current.context, latestCompleted])
+                    next.latest = preferred.map(IOSLatestImageGenerationStoreState.Entry.init)
+                } else {
+                    next.latest = candidateEntry
+                }
+            } else if ownsLatest {
+                // This conversation no longer holds a completed image; drop cached watermarks
+                // so the next Home visit can promote any older surviving image conversation.
+                next.latest = nil
+                next.scannedVersions.removeAll()
+                next.scannedVersions[convKey] = updatedAtMs
+            }
+        } else {
+            next.scannedVersions.removeValue(forKey: convKey)
+            if ownsLatest {
+                next.latest = nil
+                next.scannedVersions.removeAll()
+            }
+        }
+        guard next != latestImageGenerationStore else { return }
+        latestImageGenerationStore = next
+        persistLatestImageGenerationStore()
+    }
+
+    private func recordDeletedConversationForImageGenerationProjection(id: KotlinUuid) {
+        let convKey = id.toHexDashString()
+        var next = latestImageGenerationStore
+        next.scannedVersions.removeValue(forKey: convKey)
+        if next.latest?.conversationID == convKey {
+            next.latest = nil
+            next.scannedVersions.removeAll()
+        }
+        guard next != latestImageGenerationStore else { return }
+        latestImageGenerationStore = next
+        persistLatestImageGenerationStore()
+    }
+
+    private func resetLatestImageGenerationStore() {
+        latestImageGenerationStore = IOSLatestImageGenerationStoreState()
+        try? FileManager.default.removeItem(at: latestImageGenerationFileURL)
+    }
+
+    private static func loadLatestImageGenerationStore(from url: URL) -> IOSLatestImageGenerationStoreState {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(IOSLatestImageGenerationStoreState.self, from: data) else {
+            return IOSLatestImageGenerationStoreState()
+        }
+        return decoded
+    }
+
+    private func persistLatestImageGenerationStore() {
+        do {
+            let directory = latestImageGenerationFileURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(latestImageGenerationStore)
+            try data.write(to: latestImageGenerationFileURL, options: .atomic)
+        } catch {
+            // Derived projection cache must never fail a canonical save.
         }
     }
 
@@ -1662,4 +1886,41 @@ final class IOSConversationStore {
     func isDeletedConversation(_ id: KotlinUuid) -> Bool {
         deletedConversationIds.contains(String(describing: id))
     }
+}
+
+private struct IOSLatestImageGenerationStoreState: Codable, Equatable, Sendable {
+    struct Entry: Codable, Equatable, Sendable {
+        let id: String
+        let conversationID: String
+        let messageID: String
+        let toolCallID: String
+        let prompt: String
+        let isCompleted: Bool
+        let updatedAtEpochMs: Int64
+
+        init(_ context: ChatImageGenerationResumeContext) {
+            self.id = context.id
+            self.conversationID = context.conversationID
+            self.messageID = context.messageID
+            self.toolCallID = context.toolCallID
+            self.prompt = context.prompt
+            self.isCompleted = context.state == .completed
+            self.updatedAtEpochMs = Int64((context.updatedAt.timeIntervalSince1970 * 1_000).rounded())
+        }
+
+        var context: ChatImageGenerationResumeContext {
+            ChatImageGenerationResumeContext(
+                id: id,
+                conversationID: conversationID,
+                messageID: messageID,
+                toolCallID: toolCallID,
+                prompt: prompt,
+                state: isCompleted ? .completed : .running,
+                updatedAt: Date(timeIntervalSince1970: TimeInterval(updatedAtEpochMs) / 1_000)
+            )
+        }
+    }
+
+    var latest: Entry? = nil
+    var scannedVersions: [String: Int64] = [:]
 }

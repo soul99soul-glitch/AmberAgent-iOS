@@ -116,14 +116,16 @@ actual class ConversationFile actual constructor(actual val path: String) {
 internal actual fun ConversationFile.fileVersion(): ConversationFileVersion? = memScoped {
     val fileStat = alloc<stat>()
     if (stat(path, fileStat.ptr) != 0) return@memScoped null
+    // Drop volatile st_dev (changes across APFS remounts/OS updates) and st_ctimespec
+    // (changes on iCloud/backup/xattr metadata touches) so summary-cache-v1.cache stays warm.
     ConversationFileVersion(
-        device = fileStat.st_dev.toLong(),
+        device = 0L,
         inode = fileStat.st_ino.toLong(),
         size = fileStat.st_size,
         modifiedSeconds = fileStat.st_mtimespec.tv_sec,
         modifiedNanoseconds = fileStat.st_mtimespec.tv_nsec,
-        changedSeconds = fileStat.st_ctimespec.tv_sec,
-        changedNanoseconds = fileStat.st_ctimespec.tv_nsec,
+        changedSeconds = 0L,
+        changedNanoseconds = 0L,
     )
 }
 

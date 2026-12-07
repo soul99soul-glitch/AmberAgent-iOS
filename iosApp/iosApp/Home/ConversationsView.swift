@@ -57,12 +57,9 @@ struct ConversationsView: View {
     private var homeImageGenerationScanSignature: Int {
         var hasher = Hasher()
         hasher.combine(conversationStore.backgroundContentRevision)
+        hasher.combine(conversationStore.summariesRevision)
         hasher.combine(backgroundGenerationRevision)
         hasher.combine(chatViewModel.isLoading)
-        for summary in conversationStore.summaries {
-            hasher.combine(summary.id.toHexDashString())
-            hasher.combine(summary.updateAt.toEpochMilliseconds())
-        }
         return hasher.finalize()
     }
 

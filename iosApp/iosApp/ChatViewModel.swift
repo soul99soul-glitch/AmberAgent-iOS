@@ -669,9 +669,9 @@ final class ChatViewModel {
             imageGenerationResumeCache.removeAll()
             imageGenerationResumeCacheStoreID = storeID
         }
-        // The selected conversation is already in memory and may have changed
-        // branches before the list summary refreshes. Historical conversations
-        // need a persisted image-tool marker before their messages are loaded.
+        // O(1) home projection: read persisted latest-1 completed image generation
+        // record first, check the in-memory current conversation and any actively
+        // generating conversations without loading historical conversations from disk.
         let currentConversationID = conversationStore.currentConversation?.id
         let summaries = conversationStore.summaries.filter {
             $0.hasImageGenerationTool || $0.id == currentConversationID
@@ -680,15 +680,37 @@ final class ChatViewModel {
         imageGenerationResumeCache = imageGenerationResumeCache.filter {
             liveConversationIDs.contains($0.key)
         }
+        let persisted = conversationStore.cachedLatestImageGenerationProjection()
+        var updatedScannedVersions = persisted.scannedVersions.filter { liveConversationIDs.contains($0.key) }
+        var completedCandidates: [ChatImageGenerationResumeContext] = []
         var candidates: [ChatImageGenerationResumeContext] = []
+
+        if let persistedLatest = persisted.latest,
+           liveConversationIDs.contains(persistedLatest.conversationID),
+           persistedLatest.conversationID != currentConversationID?.toHexDashString() {
+            completedCandidates.append(persistedLatest)
+            candidates.append(persistedLatest)
+        }
+
+        var didScanNewHistory = updatedScannedVersions.count != persisted.scannedVersions.count
 
         for summary in summaries {
             guard !Task.isCancelled else { return nil }
             let conversationID = summary.id.toHexDashString()
             let summaryUpdatedAtMillis = summary.updateAt.toEpochMilliseconds()
             let generationActive = isGenerationActive(conversationId: summary.id)
+            let isCurrent = summary.id == currentConversationID
+
+            // Historical idle conversation already folded into the persisted projection: 0 disk loads.
+            if !isCurrent,
+               !generationActive,
+               updatedScannedVersions[conversationID] == summaryUpdatedAtMillis {
+                continue
+            }
+
             let context: ChatImageGenerationResumeContext?
-            if let cached = imageGenerationResumeCache[conversationID],
+            if !isCurrent,
+               let cached = imageGenerationResumeCache[conversationID],
                cached.summaryUpdatedAtMillis == summaryUpdatedAtMillis,
                cached.isGenerationActive == generationActive {
                 context = cached.context
@@ -706,9 +728,25 @@ final class ChatViewModel {
             } else {
                 continue
             }
+
+            if summary.hasImageGenerationTool, !generationActive {
+                updatedScannedVersions[conversationID] = summaryUpdatedAtMillis
+                didScanNewHistory = true
+                if let context, context.state == .completed {
+                    completedCandidates.append(context)
+                }
+            }
             if let context {
                 candidates.append(context)
             }
+        }
+
+        if didScanNewHistory {
+            let bestCompleted = ChatImageGenerationResumeProjection.preferred(in: completedCandidates)
+            conversationStore.commitImageGenerationProjectionScan(
+                latest: bestCompleted,
+                scannedVersions: updatedScannedVersions
+            )
         }
         return ChatImageGenerationResumeProjection.preferred(in: candidates)
     }

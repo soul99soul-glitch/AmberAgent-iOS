@@ -390,7 +390,7 @@ struct ChatAutomationScreenshotAlbumView: View {
 
             if isExpanded {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 10) {
+                    LazyHStack(alignment: .top, spacing: 10) {
                         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                             expandedTile(item: item, index: index)
                         }

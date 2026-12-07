@@ -231,7 +231,7 @@ struct ChatArtifactShelfPanel: View {
 
     private var mediaStrip: some View {
         ScrollView(.horizontal) {
-            HStack(spacing: 9) {
+            LazyHStack(spacing: 9) {
                 ForEach(artifacts.images) { image in
                     ChatArtifactMediaTile(
                         image: image,
@@ -690,7 +690,10 @@ private struct ChatArtifactImageShareButton: View {
     let urlString: String
     @State private var image: UIImage?
 
-    private var url: URL? { IOSImageGenerationRepository.resolvedImageURL(from: urlString) }
+    private var url: URL? {
+        IOSConversationBlobResolver.resolvedFileURL(from: urlString)
+            ?? IOSImageGenerationRepository.resolvedImageURL(from: urlString)
+    }
 
     var body: some View {
         Group {
@@ -707,7 +710,7 @@ private struct ChatArtifactImageShareButton: View {
         .task(id: urlString) {
             image = nil
             guard url == nil, urlString.hasPrefix("data:") else { return }
-            let result = await ChatDataImageLoadState.resolve(urlString: urlString)
+            let result = await ChatDataImageLoadState.resolve(urlString: urlString, maxPixelSize: 1600)
             if !Task.isCancelled, case .success(let decoded) = result { image = decoded }
         }
     }
@@ -743,7 +746,7 @@ private struct ChatArtifactImageThumbnail: View {
             image = nil
             failed = false
             do {
-                let loaded = try await ChatMediaImageLoader.shared.image(urlString: urlString, pixelLimit: 1000)
+                let loaded = try await ChatMediaImageLoader.shared.image(urlString: urlString, pixelLimit: 360)
                 try Task.checkCancellation()
                 image = loaded
             } catch {

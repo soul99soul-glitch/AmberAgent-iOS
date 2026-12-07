@@ -40,18 +40,18 @@ expect class ConversationFile(path: String) {
 /**
  * 文件内容的廉价版本指纹。读不到完整元数据时返回 null，调用方必须放弃缓存。
  *
- * 版本同时包含文件身份、大小、修改时间和 metadata change time，避免外部替换后
- * 恰好恢复原大小/mtime 时继续复用旧摘要。
+ * iOS 仅采集稳定字段（inode + size + mtime），省略易受重启/备份/xattr 抖动影响的
+ * `st_dev` 与 `st_ctimespec`；默认值保持为 0 以兼容历史缓存文件与 JVM 实现。
  */
 @kotlinx.serialization.Serializable
 internal data class ConversationFileVersion(
-    val device: Long,
+    val device: Long = 0L,
     val inode: Long,
     val size: Long,
     val modifiedSeconds: Long,
     val modifiedNanoseconds: Long,
-    val changedSeconds: Long,
-    val changedNanoseconds: Long,
+    val changedSeconds: Long = 0L,
+    val changedNanoseconds: Long = 0L,
 )
 
 /** 返回文件版本；平台无法取得完整指纹时返回 null，不缓存该文件。 */
