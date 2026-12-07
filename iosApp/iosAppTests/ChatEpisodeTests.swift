@@ -143,45 +143,58 @@ final class ChatEpisodeTests: XCTestCase {
     }
 
     func testAutomaticThreeHourIdleGapSealsPriorEpisodeBeforeNewMessage() async throws {
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("EpisodeIdle-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let episodeStore = ChatEpisodeStore(baseDirectoryURL: tempDir)
-        let convId = UUID().uuidString.lowercased()
+        try await withFixture { f in
+            let convId = try XCTUnwrap(f.conversationStore.currentConversation?.id)
+            let convKey = convId.toHexDashString()
+            let legacyDir = f.root.appendingPathComponent("EpisodeIdle-\(UUID().uuidString)", isDirectory: true)
+            let episodeStore = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: legacyDir)
 
-        let u1 = UIMessage.companion.user(prompt: "早上好，看下今天 iOS 构建包体积。")
-        let a1 = UIMessage.companion.assistant(prompt: "当前 IPA 体积 48.2 MB，符号表正常。")
-        let baseMillis: Int64 = 1_730_678_400_000 // 08:00:00
-        episodeStore.recordMessageTimestamp(conversationId: convId, messageId: u1.id.toHexDashString(), timestampMillis: baseMillis)
-        episodeStore.recordMessageTimestamp(conversationId: convId, messageId: a1.id.toHexDashString(), timestampMillis: baseMillis + 60_000)
+            let u1 = UIMessage.companion.user(prompt: "早上好，看下今天 iOS 构建包体积。")
+            let a1 = UIMessage.companion.assistant(prompt: "当前 IPA 体积 48.2 MB，符号表正常。")
+            _ = await f.conversationStore.saveCurrent(messages: [u1, a1])
 
-        // +2 hours (7,200s <= 10,800s): must NOT split.
-        let twoHoursLater = baseMillis + 60_000 + (2 * 3_600 * 1_000)
-        XCTAssertNil(
-            episodeStore.sealIfIdleTimeoutExceeded(
-                conversationId: convId,
-                existingMessages: [u1, a1],
-                incomingMessageTimestampMillis: twoHoursLater
+            let baseMillis: Int64 = 1_730_678_400_000 // 08:00:00 CST
+            episodeStore.recordMessageTimestamp(conversationId: convKey, messageId: u1.id.toHexDashString(), timestampMillis: baseMillis)
+            episodeStore.recordMessageTimestamp(conversationId: convKey, messageId: a1.id.toHexDashString(), timestampMillis: baseMillis + 60_000)
+
+            // +2 hours (7,200s <= 10,800s): must NOT split.
+            let twoHoursLater = baseMillis + 60_000 + (2 * 3_600 * 1_000)
+            XCTAssertNil(
+                episodeStore.sealIfIdleTimeoutExceeded(
+                    conversationId: convKey,
+                    existingMessages: [u1, a1],
+                    incomingMessageTimestampMillis: twoHoursLater
+                )
             )
-        )
-        XCTAssertTrue(episodeStore.episodes(for: convId).isEmpty)
+            XCTAssertTrue(episodeStore.episodes(for: convKey).isEmpty)
 
-        // +3 hours + 2 seconds (> 10,800s): MUST automatically seal `[u1, a1]` into `ep_0001`.
-        let overThreeHours = baseMillis + 60_000 + Int64((ChatEpisodeConstants.idleTimeoutSeconds + 2) * 1_000)
-        let sealed = try XCTUnwrap(
-            episodeStore.sealIfIdleTimeoutExceeded(
-                conversationId: convId,
-                existingMessages: [u1, a1],
-                incomingMessageTimestampMillis: overThreeHours
+            // +3 hours + 2 seconds (> 10,800s): MUST automatically seal `[u1, a1]` into `ep_0001`.
+            let overThreeHours = baseMillis + 60_000 + Int64((ChatEpisodeConstants.idleTimeoutSeconds + 2) * 1_000)
+            let sealed = try XCTUnwrap(
+                episodeStore.sealIfIdleTimeoutExceeded(
+                    conversationId: convKey,
+                    existingMessages: [u1, a1],
+                    incomingMessageTimestampMillis: overThreeHours
+                )
             )
-        )
-        XCTAssertEqual(sealed.id, "ep_0001")
-        XCTAssertEqual(sealed.sealReason, .idleTimeout)
-        XCTAssertEqual(sealed.afterMessageId, a1.id.toHexDashString())
+            XCTAssertEqual(sealed.id, "ep_0001")
+            XCTAssertEqual(sealed.sealReason, .idleTimeout)
+            XCTAssertEqual(sealed.afterMessageId, a1.id.toHexDashString())
 
-        // Persistence round-trip check.
-        await episodeStore.flushPendingWritesForTesting()
-        let reloadedStore = ChatEpisodeStore(baseDirectoryURL: tempDir)
-        XCTAssertEqual(reloadedStore.episodes(for: convId).map(\.id), ["ep_0001"])
+            // SQLite persistence round-trip check.
+            await episodeStore.flushPendingWritesForTesting()
+            let reloadedStore = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: legacyDir)
+            await reloadedStore.loadIfNeeded(conversationId: convKey)
+            let reloadedEpisodes = reloadedStore.episodes(for: convKey)
+            XCTAssertEqual(reloadedEpisodes.map(\.id), ["ep_0001"])
+            XCTAssertEqual(reloadedEpisodes[0].startSeq, 0)
+            XCTAssertEqual(reloadedEpisodes[0].endSeq, 1_024)
+            XCTAssertTrue(reloadedEpisodes[0].messageIds.isEmpty, "messageIds must not be persisted to SQLite")
+            XCTAssertEqual(
+                reloadedStore.resolvedTimestampMillis(for: a1, conversationId: convKey),
+                baseMillis + 60_000
+            )
+        }
     }
 
     func testActiveEpisodeWindowFiltersLLMUploadMessagesWithoutDroppingTimeline() async throws {
@@ -236,7 +249,7 @@ final class ChatEpisodeTests: XCTestCase {
             let conversationId = try XCTUnwrap(f.conversationStore.currentConversation?.id)
             let convKey = conversationId.toHexDashString()
             let tempEpisodeDir = f.root.appendingPathComponent("episodes", isDirectory: true)
-            let episodeStore = ChatEpisodeStore(baseDirectoryURL: tempEpisodeDir)
+            let episodeStore = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: tempEpisodeDir)
 
             var allMessages: [UIMessage] = []
             for idx in 1...11 {
@@ -251,6 +264,7 @@ final class ChatEpisodeTests: XCTestCase {
                         : "已确认第 \(idx) 批节点采用双活部署，P99 延迟目标控制在 \(100 + idx)ms 以内。"
                 )
                 allMessages.append(contentsOf: [u, a])
+                _ = await f.conversationStore.saveCurrent(messages: allMessages)
                 _ = episodeStore.sealCurrentEpisodeIfNeeded(
                     conversationId: convKey,
                     messages: allMessages,
@@ -258,7 +272,7 @@ final class ChatEpisodeTests: XCTestCase {
                     nowMillis: 1_730_680_000_000 + Int64(idx * 600_000)
                 )
             }
-            _ = await f.conversationStore.saveCurrent(messages: allMessages)
+            await episodeStore.flushPendingWritesForTesting()
 
             let allSealed = episodeStore.episodes(for: convKey)
             XCTAssertEqual(allSealed.count, 11)
@@ -513,6 +527,530 @@ final class ChatEpisodeTests: XCTestCase {
             titleBody.contains("viewModel.messages"),
             "conversationTitleForIsland 禁止直接读取 viewModel.messages，否则有 Episode 会话在流式期间会导致 ChatView.body 每拍重算"
         )
+    }
+
+    // MARK: - Track B2: SQLite Ledger, Auto-Sealing, Seq Boundaries & Out-of-Window Recall
+
+    func testLegacySidecarIdempotentImportToSQLiteAndRenameToImported() async throws {
+        try await withFixture { f in
+            let convId = try XCTUnwrap(f.conversationStore.currentConversation?.id)
+            let convKey = convId.toHexDashString()
+            let u1 = UIMessage.companion.user(prompt: "旧话题：准备周末登山装备清单")
+            let a1 = UIMessage.companion.assistant(prompt: "建议带冲锋衣、头灯和 2L 饮水。")
+            let u2 = UIMessage.companion.user(prompt: "另外记一下周一下午三点开会")
+            let a2 = UIMessage.companion.assistant(prompt: "好的，已记下周一 15:00 会议。")
+            _ = await f.conversationStore.saveCurrent(messages: [u1, a1, u2, a2])
+
+            let legacyDir = f.root.appendingPathComponent("legacy-sidecars", isDirectory: true)
+            try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+            let sidecarURL = ChatEpisodeStore.fileURL(for: convKey, in: legacyDir)
+
+            let validEpJSON: [String: Any] = [
+                "id": "ep_0001",
+                "conversationId": convKey,
+                "ordinal": 1,
+                "afterMessageId": a1.id.toHexDashString(),
+                "startMessageId": u1.id.toHexDashString(),
+                "endMessageId": a1.id.toHexDashString(),
+                "messageIds": [u1.id.toHexDashString(), a1.id.toHexDashString()],
+                "turnCount": 1,
+                "startedAtMillis": 1_730_678_400_000,
+                "sealedAtMillis": 1_730_678_460_000,
+                "sealReason": "manual_new_topic",
+                "title": "周末登山装备",
+                "summary": "冲锋衣、头灯和 2L 饮水",
+                "distillationStatus": "skipped_short"
+            ]
+            let orphanEpJSON: [String: Any] = [
+                "id": "ep_0002",
+                "conversationId": convKey,
+                "ordinal": 2,
+                "afterMessageId": UUID().uuidString.lowercased(),
+                "startMessageId": UUID().uuidString.lowercased(),
+                "endMessageId": UUID().uuidString.lowercased(),
+                "messageIds": [UUID().uuidString.lowercased()],
+                "turnCount": 1,
+                "startedAtMillis": 1_730_679_000_000,
+                "sealedAtMillis": 1_730_679_060_000,
+                "sealReason": "idle_timeout",
+                "title": "不存在的孤儿段",
+                "summary": "应被丢弃",
+                "distillationStatus": "skipped_short"
+            ]
+            let ledgerJSON: [String: Any] = [
+                "version": 1,
+                "conversationId": convKey,
+                "nextOrdinal": 3,
+                "episodes": [validEpJSON, orphanEpJSON],
+                "messageTimestampsMillis": [
+                    u1.id.toHexDashString(): 1_730_678_400_000,
+                    a1.id.toHexDashString(): 1_730_678_460_000
+                ]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: ledgerJSON, options: [.sortedKeys])
+            try data.write(to: sidecarURL, options: .atomic)
+
+            // First load imports valid episode & timestamps, drops unmappable episode, and renames `.json` -> `.json.imported`.
+            let store1 = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: legacyDir)
+            await store1.loadIfNeeded(conversationId: convKey)
+            let imported = store1.episodes(for: convKey)
+            XCTAssertEqual(imported.count, 1)
+            XCTAssertEqual(imported[0].id, "ep_0001")
+            XCTAssertEqual(imported[0].startSeq, 0)
+            XCTAssertEqual(imported[0].endSeq, 1_024)
+            XCTAssertFalse(imported[0].endNodeId.isEmpty)
+            XCTAssertEqual(store1.resolvedTimestampMillis(for: a1, conversationId: convKey), 1_730_678_460_000)
+
+            let importedSidecarURL = URL(fileURLWithPath: sidecarURL.path + ".imported")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: sidecarURL.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: importedSidecarURL.path), "Sidecar must be renamed to .imported, never deleted")
+
+            // Second load on a brand-new store is strictly idempotent (even if another sidecar reappears).
+            try data.write(to: sidecarURL, options: .atomic)
+            let store2 = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: legacyDir)
+            await store2.loadIfNeeded(conversationId: convKey)
+            XCTAssertEqual(store2.episodes(for: convKey).map(\.id), ["ep_0001"])
+        }
+    }
+
+    func testCrossDayBoundaryAndDividerFormatting() async throws {
+        try await withFixture { f in
+            let vm = ChatViewModel(
+                settingsStore: SettingsStore(
+                    userDefaults: f.defaults,
+                    storageKey: "episode-crossday-\(UUID().uuidString)"
+                ),
+                sharedSettings: f.settings,
+                autoGenerateResponses: false
+            )
+            vm.conversationStore = f.conversationStore
+            vm.reloadFromStore()
+            let convId = try XCTUnwrap(vm.currentConversationId)
+            let convKey = convId.toHexDashString()
+            let episodeStore = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: f.root.appendingPathComponent("ep-crossday"))
+
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 8 * 3_600))
+
+            func millis(_ y: Int, _ m: Int, _ d: Int, _ h: Int, _ min: Int) throws -> Int64 {
+                let comps = DateComponents(calendar: calendar, timeZone: calendar.timeZone, year: y, month: m, day: d, hour: h, minute: min)
+                let date = try XCTUnwrap(calendar.date(from: comps))
+                return Int64(date.timeIntervalSince1970 * 1_000.0)
+            }
+
+            let u1 = UIMessage.companion.user(prompt: "睡前聊两句")
+            let a1 = UIMessage.companion.assistant(prompt: "好呀，晚安前慢慢聊。")
+            vm.messages = [u1, a1]
+            _ = await f.conversationStore.saveCurrent(messages: vm.messages)
+
+            // Case A: 23:50 -> next day 00:10 (20 min < 30 min): MUST NOT split.
+            let t2350 = try millis(2026, 12, 7, 23, 50)
+            let t0010 = try millis(2026, 12, 8, 0, 10)
+            episodeStore.recordMessageTimestamp(conversationId: convKey, messageId: a1.id.toHexDashString(), timestampMillis: t2350)
+            XCTAssertNil(
+                vm.sealActiveEpisodeIfNeeded(
+                    trigger: .userSend,
+                    incomingMillis: t0010,
+                    episodeStore: episodeStore,
+                    calendar: calendar
+                )
+            )
+            XCTAssertTrue(episodeStore.episodes(for: convKey).isEmpty)
+
+            // Case B: 23:00 -> next day 08:00 (date changed & >= 30m): MUST split as `.crossDay`.
+            let t2300 = try millis(2026, 12, 7, 23, 0)
+            let t0800 = try millis(2026, 12, 8, 8, 0)
+            episodeStore.recordMessageTimestamp(conversationId: convKey, messageId: a1.id.toHexDashString(), timestampMillis: t2300)
+            let center = NotificationCenter()
+            var receivedNotifications: [Notification] = []
+            let token = center.addObserver(
+                forName: ChatEpisodeConstants.proactiveEpisodeSealedNotificationName,
+                object: nil,
+                queue: nil
+            ) { receivedNotifications.append($0) }
+            defer { center.removeObserver(token) }
+
+            let sealed = try XCTUnwrap(
+                vm.sealActiveEpisodeIfNeeded(
+                    trigger: .userSend,
+                    incomingMillis: t0800,
+                    episodeStore: episodeStore,
+                    calendar: calendar,
+                    notificationCenter: center
+                )
+            )
+            XCTAssertEqual(sealed.sealReason, .crossDay)
+            XCTAssertEqual(receivedNotifications.count, 1, "Normal non-legacyBackfill seal must post proactive notification")
+            XCTAssertEqual(receivedNotifications.first?.userInfo?["episodeId"] as? String, "ep_0001")
+            XCTAssertEqual(receivedNotifications.first?.userInfo?["sealReason"] as? String, "cross_day")
+
+            // Verify lightweight date divider formatting (§3.4).
+            let sameDayNow = Date(timeIntervalSince1970: Double(t0800) / 1_000.0)
+            let nextWeekNow = Date(timeIntervalSince1970: Double(try millis(2026, 12, 15, 10, 0)) / 1_000.0)
+            XCTAssertEqual(
+                sealed.sealReason.timelineDividerTitle(sealedAtMillis: t0800, now: sameDayNow, calendar: calendar),
+                "今天 08:00"
+            )
+            XCTAssertEqual(
+                sealed.sealReason.timelineDividerTitle(sealedAtMillis: t2300, now: nextWeekNow, calendar: calendar),
+                "12月7日 周一 23:00"
+            )
+        }
+    }
+
+    func testFortyTurnThresholdAndTokenThresholdAndDedicatedExecutionLinePolicies() async throws {
+        try await withFixture { f in
+            let vm = ChatViewModel(
+                settingsStore: SettingsStore(
+                    userDefaults: f.defaults,
+                    storageKey: "episode-thresholds-\(UUID().uuidString)"
+                ),
+                sharedSettings: f.settings,
+                autoGenerateResponses: false
+            )
+            vm.conversationStore = f.conversationStore
+            vm.reloadFromStore()
+            let convId = try XCTUnwrap(vm.currentConversationId)
+            let convKey = convId.toHexDashString()
+            let episodeStore = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: f.root.appendingPathComponent("ep-turns"))
+            let baseMillis: Int64 = 1_733_560_000_000
+
+            // Build 39 turns (78 messages) -> must NOT trigger turnThreshold.
+            var msgs: [UIMessage] = []
+            for idx in 1...39 {
+                let u = UIMessage.companion.user(prompt: "第 \(idx) 轮提问")
+                let a = UIMessage.companion.assistant(prompt: "第 \(idx) 轮简短回答")
+                msgs.append(contentsOf: [u, a])
+            }
+            vm.messages = msgs
+            episodeStore.recordMessageTimestamp(conversationId: convKey, messageId: msgs.last!.id.toHexDashString(), timestampMillis: baseMillis)
+            XCTAssertNil(
+                vm.sealActiveEpisodeIfNeeded(
+                    trigger: .userSend,
+                    incomingMillis: baseMillis + 60_000,
+                    episodeStore: episodeStore
+                )
+            )
+
+            // 40th turn completes -> MUST trigger `.turnThreshold` with "前文已归档" divider.
+            let u40 = UIMessage.companion.user(prompt: "第 40 轮提问")
+            let a40 = UIMessage.companion.assistant(prompt: "第 40 轮回答")
+            msgs.append(contentsOf: [u40, a40])
+            vm.messages = msgs
+            _ = await f.conversationStore.saveCurrent(messages: msgs)
+            episodeStore.recordMessageTimestamp(conversationId: convKey, messageId: a40.id.toHexDashString(), timestampMillis: baseMillis + 120_000)
+
+            let sealed40 = try XCTUnwrap(
+                vm.sealActiveEpisodeIfNeeded(
+                    trigger: .userSend,
+                    incomingMillis: baseMillis + 180_000,
+                    episodeStore: episodeStore
+                )
+            )
+            XCTAssertEqual(sealed40.sealReason, .turnThreshold)
+            XCTAssertEqual(sealed40.turnCount, 40)
+            XCTAssertEqual(sealed40.sealReason.timelineDividerTitle(sealedAtMillis: sealed40.sealedAtMillis), "前文已归档")
+
+            // Dedicated automation line: exempt from idleTimeout/crossDay, but STILL triggers turnThreshold!
+            let autoLines = IOSPhoneAutomationLines(defaults: f.defaults)
+            let prepared = await vm.preparePhoneAutomationConversation(actionID: "dedicated-turn", title: "专用巡检线", lines: autoLines)
+            XCTAssertTrue(prepared)
+            vm.reloadFromStore()
+            let dedicatedId = try XCTUnwrap(vm.currentConversationId)
+            let dedicatedKey = dedicatedId.toHexDashString()
+            XCTAssertTrue(autoLines.keepsContextForNextRequest(conversationID: dedicatedKey))
+
+            var dedicatedMsgs = [
+                UIMessage.companion.user(prompt: "执行第 1 次"),
+                UIMessage.companion.assistant(prompt: "完成第 1 次")
+            ]
+            vm.messages = dedicatedMsgs
+            episodeStore.recordMessageTimestamp(conversationId: dedicatedKey, messageId: dedicatedMsgs.last!.id.toHexDashString(), timestampMillis: baseMillis)
+            // +24 hours on dedicated line with 1 turn -> MUST NOT seal (idle/crossDay exempt).
+            XCTAssertNil(
+                vm.sealActiveEpisodeIfNeeded(
+                    trigger: .userSend,
+                    incomingMillis: baseMillis + 86_400_000,
+                    automationLines: autoLines,
+                    episodeStore: episodeStore
+                )
+            )
+
+            // Grow dedicated line to 40 effective turns -> MUST seal with `.turnThreshold`.
+            for idx in 2...40 {
+                dedicatedMsgs.append(UIMessage.companion.user(prompt: "执行第 \(idx) 次"))
+                dedicatedMsgs.append(UIMessage.companion.assistant(prompt: "完成第 \(idx) 次"))
+            }
+            vm.messages = dedicatedMsgs
+            _ = await f.conversationStore.saveCurrent(messages: dedicatedMsgs)
+            episodeStore.recordMessageTimestamp(conversationId: dedicatedKey, messageId: dedicatedMsgs.last!.id.toHexDashString(), timestampMillis: baseMillis + 86_460_000)
+
+            let dedicatedSealed = try XCTUnwrap(
+                vm.sealActiveEpisodeIfNeeded(
+                    trigger: .userSend,
+                    incomingMillis: baseMillis + 86_520_000,
+                    automationLines: autoLines,
+                    episodeStore: episodeStore
+                )
+            )
+            XCTAssertEqual(dedicatedSealed.sealReason, .turnThreshold)
+
+            // Execution line (`isExecutionLine: true`): triggers `.turnThreshold`, marks `.skippedShort`,
+            // and NEVER posts proactive notification.
+            let execCenter = NotificationCenter()
+            var execNotifications = 0
+            let execToken = execCenter.addObserver(
+                forName: ChatEpisodeConstants.proactiveEpisodeSealedNotificationName,
+                object: nil,
+                queue: nil
+            ) { _ in execNotifications += 1 }
+            defer { execCenter.removeObserver(execToken) }
+
+            _ = await f.conversationStore.newConversation()
+            let execId = try XCTUnwrap(f.conversationStore.currentConversation?.id)
+            let execKey = execId.toHexDashString()
+            var execMsgs: [UIMessage] = []
+            for idx in 1...40 {
+                execMsgs.append(UIMessage.companion.user(prompt: "巡检第 \(idx) 轮"))
+                execMsgs.append(UIMessage.companion.assistant(prompt: "巡检正常 \(idx)"))
+            }
+            _ = await f.conversationStore.save(messages: execMsgs, to: execId)
+            episodeStore.recordMessageTimestamp(conversationId: execKey, messageId: execMsgs.last!.id.toHexDashString(), timestampMillis: baseMillis)
+
+            let execSealed = try XCTUnwrap(
+                vm.sealActiveEpisodeIfNeeded(
+                    trigger: .scheduledWake,
+                    incomingMillis: baseMillis + 60_000,
+                    conversationId: execId,
+                    messages: execMsgs,
+                    isExecutionLine: true,
+                    episodeStore: episodeStore,
+                    notificationCenter: execCenter
+                )
+            )
+            XCTAssertEqual(execSealed.sealReason, .turnThreshold)
+            XCTAssertEqual(execSealed.distillationStatus, .skippedShort, "Execution line seals must skip distillation")
+            XCTAssertEqual(execNotifications, 0, "Execution line seals must not emit proactive notification")
+
+            // Token threshold check: with 32k context window (threshold <= 24k, ~16.3k at 0.85 * 0.6),
+            // a 2-turn conversation with bulky text triggers `.tokenThreshold`.
+            _ = await f.conversationStore.newConversation()
+            let tokenId = try XCTUnwrap(f.conversationStore.currentConversation?.id)
+            let tokenKey = tokenId.toHexDashString()
+            let largeChunk = String(repeating: "数据负载估算文本段落用于触发令牌阈值统计。", count: 900)
+            let tokenMsgs = [
+                UIMessage.companion.user(prompt: largeChunk),
+                UIMessage.companion.assistant(prompt: largeChunk)
+            ]
+            _ = await f.conversationStore.save(messages: tokenMsgs, to: tokenId)
+            episodeStore.recordMessageTimestamp(conversationId: tokenKey, messageId: tokenMsgs.last!.id.toHexDashString(), timestampMillis: baseMillis)
+
+            let tokenSealed = try XCTUnwrap(
+                vm.sealActiveEpisodeIfNeeded(
+                    trigger: .userSend,
+                    incomingMillis: baseMillis + 60_000,
+                    conversationId: tokenId,
+                    messages: tokenMsgs,
+                    episodeStore: episodeStore
+                )
+            )
+            XCTAssertEqual(tokenSealed.sealReason, .tokenThreshold)
+            XCTAssertEqual(tokenSealed.sealReason.timelineDividerTitle(sealedAtMillis: tokenSealed.sealedAtMillis), "前文已归档")
+        }
+    }
+
+    func testLegacyBackfillArchivesOnceWithoutDistillationAndKeepsLastFortyTurns() async throws {
+        try await withFixture { f in
+            let vm = ChatViewModel(
+                settingsStore: SettingsStore(
+                    userDefaults: f.defaults,
+                    storageKey: "episode-backfill-\(UUID().uuidString)"
+                ),
+                sharedSettings: f.settings,
+                autoGenerateResponses: false
+            )
+            vm.conversationStore = f.conversationStore
+            vm.reloadFromStore()
+            let convId = try XCTUnwrap(vm.currentConversationId)
+            let convKey = convId.toHexDashString()
+            let episodeStore = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: f.root.appendingPathComponent("ep-backfill"))
+
+            // Seed 230 turns (460 nodes > 400 threshold) into SQLite.
+            var allMsgs: [UIMessage] = []
+            for idx in 1...230 {
+                allMsgs.append(UIMessage.companion.user(prompt: "存量第 \(idx) 轮监控消息"))
+                allMsgs.append(UIMessage.companion.assistant(prompt: "存量第 \(idx) 轮回复汇总"))
+            }
+            _ = await f.conversationStore.saveCurrent(messages: allMsgs)
+
+            // Reload hot window (capped at 400 nodes with `hasOlder == true`).
+            _ = await f.conversationStore.selectConversation(id: convId)
+            vm.reloadFromStore()
+            XCTAssertTrue(f.conversationStore.hasOlder(for: convId))
+            XCTAssertLessThanOrEqual(vm.messages.count, 400)
+
+            let center = NotificationCenter()
+            var notifCount = 0
+            let token = center.addObserver(
+                forName: ChatEpisodeConstants.proactiveEpisodeSealedNotificationName,
+                object: nil,
+                queue: nil
+            ) { _ in notifCount += 1 }
+            defer { center.removeObserver(token) }
+
+            let backfilledResult = await vm.ensureEpisodesLoadedAndBackfillIfNeeded(
+                conversationId: convId,
+                episodeStore: episodeStore,
+                nowMillis: 1_733_560_000_000
+            )
+            let backfilled = try XCTUnwrap(backfilledResult)
+            XCTAssertEqual(backfilled.sealReason, .legacyBackfill)
+            XCTAssertEqual(backfilled.distillationStatus, .skippedShort, "legacyBackfill must never schedule LLM distillation")
+            XCTAssertEqual(backfilled.startSeq, 0, "Backfill episode must cover from the very first unsealed node in SQLite")
+            XCTAssertEqual(notifCount, 0, "legacyBackfill must not emit proactive notification")
+
+            // Remaining hot zone must hold exactly the last 40 effective turns (80 messages).
+            let remainingActive = episodeStore.unsealedNonSystemMessages(for: convKey, in: vm.messages)
+            XCTAssertEqual(ChatEpisodeStore.countEffectiveTurns(in: remainingActive), 40)
+            XCTAssertEqual(remainingActive.count, 80)
+
+            // Running backfill again (both async and sync triggers) MUST be a single-shot no-op.
+            await episodeStore.flushPendingWritesForTesting()
+            let secondBackfill = await vm.ensureEpisodesLoadedAndBackfillIfNeeded(
+                conversationId: convId,
+                episodeStore: episodeStore,
+                nowMillis: 1_733_560_060_000
+            )
+            XCTAssertNil(secondBackfill)
+            XCTAssertNil(
+                vm.sealActiveEpisodeIfNeeded(
+                    trigger: .conversationOpen,
+                    incomingMillis: 1_733_560_120_000,
+                    messages: allMsgs,
+                    episodeStore: episodeStore,
+                    notificationCenter: center
+                )
+            )
+            XCTAssertEqual(episodeStore.episodes(for: convKey).count, 1)
+        }
+    }
+
+    func testDeletingBoundaryMessagePreservesHotZoneViaSeqAfterSQLiteReload() async throws {
+        try await withFixture { f in
+            let convId = try XCTUnwrap(f.conversationStore.currentConversation?.id)
+            let convKey = convId.toHexDashString()
+            let legacyDir = f.root.appendingPathComponent("ep-delete-boundary", isDirectory: true)
+            let store1 = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: legacyDir)
+
+            let u1 = UIMessage.companion.user(prompt: "旧话题第一轮问题")
+            let a1 = UIMessage.companion.assistant(prompt: "旧话题第一轮回答")
+            let u2 = UIMessage.companion.user(prompt: "旧话题第二轮问题")
+            let a2 = UIMessage.companion.assistant(prompt: "旧话题边界回答（即将被删除）")
+            _ = await f.conversationStore.saveCurrent(messages: [u1, a1, u2, a2])
+
+            let sealed = try XCTUnwrap(
+                store1.sealCurrentEpisodeIfNeeded(
+                    conversationId: convKey,
+                    messages: [u1, a1, u2, a2],
+                    reason: .manualNewTopic,
+                    nowMillis: 1_733_560_000_000
+                )
+            )
+            XCTAssertEqual(sealed.afterMessageId, a2.id.toHexDashString())
+            await store1.flushPendingWritesForTesting()
+
+            // Delete the exact boundary message `a2` and add a new active turn `u3`.
+            let u3 = UIMessage.companion.user(prompt: "新话题首条提问")
+            let afterDeletion = [u1, a1, u2, u3]
+            _ = await f.conversationStore.saveCurrent(messages: afterDeletion)
+
+            // Cold reload into a brand-new ChatEpisodeStore (persisted SQLite rows have empty `messageIds`).
+            let store2 = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: legacyDir)
+            await store2.loadIfNeeded(conversationId: convKey)
+            let reloadedEp = try XCTUnwrap(store2.episodes(for: convKey).first)
+            XCTAssertTrue(reloadedEp.messageIds.isEmpty, "SQLite reload must not rely on persisted messageIds")
+
+            let active = ChatEpisodeContextSupport.activeEpisodeMessages(
+                from: afterDeletion,
+                conversationId: convKey,
+                store: store2
+            )
+            XCTAssertEqual(active.map { $0.id.toHexDashString() }, [u3.id.toHexDashString()])
+
+            // Without `u3`, deleting `a2` must still leave the hot zone empty (not leak `u1..u2` back into context).
+            XCTAssertTrue(store2.unsealedNonSystemMessages(for: convKey, in: [u1, a1, u2]).isEmpty)
+
+            // Timeline divider anchors cleanly onto the surviving last message `u2` of the episode.
+            let boundaries = store2.timelineBoundaries(conversationId: convKey, messages: afterDeletion)
+            XCTAssertEqual(boundaries.count, 1)
+            XCTAssertEqual(boundaries[0].afterMessageId, u2.id.toHexDashString())
+        }
+    }
+
+    func testEpisodeRecallReadsOutOfWindowTranscriptViaSQLiteSeqRangeAndSearch() async throws {
+        try await withFixture { f in
+            let convId = try XCTUnwrap(f.conversationStore.currentConversation?.id)
+            let convKey = convId.toHexDashString()
+            let legacyDir = f.root.appendingPathComponent("ep-recall-oow", isDirectory: true)
+            let store1 = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: legacyDir)
+
+            // Seal `ep_0001` at the very beginning of the conversation with unique markers.
+            let oldU1 = UIMessage.companion.user(prompt: "记下代号琥珀密钥九八七六，预算 Quantum-4291 美元。")
+            let oldA1 = UIMessage.companion.assistant(prompt: "已归档代号琥珀密钥九八七六与 Quantum-4291 预算细节。")
+            _ = await f.conversationStore.saveCurrent(messages: [oldU1, oldA1])
+            _ = store1.sealCurrentEpisodeIfNeeded(
+                conversationId: convKey,
+                messages: [oldU1, oldA1],
+                reason: .manualNewTopic,
+                nowMillis: 1_733_560_000_000
+            )
+            await store1.flushPendingWritesForTesting()
+
+            // Append 420 newer messages (210 turns) so `ep_0001` is strictly outside the 400-node hot window.
+            var fullMessages = [oldU1, oldA1]
+            for idx in 1...210 {
+                fullMessages.append(UIMessage.companion.user(prompt: "后续常规消息第 \(idx) 条"))
+                fullMessages.append(UIMessage.companion.assistant(prompt: "后续常规回复第 \(idx) 条"))
+            }
+            _ = await f.conversationStore.saveCurrent(messages: fullMessages)
+
+            // Re-select conversation so `conversationStore.currentMessages` holds ONLY the hot window.
+            _ = await f.conversationStore.selectConversation(id: convId)
+            XCTAssertTrue(f.conversationStore.hasOlder(for: convId))
+            let windowIds = Set(f.conversationStore.currentMessages.map { $0.id.toHexDashString() })
+            XCTAssertFalse(windowIds.contains(oldU1.id.toHexDashString()), "ep_0001 must be strictly outside the hot window")
+            XCTAssertFalse(windowIds.contains(oldA1.id.toHexDashString()), "ep_0001 must be strictly outside the hot window")
+
+            // Use a fresh ChatEpisodeStore so recall must hydrate from SQLite and read via `nodesInSeqRange` / `searchMessages`.
+            let coldEpisodeStore = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: legacyDir)
+
+            // 1. Exact `episode_id` recall reads out-of-window verbatim transcript.
+            let byIdRaw = await ChatEpisodeRecallTool.execute(
+                arguments: #"{"episode_id":"ep_0001"}"#,
+                currentConversationId: convId,
+                conversationStore: f.conversationStore,
+                episodeStore: coldEpisodeStore
+            )
+            let byIdObj = try XCTUnwrap(ChatToolCallParsing.jsonObject(byIdRaw))
+            XCTAssertEqual(byIdObj["ok"] as? Bool, true)
+            XCTAssertEqual(byIdObj["episode_id"] as? String, "ep_0001")
+            let byIdTranscript = try XCTUnwrap(byIdObj["transcript"] as? String)
+            XCTAssertTrue(byIdTranscript.contains("琥珀密钥九八七六"))
+            XCTAssertTrue(byIdTranscript.contains("Quantum-4291"))
+
+            // 2. Keyword `query` recall finds out-of-window `ep_0001` via SQLite `searchMessages`.
+            let byQueryRaw = await ChatEpisodeRecallTool.execute(
+                arguments: #"{"query":"琥珀密钥九八七六 Quantum-4291"}"#,
+                currentConversationId: convId,
+                conversationStore: f.conversationStore,
+                episodeStore: coldEpisodeStore
+            )
+            let byQueryObj = try XCTUnwrap(ChatToolCallParsing.jsonObject(byQueryRaw))
+            XCTAssertEqual(byQueryObj["ok"] as? Bool, true)
+            XCTAssertEqual(byQueryObj["matched_episode_id"] as? String, "ep_0001")
+            let byQueryTranscript = try XCTUnwrap(byQueryObj["transcript"] as? String)
+            XCTAssertTrue(byQueryTranscript.contains("Quantum-4291"))
+        }
     }
 
     // MARK: - Test Fixture

@@ -3,11 +3,15 @@ import Foundation
 
 /// Resident, read-only, approval-free tool (`episode_recall`) allowing the main assistant
 /// to inspect archived `Episode` transcripts in the current single-stream conversation on demand.
+/// Reads directly from SQLite (`nodesInSeqRange` / `searchMessages`) so archived episodes outside
+/// the in-memory hot window remain fully searchable and recallable (§3.3).
 @MainActor
 enum ChatEpisodeRecallTool {
     nonisolated static let name = ChatEpisodeConstants.recallToolName
     private static let defaultMaxChars = 6_000
     private static let hardMaxChars = 12_000
+    private static let sqlSlicePageSize: Int32 = 500
+    private static let sqlSliceMaxNodes: Int = 4_000
 
     nonisolated static var declaration: Tool {
         let schema = """
@@ -64,6 +68,7 @@ enum ChatEpisodeRecallTool {
         let maxChars = min(max(400, parsedArgs.maxChars), hardMaxChars)
 
         let conversationKey = currentConversationId.toHexDashString()
+        await episodeStore.loadIfNeeded(conversationId: conversationKey, storage: conversationStore.storage)
         let episodes = episodeStore.episodes(for: conversationKey)
         guard !episodes.isEmpty else {
             return json([
@@ -74,13 +79,11 @@ enum ChatEpisodeRecallTool {
             ])
         }
 
-        let messages: [UIMessage]
+        let fallbackMessages: [UIMessage]
         if conversationStore.currentConversation?.id == currentConversationId {
-            messages = conversationStore.currentMessages
-        } else if let loaded = try? await conversationStore.loadConversationForOrchestration(currentConversationId) {
-            messages = loaded.currentMessages
+            fallbackMessages = conversationStore.currentMessages
         } else {
-            return errorJSON(code: "read_failed", reason: "无法加载当前对话的历史消息记录。")
+            fallbackMessages = []
         }
 
         // Case 1: Exact `episode_id` lookup.
@@ -102,21 +105,25 @@ enum ChatEpisodeRecallTool {
                     "available_episodes": available
                 ])
             }
-            return buildEpisodeTranscriptResponse(
+            return await buildEpisodeTranscriptResponse(
                 episode: matched,
-                allMessages: messages,
+                conversationId: currentConversationId,
+                storage: conversationStore.storage,
+                fallbackMessages: fallbackMessages,
                 queryFilter: query,
                 offset: offset,
                 maxChars: maxChars
             )
         }
 
-        // Case 2: Keyword `query` across all archived Episodes in this conversation.
+        // Case 2: Keyword `query` across all archived Episodes via SQLite `searchMessages` (§3.3).
         if !query.isEmpty {
-            return searchEpisodesByQuery(
+            return await searchEpisodesByQuery(
                 query: query,
                 episodes: episodes,
-                allMessages: messages,
+                conversationId: currentConversationId,
+                storage: conversationStore.storage,
+                fallbackMessages: fallbackMessages,
                 offset: offset,
                 maxChars: maxChars
             )
@@ -141,16 +148,23 @@ enum ChatEpisodeRecallTool {
         ])
     }
 
-    // MARK: - Transcript Assembly & Search
+    // MARK: - Transcript Assembly & SQLite Search (§3.3)
 
     private static func buildEpisodeTranscriptResponse(
         episode: ChatEpisodeRecord,
-        allMessages: [UIMessage],
+        conversationId: KotlinUuid,
+        storage: SqliteConversationStorage,
+        fallbackMessages: [UIMessage],
         queryFilter: String,
         offset: Int,
         maxChars: Int
-    ) -> String {
-        let slice = sliceMessages(for: episode, in: allMessages)
+    ) async -> String {
+        let slice = await sliceMessages(
+            for: episode,
+            conversationId: conversationId,
+            storage: storage,
+            fallbackMessages: fallbackMessages
+        )
         let formattedLines = formatTranscriptLines(slice, queryFilter: queryFilter)
         let fullTranscript = formattedLines.joined(separator: "\n\n")
         let paginated = paginate(text: fullTranscript, offset: offset, maxChars: maxChars)
@@ -178,46 +192,66 @@ enum ChatEpisodeRecallTool {
     private static func searchEpisodesByQuery(
         query: String,
         episodes: [ChatEpisodeRecord],
-        allMessages: [UIMessage],
+        conversationId: KotlinUuid,
+        storage: SqliteConversationStorage,
+        fallbackMessages: [UIMessage],
         offset: Int,
         maxChars: Int
-    ) -> String {
+    ) async -> String {
         let terms = query
             .lowercased()
             .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
             .map(String.init)
             .filter { !$0.isEmpty }
-        let effectiveTerms = terms.isEmpty ? [query.lowercased()] : terms
+        let effectiveTerms = terms.isEmpty ? [query.lowercased()] : Array(NSOrderedSet(array: terms)) as? [String] ?? terms
+
+        // Query SQLite FTS5/LIKE per term and attribute hits to archived episodes by `startSeq...endSeq`.
+        var bodyScoreByEpisodeId: [String: Int] = [:]
+        var countedNodeTermsByEpisode: [String: Set<String>] = [:]
+        for term in effectiveTerms.prefix(6) {
+            let hits = (try? await storage.searchMessages(
+                query: term,
+                conversationId: conversationId,
+                limit: 80
+            )) ?? []
+            for hit in hits {
+                guard let owner = episodes.first(where: { $0.hasValidSeqRange && hit.seq >= $0.startSeq && hit.seq <= $0.endSeq }) else {
+                    continue
+                }
+                let dedupKey = "\(hit.nodeId.toHexDashString())::\(term)"
+                var seen = countedNodeTermsByEpisode[owner.id] ?? []
+                if seen.insert(dedupKey).inserted {
+                    countedNodeTermsByEpisode[owner.id] = seen
+                    bodyScoreByEpisodeId[owner.id, default: 0] += 2
+                }
+            }
+        }
 
         struct ScoredMatch {
             let episode: ChatEpisodeRecord
             let score: Int
-            let matchedMessages: [UIMessage]
         }
 
         var matches: [ScoredMatch] = []
         for episode in episodes.reversed() {
-            let slice = sliceMessages(for: episode, in: allMessages)
             let headerHaystack = "\(episode.id) \(episode.title) \(episode.summary)".lowercased()
-            var score = 0
+            var score = bodyScoreByEpisodeId[episode.id] ?? 0
             for term in effectiveTerms where headerHaystack.contains(term) {
                 score += 4
             }
-            var hitMessages: [UIMessage] = []
-            for message in slice {
-                let text = renderedMessageContent(message).lowercased()
-                let termHits = effectiveTerms.filter { text.contains($0) }.count
-                if termHits > 0 {
-                    score += termHits * 2
-                    hitMessages.append(message)
+            // Fallback for in-memory-only episodes that have not been written to SQLite yet.
+            if score == 0 && !episode.hasValidSeqRange && !fallbackMessages.isEmpty {
+                let slice = sliceMessages(for: episode, in: fallbackMessages)
+                for message in slice {
+                    let text = renderedMessageContent(message).lowercased()
+                    let termHits = effectiveTerms.filter { text.contains($0) }.count
+                    if termHits > 0 {
+                        score += termHits * 2
+                    }
                 }
             }
             if score > 0 {
-                matches.append(ScoredMatch(
-                    episode: episode,
-                    score: score,
-                    matchedMessages: hitMessages.isEmpty ? slice : hitMessages
-                ))
+                matches.append(ScoredMatch(episode: episode, score: score))
             }
         }
 
@@ -236,8 +270,12 @@ enum ChatEpisodeRecallTool {
             ])
         }
 
-        // If a single Episode clearly dominates or was matched, include its verbatim slice plus compact index of other matches.
-        let topSlice = sliceMessages(for: top.episode, in: allMessages)
+        let topSlice = await sliceMessages(
+            for: top.episode,
+            conversationId: conversationId,
+            storage: storage,
+            fallbackMessages: fallbackMessages
+        )
         let lines = formatTranscriptLines(topSlice, queryFilter: "")
         let paginated = paginate(text: lines.joined(separator: "\n\n"), offset: offset, maxChars: maxChars)
         let otherMatches = matches.dropFirst().prefix(5).map { item -> [String: Any] in
@@ -270,11 +308,58 @@ enum ChatEpisodeRecallTool {
         return json(response)
     }
 
+    /// Reads an archived Episode's verbatim messages directly from SQLite using `[startSeq, endSeq]` (§3.3).
+    /// Works even when the Episode has aged completely out of the in-memory hot window.
+    static func sliceMessages(
+        for episode: ChatEpisodeRecord,
+        conversationId: KotlinUuid,
+        storage: SqliteConversationStorage,
+        fallbackMessages: [UIMessage] = []
+    ) async -> [UIMessage] {
+        if episode.hasValidSeqRange {
+            var collected: [UIMessage] = []
+            var cursorSeq = episode.startSeq
+            while cursorSeq <= episode.endSeq && collected.count < sqlSliceMaxNodes {
+                let remaining = Int32(min(Int(sqlSlicePageSize), sqlSliceMaxNodes - collected.count))
+                guard remaining > 0 else { break }
+                let pairs = (try? await storage.nodesInSeqRange(
+                    id: conversationId,
+                    fromSeq: cursorSeq,
+                    toSeq: episode.endSeq,
+                    limit: remaining
+                )) ?? []
+                if pairs.isEmpty { break }
+                for pair in pairs {
+                    guard let node = pair.second,
+                          let msg = selectedMessage(from: node),
+                          msg.role != MessageRole.system,
+                          !IOSOrchestrationConfigurationCodec.isOrchestrationConfigurationMessage(msg) else {
+                        continue
+                    }
+                    collected.append(msg)
+                }
+                guard let lastSeq = pairs.last?.first?.int64Value,
+                      pairs.count == Int(remaining),
+                      lastSeq < episode.endSeq else {
+                    break
+                }
+                cursorSeq = lastSeq + 1
+            }
+            if !collected.isEmpty {
+                return collected
+            }
+        }
+        return sliceMessages(for: episode, in: fallbackMessages)
+    }
+
+    /// In-memory fallback slice when an Episode exists only in memory and has not been persisted to SQLite.
     static func sliceMessages(for episode: ChatEpisodeRecord, in allMessages: [UIMessage]) -> [UIMessage] {
-        let idSet = Set(episode.messageIds)
-        let direct = allMessages.filter { idSet.contains(ChatMessageProjector.messageId(for: $0)) }
-        if !direct.isEmpty {
-            return direct
+        if !episode.messageIds.isEmpty {
+            let idSet = Set(episode.messageIds)
+            let direct = allMessages.filter { idSet.contains(ChatMessageProjector.messageId(for: $0)) }
+            if !direct.isEmpty {
+                return direct
+            }
         }
         guard let startIdx = allMessages.firstIndex(where: { ChatMessageProjector.messageId(for: $0) == episode.startMessageId }),
               let endIdx = allMessages.lastIndex(where: { ChatMessageProjector.messageId(for: $0) == episode.endMessageId }),
@@ -282,6 +367,12 @@ enum ChatEpisodeRecallTool {
             return []
         }
         return Array(allMessages[startIdx...endIdx]).filter { $0.role != MessageRole.system }
+    }
+
+    private static func selectedMessage(from node: MessageNode) -> UIMessage? {
+        let idx = Int(node.selectIndex)
+        guard idx >= 0, idx < node.messages.count else { return node.messages.first }
+        return node.messages[idx]
     }
 
     @MainActor

@@ -121,12 +121,16 @@ enum ChatEpisodeSummarizer {
     }
 
     static func buildDeterministicDigest(from messages: [UIMessage]) -> Digest {
-        let userTexts = messages
+        // Bound synchronous regex scanning for large legacy backfill slices while preserving opening context & closing conclusions.
+        let sampled: [UIMessage] = messages.count > 64
+            ? Array(messages.prefix(12)) + Array(messages.suffix(32))
+            : messages
+        let userTexts = sampled
             .filter { $0.role == MessageRole.user && !ChatMessageProjector.isSubAgentResult($0) }
             .map { cleanedMessageText($0) }
             .filter { !$0.isEmpty }
 
-        let assistantTexts = messages
+        let assistantTexts = sampled
             .filter {
                 $0.role == MessageRole.assistant || ChatMessageProjector.isSubAgentResult($0)
             }

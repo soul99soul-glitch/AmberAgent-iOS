@@ -2005,7 +2005,7 @@ extension ChatViewModel {
             cancelPendingHandoffAutoGreet(for: convHex)
         }
         let nowMillis = Int64(Date().timeIntervalSince1970 * 1_000.0)
-        _ = sealActiveEpisodeForIdleGapIfNeeded(incomingTimestampMillis: nowMillis)
+        _ = sealActiveEpisodeIfNeeded(trigger: .userSend, incomingMillis: nowMillis)
         let prompt = Self.promptText(userText: text, selectedFilePreview: consumesComposer ? pendingSelectedFilePreview : nil)
         let digest = chatInputDigest(for: prompt.isEmpty ? "[image]" : prompt)
         let userMsg = makeUserMessage(prompt: prompt, images: images, metadata: metadata)

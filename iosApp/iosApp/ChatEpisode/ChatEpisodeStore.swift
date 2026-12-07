@@ -1,34 +1,126 @@
 import Foundation
 @preconcurrency import Shared
 
-/// Manages Episode topic boundaries, 3-hour idle auto-splits, and sidecar persistence per conversation.
+/// Manages Episode topic boundaries, automatic sealing, and SQLite-backed persistence per conversation.
 /// In-memory cached on `@MainActor` so timeline projection and prompt assembly never perform disk I/O on render paths;
-/// JSON writes happen asynchronously on a dedicated serial background queue (with synchronous flush hook for tests).
+/// SQLite reads/writes happen asynchronously through KMP `SqliteConversationStorage` (with synchronous flush hook for tests).
 @MainActor
 final class ChatEpisodeStore {
     static let shared = ChatEpisodeStore()
 
-    private let baseDirectoryURL: URL
-    private let ioQueue = DispatchQueue(label: "app.amber.ios.chatEpisodeStore.io", qos: .utility)
+    private let legacySidecarDirectoryURL: URL
+    private let defaultStorage: SqliteConversationStorage?
+    private var storageByConversation: [String: SqliteConversationStorage] = [:]
     private var cache: [String: ChatEpisodeLedger] = [:]
-    private var loadedConversationIds: Set<String> = []
-    /// Monotonically incremented whenever any Episode is sealed, updated, or deleted so cached prompt indices can invalidate cheaply.
+    /// Cached `messageId -> sqlite seq` per conversation for seq-based boundary resolution (§3.1).
+    private var messageSeqByConversation: [String: [String: Int64]] = [:]
+    private var loadedFromSQLite: Set<String> = []
+    private var inFlightLoads: [String: Task<Void, Never>] = [:]
+    private var pendingWriteTask: Task<Void, Never>?
+    /// Monotonically incremented whenever any Episode is sealed, hydrated, updated, or deleted so cached prompt indices invalidate cheaply.
     private(set) var mutationRevision: UInt64 = 0
 
-    init(baseDirectoryURL: URL? = nil) {
+    init(
+        storage: SqliteConversationStorage? = nil,
+        baseDirectoryURL: URL? = nil
+    ) {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
         if let baseDirectoryURL {
-            self.baseDirectoryURL = baseDirectoryURL
+            self.legacySidecarDirectoryURL = baseDirectoryURL
+            self.defaultStorage = storage
         } else {
-            let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
-            self.baseDirectoryURL = documents.appendingPathComponent("conversation-episodes", isDirectory: true)
+            self.legacySidecarDirectoryURL = documents.appendingPathComponent("conversation-episodes", isDirectory: true)
+            if let storage {
+                self.defaultStorage = storage
+            } else {
+                let conversationsDir = documents.appendingPathComponent("conversations", isDirectory: true)
+                try? FileManager.default.createDirectory(at: conversationsDir, withIntermediateDirectories: true)
+                self.defaultStorage = SqliteConversationStorage(baseDir: ConversationFile(path: conversationsDir.path))
+            }
         }
+    }
+
+    /// Associates a specific `SqliteConversationStorage` instance with `conversationId`
+    /// (ensures isolated test stores write to their own SQLite DB rather than the default app DB).
+    func bindStorage(_ storage: SqliteConversationStorage, for conversationId: String?) {
+        guard let key = normalizedKey(conversationId) else { return }
+        if storageByConversation[key] !== storage {
+            storageByConversation[key] = storage
+            loadedFromSQLite.remove(key)
+        }
+    }
+
+    // MARK: - SQLite Hydration & One-Time Sidecar Migration (§3.1)
+
+    /// Loads episodes, timestamps, and hot-window message seqs from SQLite for `conversationId`.
+    /// If SQLite has no episodes yet and a legacy `conversation-episodes/{id}.json` sidecar exists,
+    /// performs a one-time idempotent import into SQLite and renames the sidecar to `.imported` (never deletes it).
+    func loadIfNeeded(
+        conversationId: String?,
+        storage overrideStorage: SqliteConversationStorage? = nil,
+        windowStartSeq: Int64? = nil
+    ) async {
+        guard let key = normalizedKey(conversationId),
+              let uuid = parseUuid(key) else { return }
+        if let overrideStorage {
+            bindStorage(overrideStorage, for: key)
+        }
+        guard let targetStorage = resolvedStorage(for: key) else { return }
+
+        if loadedFromSQLite.contains(key) {
+            if let windowStartSeq {
+                await refreshMessageSeqs(
+                    for: key,
+                    uuid: uuid,
+                    storage: targetStorage,
+                    fromSeq: max(0, windowStartSeq)
+                )
+            }
+            return
+        }
+
+        if let existingTask = inFlightLoads[key] {
+            await existingTask.value
+            return
+        }
+
+        let sidecarDirectory = legacySidecarDirectoryURL
+        let loadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.inFlightLoads[key] = nil }
+            await self.performSQLiteLoad(
+                key: key,
+                uuid: uuid,
+                storage: targetStorage,
+                sidecarDirectory: sidecarDirectory,
+                windowStartSeq: windowStartSeq
+            )
+        }
+        inFlightLoads[key] = loadTask
+        await loadTask.value
+    }
+
+    /// Refreshes cached `messageId -> seq` entries for `conversationId` from SQLite (e.g., after persisting or reloading a window).
+    func syncMessageSeqs(
+        for conversationId: String?,
+        storage overrideStorage: SqliteConversationStorage? = nil,
+        fromSeq: Int64 = 0
+    ) async {
+        guard let key = normalizedKey(conversationId),
+              let uuid = parseUuid(key) else { return }
+        if let overrideStorage {
+            bindStorage(overrideStorage, for: key)
+        }
+        guard let targetStorage = resolvedStorage(for: key) else { return }
+        await refreshMessageSeqs(for: key, uuid: uuid, storage: targetStorage, fromSeq: max(0, fromSeq))
     }
 
     // MARK: - Querying Episodes & Active Window Boundaries
 
     func episodes(for conversationId: String?) -> [ChatEpisodeRecord] {
         guard let key = normalizedKey(conversationId) else { return [] }
+        scheduleBackgroundHydrationIfNeeded(for: key)
         return ledger(for: key).episodes
     }
 
@@ -38,33 +130,26 @@ final class ChatEpisodeStore {
         return episodes(for: conversationId).first { $0.id.lowercased() == target }
     }
 
-    /// Resolves the anchor message ID of the latest sealed Episode that still exists in `messages`.
-    /// If the user deleted the exact `afterMessageId` bubble, falls back to the last surviving message ID of that Episode.
+    /// Resolves the anchor message ID of the latest sealed Episode in `messages` using `seq > end_seq` (§3.1).
+    /// Even if the exact boundary message (`afterMessageId` / `endMessageId`) was deleted and `messageIds` is empty,
+    /// any surviving message with `seq <= lastEpisode.endSeq` keeps the hot zone boundary intact.
     func activeBoundaryMessageId(for conversationId: String?, in messages: [UIMessage]) -> String? {
         guard let key = normalizedKey(conversationId), !messages.isEmpty else { return nil }
-        let storedEpisodes = ledger(for: key).episodes
-        guard !storedEpisodes.isEmpty else { return nil }
-
-        let existingIds = Set(messages.map(ChatMessageProjector.messageId(for:)))
-        for episode in storedEpisodes.reversed() {
-            if existingIds.contains(episode.afterMessageId) {
-                return episode.afterMessageId
-            }
-            if let fallback = episode.messageIds.reversed().first(where: { existingIds.contains($0) }) {
-                return fallback
-            }
+        let nonSystem = messages.filter {
+            $0.role != MessageRole.system && !IOSOrchestrationConfigurationCodec.isOrchestrationConfigurationMessage($0)
         }
-        return nil
+        guard let anchorIndex = activeBoundaryIndex(for: key, in: nonSystem) else { return nil }
+        return ChatMessageProjector.messageId(for: nonSystem[anchorIndex])
     }
 
-    /// Returns non-system messages strictly after the latest valid Episode boundary.
+    /// Returns non-system messages strictly after the latest valid Episode boundary (`seq > end_seq`).
     func unsealedNonSystemMessages(for conversationId: String?, in messages: [UIMessage]) -> [UIMessage] {
         let nonSystem = messages.filter {
             $0.role != MessageRole.system && !IOSOrchestrationConfigurationCodec.isOrchestrationConfigurationMessage($0)
         }
         guard !nonSystem.isEmpty else { return [] }
-        guard let anchorId = activeBoundaryMessageId(for: conversationId, in: nonSystem),
-              let anchorIndex = nonSystem.lastIndex(where: { ChatMessageProjector.messageId(for: $0) == anchorId }) else {
+        guard let key = normalizedKey(conversationId),
+              let anchorIndex = activeBoundaryIndex(for: key, in: nonSystem) else {
             return nonSystem
         }
         let nextIndex = nonSystem.index(after: anchorIndex)
@@ -80,7 +165,7 @@ final class ChatEpisodeStore {
         return unsealedVisible.isEmpty
     }
 
-    // MARK: - Timestamp Tracking & 3-Hour Gap Detection
+    // MARK: - Timestamp Tracking (No 600-entry Cap, Backed by SQLite `message_timestamps`)
 
     func recordMessageTimestamp(
         conversationId: String?,
@@ -91,12 +176,17 @@ final class ChatEpisodeStore {
         var current = ledger(for: key)
         guard current.messageTimestampsMillis[messageId] != timestampMillis else { return }
         current.messageTimestampsMillis[messageId] = timestampMillis
-        // Cap timestamp map size so multi-month streams remain tiny on disk.
-        if current.messageTimestampsMillis.count > 600 {
-            let sorted = current.messageTimestampsMillis.sorted { $0.value > $1.value }.prefix(400)
-            current.messageTimestampsMillis = Dictionary(uniqueKeysWithValues: sorted.map { ($0.key, $0.value) })
+        cache[key] = current
+
+        guard let targetStorage = resolvedStorage(for: key),
+              let uuid = parseUuid(key) else { return }
+        enqueueWrite {
+            try? await targetStorage.recordMessageTimestamp(
+                conversationId: uuid,
+                messageId: messageId,
+                timestampMillis: timestampMillis
+            )
         }
-        saveLedger(current)
     }
 
     func resolvedTimestampMillis(for message: UIMessage, conversationId: String?) -> Int64? {
@@ -111,6 +201,54 @@ final class ChatEpisodeStore {
             return millis
         }
         return ChatEpisodeTextNormalizer.epochMillis(from: message.createdAt)
+    }
+
+    // MARK: - Auto-Seal Rule Evaluation (§3.2)
+
+    /// Evaluates automatic seal conditions for an incoming turn in priority order:
+    /// 1. `crossDay` (ordinary conversations only: local date changed AND elapsed gap >= 30m)
+    /// 2. `idleTimeout` (ordinary conversations only: elapsed gap > 3h)
+    /// 3. `turnThreshold` (ALL conversations including dedicated & execution lines: effective turns >= 40)
+    /// 4. `tokenThreshold` (ALL conversations: estimated hot-zone tokens >= min(24k, compactionTrigger * 0.6))
+    func evaluateAutoSealReason(
+        conversationId: String?,
+        existingMessages: [UIMessage],
+        incomingMillis: Int64,
+        exemptFromTimeSplits: Bool,
+        tokenThreshold: Int?,
+        calendar: Calendar = .current
+    ) -> ChatEpisodeSealReason? {
+        guard let key = normalizedKey(conversationId) else { return nil }
+        let activeSlice = unsealedNonSystemMessages(for: key, in: existingMessages)
+        let visibleSlice = activeSlice.filter(ChatMessageProjector.isVisibleInTimeline)
+        guard let lastActiveMessage = visibleSlice.last else { return nil }
+
+        if !exemptFromTimeSplits,
+           let lastMillis = resolvedTimestampMillis(for: lastActiveMessage, conversationId: key) {
+            let elapsedMillis = incomingMillis - lastMillis
+            if elapsedMillis >= ChatEpisodeConstants.crossDayMinGapMillis {
+                let lastDate = Date(timeIntervalSince1970: Double(lastMillis) / 1_000.0)
+                let incomingDate = Date(timeIntervalSince1970: Double(incomingMillis) / 1_000.0)
+                if !calendar.isDate(lastDate, inSameDayAs: incomingDate) {
+                    return .crossDay
+                }
+            }
+            if elapsedMillis > ChatEpisodeConstants.idleTimeoutMillis {
+                return .idleTimeout
+            }
+        }
+
+        if Self.countEffectiveTurns(in: activeSlice) >= ChatEpisodeConstants.turnThreshold {
+            return .turnThreshold
+        }
+
+        if let tokenThreshold,
+           tokenThreshold > 0,
+           IOSContextCompactionCoordinator.estimatedTokensForRequest(activeSlice) >= tokenThreshold {
+            return .tokenThreshold
+        }
+
+        return nil
     }
 
     /// Checks whether the incoming user message arrives strictly more than 3 hours (`> 10800s`) after
@@ -149,55 +287,240 @@ final class ChatEpisodeStore {
         conversationId: String?,
         messages: [UIMessage],
         reason: ChatEpisodeSealReason,
-        nowMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1_000.0)
+        nowMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1_000.0),
+        isExecutionLine: Bool = false,
+        storage overrideStorage: SqliteConversationStorage? = nil
     ) -> ChatEpisodeRecord? {
         guard let key = normalizedKey(conversationId) else { return nil }
+        if let overrideStorage {
+            bindStorage(overrideStorage, for: key)
+        }
         let activeSlice = unsealedNonSystemMessages(for: key, in: messages)
-        let visibleSlice = activeSlice.filter(ChatMessageProjector.isVisibleInTimeline)
-        guard let firstVisible = visibleSlice.first,
-              let lastVisible = visibleSlice.last else {
+        return sealSlice(
+            conversationKey: key,
+            allMessages: messages,
+            slice: activeSlice,
+            reason: reason,
+            nowMillis: nowMillis,
+            isExecutionLine: isExecutionLine
+        )
+    }
+
+    /// One-shot silent legacy backfill for in-memory hot zones with `> 400` unsealed nodes (§3.2).
+    /// Archives everything strictly before the last 40 effective turns into a single deterministic Episode
+    /// with `distillationStatus = .skippedShort`. Never triggers more than once per conversation.
+    @discardableResult
+    func sealLegacyBackfillIfNeeded(
+        conversationId: String?,
+        messages: [UIMessage],
+        nowMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1_000.0),
+        storage overrideStorage: SqliteConversationStorage? = nil
+    ) -> ChatEpisodeRecord? {
+        guard let key = normalizedKey(conversationId) else { return nil }
+        if let overrideStorage {
+            bindStorage(overrideStorage, for: key)
+        }
+        let current = ledger(for: key)
+        guard !current.episodes.contains(where: { $0.sealReason == .legacyBackfill }) else {
+            return nil
+        }
+        let activeSlice = unsealedNonSystemMessages(for: key, in: messages)
+        guard activeSlice.count > ChatEpisodeConstants.legacyBackfillNodeThreshold,
+              let splitIndex = Self.legacyBackfillSplitIndex(
+                in: activeSlice,
+                keepRecentTurns: ChatEpisodeConstants.legacyBackfillKeepRecentTurns
+              ) else {
+            return nil
+        }
+        let prefixSlice = Array(activeSlice[..<splitIndex])
+        return sealSlice(
+            conversationKey: key,
+            allMessages: messages,
+            slice: prefixSlice,
+            reason: .legacyBackfill,
+            nowMillis: nowMillis,
+            isExecutionLine: false
+        )
+    }
+
+    /// SQLite-aware one-shot silent legacy backfill when opening a large legacy conversation whose
+    /// in-memory hot window was capped at 400 nodes by `loadHotWindow` (`hasOlder == true`).
+    @discardableResult
+    func sealLegacyBackfillFromStorageIfNeeded(
+        conversationId: String?,
+        hotWindowMessages: [UIMessage],
+        windowStartSeq: Int64,
+        hasOlder: Bool,
+        storage overrideStorage: SqliteConversationStorage? = nil,
+        nowMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1_000.0)
+    ) async -> ChatEpisodeRecord? {
+        guard let key = normalizedKey(conversationId),
+              let uuid = parseUuid(key) else { return nil }
+        if let overrideStorage {
+            bindStorage(overrideStorage, for: key)
+        }
+        await loadIfNeeded(conversationId: key, storage: overrideStorage, windowStartSeq: windowStartSeq)
+        let current = ledger(for: key)
+        guard !current.episodes.contains(where: { $0.sealReason == .legacyBackfill }) else {
             return nil
         }
 
-        var current = ledger(for: key)
-        let afterId = ChatMessageProjector.messageId(for: lastVisible)
-        if current.episodes.last?.afterMessageId == afterId {
+        // Case 1: In-memory active slice itself already exceeds 400 nodes.
+        let activeInMemory = unsealedNonSystemMessages(for: key, in: hotWindowMessages)
+        if activeInMemory.count > ChatEpisodeConstants.legacyBackfillNodeThreshold {
+            return sealLegacyBackfillIfNeeded(
+                conversationId: key,
+                messages: hotWindowMessages,
+                nowMillis: nowMillis,
+                storage: overrideStorage
+            )
+        }
+
+        // Case 2: Hot window was capped at <= 400 nodes (e.g. `loadHotWindow` default `minTail = 80`),
+        // yet unsealed nodes extend before `windowStartSeq`. Verify total unsealed count strictly exceeds 400.
+        let lastEndSeq = current.episodes.last?.endSeq
+        let hasUnsealedBeforeWindow = hasOlder && (
+            lastEndSeq == nil
+                || lastEndSeq == Int64.min
+                || (windowStartSeq != Int64.min && windowStartSeq > lastEndSeq!)
+        )
+        guard hasUnsealedBeforeWindow,
+              windowStartSeq != Int64.min,
+              let targetStorage = resolvedStorage(for: key) else {
             return nil
         }
 
-        let ordinal = max(current.nextOrdinal, (current.episodes.map(\.ordinal).max() ?? 0) + 1)
+        let minUnsealedSeq: Int64 = (lastEndSeq != nil && lastEndSeq != Int64.min) ? (lastEndSeq! + 1) : 0
+        guard minUnsealedSeq < windowStartSeq else { return nil }
+
+        // Confirm total unsealed nodes (before-window + in-window) strictly exceeds `legacyBackfillNodeThreshold` (400).
+        let neededBeforeWindow = max(1, ChatEpisodeConstants.legacyBackfillNodeThreshold + 1 - activeInMemory.count)
+        let beforeThresholdPairs = (try? await targetStorage.nodesInSeqRange(
+            id: uuid,
+            fromSeq: minUnsealedSeq,
+            toSeq: windowStartSeq - 1,
+            limit: Int32(neededBeforeWindow)
+        )) ?? []
+        guard beforeThresholdPairs.count >= neededBeforeWindow,
+              let firstPair = beforeThresholdPairs.first,
+              let firstNode = firstPair.second,
+              let firstSeq = firstPair.first?.int64Value,
+              let firstMsg = Self.selectedMessage(from: firstNode) else {
+            return nil
+        }
+
+        // Determine the exact cut message right before the trailing 40 effective turns.
+        let lastVisible: UIMessage
+        let tailSampleForDigest: [UIMessage]
+        let observedPrefixTurns: Int
+        if let splitIndex = Self.legacyBackfillSplitIndex(
+            in: activeInMemory,
+            keepRecentTurns: ChatEpisodeConstants.legacyBackfillKeepRecentTurns
+        ),
+           let cutVisible = activeInMemory[..<splitIndex].filter(ChatMessageProjector.isVisibleInTimeline).last {
+            lastVisible = cutVisible
+            tailSampleForDigest = Array(activeInMemory[..<splitIndex].filter(ChatMessageProjector.isVisibleInTimeline).suffix(24))
+            observedPrefixTurns = Self.countEffectiveTurns(in: Array(activeInMemory[..<splitIndex]))
+        } else {
+            // `activeInMemory` holds <= 40 trailing turns (e.g. `minTail = 80` nodes == 40 turns).
+            // Pull a bounded slice just before `windowStartSeq` to either cut right at `windowStartSeq - 1`
+            // or find the exact 40-turn boundary if `activeInMemory` had < 40 effective turns.
+            let activeTurns = Self.countEffectiveTurns(in: activeInMemory)
+            let olderPageLimit: Int32 = activeTurns >= ChatEpisodeConstants.legacyBackfillKeepRecentTurns ? 24 : 160
+            let olderPage = try? await targetStorage.loadOlderNodes(
+                id: uuid,
+                beforeSeq: windowStartSeq,
+                limit: olderPageLimit
+            )
+            let olderMessages = (olderPage?.nodes ?? []).compactMap(Self.selectedMessage(from:)).filter {
+                $0.role != MessageRole.system && !IOSOrchestrationConfigurationCodec.isOrchestrationConfigurationMessage($0)
+            }
+            let olderVisible = olderMessages.filter(ChatMessageProjector.isVisibleInTimeline)
+            if activeTurns >= ChatEpisodeConstants.legacyBackfillKeepRecentTurns,
+               let boundaryMsg = olderVisible.last {
+                lastVisible = boundaryMsg
+                tailSampleForDigest = Array(olderVisible.suffix(24))
+                observedPrefixTurns = max(Self.countEffectiveTurns(in: olderMessages), 1)
+            } else {
+                let combinedTail = olderMessages + activeInMemory
+                if let combinedSplit = Self.legacyBackfillSplitIndex(
+                    in: combinedTail,
+                    keepRecentTurns: ChatEpisodeConstants.legacyBackfillKeepRecentTurns
+                ),
+                   let boundaryMsg = combinedTail[..<combinedSplit].filter(ChatMessageProjector.isVisibleInTimeline).last {
+                    lastVisible = boundaryMsg
+                    tailSampleForDigest = Array(combinedTail[..<combinedSplit].filter(ChatMessageProjector.isVisibleInTimeline).suffix(24))
+                    observedPrefixTurns = max(Self.countEffectiveTurns(in: Array(combinedTail[..<combinedSplit])), 1)
+                } else if let boundaryMsg = olderVisible.last {
+                    lastVisible = boundaryMsg
+                    tailSampleForDigest = Array(olderVisible.suffix(24))
+                    observedPrefixTurns = max(Self.countEffectiveTurns(in: olderMessages), 1)
+                } else {
+                    return nil
+                }
+            }
+        }
+
+        let endMessageId = ChatMessageProjector.messageId(for: lastVisible)
+        let endPairs = (try? await targetStorage.fetchNodesByMessageId(id: uuid, messageIds: [endMessageId])) ?? []
+        guard let endPair = endPairs.first,
+              let endNode = endPair.second,
+              let endSeq = endPair.first?.int64Value,
+              endSeq >= firstSeq else {
+            return nil
+        }
+
+        // Re-check idempotency after async awaits.
+        var latestLedger = ledger(for: key)
+        guard !latestLedger.episodes.contains(where: { $0.sealReason == .legacyBackfill }) else {
+            return nil
+        }
+
+        let ordinal = max(latestLedger.nextOrdinal, (latestLedger.episodes.map(\.ordinal).max() ?? 0) + 1)
         let episodeId = ChatEpisodeRecord.formatEpisodeId(ordinal: ordinal)
-        let messageIds = activeSlice.map(ChatMessageProjector.messageId(for:))
-        let turns = Self.countEffectiveTurns(in: activeSlice)
-        let startedAt = resolvedTimestampMillis(for: firstVisible, conversationId: key) ?? nowMillis
+        let digestSample = [firstMsg] + tailSampleForDigest
+        let digest = ChatEpisodeSummarizer.buildDeterministicDigest(from: digestSample)
+        let startedAt = resolvedTimestampMillis(for: firstMsg, conversationId: key) ?? nowMillis
         let lastMessageTime = resolvedTimestampMillis(for: lastVisible, conversationId: key) ?? nowMillis
         let sealedAt = max(lastMessageTime, nowMillis)
-        let digest = ChatEpisodeSummarizer.buildDeterministicDigest(from: activeSlice)
-        let status: ChatEpisodeDistillationStatus = turns >= ChatEpisodeConstants.minTurnsForBackgroundDistillation
-            ? .pending
-            : .skippedShort
+        let startMessageId = ChatMessageProjector.messageId(for: firstMsg)
 
         let record = ChatEpisodeRecord(
             id: episodeId,
             conversationId: key,
             ordinal: ordinal,
-            afterMessageId: afterId,
-            startMessageId: ChatMessageProjector.messageId(for: firstVisible),
-            endMessageId: afterId,
-            messageIds: messageIds,
-            turnCount: turns,
+            afterMessageId: endMessageId,
+            startNodeId: firstNode.id.toHexDashString().lowercased(),
+            endNodeId: endNode.id.toHexDashString().lowercased(),
+            startSeq: firstSeq,
+            endSeq: endSeq,
+            startMessageId: startMessageId,
+            endMessageId: endMessageId,
+            messageIds: [],
+            turnCount: max(observedPrefixTurns, 1),
             startedAtMillis: startedAt,
             sealedAtMillis: sealedAt,
-            sealReason: reason,
+            sealReason: .legacyBackfill,
             title: digest.title,
             summary: digest.summary,
-            distillationStatus: status
+            distillationStatus: .skippedShort
         )
 
-        current.nextOrdinal = ordinal + 1
-        current.episodes.append(record)
+        latestLedger.nextOrdinal = ordinal + 1
+        latestLedger.episodes.append(record)
+        cache[key] = latestLedger
+        var seqMap = messageSeqByConversation[key] ?? [:]
+        seqMap[startMessageId] = firstSeq
+        seqMap[endMessageId] = endSeq
+        messageSeqByConversation[key] = seqMap
+        await refreshMessageSeqs(for: key, uuid: uuid, storage: targetStorage, fromSeq: max(0, windowStartSeq))
         mutationRevision &+= 1
-        saveLedger(current)
+
+        if let row = record.toEpisodeRow(conversationUuid: uuid) {
+            enqueueWrite {
+                try? await targetStorage.insertEpisode(row: row)
+            }
+        }
         return record
     }
 
@@ -228,33 +551,56 @@ final class ChatEpisodeStore {
         updated.distillationStatus = status
         guard updated != current.episodes[index] else { return }
         current.episodes[index] = updated
+        cache[key] = current
         mutationRevision &+= 1
-        saveLedger(current)
+
+        guard let targetStorage = resolvedStorage(for: key),
+              let uuid = parseUuid(key) else { return }
+        let finalTitle = updated.title
+        let finalSummary = updated.summary
+        let finalStatus = updated.distillationStatus.rawValue
+        enqueueWrite {
+            try? await targetStorage.updateEpisodeDigest(
+                conversationId: uuid,
+                episodeId: episodeId,
+                title: finalTitle,
+                summary: finalSummary,
+                distillationStatus: finalStatus
+            )
+        }
     }
 
-    // MARK: - Timeline Boundary Projection
+    // MARK: - Timeline Boundary Projection (§3.1 & §3.4)
 
     func timelineBoundaries(conversationId: KotlinUuid?, messages: [UIMessage]) -> [ChatContextCompactBoundary] {
         timelineBoundaries(conversationId: conversationId?.toHexDashString(), messages: messages)
     }
 
-    func timelineBoundaries(conversationId: String?, messages: [UIMessage]) -> [ChatContextCompactBoundary] {
+    func timelineBoundaries(
+        conversationId: String?,
+        messages: [UIMessage],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [ChatContextCompactBoundary] {
         guard let key = normalizedKey(conversationId), !messages.isEmpty else { return [] }
+        scheduleBackgroundHydrationIfNeeded(for: key)
         let stored = ledger(for: key).episodes
         guard !stored.isEmpty else { return [] }
 
         let existingIds = Set(messages.map(ChatMessageProjector.messageId(for:)))
+        let seqMap = messageSeqByConversation[key] ?? [:]
         var seenAnchors = Set<String>()
         var boundaries: [ChatContextCompactBoundary] = []
 
         for episode in stored {
-            let resolvedAnchor: String?
-            if existingIds.contains(episode.afterMessageId) {
-                resolvedAnchor = episode.afterMessageId
-            } else {
-                resolvedAnchor = episode.messageIds.reversed().first { existingIds.contains($0) }
+            guard let anchor = resolveWindowAnchorMessageId(
+                for: episode,
+                in: messages,
+                existingIds: existingIds,
+                seqMap: seqMap
+            ), seenAnchors.insert(anchor).inserted else {
+                continue
             }
-            guard let anchor = resolvedAnchor, seenAnchors.insert(anchor).inserted else { continue }
             boundaries.append(
                 ChatContextCompactBoundary(
                     id: "episode-\(episode.id)",
@@ -264,7 +610,11 @@ final class ChatEpisodeStore {
                         status: .completed,
                         summary: episode.summary,
                         updatedAt: Date(timeIntervalSince1970: Double(episode.sealedAtMillis) / 1_000.0),
-                        customCompletedTitle: episode.sealReason.timelineDividerTitle
+                        customCompletedTitle: episode.sealReason.timelineDividerTitle(
+                            sealedAtMillis: episode.sealedAtMillis,
+                            now: now,
+                            calendar: calendar
+                        )
                     ),
                     isEpisodeBoundary: true
                 )
@@ -273,35 +623,102 @@ final class ChatEpisodeStore {
         return boundaries
     }
 
-    // MARK: - Cleanup & Persistence
+    // MARK: - Proactive Insight Signal Notification (Zero-Dependency Bridge)
+
+    /// Emits `app.amber.ios.proactive.episodeSealed` for normal conversations when a non-`legacyBackfill`,
+    /// non-execution-line Episode seals. Does not reference `ProactiveInsightSignalBridge` directly so
+    /// parallel branches compile independently with zero coupling.
+    func postProactiveEpisodeSealedNotificationIfNeeded(
+        episode: ChatEpisodeRecord,
+        isExecutionLine: Bool,
+        notificationCenter: NotificationCenter = .default
+    ) {
+        guard !isExecutionLine, episode.sealReason != .legacyBackfill else { return }
+        let safeConvPrefix = String(episode.conversationId.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }.prefix(16))
+        let candidateId = String("fu_ep_\(safeConvPrefix)_\(episode.id)".prefix(64))
+        let windowStartMs = episode.sealedAtMillis > 0
+            ? episode.sealedAtMillis
+            : Int64((Date().timeIntervalSince1970 * 1_000).rounded())
+        let windowEndMs = windowStartMs + ChatEpisodeConstants.proactiveFollowupWindowMillis
+        let candidateDict: [String: Any] = [
+            "id": candidateId,
+            "kind": "open_question",
+            "subject": episode.title,
+            "contextHint": episode.summary,
+            "windowStartMs": windowStartMs,
+            "windowEndMs": windowEndMs,
+            "needsWebCheck": false,
+            "sourceEpisodeId": episode.id
+        ]
+        notificationCenter.post(
+            name: ChatEpisodeConstants.proactiveEpisodeSealedNotificationName,
+            object: nil,
+            userInfo: [
+                "conversationId": episode.conversationId,
+                "episodeId": episode.id,
+                "title": episode.title,
+                "summary": episode.summary,
+                "sealReason": episode.sealReason.rawValue,
+                "turnCount": episode.turnCount,
+                "startedAtMillis": episode.startedAtMillis,
+                "sealedAtMillis": episode.sealedAtMillis,
+                "candidates": [candidateDict]
+            ]
+        )
+    }
+
+    // MARK: - Cleanup & Testing Hooks
 
     func remove(conversationIds: [String]) {
         let keys = conversationIds.compactMap(normalizedKey)
         guard !keys.isEmpty else { return }
+        var deletions: [(SqliteConversationStorage, KotlinUuid)] = []
         for key in keys {
+            let targetStorage = resolvedStorage(for: key)
             cache[key] = nil
-            loadedConversationIds.remove(key)
+            messageSeqByConversation[key] = nil
+            loadedFromSQLite.remove(key)
+            inFlightLoads[key]?.cancel()
+            inFlightLoads[key] = nil
+            storageByConversation[key] = nil
+            if let targetStorage, let uuid = parseUuid(key) {
+                deletions.append((targetStorage, uuid))
+            }
         }
         mutationRevision &+= 1
-        let directory = baseDirectoryURL
-        let fileURLs = keys.map { Self.fileURL(for: $0, in: directory) }
-        ioQueue.async {
-            for url in fileURLs {
-                try? FileManager.default.removeItem(at: url)
+
+        guard !deletions.isEmpty else { return }
+        enqueueWrite {
+            for (storage, uuid) in deletions {
+                try? await storage.deleteEpisodes(id: uuid)
             }
         }
     }
 
-    /// Waits for any pending background disk writes to complete (used in deterministic unit tests).
+    /// Waits for any pending async SQLite writes and loads to complete (used in deterministic unit tests).
     func flushPendingWritesForTesting() async {
-        await withCheckedContinuation { continuation in
-            ioQueue.async {
-                continuation.resume()
+        while true {
+            let loads = Array(inFlightLoads.values)
+            let write = pendingWriteTask
+            if loads.isEmpty && write == nil {
+                break
+            }
+            for task in loads {
+                await task.value
+            }
+            if let write {
+                await write.value
+                if pendingWriteTask == write {
+                    pendingWriteTask = nil
+                }
+            }
+            if inFlightLoads.isEmpty && pendingWriteTask == nil {
+                break
             }
         }
     }
 
-    // MARK: - Effective Q&A Turn Counting
+    // MARK: - Effective Q&A Turn Counting & Legacy Backfill Split
 
     /// Counts substantive user -> assistant exchanges within an Episode slice.
     static func countEffectiveTurns(in messages: [UIMessage]) -> Int {
@@ -334,6 +751,46 @@ final class ChatEpisodeStore {
         return completedTurns
     }
 
+    /// Finds the index separating the archived legacy prefix from the trailing `keepRecentTurns` effective turns.
+    static func legacyBackfillSplitIndex(
+        in nonSystemMessages: [UIMessage],
+        keepRecentTurns: Int = ChatEpisodeConstants.legacyBackfillKeepRecentTurns
+    ) -> Int? {
+        guard nonSystemMessages.count > 1 else { return nil }
+        var currentTurnStartIndex: Int?
+        var completedTurnStarts: [Int] = []
+
+        for (idx, message) in nonSystemMessages.enumerated() {
+            if message.role == MessageRole.system
+                || IOSOrchestrationConfigurationCodec.isOrchestrationConfigurationMessage(message) {
+                continue
+            }
+            if message.role == MessageRole.user {
+                if ChatMessageProjector.isSubAgentResult(message) { continue }
+                if IosMailboxMessageBridge.shared.kind(message: message) == "MESSAGE" { continue }
+                if hasMeaningfulUserContent(message), currentTurnStartIndex == nil {
+                    currentTurnStartIndex = idx
+                }
+            } else if message.role == MessageRole.assistant, let turnStart = currentTurnStartIndex {
+                if hasMeaningfulAssistantContent(message) {
+                    completedTurnStarts.append(turnStart)
+                    currentTurnStartIndex = nil
+                }
+            }
+        }
+
+        if completedTurnStarts.count > keepRecentTurns {
+            let cutIndex = completedTurnStarts[completedTurnStarts.count - keepRecentTurns]
+            return cutIndex > 0 ? cutIndex : nil
+        }
+
+        // Fallback for >400-node streams with fewer than `keepRecentTurns` formal Q&A pairs.
+        if nonSystemMessages.count > ChatEpisodeConstants.legacyBackfillFallbackKeepNodes {
+            return nonSystemMessages.count - ChatEpisodeConstants.legacyBackfillFallbackKeepNodes
+        }
+        return nil
+    }
+
     private static func hasMeaningfulUserContent(_ message: UIMessage) -> Bool {
         if !message.toText().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return true
@@ -360,7 +817,448 @@ final class ChatEpisodeStore {
         return false
     }
 
-    // MARK: - Internal Storage Helpers
+    // MARK: - Internal Sealing, Boundary & SQLite Helpers
+
+    private func sealSlice(
+        conversationKey key: String,
+        allMessages: [UIMessage],
+        slice: [UIMessage],
+        reason: ChatEpisodeSealReason,
+        nowMillis: Int64,
+        isExecutionLine: Bool
+    ) -> ChatEpisodeRecord? {
+        let visibleSlice = slice.filter(ChatMessageProjector.isVisibleInTimeline)
+        guard let firstVisible = visibleSlice.first,
+              let lastVisible = visibleSlice.last else {
+            return nil
+        }
+
+        var current = ledger(for: key)
+        let startMessageId = ChatMessageProjector.messageId(for: firstVisible)
+        let afterId = ChatMessageProjector.messageId(for: lastVisible)
+        if current.episodes.last?.afterMessageId == afterId {
+            return nil
+        }
+
+        // Ensure every message in `allMessages` has a monotonic seq in memory so subsequent
+        // seq-based boundary checks work immediately even before SQLite round-trips finish.
+        ensureMonotonicInMemorySeqs(for: key, messages: allMessages)
+        let seqMap = messageSeqByConversation[key] ?? [:]
+        let startSeq = seqMap[startMessageId] ?? 0
+        let endSeq = max(startSeq, seqMap[afterId] ?? startSeq)
+
+        let ordinal = max(current.nextOrdinal, (current.episodes.map(\.ordinal).max() ?? 0) + 1)
+        let episodeId = ChatEpisodeRecord.formatEpisodeId(ordinal: ordinal)
+        let messageIds = slice.map(ChatMessageProjector.messageId(for:))
+        let turns = Self.countEffectiveTurns(in: slice)
+        let startedAt = resolvedTimestampMillis(for: firstVisible, conversationId: key) ?? nowMillis
+        let lastMessageTime = resolvedTimestampMillis(for: lastVisible, conversationId: key) ?? nowMillis
+        let sealedAt = max(lastMessageTime, nowMillis)
+        let digest = ChatEpisodeSummarizer.buildDeterministicDigest(from: slice)
+        let eligibleForDistillation = !isExecutionLine
+            && reason.allowsBackgroundDistillation
+            && turns >= ChatEpisodeConstants.minTurnsForBackgroundDistillation
+        let status: ChatEpisodeDistillationStatus = eligibleForDistillation ? .pending : .skippedShort
+
+        let record = ChatEpisodeRecord(
+            id: episodeId,
+            conversationId: key,
+            ordinal: ordinal,
+            afterMessageId: afterId,
+            startNodeId: startMessageId.lowercased(),
+            endNodeId: afterId.lowercased(),
+            startSeq: startSeq,
+            endSeq: endSeq,
+            startMessageId: startMessageId,
+            endMessageId: afterId,
+            messageIds: messageIds,
+            turnCount: turns,
+            startedAtMillis: startedAt,
+            sealedAtMillis: sealedAt,
+            sealReason: reason,
+            title: digest.title,
+            summary: digest.summary,
+            distillationStatus: status
+        )
+
+        current.nextOrdinal = ordinal + 1
+        current.episodes.append(record)
+        cache[key] = current
+        mutationRevision &+= 1
+
+        if let targetStorage = resolvedStorage(for: key),
+           let uuid = parseUuid(key) {
+            enqueueWrite { [weak self] in
+                await self?.persistSealedEpisodeToSQLite(
+                    record: record,
+                    conversationKey: key,
+                    conversationUuid: uuid,
+                    storage: targetStorage
+                )
+            }
+        }
+        return record
+    }
+
+    private func persistSealedEpisodeToSQLite(
+        record: ChatEpisodeRecord,
+        conversationKey key: String,
+        conversationUuid uuid: KotlinUuid,
+        storage: SqliteConversationStorage
+    ) async {
+        var resolvedRecord = record
+        // Resolve authoritative SQLite node IDs and seqs when messages are already persisted.
+        if let fetched = try? await storage.fetchNodesByMessageId(
+            id: uuid,
+            messageIds: [record.startMessageId, record.endMessageId]
+        ), !fetched.isEmpty {
+            let lookup = Self.nodeLookupByMessageId(from: fetched)
+            let startHit = lookup[record.startMessageId.lowercased()]
+            let endHit = lookup[record.endMessageId.lowercased()]
+            if let startHit {
+                resolvedRecord.startNodeId = startHit.nodeId.toHexDashString().lowercased()
+                resolvedRecord.startSeq = startHit.seq
+            }
+            if let endHit {
+                resolvedRecord.endNodeId = endHit.nodeId.toHexDashString().lowercased()
+                resolvedRecord.endSeq = endHit.seq
+            }
+            if resolvedRecord.startSeq != Int64.min && resolvedRecord.endSeq != Int64.min
+                && resolvedRecord.endSeq < resolvedRecord.startSeq {
+                resolvedRecord.startSeq = resolvedRecord.endSeq
+            }
+
+            // Sync authoritative seqs back into `@MainActor` cache.
+            if var current = cache[key],
+               let idx = current.episodes.firstIndex(where: { $0.id == record.id }) {
+                current.episodes[idx].startNodeId = resolvedRecord.startNodeId
+                current.episodes[idx].endNodeId = resolvedRecord.endNodeId
+                current.episodes[idx].startSeq = resolvedRecord.startSeq
+                current.episodes[idx].endSeq = resolvedRecord.endSeq
+                cache[key] = current
+            }
+            var seqMap = messageSeqByConversation[key] ?? [:]
+            for pair in fetched {
+                guard let seq = pair.first?.int64Value, let node = pair.second else { continue }
+                for msg in node.messages {
+                    seqMap[ChatMessageProjector.messageId(for: msg)] = seq
+                }
+            }
+            messageSeqByConversation[key] = seqMap
+        }
+
+        guard let row = resolvedRecord.toEpisodeRow(conversationUuid: uuid) else { return }
+        do {
+            try await storage.insertEpisode(row: row)
+        } catch {
+            NSLog("[AmberEpisode] Failed to persist episode %@ for %@: %@", record.id, key, error.localizedDescription)
+        }
+    }
+
+    private func performSQLiteLoad(
+        key: String,
+        uuid: KotlinUuid,
+        storage: SqliteConversationStorage,
+        sidecarDirectory: URL,
+        windowStartSeq: Int64?
+    ) async {
+        var dbRows = (try? await storage.episodes(id: uuid)) ?? []
+        var dbTimestamps = (try? await storage.allTimestamps(id: uuid)) ?? [:]
+
+        // One-time idempotent legacy sidecar import (§3.1):
+        // Only runs when SQLite has no episodes for this conversation and the legacy JSON exists.
+        if dbRows.isEmpty {
+            let sidecarURL = Self.fileURL(for: key, in: sidecarDirectory)
+            if FileManager.default.fileExists(atPath: sidecarURL.path) {
+                let importedAny = await importLegacySidecarIfPresent(
+                    key: key,
+                    uuid: uuid,
+                    sidecarURL: sidecarURL,
+                    storage: storage
+                )
+                if importedAny {
+                    dbRows = (try? await storage.episodes(id: uuid)) ?? []
+                    dbTimestamps = (try? await storage.allTimestamps(id: uuid)) ?? [:]
+                }
+            }
+        }
+
+        let loadedRecords = dbRows.map(ChatEpisodeRecord.init(row:))
+        var merged = cache[key] ?? ChatEpisodeLedger(conversationId: key)
+        let previousEpisodes = merged.episodes
+        let previousTimestamps = merged.messageTimestampsMillis
+
+        // Preserve any transient in-memory `messageIds` or newly-sealed records not yet flushed.
+        let inMemoryById = Dictionary(uniqueKeysWithValues: merged.episodes.map { ($0.id, $0) })
+        var combinedById: [String: ChatEpisodeRecord] = [:]
+        for var rec in loadedRecords {
+            if let existing = inMemoryById[rec.id], !existing.messageIds.isEmpty {
+                rec.messageIds = existing.messageIds
+            }
+            combinedById[rec.id] = rec
+        }
+        for (id, rec) in inMemoryById where combinedById[id] == nil {
+            combinedById[id] = rec
+        }
+
+        let sortedEpisodes = combinedById.values.sorted { lhs, rhs in
+            if lhs.ordinal != rhs.ordinal { return lhs.ordinal < rhs.ordinal }
+            return lhs.endSeq < rhs.endSeq
+        }
+        merged.episodes = sortedEpisodes
+        merged.nextOrdinal = max(merged.nextOrdinal, (sortedEpisodes.map(\.ordinal).max() ?? 0) + 1)
+
+        for (msgId, boxedTs) in dbTimestamps {
+            let ts = boxedTs.int64Value
+            if merged.messageTimestampsMillis[msgId] == nil, ts > 0 {
+                merged.messageTimestampsMillis[msgId] = ts
+            }
+        }
+
+        cache[key] = merged
+        loadedFromSQLite.insert(key)
+
+        // Hydrate window message seqs so seq-based boundary checks work even when boundary messages were deleted.
+        let seqFetchStart: Int64
+        if let windowStartSeq, windowStartSeq != Int64.min {
+            seqFetchStart = max(0, windowStartSeq)
+        } else if let lastEp = sortedEpisodes.last, lastEp.endSeq != Int64.min {
+            let tailMargin = Int64(40) * ChatEpisodeConstants.seqStride
+            seqFetchStart = max(0, lastEp.endSeq - tailMargin)
+        } else {
+            seqFetchStart = 0
+        }
+        if !sortedEpisodes.isEmpty {
+            await refreshMessageSeqs(for: key, uuid: uuid, storage: storage, fromSeq: seqFetchStart)
+        }
+
+        if merged.episodes != previousEpisodes || merged.messageTimestampsMillis != previousTimestamps {
+            mutationRevision &+= 1
+        }
+    }
+
+    private func importLegacySidecarIfPresent(
+        key: String,
+        uuid: KotlinUuid,
+        sidecarURL: URL,
+        storage: SqliteConversationStorage
+    ) async -> Bool {
+        guard let data = try? Data(contentsOf: sidecarURL),
+              let legacy = try? JSONDecoder().decode(ChatEpisodeLedger.self, from: data) else {
+            return false
+        }
+
+        var lookupIds = Set<String>()
+        for ep in legacy.episodes {
+            if !ep.startMessageId.isEmpty { lookupIds.insert(ep.startMessageId) }
+            if !ep.endMessageId.isEmpty { lookupIds.insert(ep.endMessageId) }
+            if !ep.afterMessageId.isEmpty { lookupIds.insert(ep.afterMessageId) }
+            if let first = ep.messageIds.first, !first.isEmpty { lookupIds.insert(first) }
+            if let last = ep.messageIds.last, !last.isEmpty { lookupIds.insert(last) }
+        }
+
+        let fetchedPairs = (try? await storage.fetchNodesByMessageId(
+            id: uuid,
+            messageIds: Array(lookupIds)
+        )) ?? []
+        let lookup = Self.nodeLookupByMessageId(from: fetchedPairs)
+
+        for ep in legacy.episodes {
+            let endHit = lookup[ep.afterMessageId.lowercased()]
+                ?? lookup[ep.endMessageId.lowercased()]
+                ?? ep.messageIds.reversed().compactMap({ lookup[$0.lowercased()] }).first
+            let startHit = lookup[ep.startMessageId.lowercased()]
+                ?? ep.messageIds.compactMap({ lookup[$0.lowercased()] }).first
+                ?? endHit
+
+            // §3.1: Drop any legacy episode whose boundary messages no longer map in `message_ids`.
+            guard let startHit, let endHit else { continue }
+            let startSeq = min(startHit.seq, endHit.seq)
+            let endSeq = max(startHit.seq, endHit.seq)
+            let endMsgId = ep.afterMessageId.isEmpty ? ep.endMessageId : ep.afterMessageId
+            let row = ConversationEpisodeRow(
+                conversationId: uuid,
+                episodeId: ep.id,
+                ordinal: Int32(ep.ordinal),
+                startNodeId: startHit.nodeId,
+                endNodeId: endHit.nodeId,
+                startSeq: startSeq,
+                endSeq: endSeq,
+                startMessageId: ep.startMessageId,
+                endMessageId: endMsgId,
+                turnCount: Int32(ep.turnCount),
+                startedAt: ep.startedAtMillis,
+                sealedAt: ep.sealedAtMillis,
+                sealReason: ep.sealReason.rawValue,
+                title: ep.title,
+                summary: ep.summary,
+                distillationStatus: ep.distillationStatus.rawValue
+            )
+            do {
+                try await storage.insertEpisode(row: row)
+            } catch {
+                NSLog("[AmberEpisode] Failed to import legacy episode %@ for %@: %@", ep.id, key, error.localizedDescription)
+                return false
+            }
+        }
+
+        if !legacy.messageTimestampsMillis.isEmpty {
+            let kotlinEntries = Dictionary(
+                uniqueKeysWithValues: legacy.messageTimestampsMillis.map { ($0.key, KotlinLong(value: $0.value)) }
+            )
+            do {
+                try await storage.recordMessageTimestamps(conversationId: uuid, entries: kotlinEntries)
+            } catch {
+                NSLog("[AmberEpisode] Failed to import legacy timestamps for %@: %@", key, error.localizedDescription)
+                return false
+            }
+        }
+
+        // Rename legacy sidecar to `.imported` (NEVER delete, §3.1).
+        let importedURL = URL(fileURLWithPath: sidecarURL.path + ".imported")
+        if !FileManager.default.fileExists(atPath: importedURL.path) {
+            try? FileManager.default.moveItem(at: sidecarURL, to: importedURL)
+        }
+        return true
+    }
+
+    private func refreshMessageSeqs(
+        for key: String,
+        uuid: KotlinUuid,
+        storage: SqliteConversationStorage,
+        fromSeq: Int64
+    ) async {
+        guard let pairs = try? await storage.nodesInSeqRange(
+            id: uuid,
+            fromSeq: max(0, fromSeq),
+            toSeq: Int64.max,
+            limit: 600
+        ), !pairs.isEmpty else {
+            return
+        }
+        var seqMap = messageSeqByConversation[key] ?? [:]
+        for pair in pairs {
+            guard let seq = pair.first?.int64Value, let node = pair.second else { continue }
+            for msg in node.messages {
+                seqMap[ChatMessageProjector.messageId(for: msg)] = seq
+            }
+        }
+        messageSeqByConversation[key] = seqMap
+    }
+
+    private func activeBoundaryIndex(for key: String, in nonSystemMessages: [UIMessage]) -> Int? {
+        let storedEpisodes = ledger(for: key).episodes
+        guard let latest = storedEpisodes.last, !nonSystemMessages.isEmpty else { return nil }
+
+        // Primary path (§3.1): seq-based boundary (`seq <= latest.endSeq` is sealed; `seq > latest.endSeq` is active).
+        if latest.endSeq != Int64.min, let seqMap = messageSeqByConversation[key], !seqMap.isEmpty {
+            var sawAnyKnownSeq = false
+            for idx in stride(from: nonSystemMessages.count - 1, through: 0, by: -1) {
+                let msgId = ChatMessageProjector.messageId(for: nonSystemMessages[idx])
+                if let seq = seqMap[msgId] {
+                    sawAnyKnownSeq = true
+                    if seq <= latest.endSeq {
+                        return idx
+                    }
+                }
+            }
+            if sawAnyKnownSeq {
+                // Every known message in this window has `seq > latest.endSeq` (all sealed messages are before this window or deleted).
+                return nil
+            }
+        }
+
+        // Fallback when seq map has not yet been populated for these in-memory messages.
+        var lastIndexById: [String: Int] = [:]
+        lastIndexById.reserveCapacity(nonSystemMessages.count)
+        for (idx, msg) in nonSystemMessages.enumerated() {
+            lastIndexById[ChatMessageProjector.messageId(for: msg)] = idx
+        }
+        for episode in storedEpisodes.reversed() {
+            if let idx = lastIndexById[episode.afterMessageId] {
+                return idx
+            }
+            if let idx = lastIndexById[episode.endMessageId] {
+                return idx
+            }
+            if !episode.messageIds.isEmpty,
+               let fallbackId = episode.messageIds.reversed().first(where: { lastIndexById[$0] != nil }),
+               let idx = lastIndexById[fallbackId] {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    private func resolveWindowAnchorMessageId(
+        for episode: ChatEpisodeRecord,
+        in messages: [UIMessage],
+        existingIds: Set<String>,
+        seqMap: [String: Int64]
+    ) -> String? {
+        if existingIds.contains(episode.afterMessageId) {
+            return episode.afterMessageId
+        }
+        if existingIds.contains(episode.endMessageId) {
+            return episode.endMessageId
+        }
+        if episode.hasValidSeqRange, !seqMap.isEmpty {
+            for message in messages.reversed() {
+                let msgId = ChatMessageProjector.messageId(for: message)
+                if let seq = seqMap[msgId], seq >= episode.startSeq && seq <= episode.endSeq {
+                    return msgId
+                }
+            }
+            // If seqs are known for the window and none fall in `[startSeq, endSeq]`, this episode is outside the window.
+            return nil
+        }
+        if !episode.messageIds.isEmpty {
+            return episode.messageIds.reversed().first { existingIds.contains($0) }
+        }
+        return nil
+    }
+
+    private func ensureMonotonicInMemorySeqs(for key: String, messages: [UIMessage]) {
+        var seqMap = messageSeqByConversation[key] ?? [:]
+        var nextSeq: Int64 = (seqMap.values.max().map { $0 + ChatEpisodeConstants.seqStride }) ?? 0
+        for message in messages {
+            let msgId = ChatMessageProjector.messageId(for: message)
+            if let existing = seqMap[msgId] {
+                nextSeq = max(nextSeq, existing + ChatEpisodeConstants.seqStride)
+            } else {
+                seqMap[msgId] = nextSeq
+                nextSeq += ChatEpisodeConstants.seqStride
+            }
+        }
+        messageSeqByConversation[key] = seqMap
+    }
+
+    private func scheduleBackgroundHydrationIfNeeded(for key: String) {
+        guard !loadedFromSQLite.contains(key),
+              inFlightLoads[key] == nil,
+              resolvedStorage(for: key) != nil,
+              parseUuid(key) != nil else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            await self?.loadIfNeeded(conversationId: key)
+        }
+    }
+
+    private func enqueueWrite(_ operation: @escaping @MainActor () async -> Void) {
+        let previous = pendingWriteTask
+        let nextTask = Task { @MainActor in
+            if let previous {
+                await previous.value
+            }
+            await operation()
+        }
+        pendingWriteTask = nextTask
+    }
+
+    private func resolvedStorage(for key: String) -> SqliteConversationStorage? {
+        storageByConversation[key] ?? defaultStorage
+    }
 
     private func normalizedKey(_ conversationId: String?) -> String? {
         guard let raw = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -370,47 +1268,40 @@ final class ChatEpisodeStore {
         return raw
     }
 
+    private func parseUuid(_ key: String) -> KotlinUuid? {
+        guard UUID(uuidString: key) != nil else { return nil }
+        return KotlinUuid.companion.parse(uuidString: key)
+    }
+
     private func ledger(for key: String) -> ChatEpisodeLedger {
         if let cached = cache[key] {
             return cached
-        }
-        if loadedConversationIds.contains(key) {
-            let empty = ChatEpisodeLedger(conversationId: key)
-            cache[key] = empty
-            return empty
-        }
-        loadedConversationIds.insert(key)
-        let url = Self.fileURL(for: key, in: baseDirectoryURL)
-        if let data = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder().decode(ChatEpisodeLedger.self, from: data) {
-            cache[key] = decoded
-            return decoded
         }
         let fresh = ChatEpisodeLedger(conversationId: key)
         cache[key] = fresh
         return fresh
     }
 
-    private func saveLedger(_ ledger: ChatEpisodeLedger) {
-        let key = ledger.conversationId
-        cache[key] = ledger
-        loadedConversationIds.insert(key)
-        let directory = baseDirectoryURL
-        let url = Self.fileURL(for: key, in: directory)
-        ioQueue.async {
-            do {
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.sortedKeys]
-                let data = try encoder.encode(ledger)
-                try data.write(to: url, options: .atomic)
-            } catch {
-                NSLog("[AmberEpisode] Failed to persist episode ledger for %@: %@", key, error.localizedDescription)
+    private static func nodeLookupByMessageId(
+        from pairs: [KotlinPair<KotlinLong, MessageNode>]
+    ) -> [String: (seq: Int64, nodeId: KotlinUuid)] {
+        var lookup: [String: (seq: Int64, nodeId: KotlinUuid)] = [:]
+        for pair in pairs {
+            guard let seq = pair.first?.int64Value, let node = pair.second else { continue }
+            for msg in node.messages {
+                lookup[ChatMessageProjector.messageId(for: msg).lowercased()] = (seq, node.id)
             }
         }
+        return lookup
     }
 
-    nonisolated private static func fileURL(for key: String, in directory: URL) -> URL {
+    private static func selectedMessage(from node: MessageNode) -> UIMessage? {
+        let idx = Int(node.selectIndex)
+        guard idx >= 0, idx < node.messages.count else { return node.messages.first }
+        return node.messages[idx]
+    }
+
+    nonisolated static func fileURL(for key: String, in directory: URL) -> URL {
         let safeName = key.replacingOccurrences(
             of: #"[^a-zA-Z0-9_-]"#,
             with: "_",
